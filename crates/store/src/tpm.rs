@@ -278,9 +278,9 @@ pub fn unseal(blob: &SealedBlob) -> Result<[u8; 32]> {
             context.flush_context(parent.key_handle.into())?;
             Ok::<Vec<u8>, tss_esapi::Error>(unsealed.value().to_vec())
         })
-        .and_then(|bytes| {
+        .map(|bytes| {
             context.clear_sessions();
-            Ok(bytes)
+            bytes
         });
     let bytes = result.map_err(|error| {
         AerieError::Crypto(format!(
