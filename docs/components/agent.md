@@ -11,7 +11,8 @@ Parent: [docs/README.md](../README.md).
 - [7.2 Agent crate](../plan/implementation-plan.md#72-agent-crate)
 - [7.14 Approved persistence changes](../plan/implementation-plan.md#714-approved-persistence-changes)
 - [7.25 Direct LAN connections with mutual TLS](../plan/implementation-plan.md#725-direct-lan-connections-with-mutual-tls)
-- [7.48 Audit response](../plan/implementation-plan.md#748-audit-response)
+- [7.48 Audit response](../plan/implementation-plan.md#748-audit-response-2026-10-25)
+- [7.49 Findings from the Phase 1 build](../plan/implementation-plan.md#749-findings-from-the-phase-1-build)
 
 ## Command line
 

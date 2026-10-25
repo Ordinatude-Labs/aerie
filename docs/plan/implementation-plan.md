@@ -311,7 +311,14 @@ Core message families:
   - `aerie-agent enroll --hub wss://host --token <one-time-token>`.
   - The agent receives a machine ID and a 32-byte secret. It stores a hash on the hub.
   - Rotation and revocation endpoints.
+  - A token and a secret are 256 random bits, so the hub stores a single SHA-256. Argon2id is for a password, where an attacker can guess. See ADR 0009.
+  - The token is spent in the same transaction that writes the machine row, with a conditional update. A race cannot spend one token twice, and a failed insert does not spend it at all.
+  - A revoked machine, a quarantined machine, and a wrong secret return the same answer, so a caller cannot learn which case applies.
 - Execution:
+  - Non-interactive jobs use an argument vector, never a shell string, so there is no second parse.
+  - The order is fixed: classify, authorise, record, run, capture, finish.
+  - A refusal is an error and writes no job row. A row that says `denied` would look like a run to a later reader, and the audit chain already records the attempt.
+  - The environment is cleared, then `PATH` and `HOME` are set. A job never inherits the agent secret or a provider key.
   - Non-interactive jobs use `tokio::process`. Set process group. Kill the full tree on cancel.
   - Interactive terminals use a PTY abstraction. Use `portable-pty` on Linux, Windows, and macOS. Add a small FreeBSD backend with `openpty` through `libc` if `portable-pty` does not build.
   - Capture exit code and signal. Enforce a per-job timeout.
@@ -334,6 +341,7 @@ Core message families:
 - Local policy enforcement. The agent blocks a denied action even if the hub has a bug. Fail closed.
 - Heartbeat every 5 seconds with CPU, memory, disk, load, and connection state.
 - Structured logs with rotation. Never log secrets or full command output at info level.
+- The log goes to standard error. Standard output holds data only: an enrolment token, a machine secret, or a challenge. A caller must be able to pipe it without a log line in the stream.
 - Service installation: systemd on Linux, launchd on macOS, rc.d on FreeBSD, Windows service on Windows.
 
 ### 7.3 Hub crate
@@ -3669,7 +3677,7 @@ credential enrolled on one host is not accepted on another.
 | Secret broker values | Sealed; opened only by the injector | Data key, class `secret` | The value goes into a pipe or a file descriptor. It is not in the agent process memory or in any log. |
 | Master key | File mode `0600` or the OS keystore or TPM | Not encrypted, protected by file permissions or hardware | Refuses to load when the mode is looser than `0600`. Phase 1 adds a TPM or keystore backend. |
 | Hub approval key | `hub_keys.private_key_encrypted` | Data key, class `signing` | Public part is pinned by each agent at enrolment. |
-| Machine secrets | `machine_secrets.secret_hash` | Argon2id hash, not encryption | The hub never needs the plaintext after enrolment. |
+| Machine secrets | `machine_secrets.secret_hash` | SHA-256 hash, not encryption | The value is 256 random bits, so there is nothing to guess. See ADR 0009. |
 | Owner password | `users.password_hash` | Argon2id, 19 MiB, 2 iterations, 1 lane | A stolen database does not yield a password. |
 | Session tokens | `user_sessions.token_hash` | SHA-256 of a 256-bit random token | The plaintext exists only in the cookie or the client. |
 | Audit log | Cleartext rows plus a hash chain | Not encrypted | It must be readable to be useful. Protect it with file permissions, an append-only trigger, and an off-host export. |
@@ -3824,6 +3832,68 @@ An external audit reviewed the plan. The source is [Appendix F](#appendix-f-exte
 - The container probe proves the alias addresses it knows. A future runtime that publishes a different alias would pass the probe and leak. The rule set is the backstop.
 - The mask covers a window's bounding box. A credential drawn outside its own window, for example in an overlay, is caught only by the scan.
 - `single_family_attested` is weaker than a real independent review. It is recorded, expiring, and capped on the autonomy ladder, but it is weaker.
+
+### 7.49 Findings from the Phase 1 build
+
+Phase 1 is partly implemented. This section is the running record: what the code
+proved, what it corrected, and what a later phase must not undo. Add a row here
+when a build, a test, or a review teaches something the plan did not say.
+
+#### 7.49.1 What the execution baseline proved
+
+| Claim | Evidence |
+|---|---|
+| A refusal writes no row | `runner::tests::a_refused_job_creates_no_row` |
+| A timeout kills the whole process group | `runner::tests::a_timeout_kills_the_process` kills `tail -f` |
+| The stored class is the class the classifier returned | The manual run recorded `R0` for `cat` and `R2` for a delete outside the root |
+| The write is atomic and the stale hash wins | `fsops::tests::a_stale_expected_hash_is_refused_and_the_file_is_untouched` |
+| A symbolic link target cannot be written | `fsops::tests::a_symlink_target_is_refused` |
+| The lock is released after a write | `fsops::tests::the_lock_is_released_so_a_second_writer_proceeds` |
+| One token enrols one machine | `enrolment::tests::a_token_works_once` |
+| A rotation invalidates the old secret | `enrolment::tests::a_rotation_replaces_the_secret` |
+
+#### 7.49.2 Corrections to this plan
+
+| Correction | Why | Where |
+|---|---|---|
+| A high-entropy secret is hashed with SHA-256, not Argon2id. | The audit table said "Argon2id hash" for `machine_secrets`. There is nothing to guess in 256 bits, and a memory-hard hash on every agent connect only costs the hub. | 7.2, 7.49.5, ADR 0009 |
+| The runner refuses an approval class instead of recording it as `denied`. | A `denied` row and a refused call differ: the audit chain already records the attempt, and an empty table is a simpler invariant to test. | 7.2 |
+| The agent writes its own machine row before its first local job. | The foreign key on `jobs.machine_id` is correct, and a manual run must work with no hub. The insert is `ON CONFLICT DO NOTHING`, so it never overwrites an enrolment. | 7.2 |
+| The supervisor log goes to standard error. | A token was printed to standard output and the log line landed in the same stream, so a pipe received JSON and a token. | 7.2 |
+| The agent uses `rustix`, not `libc`, for `flock` and `kill`. | The workspace forbids unsafe code. A `forbid` lint is a better control than a review comment. | 7.2 |
+| A job row stores the class the classifier returned. | The first draft wrote a fixed `R0`, which would have made the audit useless. | 7.2, 8 |
+
+#### 7.49.3 Rules a later phase must not undo
+
+1. A job is an argument vector. A shell string goes to the classifier as a string and is R3 by default.
+2. A refusal writes nothing. Do not add a `denied` row as a convenience.
+3. The environment is cleared before the job starts. A new variable is a new leak.
+4. The process group is set before the spawn, not after. A cancel that races the spawn must still kill the tree.
+5. A file write holds the lock across the hash check and the rename. A check outside the lock is not a check.
+6. A secret prints once. A second plaintext can only come from a rotation.
+7. Standard output is data. A new log line goes to standard error.
+
+#### 7.49.4 Open items this work created
+
+- Orphan detection is not done. A job that daemonises escapes the process group.
+- The runner writes no audit row yet. The job table records the attempt; the chain does not.
+- `allowed_roots` is validated but not enforced. The file operations take any path, because the caller that supplies a path does not exist yet.
+- The output spill file is not fsynced before the row that points at it commits. A crash can leave a row that points at a short file.
+- The 64 MiB cap is fixed. A user cannot raise it per job.
+
+#### 7.49.5 Decision: two hash functions, chosen by entropy
+
+A machine secret and an enrolment token are 32 random bytes from the operating
+system. A stored hash of such a value cannot be attacked by guessing, so the only
+job of the hash is to be one way and fast. SHA-256 does that.
+
+A password is chosen by a person, so an attacker can try a dictionary. Argon2id
+makes each try expensive. That is the only case in Aerie that needs it.
+
+The rule: if the plaintext came from the operating system, hash it with
+SHA-256; if a person typed it, hash it with Argon2id. Never the other way round,
+because a fast hash on a password is a break and a slow hash on a secret is a
+cost with no benefit.
 
 ## 8. Data model
 

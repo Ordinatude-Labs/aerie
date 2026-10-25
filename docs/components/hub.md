@@ -10,7 +10,8 @@ Parent: [docs/README.md](../README.md).
 
 - [7.3 Hub crate](../plan/implementation-plan.md#73-hub-crate)
 - [7.8 OpenAI-compatible server](../plan/implementation-plan.md#78-openai-compatible-server)
-- [7.48 Audit response](../plan/implementation-plan.md#748-audit-response)
+- [7.48 Audit response](../plan/implementation-plan.md#748-audit-response-2026-10-25)
+- [7.49 Findings from the Phase 1 build](../plan/implementation-plan.md#749-findings-from-the-phase-1-build)
 
 ## Command line
 

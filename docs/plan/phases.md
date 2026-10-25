@@ -93,7 +93,9 @@ Status: draft. Last update 2026-10-25.
 
 ## Phase 1 status
 
-Status: partial. Last update 2026-10-25.
+Status: partial. Last update 2026-10-25. The running record of what the build
+proved is plan
+[7.49](../plan/implementation-plan.md#749-findings-from-the-phase-1-build).
 
 | Work package | State | Evidence |
 |---|---|---|

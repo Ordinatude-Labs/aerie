@@ -16,6 +16,7 @@ An ADR records one decision, its context, and its consequences. A decision that 
 | [0006](0006-shared-core-and-store-crates.md) | Shared core and storage crates | draft |
 | [0007](0007-envelope-encryption-and-key-classes.md) | Envelope encryption with per-class data keys | draft |
 | [0008](0008-passkey-and-recovery-unlock.md) | Passkey and recovery unlock for the master key | draft |
+| [0009](0009-high-entropy-secrets-use-sha-256.md) | A high-entropy secret is hashed with SHA-256, a password with Argon2id | draft |
 
 ## Format
 

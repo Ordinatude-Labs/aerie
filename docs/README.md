@@ -119,11 +119,19 @@ This folder is the design source of record. A code change that alters behaviour 
 | [v2-multi-user.md](appendix/v2-multi-user.md) | Deferred multi-user items. |
 | [gemini-audit-2026-10-25.md](appendix/gemini-audit-2026-10-25.md) | External review, as received. Response in plan section 7.48. |
 
-## How to read the plan after the foundation build
+## How to read the plan after a build
 
-Section 7.47 records what the implementation proved and what it corrected in the
-plan. Read it before you trust an earlier section: the master key, the risk
-floor, and the hard deny matching all changed as a result of working code.
+Two sections record what the implementation proved and what it corrected in the
+plan. Read them before you trust an earlier section.
+
+- 7.47: the foundation build. The master key, the risk floor, and the hard deny
+  matching all changed as a result of working code.
+- 7.49: the Phase 1 execution baseline. The secret hashing rule, the refusal
+  behaviour, and the log stream changed.
+
+Section 7.49 is also the running findings log. When a build, a test, or a review
+teaches something the plan did not say, add it there and update the section that
+the finding changes. A finding that stays in a chat message is lost.
 
 ## Build and test containers
 
@@ -134,5 +142,6 @@ floor, and the hard deny matching all changed as a result of working code.
 ## Conventions
 
 - Every document starts with `Status:`.
+- A decision that is not obvious gets an ADR. A finding that changes the plan goes in section 7.49 of the plan and in the section it changes.
 - Diagrams use Mermaid, so they render on the repository page.
 - A document holds no secret, no real token, no private hostname, and no personal email address. Examples use placeholders.
