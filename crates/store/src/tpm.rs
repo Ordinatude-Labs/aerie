@@ -228,6 +228,77 @@ fn decode_hex(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Stores a TPM envelope that seals the master key to this TPM.
+///
+/// The envelope holds the two marshalled parts of the sealed object. The parent
+/// key is recreated from the fixed template at unlock time, so nothing else is
+/// stored.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Crypto`] when the seal fails and
+/// [`AerieError::Storage`] when the insert fails.
+pub async fn enrol_tpm(pool: &SqlitePool, master: &[u8; 32], label: &str) -> Result<i64> {
+    let blob = seal(master)?;
+    let result = sqlx::query(
+        "INSERT INTO key_envelopes \
+         (method, label, kdf, kdf_params, salt_hex, wrapped_key, verifier, created_at) \
+         VALUES ('tpm', ?, 'none', '', '', ?, '', ?)",
+    )
+    .bind(label)
+    .bind(format!("{}|{}", blob.private_hex, blob.public_hex))
+    .bind(now_unix())
+    .execute(pool)
+    .await?;
+    Ok(result.last_insert_rowid())
+}
+
+/// Returns true when a TPM envelope exists.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn has_tpm(pool: &SqlitePool) -> Result<bool> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM key_envelopes WHERE method = 'tpm' AND revoked_at IS NULL",
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(count > 0)
+}
+
+/// Unseals the master key from the newest live TPM envelope.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when no envelope exists,
+/// [`AerieError::Invalid`] when the stored form is malformed, and
+/// [`AerieError::Crypto`] when the TPM refuses the unseal.
+pub async fn unlock_tpm(pool: &SqlitePool) -> Result<[u8; 32]> {
+    let row = sqlx::query(
+        "SELECT wrapped_key FROM key_envelopes \
+         WHERE method = 'tpm' AND revoked_at IS NULL ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| AerieError::NotFound("tpm envelope".to_owned()))?;
+    let wrapped: String = row.try_get("wrapped_key")?;
+    let (private_hex, public_hex) = wrapped
+        .split_once('|')
+        .ok_or_else(|| AerieError::Invalid("the TPM envelope is not private|public".to_owned()))?;
+    let master = unseal(&SealedBlob {
+        private_hex: private_hex.to_owned(),
+        public_hex: public_hex.to_owned(),
+    })?;
+    sqlx::query(
+        "UPDATE key_envelopes SET last_used_at = ? WHERE method = 'tpm' AND revoked_at IS NULL",
+    )
+    .bind(now_unix())
+    .execute(pool)
+    .await?;
+    Ok(master)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,75 +407,4 @@ mod tests {
         let summary = describe().expect("a TPM must be reachable in this container");
         assert!(summary.contains("TPM 2.0"));
     }
-}
-
-/// Stores a TPM envelope that seals the master key to this TPM.
-///
-/// The envelope holds the two marshalled parts of the sealed object. The parent
-/// key is recreated from the fixed template at unlock time, so nothing else is
-/// stored.
-///
-/// # Errors
-///
-/// Returns [`AerieError::Crypto`] when the seal fails and
-/// [`AerieError::Storage`] when the insert fails.
-pub async fn enrol_tpm(pool: &SqlitePool, master: &[u8; 32], label: &str) -> Result<i64> {
-    let blob = seal(master)?;
-    let result = sqlx::query(
-        "INSERT INTO key_envelopes \
-         (method, label, kdf, kdf_params, salt_hex, wrapped_key, verifier, created_at) \
-         VALUES ('tpm', ?, 'none', '', '', ?, '', ?)",
-    )
-    .bind(label)
-    .bind(format!("{}|{}", blob.private_hex, blob.public_hex))
-    .bind(now_unix())
-    .execute(pool)
-    .await?;
-    Ok(result.last_insert_rowid())
-}
-
-/// Returns true when a TPM envelope exists.
-///
-/// # Errors
-///
-/// Returns [`AerieError::Storage`] when the query fails.
-pub async fn has_tpm(pool: &SqlitePool) -> Result<bool> {
-    let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM key_envelopes WHERE method = 'tpm' AND revoked_at IS NULL",
-    )
-    .fetch_one(pool)
-    .await?;
-    Ok(count > 0)
-}
-
-/// Unseals the master key from the newest live TPM envelope.
-///
-/// # Errors
-///
-/// Returns [`AerieError::NotFound`] when no envelope exists,
-/// [`AerieError::Invalid`] when the stored form is malformed, and
-/// [`AerieError::Crypto`] when the TPM refuses the unseal.
-pub async fn unlock_tpm(pool: &SqlitePool) -> Result<[u8; 32]> {
-    let row = sqlx::query(
-        "SELECT wrapped_key FROM key_envelopes \
-         WHERE method = 'tpm' AND revoked_at IS NULL ORDER BY id DESC LIMIT 1",
-    )
-    .fetch_optional(pool)
-    .await?
-    .ok_or_else(|| AerieError::NotFound("tpm envelope".to_owned()))?;
-    let wrapped: String = row.try_get("wrapped_key")?;
-    let (private_hex, public_hex) = wrapped
-        .split_once('|')
-        .ok_or_else(|| AerieError::Invalid("the TPM envelope is not private|public".to_owned()))?;
-    let master = unseal(&SealedBlob {
-        private_hex: private_hex.to_owned(),
-        public_hex: public_hex.to_owned(),
-    })?;
-    sqlx::query(
-        "UPDATE key_envelopes SET last_used_at = ? WHERE method = 'tpm' AND revoked_at IS NULL",
-    )
-    .bind(now_unix())
-    .execute(pool)
-    .await?;
-    Ok(master)
 }
