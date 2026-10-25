@@ -48,7 +48,13 @@ pub fn explain(config_path: Option<&Path>, argv: &[String]) -> Result<()> {
     let bundle = PolicyBundle::from_json(DEFAULT_POLICY_BUNDLE)?;
     let capabilities = aerie_policy::CapabilitySet::baseline();
     let engine = PolicyEngine::new(&bundle, &capabilities);
-    let risk = engine.classify(argv)?.risk();
+    let classified = engine.classify(argv)?;
+    let risk = classified.risk();
+    let summary = match &classified {
+        aerie_policy::Classified::Class(risk) => format!("class {risk:?}"),
+        aerie_policy::Classified::HardDeny(reason) => format!("hard deny: {reason}"),
+    };
+    tracing::info!(classification = %summary, "classification");
     let decision = engine.decide(&Request {
         argv,
         capability: aerie_policy::exec_capability(risk),
