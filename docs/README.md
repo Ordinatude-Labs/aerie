@@ -117,6 +117,7 @@ This folder is the design source of record. A code change that alters behaviour 
 | [workflow-mapping.md](appendix/workflow-mapping.md) | Reference workflow mapped to Aerie parts. |
 | [backlog.md](appendix/backlog.md) | Candidates that are not yet committed. |
 | [v2-multi-user.md](appendix/v2-multi-user.md) | Deferred multi-user items. |
+| [gemini-audit-2026-10-25.md](appendix/gemini-audit-2026-10-25.md) | External review, as received. Response in plan section 7.48. |
 
 ## How to read the plan after the foundation build
 

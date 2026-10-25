@@ -33,6 +33,24 @@ The full work packages, deliverables, security gates, and acceptance checks are 
 
 - [12. Detailed phase plan](implementation-plan.md#12-detailed-phase-plan)
 
+## Audit follow-up
+
+The 2026-10-25 external audit changed nine areas of the plan. Each item below is
+tracked with its phase, because a control that is written down but unscheduled is
+not a control.
+
+| Item | Phase | Why it cannot wait for a later release |
+|---|---|---|
+| Exclusive file locks in the agent | 1 | The write path is built in Phase 1. A lock added later must audit every call site. |
+| Serialized provider request broker | 1 | Fan-out begins in Phase 1, so the stampede becomes possible there. |
+| Hybrid job output storage | 1 | The schema is created in Phase 1. Changing storage later means a migration and a backfill. |
+| Container network isolation | 2 | The container feature ships in Phase 2. |
+| Certificate renewal past expiry | 2 | Phase 2 issues certificates, so the recovery path must exist when the first one can expire. |
+| Mask before OCR | 2 | Capture ships in Phase 2. |
+| Single-family gate mode | 9 | The gate ships in Phase 9, and it is unusable for a solo owner without this. |
+| Process freeze on an incident | 9 | The unknown-failure lane ships in Phase 9. |
+| Separate transfer channels | 6 | Multi-machine transfer ships in Phase 6. |
+
 ## Phase 0 status
 
 Status: draft. Last update 2026-10-25.

@@ -321,6 +321,9 @@ Core message families:
   - Write with expected SHA-256 to prevent lost updates.
   - Apply unified diff. Reject a patch when the base hash does not match.
   - Canonicalize paths. Reject escapes from allowed roots. Deny sensitive paths by default.
+  - Hold an exclusive lock on the target for the whole read-modify-write transaction: `flock(LOCK_EX)` on Unix, `CreateFile` with no share mode on Windows. The expected hash is checked while the lock is held, never before it. Without the lock, a check-then-write gap lets another process change the file between the check and the atomic rename. Test: a competing writer that ignores the API must not corrupt a patched file.
+  - Open the final path with `O_NOFOLLOW`, and refuse when any component of the resolved path is a symbolic link that leaves an allowed root. A link swap between the resolve and the open is the same race in another form.
+  - Write to a temporary file in the same directory, `fsync` it, then rename over the target. The rename is the commit point.
 - Screen capture:
   - Capture the screen or one window on request. On by default, no expiry.
   - Backends: X11 and Wayland portal on Linux, Desktop Duplication or Windows.Graphics.Capture on Windows, ScreenCaptureKit on macOS, and `xwd` or the portal shim on FreeBSD.
@@ -405,6 +408,10 @@ Core message families:
 - Assemble streamed tool call fragments by index and ID.
 - Accept the extra `reasoning` field and emit it as a separate stream.
 - Retry 429 and 5xx responses with exponential backoff and a cap. Fail after three attempts.
+- Route every model call through one hub-side request broker per provider instance. The broker paces calls with a token bucket that matches the provider's stated RPM and TPM, and it serializes the admission check. A worker never calls a provider directly.
+  - Without the broker, a fan-out to several machines lets parallel workers each see spare capacity and fire at once. The provider answers with synchronized 429 responses, and the whole key pool enters quarantine together, which blocks the interactive conversation for no good reason.
+  - Pacing uses the local token bucket as the authority. A 429 from the provider adjusts the bucket and quarantines one key, never the pool. Quarantine is per key and decays; it is not a global stop.
+  - One slow provider must not delay another. Each instance has its own queue and its own bound.
 - Enforce request timeouts. Count prompt, completion, reasoning, and cached tokens.
 - Validate the provider during setup with a small, explicit test call. Let the user skip the test.
 
@@ -1289,7 +1296,13 @@ Screenshots let the planner see UI work, test results, and errors. The capabilit
 
 Detection runs on the agent before the image is sent anywhere. Default is local only.
 
-- Window title and process name against a denylist: password managers, banking apps, authentication dialogs, secure desktops, and health portals.
+The order matters. Mask first, then scan. Text scanning alone is not enough: a small font, an unusual rendering scale, a gradient, syntax highlighting, an oblique angle, or text drawn inside an image defeats it. If the scan is the only control, one miss sends a plaintext secret to a remote vision model.
+
+1. **Mask by process, not by text.** Query the compositor for the window under each region: title, process name, and bounding box. Mask the whole bounding box of a window on the denylist with an opaque fill, before any scan. A partial mask is not enough, because a credential can sit in any corner of a dialog.
+2. **Refuse when the mask cannot be proven.** If the compositor does not report a window list, if a window has no process owner, or if the agent cannot cover a region, then the capture is quarantined without a scan and the user decides. An unknown window is treated as sensitive.
+3. **Scan the masked frame.** The local OCR pass runs after masking, so it catches what a mask cannot: text typed into a browser, a terminal that prints a token, a document that holds a key.
+
+The denylist covers password managers, banking apps, authentication dialogs, secure desktops, health portals, and any window the owner adds. The list is data, and a change is audited.
 - A local OCR pass (Tesseract or an on-device model) over the frame, searching for:
   - Private keys and certificates.
   - API keys, bearer tokens, and session cookies.
@@ -1783,6 +1796,10 @@ Files move between machines through the hub. Every transfer is signed by the sen
   - Sender key ID, nonce, `created_at`, and `expires_at`.
   - Ed25519 signature over the canonical manifest.
 - The sender streams chunks with their index and hash. The hub stores chunks in a staging area and forwards them to the receiver.
+- Transfer chunks use their own channel, not the control channel and not the job-output stream. Two machines that send to each other at the same time otherwise fill one shared buffer while both wait for a receipt, and the pair deadlocks.
+- Every phase has its own deadline: manifest acceptance, each chunk, the whole body, and the receipt. A phase that misses its deadline fails the transfer with a reason. There is no open-ended wait.
+- The receiver acknowledges by byte offset, so an interrupted transfer resumes from the last verified offset inside the manifest expiry. A restart never re-sends verified bytes.
+- Chunk flow control is per transfer, not per machine. One slow destination must not stall a different transfer.
 - The receiver verifies, in order:
   1. The manifest signature against the pinned sender public key.
   2. The destination machine ID and destination root.
@@ -2360,7 +2377,13 @@ Direct mode requires mutual TLS on every connection.
 
 - The hub generates a private CA at install, or uses an admin-supplied CA. The CA key is encrypted with the master key and never leaves the hub.
 - The hub gets a server certificate with a SAN for its LAN address, its DNS name, and its tailnet name.
-- Each agent gets a client certificate at enrollment, bound to the machine ID. Certificates are valid for 30 days and renew automatically over the authenticated channel.
+- Each agent gets a client certificate at enrollment, bound to the machine ID. Certificates are valid for 30 days, renewable for 90 days at a time, and renew automatically over the authenticated channel.
+- A machine that is offline past expiry must still recover. Renewal therefore accepts one specific case: a caller whose client certificate has expired, if it signs the renewal request with the machine secret key and the secret is not revoked.
+  - The hub verifies the signature, the machine ID, the nonce, and the request age. It issues a certificate valid for 7 days and writes an audit row with the reason `expired_certificate_recovery`.
+  - The 7-day certificate renews normally on the next connection, so the short window does not repeat.
+  - A revoked machine, an unknown machine, or a bad signature is refused. There is no other path in.
+  - Three recovery attempts inside 24 hours for one machine raise an alert and stop further attempts until the owner clears it.
+  - Without this, a laptop that sits in a drawer for a month is locked out for good, because the only renewal path is the channel that needs the certificate.
 - The agent verifies the hub certificate against the pinned CA and checks the expected SAN. Hostname verification is on.
 - The hub verifies the agent client certificate against the CA and maps it to a machine ID. It still requires the machine secret. Certificate and secret are both required.
 - Revoking a machine revokes its certificate and its secret.
@@ -2649,6 +2672,11 @@ Some tasks need a real graphical desktop: a browser, a GUI installer, a test tar
 - The container image is pinned by digest, signed, and verified with the rules in §7.11 and §7.18. There is no floating tag.
 - The image includes a minimal desktop, a window manager, a browser when needed, and a remote-display server.
 - It starts headless: a virtual display (Xvfb or a headless Wayland compositor) with no listening port on the host. The display is reachable only through the agent and the hub relay.
+- Network default is `--network=none`. This matters more than it looks: a rootless runtime uses slirp4netns or pasta, and those stacks publish the host loopback as a gateway alias inside the container, commonly `10.0.2.2` or `172.17.0.1`. A container with a default network can therefore reach the hub, the agent, or any local-only service on the host, which defeats `egress_mode = none`.
+  - With `none`, the container has only its own loopback. The image health check must not need the network.
+  - When egress is granted, the container gets a dedicated network with the hub alias and the host aliases dropped by an in-container `nftables` rule set, in addition to the slirp or pasta options. Two controls, because the alias address differs per runtime version.
+  - The agent probes the result: it dials the known alias addresses, the host subnet, and the hub port from inside the container and requires a refusal for each. A reachable alias marks the container `degraded` and blocks the job.
+  - The doctor prints the network mode, the alias addresses tried, and the probe result.
 - The agent operates the desktop through screenshots plus input automation in the container. Screen capture follows §7.12.
 
 #### Image and look-and-feel
@@ -3247,6 +3275,12 @@ stateDiagram-v2
 - Every state has an implicit transition to `unclassified`. These events enter it: an invariant violation, an unmodeled event, a schema failure, a claim and evidence mismatch, an anomaly score over threshold, a missing expected event, a divergence between the hub and the UI, or a bot `report_confusion`.
 - The lane has four stages:
   1. **Freeze.** Stop accepting bot events, unassign the bot, stop the job, revoke leases and grants, and lock the branch or the target.
+     - The freeze must reach processes below the agent boundary. A job that already holds an egress window keeps writing and talking while the orchestration plane believes it is stopped. The steps, in order:
+       1. Revoke the egress allowlist at the firewall first, so the next packet is dropped.
+       2. `SIGSTOP` the whole process group or job object, then freeze the cgroup (`cgroup.freeze` on Linux). A stop is not a kill: the process state is evidence.
+       3. Snapshot, then decide whether to kill. A kill destroys the state that triage needs.
+     - A container in the workflow gets `podman pause` or the Docker equivalent, which freezes every process inside it at once.
+     - The freeze is verified, not assumed: the agent reports the live process count and the listening sockets after the stop, and the hub refuses to call the freeze complete while either is non-zero.
   2. **Snapshot.** Bundle the branch or work tree, the notes, the run IDs, the trace IDs, the evidence, and the event history. Hash the bundle and write it to the archive.
   3. **Triage.** A triage bot proposes a cause and a remedy. Its model family is not in the bundle. The owner accepts or rejects.
   4. **Promote.** A new failure type gets a short postmortem, a named entry in the failure catalog, a recovery path, and a detector.
@@ -3322,6 +3356,21 @@ Cheapest-capable routing (§7.13) can move a verifier onto the same model family
 - A task that uses the quality gate sets `review_family_distinct = true`.
 - The router treats the family as a hard constraint for the verifier role. `unknown` counts as the same family, so it fails closed.
 - If no capable model outside the worker family fits the budget, the gate moves to `blocked` and tells the owner. It never downgrades the review silently.
+
+#### 7.44.1 When family separation is impossible
+
+A solo owner with one provider key cannot satisfy family separation. Failing closed is correct for the default, but as the only path it blocks every gated task, so the owner will turn the gate off and lose all of it. Offer a declared, audited fallback instead.
+
+- The project sets `review_independence = distinct_family | single_family_attested`. The default is `distinct_family`.
+- `single_family_attested` is allowed only when the owner signs an acknowledgement that records the missing separation and the compensating controls. The acknowledgement is per project, is visible in the UI, and expires after 90 days.
+- In that mode the gate must add these controls, and a run without them is `blocked`:
+  1. **Mutation floor.** The test suite must kill at least the project's mutation threshold. A surviving mutant is a defect that the reviewer would have caught.
+  2. **Adversarial variants.** The verifier generates at least two independent implementation attempts for a changed function and compares their behaviour, rather than reading one diff with the same model that wrote it.
+  3. **Deterministic validators.** Format, type, lint, schema, and property-based checks run outside any model. These cannot share a bias with the author.
+  4. **Holdout set.** The owner keeps examples the worker never sees, and the verifier scores against them.
+  5. **Fresh context.** The verifier gets the criteria, the diff, and the evidence only. Never the author transcript or the pull request prose.
+- The autonomy ladder (§7.39) cannot advance past the first level while a project is in `single_family_attested`. The project returns to `distinct_family` when a second family becomes available.
+- The gate result records which mode it used, so an auditor can tell a real independent review from an attested one.
 - Cost routing stays free where independence is not required: titles, summaries, classification, retrieval summarization, and the first triage pass of the unknown-failure lane.
 - The routing record shows the constraint and the reason, so the owner can see when cost was refused.
 
@@ -3737,6 +3786,45 @@ Phase 0 to the key work is implemented. This section records what the code prove
 - A software TPM cannot prove that the sealed object never leaves the chip.
 - The credential store on Linux defaults to the kernel keyring, which is lost on power loss. A desktop install should use the Secret Service variant.
 
+### 7.48 Audit response (2026-10-25)
+
+An external audit reviewed the plan. The source is [Appendix F](#appendix-f-external-audit-2026-10-25) and the published copy in `docs/appendix/gemini-audit-2026-10-25.md`. This section records what was accepted, what was rejected, and where each change landed. A finding is not accepted because it sounds plausible. It is accepted when the plan has a gap that a real adversary can reach.
+
+#### 7.48.1 Disposition
+
+| # | Finding | Verdict | Landed |
+|---|---|---|---|
+| 1 | File write race between the hash check and the write | Accepted. Real gap: the plan named `expected_sha256` but not the lock that makes it meaningful. | 7.2 |
+| 2 | Rootless container reaches the host through the gateway alias | Accepted, and strengthened. The alias is a property of slirp4netns and pasta, so `--network=none` plus a probe is the only safe default. | 7.30 |
+| 3 | OCR misses a credential and the frame goes to a vision model | Accepted, with the fix reordered. Masking must come before scanning, and an unknown window must be treated as sensitive. | 7.12 |
+| 4 | Parallel workers trigger a synchronized 429 and quarantine the pool | Accepted. The plan had backoff and per-key quarantine, but no serialized admission, so the stampede was possible. | 7.4 |
+| 5 | Two machines transferring to each other deadlock | Accepted. Chunk channels are now separate, every phase has a deadline, and resume is by offset. | 7.17 |
+| 6 | Job output in SQLite bloats the WAL | Accepted in part. A pure file-backed ring buffer loses the cheap fast tail. The plan now keeps the first 256 KiB in the row and spills the rest. | 8, 7.3 |
+| 7 | A machine offline past certificate expiry is orphaned | Accepted. This was a design defect, not a risk: the only renewal path needed the thing that had expired. | 7.25 |
+| 8 | Family separation is impossible for a solo owner | Accepted and treated as the most serious one, because the practical result was disabling the gate. A declared fallback with compensating controls replaces the dead end. | 7.44.1 |
+| 9 | Freeze stops the orchestration loop but not the processes | Accepted. Freeze now revokes egress, then stops the process group and the cgroup, and verifies. | 7.40 |
+| 10 | Version 1 to version 2 comparison table | Rejected as a change. It restates 7.45 and adds no mechanism. One useful line was kept: see 7.48.3. | none |
+| 11 | Three closing questions | Answered below, with the plan changed where the answer was yes. | 7.48.2 |
+
+#### 7.48.2 The three questions
+
+1. **Exclusive transaction file locking in the protocol and agent crates?** Yes. The lock belongs in the agent file utility, not in the protocol: a lock cannot be held across a network message, so the agent owns the whole read-modify-write transaction. The protocol change is one field: `fs.patch` and `fs.write` carry a `lock` flag and the agent refuses a write without it when the file is larger than one chunk. Landed in 7.2.
+2. **Declare container networking with `--network=none`?** Yes, as the default, plus two more controls: an in-container rule set when egress is granted, and an agent probe that tries the known alias addresses and requires a refusal. A flag alone is not a control, because the alias address differs between runtimes. Landed in 7.30.
+3. **Detail the ring-buffered output storage?** Yes, as a hybrid. A pure file ring buffer makes the common case slower for no benefit. Landed in section 8.
+
+#### 7.48.3 What the audit got right that the plan had already covered
+
+- The credential-boundary claim in the version 2 table matches 7.45.7 and needs no change.
+- The tenancy break it names, raw SQL that skips the repository layer, is already a mandatory lint test in 7.45.11.
+- The repository layer must also cover the secret injector path, because a cross-user lease is the one place a credential string can leave its owner. That is the one addition kept from the table.
+
+#### 7.48.4 Residual risk after this round
+
+- A file lock between Aerie and a non-cooperating writer is advisory on Unix. A second writer that ignores `flock` can still change the file. The lock closes the Aerie-to-Aerie race and the common editor race, not a hostile process with the same user.
+- The container probe proves the alias addresses it knows. A future runtime that publishes a different alias would pass the probe and leak. The rule set is the backstop.
+- The mask covers a window's bounding box. A credential drawn outside its own window, for example in an overlay, is caught only by the scan.
+- `single_family_attested` is weaker than a real independent review. It is recorded, expiring, and capped on the autonomy ladder, but it is weaker.
+
 ## 8. Data model
 
 ```sql
@@ -3795,7 +3883,7 @@ turn_states(id, conversation_id, turn_id, state, safe_point, pending_tool_calls,
 message_receipts(client_message_id, conversation_id, revision, state, received_at)
 tool_invocations(id, conversation_id, project_id, message_id, name, arguments_json, result_json, status, started_at, finished_at, approval_id)
 jobs(id, machine_id, project_id, conversation_id, kind, command, cwd, env_json, status, exit_code, signal, requested_by, started_at, finished_at)
-job_outputs(job_id, seq, stream, data, created_at)
+job_outputs(job_id, seq, stream, data, data_len, spill_path, spill_offset, chunk_sha256, created_at)  -- see 7.3 output storage
 terminals(id, machine_id, conversation_id, shell, cwd, status, created_at, closed_at)
 approvals(id, conversation_id, job_id, machine_id, action_hash, risk_class, action_json, status, approver_user_id, grant_nonce, grant_expires_at, decided_at, expires_at)
 approval_grants(id, approval_id, action_hash, nonce, signature, expires_at, consumed_at)
@@ -3934,6 +4022,15 @@ deadman_pings(pinged_at, target, result, error_class)
 ```
 
 Add `api_requests(id, api_key_id, user_id, model, status, prompt_tokens, completion_tokens, started_at, finished_at, request_id)` for API usage and audit.
+
+Output storage in v1:
+
+- The first 256 KiB of each job stays in `job_outputs` as text, because the UI reads the tail often and a small row is cheaper than a file open.
+- Beyond that, chunks go to a per-job file under `<data>/jobs/<job_id>/<stream>.log`, written as an append-only ring buffer capped by bytes and time. The row keeps `spill_path`, `spill_offset`, `data_len`, and `chunk_sha256`, and `data` is empty.
+- A large build log then costs file space, not write-ahead log space. A 500 MB compile log in SQLite pays for itself twice: the WAL grows, and every checkpoint copies it again.
+- The ring buffer keeps the newest bytes and a byte-accurate index, so the tail stays readable after a roll.
+- A job summary, the exit status, and the hash of the whole stream are always kept, whatever the retention does to the bytes.
+- Reading a spilled range is a seek plus a read, bounded by the same output API. The protocol does not change.
 
 Constraints that the v1 schema enforces in the database, not only in code:
 
@@ -6129,3 +6226,13 @@ The threats barely overlap. Aerie was strong on containment and weak on verifica
 - The quality gate ships in the first release (Phase 9), enabled per project. The open check is the first evidence source: a local CI runner plus `git` is the baseline, and a forge adapter is optional.
 - Confirm that the holdout store can be kept off every machine the worker can reach in a single-owner deployment.
 
+## Appendix F: External audit, 2026-10-25
+
+An external review of this plan, reproduced in `docs/appendix/gemini-audit-2026-10-25.md`. It names eleven areas. Nine were accepted and changed the plan. One was rejected as redundant. The eleventh is a set of three questions, answered in 7.48.2.
+
+The two findings that changed a design rather than a detail:
+
+- A machine offline past certificate expiry could never renew, because renewal needed the certificate that had expired.
+- Family separation is impossible for a solo owner with one key, so the gate would have been switched off in practice rather than satisfied.
+
+Both were defects in this plan, not risks in the world. They are worth recording as such: a control that cannot be satisfied is not a strict control, it is a control that gets disabled.

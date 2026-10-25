@@ -1,3 +1,13 @@
+# Gemini audit, 2026-10-25
+
+Status: accepted as input. This is a record of an external review. The plan's response is in section 7.48.
+
+Parent: [docs/README.md](../README.md).
+Disposition: [7.48 Audit response](../plan/implementation-plan.md#748-audit-response-2026-10-25).
+
+The text below is reproduced as received, with light formatting fixes only. Do not edit it to match the plan. If a later audit disagrees with this one, add a new record.
+
+---
 
 Technical Architecture Risk Profile
 
