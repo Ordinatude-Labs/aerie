@@ -51,6 +51,7 @@ Status: draft. Last update 2026-10-25.
 | Policy schema and classifier | done | `crates/policy` |
 | Secret handling and redaction | done | `crates/core/src/secret.rs`, `redact.rs` |
 | SQLite migrations, audit chain, sealed store | done | `crates/store/migrations`, `audit.rs`, `secret_store.rs` |
+| Envelope encryption with per-class data keys | done | `crates/store/src/keys.rs`, migration `0002` |
 | Test fixtures | partial | mock provider, mock agent, approval fixtures, malicious samples, test PKI script |
 | Supply-chain baseline | partial | lockfiles, `deny.toml`, `audit.toml`, CI. SBOM is Phase 10. |
 

@@ -14,6 +14,7 @@ An ADR records one decision, its context, and its consequences. A decision that 
 | [0004](0004-per-action-approval-grants.md) | Per-action approval grants | draft |
 | [0005](0005-federated-teams-v2.md) | Federated teams for version 2 | draft, Version 2 |
 | [0006](0006-shared-core-and-store-crates.md) | Shared core and storage crates | draft |
+| [0007](0007-envelope-encryption-and-key-classes.md) | Envelope encryption with per-class data keys | draft |
 
 ## Format
 

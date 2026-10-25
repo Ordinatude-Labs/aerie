@@ -43,6 +43,7 @@ This folder is the design source of record. A code change that alters behaviour 
 | [capabilities.md](security/capabilities.md) | Capability classes and risk classes R0 to R3. |
 | [approvals.md](security/approvals.md) | Signed, single-use, action-bound grants. |
 | [supply-chain.md](security/supply-chain.md) | Install verification, signatures, SBOM, updates. |
+| [asset-protection.md](security/asset-protection.md) | Key hierarchy, envelope encryption, rotation, loss. |
 | [screenshot-and-media.md](security/screenshot-and-media.md) | Capture, sensitive-data handling, consent. |
 | [egress-and-sandbox.md](security/egress-and-sandbox.md) | Egress policy, sandbox floors, backends. |
 

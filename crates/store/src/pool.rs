@@ -95,7 +95,11 @@ mod tests {
     #[tokio::test]
     async fn migrations_run_once() {
         let store = Store::open_memory().await.unwrap();
-        assert_eq!(store.schema_version().await.unwrap(), 1);
+        assert_eq!(
+            store.schema_version().await.unwrap(),
+            i64::try_from(MIGRATIONS.iter().count()).unwrap_or(-1),
+            "every migration must be applied"
+        );
         store.close().await;
     }
 
@@ -107,7 +111,10 @@ mod tests {
         assert!(path.exists());
         store.close().await;
         let again = Store::open(&path).await.unwrap();
-        assert_eq!(again.schema_version().await.unwrap(), 1);
+        assert_eq!(
+            again.schema_version().await.unwrap(),
+            i64::try_from(MIGRATIONS.iter().count()).unwrap_or(-1)
+        );
         again.close().await;
     }
 

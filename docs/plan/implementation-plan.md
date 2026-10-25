@@ -3501,6 +3501,130 @@ This extends the resource catalog in §7.31 and keeps its rule: credentials stay
 - A team owner cannot read another member's private conversation, in the API or the UI.
 - Access review exports every role, grant, and cap with its last-used date.
 
+### 7.46 Asset protection and key hierarchy
+
+Section 7.10 lists the assets. This section says how each one is protected: which key encrypts it, where that key lives, how it rotates, and what happens when a key is lost.
+
+#### 7.46.1 Principle
+
+Use a small number of keys in a strict hierarchy. A key protects one class of data, lives in one place, and has one rotation path. A long-lived key that protects many classes is a single point of failure with a wide blast radius.
+
+Rules:
+
+- The agent never holds a key that can open hub data.
+- The hub never holds a key that can open a job's environment.
+- A key is never stored next to the data it protects.
+- A plaintext key is never written to a log, a backup, a crash dump, or a support bundle.
+- A missing key fails closed. The hub refuses the operation instead of falling back to plaintext.
+- Every key has an identifier, a creation date, a purpose, and a state: `active`, `retired`, or `revoked`.
+
+#### 7.46.2 Key hierarchy
+
+```mermaid
+flowchart TD
+  RK["Root key, offline"] --> MK["Install master key"]
+  MK --> DK["Data encryption key, per class"]
+  MK --> AK["Hub approval signing key, Ed25519"]
+  MK --> SK["Hub TLS key"]
+  MK --> BK["Backup encryption key"]
+  DK --> SV["Sealed secrets in SQLite"]
+  AK --> GR["Approval grants"]
+  SK --> TLS["Tailscale Serve or built-in rustls"]
+  BK --> BAK["Encrypted backup archives"]
+```
+
+| Level | Key | Where it lives | Lifetime |
+|---|---|---|---|
+| Root | Recovery key, offline | Paper or a hardware token, in a safe, never on a machine | Years |
+| Install | Master key, 32 bytes | `master.key`, mode `0600`, or the OS keystore or TPM | Life of the install |
+| Data | Per-class data key, wrapped by the master key | A `key_versions` row, ciphertext only | Rotates on a schedule |
+| Signing | Hub Ed25519 approval key | `hub_keys`, private part sealed by the master key | Rotates with an old-key signature |
+| Transport | TLS key | Tailscale Serve owns it, or rustls reads a `0600` file | 90 days, automatic |
+| Backup | Backup key | Offline or in a hardware token, separate from the master key | Per backup set |
+
+#### 7.46.3 Asset by asset
+
+| Asset | Protection | Encrypted with | Notes |
+|---|---|---|---|
+| Provider API keys | Sealed in `provider_keys.key_encrypted` | Data key, class `provider` | Never sent to an agent or a model. Decrypted only for one outbound request, then dropped. |
+| Secret broker values | Sealed; opened only by the injector | Data key, class `secret` | The value goes into a pipe or a file descriptor. It is not in the agent process memory or in any log. |
+| Master key | File mode `0600` or the OS keystore or TPM | Not encrypted, protected by file permissions or hardware | Refuses to load when the mode is looser than `0600`. Phase 1 adds a TPM or keystore backend. |
+| Hub approval key | `hub_keys.private_key_encrypted` | Data key, class `signing` | Public part is pinned by each agent at enrolment. |
+| Machine secrets | `machine_secrets.secret_hash` | Argon2id hash, not encryption | The hub never needs the plaintext after enrolment. |
+| Owner password | `users.password_hash` | Argon2id, 19 MiB, 2 iterations, 1 lane | A stolen database does not yield a password. |
+| Session tokens | `user_sessions.token_hash` | SHA-256 of a 256-bit random token | The plaintext exists only in the cookie or the client. |
+| Audit log | Cleartext rows plus a hash chain | Not encrypted | It must be readable to be useful. Protect it with file permissions, an append-only trigger, and an off-host export. |
+| Job environment | Provided per job, not stored | Not stored | The hub builds it from a sealed template and sends it over TLS for one job. |
+| Provider traffic | TLS | Ephemeral TLS | A plaintext base URL is refused. Loopback is the only exception. |
+| Agent traffic | TLS 1.3 mutual TLS or Tailscale | Ephemeral, per connection | The agent pins the hub certificate or the hub approval key. |
+| Screenshots and media | Files on disk with a sealed metadata row | Data key, class `capture` | A sensitive capture is quarantined and encrypted before it leaves the machine. |
+| Artifacts and evidence bundles | Files named by SHA-256 | Data key, class `artifact`, when the project sets `encrypt_artifacts` | The hash in the name is also the integrity check. |
+| SQLite database | Page-level encryption is not used in v1 | None at rest | File permissions, full-disk encryption, and column-level sealing for secrets. See 7.46.5. |
+| Backups | Archive encrypted, then signed | Backup key | The manifest is signed with the hub signing key. The master key is never in a backup. |
+| Configuration files | Cleartext | None | They hold no secret. A secret reference is an identifier, not a value. |
+| Crash dumps and logs | Redaction at the source | None | The redactor runs before a write. A panic hook drops the payload. |
+
+#### 7.46.4 Where each key must not be
+
+- The master key is not in the database, not in a backup, not in a container image, and not in an environment variable of a long-lived service when a `0600` file is available.
+- A provider key is not in a job environment, a model prompt, a tool result, an agent config, or a support bundle.
+- The recovery key is not on any machine that runs Aerie.
+- A backup key is not stored with the backup.
+- A TLS key is not shared between the hub and an agent.
+
+#### 7.46.5 Database at rest
+
+Two options, chosen per install:
+
+1. **File permissions plus full-disk encryption.** Default. The database is `0600`. The volume is encrypted by the operating system: LUKS, BitLocker, or FileVault. Secrets inside are sealed separately, so a database copy alone does not yield a provider key.
+2. **SQLCipher.** Optional, for an install on a shared host. The whole database is encrypted. Cost: a slower build, a second crypto path, and a key that must be available at start.
+
+v1 implements option 1. Column-level sealing is the control that matters, because it survives a database copy. Option 2 stays a configuration flag in Phase 10.
+
+#### 7.46.6 Rotation
+
+| Key | Trigger | Procedure | Old data |
+|---|---|---|---|
+| Data key | Every 90 days, or on a suspected exposure | New key version, re-wrap the data key with the master key, seal new values with the new version | Rows keep a `key_version` column. A background job re-seals old rows, oldest first. |
+| Master key | Every 180 days, or on a suspected exposure | New master key, re-wrap every data key, keep the old master key until the re-wrap verifies | The old key is retired, not deleted, until the verification passes. |
+| Hub approval key | Every 180 days | New key, sign the rotation with the old key, publish to each enrolled agent | Grants signed by the old key stay valid until their expiry. |
+| Machine secret | Every 90 days, or on revocation | New secret, hashed on the hub, delivered over the existing TLS channel | The old hash is deleted after the agent confirms. |
+| TLS key | 90 days | Automatic through Tailscale Serve, or a renewal job with a health check | None |
+| Backup key | Per backup set | New key per set, old sets keep their key | The backup manifest names the key identifier. |
+| Recovery key | On a documented event | New key printed and stored offline, old key destroyed | Full re-key of the master key first. |
+
+A rotation writes an audit row with the key identifier, the reason, and the actor. A rotation that fails to verify stops and keeps the old key active.
+
+#### 7.46.7 Loss and recovery
+
+| Lost | Effect | Recovery |
+|---|---|---|
+| Master key | Every sealed value is unreadable | Restore from the offline recovery key, or re-enter each provider key and secret by hand. Session tokens and machine secrets must be reissued. |
+| Hub approval key | No new grants can be signed | Regenerate and re-pin on each agent through an authenticated channel. |
+| Recovery key | No key recovery | Documented as unrecoverable. The owner must re-enter credentials. |
+| Backup key | The backup set is unreadable | Keep two copies of each backup key in separate physical locations. |
+| Machine secret | One machine cannot connect | Re-enrol that machine with a new one-time token. |
+
+The installer prints the recovery key once, requires the owner to confirm it, and stores a hash so a later entry can be checked.
+
+#### 7.46.8 Threats this design addresses
+
+- **Database copy.** Column sealing keeps provider keys and secrets out of reach.
+- **Stolen backup.** The archive needs the backup key, which is not in the archive.
+- **Insider on the hub host.** File permissions and full-disk encryption are the control. The audit chain shows the access.
+- **Key in a log.** The redactor and the secret wrapper remove it before the write.
+- **Key in a crash dump.** The panic hook drops the payload; the wrapper zeroizes on drop.
+- **Key in a container image.** The installer generates the key at first start, never at build time.
+- **Key in a support bundle.** The bundle builder refuses any file that matches a key pattern.
+
+#### 7.46.9 Acceptance
+
+- A database copy without the master key yields no provider key and no secret, proven by a test that opens the copy and fails to decrypt.
+- `master.key` with a mode looser than `0600` refuses to load.
+- A rotation of the data key re-seals every row and the audit chain still verifies.
+- A backup restores on a clean host with the backup key and the manifest signature.
+- A log line, a tool result, and a support bundle hold no key material, proven by a scan over a test run.
+
 ## 8. Data model
 
 ```sql
