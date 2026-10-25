@@ -3553,13 +3553,14 @@ method is an error with a reason, never a silent fallback.
 | `env` | `AERIE_MASTER_KEY`, explicit only | Nothing extra; leaks to child processes | Done, discouraged |
 | `passkey` | The WebAuthn PRF extension on a platform authenticator | A stolen data directory, a stolen laptop with an unlocked disk, a copied backup | Done |
 | `recovery` | The offline recovery string, through Argon2id | Loss of the key file | Done |
-| `tpm` | A TPM 2.0 sealed blob bound to a PCR policy | Disk theft on the same machine | Not built: needs the TSS 2.0 libraries |
+| `tpm` | A TPM 2.0 sealed blob | Disk theft on the same machine | Done. Built and tested in `devcontainer/tpm` against a software TPM |
 | `keystore` | The operating system secret store | Disk theft on the same machine | Not built: needs a Secret Service or Keychain provider |
 
 Rules:
 
 - The unlock method is a startup choice, not a per-request one. A hub either has the master key or refuses to serve.
 - A method that is not available stops the start with the reason and a suggested fix. The doctor prints the same text.
+- The TPM method is built with `--features tpm` inside `devcontainer/tpm`. The container supplies the TSS 2.0 libraries and a software TPM, so no developer host needs either.
 - Two methods may be enrolled at once. The passkey and the recovery key can both open the same master key, which is the point: one for daily use, one for a disaster.
 - An envelope records the method, the key derivation, the salt, the wrapped master key, and a verifier. The verifier gives a wrong secret a clear message instead of a generic decrypt failure.
 - A key envelope is never deleted. Revocation is the only way to stop its use.

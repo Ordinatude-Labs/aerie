@@ -24,6 +24,8 @@ pub mod passkey;
 pub mod pool;
 pub mod recovery;
 pub mod secret_store;
+#[cfg(feature = "tpm")]
+pub mod tpm;
 
 pub use audit::{AuditVerification, append_audit, verify_chain};
 pub use bootstrap::{Bootstrap, bootstrap_owner, current_owner};

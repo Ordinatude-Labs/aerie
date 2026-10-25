@@ -26,6 +26,20 @@ Use the imperative mood. Describe the change, not the activity. Add the co-autho
 
 The exact commands land with Phase 0. The intended set is: `cargo fmt --check`, `cargo clippy --all-targets --all-features`, `cargo test`, `cargo deny check`, `cargo audit`, `pnpm lint`, `pnpm test`.
 
+## Checks that need extra libraries
+
+The TPM backend needs the TSS 2.0 libraries and a TPM. Neither belongs on a
+developer host, so both come from a container:
+
+```bash
+scripts/tpm-dev.sh build
+scripts/tpm-dev.sh test
+scripts/tpm-dev.sh cargo clippy -p aerie-store --features tpm --all-targets
+```
+
+The default build does not include the TPM backend. See
+[devcontainer/tpm/README.md](devcontainer/tpm/README.md).
+
 ## License
 
 By contributing, you agree that your contribution is licensed under Apache-2.0.

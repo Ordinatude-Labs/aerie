@@ -28,9 +28,10 @@ jobs:
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        # The `tpm` feature needs the TSS 2.0 libraries; it has its own job.
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
-        run: cargo test --workspace --all-features
+        run: cargo test --workspace
       - name: Install supply-chain tools
         uses: taiki-e/install-action@v2
         with:

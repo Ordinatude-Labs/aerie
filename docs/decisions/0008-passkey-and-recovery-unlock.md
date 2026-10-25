@@ -64,8 +64,29 @@ Supporting rules:
   one for a disaster.
 - A passkey enrolment is not yet bound to a platform-authenticator policy.
   Phase 2 adds the attestation and policy check.
-- The TPM and keystore backends stay unbuilt. The interface, the envelope
-  format, and the fail-closed rule are in place for them.
+- The TPM backend was first left unbuilt, because the host had no TSS 2.0
+  libraries. It is now built and tested inside `devcontainer/tpm`, which carries
+  the libraries and a software TPM. The host stays clean and CI can run the same
+  image. The keystore backend stays unbuilt.
+
+## Update: the TPM backend in a container
+
+The reason the TPM backend was deferred was a missing build dependency, not a
+design problem. A container removes that reason:
+
+- `devcontainer/tpm/Dockerfile` installs `libtss2-dev`, `pkg-config`, `swtpm`,
+  and `tpm2-tools` on the Rust image.
+- The entrypoint starts a software TPM and waits for it.
+- The source is bind-mounted, and the container runs as the host user, so no
+  file under `target/` becomes root-owned.
+- `scripts/tpm-dev.sh` wraps build, test, and any other command.
+- `.github/workflows/tpm.yml` runs the clippy step and the test step in the same
+  image, and only when a TPM path changes.
+
+Verified in the container: seal and unseal round trip, the blob holds no
+plaintext key, a tampered private part is refused, a tampered public part is
+refused, and an end-to-end `key tpm-enrol` then `key tpm-unlock` restores a
+byte-identical master key after `master.key` is deleted.
 
 ## Alternatives considered
 

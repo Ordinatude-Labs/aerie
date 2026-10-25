@@ -75,6 +75,18 @@ pub enum KeyAction {
         #[arg(long)]
         json: PathBuf,
     },
+    /// Seal the master key to this machine's TPM.
+    TpmEnrol {
+        /// A label for the UI.
+        #[arg(long, default_value = "this machine")]
+        label: String,
+    },
+    /// Restore the master key from this machine's TPM.
+    TpmUnlock {
+        /// Replace an existing master key file.
+        #[arg(long)]
+        replace: bool,
+    },
     /// Unlock the master key with a passkey assertion.
     PasskeyUnlock {
         /// A JSON file that holds the assertion.
@@ -223,20 +235,8 @@ async fn run_key(data_dir: &std::path::Path, action: KeyAction, store: &Store) -
                     .map_err(|e| AerieError::Invalid(format!("read recovery key: {e}")))?;
                 let text = text.trim().to_owned();
                 let master = aerie_store::recovery::recover_master(store.pool(), &text).await?;
+                write_master_key(data_dir, &master, replace)?;
                 let path = data_dir.join("master.key");
-                if path.exists() && !replace {
-                    return Err(AerieError::Config(format!(
-                        "{} already exists; pass --replace only when the file is lost",
-                        path.display()
-                    )));
-                }
-                let key = MasterKey::from_slice(master.as_slice())?;
-                if replace {
-                    let backup = data_dir.join("master.key.replaced");
-                    std::fs::rename(&path, &backup)
-                        .map_err(|e| AerieError::Storage(format!("move old key: {e}")))?;
-                }
-                key.write_new(&path)?;
                 let chain =
                     aerie_store::bundles::applied_policy_bundle(store.pool(), "default").await;
                 append_audit(
@@ -257,6 +257,8 @@ async fn run_key(data_dir: &std::path::Path, action: KeyAction, store: &Store) -
                 println!("{challenge}");
                 Ok(())
             }
+            KeyAction::TpmEnrol { label } => tpm_enrol(data_dir, store.pool(), &label).await,
+            KeyAction::TpmUnlock { replace } => tpm_unlock(data_dir, store.pool(), replace).await,
             KeyAction::PasskeyEnrol { json } => passkey_enrol(data_dir, store.pool(), &json).await,
             KeyAction::PasskeyUnlock { json, challenge } => {
                 passkey_unlock(data_dir, store.pool(), &json, &challenge).await
@@ -304,6 +306,79 @@ async fn enroll_master_key(
         "master key created and recovery key enrolled; the recovery key is printed on standard output only"
     );
     Ok(())
+}
+
+#[cfg(feature = "tpm")]
+async fn tpm_enrol(data_dir: &std::path::Path, pool: &sqlx::SqlitePool, label: &str) -> Result<()> {
+    let master = MasterKey::load_or_create(&data_dir.join("master.key"))?;
+    let id = aerie_store::tpm::enrol_tpm(pool, master.expose(), label).await?;
+    append_audit(
+        pool,
+        None,
+        None,
+        "key.tpm_enrolled",
+        &json!({"envelope_id": id, "label": label}),
+    )
+    .await?;
+    tracing::info!(envelope_id = id, "master key sealed to the TPM");
+    Ok(())
+}
+
+#[cfg(feature = "tpm")]
+async fn tpm_unlock(
+    data_dir: &std::path::Path,
+    pool: &sqlx::SqlitePool,
+    replace: bool,
+) -> Result<()> {
+    let master = aerie_store::tpm::unlock_tpm(pool).await?;
+    write_master_key(data_dir, &master, replace)?;
+    append_audit(pool, None, None, "key.tpm_unlock", &json!({})).await?;
+    tracing::info!("master key unsealed from the TPM");
+    Ok(())
+}
+
+#[cfg(not(feature = "tpm"))]
+async fn tpm_unlock(
+    _data_dir: &std::path::Path,
+    _pool: &sqlx::SqlitePool,
+    _replace: bool,
+) -> Result<()> {
+    Err(AerieError::Config(
+        "this build has no TPM backend; build with --features tpm inside devcontainer/tpm"
+            .to_owned(),
+    ))
+}
+
+/// Writes the master key to the data directory.
+///
+/// The file is created with mode `0600`. An existing file is kept unless
+/// `replace` is set, and then it is moved aside first.
+fn write_master_key(data_dir: &std::path::Path, master: &[u8; 32], replace: bool) -> Result<()> {
+    let path = data_dir.join("master.key");
+    if path.exists() {
+        if !replace {
+            return Err(AerieError::Config(format!(
+                "{} already exists; pass --replace only when the file is lost",
+                path.display()
+            )));
+        }
+        let backup = data_dir.join("master.key.replaced");
+        std::fs::rename(&path, &backup)
+            .map_err(|e| AerieError::Storage(format!("move old key: {e}")))?;
+    }
+    MasterKey::from_slice(master.as_slice())?.write_new(&path)
+}
+
+#[cfg(not(feature = "tpm"))]
+async fn tpm_enrol(
+    _data_dir: &std::path::Path,
+    _pool: &sqlx::SqlitePool,
+    _label: &str,
+) -> Result<()> {
+    Err(AerieError::Config(
+        "this build has no TPM backend; build with --features tpm inside devcontainer/tpm"
+            .to_owned(),
+    ))
 }
 
 async fn key_status(data_dir: &std::path::Path, pool: &sqlx::SqlitePool) -> Result<()> {

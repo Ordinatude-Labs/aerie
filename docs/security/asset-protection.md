@@ -48,7 +48,7 @@ error with a reason, never a fallback.
 | `env` | `AERIE_MASTER_KEY` | Done, discouraged |
 | `passkey` | The WebAuthn PRF extension | Done |
 | `recovery` | The offline recovery string, Argon2id | Done |
-| `tpm` | A TPM 2.0 sealed blob | Not built: needs the TSS 2.0 libraries |
+| `tpm` | A TPM 2.0 sealed blob | Done, built in `devcontainer/tpm` |
 | `keystore` | The operating system secret store | Not built: needs a Secret Service or Keychain provider |
 
 Select the method with `AERIE_KEY_METHOD`. The default is `file`.
@@ -104,6 +104,38 @@ aerie-hub key passkey-unlock --json assertion.json --challenge <hex>
 
 The relying party identifier comes from `AERIE_RP_ID`, and defaults to
 `localhost`.
+
+## TPM unlock
+
+The master key is sealed to the TPM as a sealed data object, as a child of a
+primary storage key. The primary key comes from a fixed template under the owner
+hierarchy, so it is the same on every start and nothing but the sealed blob has
+to be stored.
+
+The sealed blob lives in `key_envelopes` as `private|public`, both in hex. The
+plaintext key never touches the disk.
+
+Build and test need the TSS 2.0 libraries and a TPM:
+
+```bash
+scripts/tpm-dev.sh build
+scripts/tpm-dev.sh test
+```
+
+```bash
+# Seal the master key to this machine's TPM.
+aerie-hub --data-dir /var/lib/aerie key tpm-enrol --label "workstation"
+
+# Restore the master key from the TPM after the file is lost.
+aerie-hub --data-dir /var/lib/aerie key tpm-unlock
+```
+
+`TSS2_TCTI` selects the TPM. The default is `device:/dev/tpmrm0`. The container
+sets `swtpm:host=127.0.0.1,port=2321` and starts a software TPM.
+
+A TPM test run is serialized on purpose: a TPM has a small number of transient
+object and session slots, and a parallel run exhausts them with
+`TPM_RC_OBJECT_MEMORY`.
 
 ## Recovery key
 
@@ -174,7 +206,10 @@ A rotation adds a new key version, seals new rows with it, and leaves old rows r
 
 - `secret_store::tests::another_key_cannot_open`
 - `secret_store::tests::tampering_is_detected`
-- `master_key::tests::tpm_and_keystore_report_what_is_missing`
+- `master_key::tests::keystore_reports_what_is_missing`
+- `tpm::tests::a_sealed_key_unseals_to_the_same_bytes` (container)
+- `tpm::tests::the_blob_does_not_hold_the_key_in_clear` (container)
+- `tpm::tests::enrol_then_unlock_through_the_database` (container)
 - `passkey::tests::a_valid_assertion_verifies`
 - `passkey::tests::a_replayed_counter_is_refused`
 - `passkey::tests::enrol_then_unlock_end_to_end`
@@ -188,9 +223,10 @@ A rotation adds a new key version, seals new rows with it, and leaves old rows r
 
 ## Gaps
 
-- The TPM backend needs the TSS 2.0 development libraries, which are not
-  available in the current build environment. `AERIE_KEY_METHOD=tpm` stops with
-  the reason and a fix.
+- The TPM backend is built only with `--features tpm`. A default build reports
+  the reason and refuses `AERIE_KEY_METHOD=tpm`.
+- A PCR policy is not bound yet. The sealed blob opens on the same TPM from any
+  boot state. A PCR policy is the next step for disk-theft resistance.
 - The OS keystore backend needs a Secret Service or Keychain provider. The same
   rule applies.
 - The WebAuthn browser flow is a Phase 3 item. The hub side is done and tested.

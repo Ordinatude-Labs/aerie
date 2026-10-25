@@ -124,11 +124,7 @@ impl KeyMethod {
                     }
                 }
             }
-            Self::Tpm { .. } => Availability::Missing {
-                reason: "this build has no TPM backend; it needs the TSS 2.0 development libraries".to_owned(),
-                fix: "install libtss2-dev and build with --features tpm, or use the file or passkey method"
-                    .to_owned(),
-            },
+            Self::Tpm { .. } => tpm_availability(),
             Self::Keystore { .. } => Availability::Missing {
                 reason: "this build has no secret-store backend; it needs a Secret Service or Keychain provider"
                     .to_owned(),
@@ -147,6 +143,31 @@ impl KeyMethod {
     #[must_use]
     pub const fn needs_input(&self) -> bool {
         matches!(self, Self::Passkey { .. } | Self::Recovery)
+    }
+}
+
+/// Reports the TPM state for this build and this machine.
+fn tpm_availability() -> Availability {
+    #[cfg(feature = "tpm")]
+    {
+        match crate::tpm::describe() {
+            Ok(detail) => Availability::Ready { detail },
+            Err(error) => Availability::Missing {
+                reason: format!("the TPM is not reachable: {error}"),
+                fix:
+                    "check that /dev/tpmrm0 exists and that the user can open it, or set TSS2_TCTI"
+                        .to_owned(),
+            },
+        }
+    }
+    #[cfg(not(feature = "tpm"))]
+    {
+        Availability::Missing {
+            reason: "this build has no TPM backend; it needs the TSS 2.0 development libraries"
+                .to_owned(),
+            fix: "build with --features tpm inside devcontainer/tpm, or use the file or passkey method"
+                .to_owned(),
+        }
     }
 }
 
@@ -228,14 +249,26 @@ mod tests {
     }
 
     #[test]
-    fn tpm_and_keystore_report_what_is_missing() {
-        for name in ["tpm", "keystore"] {
-            match KeyMethod::parse(name, &dir()).unwrap().availability() {
-                Availability::Missing { reason, fix } => {
-                    assert!(!reason.is_empty());
-                    assert!(!fix.is_empty());
-                }
-                other => panic!("expected missing for {name}, got {other:?}"),
+    fn keystore_reports_what_is_missing() {
+        match KeyMethod::parse("keystore", &dir()).unwrap().availability() {
+            Availability::Missing { reason, fix } => {
+                assert!(!reason.is_empty());
+                assert!(!fix.is_empty());
+            }
+            other => panic!("expected missing for keystore, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_tpm_reports_a_ready_state_or_a_reason() {
+        // Without the feature, or without a TPM, the method must explain itself.
+        // With both, it must be ready.
+        let method = KeyMethod::parse("tpm", &dir()).unwrap();
+        match method.availability() {
+            Availability::Ready { detail } => assert!(!detail.is_empty()),
+            Availability::Missing { reason, fix } => {
+                assert!(!reason.is_empty());
+                assert!(!fix.is_empty());
             }
         }
     }

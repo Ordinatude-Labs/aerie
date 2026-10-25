@@ -1,0 +1,62 @@
+name: TPM backend
+
+# The TPM backend needs the TSS 2.0 development libraries and a TPM. Both come
+# from devcontainer/tpm, so the runner stays clean.
+#
+# This job runs only when a file that affects the TPM path changes, because a
+# container build costs several minutes.
+
+on:
+  pull_request:
+    paths:
+      - "crates/store/src/tpm/**"
+      - "crates/store/src/master_key.rs"
+      - "crates/store/Cargo.toml"
+      - "devcontainer/tpm/**"
+      - "scripts/tpm-dev.sh"
+      - ".github/workflows/tpm.yml"
+  push:
+    branches: [main]
+    paths:
+      - "crates/store/src/tpm/**"
+      - "crates/store/src/master_key.rs"
+      - "crates/store/Cargo.toml"
+      - "devcontainer/tpm/**"
+      - "scripts/tpm-dev.sh"
+      - ".github/workflows/tpm.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tpm-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  tpm:
+    name: TPM with a software TPM
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the TPM image
+        run: docker build -t aerie-tpm-dev -f devcontainer/tpm/Dockerfile .
+      - name: Clippy with the tpm feature
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" \
+            --volume "$PWD:/src/aerie" \
+            --volume "$HOME/.cargo:/cargo" \
+            --env CARGO_HOME=/cargo --env HOME=/tmp/home \
+            --workdir /src/aerie \
+            aerie-tpm-dev cargo clippy -p aerie-store --features tpm --all-targets -- -D warnings
+      - name: Test against the software TPM
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" \
+            --volume "$PWD:/src/aerie" \
+            --volume "$HOME/.cargo:/cargo" \
+            --env CARGO_HOME=/cargo --env HOME=/tmp/home \
+            --workdir /src/aerie \
+            aerie-tpm-dev cargo test -p aerie-store --features tpm

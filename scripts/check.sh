@@ -17,10 +17,16 @@ else
 fi
 
 echo "== clippy =="
-cargo clippy --workspace --all-targets --all-features -- -D warnings
+# --all-features is not used: the `tpm` feature needs the TSS 2.0 libraries and
+# a TPM. It has its own job in .github/workflows/tpm.yml and runs in
+# devcontainer/tpm.
+cargo clippy --workspace --all-targets -- -D warnings
 
 echo "== test =="
-cargo test --workspace --all-features
+# --all-features is not used: the `tpm` feature needs the TSS 2.0 libraries and
+# a TPM. It has its own job in .github/workflows/tpm.yml and runs in
+# devcontainer/tpm.
+cargo test --workspace
 
 echo "== deny =="
 if command -v cargo-deny >/dev/null 2>&1; then

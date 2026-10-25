@@ -53,7 +53,8 @@ Status: draft. Last update 2026-10-25.
 | SQLite migrations, audit chain, sealed store | done | `crates/store/migrations`, `audit.rs`, `secret_store.rs` |
 | Envelope encryption with per-class data keys | done | `crates/store/src/keys.rs`, migration `0002` |
 | Unlock methods: file, env, passkey, recovery | done | `crates/store/src/master_key.rs`, `passkey.rs`, `recovery.rs` |
-| TPM and OS keystore unlock | blocked | needs TSS 2.0 and a Secret Service provider; the method stops with the reason |
+| TPM unlock | done | `crates/store/src/tpm.rs`, built and tested in `devcontainer/tpm` against a software TPM |
+| OS keystore unlock | blocked | needs a Secret Service or Keychain provider; the method stops with the reason |
 | Offline recovery key | done | printed once at `store init`, `key recover` restores the same key |
 | Test fixtures | partial | mock provider, mock agent, approval fixtures, malicious samples, test PKI script |
 | Supply-chain baseline | partial | lockfiles, `deny.toml`, `audit.toml`, CI. SBOM is Phase 10. |

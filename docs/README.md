@@ -118,6 +118,12 @@ This folder is the design source of record. A code change that alters behaviour 
 | [backlog.md](appendix/backlog.md) | Candidates that are not yet committed. |
 | [v2-multi-user.md](appendix/v2-multi-user.md) | Deferred multi-user items. |
 
+## Build and test containers
+
+| Document | Purpose |
+|---|---|
+| [devcontainer/tpm/README.md](../devcontainer/tpm/README.md) | TSS 2.0 libraries and a software TPM, for the TPM backend |
+
 ## Conventions
 
 - Every document starts with `Status:`.
