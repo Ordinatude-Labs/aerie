@@ -31,6 +31,7 @@ The data directory defaults to `./data` and can be set with `--data-dir` or
 | `machine rotate <id>` | Rotates a machine secret and prints the new one. |
 | `machine prune --older-than <secs>` | Revokes machines that enrolled and never connected. |
 | `serve --bind <addr> [--allow-remote]` | Serves agent connections. The default is loopback. |
+| `run --machine <id> -- <argv>` | Queues a job, waits, prints the output, and exits with the status. |
 
 Standard output holds data only: a token, a secret, or a challenge. The log
 goes to standard error, so a caller can pipe the data into another command.
@@ -59,9 +60,23 @@ answer, so a caller cannot learn which case applies.
 
 Every machine change writes an audit row.
 
+## The job queue
+
+`aerie-hub run` writes a `queued` row and polls it. The listener asks the store
+for the oldest queued job for each connected machine on a 200 ms tick, sends
+`job.start`, and stores the output and the exit that come back.
+
+The queue is the database, so the command and the listener must share one store.
+That holds for a single-owner install on one host. A remote command line needs
+an authenticated control channel, which is a later phase.
+
+An approval class is refused before the job is queued. The agent refuses it too,
+as a second check.
+
 ## Open items
 
-- The outbound WebSocket listener and the session state.
+- A remote control channel, so a command line does not need the store.
+- Cancellation.
 - The orchestrator loop.
 - The OpenAI-compatible API.
 - The UI server.

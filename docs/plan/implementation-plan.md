@@ -3861,6 +3861,10 @@ when a build, a test, or a review teaches something the plan did not say.
 | A reclaim rotates the secret, so the old one dies | `enrolment::tests::a_retry_reclaims_the_row_and_rotates_the_secret` |
 | A machine starts `pending` and becomes `active` on its first real session | `enrolment::tests::a_new_machine_is_pending_until_it_connects` |
 | An abandoned machine can be pruned | `enrolment::tests::pruning_revokes_only_a_machine_that_never_connected` |
+| A queued job reaches the agent over the session | `transport::integration::a_queued_job_is_dispatched_to_the_agent` |
+| Output and the exit code come back and are recorded | `transport::integration::an_output_chunk_and_an_exit_are_recorded` |
+| The queue is oldest first and belongs to one machine | `jobs::tests::the_queue_is_oldest_first_and_per_machine` |
+| `uname -a` runs on an enrolled machine end to end | Manual run: hub `serve`, agent `connect`, `aerie-hub run`, output in one second |
 
 #### 7.49.2 Corrections to this plan
 
@@ -3882,6 +3886,10 @@ when a build, a test, or a review teaches something the plan did not say.
 | An enrolment is reclaimed by a retry, keyed on an attempt identifier that the agent keeps in its data directory. | The hub must commit the machine row before the agent can read the secret, so a client failure leaves a row. Deriving the attempt from the host name failed the first time: the agent read `HOSTNAME` and the test client read the kernel name, so the two did not match. A value the agent stores is stable, survives a rename, and is reproducible on a retry. | 7.2, 7.49.6, ADR 0011 |
 | A machine starts `pending` and becomes `active` after its first real session. | Without the split, an enrolment connection looked like a live machine, and a reclaim could take a row that was in use. The enrolment connection also no longer updates `last_seen`. | 7.2, ADR 0011 |
 | An abandoned enrolment can be pruned. | A token is spent at enrolment, so a client that never returns leaves a row that the fleet view would show forever. | 7.2 |
+
+| The hub refuses an approval class before it queues the job. | The agent refuses it too, but a queued job that the agent will refuse shows up as a failed run. Fail fast keeps the transcript honest, and the agent still repeats the check. | 7.2, 7.3 |
+| A dispatch that finds the job already running is not an error. | The first version ended the session on `NotFound` from `mark_running`, so any second writer dropped the connection. A session must survive a store race. | 7.1 |
+| The job queue is the database, not a second channel. | One owner, one store, one write path. The command and the listener share the file. A job also survives a hub restart, which the manual run proved when a queued job completed after the hub was restarted. | 7.3, 7.49.7 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -3947,6 +3955,35 @@ agree on has to be stored, not inferred.
 `machine prune --older-than <secs>` revokes what is left: a machine that
 enrolled and never connected. `machine list` shows the status, so an operator
 sees a `pending` row before it becomes a puzzle.
+
+#### 7.49.7 A job crosses the session
+
+The Phase 1 acceptance criterion is met: `aerie-hub run --machine <id> -- uname
+-a` prints the output from an enrolled machine.
+
+The path is:
+
+1. `aerie-hub run` classifies the vector with the same policy bundle, refuses an
+   approval class, and writes a `queued` row.
+2. The listener, on a 200 ms tick, asks the store for the oldest queued job for
+   that machine and sends `job.start`.
+3. The agent splits the socket, spawns the job in its own task, and streams
+   `job.started`, `job.output`, and `job.exit`. A long job does not stop the
+   heartbeat.
+4. The listener stores each chunk through the same hybrid path that a local run
+   uses and records the exit.
+5. The command polls the row, prints the tail, and exits with the job status.
+
+Three things this shape gives away, all recorded:
+
+- The command and the listener must share one store. That is true for a
+  single-owner install and false for a remote command line. A later phase needs
+  an authenticated control channel for a remote client.
+- A cancel is not implemented. The agent logs `job.cancel` and does nothing, so a
+  long job runs to its timeout.
+- Output ordering across the two streams is by the agent's counter, and the hub
+  does not check for a gap yet. The protocol carries the counter for that
+  purpose.
 
 ## 8. Data model
 

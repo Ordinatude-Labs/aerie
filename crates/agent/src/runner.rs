@@ -78,6 +78,31 @@ pub fn authorise(
     }
 }
 
+/// One event that the runner reports as it happens.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RunnerEvent {
+    /// The process started.
+    Started {
+        /// The leader process identifier.
+        pid: u32,
+    },
+    /// One output chunk, in order.
+    Chunk {
+        /// The sequence number for the whole job.
+        seq: u64,
+        /// The stream.
+        stream: Stream,
+        /// The bytes as they arrived.
+        data: Vec<u8>,
+    },
+}
+
+/// A sink for the events of a running job.
+///
+/// The hub needs the chunks as they arrive. The local store needs them too, so
+/// the runner always records and only reports when a sink is present.
+pub type EventSink = tokio::sync::mpsc::UnboundedSender<RunnerEvent>;
+
 /// The facts a caller supplies for one job.
 pub struct JobSpec<'a> {
     /// The enrolled machine identifier.
@@ -88,6 +113,10 @@ pub struct JobSpec<'a> {
     pub argv: &'a [String],
     /// The wall-clock limit.
     pub timeout: Duration,
+    /// The job identifier. The hub assigns one; a local run gets a new one.
+    pub job_id: Option<&'a str>,
+    /// Where the events go, when a caller is watching.
+    pub sink: Option<&'a EventSink>,
 }
 
 /// Runs a job and records it.
@@ -107,7 +136,9 @@ pub async fn run(
         spill_root,
         argv,
         timeout,
-    } = *spec;
+        job_id,
+        sink,
+    } = spec;
     let (decision, risk) = authorise(bundle, capabilities, argv)?;
     if !decision.is_allowed() {
         tracing::warn!(reason = decision.reason(), "job refused by policy");
@@ -116,7 +147,9 @@ pub async fn run(
 
     jobs::ensure_local_machine(store.pool(), machine_id).await?;
 
-    let job_id = uuid::Uuid::new_v4().to_string();
+    let job_id = job_id
+        .map(str::to_owned)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let cwd = config
         .allowed_roots
         .first()
@@ -168,12 +201,17 @@ pub async fn run(
         .spawn()
         .map_err(|e| AerieError::Storage(format!("spawn {}: {e}", argv[0])))?;
 
-    let mut chunks = 0u64;
+    let chunks = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    if let Some(sink) = sink
+        && let Some(pid) = child.id()
+    {
+        let _ = sink.send(RunnerEvent::Started { pid });
+    }
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let timed_out = match tokio::time::timeout(
-        timeout,
-        pump(store, spill_root, &job_id, stdout, stderr, &mut chunks),
+        *timeout,
+        pump(store, spill_root, &job_id, stdout, stderr, &chunks, *sink),
     )
     .await
     {
@@ -209,7 +247,7 @@ pub async fn run(
         exit_code: status.code(),
         signal,
         timed_out,
-        chunks,
+        chunks: chunks.load(std::sync::atomic::Ordering::Relaxed),
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
     })
 }
@@ -220,7 +258,8 @@ async fn pump(
     job_id: &str,
     stdout: Option<tokio::process::ChildStdout>,
     stderr: Option<tokio::process::ChildStderr>,
-    chunks: &mut u64,
+    chunks: &std::sync::Arc<std::sync::atomic::AtomicU64>,
+    sink: Option<&EventSink>,
 ) -> Result<()> {
     let mut tasks = Vec::new();
     if let Some(stdout) = stdout {
@@ -230,6 +269,8 @@ async fn pump(
             job_id.to_owned(),
             Stream::Stdout,
             Box::new(stdout),
+            std::sync::Arc::clone(chunks),
+            sink.cloned(),
         )));
     }
     if let Some(stderr) = stderr {
@@ -239,13 +280,13 @@ async fn pump(
             job_id.to_owned(),
             Stream::Stderr,
             Box::new(stderr),
+            std::sync::Arc::clone(chunks),
+            sink.cloned(),
         )));
     }
     for task in tasks {
-        let count = task
-            .await
+        task.await
             .map_err(|e| AerieError::Internal(format!("output task: {e}")))??;
-        *chunks += count;
     }
     Ok(())
 }
@@ -256,8 +297,12 @@ async fn read_stream(
     job_id: String,
     stream: Stream,
     mut reader: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
-) -> Result<u64> {
+    chunks: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    sink: Option<EventSink>,
+) -> Result<()> {
     let mut buffer = vec![0u8; 32 * 1024];
+    // The sequence number is per job, shared by both streams, so the hub can
+    // detect a gap on one counter.
     let mut seq = 0i64;
     loop {
         let read = reader
@@ -276,9 +321,16 @@ async fn read_stream(
             &buffer[..read],
         )
         .await?;
+        if let Some(sink) = &sink {
+            let _ = sink.send(RunnerEvent::Chunk {
+                seq: chunks.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                stream,
+                data: buffer[..read].to_vec(),
+            });
+        }
         seq += 1;
     }
-    Ok(u64::try_from(seq).unwrap_or(0))
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -397,6 +449,8 @@ mod tests {
                 spill_root: dir.path(),
                 argv: &argv(&["sh", "-c", "echo hello"]),
                 timeout: Duration::from_secs(10),
+                job_id: None,
+                sink: None,
             },
         )
         .await;
@@ -424,6 +478,8 @@ mod tests {
                 spill_root: dir.path(),
                 argv: &argv(&["cat", &path]),
                 timeout: Duration::from_secs(10),
+                job_id: None,
+                sink: None,
             },
         )
         .await
@@ -460,6 +516,8 @@ mod tests {
                 spill_root: dir.path(),
                 argv: &argv(&["tail", "-f", &path]),
                 timeout: Duration::from_millis(300),
+                job_id: None,
+                sink: None,
             },
         )
         .await
@@ -483,6 +541,8 @@ mod tests {
                 spill_root: dir.path(),
                 argv: &argv(&["rm", "-rf", "/var/tmp/x"]),
                 timeout: Duration::from_secs(5),
+                job_id: None,
+                sink: None,
             },
         )
         .await;

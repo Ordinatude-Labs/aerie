@@ -15,7 +15,9 @@ use aerie_core::{AerieError, MachineId, Result};
 use aerie_policy::CapabilitySet;
 use aerie_protocol::Envelope;
 use aerie_protocol::enrolment::EnrolmentReceipt;
-use aerie_protocol::messages::{Heartbeat, Hello, Payload, Rejected, Welcome};
+use aerie_protocol::messages::{
+    Heartbeat, Hello, JobExit, JobOutput, JobStart, JobStarted, Payload, Rejected, Welcome,
+};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio_tungstenite::tungstenite::Message;
@@ -23,6 +25,11 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 
 use crate::config::AgentConfig;
+use crate::runner::{self, JobSpec, RunnerEvent};
+
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+type ReadHalf = futures_util::stream::SplitStream<Socket>;
 
 /// The file that holds the machine identifier and its secret.
 pub const IDENTITY_FILE: &str = "machine.json";
@@ -172,9 +179,6 @@ fn check_private(path: &Path) -> Result<()> {
     Ok(())
 }
 
-type Socket =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
-
 async fn dial(hub_url: &str, credential: &str) -> Result<Socket> {
     let mut request = hub_url
         .into_client_request()
@@ -239,7 +243,7 @@ async fn next_text(socket: &mut Socket) -> Result<String> {
     }
 }
 
-async fn next_envelope(socket: &mut Socket) -> Result<Envelope> {
+async fn next_envelope(socket: &mut ReadHalf) -> Result<Envelope> {
     loop {
         let Some(frame) = socket.next().await else {
             return Err(AerieError::Protocol(
@@ -295,7 +299,8 @@ pub async fn enrol(
         }
         Err(_) => EnrolmentReceipt::from_frame(&first)?,
     };
-    let _ = next_envelope(&mut socket).await?;
+    let mut incoming = socket.split().1;
+    let _ = next_envelope(&mut incoming).await?;
 
     let identity = Identity {
         machine_id: receipt.machine_id,
@@ -320,24 +325,132 @@ pub enum Disconnect {
     Refused,
 }
 
+/// Maps a store stream to the protocol stream.
+const fn wire_stream(stream: aerie_store::jobs::Stream) -> aerie_protocol::messages::Stream {
+    match stream {
+        aerie_store::jobs::Stream::Stdout => aerie_protocol::messages::Stream::Stdout,
+        aerie_store::jobs::Stream::Stderr => aerie_protocol::messages::Stream::Stderr,
+    }
+}
+
+/// Runs one job and reports it to the hub as it goes.
+async fn run_remote_job(
+    config: AgentConfig,
+    store: aerie_store::Store,
+    data_dir: std::path::PathBuf,
+    bundle: aerie_policy::PolicyBundle,
+    start: JobStart,
+    sink: tokio::sync::mpsc::UnboundedSender<String>,
+) {
+    let job_id = start.job_id.to_string();
+    let timeout = Duration::from_secs(u64::from(start.timeout_secs.max(1)));
+    let spill_root = data_dir.join("job-output");
+    let capabilities = CapabilitySet::baseline();
+    let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let events_ref = events.clone();
+    let forward_job_id = job_id.clone();
+    let forward_sink = sink.clone();
+    let forward = tokio::spawn(async move {
+        let job_id = forward_job_id;
+        let sink = forward_sink;
+        while let Some(event) = received.recv().await {
+            let envelope = match event {
+                RunnerEvent::Started { pid } => Envelope::new(Payload::JobStarted(JobStarted {
+                    job_id: aerie_core::JobId::parse(&job_id)
+                        .unwrap_or_else(|_| aerie_core::JobId::new()),
+                    pid,
+                    started_at: aerie_core::now_unix(),
+                })),
+                RunnerEvent::Chunk { seq, stream, data } => {
+                    Envelope::new(Payload::JobOutput(JobOutput {
+                        job_id: aerie_core::JobId::parse(&job_id)
+                            .unwrap_or_else(|_| aerie_core::JobId::new()),
+                        seq,
+                        stream: wire_stream(stream),
+                        data_hex: aerie_core::hash::hex_encode(&data),
+                        redacted: false,
+                    }))
+                }
+            };
+            if let Ok(bytes) = envelope.to_bytes() {
+                let _ = sink.send(String::from_utf8_lossy(&bytes).into_owned());
+            }
+        }
+    });
+
+    let outcome = runner::run(
+        &config,
+        &bundle,
+        &capabilities,
+        &store,
+        &JobSpec {
+            machine_id: &config.machine_id.clone().unwrap_or_default(),
+            spill_root: &spill_root,
+            argv: &start.argv,
+            timeout,
+            job_id: Some(&job_id),
+            sink: Some(&events_ref),
+        },
+    )
+    .await;
+    drop(events_ref);
+    drop(events);
+    let _ = forward.await;
+
+    let exit = match outcome {
+        Ok(outcome) => JobExit {
+            job_id: aerie_core::JobId::parse(&job_id).unwrap_or_else(|_| aerie_core::JobId::new()),
+            exit_code: outcome.exit_code,
+            signal: outcome.signal,
+            duration_ms: outcome.duration_ms,
+            truncated: false,
+        },
+        Err(error) => {
+            tracing::warn!(job_id = %job_id, error = %error, "job refused or failed");
+            JobExit {
+                job_id: aerie_core::JobId::parse(&job_id)
+                    .unwrap_or_else(|_| aerie_core::JobId::new()),
+                exit_code: None,
+                signal: None,
+                duration_ms: 0,
+                truncated: false,
+            }
+        }
+    };
+    if let Ok(bytes) = Envelope::new(Payload::JobExit(exit)).to_bytes() {
+        let _ = sink.send(String::from_utf8_lossy(&bytes).into_owned());
+    }
+}
+
 /// Runs one session: hello, welcome, then heartbeat until the hub closes.
+///
+/// A job runs in its own task, so a long job does not stop the heartbeat and a
+/// second job can start while the first runs. Every frame goes through one
+/// sink behind a mutex, because a WebSocket sink cannot be written from two
+/// places at once.
 ///
 /// # Errors
 ///
 /// Returns [`AerieError::PolicyDenied`] when the hub refuses the machine, and a
 /// protocol error when the connection breaks.
-pub async fn session(config: &AgentConfig, identity: &Identity) -> Result<Disconnect> {
+pub async fn session(
+    config: &AgentConfig,
+    identity: &Identity,
+    store: &aerie_store::Store,
+    data_dir: &Path,
+    bundle: &aerie_policy::PolicyBundle,
+) -> Result<Disconnect> {
     let credential = format!(
         "{MACHINE_SCHEME} {}:{}",
         identity.machine_id, identity.secret
     );
-    let mut socket = dial(&identity.hub_url, &credential).await?;
-    socket
-        .send(text(&hello(config))?)
+    let socket = dial(&identity.hub_url, &credential).await?;
+    let (mut sink, mut incoming) = socket.split();
+    sink.send(text(&hello(config))?)
         .await
         .map_err(|e| AerieError::Protocol(format!("send hello: {e}")))?;
 
-    let welcome = next_envelope(&mut socket).await?;
+    let welcome = next_envelope(&mut incoming).await?;
     let Payload::Welcome(Welcome {
         heartbeat_interval_secs,
         ..
@@ -355,9 +468,23 @@ pub async fn session(config: &AgentConfig, identity: &Identity) -> Result<Discon
         "session open"
     );
 
+    let writer = std::sync::Arc::new(tokio::sync::Mutex::new(sink));
+    let (outgoing, mut frames) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let pump = {
+        let writer = std::sync::Arc::clone(&writer);
+        tokio::spawn(async move {
+            while let Some(text) = frames.recv().await {
+                let mut guard = writer.lock().await;
+                if guard.send(Message::Text(text.into())).await.is_err() {
+                    return;
+                }
+            }
+        })
+    };
+
     let interval = Duration::from_secs(u64::from(heartbeat_interval_secs.max(1)));
     let mut ticker = tokio::time::interval(interval);
-    loop {
+    let outcome = loop {
         tokio::select! {
             _ = ticker.tick() => {
                 let beat = Envelope::new(Payload::Heartbeat(Heartbeat {
@@ -365,22 +492,52 @@ pub async fn session(config: &AgentConfig, identity: &Identity) -> Result<Discon
                     integrity_hash: String::new(),
                     load1: 0.0,
                 }));
-                socket
-                    .send(text(&beat)?)
-                    .await
-                    .map_err(|e| AerieError::Protocol(format!("send heartbeat: {e}")))?;
+                let _ = outgoing.send(String::from_utf8_lossy(&beat.to_bytes()?).into_owned());
             }
-            frame = socket.next() => {
+            frame = incoming.next() => {
                 match frame {
-                    None | Some(Ok(Message::Close(_))) => return Ok(Disconnect::Closed),
-                    Some(Ok(_)) => {}
+                    None | Some(Ok(Message::Close(_))) => break Ok(Disconnect::Closed),
                     Some(Err(error)) => {
-                        return Err(AerieError::Protocol(format!("read frame: {error}")));
+                        break Err(AerieError::Protocol(format!("read frame: {error}")));
                     }
+                    Some(Ok(Message::Text(text))) => {
+                        let envelope = match Envelope::from_bytes(text.as_bytes()) {
+                            Ok(envelope) => envelope,
+                            Err(error) => {
+                                tracing::warn!(error = %error, "malformed frame dropped");
+                                continue;
+                            }
+                        };
+                        match envelope.message {
+                            Payload::JobStart(start) => {
+                                tracing::info!(job_id = %start.job_id, "job accepted");
+                                let config = config.clone();
+                                let store = store.clone();
+                                let data_dir = data_dir.to_path_buf();
+                                let bundle = bundle.clone();
+                                let out = outgoing.clone();
+                                tokio::spawn(async move {
+                                    run_remote_job(config, store, data_dir, bundle, start, out).await;
+                                });
+                            }
+                            Payload::JobCancel(cancel) => {
+                                tracing::warn!(job_id = %cancel.job_id, "cancel is not implemented yet");
+                            }
+                            Payload::Heartbeat(_) => {}
+                            other => {
+                                tracing::warn!(family = ?std::mem::discriminant(&other), "message family not handled yet");
+                            }
+                        }
+                    }
+                    Some(Ok(_)) => {}
                 }
             }
         }
-    }
+    };
+
+    drop(outgoing);
+    let _ = pump.await;
+    outcome
 }
 
 /// Connects, and reconnects forever with exponential backoff and jitter.
@@ -389,11 +546,17 @@ pub async fn session(config: &AgentConfig, identity: &Identity) -> Result<Discon
 ///
 /// Returns [`AerieError::PolicyDenied`] only when the hub refuses the machine,
 /// because a refusal is permanent. Every other failure is retried.
-pub async fn connect_forever(config: &AgentConfig, identity: &Identity) -> Result<()> {
+pub async fn connect_forever(
+    config: &AgentConfig,
+    identity: &Identity,
+    store: &aerie_store::Store,
+    data_dir: &Path,
+    bundle: &aerie_policy::PolicyBundle,
+) -> Result<()> {
     use rand::Rng as _;
     let mut backoff = Duration::from_millis(500);
     loop {
-        match session(config, identity).await {
+        match session(config, identity, store, data_dir, bundle).await {
             Ok(Disconnect::Refused) => {
                 return Err(AerieError::PolicyDenied(
                     "the hub refused this machine; re-enrol it".to_owned(),

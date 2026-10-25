@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use aerie_core::{AerieError, MachineId, Result};
 use aerie_protocol::enrolment::EnrolmentReceipt;
-use aerie_protocol::messages::{Heartbeat, Payload, RejectReason, Rejected, Welcome};
+use aerie_protocol::messages::{Heartbeat, JobStart, Payload, RejectReason, Rejected, Welcome};
 use aerie_protocol::{Envelope, PROTOCOL_VERSION};
 use aerie_store::Store;
 use futures_util::{SinkExt, StreamExt};
@@ -51,6 +51,9 @@ const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(15);
 /// How many heartbeat intervals a silent session may miss.
 const MISSED_HEARTBEATS: u32 = 3;
 
+/// How often a session looks for queued work.
+const DISPATCH_INTERVAL: Duration = Duration::from_millis(200);
+
 /// The state that a connection needs.
 #[derive(Debug)]
 pub struct HubContext {
@@ -62,6 +65,8 @@ pub struct HubContext {
     pub approval_public_key: String,
     /// The heartbeat interval that the hub asks for.
     pub heartbeat_interval_secs: u32,
+    /// The directory that holds spilled job output.
+    pub spill_root: std::path::PathBuf,
 }
 
 /// The credential that the upgrade request carried.
@@ -317,65 +322,197 @@ async fn handle(stream: TcpStream, context: Arc<HubContext>) -> Result<()> {
     let quiet = Duration::from_secs(
         u64::from(context.heartbeat_interval_secs) * u64::from(MISSED_HEARTBEATS),
     );
-    let outcome = session_loop(&mut socket, &context, &handle, quiet).await;
+    let outcome = session_loop(socket, &context, &handle, quiet).await;
     context.registry.detach(&handle)?;
     tracing::info!(machine_id = %machine_id, epoch = handle.epoch, "agent session closed");
     outcome
 }
 
 async fn session_loop(
-    socket: &mut tokio_tungstenite::WebSocketStream<TcpStream>,
+    socket: tokio_tungstenite::WebSocketStream<TcpStream>,
     context: &Arc<HubContext>,
     handle: &crate::session::SessionHandle,
     quiet: Duration,
 ) -> Result<()> {
+    let (mut sink, mut incoming) = socket.split();
+    let mut ticker = tokio::time::interval(DISPATCH_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_frame = std::time::Instant::now();
+
     loop {
-        let frame = tokio::time::timeout(quiet, socket.next()).await;
-        let frame = match frame {
-            Ok(frame) => frame,
-            Err(_) => {
-                tracing::warn!(machine_id = %handle.machine_id, "session went quiet");
-                return Ok(());
-            }
-        };
-        let Some(frame) = frame else {
-            return Ok(());
-        };
-        let frame = frame.map_err(|e| AerieError::Protocol(format!("read frame: {e}")))?;
-        match frame {
-            Message::Text(text) => {
-                let envelope = match Envelope::from_bytes(text.as_bytes()) {
-                    Ok(envelope) => envelope,
-                    Err(error) => {
-                        tracing::warn!(error = %error, "malformed frame dropped");
-                        continue;
-                    }
+        tokio::select! {
+            frame = incoming.next() => {
+                let Some(frame) = frame else {
+                    return Ok(());
                 };
-                match context.registry.check_frame(handle, envelope.request_id) {
-                    Ok(()) => {}
-                    Err(FrameRefusal::Stale) => return Ok(()),
-                    Err(FrameRefusal::Replay) => {
-                        tracing::warn!(request_id = %envelope.request_id, "replayed frame dropped");
-                        continue;
+                let frame = frame.map_err(|e| AerieError::Protocol(format!("read frame: {e}")))?;
+                last_frame = std::time::Instant::now();
+                match frame {
+                    Message::Text(text) => {
+                        let envelope = match Envelope::from_bytes(text.as_bytes()) {
+                            Ok(envelope) => envelope,
+                            Err(error) => {
+                                tracing::warn!(error = %error, "malformed frame dropped");
+                                continue;
+                            }
+                        };
+                        match context.registry.check_frame(handle, envelope.request_id) {
+                            Ok(()) => {}
+                            Err(FrameRefusal::Stale) => return Ok(()),
+                            Err(FrameRefusal::Replay) => {
+                                tracing::warn!(request_id = %envelope.request_id, "replayed frame dropped");
+                                continue;
+                            }
+                        }
+                        match envelope.message {
+                            Payload::Heartbeat(heartbeat) => {
+                                on_heartbeat(context, handle, &heartbeat).await?;
+                            }
+                            Payload::JobStarted(started) => {
+                                tracing::info!(job_id = %started.job_id, pid = started.pid, "job started on the agent");
+                            }
+                            Payload::JobOutput(chunk) => {
+                                on_output(context, handle, &chunk).await?;
+                            }
+                            Payload::JobExit(exit) => {
+                                on_exit(context, handle, &exit).await?;
+                            }
+                            Payload::Hello(_) => {
+                                tracing::warn!("a second hello in one session; dropped");
+                            }
+                            other => {
+                                tracing::warn!(family = ?std::mem::discriminant(&other), "message family not handled yet");
+                            }
+                        }
                     }
-                }
-                match envelope.message {
-                    Payload::Heartbeat(heartbeat) => {
-                        on_heartbeat(context, handle, &heartbeat).await?;
-                    }
-                    Payload::Hello(_) => {
-                        tracing::warn!("a second hello in one session; dropped");
-                    }
-                    other => {
-                        tracing::warn!(family = ?std::mem::discriminant(&other), "message family not handled yet");
-                    }
+                    Message::Ping(_) | Message::Pong(_) | Message::Binary(_) => {}
+                    Message::Close(_) => return Ok(()),
+                    Message::Frame(_) => {}
                 }
             }
-            Message::Ping(_) | Message::Pong(_) | Message::Binary(_) => {}
-            Message::Close(_) => return Ok(()),
-            Message::Frame(_) => {}
+            _ = ticker.tick() => {
+                if last_frame.elapsed() > quiet {
+                    tracing::warn!(machine_id = %handle.machine_id, "session went quiet");
+                    return Ok(());
+                }
+                dispatch(context, &mut sink, handle).await?;
+            }
         }
     }
+}
+
+/// Sends the oldest queued job to the agent, when there is one.
+async fn dispatch(
+    context: &Arc<HubContext>,
+    sink: &mut futures_util::stream::SplitSink<
+        tokio_tungstenite::WebSocketStream<TcpStream>,
+        Message,
+    >,
+    handle: &crate::session::SessionHandle,
+) -> Result<()> {
+    let Some(job) =
+        aerie_store::jobs::next_queued(context.store.pool(), &handle.machine_id).await?
+    else {
+        return Ok(());
+    };
+    let job_id = match aerie_core::JobId::parse(&job.id) {
+        Ok(job_id) => job_id,
+        Err(error) => {
+            tracing::error!(job_id = %job.id, error = %error, "queued job has a bad identifier");
+            return Ok(());
+        }
+    };
+    let risk = match job.risk_class.as_str() {
+        "R1" => aerie_policy::RiskClass::R1,
+        "R2" => aerie_policy::RiskClass::R2,
+        "R3" => aerie_policy::RiskClass::R3,
+        _ => aerie_policy::RiskClass::R0,
+    };
+    let network = match job.network_policy.as_str() {
+        "hub" => aerie_policy::NetworkPolicy::Hub,
+        "allowlist" => aerie_policy::NetworkPolicy::Allowlist,
+        _ => aerie_policy::NetworkPolicy::None,
+    };
+    let start = Envelope::new(Payload::JobStart(JobStart {
+        job_id,
+        argv: job.argv.clone(),
+        cwd: job.cwd.clone(),
+        env: std::collections::BTreeMap::new(),
+        timeout_secs: 300,
+        network_policy: network,
+        risk_class: risk,
+        approval: None,
+    }));
+    let bytes = start.to_bytes()?;
+    sink.send(Message::Text(
+        String::from_utf8_lossy(&bytes).into_owned().into(),
+    ))
+    .await
+    .map_err(|e| AerieError::Protocol(format!("send job: {e}")))?;
+    // A job that is already running was marked by another writer, which is not
+    // a reason to end the session.
+    match aerie_store::jobs::mark_running(context.store.pool(), &job.id).await {
+        Ok(()) => {}
+        Err(aerie_core::AerieError::NotFound(_)) => {
+            tracing::debug!(job_id = %job.id, "job was already marked running");
+        }
+        Err(error) => return Err(error),
+    }
+    tracing::info!(job_id = %job.id, machine_id = %handle.machine_id, "job dispatched");
+    Ok(())
+}
+
+async fn on_output(
+    context: &Arc<HubContext>,
+    handle: &crate::session::SessionHandle,
+    chunk: &aerie_protocol::messages::JobOutput,
+) -> Result<()> {
+    let bytes = aerie_core::hash::hex_decode(&chunk.data_hex)
+        .map_err(|e| AerieError::Protocol(format!("output chunk: {e}")))?;
+    let stream = match chunk.stream {
+        aerie_protocol::messages::Stream::Stdout => aerie_store::jobs::Stream::Stdout,
+        aerie_protocol::messages::Stream::Stderr => aerie_store::jobs::Stream::Stderr,
+    };
+    let job_id = chunk.job_id.to_string();
+    let spill_root = context.spill_root.clone();
+    aerie_store::jobs::append_output(
+        context.store.pool(),
+        &spill_root,
+        &job_id,
+        i64::try_from(chunk.seq).unwrap_or(i64::MAX),
+        stream,
+        &bytes,
+    )
+    .await?;
+    tracing::debug!(job_id = %job_id, machine_id = %handle.machine_id, "output chunk stored");
+    Ok(())
+}
+
+async fn on_exit(
+    context: &Arc<HubContext>,
+    handle: &crate::session::SessionHandle,
+    exit: &aerie_protocol::messages::JobExit,
+) -> Result<()> {
+    let status = if exit.exit_code == Some(0) {
+        aerie_store::jobs::JobStatus::Exited
+    } else {
+        aerie_store::jobs::JobStatus::Failed
+    };
+    aerie_store::jobs::finish_job(
+        context.store.pool(),
+        &exit.job_id.to_string(),
+        status,
+        exit.exit_code,
+        exit.signal,
+    )
+    .await?;
+    tracing::info!(
+        job_id = %exit.job_id,
+        machine_id = %handle.machine_id,
+        exit_code = ?exit.exit_code,
+        "job finished"
+    );
+    Ok(())
 }
 
 async fn on_heartbeat(
@@ -500,6 +637,7 @@ mod integration {
             registry: SessionRegistry::new(),
             approval_public_key: "00".repeat(32),
             heartbeat_interval_secs: 5,
+            spill_root: std::env::temp_dir(),
         });
         (context, store, owner.user_id)
     }
@@ -585,6 +723,149 @@ mod integration {
         socket.send(text(&heartbeat())).await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(context.registry.len().unwrap(), 1);
+
+        server.abort();
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_queued_job_is_dispatched_to_the_agent() {
+        let (context, store, owner) = context().await;
+        let listener = bind("127.0.0.1:0", false).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve(listener, Arc::clone(&context)));
+
+        let token = aerie_store::enrolment::issue_token(store.pool(), &owner, 600)
+            .await
+            .unwrap();
+        let (machine_id, secret) = enrolled(address, &token.token).await;
+        let mut socket = connect(address, &format!("Aerie {machine_id}:{secret}")).await;
+        socket.send(text(&hello())).await.unwrap();
+        let _ = next_text(&mut socket).await;
+
+        let argv = vec!["uname".to_owned(), "-a".to_owned()];
+        let job_id = aerie_core::JobId::new().to_string();
+        aerie_store::jobs::create_job(
+            store.pool(),
+            &aerie_store::jobs::NewJob {
+                machine_id: &machine_id.to_string(),
+                conversation_id: None,
+                argv: &argv,
+                cwd: "/tmp",
+                env_json: "{}",
+                risk_class: "R0",
+                network_policy: "none",
+                requested_by: None,
+            },
+            &job_id,
+        )
+        .await
+        .unwrap();
+
+        // The dispatch tick is 200 ms, so a few frames may arrive first.
+        let mut dispatched = false;
+        for _ in 0..20 {
+            let frame = socket.next().await.unwrap().unwrap();
+            let text = frame.into_text().unwrap();
+            let Ok(envelope) = Envelope::from_bytes(text.as_bytes()) else {
+                continue;
+            };
+            if let Payload::JobStart(start) = envelope.message {
+                assert_eq!(start.job_id.to_string(), job_id);
+                assert_eq!(start.argv, argv);
+                dispatched = true;
+                break;
+            }
+        }
+        assert!(dispatched, "no job.start frame arrived");
+        let (status, _) = aerie_store::jobs::job_status(store.pool(), &job_id)
+            .await
+            .unwrap();
+        assert_eq!(status, "running");
+
+        server.abort();
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_output_chunk_and_an_exit_are_recorded() {
+        let (context, store, owner) = context().await;
+        let listener = bind("127.0.0.1:0", false).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve(listener, Arc::clone(&context)));
+
+        let token = aerie_store::enrolment::issue_token(store.pool(), &owner, 600)
+            .await
+            .unwrap();
+        let (machine_id, secret) = enrolled(address, &token.token).await;
+        let mut socket = connect(address, &format!("Aerie {machine_id}:{secret}")).await;
+        socket.send(text(&hello())).await.unwrap();
+        let _ = next_text(&mut socket).await;
+
+        let argv = vec!["uname".to_owned()];
+        let job_id = aerie_core::JobId::new();
+        aerie_store::jobs::create_job(
+            store.pool(),
+            &aerie_store::jobs::NewJob {
+                machine_id: &machine_id.to_string(),
+                conversation_id: None,
+                argv: &argv,
+                cwd: "/tmp",
+                env_json: "{}",
+                risk_class: "R0",
+                network_policy: "none",
+                requested_by: None,
+            },
+            &job_id.to_string(),
+        )
+        .await
+        .unwrap();
+        aerie_store::jobs::mark_running(store.pool(), &job_id.to_string())
+            .await
+            .unwrap();
+
+        let output = Envelope::new(Payload::JobOutput(aerie_protocol::messages::JobOutput {
+            job_id,
+            seq: 0,
+            stream: aerie_protocol::messages::Stream::Stdout,
+            data_hex: aerie_core::hash::hex_encode(b"hello from the agent\n"),
+            redacted: false,
+        }));
+        socket.send(text(&output)).await.unwrap();
+        let exit = Envelope::new(Payload::JobExit(aerie_protocol::messages::JobExit {
+            job_id,
+            exit_code: Some(0),
+            signal: None,
+            duration_ms: 12,
+            truncated: false,
+        }));
+        socket.send(text(&exit)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        assert_eq!(
+            context.registry.len().unwrap(),
+            1,
+            "the session ended before the output arrived"
+        );
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM job_outputs")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(rows, 1, "the hub stored no output row");
+        let tail = aerie_store::jobs::read_tail(
+            store.pool(),
+            &job_id.to_string(),
+            aerie_store::jobs::Stream::Stdout,
+            1024,
+        )
+        .await
+        .unwrap();
+        assert_eq!(tail, "hello from the agent\n");
+        let (status, code) = aerie_store::jobs::job_status(store.pool(), &job_id.to_string())
+            .await
+            .unwrap();
+        assert_eq!(status, "exited");
+        assert_eq!(code, Some(0));
 
         server.abort();
         store.close().await;

@@ -112,6 +112,71 @@ pub struct MachineRow {
     pub arch: String,
 }
 
+/// A job that the hub has queued for a machine.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QueuedJob {
+    /// The job identifier.
+    pub id: String,
+    /// The argument vector.
+    pub argv: Vec<String>,
+    /// The working directory.
+    pub cwd: String,
+    /// The risk class name.
+    pub risk_class: String,
+    /// The network policy name.
+    pub network_policy: String,
+}
+
+/// Returns the oldest queued job for a machine.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn next_queued(pool: &SqlitePool, machine_id: &str) -> Result<Option<QueuedJob>> {
+    let row = sqlx::query(
+        "SELECT id, argv_json, cwd, risk_class, network_policy FROM jobs \
+         WHERE machine_id = ? AND status = 'queued' ORDER BY created_at, id LIMIT 1",
+    )
+    .bind(machine_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let argv_json: String = row.try_get("argv_json")?;
+    let argv: Vec<String> = serde_json::from_str(&argv_json)
+        .map_err(|e| AerieError::Storage(format!("job argv: {e}")))?;
+    Ok(Some(QueuedJob {
+        id: row.try_get("id")?,
+        argv,
+        cwd: row.try_get("cwd")?,
+        risk_class: row.try_get("risk_class")?,
+        network_policy: row.try_get("network_policy")?,
+    }))
+}
+
+/// Returns the status and the exit code of a job.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when the job does not exist.
+pub async fn job_status(pool: &SqlitePool, job_id: &str) -> Result<(String, Option<i32>)> {
+    let row = sqlx::query("SELECT status, exit_code FROM jobs WHERE id = ?")
+        .bind(job_id)
+        .fetch_optional(pool)
+        .await?;
+    let Some(row) = row else {
+        return Err(AerieError::NotFound(format!("job {job_id}")));
+    };
+    Ok((row.try_get("status")?, row.try_get("exit_code")?))
+}
+
+/// Returns true when a job status is final.
+#[must_use]
+pub fn is_terminal(status: &str) -> bool {
+    matches!(status, "exited" | "failed" | "cancelled" | "denied")
+}
+
 /// Records that a machine is alive.
 ///
 /// # Errors
@@ -196,7 +261,8 @@ pub async fn create_job(pool: &SqlitePool, job: &NewJob<'_>, job_id: &str) -> Re
     sqlx::query(
         "INSERT INTO jobs (id, machine_id, conversation_id, kind, argv_json, cwd, env_json, \
          risk_class, network_policy, status, requested_by, created_at) \
-         VALUES (?, ?, ?, 'exec', ?, ?, ?, ?, ?, 'queued', ?, ?)",
+         VALUES (?, ?, ?, 'exec', ?, ?, ?, ?, ?, 'queued', ?, ?) \
+         ON CONFLICT (id) DO NOTHING",
     )
     .bind(job_id)
     .bind(job.machine_id)
@@ -578,6 +644,17 @@ mod tests {
         vec!["uname".to_owned(), "-a".to_owned()]
     }
 
+    async fn insert_machine(store: &Store, id: &str) {
+        sqlx::query(
+            "INSERT INTO machines (id, name, hostname, os, arch, agent_version, status, created_at) \
+             VALUES (?, 'm', 'h', 'linux', 'x86_64', '0', 'active', 0)",
+        )
+        .bind(id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    }
+
     async fn new_job(pool: &SqlitePool, machine: &str) -> String {
         let id = uuid::Uuid::new_v4().to_string();
         create_job(
@@ -737,6 +814,73 @@ mod tests {
         assert_eq!(chain.len(), 64);
         assert_eq!(out_bytes, 6);
         assert_eq!(spilled, 0);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_queue_is_oldest_first_and_per_machine() {
+        let store = crate::Store::open_memory().await.unwrap();
+        insert_machine(&store, "m-1").await;
+        insert_machine(&store, "m-2").await;
+        let argv = vec!["uname".to_owned()];
+        for (id, machine_id) in [("job-1", "m-1"), ("job-2", "m-1"), ("job-3", "m-2")] {
+            create_job(
+                store.pool(),
+                &NewJob {
+                    machine_id,
+                    conversation_id: None,
+                    argv: &argv,
+                    cwd: "/tmp",
+                    env_json: "{}",
+                    risk_class: "R0",
+                    network_policy: "none",
+                    requested_by: None,
+                },
+                id,
+            )
+            .await
+            .unwrap();
+        }
+        let first = next_queued(store.pool(), "m-1").await.unwrap().unwrap();
+        assert_eq!(first.id, "job-1");
+        mark_running(store.pool(), "job-1").await.unwrap();
+        let second = next_queued(store.pool(), "m-1").await.unwrap().unwrap();
+        assert_eq!(second.id, "job-2");
+        let other = next_queued(store.pool(), "m-2").await.unwrap().unwrap();
+        assert_eq!(other.id, "job-3");
+        assert!(next_queued(store.pool(), "m-3").await.unwrap().is_none());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_job_status_reports_the_exit_code() {
+        let store = crate::Store::open_memory().await.unwrap();
+        insert_machine(&store, "m-1").await;
+        let argv = vec!["uname".to_owned()];
+        create_job(
+            store.pool(),
+            &NewJob {
+                machine_id: "m-1",
+                conversation_id: None,
+                argv: &argv,
+                cwd: "/tmp",
+                env_json: "{}",
+                risk_class: "R0",
+                network_policy: "none",
+                requested_by: None,
+            },
+            "job-1",
+        )
+        .await
+        .unwrap();
+        assert!(!is_terminal("queued"));
+        assert!(!is_terminal("running"));
+        assert!(is_terminal("exited"));
+        assert!(is_terminal("failed"));
+        let (status, code) = job_status(store.pool(), "job-1").await.unwrap();
+        assert_eq!(status, "queued");
+        assert!(code.is_none());
+        assert!(job_status(store.pool(), "missing").await.is_err());
         store.close().await;
     }
 

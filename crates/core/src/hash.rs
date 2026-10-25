@@ -31,6 +31,40 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+/// Decodes a hex string, in either case.
+///
+/// # Errors
+///
+/// Returns [`crate::AerieError::Invalid`] on an odd length or a character that
+/// is not hex.
+pub fn hex_decode(text: &str) -> crate::Result<Vec<u8>> {
+    if text.len() % 2 != 0 {
+        return Err(crate::AerieError::Invalid(
+            "the hex string has an odd length".to_owned(),
+        ));
+    }
+    let mut out = Vec::with_capacity(text.len() / 2);
+    for pair in text.as_bytes().chunks_exact(2) {
+        let high = hex_value(pair[0]).ok_or_else(|| {
+            crate::AerieError::Invalid("the hex string holds a non-hex character".to_owned())
+        })?;
+        let low = hex_value(pair[1]).ok_or_else(|| {
+            crate::AerieError::Invalid("the hex string holds a non-hex character".to_owned())
+        })?;
+        out.push((high << 4) | low);
+    }
+    Ok(out)
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// Returns the genesis value of the audit hash chain: 32 zero bytes.
 ///
 /// The hub uses this function and the agent uses the same one, so the two
@@ -61,5 +95,18 @@ mod tests {
     #[test]
     fn hex_is_lowercase() {
         assert_eq!(hex_encode(&[0xab, 0xcd]), "abcd");
+    }
+
+    #[test]
+    fn hex_decodes_what_it_encodes() {
+        let bytes = [0x00, 0x0f, 0xa5, 0xff];
+        assert_eq!(hex_decode(&hex_encode(&bytes)).unwrap(), bytes);
+        assert_eq!(hex_decode("ABCD").unwrap(), vec![0xab, 0xcd]);
+    }
+
+    #[test]
+    fn a_bad_hex_string_is_refused() {
+        assert!(hex_decode("abc").is_err());
+        assert!(hex_decode("zz").is_err());
     }
 }

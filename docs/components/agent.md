@@ -77,9 +77,19 @@ session is retried forever with exponential backoff and jitter, capped at 60
 seconds. A refusal from the hub is not retried, because a refusal does not get
 better.
 
+## A job from the hub
+
+`job.start` arrives on the session. The agent runs the same runner that a local
+`run` uses, and reports `job.started`, `job.output`, and `job.exit` as it goes.
+The job runs in its own task, so the heartbeat continues and the socket stays
+writable.
+
+The local store keeps the same job under the same identifier, so an operator can
+read the output on the machine as well as at the hub.
+
 ## Open items
 
-- A job over the transport. The session carries heartbeats only.
+- A cancel is logged and ignored, so a long job runs to its timeout.
 - Terminals.
 - The network namespace and the nftables default deny.
 - The approval channel, which turns the current refusal into a signed grant.

@@ -14,6 +14,9 @@ use aerie_store::{
 use clap::{Parser, Subcommand};
 use serde_json::json;
 
+/// The policy bundle that ships with this build.
+pub const DEFAULT_POLICY_BUNDLE: &str = include_str!("../../../bundles/policy/default-1.0.0.json");
+
 /// The hub command line.
 #[derive(Debug, Parser)]
 #[command(name = "aerie-hub", version, about = "The Aerie control plane")]
@@ -58,6 +61,21 @@ pub enum Command {
         /// The heartbeat interval that the hub asks for, in seconds.
         #[arg(long, default_value_t = 5)]
         heartbeat: u32,
+    },
+    /// Queue a job on a machine and wait for it.
+    Run {
+        /// The machine identifier.
+        #[arg(long)]
+        machine: String,
+        /// The working directory on the machine.
+        #[arg(long)]
+        cwd: Option<String>,
+        /// The wall-clock limit in seconds.
+        #[arg(long, default_value_t = 300)]
+        timeout: u64,
+        /// The command and its arguments. No shell is involved.
+        #[arg(required = true, trailing_var_arg = true)]
+        argv: Vec<String>,
     },
     /// Machine commands.
     Machine {
@@ -260,12 +278,18 @@ impl Cli {
                 Ok(())
             }
             Command::Key { action } => run_key(&data_dir, action, &store).await,
+            Command::Run {
+                machine,
+                cwd,
+                timeout,
+                argv,
+            } => run_job_on_machine(&store, &machine, cwd, timeout, &argv).await,
             Command::Machine { action } => run_machine(store.pool(), action).await,
             Command::Serve {
                 bind,
                 allow_remote,
                 heartbeat,
-            } => serve(&store, &bind, allow_remote, heartbeat).await,
+            } => serve(&store, &data_dir, &bind, allow_remote, heartbeat).await,
             Command::Audit {
                 action: AuditAction::Verify,
             } => {
@@ -289,9 +313,102 @@ impl Cli {
     }
 }
 
+/// Queues a job and waits for the agent to finish it.
+///
+/// The hub and this command share one store, so the queue is the database. A
+/// running `serve` picks the job up on its next tick. This is the Phase 1 shape:
+/// one owner, one database, no extra control channel to secure.
+async fn run_job_on_machine(
+    store: &Store,
+    machine: &str,
+    cwd: Option<String>,
+    timeout_secs: u64,
+    argv: &[String],
+) -> Result<()> {
+    let machine_id = aerie_core::MachineId::parse(machine)?;
+    let rows = store.pool();
+    let known = aerie_store::jobs::list_machines(rows).await?;
+    if !known.iter().any(|row| row.id == machine_id.to_string()) {
+        return Err(AerieError::NotFound(format!("machine {machine}")));
+    }
+    let bundle = PolicyBundle::from_json(DEFAULT_POLICY_BUNDLE)?;
+    let capabilities = aerie_policy::CapabilitySet::baseline();
+    let engine = aerie_policy::PolicyEngine::new(&bundle, &capabilities);
+    let classified = engine.classify(argv)?;
+    if let aerie_policy::Classified::HardDeny(reason) = classified {
+        return Err(AerieError::PolicyDenied(reason));
+    }
+    let risk = classified.risk();
+    if risk.always_needs_approval() {
+        // The agent refuses this as well. Refusing here means the job never
+        // reaches the queue, so a refusal is not recorded as a failed run.
+        return Err(AerieError::PolicyDenied(format!(
+            "{} needs a per-action approval, and this build has no approval flow",
+            risk.label()
+        )));
+    }
+    let job_id = aerie_core::JobId::new().to_string();
+    let cwd = cwd.unwrap_or_else(|| ".".to_owned());
+    aerie_store::jobs::create_job(
+        rows,
+        &aerie_store::jobs::NewJob {
+            machine_id: &machine_id.to_string(),
+            conversation_id: None,
+            argv,
+            cwd: &cwd,
+            env_json: "{}",
+            risk_class: risk.as_str(),
+            network_policy: "none",
+            requested_by: None,
+        },
+        &job_id,
+    )
+    .await?;
+    tracing::info!(job_id = %job_id, machine_id = %machine_id, "job queued");
+
+    let deadline = std::time::Duration::from_secs(timeout_secs.saturating_add(30));
+    let started = std::time::Instant::now();
+    loop {
+        let (status, exit_code) = aerie_store::jobs::job_status(rows, &job_id).await?;
+        if aerie_store::jobs::is_terminal(&status) {
+            let tail = aerie_store::jobs::read_tail(
+                rows,
+                &job_id,
+                aerie_store::jobs::Stream::Stdout,
+                64 * 1024,
+            )
+            .await?;
+            print!("{tail}");
+            let errors = aerie_store::jobs::read_tail(
+                rows,
+                &job_id,
+                aerie_store::jobs::Stream::Stderr,
+                64 * 1024,
+            )
+            .await?;
+            eprint!("{errors}");
+            tracing::info!(job_id = %job_id, status = %status, exit_code = ?exit_code, "job finished");
+            return if status == "exited" {
+                Ok(())
+            } else {
+                Err(AerieError::PolicyDenied(format!(
+                    "the job ended with status {status}"
+                )))
+            };
+        }
+        if started.elapsed() > deadline {
+            return Err(AerieError::Internal(format!(
+                "the job did not finish within {timeout_secs}s"
+            )));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
 /// Serves agent connections until the process stops.
 async fn serve(
     store: &Store,
+    data_dir: &std::path::Path,
     address: &str,
     allow_remote: bool,
     heartbeat_interval_secs: u32,
@@ -305,6 +422,7 @@ async fn serve(
         registry: crate::session::SessionRegistry::new(),
         approval_public_key: approval_public_key(store.pool()).await?,
         heartbeat_interval_secs,
+        spill_root: data_dir.join("job-output"),
     });
     tracing::info!(address = %local, allow_remote, "agent listener started");
     crate::transport::serve(listener, context).await

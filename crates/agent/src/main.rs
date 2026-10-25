@@ -144,6 +144,8 @@ fn run_job(
                 spill_root: &spill_root,
                 argv,
                 timeout: std::time::Duration::from_secs(timeout_secs),
+                job_id: None,
+                sink: None,
             },
         )
         .await?;
@@ -229,7 +231,14 @@ fn connect(config_path: Option<&std::path::Path>) -> Result<()> {
     config.validate()?;
     let dir = data_dir(&config)?;
     let identity = transport::Identity::load(&dir)?;
-    runtime()?.block_on(transport::connect_forever(&config, &identity))
+    let bundle = PolicyBundle::from_json(doctor::DEFAULT_POLICY_BUNDLE)?;
+    let spill_root = dir.join("job-output");
+    std::fs::create_dir_all(&spill_root)
+        .map_err(|e| AerieError::Config(format!("create the output directory: {e}")))?;
+    runtime()?.block_on(async {
+        let store = aerie_store::Store::open(&dir.join("aerie.db")).await?;
+        transport::connect_forever(&config, &identity, &store, &dir, &bundle).await
+    })
 }
 
 #[cfg(test)]

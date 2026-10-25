@@ -116,6 +116,9 @@ proved is plan
 | TLS on the agent connection | pending | Plaintext on loopback only; the listener refuses a remote bind until Phase 2 issues certificates |
 | One session per machine and a replay window | done | `crates/hub/src/session.rs` |
 | A failed enrolment is reclaimed, not orphaned | done | `enrolment::reclaim`, ADR 0011 |
+| A job crosses the session with output and exit code | done | `transport::integration::a_queued_job_is_dispatched_to_the_agent` |
+| `aerie-hub run --machine <id> -- uname -a` | done | Manual run, output in about a second |
+| Cancellation over the session | pending | `job.cancel` is logged and ignored |
 | A machine starts `pending` and becomes `active` on first use | done | `enrolment::tests::a_new_machine_is_pending_until_it_connects` |
 | Pruning an abandoned enrolment | done | `machine prune` |
 | PTY, disabled by default | pending | |
@@ -136,6 +139,10 @@ proved is plan
 | The agent logs no secret | pass, the environment is cleared and the job never sees the agent secret |
 | The hub rejects an unsigned or unauthenticated agent | pass, no credential means no upgrade, and a wrong secret gets `rejected` before a session opens |
 
-The transport works end to end on loopback: `aerie-hub serve`, `aerie-hub machine
-token`, `aerie-agent enrol`, `aerie-agent connect`. The next work is a job over
-the transport, so the session carries work and not only heartbeats.
+The Phase 1 acceptance criterion passes on loopback: `aerie-hub serve`,
+`aerie-hub machine token`, `aerie-agent enrol`, `aerie-agent connect`, then
+`aerie-hub run --machine <id> -- uname -a`. A destructive vector is refused at
+the hub before it is queued, and the agent would refuse it again.
+
+The next work is cancellation, then the egress baseline and the provider
+broker.
