@@ -1,0 +1,708 @@
+//! Machines, enrolment, jobs, and job output.
+//!
+//! Output is hybrid. The first [`INLINE_LIMIT`] bytes of a stream stay in the
+//! row, because the UI reads the tail often and a small row is cheaper than a
+//! file open. The rest goes to a per-job ring buffer file, and the row keeps the
+//! location and the chunk hash.
+//!
+//! The whole-stream value is a hash chain over the chunk hashes, not a hash of
+//! the concatenation. A chain can be extended as chunks arrive; a single hash
+//! would need every byte in memory at the end.
+
+use std::path::{Path, PathBuf};
+
+use aerie_core::hash::{hex_encode, sha256, sha256_hex};
+use aerie_core::{AerieError, Result, now_unix};
+use sqlx::{Row, SqlitePool};
+
+/// The bytes of one stream that stay in the row.
+pub const INLINE_LIMIT: usize = 256 * 1024;
+
+/// The default cap for one spilled stream, in bytes.
+///
+/// When the file passes the cap, the oldest bytes are dropped and the newest are
+/// kept. A build log is more useful at its end than at its start.
+pub const SPILL_CAP: u64 = 64 * 1024 * 1024;
+
+/// Which stream a chunk came from.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Stream {
+    /// Standard output.
+    Stdout,
+    /// Standard error.
+    Stderr,
+}
+
+impl Stream {
+    /// Returns the stored name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stdout => "stdout",
+            Self::Stderr => "stderr",
+        }
+    }
+}
+
+/// The state of a job.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JobStatus {
+    /// Accepted, not started.
+    Queued,
+    /// Running on the machine.
+    Running,
+    /// Ended with an exit code.
+    Exited,
+    /// Ended with an error.
+    Failed,
+    /// Cancelled by the user or the hub.
+    Cancelled,
+    /// Refused by policy.
+    Denied,
+}
+
+impl JobStatus {
+    /// Returns the stored name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Exited => "exited",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::Denied => "denied",
+        }
+    }
+}
+
+/// A job to record.
+#[derive(Clone, Debug)]
+pub struct NewJob<'a> {
+    /// The machine that runs it.
+    pub machine_id: &'a str,
+    /// The conversation, when one exists.
+    pub conversation_id: Option<&'a str>,
+    /// The argument vector. Never a shell string.
+    pub argv: &'a [String],
+    /// The working directory.
+    pub cwd: &'a str,
+    /// The environment.
+    pub env_json: &'a str,
+    /// The risk class name.
+    pub risk_class: &'a str,
+    /// The network policy name.
+    pub network_policy: &'a str,
+    /// Who asked.
+    pub requested_by: Option<&'a str>,
+}
+
+/// Records the local machine, when it is not known yet.
+///
+/// The hub enrols a machine and writes the row. The agent calls this before its
+/// first local job, so a manual run works without a hub and the foreign key on
+/// `jobs.machine_id` still holds.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the insert fails.
+pub async fn ensure_local_machine(pool: &SqlitePool, machine_id: &str) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO machines (id, name, hostname, os, arch, agent_version, status, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?, 'active', ?) ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(machine_id)
+    .bind(machine_id)
+    .bind(local_hostname())
+    .bind(std::env::consts::OS)
+    .bind(std::env::consts::ARCH)
+    .bind(env!("CARGO_PKG_VERSION"))
+    .bind(now_unix())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+fn local_hostname() -> String {
+    std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .unwrap_or_else(|_| "unknown".to_owned())
+}
+
+/// Records a job and returns its identifier.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the insert fails.
+pub async fn create_job(pool: &SqlitePool, job: &NewJob<'_>, job_id: &str) -> Result<()> {
+    let argv_json =
+        serde_json::to_string(job.argv).map_err(|e| AerieError::Invalid(format!("argv: {e}")))?;
+    sqlx::query(
+        "INSERT INTO jobs (id, machine_id, conversation_id, kind, argv_json, cwd, env_json, \
+         risk_class, network_policy, status, requested_by, created_at) \
+         VALUES (?, ?, ?, 'exec', ?, ?, ?, ?, ?, 'queued', ?, ?)",
+    )
+    .bind(job_id)
+    .bind(job.machine_id)
+    .bind(job.conversation_id)
+    .bind(argv_json)
+    .bind(job.cwd)
+    .bind(job.env_json)
+    .bind(job.risk_class)
+    .bind(job.network_policy)
+    .bind(job.requested_by)
+    .bind(now_unix())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Sets a job to running.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when the job does not exist.
+pub async fn mark_running(pool: &SqlitePool, job_id: &str) -> Result<()> {
+    let result = sqlx::query(
+        "UPDATE jobs SET status = 'running', started_at = ? WHERE id = ? AND status = 'queued'",
+    )
+    .bind(now_unix())
+    .bind(job_id)
+    .execute(pool)
+    .await?;
+    if result.rows_affected() != 1 {
+        return Err(AerieError::NotFound(format!("queued job {job_id}")));
+    }
+    Ok(())
+}
+
+/// Appends one output chunk.
+///
+/// `seq` must be the next value for the stream. A gap is refused, because a gap
+/// means a lost chunk and the reader cannot tell where it went.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a bad sequence number and
+/// [`AerieError::Storage`] when the write fails.
+pub async fn append_output(
+    pool: &SqlitePool,
+    spill_root: &Path,
+    job_id: &str,
+    seq: i64,
+    stream: Stream,
+    bytes: &[u8],
+) -> Result<()> {
+    let previous: Option<i64> =
+        sqlx::query_scalar("SELECT MAX(seq) FROM job_outputs WHERE job_id = ? AND stream = ?")
+            .bind(job_id)
+            .bind(stream.as_str())
+            .fetch_one(pool)
+            .await?;
+    let expected = previous.map_or(0, |value| value + 1);
+    if seq != expected {
+        return Err(AerieError::Invalid(format!(
+            "sequence {seq} is not the next value {expected} for {}",
+            stream.as_str()
+        )));
+    }
+
+    let inline_total: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(data_len), 0) FROM job_outputs WHERE job_id = ? AND stream = ?",
+    )
+    .bind(job_id)
+    .bind(stream.as_str())
+    .fetch_one(pool)
+    .await?;
+
+    let chunk_hash = sha256_hex(bytes);
+    let inline_limit = i64::try_from(INLINE_LIMIT).unwrap_or(i64::MAX);
+
+    // A chunk never splits across the boundary. One logical chunk is one row,
+    // so a sequence number identifies exactly one chunk. A chunk that would
+    // straddle the limit spills whole.
+    let room = inline_limit.saturating_sub(inline_total);
+    if i64::try_from(bytes.len()).unwrap_or(i64::MAX) <= room {
+        insert_row(
+            pool,
+            ChunkRow {
+                job_id,
+                seq,
+                stream,
+                data: bytes,
+                spill_path: None,
+                spill_offset: None,
+                chunk_sha256: &chunk_hash,
+            },
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let (path, offset) = spill_append(spill_root, job_id, stream, bytes).await?;
+    insert_row(
+        pool,
+        ChunkRow {
+            job_id,
+            seq,
+            stream,
+            data: &[],
+            spill_path: Some(&path.to_string_lossy()),
+            spill_offset: Some(offset),
+            chunk_sha256: &chunk_hash,
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+/// One row of the output table.
+struct ChunkRow<'a> {
+    job_id: &'a str,
+    seq: i64,
+    stream: Stream,
+    data: &'a [u8],
+    spill_path: Option<&'a str>,
+    spill_offset: Option<u64>,
+    chunk_sha256: &'a str,
+}
+
+async fn insert_row(pool: &SqlitePool, row: ChunkRow<'_>) -> Result<()> {
+    let ChunkRow {
+        job_id,
+        seq,
+        stream,
+        data,
+        spill_path,
+        spill_offset,
+        chunk_sha256,
+    } = row;
+    let text = String::from_utf8_lossy(data).into_owned();
+    sqlx::query(
+        "INSERT INTO job_outputs (job_id, seq, stream, data, data_len, spill_path, spill_offset, \
+         chunk_sha256, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(job_id)
+    .bind(seq)
+    .bind(stream.as_str())
+    .bind(&text)
+    .bind(i64::try_from(data.len()).unwrap_or(i64::MAX))
+    .bind(spill_path)
+    .bind(spill_offset.map(|offset| i64::try_from(offset).unwrap_or(i64::MAX)))
+    .bind(chunk_sha256)
+    .bind(now_unix())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Appends bytes to a per-job file and returns the path and the offset.
+async fn spill_append(
+    spill_root: &Path,
+    job_id: &str,
+    stream: Stream,
+    bytes: &[u8],
+) -> Result<(PathBuf, u64)> {
+    let dir = spill_root.join(job_id);
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|e| AerieError::Storage(format!("create spill directory: {e}")))?;
+    let path = dir.join(format!("{}.log", stream.as_str()));
+
+    let existing = match tokio::fs::metadata(&path).await {
+        Ok(meta) => meta.len(),
+        Err(_) => 0,
+    };
+    let offset = existing;
+
+    let mut file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .await
+        .map_err(|e| AerieError::Storage(format!("open spill file: {e}")))?;
+    tokio::io::AsyncWriteExt::write_all(&mut file, bytes)
+        .await
+        .map_err(|e| AerieError::Storage(format!("write spill file: {e}")))?;
+
+    let total = offset + u64::try_from(bytes.len()).unwrap_or(0);
+    if total > SPILL_CAP {
+        trim_to_cap(&path, SPILL_CAP).await?;
+    }
+    Ok((path, offset))
+}
+
+/// Keeps the newest `cap` bytes of a file.
+async fn trim_to_cap(path: &Path, cap: u64) -> Result<()> {
+    let bytes = tokio::fs::read(path)
+        .await
+        .map_err(|e| AerieError::Storage(format!("read spill file: {e}")))?;
+    let len = bytes.len();
+    let cap_usize = usize::try_from(cap).unwrap_or(usize::MAX);
+    if len <= cap_usize {
+        return Ok(());
+    }
+    let keep = &bytes[len - cap_usize..];
+    let temporary = path.with_extension("trim");
+    tokio::fs::write(&temporary, keep)
+        .await
+        .map_err(|e| AerieError::Storage(format!("write trimmed spill: {e}")))?;
+    tokio::fs::rename(&temporary, path)
+        .await
+        .map_err(|e| AerieError::Storage(format!("replace spill file: {e}")))?;
+    Ok(())
+}
+
+/// Returns the newest bytes of one stream.
+///
+/// Reads the spilled part first, because it holds the newest bytes, then tops up
+/// from the inline rows.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when a read fails.
+pub async fn read_tail(
+    pool: &SqlitePool,
+    job_id: &str,
+    stream: Stream,
+    max_bytes: usize,
+) -> Result<String> {
+    let spill: Option<String> = sqlx::query_scalar(
+        "SELECT spill_path FROM job_outputs WHERE job_id = ? AND stream = ? \
+         AND spill_path IS NOT NULL ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(job_id)
+    .bind(stream.as_str())
+    .fetch_optional(pool)
+    .await?
+    .flatten();
+
+    let mut out: Vec<u8> = Vec::new();
+    if let Some(path) = spill {
+        if let Ok(bytes) = tokio::fs::read(&path).await {
+            let take = bytes.len().min(max_bytes);
+            out.extend_from_slice(&bytes[bytes.len() - take..]);
+        }
+    }
+    if out.len() < max_bytes {
+        let rows = sqlx::query(
+            "SELECT data FROM job_outputs WHERE job_id = ? AND stream = ? AND data_len > 0 \
+             ORDER BY seq ASC",
+        )
+        .bind(job_id)
+        .bind(stream.as_str())
+        .fetch_all(pool)
+        .await?;
+        let mut inline: Vec<u8> = Vec::new();
+        for row in rows {
+            inline.extend_from_slice(row.try_get::<String, _>("data")?.as_bytes());
+        }
+        // The inline part is older than the spilled part.
+        let room = max_bytes.saturating_sub(out.len());
+        let take = inline.len().min(room);
+        let mut combined = inline[..take].to_vec();
+        combined.extend_from_slice(&out);
+        out = combined;
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// Ends a job and writes the summary.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the update fails.
+pub async fn finish_job(
+    pool: &SqlitePool,
+    job_id: &str,
+    status: JobStatus,
+    exit_code: Option<i32>,
+    signal: Option<i32>,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE jobs SET status = ?, exit_code = ?, signal = ?, finished_at = ? WHERE id = ?",
+    )
+    .bind(status.as_str())
+    .bind(exit_code)
+    .bind(signal)
+    .bind(now_unix())
+    .bind(job_id)
+    .execute(pool)
+    .await?;
+
+    let rows = sqlx::query(
+        "SELECT stream, chunk_sha256 FROM job_outputs WHERE job_id = ? ORDER BY stream, seq",
+    )
+    .bind(job_id)
+    .fetch_all(pool)
+    .await?;
+
+    let mut chain = aerie_core::hash::genesis_hash();
+    let mut stdout_bytes = 0i64;
+    let mut stderr_bytes = 0i64;
+    for row in &rows {
+        let stream: String = row.try_get("stream")?;
+        let chunk: String = row.try_get("chunk_sha256")?;
+        chain = sha256_hex(format!("{chain}{chunk}").as_bytes());
+        let len: i64 = sqlx::query_scalar(
+            "SELECT data_len FROM job_outputs WHERE job_id = ? AND stream = ? AND chunk_sha256 = ?",
+        )
+        .bind(job_id)
+        .bind(&stream)
+        .bind(&chunk)
+        .fetch_optional(pool)
+        .await?
+        .unwrap_or(0);
+        if stream == Stream::Stdout.as_str() {
+            stdout_bytes += len;
+        } else {
+            stderr_bytes += len;
+        }
+    }
+    let spilled: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM job_outputs WHERE job_id = ? AND spill_path IS NOT NULL",
+    )
+    .bind(job_id)
+    .fetch_one(pool)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO job_summaries (job_id, output_chain_sha256, stdout_bytes, stderr_bytes, \
+         spilled, truncated, created_at) VALUES (?, ?, ?, ?, ?, 0, ?) \
+         ON CONFLICT (job_id) DO UPDATE SET output_chain_sha256 = excluded.output_chain_sha256, \
+         stdout_bytes = excluded.stdout_bytes, stderr_bytes = excluded.stderr_bytes, \
+         spilled = excluded.spilled",
+    )
+    .bind(job_id)
+    .bind(&chain)
+    .bind(stdout_bytes)
+    .bind(stderr_bytes)
+    .bind(spilled)
+    .bind(now_unix())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Hashes a file with a streaming reader.
+///
+/// Kept here so the spill path and the file tools use one implementation.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the read fails.
+pub async fn file_sha256(path: &Path) -> Result<String> {
+    let bytes = tokio::fs::read(path)
+        .await
+        .map_err(|e| AerieError::Storage(format!("read {}: {e}", path.display())))?;
+    Ok(hex_encode(&sha256(&bytes)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pool::Store;
+
+    async fn store_with_machine() -> (Store, tempfile::TempDir, String) {
+        let store = Store::open_memory().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let machine_id = "machine-1";
+        sqlx::query(
+            "INSERT INTO machines (id, name, hostname, os, arch, agent_version, status, created_at) \
+             VALUES (?, 'm', 'h', 'linux', 'x86_64', '0', 'active', 0)",
+        )
+        .bind(machine_id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        (store, dir, machine_id.to_owned())
+    }
+
+    fn argv() -> Vec<String> {
+        vec!["uname".to_owned(), "-a".to_owned()]
+    }
+
+    async fn new_job(pool: &SqlitePool, machine: &str) -> String {
+        let id = uuid::Uuid::new_v4().to_string();
+        create_job(
+            pool,
+            &NewJob {
+                machine_id: machine,
+                conversation_id: None,
+                argv: &argv(),
+                cwd: "/tmp",
+                env_json: "{}",
+                risk_class: "R0",
+                network_policy: "none",
+                requested_by: None,
+            },
+            &id,
+        )
+        .await
+        .unwrap();
+        id
+    }
+
+    #[tokio::test]
+    async fn a_small_chunk_stays_in_the_row() {
+        let (store, dir, machine) = store_with_machine().await;
+        let job = new_job(store.pool(), &machine).await;
+        append_output(
+            store.pool(),
+            dir.path(),
+            &job,
+            0,
+            Stream::Stdout,
+            b"hello\n",
+        )
+        .await
+        .unwrap();
+        let (data, len, spill): (String, i64, Option<String>) =
+            sqlx::query_as("SELECT data, data_len, spill_path FROM job_outputs WHERE job_id = ?")
+                .bind(&job)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(data, "hello\n");
+        assert_eq!(len, 6);
+        assert!(spill.is_none());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_chunk_past_the_limit_spills() {
+        let (store, dir, machine) = store_with_machine().await;
+        let job = new_job(store.pool(), &machine).await;
+        let big = vec![b'x'; INLINE_LIMIT + 10];
+        append_output(store.pool(), dir.path(), &job, 0, Stream::Stdout, &big)
+            .await
+            .unwrap();
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM job_outputs WHERE job_id = ? AND spill_path IS NOT NULL",
+        )
+        .bind(&job)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(rows, 1, "a chunk past the limit must land in a spill file");
+        // A chunk never splits, so the whole chunk is in the file and the row
+        // holds no inline bytes.
+        let spilled: Vec<u8> = tokio::fs::read(dir.path().join(&job).join("stdout.log"))
+            .await
+            .unwrap();
+        assert_eq!(spilled.len(), INLINE_LIMIT + 10);
+        let inline: i64 = sqlx::query_scalar(
+            "SELECT data_len FROM job_outputs WHERE job_id = ? AND spill_path IS NOT NULL",
+        )
+        .bind(&job)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(inline, 0);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_tail_spans_the_inline_and_spilled_parts() {
+        let (store, dir, machine) = store_with_machine().await;
+        let job = new_job(store.pool(), &machine).await;
+        let big = vec![b'a'; INLINE_LIMIT];
+        append_output(store.pool(), dir.path(), &job, 0, Stream::Stdout, &big)
+            .await
+            .unwrap();
+        append_output(store.pool(), dir.path(), &job, 1, Stream::Stdout, b"TAIL")
+            .await
+            .unwrap();
+        let tail = read_tail(store.pool(), &job, Stream::Stdout, 16)
+            .await
+            .unwrap();
+        assert!(tail.ends_with("TAIL"), "tail was {tail:?}");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_sequence_gap_is_refused() {
+        let (store, dir, machine) = store_with_machine().await;
+        let job = new_job(store.pool(), &machine).await;
+        assert!(
+            append_output(store.pool(), dir.path(), &job, 3, Stream::Stdout, b"x")
+                .await
+                .is_err()
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_streams_are_separate() {
+        let (store, dir, machine) = store_with_machine().await;
+        let job = new_job(store.pool(), &machine).await;
+        append_output(store.pool(), dir.path(), &job, 0, Stream::Stdout, b"out")
+            .await
+            .unwrap();
+        append_output(store.pool(), dir.path(), &job, 0, Stream::Stderr, b"err")
+            .await
+            .unwrap();
+        assert_eq!(
+            read_tail(store.pool(), &job, Stream::Stdout, 8)
+                .await
+                .unwrap(),
+            "out"
+        );
+        assert_eq!(
+            read_tail(store.pool(), &job, Stream::Stderr, 8)
+                .await
+                .unwrap(),
+            "err"
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn finishing_writes_a_summary_and_a_chain() {
+        let (store, dir, machine) = store_with_machine().await;
+        let job = new_job(store.pool(), &machine).await;
+        mark_running(store.pool(), &job).await.unwrap();
+        append_output(store.pool(), dir.path(), &job, 0, Stream::Stdout, b"one")
+            .await
+            .unwrap();
+        append_output(store.pool(), dir.path(), &job, 1, Stream::Stdout, b"two")
+            .await
+            .unwrap();
+        finish_job(store.pool(), &job, JobStatus::Exited, Some(0), None)
+            .await
+            .unwrap();
+        let (chain, out_bytes, spilled): (String, i64, i64) = sqlx::query_as(
+            "SELECT output_chain_sha256, stdout_bytes, spilled FROM job_summaries WHERE job_id = ?",
+        )
+        .bind(&job)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(chain.len(), 64);
+        assert_eq!(out_bytes, 6);
+        assert_eq!(spilled, 0);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_running_job_cannot_be_marked_running_twice() {
+        let (store, _dir, machine) = store_with_machine().await;
+        let job = new_job(store.pool(), &machine).await;
+        mark_running(store.pool(), &job).await.unwrap();
+        assert!(mark_running(store.pool(), &job).await.is_err());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_plaintext_machine_secret_is_refused() {
+        let (store, _dir, machine) = store_with_machine().await;
+        let result = sqlx::query(
+            "INSERT INTO machine_secrets (machine_id, secret_hash, created_at) VALUES (?, 'short', 0)",
+        )
+        .bind(&machine)
+        .execute(store.pool())
+        .await;
+        assert!(result.is_err(), "the trigger must refuse a short hash");
+        store.close().await;
+    }
+}

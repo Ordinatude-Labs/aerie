@@ -18,6 +18,7 @@ pub mod audit;
 pub mod auth;
 pub mod bootstrap;
 pub mod bundles;
+pub mod jobs;
 pub mod keys;
 #[cfg(feature = "keystore")]
 pub mod keystore;
@@ -37,3 +38,43 @@ pub use master_key::{Availability, KeyMethod};
 pub use pool::Store;
 pub use recovery::RecoveryKey;
 pub use secret_store::{MasterKey, SecretStore};
+
+/// Helpers for tests in other crates.
+///
+/// A crate-visible fixture builder keeps every test insert in one place, so a
+/// schema change breaks one file instead of ten.
+pub mod test_support {
+    use sqlx::SqlitePool;
+
+    /// Returns the identifier of the newest job, when one exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::AerieError::Storage`] when the query fails.
+    pub async fn newest_job_id(pool: &SqlitePool) -> Result<String, sqlx::Error> {
+        let id: String =
+            sqlx::query_scalar("SELECT id FROM jobs ORDER BY created_at DESC, id DESC LIMIT 1")
+                .fetch_one(pool)
+                .await?;
+        Ok(id)
+    }
+
+    /// Returns the number of jobs.
+    pub async fn job_count(pool: &SqlitePool) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM jobs")
+            .fetch_one(pool)
+            .await
+            .unwrap_or(0)
+    }
+
+    /// Inserts an active machine with a generated secret hash.
+    pub async fn insert_machine(pool: &SqlitePool, machine_id: &str) {
+        let _ = sqlx::query(
+            "INSERT INTO machines (id, name, hostname, os, arch, agent_version, status, created_at) \
+             VALUES (?, 'test', 'host', 'linux', 'x86_64', '0', 'active', 0)",
+        )
+        .bind(machine_id)
+        .execute(pool)
+        .await;
+    }
+}

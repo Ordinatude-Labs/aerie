@@ -52,6 +52,17 @@ impl RiskClass {
         }
     }
 
+    /// Returns the stored name, as the database holds it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::R0 => "R0",
+            Self::R1 => "R1",
+            Self::R2 => "R2",
+            Self::R3 => "R3",
+        }
+    }
+
     /// Returns the short label that the UI shows.
     #[must_use]
     pub const fn label(self) -> &'static str {
@@ -107,5 +118,11 @@ mod tests {
     #[test]
     fn default_is_r2() {
         assert_eq!(RiskClass::default(), RiskClass::R2);
+    }
+
+    #[test]
+    fn a_class_has_a_stored_name() {
+        assert_eq!(RiskClass::R0.as_str(), "R0");
+        assert_eq!(RiskClass::R3.as_str(), "R3");
     }
 }
