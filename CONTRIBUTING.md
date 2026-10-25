@@ -29,3 +29,11 @@ The exact commands land with Phase 0. The intended set is: `cargo fmt --check`, 
 ## License
 
 By contributing, you agree that your contribution is licensed under Apache-2.0.
+
+## Repository settings
+
+`main` is the default branch. The intent is to protect it: direct pushes are rejected and a pull request needs one approval.
+
+Branch protection is not yet enabled. The organization plan does not offer protected branches on a private repository, and the endpoint returns HTTP 403. The rules apply by convention until the plan changes or the repository becomes public. Enable protection before the repository gets a second contributor.
+
+The owner may bypass the rules while the project is at Phase 0.
