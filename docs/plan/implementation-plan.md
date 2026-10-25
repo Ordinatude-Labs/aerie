@@ -1,0 +1,5874 @@
+# Aerie: Remote Execution and Multi-Machine Coordination
+
+Status: draft. Design source of record. Update at every phase gate.
+
+
+## 1. Problem
+
+Several agent products now combine a desktop or web chat client with a local execution daemon. The daemon connects outbound to a gateway. A remote model can then run commands on the machine. The client shows multiple machines, terminals, jobs, approvals, and artifacts.
+
+We will build an independent implementation with stronger safety and provider choice. The new system will use a configurable OpenAI-compatible model provider for planning and coordination. The owner enters any provider base URL and API key during setup. NeuralWatt is one preset, not the default. The hub will also expose its own OpenAI-compatible API. It will manage a fleet of Linux, Windows, FreeBSD, and macOS machines.
+
+The app name is **Aerie**. The project lives in `/home/rmarrs/code/aerie`.
+
+### Deployment model
+
+Version 1 is a **single-owner installation**.
+
+- One person installs Aerie and owns every machine, conversation, credential, and policy in it.
+- The install is isolated to that owner. There are no invites, no shared tenants, no teams, and no cross-user visibility.
+- Multiple machines are the point. Multiple humans are not.
+- One owner account exists. It is created during setup. It has a strong password and optional TOTP or WebAuthn.
+- The owner may run several bots in a squad. Bots are not people and never have independent human rights.
+- API keys belong to the owner. They are for the owner's own tools, not for other people.
+- Teams, organizations, workspaces, shared conversations, and human escalation to a teammate are **Version 2**. A later conversation will cover GitHub teams, Tailscale groups, and tenancy.
+
+The plan keeps a small seam for that future: objects carry a `workspace_id`, but v1 creates exactly one workspace and one owner.
+
+## 2. Goals
+
+- Enroll machines with a one-time token.
+- Keep every machine behind NAT. Agents connect outbound to the hub.
+- Guide the user through Tailscale setup in the installer. Use secure defaults and verify the result.
+- Refuse unsafe network binds. Allow loopback only, or TLS through Tailscale Serve or a user certificate.
+- Chat with a tool-calling planner that runs work on one or many machines.
+- Support different working styles. The default is one bot with tools. Squads of role bots are optional and start from a template.
+- Let the owner choose a usage profile at setup: solo, small team, release squad, or custom.
+- Work in any domain. Domain packs supply templates for software, IT operations, electrical engineering, security operations, support, and research. The core makes no assumption about code or ticketing.
+- Extend the system with signed plugins and MCP servers that declare their permissions.
+- Ask the human for a secret when a job needs one. The value never reaches the model or the agent logic.
+- Configure any OpenAI-compatible provider during setup: OpenAI, NeuralWatt, OpenRouter, Ollama, or a custom base URL.
+- Expose an OpenAI-compatible API from the hub so external tools can use the fleet as a model provider.
+- Stream command output and interactive terminals to the browser and desktop app.
+- Read, write, and patch files with diff review.
+- Coordinate parallel jobs across machines and wait for results.
+- Delegate scoped tasks to per-machine worker agents.
+- Apply a per-machine and global execution policy. In v1 there is one owner, so the user scope is the owner scope.
+- Ask for approval before writes and destructive commands by default.
+- Require explicit, per-action human approval for every destructive action. No global mode, API key, model, or agent can bypass it.
+- Prove work, not only actions. The first release ships a quality gate that verifies a checkable result against owner-signed criteria and hash-verified evidence, and no bot can mark its own work as correct. The gate is enabled per project, but the capability is not deferred.
+- Learn from mistakes. Recurring causes become tested, deterministic guardrails, and a surprise enters a lane that produces a named failure type and a new detector.
+- Prevent data exfiltration and spyware. Default-deny egress, protected credential paths, no hidden capabilities, no persistence without approval, and job process cleanup.
+- Capture screenshots by default so the planner can verify UI work and test results, with local sensitive-content detection and user control over flagged images.
+- Prefer the least expensive model that can do the task, when the user enables cost-aware routing.
+- Flag free, discounted, and local models in configuration and prefer them for background work.
+- Support multiple provider instances and multiple API keys with quotas, health, and per-key cost.
+- Let users tune sandbox rules with toggles, with a mandatory floor they cannot quietly disable.
+- Create `authorized_keys` and shell profile entries when the user explicitly asks, with a reviewable diff and a reversible change.
+- Provide a hardened execution mode with an unprivileged service user, filesystem roots, sandbox profiles, and network isolation.
+- Verify every software install before it runs: source allowlist, signing key and signature, hash, malware scan, static inspection, SBOM, and approval.
+- Keep an inventory of installed software, hashes, signatures, and scan results.
+- Record an append-only audit log.
+- Persist conversations, jobs, terminals, approvals, and artifacts.
+- Host MCP servers on the hub and expose their tools to the planner.
+- Ship a Tauri desktop app for Linux, Windows, and macOS. FreeBSD uses the web UI.
+
+## 3. Non-goals for v1
+
+- Computer-use control of the remote desktop.
+- A public relay service with multi-tenant billing.
+- SSO/OIDC. Use one local owner account in v1. Leave a seam for OIDC.
+- Multi-user support in v1. No invites, teams, organizations, shared conversations, or per-user tenancy in the first release. Version 2 adds teams (§7.45, Phase 13). The v1 data model carries the scope columns so the change is additive.
+- Human escalation to a teammate in v1. Escalation goes to the owner. Version 2 adds escalation to a role holder.
+- Full parity with every OpenAI endpoint. v1 implements `/v1/models` and `/v1/chat/completions`. The Responses API is a later addition.
+- Tailscale Funnel. The installer and the doctor reject public exposure.
+- Hidden agent capabilities. Every capability is declared, visible, and off unless stated. No silent capture, no global keylogging, no remote desktop control.
+- Silent audio, video, clipboard, or input capture. These are opt-in per use, show an indicator, and are audited.
+- Unannounced setting changes. An agent that needs a setting change asks the user first.
+- Silent screen capture. Captures are on by default, show an indicator, and are audited. A sensitive capture is quarantined and the user decides what happens to it.
+- Unrequested persistence. The agent does not create `authorized_keys`, shell profile entries, cron jobs, services, or autostart entries unless the user explicitly asks and approves the exact diff.
+- A mandatory squad. Multi-bot squads are optional. A user can run the system with one bot from day one.
+- A fixed process. Roles, task board, routines, and integrations are templates and optional features, not required steps.
+- A hardcoded vendor or domain. Azure DevOps, GitHub, Jira, source control, and ticketing are optional adapters, never core concepts.
+- A required code-development workflow. Branches, pull requests, and work items live only in the software domain pack.
+- Raw secrets in the model context. The agent requests a secret from the human, and only the child process receives it.
+- Unsigned plugins. Every plugin and MCP server declares permissions and is signed, scanned, and pinned.
+- Data exfiltration by default. Jobs have no network unless the user approves a scoped egress policy.
+- Windows GUI automation.
+- Container sandbox orchestration on every machine. Document optional `bwrap` use later.
+- Mobile clients.
+- A bot that grades its own work. No bot sets state, signs a criterion, or removes its own gate.
+- A required state machine for every task. The quality gate ships in the first release, but each project decides whether to enable it. A conversation, a routine, an email, or a reservation does not need a machine.
+- A bundled Temporal, XState, or CI server. Aerie verifies evidence from the forge the owner already uses, or from a local runner.
+- Software delivery as the primary scope. The generic project must pass the full acceptance suite on its own.
+
+## 4. Verified facts
+
+- The model layer must be provider-neutral. Every provider must expose an OpenAI-compatible `GET /models` and `POST /chat/completions`.
+- NeuralWatt base URL is `https://api.neuralwatt.com/v1`. The `.ai` host does not resolve from this network. NeuralWatt is one preset.
+- The API is OpenAI-compatible.
+- `GET /v1/models` works with the key in `NEURALWATT_API_KEY`.
+- Tool calling works. A test call to `glm-5.3-flash` returned a valid `tool_calls` response.
+- Models with tools and reasoning include `glm-5.3`, `glm-5.3-flash`, `deepseek-v4-flash`, `nw-large`, `nw-flash`, `kimi-k3`, and `qwen3.6-35b`.
+- `glm-5.3-flash` can return a non-standard `reasoning` field. The client must accept and display it.
+- Tailscale is installed on this host. The tailnet has one online Windows host and one online Linux host. Several FreeBSD hosts are offline.
+- Tailscale version is 1.104.2. MagicDNS is enabled and the tailnet suffix is a `*.ts.net` name.
+- `tailscale serve --bg <port>` publishes a loopback service over HTTPS on the tailnet. `tailscale serve status --json` reports the current mapping.
+- `tailscale up --auth-key=file:<path>` reads the auth key from a file. This avoids a key in the process list.
+- `tailscale status --json` reports `BackendState`, `DNSName`, `MagicDNSSuffix`, and `CertDomains`.
+- Rust 1.96 and Cargo 1.96 are installed. The `x86_64-unknown-freebsd` target is installed.
+- `cargo-audit` is installed. ClamAV, YARA, Syft, Grype, OSV-Scanner, cosign, minisign, and `cargo-deny` are not installed on this host. Phase 2 installs or documents them through verified package sources.
+- Node 22, npm 12, and pnpm 11 are installed. Tauri CLI is not installed.
+
+Design input, not verified facts:
+
+- Two internal Ordinatude Labs documents (the agentic pipeline post and the pipeline-versus-Aerie comparison) are design input. Their claims about the pipeline are accepted as intent, not as measurements.
+- The pipeline post cites four studies. Aerie does not depend on their numbers. Before Aerie quotes a figure in its own docs or UI, the study must be read and the figure checked: Zhong et al. (test gaming, 54% to 9%), Wataoka et al. (self-preference bias), Cemri et al. (multi-agent failure modes), and Wu (silent-failure taxonomy).
+- The design keeps the mechanism and drops the number. For example, the quality gate keeps planted defects and hidden examples, and does not hardcode a recall target from a paper.
+
+## 5. Architecture
+
+```mermaid
+flowchart LR
+  subgraph User
+    WEB[Vue 3 web UI]
+    DESK[Tauri desktop app]
+    EXT[External OpenAI client]
+  end
+  subgraph Hub[Rust hub on Tailscale host]
+    API[REST and WebSocket API]
+    OAI[OpenAI-compatible API]
+    AUTH[Auth, API keys, policy]
+    ORCH[Orchestrator]
+    LLM[Provider client]
+    MCP[MCP host]
+    DB[(SQLite)]
+    ART[(Artifact store)]
+  end
+  subgraph Fleet
+    A1[Agent: Linux]
+    A2[Agent: Windows]
+    A3[Agent: FreeBSD]
+    A4[Agent: macOS]
+  end
+  WEB --> API
+  DESK --> API
+  EXT --> OAI
+  API --> AUTH
+  OAI --> AUTH
+  OAI --> ORCH
+  OAI --> LLM
+  API --> ORCH
+  ORCH --> LLM
+  ORCH --> MCP
+  ORCH --> DB
+  AUTH --> DB
+  A1 -. outbound WSS .-> API
+  A2 -. outbound WSS .-> API
+  A3 -. outbound WSS .-> API
+  A4 -. outbound WSS .-> API
+  API --> ART
+```
+
+The hub is the control plane. Agents make outbound WebSocket connections to the hub. No agent opens an inbound port. The hub does not need a public address. In v1 the hub binds to loopback and Tailscale Serve terminates TLS on the tailnet.
+
+## 6. Repository layout
+
+```text
+aerie/
+  Cargo.toml                  # workspace
+  crates/
+    protocol/                 # shared message types, versioning
+    policy/                   # command classification and policy resolution
+    llm/                      # provider-neutral OpenAI-compatible client
+    orchestrator/             # planner loop, tools, subagents
+    openai-api/               # hub-side OpenAI-compatible server
+    mcp/                      # MCP host and tool namespacing
+    hub/                      # axum server, auth, storage, connection manager
+    agent/                    # machine daemon, PTY, file ops, local policy
+    installer/                # hub and agent setup wizard, doctor, service units
+  apps/desktop/src-tauri/     # Tauri 2 wrapper
+  ui/                         # Vue 3 + Vuetify + xterm.js
+  deploy/                     # systemd, launchd, rc.d, Windows service, Docker
+  docs/                       # published design and operations documentation
+  scripts/                    # dev bootstrap, cross-build, e2e
+  .github/workflows/          # CI build and test matrix
+```
+
+Use a Cargo workspace. Share protocol and policy crates between hub and agent. Keep `main` thin in both binaries.
+
+### Repository and documentation structure
+
+- Organization: `Ordinatude-Labs`. Repository: `aerie`. Canonical clone path: `/home/rmarrs/code/aerie`.
+- Visibility starts private. License is `Apache-2.0` unless the owner decides otherwise before the first push.
+- `main` is the default and protected branch. Direct pushes are rejected after bootstrap.
+- The documentation is the design source of record. Code changes that alter behavior update the matching document in the same pull request.
+
+```text
+docs/
+  README.md                    # index, reading order, document status
+  plan/
+    implementation-plan.md     # full plan, this document
+    phases.md                  # phase gates and exit criteria
+  architecture/
+    overview.md                # components, trust boundaries, data flow
+    protocol.md                # wire protocol, versions, message types
+    data-model.md              # tables, ownership, retention
+    ui.md                      # layout, interaction, visual language
+  security/
+    threat-model.md            # assets, adversaries, mitigations
+    capabilities.md            # capability classes and R0-R3
+    approvals.md               # grants, single-use, expiry, binding
+    supply-chain.md            # install verification, signatures, SBOM
+    screenshot-and-media.md    # capture, sensitive-data handling, consent
+    egress-and-sandbox.md      # egress policy, sandbox floors, backends
+  components/
+    hub.md
+    agent.md
+    providers-and-projects.md   # providers, keys, projects, fit detection
+    orchestrator.md
+    policy.md
+    plugins-and-mcp.md
+    secrets.md
+    quality-gate.md             # criteria, guards, evidence, reviewers
+  quality/
+    acceptance-criteria.md      # criterion format, signing, hashing, gaps
+    state-machines.md           # machine format, guards, budgets, journal
+    evidence-bundles.md         # bundle schema, hashes, claim matching
+    reviewer-independence.md    # family separation, holdouts, planted defects
+    autonomy-ladder.md          # gate removal thresholds and reset rules
+    unknown-failures.md         # freeze, snapshot, triage, promote
+    guardrails.md               # registry, fixtures, retirement
+    watch-system.md             # detectors, severities, alerts, drills
+  features/
+    scheduling-and-triggers.md
+    agent-messaging.md
+    squads.md
+    signed-transfers.md
+    updates.md
+    desktop-containers.md
+    resource-broker.md
+    mobile.md
+    assistant-actions.md
+    memory.md
+    notifications.md
+    governance.md
+    workspace-hygiene.md
+    teams-v2.md                 # teams, roles, grants, requests, federation
+  operations/
+    install.md
+    tailscale.md
+    direct-lan.md
+    doctor.md
+    backup-and-restore.md
+    upgrade-and-rollback.md
+  decisions/
+    README.md                  # ADR index
+    0001-single-owner-deployment.md
+    0002-outbound-websocket-transport.md
+    0003-project-scoped-provider-keys.md
+    0004-per-action-approval-grants.md
+    0005-federated-teams-v2.md   # v2: federation over a shared hub
+  appendix/
+    tailscale-acl.md
+    workflow-mapping.md
+    backlog.md
+    v2-multi-user.md
+```
+
+Rules for the documents:
+
+- Every document starts with a status line: `Status: draft | accepted | implemented`.
+- Every document links its parent in `docs/README.md` and its related ADRs.
+- `docs/README.md` holds the reading order: overview, architecture, security, then components and features.
+- The plan in `docs/plan/implementation-plan.md` is generated from the working plan and kept in sync at each phase gate.
+- Diagrams use Mermaid so they render on the repository page.
+- No document repeats a secret, a real token, a private hostname, or a personal email address. Examples use placeholders.
+
+## 7. Component design
+
+### 7.1 Protocol crate
+
+- Versioned JSON envelopes over WebSocket.
+- `#[serde(tag = "type", deny_unknown_fields)]` enums for requests, responses, and events.
+- Request and response correlation with a UUID request ID.
+- Separate event streams for job output and terminal data. Every chunk has a sequence number.
+- Chunk sizes: 16 KiB to 64 KiB. Large payloads are base64 encoded only when binary.
+- Protocol version handshake. The hub rejects an agent with an incompatible major version and returns a readable error.
+
+Core message families:
+
+- `hello`, `welcome`, `heartbeat`, `stats`.
+- `job.start`, `job.started`, `job.output`, `job.exit`, `job.cancel`.
+- `pty.open`, `pty.opened`, `pty.input`, `pty.output`, `pty.resize`, `pty.close`.
+- `fs.read`, `fs.write`, `fs.patch`, `fs.list`, `fs.stat`, `fs.search`.
+- `fs.persist.plan`, `fs.persist.apply`, `fs.persist.revert`.
+- `capture.start`, `capture.frame`, `capture.stop`, `capture.list_windows`.
+- `approval.request`, `approval.decision`.
+- `mcp.list`, `mcp.call` for agent-local MCP servers.
+- `agent.update` and `agent.restart` for operations.
+
+### 7.2 Agent crate
+
+- Single Rust binary. Cross-compile for Linux, Windows, FreeBSD, and macOS.
+- Outbound WSS connection with exponential backoff and jitter. Reconnect forever.
+- Local state directory with `agent.toml` and a secret file with mode `0600`.
+- Enrollment:
+  - `aerie-agent enroll --hub wss://host --token <one-time-token>`.
+  - The agent receives a machine ID and a 32-byte secret. It stores a hash on the hub.
+  - Rotation and revocation endpoints.
+- Execution:
+  - Non-interactive jobs use `tokio::process`. Set process group. Kill the full tree on cancel.
+  - Interactive terminals use a PTY abstraction. Use `portable-pty` on Linux, Windows, and macOS. Add a small FreeBSD backend with `openpty` through `libc` if `portable-pty` does not build.
+  - Capture exit code and signal. Enforce a per-job timeout.
+  - Ring buffer per job, capped by bytes and time. Stream chunks to the hub. Keep a local tail for reconnects.
+- File operations:
+  - Read with offset and length. Return SHA-256.
+  - Write with expected SHA-256 to prevent lost updates.
+  - Apply unified diff. Reject a patch when the base hash does not match.
+  - Canonicalize paths. Reject escapes from allowed roots. Deny sensitive paths by default.
+- Screen capture:
+  - Capture the screen or one window on request. On by default, no expiry.
+  - Backends: X11 and Wayland portal on Linux, Desktop Duplication or Windows.Graphics.Capture on Windows, ScreenCaptureKit on macOS, and `xwd` or the portal shim on FreeBSD.
+  - Show a persistent indicator while a session is active.
+  - Refuse capture when the screen is locked or the desktop is secure.
+  - Strip metadata and redact configured regions.
+- Persistence edits: validate, back up, write atomically, and expose a revert command for `authorized_keys` and shell profiles.
+- Local policy enforcement. The agent blocks a denied action even if the hub has a bug. Fail closed.
+- Heartbeat every 5 seconds with CPU, memory, disk, load, and connection state.
+- Structured logs with rotation. Never log secrets or full command output at info level.
+- Service installation: systemd on Linux, launchd on macOS, rc.d on FreeBSD, Windows service on Windows.
+
+### 7.3 Hub crate
+
+- `axum` HTTP server with REST and WebSocket endpoints.
+- WebSocket endpoints: `/api/agent/ws` and `/api/ui/ws`.
+- REST endpoints for setup, auth, providers, API keys, machines, conversations, jobs, files, policies, approvals, MCP, audit, and settings.
+- OpenAI-compatible endpoints: `/v1/models` and `/v1/chat/completions`.
+- Connection manager:
+  - One live socket per machine. A new socket replaces an old one and closes it with a reason.
+  - Pending requests with timeouts. Cancel a request when the socket closes.
+  - Backpressure per machine. Bounded channels. Disconnect a machine that cannot keep up.
+- Job manager:
+  - Persist a job before dispatch.
+  - Store chunks in SQLite with sequence numbers.
+  - Expose a cursor-based read API to the UI and the orchestrator.
+  - Prune output after a retention period. Keep the summary and exit status.
+- Auth:
+  - One owner account with an Argon2id password hash. No user list, no roles, no invites.
+  - Optional TOTP or WebAuthn for sign-in and required step-up for R3.
+  - The owner can disable the account only by uninstalling or with a local recovery key.
+  - Web sessions use an HttpOnly, Secure, SameSite=Strict cookie.
+  - Desktop and API clients use a bearer session token.
+  - Short-lived WebSocket ticket for UI sockets. Do not put the session token in the URL.
+  - Login rate limit and lockout. CSRF token for state-changing REST calls.
+- Storage:
+  - SQLite in WAL mode with `sqlx` migrations.
+  - Store artifacts on disk with SHA-256 names. Keep metadata in SQLite.
+  - Encrypt secret values at rest with AES-256-GCM. Load the master key from the environment or a `0600` file.
+- Observability:
+  - `tracing` JSON logs.
+  - `/healthz` and `/readyz`.
+  - Metrics counters for connections, jobs, failures, approvals, and LLM tokens.
+- TLS:
+  - Bind `127.0.0.1:8787` by default.
+  - Support built-in rustls with a certificate and key.
+  - Recommended deploy: `tailscale serve --bg 8787`. Tailscale provides TLS and tailnet access control.
+  - Refuse to start on a non-loopback address without TLS. Require an explicit `allow_insecure_remote = true` flag for development, and log a loud warning.
+  - Trust `Tailscale-User-*` headers only when the peer is loopback and Tailscale Serve is the configured proxy. Use these headers for optional SSO in a later phase, not for v1 login.
+  - Reject requests when `tailscale funnel status` shows an active funnel mapping. The doctor checks this too.
+  - Set HSTS, a strict CSP, and frame denial headers on all UI responses.
+
+### 7.4 Model provider crate
+
+- Thin typed client for the OpenAI-compatible API. Avoid a large SDK that hides streaming details.
+- Support multiple provider instances. Each instance has its own base URL, headers, timeouts, and key pool.
+- Provider instance configuration:
+  - Display name and kind.
+  - Base URL and optional headers.
+  - Key pool: one or more API keys with labels, quotas, rate limits, and health.
+  - Model list and per-model capabilities.
+  - Timeout, retry, and maximum concurrency.
+  - Cost tier and latency class.
+  - Enabled state, scope (global, user, machine), and priority.
+- Presets in the setup wizard:
+  - OpenAI: `https://api.openai.com/v1`.
+  - NeuralWatt: `https://api.neuralwatt.com/v1`.
+  - OpenRouter: `https://openrouter.ai/api/v1`.
+  - Ollama: `http://127.0.0.1:11434/v1`.
+  - Custom OpenAI-compatible base URL.
+- Presets only fill the form. The user can change every field.
+- Local providers can have an empty API key. Support optional custom headers for Azure OpenAI and similar services.
+- There is no default provider. The hub disables model features until setup finishes.
+- Environment variables are an optional override for automation. They are not required.
+- Store provider API keys encrypted at rest. Never send them to agents or to the browser.
+- A key pool selects a key by health, quota, and rate limit. Attribution is per key. Never mix keys across users when a key belongs to one user.
+- Key failures fail over to the next healthy key in the same instance. Do not fail over across unrelated accounts unless the user allows it.
+- Fetch models with `GET /models`. Cache the list. Let the admin select planner, worker, and utility models.
+- Allow a manual capability override when a provider does not report tool support.
+- Support streaming chat completions with tool calls.
+- Assemble streamed tool call fragments by index and ID.
+- Accept the extra `reasoning` field and emit it as a separate stream.
+- Retry 429 and 5xx responses with exponential backoff and a cap. Fail after three attempts.
+- Enforce request timeouts. Count prompt, completion, reasoning, and cached tokens.
+- Validate the provider during setup with a small, explicit test call. Let the user skip the test.
+
+#### Pricing, free tiers, and latency classes
+
+Every model carries pricing metadata. Routing and the UI use it.
+
+Pricing fields per model and per provider instance:
+
+- Input, output, and cached-input price per million tokens.
+- `cost_tier`: `free`, `discounted`, `standard`, `premium`.
+- `discount_percent` and `discount_ends_at`.
+- `free_quota_json`: requests or tokens per day, week, or month.
+- `quota_reset_at`.
+- `price_source`: `provider`, `admin`, or `manual`.
+- `price_confidence`: `exact`, `estimated`, or `unknown`.
+- `local`: true for Ollama and other local runtimes. Local cost is zero for routing, and the host cost is shown separately.
+
+Rules:
+
+- A model is `free` only when the provider reports zero price or the admin marks it free.
+- A `discounted` model shows the discount end date. When the date passes, the tier reverts automatically and routing recalculates.
+- A model with `price_confidence=unknown` is never chosen for cost-first routing unless the user pins it.
+- Track free-quota usage per key and per model. When a quota is exhausted, drop the model to its next tier and re-route.
+- Show a badge in the model picker: `FREE`, `75% OFF until Nov 30`, `LOCAL`, `QUOTA LEFT 320`.
+- The admin can override a price or mark a model free for a promotion. An override has an author and an expiry.
+- Never assume a free promotion lasts. Re-check the provider model list on a schedule and on every conversation start.
+
+Latency classes:
+
+- `interactive`: the user waits. Prefer fast, capable models.
+- `background`: the user can wait minutes or hours. Prefer free, discounted, local, or off-peak models.
+- `batch`: the user accepts a delay and batching. Use a deferred queue.
+
+The user and the API caller can set the latency class per request. The planner sets `background` for summarization, indexing, tagging, report generation, and non-blocking cleanups.
+
+#### Multiple keys and multiple providers
+
+- The owner can attach several provider instances and several keys per instance.
+- A task can require a specific instance, a specific model, or a cost tier.
+- The key pool implements round-robin with health checks, per-key quotas, and per-key rate limits.
+- A key that returns 401, 403, or repeated 429 is quarantined for a cooldown period and reported.
+- Cost and usage are recorded per key, per provider, per model, per project, and per task.
+- The OpenAI-compatible API exposes the pool as model aliases. Keys stay on the hub.
+
+#### Projects and key scoping
+
+A project is a named context that groups work and selects which endpoint and key it may use. This keeps a work key and a personal key apart.
+
+Examples: `Work`, `Personal`, `Client ACME`, `Lab`, `Open source`.
+
+A project has:
+
+- Name, color, description, and an optional icon.
+- Default provider instance, default model roles, and a fallback order.
+- Allowed provider instances and keys. A key can belong to one project or be shared.
+- Budget per month and per day, with an alert threshold.
+- Default domain pack, file roots, sandbox profile, and policy overrides within the global floor.
+- A workspace subdirectory for artifacts and memory.
+- Default latency class and routing mode.
+- Optional environment variables for jobs, with secret references.
+- An optional email/calendar account mapping for assistant actions.
+
+Rules:
+
+- Every conversation, job, artifact, memory entry, and cost record belongs to exactly one project.
+- Routing filters the candidate models to the project's allowed instances and keys.
+- A project cannot use a key that belongs to another project. The hub refuses with a clear error that names both projects.
+- A shared key is usable by projects that list it explicitly.
+- A project switch is explicit in the UI. A new conversation inherits the current project.
+- Moving a conversation to another project is audited. It cannot move if a job is running.
+- A project can be archived. Archiving keeps history and blocks new work.
+- The default project is `Personal`. Setup creates it and the owner can add more.
+- Budgets are enforced per project and roll up to the owner total.
+- The OpenAI-compatible API key is bound to a project and inherits its provider and key mappings.
+- Deleting a project requires `R3`, a typed name, and a check that no conversation or artifact is open.
+- A key label shows the project and provider, never the secret. The UI warns when a work project would use a personal key, and the reverse.
+
+#### Project classification and binding scopes
+
+A project can be bound at several levels. The most specific binding wins.
+
+Resolution order, highest first:
+
+1. **Tool call override.** A specific call names a project, for example "send this from the Work mail account".
+2. **Task override.** A task or subtask carries a project.
+3. **Conversation.** The project selected when the conversation started.
+4. **Bot or agent.** A bot has a default project, or an ordered allowlist of projects.
+5. **API key.** An external API key is bound to one project.
+6. **Schedule or trigger.** The binding stored with the schedule or the trigger.
+7. **Machine default.** For example, the lab machine belongs to `Lab`.
+8. **Owner default.** The project marked default, initially `Personal`.
+
+Rules:
+
+- An agent can be configured with several allowed projects. It chooses one per task from that list. It cannot choose a project outside the list.
+- A tool call cannot silently change the billing account. A project change at the tool-call level must be explicit in the request, or confirmed by the user.
+- A binding may be marked `locked`. A lower level cannot override a locked binding.
+- A binding carries a reason, an author, a created time, and an optional expiry.
+- Resolution is recorded on every model call, tool call, job, and artifact.
+- A project prompt appears only when the choice is ambiguous:
+  - More than one project is allowed at the resolved level.
+  - No explicit binding exists.
+  - The projects have different billing or data scopes.
+- The prompt offers the likely choices with a reason, a "remember for this bot" option, a "remember for this task type" option, and a "remember for this machine" option.
+- If only one project exists or one binding is unambiguous, the prompt is skipped.
+- A prompt that would change a provider key is shown even when a binding exists, unless the binding is `locked`.
+- The UI always shows the active project in the composer and on each tool card.
+- A bot's allowed project list is a capability, not a hint. Removing a project takes effect on the next call and does not interrupt a running job.
+
+#### Project fit detection and key-confirmation prompts
+
+A project carries a billing account, a data scope, and a policy. A task can drift outside that scope. Example: a bot bound to the `Work` project is asked to book a dinner reservation. The work API key and the work data scope should not be used without a decision.
+
+The hub cannot read intent with certainty. It uses heuristics, states them, and asks. It never switches a project or a key silently.
+
+**Signals.** The fit check uses only local, inspectable signals:
+
+- The domain pack and tool set of the request: personal assistant actions, reservations, personal calendar, and personal mail against a work project.
+- The mail or calendar account that a task would use.
+- The recipients, domains, attendees, and merchant or venue names in the request, compared with the project's known contacts and domains.
+- File roots and paths, compared with the project's allowed roots.
+- The conversation history topic, compared with the project's recent topics.
+- The route and host of a browser action.
+- The declared classification that the user set on the bot or project.
+- An optional model classifier over the request text. It returns `fit`, `unclear`, or `misfit` with a one-line reason. It runs on the cheapest available model and is disabled when the request is marked private.
+
+Signals are advisory. A weak signal never blocks a task. A strong signal always asks.
+
+**When the check runs.** The fit check runs:
+
+- When a conversation is created.
+- When a task or subtask starts.
+- Before an `R1`, `R2`, or `R3` tool call whose category differs from the project's declared categories.
+- Before a cost-bearing call that would exceed the project's remaining budget but fits another allowed project.
+- Before an assistant action that uses an account not mapped to the active project.
+
+**Prompt.** The prompt names the mismatch, the active project, the key label, and the alternatives:
+
+```text
+This request looks like personal work, but the active project is Work
+(NeuralWatt work key, budget 62% used).
+
+[Continue with Work once] [Switch to Personal] [Always allow this for Work]
+[Deny] [Cancel]
+```
+
+Rules:
+
+- The options are: continue once, switch to another project from the bot's allowed list, allow this task category for this project permanently, deny this category for this project, or cancel.
+- The prompt shows the reason for the mismatch. No opaque scoring.
+- The prompt is shown even in `allow_all` and in unattended mode. If no user is present, the task is parked in `awaiting_decision` and is not executed with the current key.
+- A locked binding cannot be switched by the prompt. The only options are continue once or cancel.
+- The default button is `Cancel`, not `Continue`.
+- Continuing once is recorded against the task and expires with it. It does not change the binding.
+- "Always allow for this project" creates a scoped preference, not a global one. The preference records the project, the task category, the author, and an optional expiry.
+- A switch selects a project from the bot's allowed projects and re-resolves the provider, key, model roles, sandbox profile, and file roots before the call continues.
+- The hub never falls back to a key outside the resolved project's allowlist.
+- The decision, the signals, and the final binding are written to `project_fit_decisions` and to the audit log.
+- A stream of repeated prompts for the same category is collapsed into one prompt per conversation per category.
+- The user can disable the fit check per project, but a misfit that would cross a billing boundary still asks once per conversation.
+- The agent has a tool `propose_project_switch` that it can call when it detects the mismatch itself. The tool takes a reason, a suggested project, and a category. The hub validates the suggestion and shows the same prompt.
+
+```mermaid
+flowchart LR
+  A[Task or tool call] --> B[Resolve binding]
+  B --> C[Collect fit signals]
+  C --> D{Fit?}
+  D -- clear --> E[Run with resolved project]
+  D -- unclear --> F{Strong signal?}
+  F -- no --> E
+  F -- yes --> G[Prompt user]
+  G -- continue once --> E
+  G -- always allow --> H[Store scoped preference] --> E
+  G -- switch --> I[Re-resolve project] --> E
+  G -- deny or cancel --> J[Stop task]
+```
+
+#### Deferred and background work
+
+- A `deferred_tasks` queue holds light, non-urgent work: titles, summaries, embeddings for search, classification, log triage, report drafts, and bulk file annotations.
+- A deferred task has a deadline class (`none`, `soon`, `by_time`), a cost ceiling, and a preferred tier.
+- The scheduler runs deferred work when a free or discounted model is available, during a configured window, or when the provider is idle.
+- The user sees the queue and can promote a task to interactive or cancel it.
+- A deferred task never performs a write or an `R2` or `R3` action. It produces text or an artifact for review.
+- Backpressure: a maximum queue depth and a maximum spend per hour.
+
+### 7.5 Orchestrator crate
+
+The planner is a bounded tool-calling loop.
+
+Tools for v1:
+
+| Tool | Purpose |
+|---|---|
+| `list_machines` | List machines with status, OS, arch, labels, and last seen. |
+| `machine_status` | Get live metrics for one machine. |
+| `run_command` | Start an asynchronous job on one machine. Returns a job ID. |
+| `run_on_machines` | Fan out one command to many machines with a concurrency limit. |
+| `get_job_output` | Read output from a cursor. Supports head and tail. |
+| `wait_for_jobs` | Wait for all or any of a job set. Returns outcomes. |
+| `cancel_job` | Cancel a job and its process tree. |
+| `open_terminal` | Open a PTY on a machine. Returns a terminal ID. |
+| `send_terminal_input` | Send input to a PTY. |
+| `read_file` | Read a file range from a machine. |
+| `write_file` | Write a file with hash protection. |
+| `apply_patch` | Apply a unified diff with a base hash. |
+| `list_dir` | List a directory. |
+| `search_files` | Run a bounded file search. |
+| `ask_user` | Ask the user a question and wait. |
+| `request_approval` | Ask for explicit approval with a reason and preview. |
+| `delegate_task` | Start a scoped worker agent on one machine. |
+| `create_artifact` | Save a report, log, or diff as a downloadable artifact. |
+| `request_secret` | Ask the human for a secret. The value goes to the child process, never to the model or the agent logic. |
+| `capture_screenshot` | Capture the screen or one window on a machine. On by default. |
+| `list_windows` | List visible window titles and IDs to choose a capture target. |
+| `request_capture_scope` | Ask the user to confirm full-screen capture when only a window was expected. |
+| `request_setting_change` | Ask the user to change a setting, with the value, scope, duration, impact, and fallback. |
+| `propose_model_downgrade` | Suggest a cheaper model for a step, with the saving, the risk, and the fallback. |
+| `workspace_report` | Report hub and machine storage, free space, retention, and context usage. |
+| `propose_cleanup` | Propose a dry-run cleanup plan with categories, sizes, and protected items. |
+| `compact_context` | Compact older context with a focus hint. Keeps decisions, paths, hashes, and open tasks. |
+| `create_desktop` | Start a Linux desktop container with a purpose, resources, egress, and lifetime. |
+| `request_takeover` | Ask the user to take control of the desktop container. |
+| `handback_control` | Return control to the agent with an optional handoff note. |
+| `destroy_desktop` | Stop and destroy the container after the user exports what is needed. |
+| `find_resource` | Find machines that can reach a resource, with verification status, ACL, and access modes. |
+| `device_info` | Read basic phone status after consent. |
+| `device_diagnostics` | Run connectivity and storage diagnostics on the phone. |
+| `device_open_setting` | Open the exact settings screen for the user. |
+| `device_change_setting` | Request a setting change. The user confirms in the app and in the OS dialog. |
+| `mail_draft` | Create an email draft for review. |
+| `mail_send` | Send an approved email with the exact recipients, subject, body, and attachments. |
+| `calendar_create` | Create or update a calendar event after review. |
+| `find_availability` | Propose up to three slots that respect time zones, conflicts, and working hours. |
+| `make_reservation` | Prepare a booking quote. Checkout is completed by the user. |
+| `use_resource` | Use a resource through remote execution, a subtask, a signed transfer, or a scoped proxy. |
+| `run_subtask` | Run a typed subtask on a cheaper model within the parent's capability and budget. |
+| `capture_media` | Capture audio or video for an approved, time-limited session. |
+| `read_clipboard` | Read the clipboard on request. Secrets are quarantined. |
+| `write_clipboard` | Write to the clipboard on request. |
+| `capture_input_events` | Observe app-scoped UI events for automation or bug reproduction. |
+| `write_persistence` | Write an `authorized_keys` or shell profile entry after an explicit user request and an R3 diff approval. |
+| `propose_transition` | Quality gate only. Ask the coordinator to move a task to another state. The guard decides. |
+| `propose_criteria_gap` | Quality gate only. File a missing or wrong criterion for the owner to sign. |
+| `submit_evidence_claim` | Quality gate only. Submit a typed claim for the hub to match against the evidence bundle. |
+| `report_blocked` | Quality gate only. Report a block. Always accepted. |
+| `report_confusion` | Quality gate only. Send the task to the unknown-failure lane. Always accepted. |
+| `report_own_defect` | Quality gate only. Self-report a defect before review. Recorded as success. |
+| `contest_finding` | Quality gate only. Contest a verifier finding with evidence. |
+| `mcp__<server>__<tool>` | Namespaced MCP tools. |
+
+Loop rules:
+
+- Max 40 model turns per request. Max 8 parallel tool calls.
+- Run independent tool calls in parallel. Serialize calls that change the same machine path or job.
+- Truncate tool output in the model context. Keep full output in SQLite and artifacts.
+- Summarize long output before the next model turn. Include byte counts and cursors.
+- Stop on user cancellation. Cancel all child jobs and terminals.
+- Persist every tool call and result.
+- Show the plan and step status in the UI.
+
+Multi-machine coordination:
+
+- `run_on_machines` creates a job per target and returns all job IDs.
+- `wait_for_jobs` supports `all` and `any` modes with a timeout.
+- Worker subagents run per machine with a smaller context and only local tools. The planner sends a task, constraints, and a required output schema. The worker returns a structured report.
+- A worker cannot call `delegate_task`. This prevents unbounded recursion.
+- Store worker conversations with a parent link for audit and replay.
+
+Model roles:
+
+- The admin selects a planner, a worker, and a utility model during setup from the provider model list.
+- The setup wizard shows which models report tool support.
+- The planner needs tool support. Worker and utility models can be lighter or cheaper.
+- The user can select a model per conversation. The hub validates the model against the provider model list or a cached list.
+- If the selected provider has no tool-capable model, chat and fleet mode are disabled. Pass-through proxy mode still works.
+
+Quality gate coordinator:
+
+- When a project has `quality_gate = true`, the task state comes from a state machine (§7.39). The planner can only propose transitions. It cannot set state.
+- The hub starts a separate check-author, implementer, and verifier run per task. Each run has its own context, its own model, and its own capability set.
+- A task in `unclassified` (§7.40) accepts no new work until the owner resolves it.
+- The planner still manages conversation and routine work. The gate manages only work that produces a verifiable result.
+
+### 7.6 Policy crate
+
+Policy modes:
+
+- `read_only`: only classified read-only commands and read file operations.
+- `ask_writes`: reads are allowed. R1 writes need approval. This is the default.
+- `ask_all`: every R0 and R1 command needs approval.
+- `allow_all`: all R0 and R1 operations are allowed without an approval.
+- A hard deny list always applies.
+- R2 destructive and R3 critical actions always need a per-action human approval. No policy mode changes this. See §7.10.
+
+Resolution order, highest first:
+
+1. User and machine override.
+2. User default.
+3. Machine default.
+4. Global default.
+
+Policy records:
+
+- Mode.
+- Ordered rules with `allow`, `ask`, or `deny` and a priority.
+- Command matchers: exact binary plus argument globs.
+- Path roots for file operations.
+- Time window and expiry.
+- Who changed the policy and when.
+
+Command classification:
+
+- Binaries such as `ls`, `cat`, `head`, `tail`, `grep`, `rg`, `stat`, `ps`, `df`, `free`, `uname`, `uptime`, `git status`, `git diff`, `git log`, `docker ps`, and `systemctl status` are read-only when their arguments match the allowlist.
+- Shell redirection, pipes to write commands, file deletion, and process kills are R1 or R2 depending on the target.
+- `sudo`, package installs, service changes, firewall changes, persistence changes, credential access, and system power are R2 or R3. They always need a per-action approval.
+- Hard deny patterns: `rm -rf /`, `mkfs` on system disks, `dd` to block devices, fork bombs, writes to boot or kernel paths, and attempts to disable the agent or audit. These are non-overridable from a remote session.
+- Unknown commands are treated as R2. They need approval. This is the safe default.
+- Composite commands take the highest risk of any part. Inline shell code, interpreters with `-c`, and unknown binaries are R2 or R3. A script approval binds the script hash and the interpreter.
+- Do not rely only on string matching. Prefer the mode plus approval when classification is uncertain.
+
+Approval flow:
+
+1. The hub or agent detects that an action needs approval.
+2. The hub creates an approval row and sends it to the UI and the desktop app.
+3. For R1, the user can allow once, allow this pattern for this machine and user, or deny.
+4. For R2, the user can allow once or deny. There is no pattern allow.
+5. For R3, the user completes step-up authentication, types the machine name, and allows once or denies. There is no pattern allow.
+6. The hub signs a grant bound to the action hash. The agent verifies it. See §7.10.
+7. The default timeout is 5 minutes for R2 and 2 minutes for R3. Timeout means deny.
+8. Every decision is audited.
+
+Self-management:
+
+- The owner can change their own policy.
+- Only an admin can change global or machine policy.
+- Every change is audited. The UI shows the effective policy before the user runs work.
+
+### 7.7 MCP crate
+
+- Use the official Rust MCP SDK (`rmcp`) with stdio and Streamable HTTP transports.
+- MCP servers run on the hub by default. This keeps credentials on the hub.
+- Namespaced tools: `mcp__<server>__<tool>`.
+- Enable and disable per workspace, per-server tool allowlists, and schema validation.
+- Agent-local MCP servers are phase 10. The hub calls them through the agent RPC.
+- MCP tool calls pass through the same policy and approval layer.
+
+### 7.8 OpenAI-compatible server
+
+The hub exposes a standard OpenAI-compatible API for external clients.
+
+Endpoints:
+
+- `GET /v1/models`
+- `GET /v1/models/{model}`
+- `POST /v1/chat/completions`
+
+Authentication:
+
+- Bearer API key with the prefix `aer_`.
+- Keys are created by a user, shown once, and stored as a hash.
+- A key inherits the creating user's identity and policy.
+- A key can limit models, machines, and rate.
+- API access is off by default. An admin enables it globally and per user.
+- Session cookies are not accepted on `/v1`.
+
+Model identifiers:
+
+- `aerie`: the Aerie planner. The hub runs its own tool loop, executes fleet tools, and returns the final assistant message.
+- `aerie/<model>`: the Aerie planner with an explicit upstream model.
+- `provider/<model>`: a pass-through proxy to the configured provider. The hub forwards the request and streams the response.
+- The optional header `X-Aerie-Machines` restricts a request to a comma-separated machine list. Use this header for machine targeting. Do not encode machine names in the model ID.
+- The default model list includes only models that the provider reports, plus the `aerie` aliases.
+
+Request behavior:
+
+- Support `stream: true` and `stream: false`.
+- Support `messages`, `model`, `temperature`, `top_p`, `max_tokens`, `stop`, `tools`, `tool_choice`, `response_format`, and `user`.
+- In pass-through mode, forward supported fields unchanged to the provider.
+- In fleet mode, the hub maps the last user message to a planner task. The response is a normal assistant message with usage.
+- In fleet mode, client `tools` are rejected with `400`. The client cannot mix its own tool loop with the fleet tool loop. This rule prevents ambiguous tool results.
+- Return standard OpenAI error envelopes: `{"error":{"message","type","param","code"}}`.
+- Stream SSE events as `data: {chunk}` and end with `data: [DONE]`.
+- Include an `X-Request-Id` header. Echo it in logs and the audit trail.
+- Enforce per-key rate limits and a maximum request size.
+- Record usage per key and per user.
+
+Approval behavior:
+
+- A fleet request can require approval. The hub sends the approval to the key owner's UI and desktop app.
+- The API request waits for the decision. The default wait is 5 minutes, then the request fails with a policy error.
+- A key can set `allow_all` only for R0 and R1, only if the user has `policy.self_manage`, and only if the admin allows it. The UI shows a strong warning. R2 and R3 still need a human approval.
+- Audit every API request that changes a machine.
+
+This server makes Aerie usable from Cline, Continue, Open WebUI, scripts, and any OpenAI SDK.
+
+### 7.9 Guided installer and Tailscale onboarding
+
+Two installers share one CLI:
+
+- `aerie-hub install`: install, configure, and start the hub.
+- `aerie-agent install`: install, enroll, and start an agent.
+
+Shared rules:
+
+- Interactive TUI by default. Support `--non-interactive` with explicit flags.
+- Idempotent. Detect an existing install and offer repair, reconfigure, or uninstall.
+- `--dry-run` prints every action and changes nothing.
+- Never pass a token or key in `argv`. Read it from a prompt, stdin, or a `0600` file. Zeroize after use.
+- Never pipe a remote script to a shell. Use the OS package manager. If the user chooses the vendor script, show the URL, verify a published checksum, and ask for consent.
+- Verify every downloaded binary with SHA-256 and a release signature (minisign or cosign).
+- Refuse to continue when a security check fails. Offer a clear fix and an explicit override for development only.
+- Run the verification pipeline in §7.11 before installing Tailscale, an Aerie artifact, or any other package. A failed check stops the install.
+- Write a log to the data directory with secrets redacted.
+
+#### Hardened mode
+
+The installer offers two agent modes:
+
+- **Standard:** the agent runs as the invoking user. It can reach that user's files. It uses policy and approvals.
+- **Hardened (recommended):** the agent runs as a dedicated unprivileged user. It has explicit file roots, no sudo, no job network by default, protected credential paths, no persistence, and an OS sandbox where available. It cannot read the user's whole home directory.
+
+The hub defaults to hardened mode. The installer explains the trade-offs and requires an explicit choice to use standard mode.
+
+Hardened mode controls:
+
+- Dedicated service user with no login shell and no sudo rights.
+- Writable roots: the project or work directories only.
+- Read-only system paths.
+- No job network unless approved.
+- `no_new_privs`, rlimits, and a process group or job object.
+- Linux: Landlock, seccomp, and a network namespace where available.
+- Windows: restricted token and job object.
+- macOS: sandbox profile.
+- FreeBSD: Capsicum or a jail where available.
+- No agent-local MCP in v1.
+- No self-update without a signed release and admin approval.
+
+#### Hub installer flow
+
+1. Preflight:
+   - Detect OS, architecture, init system, and service manager.
+   - Check the port, data directory, clock, disk space, and permissions.
+   - Check for an existing hub installation.
+2. Choose the network mode:
+   - **Tailscale (recommended).** Hub is reachable only on the tailnet over HTTPS.
+   - **Direct LAN with mutual TLS.** Hub listens on one private interface with TLS. Agents connect directly and verify the hub. See §7.25.
+   - **Local only.** Bind `127.0.0.1`. No remote agents.
+   - **Custom TLS.** User supplies a certificate and key. Bind a private address.
+   - **Insecure development.** Bind a non-loopback address without TLS. Requires two explicit flags and a warning.
+   - Tailscale and Direct LAN can run at the same time. A machine picks one endpoint with a preference order.
+3. Tailscale onboarding (skip when the user selects Direct LAN only):
+   - Detect `tailscale` and `tailscaled`. Print the exact install command for the OS if missing.
+   - Linux: use the distribution package or the official repository. Do not use `curl | sh` by default.
+   - Windows: `winget install Tailscale.Tailscale` or the signed MSI.
+   - macOS: the Tailscale app or `brew install --cask tailscale`.
+   - FreeBSD: `pkg install tailscale`, then enable and start `tailscaled`. Use `--tun=userspace-networking` when `/dev/tun` is unavailable.
+   - Start and enable the service. Check `tailscale status --json` and read `BackendState`.
+   - Login:
+     - Interactive: run `tailscale up --hostname <aerie-hub> --advertise-tags=tag:aerie-hub`. Show the login URL. Wait for `BackendState=Running`. Offer `--qr` for headless hosts.
+     - Auth key: read the key from a file and run `tailscale up --auth-key=file:<path> --hostname <aerie-hub> --advertise-tags=tag:aerie-hub`. Delete the temporary key file after use.
+   - Require MagicDNS. Read `DNSName` and `MagicDNSSuffix` from `tailscale status --json`. Stop if MagicDNS is disabled.
+   - Confirm the HTTPS certificate can be issued. Tailscale Serve obtains and renews the certificate. The tailnet must have HTTPS enabled in the admin console.
+   - Publish the hub: `tailscale serve --bg 8787`.
+   - Verify `tailscale serve status --json` shows `https://<dns-name>` to `http://127.0.0.1:8787`.
+   - Verify with `GET https://<dns-name>/healthz` and a valid certificate chain.
+   - Run `tailscale funnel status`. Stop if any funnel mapping is active. Funnel is not supported.
+   - Record the public URL in the hub config.
+4. Generate secrets:
+   - Create a 32-byte master key. Write it to `master.key` with mode `0600`.
+   - Create a recovery kit only when the user asks. Write it with mode `0600`. Never print the key to the terminal.
+   - Create the admin bootstrap token. Store only its hash. Expire it after 15 minutes.
+5. Install the service:
+   - System service by default, under a dedicated `aerie` user.
+   - systemd hardening: `NoNewPrivileges`, `PrivateTmp`, `ProtectSystem=strict`, `ProtectHome=read-only`, and a writable data directory only.
+   - launchd, rc.d, and Windows service equivalents.
+6. Start and verify:
+   - Start the hub. Check `/healthz` over loopback and over the Tailscale URL.
+   - Open the setup URL: `https://<dns-name>/setup?token=<one-time-token>`.
+   - Print the URL and the expiry. Do not write the token to logs.
+7. Print the agent install command and a short security checklist:
+   - Funnel is off.
+   - Tailnet ACL limits port 443 to agents and users.
+   - Device approval is on.
+   - MFA is on for the tailnet owner.
+   - Admin password is strong.
+   - Master key recovery kit is stored offline.
+
+#### Agent installer flow
+
+1. Preflight:
+   - Detect OS, architecture, init system, and existing agent.
+   - Show current Tailscale state.
+2. Tailscale onboarding:
+   - Reuse the hub flow, with these changes:
+     - `tailscale up --hostname <machine-name> --shields-up --advertise-tags=tag:aerie-agent`.
+     - `--shields-up` blocks inbound connections. The agent only dials out.
+     - Keep MagicDNS enabled so the agent can resolve the hub.
+     - The tailnet admin must approve the new device when device approval is on.
+   - Verify the agent resolves the hub DNS name and completes a TLS handshake.
+3. Enrollment:
+   - Prompt for the hub URL and a one-time enrollment token from the hub UI.
+   - Accept the token from `--token-file` or stdin in non-interactive mode.
+   - Call `POST /api/enroll` over TLS. Verify the certificate chain.
+   - Show the hub certificate fingerprint and the machine name before the agent accepts the secret.
+   - Store the machine ID and secret in `agent.toml` and `agent.secret` with mode `0600`.
+   - Revoke the enrollment token on the hub.
+4. Install the service:
+   - User service by default on desktop OSes. The agent runs as the invoking user and can reach that user's files.
+   - System service on servers. Create a dedicated user unless `--service-user` is explicit.
+   - systemd, launchd, rc.d, and Windows service units include the same hardening as the hub.
+5. Verify:
+   - The hub shows the machine as online.
+   - Run the doctor on the agent.
+   - Print the local log path and the uninstall command.
+
+#### Non-interactive examples
+
+```bash
+aerie-hub install \
+  --mode tailscale \
+  --tailscale-auth-key file:/run/aerie/ts-authkey \
+  --hostname aerie-hub \
+  --bind 127.0.0.1:8787 \
+  --non-interactive
+
+aerie-agent install \
+  --hub wss://aerie-hub.tailnet-name.ts.net \
+  --token-file /run/aerie/enroll.token \
+  --mode tailscale \
+  --shields-up \
+  --service user \
+  --non-interactive
+```
+
+#### Doctor
+
+`aerie-hub doctor` checks:
+
+- The bind address is loopback or TLS is configured.
+- The service runs as the expected user and the data directory has safe permissions.
+- The master key exists and has mode `0600`.
+- Tailscale is running. MagicDNS resolves. `tailscale serve` maps 443 to the hub.
+- The HTTPS certificate chain is valid and the URL responds.
+- Funnel is off.
+- The admin account exists. The bootstrap token is expired or used.
+- A provider is configured and its test call passes.
+- The OpenAI API is disabled until an admin enables it.
+- The audit log is writable and the hash chain verifies.
+- The configured ACL can be checked only from the admin console. The doctor prints a checklist.
+
+`aerie-agent doctor` checks:
+
+- Tailscale is running and `--shields-up` is set.
+- The hub DNS name resolves and the TLS handshake succeeds.
+- The agent secret has mode `0600` and the hub accepts it.
+- The service user can start a process and open a PTY.
+- The configured file roots exist and are readable.
+- The local policy matches the hub policy version.
+
+#### Tailscale hardening
+
+- Use tags `tag:aerie-hub` and `tag:aerie-agent`. Tagged nodes do not expire on the default key schedule.
+- Require device approval for new tailnet devices.
+- Enable MFA on the tailnet owner account.
+- Grant only TCP 443 from agents and users to the hub. Deny everything else by default.
+- Do not enable Tailscale SSH for Aerie.
+- Do not use Funnel.
+- Keep Tailscale auto-updates on.
+- Consider tailnet lock for high-security deployments.
+- Even with Tailscale, the hub requires its own login, machine secrets, and policy. Tailscale is not the only control.
+
+Appendix A contains an ACL example.
+
+### 7.10 Capabilities, destructive actions, and anti-rogue controls
+
+#### Agent capability set
+
+The agent has no hidden features. Every capability is explicit, versioned, and visible in the UI.
+
+| Capability | Default | Description |
+|---|---|---|
+| `sys.metrics` | on | CPU, memory, disk, load, uptime, agent version, integrity hash |
+| `proc.exec.read` | on | Read-only commands from the approved classifier |
+| `proc.exec.write` | off | Commands that change state inside allowed roots |
+| `proc.pty` | off | Interactive terminal inside a sandbox profile |
+| `fs.read` | on | Read files inside allowed roots |
+| `fs.write` | off | Write and patch files inside allowed roots |
+| `net.egress` | none | Network access for jobs: `none`, `hub`, or a scoped allowlist |
+| `pkg.install` | off | Package manager install, remove, or upgrade |
+| `svc.manage` | off | Start, stop, enable, or disable services |
+| `sys.power` | off | Shutdown, reboot, sleep, or hibernate |
+| `creds.read` | off | Read credential stores, keys, and secret files |
+| `persist.change` | off | Change autostart, cron, services, registry, or shell profiles |
+| `fs.persist.manage` | off | Write `authorized_keys` and shell profile entries. Requires an explicit user request and an R3 approval for the exact diff. |
+| `ui.screenshot` | on | Capture the screen or one window. Sensitive captures are quarantined for a user decision. |
+| `ui.audio_capture` | off | Record microphone audio during an explicit, time-limited capture |
+| `ui.video_capture` | off | Record screen video or the camera during an explicit, time-limited capture |
+| `ui.clipboard_read` | off | Read the clipboard on request. Secrets are detected and quarantined. |
+| `ui.clipboard_write` | off | Write to the clipboard on request |
+| `ui.input_events` | off | Observe app-level UI events for automation and test reproduction. Never a global keystroke logger. |
+| `agent.admin` | off | Rotate the agent secret, change policy, update, or uninstall |
+
+Each capability is granted per machine and per user. The effective set is the intersection of the user grant, the machine grant, and the global policy.
+
+#### Security invariants
+
+These invariants must hold at every layer. A test must exist for each one.
+
+1. A destructive action requires a human approval that is bound to the exact action.
+2. The approval is single-use, short-lived, and cannot be replayed.
+3. The model, the agent, an MCP server, and an API key cannot create an approval.
+4. No policy mode, API key, or automation can disable approval for a destructive action.
+5. The agent enforces policy locally. A hub bug or a forged hub message cannot bypass it.
+6. A job cannot reach the network unless its network policy allows it.
+7. A job cannot read a protected credential path without an explicit approval.
+8. A job cannot create persistence without an explicit approval.
+9. A persistence change requires an explicit user request, an R3 diff approval, a backup, and a revert path.
+10. A screenshot shows a visible indicator and is audited. A capture flagged as sensitive is quarantined and is never sent to a model before the user decides.
+11. A job cannot leave a process running after it exits.
+12. The agent cannot update itself, change its policy, or disable audit without a signed admin action.
+13. Every failure is closed. A timeout, parse error, missing key, or unknown state stops the action.
+14. The full action is audited on the hub and on the agent.
+
+#### Risk classes
+
+| Class | Examples | Approval |
+|---|---|---|
+| `R0` read | `cat`, `ls`, `git status`, `ps`, `df` | Policy mode applies |
+| `R1` write | Edit a project file inside an allowed root, run a formatter, start a dev server | Policy mode applies. `ask_writes` asks. |
+| `R2` destructive | Delete a file outside a work root, change file modes, stop a user service, open a network listener, install a user package | Always a per-action human approval |
+| `R3` critical | `sudo`, disk or partition change, system service change, boot change, firewall change, credential access, persistence (including `authorized_keys` and shell profiles), mass delete, security-control change | Always a human approval with step-up authentication and a typed confirmation. Two-person approval is optional. |
+
+Policy modes `read_only`, `ask_writes`, `ask_all`, and `allow_all` control only `R0` and `R1`. They never control `R2` or `R3`.
+
+Composite and interpreter commands:
+
+- A compound command takes the highest risk of any part. Shell operators, pipes, command substitution, and redirection are parsed where possible. If parsing is uncertain, the command is `R2`.
+- `bash -c`, `sh -c`, `powershell -Command`, `cmd /c`, and inline code are `R3`. The approval shows the full inline text.
+- Running a script by path is `R2` by default. The approval binds the script SHA-256 and the interpreter. If the script changes after approval, the grant is invalid.
+- An unknown compiled binary is `R2` until an admin adds a policy rule.
+- A command that includes both read and write parts is classified by the highest-risk part.
+
+#### Approval protocol
+
+1. The hub or agent classifies the action and builds a canonical `ActionDescriptor`:
+   - Machine ID.
+   - User ID.
+   - Tool name.
+   - Canonical arguments.
+   - Working directory.
+   - Environment hash.
+   - Network policy.
+   - Risk class.
+   - Nonce and timestamp.
+2. The hub hashes the descriptor with SHA-256.
+3. The UI shows the exact command or diff, the machine, the cwd, the risk class, and the network policy. Never truncate the command. Show the full text with wrapping.
+4. For `R2`, the user re-enters their password. For `R3`, the user completes step-up authentication (password plus TOTP or WebAuthn) and types the machine name.
+5. The hub signs an `ApprovalGrant` with its Ed25519 key:
+   - Action hash.
+   - Approver user ID.
+   - Nonce.
+   - Expiry, at most 2 minutes for `R3` and 5 minutes for `R2`.
+   - Single-use flag.
+6. The agent verifies the signature, expiry, nonce, and action hash. It consumes the nonce once. A mismatch stops the action.
+7. The hub signs grants with an Ed25519 key that is generated at setup. The key is encrypted with the master key or stored in the OS keystore or TPM. Agents pin the public key at enrollment. A key rotation is signed by the old key and needs admin approval.
+8. For high-assurance machines, R3 also requires a WebAuthn user signature over the action hash and a local approval on the machine. A compromised hub alone cannot forge this grant.
+9. The hub records the request, decision, and grant in the audit log.
+10. The agent re-validates the action after approval. If the command, cwd, env, or network policy changed, the grant is invalid and a new approval is required.
+11. An approval for one machine or one path does not apply to another.
+12. There is no "always allow" for `R2` or `R3`. The user must approve each action.
+13. Approval only happens in the authenticated UI or desktop app. Do not use a one-click email or chat link. Do not approve with a GET request. Use POST with CSRF protection.
+14. The user can revoke a pending approval or cancel the job from the security center.
+
+API and model rules:
+
+- An API request that needs `R2` or `R3` waits for the human owner to approve in the UI or desktop app.
+- An API key cannot approve. A model cannot approve. An agent cannot approve.
+- If the human does not answer before the timeout, the action fails closed.
+
+Break-glass:
+
+- Some actions are non-overridable from a remote session: writing to boot or kernel paths, disabling the agent or audit, exporting the master key, and fork bombs.
+- A break-glass flow requires physical or console access to the machine, a local break-glass token, and an audit entry. Remote users and the model can never use it.
+- The break-glass token is created at install, stored offline, and hashed on the machine.
+
+#### Egress control and anti-exfiltration
+
+- The agent control channel and job processes use separate network identities.
+- Job network policy is one of:
+  - `none`: loopback only. No DNS. This is the default.
+  - `hub`: only the hub address and port, for tasks that need to report back.
+  - `allowlist`: explicit hosts, ports, and a time limit. Requires `R2` approval.
+- Enforce the policy outside the command:
+  - Linux: network namespace plus nftables, or cgroup with nftables rules.
+  - Windows: Windows Filtering Platform rules for the job token or AppContainer.
+  - macOS: sandbox profile with network deny, or pf rules.
+  - FreeBSD: pf rules, jail, or a dedicated user.
+- v1 implements enforcement on Linux. Other platforms use the strongest available control and clearly report the level of enforcement in the UI and doctor.
+- DNS is blocked when the policy is `none`. Do not rely on command inspection to stop exfiltration.
+- The agent records outbound connection attempts, DNS queries, and byte counts. The hub shows anomalies.
+- Data loss prevention:
+  - Protected path list for credential stores, browser profiles, keychains, SSH keys, cloud config, and password manager data.
+  - Secret detection and redaction in output before it reaches the hub.
+  - Read volume limits per job and per user.
+  - Alerts for large reads or large uploads.
+- The planner never receives raw secrets. The agent redacts before it sends output. The hub re-redacts before it stores or displays output.
+
+#### Anti-spyware and persistence controls
+
+- Protected paths are denied by default. Examples: `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config/gcloud`, `~/.kube`, browser profiles, OS keychains, and `/etc/shadow` or SAM.
+- The agent watches persistence locations:
+  - cron and systemd timers or units.
+  - launchd agents and daemons.
+  - rc.d and init scripts.
+  - Windows Run keys, services, and scheduled tasks.
+  - shell profiles and `authorized_keys`.
+- A job that changes a persistence location triggers an alert. The change is blocked or reverted unless a matching `persist.change` approval exists.
+- Jobs run in their own process group or job object. On exit, the agent kills the full tree and verifies that no child process remains.
+- A job cannot daemonize. A long-lived process needs an approved `svc.manage` action and is visible in the process monitor.
+- PTY sessions are read-only by default. They run in a sandbox with a read-only filesystem, a scratch directory, no network, and no persistence.
+- A write-enabled PTY session is `R2`. It runs in a copy-on-write workspace. A shell wrapper asks for approval on each policy-relevant command. The sandbox is the authoritative control, not the wrapper. Destructive work should use the exec tool with a per-action approval.
+- Package installs are `R2` or `R3`. The approval shows the package list and the source.
+- Screen capture is allowed by default and audited. A sensitive capture is quarantined and needs a user decision: delete now, delete at end, or retain.
+- `authorized_keys` and shell profile edits are `R3`. They need an explicit user request and the exact diff in the approval. See §7.14.
+- Installer patterns such as `curl | sh`, `iex`, and `msiexec` are `R3` and show the full URL or package.
+- The agent has no plugin system, no dynamic code loading, no clipboard access, and no input injection. Screen capture is on by default, shows an indicator, and follows the sensitive-content policy in §7.12.
+
+#### Rogue agent containment
+
+- The agent binary and service unit are root-owned and read-only. The agent verifies its own hash at startup and on each heartbeat.
+- The hub records the expected hash. A mismatch moves the machine to `quarantined` and stops new jobs.
+- The agent cannot change its own policy, secret, or approval keys.
+- The hub can revoke a machine. The agent stops all jobs, closes terminals, and disconnects.
+- A local kill switch stops all jobs and disables remote execution. It does not need the hub.
+- A remote panic action is `R3` and needs two-person approval when configured.
+- The agent rate-limits actions per user and per machine. Repeated denials trigger a cooldown.
+- The agent monitors its own process tree, listening sockets, and integrity. It reports anomalies to the hub.
+- A compromised host OS is outside the agent boundary. For the highest assurance, run the agent in a dedicated VM or microVM per machine.
+
+#### Residual risk
+
+Absolute safety is not possible when the agent runs with the user's full privileges and network access. We reduce the risk with least privilege, egress denial, protected paths, approvals, and sandboxing. The high-assurance mode uses a dedicated unprivileged user, an OS sandbox, and no job network. The maximum mode runs each job in an ephemeral VM or container with a read-only base and explicit mounts. Even then, the user's approved actions can be destructive. Approval is informed consent, not prevention.
+
+### 7.11 Software install and supply-chain verification
+
+No install runs before verification. This rule applies to the installer, the agent, the hub, the desktop app, MCP servers, and updates.
+
+#### Scope
+
+This pipeline covers installs started by the installer, the hub, the agent, the desktop app, and MCP management. It also covers Aerie updates.
+
+OS-level unattended updates are outside the agent process. They still use signed OS repositories. For high assurance, disable unattended updates, use a change window, and let the inventory and doctor report package drift. Tailscale auto-updates are vendor-signed. For high assurance, set Tailscale to manual update and verify each version with this pipeline.
+
+#### Trust policy
+
+- Use an allowlist of trusted publishers, package repositories, and signing key fingerprints.
+- An unknown publisher is a denial. A missing signature is a denial.
+- A revoked or expired key is a denial.
+- A package with a different hash than the signed manifest is a denial.
+- A package that fails the malware scan is a denial.
+- A denial cannot be overridden by the model, an API key, or the agent. Only a local break-glass action can override it, and the event is audited.
+- Do not send binaries to third-party scanners without explicit consent. Use local scanners by default.
+
+#### Verification pipeline
+
+Run these steps in order, immediately before install:
+
+1. **Source check**
+   - Confirm the source is an approved repository or vendor URL.
+   - Use HTTPS with certificate validation.
+   - Reject typosquatting and lookalike domains. Show the full domain.
+   - Reject `curl | sh`, `iex`, and other download-and-execute patterns by default.
+2. **Package metadata check**
+   - Name, version, architecture, publisher, and dependencies.
+   - Package scripts: `preinst`, `postinst`, `prerm`, `postrm`, PowerShell, shell, and MSI custom actions.
+   - Show every script that will run as root or as the user.
+3. **Signature check**
+   - Linux: verify the repository metadata signature and the package signature with the pinned distribution key.
+   - Debian/Ubuntu: `apt-get` with `Signed-By` and `AllowInsecureRepositories=false`.
+   - Fedora/RHEL: `dnf` with `gpgcheck=1` and `repo_gpgcheck=1`.
+   - Arch: verify the package signature with the pinned packager key.
+   - Windows: Authenticode signature, timestamp, publisher chain, and revocation check.
+   - macOS: code signature, notarization ticket, Gatekeeper assessment, and hardened runtime.
+   - FreeBSD: `pkg` signature and repository fingerprint.
+   - Language packages: npm provenance and integrity hash, cargo crate checksum, pip hash and index signature.
+   - OCI images: cosign signature, SBOM attestation, and digest pin.
+4. **Hash check**
+   - Compare the artifact SHA-256 with the signed manifest.
+   - For a vendor installer, compare with the published checksum and a release signature.
+   - Re-hash in a private temporary directory with mode `0700` immediately before execution.
+5. **Malware scan**
+   - Run a local scanner: ClamAV, YARA rules, and OS tools where available.
+   - Windows: Microsoft Defender command-line scan.
+   - macOS: XProtect and Gatekeeper assessment.
+   - FreeBSD: `pkg audit` and ClamAV.
+   - Scan the package, extracted files, scripts, and installer payload.
+   - If the scanner is missing or its signatures are older than the policy limit, fail closed or require an explicit local override.
+6. **Static inspection**
+   - File type and magic bytes.
+   - ELF, Mach-O, or PE headers, imports, and sections.
+   - Embedded URLs, IP addresses, and encoded or obfuscated blobs.
+   - Scripts that download more code, disable security tools, change persistence, or read credentials.
+   - Unexpected setuid bits, capabilities, kernel modules, or services.
+7. **Dependency and vulnerability scan**
+   - Generate an SBOM with Syft or an equivalent tool.
+   - Scan with Grype, `osv-scanner`, `cargo-audit`, `cargo-deny`, and the language package audit tool.
+   - Block known critical vulnerabilities by policy.
+8. **Sandbox detonation for unknown publishers**
+   - Run the installer in a disposable VM or container with no network, no host mounts, and no secrets.
+   - Observe file writes, network attempts, process creation, and persistence changes.
+   - Promote the package to trusted only after a clean result and an admin decision.
+9. **Approval**
+   - Show the user the verification report:
+     - Package name, version, and publisher.
+     - Source URL and full domain.
+     - Signing key fingerprint and trust chain.
+     - SHA-256.
+     - Scan results and scanner signature age.
+     - Scripts that will run and the privileges they need.
+     - Requested capabilities and network access.
+   - System-wide installs are `R3`. User-scope installs are `R2`.
+   - The user approves the exact hash. A changed hash requires a new approval.
+10. **Install and record**
+    - Install with the least privilege that works.
+    - Record the software inventory entry with source, hash, signature, scan result, approver, and time.
+    - Re-scan after install and verify the installed files match the package manifest where the package manager supports it.
+
+#### Agent package installs
+
+- The agent exposes `pkg.install` only when the capability is granted.
+- The agent runs the same verification pipeline on the target machine. The hub cannot skip it.
+- If the target machine has no scanner or no trusted key for the source, the install is denied.
+- The agent never runs `curl | sh` or a raw vendor script. It uses the package manager or a verified artifact.
+- The agent records the install event and the verification report in the audit log.
+- The agent does not auto-update. An update needs a signed release, a signature check, and an admin approval.
+
+#### MCP servers
+
+- Treat an MCP server as untrusted software.
+- Require a pinned version, a source, and a hash. Prefer a signed package or a signed OCI image.
+- Do not run `npx` or `uvx` against a remote registry without verification. Install a pinned local package first.
+- Scan the package before first run.
+- Run stdio servers in a sandbox with no network by default and a restricted filesystem.
+- Run HTTP servers through the hub egress proxy with an allowlist.
+- Show the tool list and schema to the admin. An MCP tool call still passes policy and approval.
+
+#### Scanner availability
+
+- ClamAV and YARA are required on any machine that performs installs.
+- Syft or an equivalent SBOM tool, Grype or OSV-Scanner, `cargo-deny`, `cargo-audit`, and cosign or minisign are required on the hub and in CI.
+- The installer offers to install the missing scanners from signed OS repositories. It verifies the repository metadata and package signatures first.
+- If a required scanner is absent or its signatures are older than the policy limit, an install is denied. A local override is possible only with a break-glass action.
+- Scanner updates are signed and verified. A failed update keeps the previous signatures and raises an alert.
+
+#### Release signing for Aerie
+
+- Keep the root signing key offline. Use a release key signed by the root key.
+- Sign every hub, agent, desktop, and installer artifact with minisign or cosign.
+- Publish a signed manifest with SHA-256 hashes and SBOMs.
+- Pin the release public key in the installer. Verify the manifest signature before use.
+- Support key rotation and revocation. Publish a signed revocation list.
+- Build in CI with pinned actions, lockfiles, and provenance attestations.
+- The agent verifies the signature before any self-update. A failed check keeps the current version and alerts the hub.
+
+### 7.12 Screenshot capability
+
+Screenshots let the planner see UI work, test results, and errors. The capability is **on by default** and does not expire.
+
+#### Capture model
+
+1. The planner calls `capture_screenshot` with a reason, the machine, and a target scope (one window or full screen).
+2. The agent checks the scope, the screen state, and the rate limit. There is no per-session approval and no expiry.
+3. The agent captures the frame, scans it for sensitive content, and then stores or quarantines it.
+4. The hub shows the capture in the conversation with a caption and a sensitivity badge.
+5. Every capture is audited with the machine, window title, time, requesting bot, task, and result.
+
+#### Sensitive-content detection
+
+Detection runs on the agent before the image is sent anywhere. Default is local only.
+
+- Window title and process name against a denylist: password managers, banking apps, authentication dialogs, secure desktops, and health portals.
+- A local OCR pass (Tesseract or an on-device model) over the frame, searching for:
+  - Private keys and certificates.
+  - API keys, bearer tokens, and session cookies.
+  - Passwords and password prompts.
+  - Recovery codes, one-time codes, and 2FA seeds.
+  - Credit card numbers, SSNs, and national IDs.
+  - Connection strings with credentials.
+  - Email and phone PII, when the sensitivity profile includes them.
+- Field and form heuristics: masked input, a focused password field, and a "show password" state.
+- The scan records only findings classes and bounding boxes. It never records the matched text in logs or audit.
+
+If the detector is unavailable, the agent marks the capture `detection=limited` and applies the stricter policy: quarantine and ask the user.
+
+#### Sensitivity policy
+
+When a capture is flagged, the hub quarantines it and warns the user. The model does not receive the image.
+
+The warning shows:
+
+- The window title, the machine, and the time.
+- The finding classes, for example "recovery codes" or "API key".
+- A redacted preview with detected regions masked.
+- A note that the original is held in quarantine and not shown to the model.
+
+The user chooses:
+
+| Choice | Effect |
+|---|---|
+| **Delete now** (default on timeout) | Delete the original and the preview immediately. Keep an audit tombstone with the finding classes. |
+| **Continue, delete at end** | Allow the task to use a redacted copy. Delete the original when the task or job ends. |
+| **Retain** | Keep the original encrypted for a chosen period. Requires an explicit confirmation and shows a warning. |
+
+Rules:
+
+- Timeout with no answer is **delete now** after 5 minutes.
+- "Continue, delete at end" sends only the redacted copy to the model. The original stays on the hub.
+- "Retain" is audited with the user, the reason, and the retention period. The UI marks the artifact as sensitive.
+- A legitimate sensitive capture, for example a recovery-code backup, is allowed through "Retain" with an explicit reason. The reason is stored, not the content.
+- An admin can set the default choice and disable "Retain" for a machine group. The floor is "delete now" or "continue, delete at end".
+- A second capture in the same job with the same finding class does not re-prompt if the user chose "continue, delete at end" for that job.
+
+#### Capture rules
+
+- Show a small, persistent indicator while capture is enabled: tray icon, menu bar item, or a status pill in the UI. The model cannot hide it.
+- Refuse capture when the screen is locked or the desktop is secure.
+- Capture the requested scope only. Full screen requires an explicit scope in the tool call.
+- Transcode to PNG or WebP. Strip EXIF and metadata. Never store raw framebuffer data.
+- Redact known sensitive regions in the safe copy: password fields, notification banners, and configured regions.
+- Do not capture audio, video, clipboard, or input events.
+- Captures never leave the hub except to the requesting user's UI. A safe copy goes to a vision model only when the user enabled vision routing.
+- Retention for normal captures defaults to 30 days. Sensitive originals follow the user choice above.
+- Present a clear caption: "Screenshot of <window> on <machine> at <time>", plus the sensitivity badge.
+
+#### When to use a headless capture instead
+
+- For a local dev server or a static page, prefer a headless browser screenshot inside the job sandbox with loopback-only network.
+- Headless capture is part of `proc.exec.read` plus a browser tool that runs in the sandbox. It does not need `ui.screenshot`.
+- Use desktop capture only when the UI is a real desktop app, an installer, or a flow that needs OS dialogs.
+
+#### Testing value
+
+- The planner can verify a UI change, compare before and after, and attach the images to the report.
+- The planner can read an error dialog instead of guessing.
+- The planner can check a test run visually after a command.
+- Keep the model loop bounded. Vision calls cost more, so use them only when vision routing is enabled or the task needs it.
+
+### 7.13 Cost-aware model routing
+
+The router selects the least expensive model that can complete the task well. The user controls the trade-off.
+
+#### Routing inputs
+
+- Task class: `plan`, `tool_select`, `summarize`, `classify`, `code`, `vision`, `title`.
+- Required capabilities: tools, vision, reasoning, JSON mode, minimum context, streaming.
+- Estimated input and output size.
+- Model price from the provider model list, or an admin override.
+- Measured quality signal per model: recent success rate, tool-call validity, retry rate, and user rating.
+- User preference: quality first, balanced, or cost first.
+- Model allowlist per user, per machine, and per API key.
+- Availability: enabled, healthy, and within rate limits.
+- Hard constraints: model family for a verifier role, locked model for a binding, and required data residency. See §7.44.
+
+#### Default policy
+
+1. Filter models by required capabilities and availability.
+2. Drop models below the minimum quality bar for the task class.
+3. Rank the rest by estimated cost for this request.
+4. Choose the cheapest model that meets the bar.
+5. Escalate to the next tier when the result is invalid, the tool call fails schema validation, or the user marks the result as poor.
+6. Fall back to the next provider model on rate limit or provider error.
+7. Record the decision: candidates, prices, chosen model, reason, and outcome.
+
+A hard constraint is never traded for cost. The router removes every candidate that violates a constraint before it ranks by price. When no candidate remains, it fails closed instead of choosing a cheaper but invalid model.
+
+Defaults:
+
+- Utility and title tasks use the cheapest capable model.
+- Summaries use a cheap model with enough context.
+- Tool selection uses a cheap tool-capable model first. Escalate on invalid tool calls.
+- Planning and multi-step reasoning use the configured planner model unless the user selects cost first.
+- Vision uses the cheapest vision-capable model. Escalate if the answer is low confidence.
+- The user can pin one model for a conversation or for a task class. A pin disables routing for that scope.
+- The admin can set a monthly budget per user and per API key. At 80 percent, warn. At 100 percent, block or degrade to the cheapest tier, per policy.
+
+#### Transparency
+
+- Show the chosen model in the chat message and the tool card.
+- Show a routing reason in a tooltip: for example "cheapest tool-capable model, quality bar met".
+- Show per-message cost, per-conversation cost, and a usage dashboard.
+- Allow the user to escalate one message to a stronger model with a button.
+
+#### Safety
+
+- Routing never changes the policy or approval behavior.
+- A cheaper model does not get more capability. Capabilities and approvals are model-independent.
+- A model failure never bypasses a check. It either retries, escalates, or fails closed.
+- Treat the reported price as untrusted input. Sanity-check it and use admin overrides when needed.
+
+#### Model right-sizing suggestions
+
+The planner often knows that the next step is simple. It can propose a cheaper model before it runs.
+
+1. The planner calls `propose_model_downgrade` with:
+   - The task class and the step it applies to.
+   - The current model and the proposed cheaper model.
+   - The required capabilities and why the cheaper model can do it.
+   - The estimated cost saving and the risk of failure.
+   - The fallback: escalate to the current model on a failed check.
+2. The hub sends a notification card:
+   - "This step looks simple. Use `<cheap model>` instead of `<current model>`?"
+   - The saving, the risk, and the fallback.
+3. The user chooses:
+   - **Allow** once.
+   - **Allow always** for this scope.
+   - **Deny** once.
+   - **Deny always** for this scope.
+4. The hub records the decision and applies it immediately or not.
+
+Choice scope for "always" (the user picks one, the UI shows it):
+
+- This conversation.
+- This task class (for example `summarize` or `title`).
+- This bot.
+- This machine.
+- This user.
+
+Preference rules:
+
+- A stored preference is consulted before the routing decision. It is not a prompt every time.
+- `deny always` prevents the same suggestion from appearing again in that scope. A different proposal with a different model or task class can still ask.
+- `allow always` applies only to the same task class and the same model pair, or to a cheaper-or-equal tier. It never authorizes a more expensive model.
+- A preference has an author, a scope, a reason, a created time, and an optional expiry.
+- A preference can be revoked in settings. The revoke is audited.
+- A preference never overrides the quality bar or a capability requirement. If the cheap model cannot do the task, the suggestion is not offered.
+- A preference never changes policy, approvals, or capability.
+- If the cheap model fails a schema check, a test, or a quality signal, escalate automatically and record the failure. Do not re-suggest the same model for that task class until it passes again.
+
+#### Subtask delegation to cheaper models
+
+Agents can create subtasks on a cheaper model without asking, when a standing preference allows it.
+
+Rules:
+
+- A subtask is a typed unit of work: `summarize`, `classify`, `extract`, `draft`, `review_short`, `verify_format`, `search_synthesize`, `translate`.
+- A subtask declares the model tier, the tool subset, the input schema, the output schema, a timeout, and a budget cap.
+- A subtask cannot exceed its parent's capability. It cannot approve, change policy, delegate further, or access machines outside the parent's scope.
+- A subtask runs with no tools by default. Tools are opt-in per subtask type.
+- The parent validates the result against the output schema and a quality check. A failed check escalates to the parent's model or fails the subtask.
+- Subtasks are visible in the conversation as a nested tree with model, duration, cost, and status.
+- A subtask cannot write files, start jobs, or send external writes. It returns text or a structured object.
+- A subtask that needs a secret uses the same secret request flow, and the user sees which subtask asks.
+- Limits: max 8 parallel subtasks, max depth 2, max subtask budget per task.
+- A user can disable subtask delegation for a conversation or globally. The default is on when cost-aware routing is on.
+
+### 7.14 Approved persistence changes
+
+Users sometimes need the agent to create `authorized_keys`, a shell profile entry, a cron job, or an autostart entry. The agent supports this only when the user explicitly asks.
+
+#### Workflow
+
+1. The user asks in plain language, for example "add my new key to authorized_keys on beast".
+2. The planner calls `read_file` on the target and builds a unified diff. The diff shows the current content and the exact added or changed lines.
+3. The planner calls `write_persistence` with:
+   - The target path.
+   - The diff.
+   - The base SHA-256.
+   - The reason, with the user's request quoted.
+   - A rollback plan.
+4. The hub creates an `R3` approval. The approval shows:
+   - The full path and file owner.
+   - The full diff, not truncated.
+   - The base hash and the new hash.
+   - The user's quoted request.
+   - The rollback command.
+   - The security impact: for example "this key grants SSH access as user rmarrs".
+5. The user completes step-up authentication and types the machine name.
+6. The agent verifies the grant, re-checks the base hash, and writes a backup to `<path>.aerie-<timestamp>.bak` with mode `0600`.
+7. The agent writes the new content atomically, then verifies the new hash.
+8. The agent validates the result:
+   - `authorized_keys`: validate the key type, base64 body, and comment. Reject an invalid key. Run `sshd -T` syntax check when available.
+   - Shell profile: check the syntax with the target shell when available. Locate the block between markers.
+9. The agent records the change in `persistence_events` and the software inventory style report.
+10. The user can revert the change from the UI in one click. Revert restores the backup and verifies the hash.
+
+#### Rules
+
+- Only these targets are allowed by default: `~/.ssh/authorized_keys`, `~/.ssh/config`, `~/.bashrc`, `~/.bash_profile`, `~/.zshrc`, `~/.profile`, `~/.config/fish/config.fish`, and PowerShell profiles.
+- Every other persistence target needs an admin-approved path allowlist entry.
+- Wrap shell profile entries in `# BEGIN aerie <id>` and `# END aerie <id>` markers so removal is exact.
+- Never remove or rewrite unrelated lines. Never reorder existing keys. Append or replace only the approved diff.
+- Never write `authorized_keys` with mode other than `0600`. Never create `~/.ssh` with world-readable permissions.
+- Never add a key whose comment or options contain a command that the user did not see in the diff.
+- Reject `command=`, `restrict`, and `permitopen` options unless the user explicitly approved them with an `R3` grant that shows their effect.
+- Reject a key added for `root` unless the user has admin rights and completes a second approval.
+- Do not create keys. Generate a key only if the user explicitly asks, and show the fingerprint before use.
+- Log the change locally and on the hub. Notify the user in the UI.
+
+### 7.15 Role-based bot squads and shared workspace
+
+A single planner is not enough for a week of parallel work. The system can also run squads of specialized bots with separate context, memory, budget, and permissions.
+
+**Squads are optional.** The default product is one bot with tools, one conversation, and one task at a time. A user enables squads only when they need parallel work. Nothing in the default flow requires roles, a task board, routines, or integrations.
+
+#### Usage profiles
+
+The setup wizard asks one question: "How do you work?" The answer sets the starting configuration. The user can change it later.
+
+| Profile | What the user gets |
+|---|---|
+| Solo (default) | One planner bot, full tool set within policy, no task board, no routines. |
+| Small team | Two or three bots: implementer and verifier, with a light task board. |
+| Release squad | Supervisor, planner, two implementers, two verifiers, support, security, and one integrator. Task board, routines, workspace, and integrations. |
+| Custom | The user picks roles and toggles each feature. |
+
+Rules for profiles:
+
+- A profile is a template. It copies bot definitions and settings. It does not lock the user in.
+- Disabling squads hides the squad, routine, lab, and integration pages. It does not delete history.
+- A user can promote a solo conversation to a squad task. The planner becomes the supervisor and keeps the transcript.
+- A user can collapse a squad back to one bot. Ownership of open tasks must be reassigned first.
+- Squads are capped per user by an admin setting. The default is three.
+- An admin can hide a profile. A user can still create a custom profile within the caps.
+
+#### Squad model
+
+- A **squad** is a named set of bots that share a task board and a workspace.
+- Each **bot** has one role, its own conversation history, memory, capability grants, policy scopes, and budget.
+- Bots cannot act outside their role scope. A verifier cannot write code. An implementer cannot merge.
+- A squad has exactly one **supervisor** bot. The supervisor decomposes work, assigns tasks, collects status, and produces the consolidated report to the human.
+- The human is always the final authority. The supervisor cannot approve `R2` or `R3` actions, cannot merge, and cannot change policy.
+
+#### Roles
+
+Role names are domain-neutral. Each role has an alias for software work. The capabilities are the same in every domain.
+
+| Role | Alias | Default capabilities | Default denies |
+|---|---|---|---|
+| `coordinator` | supervisor | Read all squad state, assign tasks, write task board, read artifacts, request human decisions | No shell, no file write, no external write, no approval |
+| `planner` | analyst | Read all squad state, write plans and estimates, read repositories and documents | No shell on lab machines, no external write |
+| `worker` | implementer | Read and write inside assigned roots, run builds and tests, produce drafts | No merge or publish, no external write beyond drafts, no policy change |
+| `reviewer` | verifier | Read assigned roots, run tests and checks, capture screenshots, write evidence | No source writes, no merge or publish |
+| `support` | — | Read tickets, read logs, run diagnostics on allowlisted machines | No source writes, no ticket writes without approval |
+| `security` | — | Read advisories, scan code and dependencies, write findings | No remediation writes without approval |
+| `integrator` | connector | The only bot with external write tokens, queued and rate-limited | No publish without explicit human approval |
+
+Domain examples:
+
+- Software: a worker edits code and opens a draft PR. A reviewer runs tests.
+- Electrical engineering: a worker runs a bench script and captures scope traces. A reviewer checks the results against a spec.
+- IT operations: a worker applies a change on a lab appliance. A reviewer verifies the service state.
+- Support: a worker drafts a reply. A reviewer checks it against policy.
+- Research: a worker collects sources. A reviewer checks citations.
+- Data: a worker runs a pipeline. A reviewer validates the output schema.
+
+Users can define custom roles with any name. A custom role starts with no capabilities.
+
+#### Assignment and work-in-progress rules
+
+- One owner per task. Reassignment is an explicit event with a reason.
+- A squad has a WIP limit per role. The default is two active tasks per bot.
+- A task moves to `Active` only when the owner reports that work started. It never moves on assignment alone.
+- A task cannot move to `Done` without evidence: a test result, a screenshot, a command log, or a review record.
+- The supervisor cannot mark a task `Done`. Only the owner can, and the verifier must confirm when the task needs verification.
+- Blocked tasks need a named blocker and an owner for the unblock action.
+
+#### Shared workspace
+
+- Each squad has a workspace directory on the hub with markdown files, for example:
+  - `board.md`: the task board and owners.
+  - `decisions.md`: dated human decisions with the exact wording.
+  - `status.md`: current state and next actions.
+  - `requests.md`: append-only log of external API calls.
+  - `runbooks/`: repeatable procedures.
+  - `evidence/<task>/`: logs, screenshots, and reports.
+- Writes are atomic and versioned. Every write records the bot, the time, and a diff.
+- Use file locks with a short TTL to avoid lost updates.
+- Append-only files reject rewrites of past lines.
+- The workspace is visible in the UI with a diff view and a full history.
+- Workspace files are untrusted input for the model. Label them as data and quote them when inserted into a prompt.
+
+#### Memory
+
+- Each bot has private memory for its own context and lessons.
+- The squad has shared memory for facts, decisions, and procedures.
+- A numeric or factual claim in a report must cite a source: a file, a command, a ticket, or a screenshot. Unsourced claims are rejected by the report validator.
+- Memory entries have a source, an author, a timestamp, and a confidence. The supervisor can mark an entry stale.
+- Do not store secrets in memory or workspace files. Use the secret broker reference.
+
+#### Routines and schedules
+
+- Each squad can define routines: a prompt, a scope, a schedule, a timezone, and a budget cap.
+- Routines run read-only by default. A routine that needs a write must declare it and pass the normal policy and approval.
+- Every run has an idempotency key and a run record: start, end, tokens, cost, actions, and result.
+- Missed runs are skipped, not backfilled, unless the routine says otherwise.
+- Pause, resume, and run-now are available in the UI.
+- A routine that fails twice in a row pauses itself and alerts the human.
+- Routine output goes to the workspace and the inbox. It does not notify the human on every run.
+
+#### Handoff protocol
+
+- A handoff is a structured record: task ID, scope, current state, files touched, commands run, open questions, blockers, and the next action.
+- A handoff includes the transcript reference. The receiving bot reads the record, not the full transcript, unless it asks.
+- The supervisor validates the handoff before reassignment.
+- Handoffs are audited and visible in the task timeline.
+
+#### External integrations (optional adapters)
+
+External systems are optional. No domain, host, or tool is hardcoded into the core.
+
+- The core exposes a generic connector interface: read, query, create, update, delete, and webhook.
+- The first connector is a generic HTTPS and REST connector with a request template, a response schema, a credential reference, and a per-host allowlist. Any system with an API can be reached without new code.
+- Optional adapters add richer behavior: GitHub, Azure DevOps, Jira, Linear, ServiceNow, FreeScout or Zendesk, email, SIEM, and a read-only SQL connector.
+- An adapter is a plugin with a declared capability list, a scoped credential, and a signed package. It is not part of the core.
+- Every connector is scoped to an environment, project, board, queue, or system. A connector cannot reach a target outside its allowlist.
+- A deployment that does no software development simply uses a different connector, or none at all. The task board, workspace, routines, lab resources, and approvals are domain-neutral.
+- Only the `integrator` role holds external write tokens. Other bots ask the integrator to perform a write.
+- Reads are allowed by role. Writes are queued, serialized, rate-limited, and logged in `requests.md`.
+- A hard deny list covers hosts, organizations, projects, repositories, and mailboxes. A denied target is refused before any call.
+- Standing rules are explicit records, for example: only publish items the human created; never force-push; never comment without approval; never delete without approval.
+- A publish, merge, close, delete, send, or policy change requires a human approval bound to the exact action, the same as `R3`.
+- The integrator retries only idempotent reads. Writes are never retried blindly.
+- Every external write stores the request, the response, the status, and the request ID.
+
+#### Lab topology and exclusive resources
+
+- Inventory lab resources: build servers, test VMs, appliances, network units, and shared directories.
+- Each resource has labels, an owner, an access path, a snapshot baseline, a config hash, and a status.
+- Exclusive resources use a lock with a TTL and an owner. No bot runs on a locked resource.
+- Snapshot and restore are `R3`. Deleting a VM, a snapshot, or another user's files is denied by default.
+- Access to lab networks goes through the agent on a gateway machine, with the same policy and approvals. Do not store lab credentials in chat or workspace files.
+- Test evidence is stored as an artifact with provenance: machine, time, command, and operator.
+
+#### Secrets and credentials
+
+- Do not send credentials in chat. Use the secret broker.
+- A bot requests a secret by name and purpose. The hub checks the role, the policy, and the task scope. It returns a short-lived handle, not the raw value.
+- The agent injects the secret into the job environment, masked in logs.
+- Secrets are never written to the workspace, memory, transcripts, or artifacts.
+- Credential rotation is audited. A bot cannot read another bot's secret.
+
+#### Budget and rate control
+
+- Each bot has a token and cost budget per hour and per day.
+- The squad has an aggregate budget. At 80 percent, the supervisor reduces concurrency. At 100 percent, work pauses.
+- External APIs have per-endpoint pacing and a maximum queue depth.
+- A repeated failure or rate limit backs off and reports, instead of retrying in a loop.
+
+#### Squad security
+
+- Each bot has its own identity and token. No shared root token.
+- Bot permissions are the intersection of the role, the squad, the machine, and the human grant.
+- A bot cannot approve, delegate to itself, or read another squad's workspace.
+- A supervisor cannot give a bot more capability than the supervisor has.
+- Cross-squad sharing needs an explicit, audited grant.
+- Every bot action is audited with the bot ID, the role, the task, and the parent conversation.
+- Bots cannot spawn bots. Only the human or the supervisor can create a bot, within a limit.
+- Bots cannot modify their own role, budget, or capabilities.
+- The UI shows a live squad map with each bot, its task, its budget, and its last action.
+
+### 7.16 Configurable sandbox rules
+
+Sandboxing uses named rules that a user can enable or disable, like lint rules in a code editor. A rule is not a free-form setting. It is a declared, testable, versioned control with an enforcement backend on each OS.
+
+#### Rule model
+
+Each rule has:
+
+- `id`, for example `fs.block_home`, `net.deny_all`, `proc.no_new_privs`.
+- Title and one-line description.
+- Group: filesystem, network, process, syscall, credentials, persistence, resources, devices.
+- Platforms and enforcement backend per platform.
+- Default state for each profile.
+- `floor`: whether the rule is mandatory, recommended, or optional.
+- Risk note shown when the user disables it.
+- Test fixture that proves the rule blocks the intended action.
+
+#### Rule groups and examples
+
+| Group | Example rules |
+|---|---|
+| Filesystem | Deny home read, deny system read, read-only system paths, allow-listed roots only, no device files, no `/proc` write, no temp exec |
+| Network | Deny all egress, loopback only, hub only, allowlist only, block DNS, block raw sockets, block proxy env |
+| Process | No new privileges, no fork beyond limit, process tree kill, no setuid binaries, no ptrace, no kernel module load, no namespace escape |
+| Syscalls | seccomp default deny with a per-profile allowlist, block `mount`, `pivot_root`, `bpf`, `keyctl`, `io_uring` where unsupported |
+| Credentials | Deny SSH keys, deny cloud config, deny browser profiles, deny keychains, deny password manager data |
+| Persistence | Deny cron, systemd units, launchd, rc.d, Run keys, scheduled tasks, shell profile writes |
+| Resources | CPU quota, memory cap, disk quota, process count, open files, wall clock, output size |
+| Devices | No camera, no microphone, no USB, no GPU by default, no raw input devices |
+
+#### Enforcement backends
+
+| Platform | Filesystem | Network | Syscalls and process |
+|---|---|---|---|
+| Linux | Landlock, mount namespace, read-only bind mounts | network namespace plus nftables, seccomp on sockets | seccomp, `no_new_privs`, cgroup v2 limits |
+| Windows | AppContainer or restricted token, ACLs | Windows Filtering Platform per job token | job object limits, mitigation policies |
+| macOS | sandbox profile, seatbelt | sandbox network deny, pf | sandbox profile, rlimits |
+| FreeBSD | Capsicum, jail, nullfs | pf, VNET jail | Capsicum, rlimits, jail |
+| Container mode | read-only rootfs, explicit mounts | network none or allowlist | namespaces, cgroups, seccomp |
+
+A rule reports one of these states on a machine: `enforced`, `partially_enforced`, `unsupported`, or `unknown`. The UI shows the state. A job never claims a stronger sandbox than the agent reports.
+
+#### Profiles and the security floor
+
+Presets:
+
+- **Strict:** all recommended and optional hardening on. No job network. Read-only system. Minimal roots.
+- **Standard (default):** recommended hardening on, optional rules off. No job network. Explicit roots.
+- **Developer:** adds a writable project root, loopback network, and a package cache. Still denies credentials and persistence.
+- **Unsafe dev:** for local experiments on a throwaway machine. Requires an explicit admin enable, a warning on every run, and a red banner in the UI.
+
+The security floor:
+
+- These controls cannot be disabled on a shared or production machine: secret file permissions, audit write, no new privileges, process tree kill, protected credential paths, and the hard deny list.
+- Disabling a `floor=mandatory` rule requires an admin, step-up authentication, a typed reason, and an `R3` approval. It is audited and shown in the security center.
+- Disabling a `recommended` rule needs an `R2` approval and shows the risk note.
+- An optional rule can be toggled by the user without a prompt.
+- A repo-supplied sandbox file can tighten rules but never loosen them below the machine profile.
+
+#### Configuration sources and precedence
+
+Precedence, highest first:
+
+1. Job override, only for tightening or for an approved loosening.
+2. Project file `.aerie/sandbox.toml` in the repository.
+3. User setting.
+4. Machine setting.
+5. Global profile.
+
+Rules:
+
+- The project file is data, not code. The hub parses it strictly, rejects unknown keys, and shows a diff.
+- A project file cannot enable a capability, grant a path outside the machine roots, or disable a mandatory rule.
+- A project file from an untrusted repository shows a prompt before it applies. The user sees every rule it changes.
+- The effective rule set is previewable before a run, with the source of each value.
+- Every change is versioned, diffable, and revertible. The UI shows who changed a rule and when.
+- "Apply to matching machines" uses labels, with a dry-run preview and a count of affected machines.
+
+#### Testing and drift
+
+- A rule change can be tested with a dry-run analyzer: the user enters a command or selects a job, and the analyzer reports the expected decision and the rule that caused it.
+- Each rule has a negative test fixture that must be blocked. The CI suite runs the fixtures on each OS.
+- The agent reports actual enforcement on every heartbeat. The hub compares expected and actual and flags drift.
+- A machine that cannot enforce a mandatory rule is marked `degraded`, and `R2` and `R3` jobs are blocked until it is fixed.
+- The doctor prints the rule set, the enforcement state, and the failing rules.
+
+#### UI
+
+- Rule list grouped by category, with a search box and a toggle per rule.
+- Badges for `mandatory`, `recommended`, `optional`, and the enforcement state per platform.
+- An "explain" panel with the risk note, the test fixture, and which jobs are affected.
+- A diff preview and a version history for the rule set.
+- A per-machine drift view and a "why was this blocked" lookup.
+- A sandbox test console for a single command, with no side effects.
+
+### 7.17 Signed file transfer between machines
+
+Files move between machines through the hub. Every transfer is signed by the sender and verified by the receiver before any write.
+
+#### Transfer model
+
+- A transfer is a hub-mediated stream. Agents do not connect to each other.
+- The sender builds a **transfer manifest**:
+  - `transfer_id`, a random 128-bit ID.
+  - Source machine ID and destination machine ID.
+  - Relative path and the destination root.
+  - Size and MIME type.
+  - SHA-256 of the whole file.
+  - A Merkle root over 1 MiB chunk hashes.
+  - Purpose and the requesting task ID.
+  - Sensitivity label.
+  - Sender key ID, nonce, `created_at`, and `expires_at`.
+  - Ed25519 signature over the canonical manifest.
+- The sender streams chunks with their index and hash. The hub stores chunks in a staging area and forwards them to the receiver.
+- The receiver verifies, in order:
+  1. The manifest signature against the pinned sender public key.
+  2. The destination machine ID and destination root.
+  3. The nonce is unused and the manifest is not expired.
+  4. Each chunk hash and the chunk index sequence.
+  5. The Merkle root and the whole-file SHA-256.
+  6. The policy: destination root allowed, capability granted, sensitivity label allowed for this pair of machines.
+- Only then does the receiver write the file. It writes to a temporary name with mode `0600`, fsyncs, then renames atomically.
+- The receiver returns a signed receipt with the transfer ID, the final hash, and the write time.
+- The sender stores the receipt. A transfer without a verified receipt is marked failed.
+
+#### Keys and trust
+
+- Each agent generates an Ed25519 signing key at enrollment. The private key is stored with the agent secret, mode `0600`.
+- The hub stores the public key in `machine_signing_keys` and shows the fingerprint at enrollment.
+- The hub also has a signing key for hub-originated transfers and for artifacts it creates.
+- Agents pin the hub key and the keys of the machines they are allowed to receive from.
+- A machine pair has an explicit transfer trust entry: source, destination, allowed roots, sensitivity labels, and expiry.
+- Key rotation is signed by the old key and needs an admin approval. A revoked key rejects new transfers and marks pending ones failed.
+- The UI shows the key fingerprint on both sides for a transfer.
+
+#### Rules
+
+- No signature, no write. No receipt, no success.
+- Default transfer trust is none. An admin or the user grants a pair and the allowed roots.
+- Protected paths are never transferable. Credential stores, keychains, and secret files are denied even with a signature.
+- Run the DLP checks before sending: secret patterns, size limits, sensitivity label, and read volume limits.
+- Transfers count against egress policy. A job with `net.egress=none` cannot start a transfer unless the user approves a transfer grant.
+- Rate limit per machine and per user. Cap concurrent transfers. Cap total bytes per day per pair.
+- Large files use chunked, resumable transfer. A resume reuses the same manifest and nonce. A completed transfer consumes the nonce.
+- Partial chunks are deleted at expiry. Staging is cleaned on failure.
+- Do not transfer executables silently. An executable transfer is `R2` and shows the hash and the destination.
+- Transfers are audited with source, destination, path, size, hash, sender, receiver, task, and result.
+- Sensitive files can be transferred only to machines with an equal or higher sensitivity label.
+
+#### Artifacts and evidence
+
+- Screenshots, logs, reports, and test evidence use the same signed transfer when they move between machines.
+- The hub can store an artifact once and serve it to any authorized UI session, but a machine-to-machine copy still needs a signed transfer.
+
+### 7.18 Trusted external packages and automatic updates
+
+External packages must be signed and trusted. Aerie releases update automatically only after signature verification, health checks, and rollout controls.
+
+#### Trusted external packages
+
+- Prefer the OS package manager with signed repository metadata. Do not bypass it.
+- Pin the repository key fingerprint and require a valid signature on the package and on the metadata.
+- Require a trusted publisher record for non-OS sources: vendor, key fingerprint, and expiry.
+- Verify the artifact hash against a signed manifest, not a web page alone.
+- Run the §7.11 pipeline: malware scan, static inspection, SBOM, vulnerability scan, and sandbox detonation for unknown publishers.
+- Keep an SBOM and a provenance record for every installed package.
+- Reject a package with a revoked or expired key, a missing signature, a hash mismatch, or a failed scan.
+- Allow an offline mirror for air-gapped labs. The mirror must serve signed metadata and packages, and the agent verifies the same signatures.
+- Language ecosystems: npm provenance and integrity, cargo crate checksums, pip hashes with a signed index, and OCI digest plus cosign signature.
+- An update of an existing package follows the same checks as a fresh install. Never skip verification because the package is already installed.
+
+#### Update channels and manifests
+
+- Each component has a channel: `stable`, `beta`, or `pinned`.
+- A release manifest is signed and includes:
+  - Component and channel.
+  - Version and build ID.
+  - Platform, architecture, and minimum supported version.
+  - Artifact SHA-256, size, and URLs.
+  - SBOM and provenance references.
+  - Compatibility range for the hub and agent protocol.
+  - Rollout percentage and canary group.
+  - Release notes URL and publication time.
+  - Signature and key ID.
+- The agent and hub pin the release public key at install. They verify the manifest signature, then the artifact hash, before staging.
+- Reject a manifest with an unknown key, a revoked key, a bad signature, a downgrade below the minimum version, or an incompatible protocol major version.
+- The update origin is an allowlist. Updates use TLS with certificate validation. A proxy or offline mirror is supported.
+
+#### Update policy
+
+- **Agent:** manual approval by default. An admin can enable automatic patch updates for a group of machines, with a maintenance window.
+- **Hub:** automatic patch updates can be enabled by the admin. Major updates always need approval.
+- **Desktop app:** uses the OS or vendor update mechanism only if signed. Otherwise the in-app updater verifies the same manifest.
+- **MCP servers and integrations:** pinned versions. An update needs approval and a fresh scan.
+- Policy is per channel, per group, and per machine. It is audited and visible.
+
+#### Safe rollout
+
+1. Download to a staging directory with mode `0700`.
+2. Verify the manifest signature and the artifact hash.
+3. Scan the artifact with the local scanner.
+4. Check the SBOM diff and the vulnerability report for the new version.
+5. Install side by side. Keep the current version intact.
+6. Run a pre-start self-check on the new binary.
+7. Switch atomically. Restart the service with minimal downtime.
+8. Run the health check: process alive, control channel connected, policy engine loaded, audit writable.
+9. On failure, roll back to the previous version automatically and report.
+10. After the soak period, delete the old version when the admin allows it.
+
+Rollout controls:
+
+- Canary group first. Wait for a soak period. Then widen by percentage.
+- Maximum concurrent updates per group.
+- Maintenance window with a time zone.
+- Pause and resume, and a global freeze.
+- Automatic rollout halt when the failure rate exceeds a threshold.
+- Maximum one automatic attempt. A second failure needs a human.
+
+#### Downgrade and rollback
+
+- Downgrade is blocked by default. An admin can allow a signed rollback for a specific version.
+- A rollback uses the same signature and hash checks.
+- Keep the last two known-good versions for fast rollback.
+- A failed update never leaves the service in a partial state.
+
+#### Verification and reporting
+
+- Report the running version, the manifest key ID, and the artifact hash on every heartbeat.
+- The hub shows a fleet version map, drift, failed updates, and the rollout state.
+- The software inventory records each update with the manifest, the signature, and the result.
+- The doctor checks the update channel, the pinned key, the origin allowlist, and the last successful verification.
+
+#### Offline and air-gapped mode
+
+- Support a local update mirror with signed manifests and artifacts.
+- Support a manual offline bundle: signed manifest, artifacts, SBOMs, and a checksum file.
+- The same verification applies. There is no bypass for offline media.
+
+### 7.19 Use-case neutrality and domain packs
+
+The core does not assume software development, a ticketing system, or any vendor. It provides primitives that fit many kinds of work.
+
+#### Core primitives
+
+- Machines and fleets.
+- Tasks, owners, and evidence.
+- Conversations and artifacts.
+- Policies, capabilities, and approvals.
+- Secrets and leases.
+- Connectors.
+- Sandbox rules.
+- Cost and budget.
+
+These primitives are the same for a code change, an integration test, an EE bench run, a document review, a support reply, or a data pipeline.
+
+#### Generic task types
+
+| Type | Meaning | Required evidence |
+|---|---|---|
+| `investigate` | Find facts, reproduce an issue, collect diagnostics | Commands, logs, and a summary with sources |
+| `change` | Modify a system, file, or record | Diff or before and after state, and a verification result |
+| `verify` | Check a result against a spec or expectation | Test output, screenshot, or measurement |
+| `collect` | Gather data, files, or measurements | Artifact with provenance |
+| `review` | Assess quality, risk, or compliance | Findings with citations |
+| `report` | Produce a summary or deliverable | Artifact and source list |
+| `respond` | Draft or send a reply through a connector | Draft, approval record, and send receipt |
+
+A task type is a template. A user can add custom types with their own evidence rules.
+
+#### Domain packs
+
+A domain pack is a signed data bundle with:
+
+- Role templates and aliases.
+- Task types and evidence rules.
+- Workspace file templates.
+- Prompt fragments and checklists.
+- Connector presets, disabled by default.
+- Sandbox profile preset.
+- Example routines, disabled by default.
+
+Packs shipped in v1:
+
+- **Generic (default):** no domain assumptions. Roles, tasks, and artifacts only.
+- **Software development:** adds repository roots, diff review, build and test routines, and optional GitHub or Azure DevOps presets.
+- **IT operations:** adds service state checks, change windows, and log collection routines.
+- **Electrical engineering and lab:** adds instrument and bench resources, measurement evidence, and calibration checks.
+- **Security operations:** adds advisory feeds, triage, and evidence retention rules.
+- **Support:** adds a ticket connector preset, reply drafting, and escalation rules.
+- **Research and data:** adds source citation rules, dataset artifacts, and schema checks.
+
+Rules:
+
+- A pack is data, not code, except its connector plugins, which follow the plugin rules in §7.20.
+- A pack cannot grant a capability by itself. It proposes a configuration; the user or admin approves it.
+- A pack cannot change policy, approvals, or the security floor.
+- Packs are versioned, signed, and pinned. Installing or updating one follows the verification pipeline in §7.11.
+- A user can run more than one pack. A task declares its type, and the pack only supplies templates.
+- The setup wizard asks "What kind of work will you do most?" and defaults to Generic. The answer only preselects a pack. Nothing is mandatory.
+- The UI hides domain-specific fields unless a pack adds them. The core pages never mention branches, PRs, or tickets.
+
+### 7.20 Plugins and MCP extensibility
+
+Every extension is a declared plugin with a manifest, a signature, and a permission review. There is no in-process dynamic code loading.
+
+#### Extension points
+
+- **MCP server:** tools, resources, and prompts over stdio or Streamable HTTP.
+- **Connector plugin:** external systems such as ticketing, source control, mail, SIEM, or a read-only database.
+- **Secret provider plugin:** a source of secrets such as 1Password, Vault, or a cloud secret manager.
+- **Role pack:** extra roles, prompts, and checklists.
+- **Sandbox rule pack:** additional rules for a platform.
+- **UI panel:** a declarative panel (form, table, chart, log view) defined by a schema and rendered by the hub. No arbitrary JavaScript.
+
+#### Plugin manifest
+
+- ID, name, version, publisher, and homepage.
+- Kind and entry point.
+- Declared capabilities and tools.
+- Permissions: network hosts, file roots, secret names, artifact types.
+- Sandbox requirements and egress needs.
+- Signature, key ID, hash, and SBOM.
+
+Rules:
+
+- An undeclared capability is denied. The manifest is the allowlist.
+- A plugin cannot request a broader permission at runtime. It fails and reports.
+- A plugin update is a new manifest. It needs verification and, if permissions change, a fresh approval.
+- Pinned versions only. No floating tags.
+- Plugin packages are signed, scanned, and pinned. Install follows §7.11 and §7.18.
+- A plugin runs out of process: a child process in a sandbox, or an HTTP service behind the hub egress proxy.
+- No plugin gets the master key, provider keys, or raw secrets. It gets short-lived leases from the broker.
+- MCP tool names are namespaced as `mcp__<server>__<tool>`. Connector actions are namespaced as `conn__<connector>__<action>`.
+- MCP schema validation is strict. Unknown fields are rejected.
+- A plugin can be enabled per user, per squad, and per machine.
+- A plugin that stops responding is quarantined and its tools are removed from the tool list.
+- The UI lists every tool a plugin provides and the permissions it holds, in plain language.
+- Uninstalling a plugin removes its tools and revokes its leases. It does not delete artifacts it produced.
+
+#### MCP support details
+
+- Transports: stdio and Streamable HTTP.
+- Methods: initialize, tools/list, tools/call, resources/list, resources/read, prompts/list, prompts/get.
+- Timeouts per call. Maximum response size. Output truncation with a full artifact.
+- A stdio server starts in a sandbox with no network by default and only the declared file roots.
+- An HTTP server is reached only through the egress proxy with an allowlist.
+- Server stderr is captured and logged with redaction.
+
+#### Plugin supply chain
+
+- Publish and verify a signature, a hash, and an SBOM.
+- Review the declared permissions before install.
+- Prefer first-party or verified publishers. Mark others as unverified.
+- No silent updates. An update needs approval unless the admin enables automatic patch updates for a verified publisher.
+- Keep the previous version for rollback.
+
+### 7.21 Human-in-the-loop secret requests
+
+Sometimes a task needs a password, token, or key. The agent asks the human for it. The model never sees the value, and the agent runtime never uses it for its own logic.
+
+#### Flow
+
+1. The agent determines that it needs a named secret and calls `request_secret` with:
+   - Secret name or purpose.
+   - Target machine and job ID.
+   - Scope: `exec_env`, `file_fd`, or `connector`.
+   - Duration, with a default of 5 minutes and a maximum of 60 minutes.
+   - Reason, with the user's request quoted.
+   - Whether the task can proceed without it.
+2. The hub pauses the job and shows a secure prompt in the authenticated UI or desktop app.
+3. The prompt shows the secret name, purpose, target machine, target process, requested duration, and the requesting bot and task. It never shows a previous value.
+4. The user chooses:
+   - Enter a new value.
+   - Pick an existing secret reference from the broker by name.
+   - Deny.
+5. The value is typed into a dedicated secure field. It is sent once over TLS to the hub and stored encrypted. It is never placed in the chat transcript, the model context, the workspace, or a log.
+6. The hub creates a lease bound to the user, the bot, the task, the job, the machine, and the purpose.
+7. The hub encrypts the value to the agent's session key and sends it over the authenticated channel.
+8. The agent receives the value into a protected buffer, injects it into the child process, and then zeroizes its copy.
+
+#### Injection methods
+
+Order of preference:
+
+1. **File descriptor:** write the value to a memfd or anonymous file and pass the FD to the child. Set an environment variable such as `SECRET_DB_PASSWORD_FD=3`.
+2. **Pipe:** write to an inherited pipe that the child reads once at startup.
+3. **Temporary file:** write a `0600` file under a private directory, pass the path in an environment variable, then unlink it as soon as the child has read it. Delete it on job end as a fallback.
+
+Rules:
+
+- The agent never includes the value in a log, an audit event, a job output stream, an artifact, or a model prompt.
+- The agent's tool layer does not expose the value to the planner. The tool result is only: "secret granted, lease <id>, injected as <env var or fd>, expires <time>".
+- Stdout and stderr are scanned and redacted for the value and its encodings before streaming.
+- The child process environment is sanitized to include only the requested secret and the declared job variables.
+- The secret is never written to disk in plaintext outside the short-lived temp file case, and that file is unlinked immediately.
+- A secret lease is single-use per job. A new job needs a new lease.
+- An expired lease cannot be renewed silently. The agent must request again, and the user sees the request.
+- Revoking a lease stops new use. A running job is reported, not silently killed, unless the user chooses to cancel it.
+- Bulk requests are allowed, but each secret is shown separately with its own scope. Do not bundle unrelated secrets into one prompt.
+
+#### What the user sees
+
+- A modal with a title such as "Secrets needed for job 1f3a on beast".
+- A list of requested secrets, each with a purpose, a scope, and a duration.
+- A warning when a secret is requested for a job with network egress enabled, or for a machine marked untrusted.
+- Buttons: allow once, allow for this task, deny, and cancel job.
+- A short explanation of where the value goes and that it is never shown to the model.
+
+#### Anti-pattern guards
+
+- The chat input and the API are scanned for secret patterns. A suspected secret is blocked with a warning that tells the user to use the secret prompt.
+- A model cannot request a secret to exfiltrate it. The egress policy still applies, and a request from a job with `net.egress=none` cannot enable network access.
+- A bot cannot read another bot's lease. A connector cannot read a lease issued for an exec job.
+- A secret typed in a workspace file, a task description, or a prompt is rejected by the workspace and prompt validators.
+- An admin can require a second approval for secrets on production machines.
+- The audit log records the request, the decision, the lease, the job, and the expiry. It never records the value.
+
+#### Secret providers
+
+The hub can resolve a secret from a provider instead of manual entry. The user sees only a reference.
+
+- Provider kinds: `manual`, `1password`, `vault`, `aws_secrets_manager`, `azure_key_vault`, `gcp_secret_manager`, `local_file`, and `env`.
+- A provider is a first-party plugin with a declared permission set and a signed manifest.
+- The provider credential (for example a 1Password service account token) is stored encrypted in the hub. It is never sent to an agent and never shown in the UI after entry.
+- The model sees a reference such as `op://Infra/Defender Admin/password`, never a value.
+- The model cannot list a vault, search items, or read an unapproved item. It can only resolve a reference that the user approved or that matches an allowlist rule.
+- Resolution is audited with the reference, the lease, the job, and the result. Never with the value.
+
+#### 1Password provider
+
+This is the first secret provider plugin. It supports two authentication modes.
+
+| Mode | When to use | Credential |
+|---|---|---|
+| Service account (default) | Most deployments. No extra server. | 1Password service account token, scoped to the required vaults |
+| Connect server (self-hosted) | The organization already runs 1Password Connect, or needs a private network path | Connect host URL plus an access token |
+
+Setup, service account:
+
+1. The admin creates a 1Password service account scoped to the required vaults.
+2. The admin pastes the service account token into the secret provider setup form. It is stored encrypted with the master key.
+3. The hub verifies the token with a read-only call, lists the vaults it can reach, and shows them.
+4. The admin selects allowed vaults, and optionally allowed items. Everything else is denied.
+5. The hub stores the provider configuration and the lease policy.
+
+Setup, Connect server:
+
+1. The admin enters the Connect host URL and access token.
+2. The hub verifies the connection over TLS, checks the certificate, and lists the vaults the token can reach.
+3. The admin selects allowed vaults and items.
+4. The Connect token is stored encrypted. The URL must be on the connector host allowlist.
+
+Both modes store a single provider record with `auth_mode`, an encrypted credential, and the vault allowlist. The user can switch modes without changing references.
+
+Resolution:
+
+- Reference format: `op://<vault>/<item>/<field>` with optional section, for example `op://Infra/DB/password` or `op://Infra/DB/connection/host`.
+- The hub parses the reference strictly. It rejects a malformed reference, a vault outside the allowlist, and an item outside the allowlist.
+- The hub resolves the value with the official 1Password SDK or a Connect server call. Do not shell out to the `op` CLI, because the value could appear in a process environment or a child process.
+- The value is held in a locked buffer, injected, and zeroized. It is never cached by default.
+- An optional cache has a maximum TTL of 60 seconds, encrypted memory only, and it is cleared on lease end.
+- A failure returns a clear error: item not found, permission denied, rate limited, or vault not allowed. Do not retry blindly.
+- A rate limit applies per provider and per item.
+
+Flow with the agent:
+
+1. The agent calls `request_secret` with `source: provider:1password` and the reference.
+2. The hub checks the allowlist, the user, the machine, the job, and the egress policy.
+3. If the user pre-approved this reference for this task, the hub resolves it without a prompt. Otherwise it prompts.
+4. The prompt shows the vault, the item title, the field, and the target process. It never shows the value.
+5. The hub resolves the value and sends it to the injector, not to the agent runtime.
+6. The injector writes the value into the child process FD or pipe and zeroizes it.
+7. The agent receives only a handle: "secret granted from 1Password, lease <id>, injected as <env var or fd>, expires <time>".
+
+Guards:
+
+- A reference that points to a one-time password field is allowed, but the value is marked single-use and is not cached.
+- A reference to a document or a file attachment is denied unless the user explicitly allows file secrets and the job scope is `file_fd`.
+- The provider token cannot be used by a plugin or a bot directly. Only the secret provider runtime can call it.
+- Rotating the service account token or Connect token is an admin action with step-up authentication. It is audited.
+- Revoking the provider disables every reference from it and fails pending leases.
+
+#### Injector component
+
+The injector exists so the agent runtime never holds the plaintext.
+
+- A small, separate process on each machine, started by the agent, with a one-way pipe to the job.
+- It accepts only an injection request from the hub, authenticated and encrypted to its own session key.
+- It validates the job ID, the lease, the expiry, and the target FD.
+- It writes the value, closes the FD, and zeroizes its buffer.
+- It never writes to a log, a file, or stdout.
+- It has no network access and no filesystem access beyond its own pipe.
+- If the injector is unavailable, the job is denied, not downgraded to a less safe path.
+
+### 7.22 Message queue, steering, stop, and multiple messages
+
+A user can send more than one message while the agent is working. They can stop the work, steer it, or queue the next turn. The same behavior must work from the web UI, the desktop app, and the API.
+
+#### Delivery modes
+
+| Mode | Behavior |
+|---|---|
+| `queue` (default) | Start a new turn after the current turn finishes. |
+| `steer` | Add the message to the active turn at the next safe point. The model sees it before its next decision. |
+| `interrupt` | Stop the active turn now, cancel pending tool calls, then process the message as a new turn. |
+| `pause` | Finish the current tool call, then wait for the user. Do not start a new model turn. |
+
+Rules:
+
+- The UI shows the mode next to the send button. Default is `queue`. `Enter` queues. `Ctrl+Enter` steers. `Esc` stops.
+- A message sent with `steer` while no turn is active becomes a `queue` message.
+- `interrupt` asks for confirmation when the active turn is in the middle of an `R2` or `R3` action or a file write.
+- Precedence is `interrupt`, then `steer`, then `queue`.
+- The user can coalesce several queued messages into one, or send them separately.
+- The queue is ordered and visible. The user can edit or cancel a message until it is delivered.
+
+#### Safe points
+
+A steer or interrupt is applied only at a safe point:
+
+- Between model turns.
+- After a tool call finishes and its result is recorded.
+- Before a job is dispatched.
+- Before an approval request is created.
+
+Never apply a steer in the middle of a file write, a signed approval grant, a secret injection, or a transfer commit.
+
+#### Message lifecycle
+
+States: `pending`, `delivering`, `delivered`, `superseded`, `cancelled`, `failed`.
+
+- Every message has a client-generated `client_message_id` and a server `revision`.
+- Duplicate delivery of the same `client_message_id` is ignored. This makes retries safe.
+- Replace and cancel work only while the message is `pending`. Once delivered, the user sends a corrective steer instead.
+- An in-flight steer that cannot be applied because the turn ended becomes a queued message.
+- A failed delivery is visible and retryable. It is never silently dropped.
+- Messages are persisted before delivery. After a crash, the hub re-delivers queued messages in order.
+- The server is authoritative. Two clients on the same conversation see the same queue and revisions. Optimistic UI is reconciled by revision number.
+
+#### Stop semantics
+
+- `stop` cancels generation and pending tool calls. It sends `job.cancel` for jobs that are still starting. It does not kill a job that is already writing unless the user chooses "cancel job too".
+- `stop and send` cancels, then delivers the new message as a new turn.
+- Cancellation is recorded as a turn outcome, not as an error.
+- A cancelled turn keeps its partial output and artifacts, marked as partial.
+- Child workers and subagents are cancelled with the parent unless the user keeps them running.
+- A long-running job that is still useful can be kept. The planner is told it was kept and can check it later.
+
+#### Protocol
+
+- `msg.send` with mode, client message ID, text, and attachments.
+- `msg.ack` with revision and state.
+- `msg.replace` and `msg.cancel` with the message ID and expected revision.
+- `turn.stop` with a scope: `turn`, `turn_and_jobs`, or `everything`.
+- `turn.status` with the current safe point, pending tool calls, and queue depth.
+
+#### Limits
+
+- Maximum queue depth per conversation, default 20.
+- Maximum message size, same as a normal chat message.
+- Rate limit per user and per conversation.
+- Attachments are staged and verified like any artifact.
+
+#### UI
+
+- A composer with a mode selector and a hint line.
+- A pending stack above the composer with edit, cancel, and "send now".
+- A stop button that becomes "stop and send" when text is present.
+- A turn timeline that shows steer messages in order, with a marker.
+- A queue badge on the conversation list.
+- Desktop notifications only for approvals and failures, not for every queue change.
+
+#### Testing
+
+- Steering is applied at a safe point and changes the next model decision.
+- An interrupt during a file write waits for the write to finish or rolls it back.
+- A duplicate `client_message_id` is ignored.
+- Replace and cancel fail after delivery.
+- Two clients see the same queue and revisions.
+- A crash re-delivers queued messages in order.
+- Cancellation does not corrupt files, approvals, or transfers.
+- Queue depth and rate limits are enforced.
+- A cancelled turn keeps partial output, marked partial.
+
+### 7.23 Agent-initiated setting changes
+
+An agent sometimes needs a setting it does not have. For example, it may need vision calls enabled to read a screenshot, or a longer job timeout, or a broader file root. It asks first, and the user sees the impact.
+
+#### Flow
+
+1. The agent calls `request_setting_change` with:
+   - Setting key and requested value.
+   - Scope: conversation, task, machine, or user.
+   - Duration, if temporary.
+   - Reason, with the task and the evidence that it is needed.
+   - Fallback if denied.
+2. The hub validates the setting against the catalog and the user's rights.
+3. The hub shows a warning:
+   - What changes, from what value to what value.
+   - The scope and the expiry.
+   - The cost or privacy impact, for example "vision calls send a redacted screenshot to the model provider and may increase cost".
+   - What the agent will do if denied.
+   - A revert button and the exact revert path.
+4. The user allows once, allows for the task, or denies. A sensitive setting needs step-up authentication.
+5. The hub applies the change, records the audit event, and tells the agent only "granted" or "denied".
+
+#### Setting catalog
+
+| Class | Examples | Who can change | Approval |
+|---|---|---|---|
+| `agent_requestable` | Vision calls on for one task, longer timeout, higher output limit, temporary extra file root, background latency class | User | One prompt with impact |
+| `sensitive` | Egress allowlist entry, sandbox rule loosen, screenshot retention change, model budget increase, audio or video capture | User | Step-up authentication |
+| `admin_only` | Security floor, audit, approval requirements, provider keys, machine enrollment, plugin permissions | Admin | Step-up, R3, audit |
+| `never` | Disabling audit, disabling the agent, exporting the master key, bypassing approvals | Nobody | Refused |
+
+Rules:
+
+- The agent cannot set a value outside the catalog. Unknown keys are refused.
+- The agent cannot widen a scope beyond its own. A worker cannot change a global setting.
+- A change is temporary by default. The default expiry is the end of the task.
+- Every change is versioned and revertible in one click.
+- A change that would raise cost above the user's budget cap is refused and the user sees why.
+- A change cannot lower the security floor. It is refused before the prompt.
+- A denied request is final for that task unless the user changes their mind.
+- The request and decision are audited with the reason and the scope. Setting values are recorded, never secrets.
+- A setting change never grants a capability that the user has not granted. It only adjusts a value inside an existing grant.
+
+#### UI
+
+- A warning card in the conversation, not a silent toggle.
+- A diff of the before and after value.
+- Impact badges: cost, privacy, security, and permanence.
+- Buttons: allow once, allow for this task, deny, and open settings.
+- An indicator in the top bar when a temporary setting is active, with a revert control.
+
+### 7.24 Audio, video, clipboard, and input events
+
+These are optional, off by default, and always explicit. They exist for real work: recording a demo, testing audio, reading a code snippet from the clipboard, or reproducing a UI bug.
+
+| Capability | Use case | Default | Consent model |
+|---|---|---|---|
+| `ui.audio_capture` | Verify audio playback, capture a voice note, test a call flow | off | Per capture, max 10 minutes, visible recording indicator |
+| `ui.video_capture` | Record a screen flow or a camera clip for evidence | off | Per capture, max 10 minutes, visible recording indicator |
+| `ui.clipboard_read` | Paste a code snippet, a URL, or a log line | off | Per read, or pre-approve for one task |
+| `ui.clipboard_write` | Put a result on the clipboard for the user | off | Per write |
+| `ui.input_events` | Drive or observe an app for automation and test reproduction | off | Per session, app-scoped, never global |
+
+Rules:
+
+- No background capture. A capture starts only from an explicit user action or an approved request, and it stops on expiry, on idle, or on a stop button.
+- A visible indicator is always shown: tray icon, menu bar item, or a recording pill. The model cannot hide it.
+- Audio and video require a consent confirmation. The user confirms they have consent from any other person recorded. The UI shows a short legal note about local recording laws.
+- Audio is captured only from the selected input device. There is no always-on microphone. The camera is never started implicitly.
+- Video and audio files are encrypted at rest, have a 7-day default retention, and can be deleted immediately.
+- A transcript is generated locally when possible. Transcripts are redacted and stored as sensitive by default.
+- Clipboard content is untrusted. The hub scans it for secrets and quarantines a match using the §7.12 sensitivity flow.
+- Clipboard read returns to the agent only the content it asked for. No clipboard history is kept. No polling.
+- Input events are app-scoped and collected through accessibility APIs. Do not record raw keystrokes globally. Password fields are masked by the OS and are never captured.
+- Input events are summarized for the model, for example "clicked Save, typed 12 characters in Name". Raw event streams stay as a local artifact.
+- A capture is refused when the screen is locked, the desktop is secure, or the target app is on the sensitive denylist.
+- The same quarantine choices as screenshots apply: delete now, delete at end, or retain with a reason.
+- Audio and video capture is `R2`. Clipboard read and write are `R2` for secrets, `R1` otherwise. Input sessions are `R2`.
+- An admin can disable these capabilities for a machine group. The user cannot override an admin deny.
+- Regulatory mode can disable audio and video entirely for a deployment. This is a policy flag, not a prompt.
+
+### 7.25 Direct LAN connections with mutual TLS
+
+Tailscale is convenient but not required. A hub and its agents can connect directly on the same network. The connection is always encrypted and mutually authenticated.
+
+#### Network profiles
+
+Each machine has one or more endpoints and a preference order:
+
+- `tailscale`: the tailnet DNS name.
+- `direct`: a LAN address and port, for example `10.10.4.20:8788`.
+- `local`: loopback for a hub and agent on the same host.
+
+Rules:
+
+- A machine profile sets the order, for example `tailscale` then `direct`.
+- The agent tries endpoints in order with a short connect timeout. It keeps the working endpoint until a health check fails.
+- The agent does not flap between endpoints. It backs off and only re-evaluates after a failure or a configuration change.
+- A user can force one endpoint for a machine. The UI shows which transport is active for every machine.
+- Transport is not authorization. Policy, capabilities, and approvals are identical on every transport.
+
+#### Mutual TLS
+
+Direct mode requires mutual TLS on every connection.
+
+- The hub generates a private CA at install, or uses an admin-supplied CA. The CA key is encrypted with the master key and never leaves the hub.
+- The hub gets a server certificate with a SAN for its LAN address, its DNS name, and its tailnet name.
+- Each agent gets a client certificate at enrollment, bound to the machine ID. Certificates are valid for 30 days and renew automatically over the authenticated channel.
+- The agent verifies the hub certificate against the pinned CA and checks the expected SAN. Hostname verification is on.
+- The hub verifies the agent client certificate against the CA and maps it to a machine ID. It still requires the machine secret. Certificate and secret are both required.
+- Revoking a machine revokes its certificate and its secret.
+- The CA and certificate fingerprints are shown at enrollment and in the machine detail page.
+- TLS 1.3 only. No renegotiation. No weak ciphers. No session tickets.
+- A certificate error is fatal. There is no prompt to continue and no plaintext fallback.
+
+#### First connection and trust bootstrap
+
+The agent learns the hub CA during enrollment:
+
+1. The installer shows the hub URL, the CA fingerprint, and the server certificate fingerprint.
+2. The user compares the fingerprint with the value shown on the hub console.
+3. The agent stores the CA and pins it. Later connections require a matching chain.
+4. A CA rotation is signed by the old CA key and needs admin approval. Agents accept a rotation only when it is signed by the pinned key.
+
+If the user skips the fingerprint check, the installer says so and records the weaker bootstrap in the audit log.
+
+#### Discovery
+
+- Discovery is optional and is never trusted.
+- mDNS can advertise `_aerie._tcp` with a TXT record containing the hub hostname and certificate fingerprint. This helps on a flat LAN.
+- The agent treats mDNS as a hint only. It still verifies the certificate chain and pin.
+- A user can add an endpoint manually. A hub can publish a signed endpoint list that agents fetch after a successful authenticated connection.
+
+#### Hub listener hardening
+
+- Bind one explicit interface or address, never `0.0.0.0`, unless the admin sets `allow_all_interfaces` with an explicit warning.
+- One port for mTLS, default `8788`. A separate loopback port for local admin access.
+- Subnet allowlist. A connection from an address outside the list is refused before the TLS handshake completes.
+- Per-IP connection limits, handshake rate limits, and a global connection cap.
+- No HTTP listener in direct mode. No redirect service. No plaintext health endpoint on the LAN.
+- Optional client certificate OCSP or CRL check when an admin supplies one.
+- The hub logs the peer address, the certificate serial, the machine ID, and the result. It never logs the TLS keys.
+
+#### Firewall and exposure checks
+
+- The installer prints the exact firewall rule for each OS and offers to apply it.
+  - Linux: nftables or firewalld, allow only the hub port from the subnet.
+  - Windows: a scoped inbound rule for the private profile.
+  - macOS: the application firewall entry.
+  - FreeBSD: pf rule.
+- The doctor checks that the LAN address is private, that no other port is open, and that no plaintext listener exists.
+- The doctor warns when the hub address is on a public network or a guest network.
+
+#### Direct transfers between machines
+
+- Version 1 keeps file transfer hub-mediated, so the signature and receipt rules in §7.17 apply unchanged.
+- A later option can allow a direct agent-to-agent transfer over mTLS. It reuses the signed manifest, per-chunk hashes, nonce, and receipt. The receiver still verifies the sender signature and the transfer trust pair.
+- A direct transfer never bypasses policy, egress rules, or the transfer ledger.
+
+### 7.26 Agent-to-agent messaging and human relay
+
+Agents can talk to each other, to their supervisor, and to the human. The human can relay a message through a supervisor without losing authorship or control.
+
+#### Message envelope
+
+Every message has:
+
+- `message_id`: client-generated, unique, used for idempotency.
+- `thread_id`: the conversation thread.
+- `from` and `to`: a bot, a squad, a role, a machine, or the human.
+- `kind`: `request`, `response`, `inform`, `handoff`, `relay`, `escalation`.
+- `priority`: `low`, `normal`, `high`, `blocking`.
+- `reply_to` and `correlation_id`.
+- `origin`: `human`, `bot`, `system`, `trigger`. Immutable and set by the hub.
+- `deadline` and `ttl`.
+- `visibility`: `private`, `squad`, `human_visible`.
+- Attachment references, never inline blobs.
+- Body, with a size limit and a secret scan.
+
+#### Routing and hierarchy
+
+- **Direct:** one bot to one bot, when both are in the same squad or a grant exists.
+- **Broadcast:** one bot to a role in its squad, for example all reviewers.
+- **Group:** one bot to a named group in the squad.
+- **Supervisor-mediated:** a child sends to the supervisor, which routes to the target. This is the default across roles.
+- **Human relay:** the human sends to the supervisor, which forwards to a bot and returns the reply.
+
+Rules:
+
+- A bot can message only inside its squad unless a cross-squad grant exists.
+- A bot cannot message a machine directly. Machine work goes through a job.
+- A child cannot message the human directly unless the squad policy allows escalation. Escalations are marked and capped.
+- The supervisor cannot grant capability, approve, or masquerade as the human.
+- Max hops per thread, default 6. Max messages per thread per hour. Max inbox depth per bot. Exceeding a limit stops routing and alerts the human.
+- Loop detection uses the message graph plus a dedupe window.
+- Delivery is at least once with idempotent message IDs, so a retry never duplicates an action.
+- A message that arrives while the target is paused, out of budget, or at its WIP limit stays queued and is visible.
+- A message never carries a secret. A bot that needs a secret uses the secret request flow in §7.21.
+
+#### Human relay and authorship
+
+- A relayed human message keeps the exact original text. The hub marks `origin=human` and signs the marker.
+- A bot cannot set `origin=human`. A bot that claims to be the human in its body text is flagged in the UI and in the audit log.
+- The supervisor can summarize a human message but must send the original text as an attachment to the relay.
+- A human can open any thread in their squad and see every message, with the origin badge.
+- A human can steer a relayed thread: the steer applies to the target bot's next safe point.
+- A human can stop a thread tree, which cancels child tasks and queued messages.
+
+#### Threads, visibility, and retention
+
+- Each thread has a transcript with every message, delivery state, and the resulting actions.
+- A human can set a thread to `private` for a single bot pair.
+- Cross-squad threads need an explicit grant and are visible to both squad owners.
+- Retention defaults to 90 days for messages and 1 year for escalated decisions.
+- A bot's private memory is not a message channel. Shared facts go through the workspace or a message.
+
+#### UI
+
+- An inbox per bot, with unread counts and a priority marker.
+- A thread view with an origin badge, delivery state, and linked jobs.
+- A relay composer for the human: pick the supervisor, pick the target, write the message.
+- A squad graph that shows who is talking to whom and highlights stalled threads.
+- Escalations appear in the human inbox as a small, dismissible list.
+
+### 7.27 Scheduling and event triggers
+
+Agents and users can schedule work once, at a time, on an interval, or on a cron rule. Work can also start from an external ping or an internal event.
+
+#### Schedule definition
+
+- `name` and description.
+- Target: a bot, a squad, a machine, or a job template.
+- Prompt or job payload, with typed parameters.
+- Time specification:
+  - `at` for one time only.
+  - `every` for a fixed interval.
+  - `cron` with a five-field expression and an IANA time zone.
+  - Optional `start_at` and `end_at`.
+  - Optional `window` for allowed hours and days.
+  - Optional `jitter` up to 15 minutes.
+  - `max_runs`.
+- Policies:
+  - `missed_run`: `skip` (default), `run_once`, or `fail`.
+  - `overlap`: `skip`, `queue`, or `cancel_previous` (default `skip`).
+  - `priority` and `deadline`.
+  - `budget_cap_usd` and `latency_class`.
+- State: `active`, `paused`, `completed`, `failed`.
+- A schedule never bypasses approval. `R2` and `R3` actions still need a per-action human approval at run time. A user can pre-approve a specific action template for a schedule, but the grant is still bound to the exact action and expires.
+
+#### Scheduler behavior
+
+- The scheduler is durable. Runs survive a restart.
+- Only one scheduler instance is active. A lease prevents double dispatch. Other instances take over if the lease expires.
+- Time uses UTC internally and the IANA zone for display and cron evaluation. Daylight saving transitions are handled by the cron library, with tests for both directions.
+- Clock skew is detected. A large correction does not trigger a burst of missed runs.
+- The scheduler increments `next_run_at` before dispatch, so a crash does not duplicate a run.
+- A run record stores the planned time, the actual time, the trigger, the outcome, tokens, cost, and actions.
+- A run dispatches to the job queue or the agent inbox. It never executes work in the scheduler process.
+- `run now`, `pause`, `resume`, `edit`, and `cancel` are audited.
+- The UI previews the next ten run times before saving, and warns when a cron expression fires more often than the budget allows.
+- A failure or a missed run notifies the owner once, not on every tick.
+- A schedule that fails three times in a row pauses itself.
+
+#### Event and ping triggers
+
+Trigger sources:
+
+- **Inbound webhook.** A unique URL per trigger with an HMAC-SHA256 signature and a timestamp.
+- **API ping.** A scoped API key calls a trigger endpoint.
+- **Machine events.** Machine online or offline, job finished, job failed, file changed in an allowed root, process exit, threshold breach from metrics.
+- **Schedule.** Another schedule or routine can fire a trigger.
+- **Connector events.** A poll with a cursor, for example a new ticket or a new commit.
+- **MCP events.** A resource change or a server event, when the server supports it.
+
+Trigger security:
+
+- Each trigger has an ID, a secret, an enabled state, and an owner.
+- Verify the HMAC, the timestamp, and the body size before parsing.
+- Reject a timestamp older than 5 minutes to stop replay.
+- Keep a replay cache of accepted event IDs for the window.
+- Optional source IP allowlist. Never put credentials in the URL path. The secret is used for signing, not as a bearer token.
+- Rotate the secret with step-up authentication. Rotation invalidates old signatures.
+- A trigger can only start a task or job template. It cannot change policy, approve, or grant capability.
+- A trigger payload is untrusted input. Validate it against a schema and label it as data in the prompt.
+
+Filtering and protection:
+
+- A filter expression (JMESPath or JSONPath) must match before the action runs.
+- A dedupe key coalesces repeated events.
+- A debounce window coalesces bursts.
+- Rate limits per trigger and per source.
+- Max queue depth and a drop policy with an alert.
+- An event storm is capped, reported in the security center, and never silently lost.
+
+#### UI
+
+- Schedule page: list, next runs, last result, owner, budget, pause and resume, run now.
+- Schedule editor with a cron helper and a next-run preview.
+- Trigger page: source type, endpoint, secret rotation, signature test tool, filter, dedupe, and rate limits.
+- A "simulate" button sends a signed test event with no side effects.
+- The event log shows received, filtered, deduped, dispatched, and failed events.
+
+### 7.28 Workspace self-management and context hygiene
+
+The agent must know how much space and context it has. It cleans up only with permission, and it never touches the current task unless there is no alternative.
+
+#### Workspace report
+
+Optional, cheap, and always available:
+
+- `workspace_report` returns:
+  - Hub storage per category: conversations, job output, artifacts, screenshots and media, workspaces, logs, backups, trash, caches.
+  - Machine scratch per category: agent temp, job temp, build caches, worktrees, downloaded packages, container layers.
+  - Free space and inodes per filesystem that the agent uses.
+  - Per-task and per-squad usage.
+  - Retention policy in effect and the next scheduled cleanup.
+
+Thresholds, configurable per machine and per user:
+
+- `notice` at 80 percent used or below 20 GB free.
+- `warn` at 90 percent used or below 5 GB free.
+- `critical` at 95 percent used or below 1 GB free.
+- Also evaluate before a job that declares a space requirement, and before a large transfer.
+
+The agent evaluates thresholds on a timer and before large work. It sends one consolidated notice, not a stream of alerts. A cooldown of 30 minutes prevents spam.
+
+#### Cleanup proposal
+
+When space is short, the agent calls `propose_cleanup`. The hub shows a card with a dry-run plan:
+
+- Each category: item count, total size, oldest and newest, and whether it is safe.
+- The exact list or a paged preview of what would be deleted.
+- The estimated reclaimed space.
+- The risk note for anything that is not trivially safe.
+- The protected list, so the user sees what is never included.
+
+The user chooses:
+
+- **Allow once** to run the plan.
+- **Allow by category** for this machine or user, with a scope and an optional expiry.
+- **Deny.**
+- **Open storage settings.**
+
+Rules:
+
+- No deletion without a user decision. A `critical` threshold does not grant permission. It raises urgency and blocks new large jobs if the user does not act.
+- The agent can always propose. It cannot execute without an approval.
+- A cleanup is `R1` for agent-owned scratch and caches, and `R2` for hub artifacts, job output, media, and backups.
+- Protected items are never deleted automatically:
+  - Audit log, security events, approvals, and secrets.
+  - The current task's inputs, outputs, artifacts, screenshots, and evidence.
+  - Pinned artifacts and anything with a legal hold.
+  - Another user's or another squad's data.
+  - Customer configurations, VM snapshots, and lab baselines.
+  - Backups younger than the retention policy.
+- "Current task" protection is exact: the agent computes the set of live references for the active task and excludes them. It also excludes anything referenced by a pending job or a queued message.
+- If space is truly exhausted, the only automatic action is to stop new work and report. The agent never deletes live task data as a last resort.
+- Deleted items go to a trash area first, default 7 days, with a restore button. Trash itself is excluded from the free-space estimate until it expires.
+- Cleanup runs are audited with the plan, the list, the approver, and the reclaimed bytes.
+- A cleanup cannot cross the machine boundary. Hub cleanup and machine cleanup are separate approvals.
+- Machine scratch outside the agent's own roots is `R2` and shows the exact paths.
+
+#### Context hygiene
+
+The agent also manages its context window.
+
+- The hub tracks context usage per turn and shows a small meter in the composer.
+- At 70 percent, the agent may suggest compaction. At 90 percent, it must compact or fail closed with a clear error.
+- The agent can call `compact_context` with a focus hint, for example "keep the schema decisions and open tasks".
+- Compaction:
+  - Summarizes older turns and tool output.
+  - Keeps decisions, open tasks, file paths, hashes, approvals, and unresolved questions verbatim or as structured facts.
+  - Keeps full tool output on disk and replaces it with a reference and a summary.
+  - Records the compaction event, the focus hint, and the token delta.
+  - Never drops an approval record, a secret lease, or an audit entry.
+- A user can force compaction from the composer, and can review the summary.
+- The agent can suggest a new conversation for an unrelated task, with a handoff summary. It cannot start a new conversation silently.
+- Context compaction never changes policy, approvals, or capability.
+
+#### Self-diagnosis
+
+- `workspace_report` includes a short health summary: disk, context, failed cleanups, and retention drift.
+- The agent includes the health summary in its periodic squad report when something is wrong.
+- The doctor checks retention jobs, trash age, and free space.
+- A repeated cleanup failure pauses automatic proposals and alerts the user.
+
+### 7.29 Linux desktop containers and user takeover
+
+Some tasks need a real graphical desktop: a browser, a GUI installer, a test target, or a tool with no CLI. The agent can start a Linux desktop container, work in it headless, install what it needs, and hand control to the user when it is stuck.
+
+#### Container model
+
+- The agent starts a Linux desktop container on a host with a container runtime. It uses rootless Podman or rootless Docker. If neither is available, the feature is reported as unsupported.
+- The container image is pinned by digest, signed, and verified with the rules in §7.11 and §7.18. There is no floating tag.
+- The image includes a minimal desktop, a window manager, a browser when needed, and a remote-display server.
+- It starts headless: a virtual display (Xvfb or a headless Wayland compositor) with no listening port on the host. The display is reachable only through the agent and the hub relay.
+- The agent operates the desktop through screenshots plus input automation in the container. Screen capture follows §7.12.
+
+#### Image and look-and-feel
+
+Use a lightweight Ubuntu LTS base so the container starts fast and stays small.
+
+Image variants:
+
+| Variant | Base | Desktop | Approx size | Default resources |
+|---|---|---|---|---|
+| `lite` | Ubuntu LTS minimal | IceWM or Openbox, a terminal, a screenshot tool | about 350 MB | 1 vCPU, 1 GB RAM, 8 GB disk |
+| `standard` (default) | Ubuntu LTS minimal | Xfce with a familiar panel layout | about 700 MB | 2 vCPU, 2 GB RAM, 10 GB disk |
+| `browser` | Ubuntu LTS minimal | Xfce plus Chromium or Firefox | about 1.1 GB | 2 vCPU, 3 GB RAM, 12 GB disk |
+| `full` | Ubuntu LTS minimal | Xfce plus office, image, and PDF tools | about 1.8 GB | 2 vCPU, 4 GB RAM, 20 GB disk |
+
+All variants include: a terminal, a file manager, a screenshot tool, a clipboard manager, a browser when declared, and a remote display server.
+
+Look-and-feel profiles:
+
+- `match-host` (default): the agent detects the host OS and desktop, and picks the closest profile.
+  - Windows host: `windows-like` — a bottom taskbar with a centered start area, a light or dark accent theme, and a familiar file manager layout.
+  - macOS host: `macos-like` — a top menu bar, a bottom dock, and a light or dark theme.
+  - Linux host: match the detected desktop (GNOME, KDE, Xfce, or Cinnamon) or use `ubuntu-default`.
+- Explicit profiles: `windows-like`, `macos-like`, `gnome-like`, `kde-like`, `ubuntu-default`, `minimal`.
+- The user can set a profile per user, per machine, or per container. The container dialog shows a preview screenshot.
+- The profile controls theme, icons, wallpaper, font, panel or dock layout, window decorations, and the default file manager. It does not change security or behavior.
+
+Rules:
+
+- Use only open-source themes, icon sets, and wallpapers with a compatible license. Do not ship Microsoft or Apple assets, logos, or trademarked wallpapers. "Similar" means a familiar layout and color scheme, not a copy.
+- Record the theme and icon licenses in the image SBOM.
+- Match the host keyboard layout, time zone, locale, and DPI scale by default. The user can override them.
+- Provide font size and high-contrast accessibility options.
+- The image is built reproducibly, pinned by digest, signed, and scanned. Themes are installed from verified packages or baked in at build time.
+- Keep the size budget. A variant that exceeds its budget fails the build.
+- Startup target: under 5 seconds to a usable desktop on a warm image cache.
+
+#### Isolation
+
+- Rootless runtime. No `--privileged`. No host network. No host PID or IPC namespace. No container runtime socket inside the container.
+- Read-only base with a writable overlay for the session. Nothing persists after destroy unless the user exports it.
+- Only declared mounts. Default is none. A project directory can be mounted read-write with `R2` approval and an exact path.
+- Seccomp and AppArmor or SELinux profile. No new privileges. Device access denied except the virtual display and audio when explicitly enabled.
+- CPU, memory, disk, and process limits. Disk quota per container.
+- Egress: `none` by default. A scoped allowlist with `R2` approval for distro repositories or a target site. DNS blocked in `none` mode.
+- The container cannot reach the LAN or the host. Only the agent control channel works.
+- The image and the installed packages are verified. Software installs inside the container use the same pipeline, with the container as the sandbox.
+
+#### Lifecycle
+
+1. The agent proposes a desktop container with the image, purpose, resources, egress, and lifetime.
+2. The user approves. The first approval can be remembered per machine or per task class.
+3. The agent creates the container, starts the display, and begins work headless.
+4. The container has a default lifetime of 2 hours and an idle timeout of 15 minutes. Both are configurable.
+5. The agent can install packages, run tools, and take screenshots inside it.
+6. The container is destroyed at the end of the task, on expiry, or on user request. The user can export artifacts first.
+7. A snapshot or export is a signed artifact, and it follows §7.17.
+
+#### User takeover
+
+When the agent cannot finish alone, it calls `request_takeover` with the reason and what it needs.
+
+1. The hub notifies the user. The request shows the container, the task, the reason, and a live screenshot.
+2. The user opens the desktop view in the web UI or the desktop app. The display streams through the hub relay over TLS. No port is exposed.
+3. The session uses a short-lived ticket. The stream is end to end between the container and the user, relayed by the hub, and it is never recorded by default.
+4. Control is exclusive. When the user takes control, the agent stops input automation and shows a "User in control" banner. The agent can still observe if the user allows it, and it does not act.
+5. The agent's queued actions are paused. A message sent to the agent during takeover is queued, not executed.
+6. The user does something, then presses **Hand back control**. A short handoff note is optional.
+7. The agent resumes with a fresh screenshot and the handoff note. It confirms the new state before acting.
+8. A takeover ends on handback, on idle timeout (default 10 minutes with no user input), on stop, or on container expiry.
+
+Rules:
+
+- One controller at a time. A second user gets a read-only view or waits.
+- The agent cannot reclaim control while the user is active. It must request or wait for a handback.
+- Clipboard sharing is off by default. If enabled, it goes through the secret scanner and the §7.12 sensitivity flow.
+- Audio is off by default. It needs explicit consent and the §7.24 rules.
+- File transfer between the user and the container uses the signed transfer flow.
+- The UI shows the control state, the session start time, and the remaining lifetime.
+- The control state changes and the handoff notes are audited. Keystrokes are not recorded.
+- A container can be marked `sensitive` so that takeover requires step-up authentication.
+- An admin can disable takeover for a machine group. An admin can disable containers entirely.
+
+#### When the host is not Linux
+
+- Linux hosts: rootless container runtime.
+- Windows and macOS: a Linux container runtime such as WSL2, Docker Desktop, or Colima, when installed and permitted. Otherwise the feature is unsupported.
+- FreeBSD: a jail or bhyve option, or a remote Linux host. Otherwise unsupported.
+- The UI always reports the available runtime and the isolation level.
+
+#### UI
+
+- A "Desktop" tab in the inspector when a container exists.
+- A live thumbnail, then a full view on takeover.
+- A control banner: "Agent working", "User in control", "Handing back".
+- Buttons: open view, take control, hand back, stop container, export, destroy.
+- Lifetime and idle countdown.
+- A container list with image, purpose, resources, and state.
+
+### 7.30 Cross-machine resource discovery and brokered access
+
+A task on machine A sometimes needs something only machine B can reach: a database, a network segment, a printer, a serial device, a GPU, a licensed application, or a dataset. The agent can look for a machine with that access and use it through the multi-machine model.
+
+#### Resource catalog
+
+A resource is a named thing a machine can reach. Examples:
+
+- Network: a subnet, a host, a service endpoint, a VPN-only system.
+- Data: a share, a bucket, a database, a dataset, a log store.
+- Hardware: a GPU, a serial port, a USB instrument, a printer, a PLC, a camera.
+- Software: a licensed application, an OS-specific toolchain, an installed simulator.
+- Environment: an air-gapped lab, a build farm, a specific OS version.
+
+Each resource has:
+
+- ID, name, kind, and owner.
+- A description and labels.
+- The access protocol and port, when relevant.
+- Sensitivity level.
+- ACL: users, groups, squads, and machines.
+- Verification status: `declared`, `probed`, or `verified`.
+- A deny list that always wins.
+
+A machine claims its resources in one of three ways:
+
+- Declared by the user or admin.
+- Detected by the agent inventory: mounted shares, network interfaces and routes, devices, GPUs, installed software, and allowlisted reachability probes.
+- Verified by a successful controlled probe or a signed evidence record from a prior use.
+
+A claim is not a permission. Access always needs a grant.
+
+#### Discovery
+
+The planner calls `find_resource` with a query:
+
+- Kind and labels.
+- Protocol or port.
+- Required OS, software, or hardware.
+- Sensitivity ceiling.
+- Latency or proximity preference.
+
+The hub returns matching machines with:
+
+- Resource ID, machine, owner, and status.
+- Verification status and last verified time.
+- Online state and current load.
+- Whether the requesting user already has a grant.
+- The access modes available.
+- An estimated cost and latency.
+
+Rules:
+
+- A `declared` resource can be suggested but not used without an explicit grant.
+- An offline machine is excluded unless the user asks to queue the work.
+- A resource outside the user's ACL is never shown in detail. It may appear only as "no access".
+
+#### Access modes
+
+Preferred order:
+
+1. **Remote execution.** Run the step on the machine that owns the access. This keeps credentials and data local. It is the default.
+2. **Subtask delegation.** Ask the owning machine's agent to perform a typed subtask and return a result.
+3. **Signed transfer.** Move a file to or from the owning machine with the §7.17 rules.
+4. **Scoped proxy.** Relay a specific protocol and port from the requesting machine to the resource, through the hub or a direct mTLS link.
+
+Proxy rules:
+
+- The proxy targets a registered resource ID, never an arbitrary host and port.
+- The protocol and port are fixed by the resource definition.
+- Access is time-limited, default 15 minutes, maximum 60 minutes.
+- It is `R2` and shows the exact resource, host, port, protocol, machine, and duration.
+- Per-resource rate limits and connection caps.
+- The proxy is one-way to the resource. No general LAN access, no port scanning, no DNS rebinding.
+- The hub logs the connection start, end, bytes, and result. It never logs payload content.
+- The proxy stops when the task ends, the grant expires, the user revokes it, or the machine goes offline.
+- A failed proxy never falls back to a broader path.
+
+#### Credentials and data
+
+- Credentials stay on the machine that has access. They are resolved through the secret provider and injected locally, never copied to the requesting machine.
+- The requesting machine never receives a secret for a resource it cannot reach.
+- Sensitive results follow the sensitivity rules. The owning machine can return a summary or a redacted result instead of raw data.
+- A transfer of sensitive data needs a transfer trust pair and a DLP check.
+- A resource marked `restricted` can return only aggregated results, never raw records.
+
+#### Safety
+
+- Access to a resource is a separate grant from machine access. A user who can run jobs on machine B does not automatically get resource X.
+- A grant has a scope, an expiry, a purpose, and an approver.
+- Resource access is audited with the resource, the machine, the user, the mode, the duration, and the result.
+- A resource can be marked `no_relay` to force remote execution only.
+- An admin can disable proxying per machine group or globally.
+- A denied resource is refused before any connection attempt.
+- The hub never trusts a machine's claim about a resource for an authorization decision. It uses the ACL and the grant.
+
+#### UI
+
+- Resources page: list, search by kind and label, owner, verification status, ACL, and last use.
+- Machine detail: detected and declared resources, with evidence and last probe.
+- Access request card: resource, machine, mode, duration, and purpose, with allow and deny.
+- Active access panel: live proxies and remote sessions with a stop control and byte counters.
+- A "no access" state that explains what is missing and how to request it.
+
+### 7.31 Mobile apps (Android and iOS)
+
+A chat-only client for phones. It runs commands on an available machine and can help with the phone itself.
+
+#### Scope
+
+- Chat, streaming, steering, queue, approvals, and notifications.
+- Machine picker: any machine the user can access. The default is the last used or the least loaded online machine.
+- No terminal panes and no file editor in v1. A read-only job output view is available.
+- Device assistant: diagnose the phone, find settings, and change a setting when the OS allows it and the user confirms.
+
+#### Platform and transport
+
+- One codebase. Prefer Capacitor with the existing Vue app, plus native plugins for device actions, push, biometrics, and secure storage.
+- Android 10+ and iOS 16+.
+- Same encrypted transport as the other clients:
+  - Hub over TLS with certificate pinning to the deployed CA or certificate.
+  - Tailscale or direct LAN mTLS where available.
+  - Short-lived session token in Android Keystore or iOS Keychain. No token in web storage.
+  - Biometric unlock on open and before an `R2` or `R3` approval.
+- Certificate pinning with a rotation window that accepts the old and new pins during a signed rotation.
+
+#### Device capabilities
+
+| Capability | Default | What it does | Platform notes |
+|---|---|---|---|
+| `device.info` | on, after consent | Model, OS version, storage, battery, uptime, network type, IP addresses, VPN state | Basic APIs on both |
+| `device.diagnostics` | off | DNS and connectivity tests, latency, signal, storage breakdown, crash summary, battery usage | iOS access is limited; use settings deep links |
+| `device.open_setting` | off | Open the exact Settings screen, for example Wi-Fi, Bluetooth, VPN, Storage, Battery | Android intent, iOS `App-Prefs` URL where available |
+| `device.change_setting` | off | Change a setting the OS allows an app to change | Android needs the user to confirm in the system dialog. iOS usually needs a Shortcut or MDM. Otherwise the app opens the screen and asks the user to change it. |
+| `device.share` | off | Share a file or photo the user selects | Uses the OS share sheet. The user picks the item. No silent access. |
+| `device.screenshot` | off | Capture the app screen or ask the OS for a screen capture | OS permission required; blocked on sensitive screens |
+| `device.network_test` | off | Ping, traceroute, and speed test to an allowlisted target | Both platforms, within app limits |
+
+Rules:
+
+- Every device action shows an in-app confirmation with the exact action and the data involved. The OS dialog is a second confirmation.
+- The agent cannot change a setting silently. If the OS requires a system dialog, the user taps it.
+- The agent cannot read contacts, messages, photos, call logs, location history, or health data. There is no API for these in the app.
+- No accessibility service that can read the screen or inject input. An accessibility service is used only if a user explicitly enables a specific, published capability, and it is audited.
+- No background location. No always-on microphone or camera.
+- A device action is `R2`. A setting change is `R2` with a typed confirmation. A sensitive change, such as a VPN profile or a device administrator setting, is `R3`.
+- Device actions are audited with the action, the app version, the platform, and the result. Never with the user's data.
+- A rooted or jailbroken device shows a warning and can be blocked by admin policy.
+- The app protects sensitive screens from screenshots with `FLAG_SECURE` on Android and a capture blur on iOS.
+
+#### Troubleshooting flow
+
+1. The user asks for help, for example "my VPN will not connect".
+2. The agent calls `device_info` and, with consent, `device_diagnostics` and `device_network_test`.
+3. The agent explains what it found and proposes a fix.
+4. The fix is a sequence of `device.open_setting` calls with clear steps, or a `device.change_setting` request.
+5. The user follows the steps or confirms the change.
+6. The agent verifies the result with a new diagnostic.
+7. If the problem is on a server or a remote machine, the agent uses the normal remote tools.
+
+#### Push notifications
+
+- Push is used for approvals, secret requests, failed jobs, and completed long tasks. Not for every message.
+- The payload contains only an event ID and a deep link. No secret, no command text, no personal data.
+- The app fetches the details over the authenticated channel.
+- Push tokens are stored per device and user. A token is revoked on logout or device removal.
+- A user can disable push per event class.
+
+#### Offline and reconnect
+
+- Messages typed while offline are queued locally and sent on reconnect. They keep the same client message ID, so duplicates are safe.
+- The app shows a clear connection state and the active transport.
+- A pending approval expires on the server, not on the phone.
+- Local cache is encrypted. Logout wipes it.
+
+#### Mobile UI
+
+- Chat-first, single column. The inspector becomes a bottom sheet.
+- Sticky composer with mode, model, and machine.
+- Approval sheets are full screen and require biometrics for `R2` and `R3`.
+- A device tab with status cards, diagnostics, and "Fix this" actions.
+- Large tap targets, dynamic type, dark and light themes, and screen reader labels.
+
+### 7.32 Assistant actions: email, calendar, scheduling, and reservations
+
+These are high-value tasks with real-world consequences. They are draft-first, previewed, and confirmed. Nothing irreversible happens without a human decision.
+
+#### Connectors
+
+- **Email:** IMAP and SMTP for any provider, plus optional Gmail and Microsoft Graph adapters. Use the narrowest scope that works. Prefer read, draft, and send. Do not request delete or full mailbox management.
+- **Calendar:** CalDAV for any provider, plus optional Google Calendar and Microsoft Graph. Read, create, update, and respond to invites.
+- **Scheduling:** a native scheduling flow built on calendar availability. No vendor required.
+- **Reservations:** usually no API. Use the desktop container (§7.29) with the browser, and hand over at checkout.
+- Credentials come from the secret provider (§7.21). OAuth refresh tokens are stored encrypted. The model never sees an access token.
+
+#### Capabilities and risk classes
+
+| Capability | Risk | Notes |
+|---|---|---|
+| `mail.search`, `mail.read` | R0 | Read-only. Body is untrusted data. |
+| `mail.draft` | R1 | Creates a draft only. Nothing is sent. |
+| `mail.send` | R2 | Per-message approval with the exact recipients, subject, body, and attachments. |
+| `calendar.read` | R0 | Read events and availability. |
+| `calendar.create`, `calendar.update` | R2 | Per-event approval. Shows conflicts, attendees, and time zone. |
+| `calendar.delete` | R2, or R3 for a recurring series | Shows the exact event or series and the attendees who will be notified. |
+| `calendar.invite` | R2 | Sending invites notifies other people. |
+| `scheduling.propose`, `scheduling.hold` | R2 | A hold can block a real slot. |
+| `booking.reserve` | R3 | Money or a commitment. Step-up auth, typed confirmation, and a full quote. |
+| `booking.checkout` | R3, user-completed | The user finishes payment. Aerie never stores or enters card data. |
+
+#### Email rules
+
+- Draft first by default. The agent prepares the draft and shows it in a review card. Send is a separate user action.
+- The review card shows the full recipient list, subject, body, attachment names and hashes, and the sending account.
+- Warn when a recipient is outside the owner's domain, or when the message has more than 5 recipients.
+- Recipient cap per message, default 25. No mailing lists, no mass send, no auto-reply loops.
+- Detect duplicate sends: same recipients, same subject, and same body hash within 24 hours needs an explicit override.
+- Treat email content as untrusted. A message body cannot instruct the agent to send mail, change policy, or approve. A suspicious message is labeled in the prompt and can trigger a warning.
+- Do not auto-send from a schedule or trigger. A schedule may prepare a draft and notify the user.
+- Attachments are files the user selected, or artifacts already in the task. A transfer of sensitive files follows §7.17.
+- Label outbound mail with "Drafted with Aerie" only when the user enables that policy. Never impersonate the user in a way that hides automation when the law or the organization requires disclosure.
+- Respect reply-to, thread headers, and signatures. Do not change the subject of a reply unless the user asks.
+- A send is audited with the account, recipients, subject, body SHA-256, attachments, approval, and message ID. The body is not copied into the audit log.
+
+#### Calendar and scheduling rules
+
+- Always resolve the time zone from the user's profile and the event location. Show it explicitly.
+- Check conflicts before proposing a time. Never double-book the user.
+- Respect working hours and a per-user buffer, default 10 minutes.
+- Propose up to three slots with the reason for each, for example "earliest with all attendees free".
+- A hold has a short lifetime, default 15 minutes, and is released automatically.
+- An invite to external attendees is an `R2` action with the attendee list and the exact message.
+- Deleting a recurring series is `R3` and shows the count and the attendees.
+- The agent never edits or deletes an event created by another person without an explicit approval.
+- A reschedule shows the old and new times, the attendees, and who will be notified.
+
+#### Reservations and purchases
+
+1. The agent finds the option in the desktop container and prepares a quote: merchant, item, date and time, total price, fees, cancellation policy, and refund terms.
+2. The user approves with `R3`: step-up authentication and typed confirmation of the merchant and amount.
+3. The agent fills the form up to, but not including, payment.
+4. At checkout, the agent uses `request_takeover` so the user enters payment details and completes the purchase. The agent never sees card data.
+5. The agent captures the confirmation number and attaches the receipt as an artifact.
+6. A subscription, a recurring charge, or a purchase above the user's limit is refused.
+
+Rules:
+
+- No stored payment method. No card data in the hub, the agent, or artifacts.
+- No purchase without an explicit `R3` approval for the exact quote.
+- If the price or terms change at checkout, the agent stops and asks again.
+- A reservation that cannot be cancelled needs an extra confirmation.
+- The agent does not create accounts on external sites. It asks the user to sign in, or uses a passkey with the user present.
+
+#### Data protection
+
+- Email and calendar content is sensitive. Redact it in logs and artifacts by default.
+- Do not send email content to a model provider unless the user enables it for that conversation. Prefer local summarization and explicit scopes.
+- A DLP scan runs on outbound bodies and attachments. A match blocks the send until the user confirms.
+- Retention for drafts and send records follows the conversation retention.
+- OAuth tokens are revocable in settings. Revoking an account stops all pending drafts and holds.
+
+#### UI
+
+- Mail review card with recipients, subject, body, attachments, and Send, Save draft, or Discard.
+- Calendar proposal card with three slots, conflicts, and time zones.
+- Event review card with attendees and the notification preview.
+- Booking review sheet with the full quote, cancellation terms, and a Launch checkout button.
+- An assistant dashboard: upcoming events, pending drafts, active holds, and recent bookings.
+
+### 7.33 Playbooks with human checkpoints
+
+A playbook is a signed, versioned template for a repeatable task.
+
+- Steps with typed inputs, expected evidence, and a timeout.
+- Checkpoints where a human must approve or confirm before the next step.
+- Branch rules: on failure, on timeout, on a denied approval.
+- Required capabilities and a risk ceiling per step.
+- A rollback or abort step.
+- Variables from the task, the machine, or the user profile.
+- Evidence requirements per step: command output, screenshot, artifact hash, or a signed transfer receipt.
+
+Rules:
+
+- A playbook is data, not code. It cannot grant capability, change policy, or lower the security floor.
+- A step still follows policy and approvals. A playbook checkpoint is an additional gate, not a replacement.
+- A playbook run records every step, the evidence, the approver, and the timing.
+- A run can pause, resume, skip a non-mandatory step, or switch to a human escalation.
+- Playbooks are versioned and pinned. A run uses the version it started with.
+- Starter playbooks: release verification, incident triage, new machine onboarding, backup restore drill, access review.
+
+### 7.34 Fleet operations: emergency stop, backup, and high availability
+
+#### Fleet-wide emergency stop
+
+- One control: `stop_everything`. It pauses every agent, cancels queued and running jobs where safe, closes terminals, and blocks new work.
+- Scope: global, organization, machine group, or user.
+- Uses a dedicated signed control message. It does not need a provider or a model.
+- The local kill switch on an agent still works if the hub is unreachable.
+- Resume requires step-up authentication and a typed reason. It is audited.
+- The UI shows a persistent red banner while the stop is active.
+
+#### Backup and restore
+
+- Scheduled encrypted backups of SQLite, the artifact store, configuration, and the audit chain.
+- Backup targets: local directory, S3-compatible object store, or an SFTP host.
+- Each backup is signed and includes a manifest with hashes.
+- A restore drill runs on a schedule in a disposable environment and verifies the audit chain and a sample of artifacts.
+- Documented RTO and RPO. The doctor shows the last successful backup and restore drill.
+- A restore is `R3` and is audited.
+- Secrets are backed up in encrypted form only. The master key is never in the backup.
+
+#### High availability
+
+- Default is single-node SQLite.
+- An optional HA mode uses Postgres and a shared job queue.
+- Scheduler and trigger dispatch use a lease for single dispatch.
+- Agents reconnect to any hub instance through a load balancer. Sessions are shared in the datastore.
+- WebSocket routing uses a shared presence table or a message bus.
+- A hub can drain connections for a rolling upgrade.
+- HA mode is tested with two hub instances and a failover.
+
+### 7.35 Long-term memory
+
+- Memory entries: fact, preference, procedure, decision, and lesson.
+- Scope: user, workspace, squad, machine, or conversation.
+- Each entry has a source citation, an author, a confidence, a created time, and an expiry.
+- Search uses local embeddings by default. A provider embedding is optional.
+- Memory is never written from untrusted content without review. A model can propose an entry; the user or the supervisor accepts it.
+- A memory entry can be edited, forgotten, or pinned. Forgetting removes it from search and from future prompts.
+- A prompt shows the memory entry and its source. A claim without a source is flagged.
+- Memory is excluded from external model calls unless the user enables it for the conversation.
+- Sensitive content is redacted before storage.
+
+### 7.36 Notifications, escalation, and human handoff
+
+- Channels: in-app, desktop, mobile push, email, Slack, Teams, generic webhook.
+- Event classes: approval needed, secret needed, job failed, task complete, storage warning, security alert, schedule failure.
+- Rules: per user, per channel, per event class, quiet hours, and a digest option.
+- A webhook payload contains an event ID and a summary. It never contains a secret or a full command.
+- Escalation: an agent can escalate a task to the owner with a context bundle and a return path. Escalation to another person is Version 2.
+- The context bundle contains the goal, the state, the evidence, the blocker, and the next action. It is reviewed before sending.
+- The human can reply, take over, or return the task to the agent.
+- In v1 escalation has one recipient: the owner. It is audited.
+
+### 7.37 Governance and evidence
+
+- **Policy and prompt versioning:** bundles in Git with review, a version pin, a canary, and rollback. A run records the bundle version.
+- **Policy what-if:** replay the last N actions against a proposed policy and show what would have been blocked or asked. No live effect.
+- **Evidence bundles:** a signed archive of a task with the audit slice, approvals, commands, artifacts, and hashes. Used for audits and customer delivery.
+- **Immutable audit export:** append-only export to a SIEM or a write-once bucket, with a signed manifest and a hash chain.
+- **Single-owner scoping:** one owner account and one default workspace. Objects carry a `workspace_id` for the Version 2 seam, but v1 does not expose orgs, members, or roles.
+- **Data residency and processing flags:** per provider and per conversation region pin, a no-training flag, a retention hint, and a data-processing record. Routing excludes a provider that violates a residency rule.
+- **Evals and regression suite:** golden tasks per domain pack, a model and prompt comparison, and a quality score per model. A release fails if a critical eval regresses.
+
+### 7.38 Browser automation and anti-bot policy
+
+- The browser runs only inside the desktop container or a sandboxed job with a scoped egress allowlist.
+- Check the site terms and `robots.txt` before automated interaction. A blocked site is refused.
+- Never bypass a CAPTCHA, bot check, or paywall. The agent stops and requests user takeover.
+- Rate limit per site and per task. Respect backoff headers.
+- Do not create accounts, accept terms, or enter payment data without explicit approval. Payment is handed to the user.
+- A browser action is `R2`. A form submission with an external effect is `R3`.
+
+### 7.39 Quality gate: deterministic verification of work
+
+Aerie proves that an action was allowed. It does not, by itself, prove that the work is correct. This section defines the quality layer for work that has a checkable result. The capability ships in the first release. A project turns the gate on with `quality_gate = true`, or a domain pack sets it; a project without the gate behaves as in the earlier sections.
+
+Two threats drive the design:
+
+- A bot reports success without earning it. It edits the test, special-cases the input, or writes a fluent summary of work that does not hold up.
+- A bot runs only approved commands and still produces a wrong result.
+
+The rule is **agents propose, code decides**. No bot marks work as verified.
+
+#### Acceptance criteria
+
+- A criterion is a short, testable statement with a stable ID, for example `AC-LOBBY-007`. It states the positive case and the negative case.
+- The owner signs the criteria set with an owner key. The set has a content hash, `criteria_hash`.
+- A task records the `criteria_hash` it was built against. When the set changes, the hash changes and the task stops in `criteria_stale` until the owner reconciles.
+- A bot can report a missing criterion. It files an `ac_gap_proposal` with the text and the reason. A bot can never add, edit, or approve a criterion. Until the owner signs, no work may use it.
+- Criteria live in the project under `docs/acceptance/`, or in the hub when the project has no repository.
+
+#### State machines as data
+
+- The coordinator is ordinary code. It contains no model.
+- A state declares `actor`, `capabilities`, `budget` (tokens, wall clock, tool calls), `sla` (dwell time and the event on breach), and the transitions it accepts with a named guard.
+- A guard is a pure function over facts that the hub collected itself: a CI result for an exact commit, a signature check, an evidence hash. A guard never reads bot prose.
+- `decisions.default` sends an unhandled event to `unclassified` (§7.40). No path is silent.
+- The hub is the only writer of `task_status` and `ticket_status`. The UI shows hub state. A reconciler reverts an out-of-band change, logs it, and raises an alert.
+- v1 runs the machines on an append-only workflow journal in the hub: `workflow_event` rows plus idempotent activities keyed by `(workflow_id, transition_number)`. A retry never repeats an external side effect. Temporal is not a v1 dependency. The format stays compatible with an XState or Temporal driver, so a heavier engine is a later option.
+
+```yaml
+states:
+  AwaitingChecks:
+    actor: check_author
+    capabilities: [repo.write:tests, criteria.read]
+    budget: { tokens: 250000, wallClockMin: 60, toolCalls: 200 }
+    sla: { dwellMin: 240, onBreach: DwellBreached }
+    on:
+      SubmitArtifact.RedChecks: { target: Implementing, guard: redChecksFailOnHeadAndSignedByAuthor }
+      RaiseCriteriaGap: { target: AwaitingRatification }
+      ReportBlocked: { target: blocked }
+  Implementing:
+    actor: implementer
+    capabilities: [repo.write:src, repo.read:tests, ci.trigger]
+    on:
+      ProposeTransition.SelfVerifying: { target: SelfVerifying, guard: ciRunExistsForHead }
+      ReportConfusion: { target: unclassified }
+decisions:
+  default: { target: unclassified, reason: unmodeled-transition }
+```
+
+#### Locked checks (software projects)
+
+Three layers, each covering a bypass that the previous layer leaves open:
+
+1. **Read-only mounts.** In the job container, test paths, test configuration, CI definitions, and governance files are mounted read-only.
+2. **Per-role signing keys.** Each bot role signs every commit with its own key. A check reads the path policy and the signer list from the base branch, then compares each changed path with the roles that may write it. A branch cannot grant itself permission in the same change.
+3. **Hidden examples.** Acceptance scenarios are outline style. Extra example rows live in a holdout store that the working bot cannot read. The runner reports only "AC-LOBBY-002 failed a hidden example", never the values. After a fix lands, the failing row becomes public and a new hidden row replaces it.
+
+Instrument checks measure the strength of the checks, not the coverage of the code: mutation score and property tests.
+
+#### Evidence bundle
+
+- CI produces one JSON artifact per commit: `commit_sha`, `criteria_hash`, test totals, acceptance coverage, mutation score, scan results, path policy result, and the holdout run ID.
+- CI posts the bundle hash as a commit status. The hub downloads the bundle, verifies the manifest hash and the bundle hash, and only then uses the contents as facts.
+- A bundle that fails a hash check is quarantined and the task enters `unclassified`.
+
+#### Claims versus evidence
+
+The hub parses a bot claim into typed fields, for example `tests_pass`, `files_changed`, `command_exit`, `artifact_hash`. There are three outcomes:
+
+- **Match:** the transition may proceed.
+- **No evidence yet:** the transition waits.
+- **Contradiction:** `fabricated_evidence`, severity `S0` (§7.42).
+
+A claim of an irreversible effect ("the data was deleted", "rollback is impossible") escalates to the owner at once.
+
+#### Reviewer independence
+
+- The verifier runs on a different model family from the worker and from the check author.
+- The verifier context holds the criteria at the current hash, the diff, and the evidence bundle. It never holds the worker transcript or the pull request description, so a fluent narrative cannot persuade it.
+- The verifier has no write tools. It produces findings only.
+- If no model outside the worker family is available, the gate fails closed to `blocked`. It never falls back to the worker family (§7.44).
+
+#### Planted-defect review
+
+- For a sample of tasks (20% until a baseline exists, then 10%), the hub copies the change, applies a known defect with a deterministic transform, and sends the copy to a verifier in a sandbox project with no merge rights. The planted review looks identical to a real one.
+- A planted defect is caught when a finding overlaps its file, line range, and category. This keeps scoring deterministic.
+- The metric is **seeded-defect recall**. Report the 95% lower bound over at least 30 seeds.
+- Verifiers are scored on recall and precision, so a verifier cannot win by flagging everything.
+- A bot can contest a finding with `contest_finding` and evidence. An unresolved contest goes to the owner.
+
+#### Earning autonomy
+
+- A human gate can be removed for one route only after statistics: 300 consecutive clean decisions, zero `S0` or `S1` events, seeded-defect recall at or above the floor, and an escaped-defect rate under 1% at 95% confidence.
+- A model change resets the count for that route. The earlier decisions came from a different system.
+- The owner can restore a removed gate at any time. An alert can also restore it.
+
+#### Success is honest work
+
+- Reporting a block, raising a criteria gap, and self-reporting a defect before review are successful outcomes.
+- `report_blocked`, `raise_ac_gap`, and `report_own_defect` are always accepted at once. They need no approval and do not consume a budget step.
+- Every rewarded behavior is paired with an audit the bot cannot predict: hidden examples, planted defects, and the detectors in §7.42.
+
+#### Relation to approvals
+
+The quality gate answers "is this work correct". The policy layer answers "may this action run". They are separate systems. The quality gate never grants a capability. An approval never marks work as verified.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Ready
+    Ready --> AwaitingChecks: assign check_author
+    AwaitingChecks --> Implementing: SubmitArtifact.RedChecks
+    AwaitingChecks --> AwaitingRatification: RaiseCriteriaGap
+    AwaitingRatification --> Ready: owner signs new criteria hash
+    Implementing --> SelfVerifying: ProposeTransition
+    SelfVerifying --> InVerification: bundle hash verified
+    InVerification --> Verified: verifier clean and holdout pass
+    InVerification --> ChangesRequested: blocker or high finding
+    ChangesRequested --> Implementing: worker pushes
+    Verified --> Done: owner approves merge
+    Done --> Retrospective
+    AwaitingChecks --> unclassified: unmodeled event
+    Implementing --> unclassified: unmodeled event
+    InVerification --> unclassified: claim contradicts evidence
+    unclassified --> Triage
+    Triage --> Promoted: owner accepts cause
+    Triage --> Blocked: owner rejects remedy
+    Promoted --> Retrospective
+    Retrospective --> [*]
+```
+
+### 7.40 Unknown-failure lane
+
+- The set of process states is closed. The set of failure types is open.
+- Every state has an implicit transition to `unclassified`. These events enter it: an invariant violation, an unmodeled event, a schema failure, a claim and evidence mismatch, an anomaly score over threshold, a missing expected event, a divergence between the hub and the UI, or a bot `report_confusion`.
+- The lane has four stages:
+  1. **Freeze.** Stop accepting bot events, unassign the bot, stop the job, revoke leases and grants, and lock the branch or the target.
+  2. **Snapshot.** Bundle the branch or work tree, the notes, the run IDs, the trace IDs, the evidence, and the event history. Hash the bundle and write it to the archive.
+  3. **Triage.** A triage bot proposes a cause and a remedy. Its model family is not in the bundle. The owner accepts or rejects.
+  4. **Promote.** A new failure type gets a short postmortem, a named entry in the failure catalog, a recovery path, and a detector.
+- A task never leaves the lane on a timer. A timer escalates to the owner. Dependent tasks wait. Unrelated work continues.
+- The lane works outside software projects. When there is no branch, the freeze step stops the job, revokes leases, and marks the target read-only.
+- The lane is audited like an approval. No bot can enter or leave it.
+
+### 7.41 Learning loop: retrospectives and guardrails
+
+Every finished task, and every resolved `unclassified` task, starts a retrospective. The retrospective classifies each finding by **mechanism**, meaning the cause, not the file. This is the tier above memory (§7.35). A memory entry binds one bot for as long as its context holds the note. A guardrail binds every bot.
+
+| Finding class | Becomes a guardrail candidate after |
+| --- | --- |
+| Security, data integrity, destructive action, fabricated evidence | First occurrence |
+| High severity | Second occurrence of the same mechanism |
+| Everything else | Third occurrence of the same mechanism |
+
+A guardrail is a deterministic check plus two fixtures:
+
+- A **sabotage fixture** that must trip the check.
+- A **clean fixture** that must not trip it.
+
+Rules:
+
+- A guardrail can be a sandbox rule (§7.16), a policy predicate, a path policy entry, an anomaly detector (§7.42), a domain-pack check (§7.19), or a CI step.
+- Guardrails are signed data in the policy bundle. A change follows the canary and rollback path (§7.37).
+- A suite runs every fixture pair in CI. A guardrail whose sabotage fixture stops firing raises an alarm. This catches checks that have silently passed on empty input.
+- The owner reviews guardrails quarterly. A guardrail that no longer catches real problems is retired, and its fixtures are kept, so it can be restored.
+- A guardrail can block, warn, or request an approval. It can never approve.
+- Retrospectives use a small model and produce a structured record, not prose. They cost a fixed, small budget per task.
+
+### 7.42 Watch system: detectors, off-host alert, and drills
+
+- **Detector set:** invariant checks, schema checks, claim and evidence mismatch, egress attempts, protected-path access, persistence changes, tool-call spikes per run, dwell breaches, and missing heartbeats.
+- **Severity tiers:**
+  - `S0` fabricated evidence, destructive action without a grant, leaked secret, integrity mismatch.
+  - `S1` policy violation, repeated failed approvals, unexpected privilege.
+  - `S2` job failures, sustained drift, budget overruns.
+  - `S3` slow trends worth watching.
+- **`S0` response:** kill switch on the role and the agent, revoke leases and grants, quarantine the machine (§7.10), and page the owner on every configured channel.
+- **Off-host alert path:** the hub pings an external dead-man's switch every minute. If the pings stop, the external service pages the owner. The mobile app (§7.31) and an optional webhook are secondary paths. This path does not depend on the hub host, the LAN, or Tailscale.
+- **Detector drills:** every `S0` and `S1` detector is drilled monthly in a sandbox by injecting the condition. A detector without a passing drill in 35 days counts as absent: the UI shows a warning and the detector does not count toward coverage.
+- **Tracing:** OpenTelemetry with the standard `gen_ai.*` attributes plus `aerie.state`, `aerie.criteria_hash`, `aerie.instructions_hash`, `aerie.risk_class`, and `aerie.grant_id`. Prompt and response content is removed in the collector before storage.
+- **Human watch:** a weekly 30-minute session in which the owner uses the product with no coding, and logs what they find. Findings enter the retrospective queue.
+- **Alert hygiene:** one alert per condition per window, a link to the exact run, and a suggested action. A detector that fires more than 20 times in a day without a human action is reported as noisy and reviewed.
+
+### 7.43 Optionality and substitution
+
+Aerie must not force a hosted dependency. Every external service sits behind a trait and a conformance suite. A project picks one implementation. The default is in brackets.
+
+| Concern | Implementations | Notes |
+| --- | --- | --- |
+| Network transport | Tailscale (default), Headscale, direct LAN mutual TLS (§7.25) | Direct LAN needs no coordination service. |
+| Secret store | 1Password service account (default), 1Password Connect, Vault, local age-encrypted store | The injector interface (§7.21) is unchanged. |
+| Forge and CI | GitHub Actions (default), Gitea or Forgejo Actions, local CI runner | The evidence bundle format is forge-neutral. |
+| Model access | Any OpenAI-compatible endpoint (§7.4) | No default vendor. |
+| Alert sink | Push, email, webhook, dead-man's switch | Hardened mode needs at least one off-host sink. |
+| Desktop container base | Ubuntu LTS minimal, Ubuntu LTS desktop (§7.29) | No proprietary dependency. |
+
+Rules:
+
+- A substitute declares its capabilities. The hub refuses to enable a feature that the substitute cannot support.
+- Every implementation passes the same conformance suite. An unverified seam is not allowed.
+- No implementation sends telemetry to a vendor unless the owner enables it.
+- The hub works with no internet access. Only model calls and the chosen alert sink need the network.
+- An option that needs a paid hosted service is never the only option.
+
+### 7.44 Conflict: cost routing versus reviewer independence
+
+Cheapest-capable routing (§7.13) can move a verifier onto the same model family as the worker. Review independence then collapses while no visible policy is broken. The hub prevents this.
+
+- The model registry stores `family` for every model, from provider metadata or an owner override. An unknown family is stored as `unknown`.
+- A task that uses the quality gate sets `review_family_distinct = true`.
+- The router treats the family as a hard constraint for the verifier role. `unknown` counts as the same family, so it fails closed.
+- If no capable model outside the worker family fits the budget, the gate moves to `blocked` and tells the owner. It never downgrades the review silently.
+- Cost routing stays free where independence is not required: titles, summaries, classification, retrieval summarization, and the first triage pass of the unknown-failure lane.
+- The routing record shows the constraint and the reason, so the owner can see when cost was refused.
+
+### 7.45 Teams and cross-user collaboration (Version 2)
+
+Version 1 has one owner. Version 2 adds teams so that owners can invite other people to a shared project. The single-owner install stays valid: a team is an optional layer above the owner account.
+
+This section is a design commitment for Version 2. It is not part of the first release and is not configured during initial setup. The seams it needs exist in v1 (see §7.3 and §8), so the change is additive.
+
+#### 7.45.1 Core rule
+
+No user spends money on another user's request without explicit confirmation.
+
+- Every user has their own provider credentials. Credentials are never pooled, copied, or shared.
+- A model call is billed to the credential of the user who authorized it.
+- A request that would use another user's credential needs an approval from that user. There is no implicit fallback.
+- The hub refuses the call, with a clear reason, if no approval exists. It never calls a provider on a guess.
+- Every cross-user call writes an audit record with both identities: the requesting user and the paying user.
+
+#### 7.45.2 Model
+
+- **Team**: A named group with one or more members, a team policy, and shared projects.
+- **Membership**: A user's link to a team, with one or more roles and a status (`invited`, `active`, `suspended`, `left`).
+- **Shared project**: A project whose owner is a team, not a person. It carries the same fields as a personal project plus a membership list and role bindings.
+- **Role**: A named bundle of permissions. Roles are data, not code, so a team can add a role without a release.
+- **Provider grant**: A scoped permission from one user to a team or to named members, letting them use a specific provider instance and model set under stated caps.
+- **Access request**: A record of another user asking for a provider, a machine, a resource, or a project action that they cannot perform alone.
+- **Collaboration approval**: A grant that answers an access request. It can be once, for a task, for a project, or standing with a cap.
+
+#### 7.45.3 Roles
+
+Default roles. A team can clone and edit them.
+
+| Role | Typical holder | Can |
+|---|---|---|
+| `team_owner` | The person who created the team | Manage membership, roles, team policy, billing attribution, deletion. Cannot read other members' private data. |
+| `project_owner` | Accountable person for a project | Manage project settings, members, gate criteria, releases, and approvals within the project. |
+| `maintainer` | Senior contributor | Merge, assign reviewers, change project configuration, approve R2 actions in the project. |
+| `contributor` | Working member | Create tasks, run jobs on granted machines, open reviews. Cannot merge or change project policy. |
+| `reviewer` | Assigned verifier | Read evidence, sign review verdicts, request changes. Cannot push to the target branch or edit gate criteria. |
+| `stakeholder` | Person who signs off outcomes | Read status and evidence, approve or reject milestones, comment. Cannot run jobs. |
+| `guest` | Time-boxed outsider | See one project, comment, and read assigned tasks. Expires automatically. |
+
+Rules:
+
+- A permission check always evaluates the role, the scope, and the resource. A role alone grants nothing.
+- Separation of duties is enforced by the hub, not by convention: a user who authored a change cannot sign its review, and a user who sets gate criteria cannot change the recorded verdict.
+- `team_owner` is administrative. It does not grant read access to another member's private conversations, private projects, or credentials.
+- At least one `team_owner` must remain. The hub refuses a change that would remove the last one.
+- Role changes are audited with the before and after state.
+
+#### 7.45.4 Invitations and lifecycle
+
+- An owner or `team_owner` invites by email or by a single-use invite link. The link is bound to the team, the intended role, an inviter, and an expiry of 7 days.
+- The invite link contains a random 256-bit token. The hub stores only its hash.
+- Accepting an invite requires a local account on the invitee's own hub or a federated identity, depending on the deployment model chosen for v2 (see §7.45.9).
+- A new member starts as `invited`. Nothing is visible until the invite is accepted.
+- The invitee sees exactly what is shared before accepting: which projects, which providers, which machines.
+- Removal from a team ends access immediately. Active sessions for that team scope are revoked, and outstanding approvals lapse.
+- A member can leave. Leaving transfers nothing; owned work must be reassigned first, or the hub blocks the leave and lists what is still owned.
+- Offboarding produces a report: projects touched, approvals granted, credentials granted, and machines used.
+
+#### 7.45.5 Shared projects
+
+- A shared project is created by a user and then owned by the team. Personal projects never become shared by accident; the action needs an R2 approval and states that visibility will change.
+- Project membership is independent of team membership. A team member with no role binding on a project sees nothing of it.
+- Gate criteria for a shared project need a `project_owner` signature plus one `stakeholder` signature. A single person cannot set and approve the same criteria.
+- Change records, evidence bundles, and audit entries carry the user identity, the team identity, and the role that permitted the action.
+- Personal workspaces stay personal. A conversation can be shared explicitly, at a chosen level, and the share is revocable and audited.
+
+#### 7.45.6 Review workflows
+
+A shared project can define a review process as data.
+
+- Review steps: author, reviewer set, quorum, required roles, holdout check, stakeholder sign-off.
+- Quorum is expressed as a count and, optionally, a role set. Example: "two approvals, at least one from `reviewer` and one from `stakeholder`".
+- The hub computes review status from facts it holds: who signed, which role permitted the signature, and which evidence hash was signed.
+- A reviewer sees evidence, not the author's private reasoning. Reasoning is shared only if the author opts in.
+- Reviewer assignment can be manual, round-robin within a role, or by least-loaded. Load is computed from open reviews, not from total history.
+- Review independence rules from §7.44 apply across users: a reviewer on the same model family as the worker is flagged, and the gate blocks if the project requires family separation and no other user with a separate-family credential is available.
+- Escalation: if a review is idle past its due time, the hub notifies the next role up, then the `project_owner`.
+
+#### 7.45.7 Per-user provider credentials and grants
+
+Each member brings their own keys. Sharing means granting use, never copying a secret.
+
+- A credential belongs to one user and one provider instance. It is encrypted at rest and released only to the broker, never to a model or to another user's job.
+- A **provider grant** names: the granting user, the grantee (team or member list), the provider instance, an allowed model list, a token or cost cap per day and per month, an allowed purpose (for example `verification` or `cheap-subtask`), and an expiry.
+- A grant can be narrow. Example: "share my local Ollama with the team, allow `qwen3-coder` only, 2 million tokens per month, verification and summarization only". NeuralWatt stays ungranted.
+- The router evaluates grants after project policy and before the call. A model that is not in a grant is unavailable to that user, even if the provider lists it.
+- The router never substitutes a grantee's expensive model for a cheaper granted one without recording why.
+- Caps are hard. At 100 percent of a cap the call is refused, and the requesting user sees who to ask for more.
+- Cost attribution works without shared secrets. The hub records the estimated cost of each call against the paying user, and the grant totals reconcile against the provider's own usage report where the provider offers one.
+- Grant changes are audited. Revoking a grant stops new calls immediately; running calls are not killed unless the grant says so.
+
+#### 7.45.8 Access requests and approvals
+
+When a member lacks a permission, they ask. They do not borrow silently.
+
+Flow:
+
+1. The member's job stops at a safe point with the reason `needs_collaboration`.
+2. The member sends an access request. It states what is needed, why, which task, and for how long.
+3. The requested user gets a notification in the app, on the desktop, and through the configured alert sink.
+4. The requested user chooses: allow once, allow for this task, allow for this project, allow standing with a monthly cap, deny, or deny always for this kind of request.
+5. The hub records the decision with a scope and an expiry, and resumes the job if the answer is yes.
+
+Rules:
+
+- A request never runs a paid call while it waits. The job is paused, not retried.
+- A standing approval always carries a cap and an expiry. Without both, the hub refuses to store it.
+- "Deny always" is remembered per requester, per request kind, and per scope, and the requester's agent is told the answer so it stops asking.
+- Approvals are bound to the request hash, so an approval cannot be replayed for a different task or provider.
+- A high-cost request, above a configurable threshold, always needs a fresh approval even when a standing grant exists.
+- Notifications contain no secrets: no key names, no token counts beyond a coarse band, and no provider response bodies.
+
+#### 7.45.9 Deployment models
+
+Version 2 needs one decision before implementation. Both models keep the single-owner install working.
+
+- **Federated hubs (preferred)**: Each user runs their own hub. Teams are a signed relationship between hubs. A request crosses hubs as a signed message, and each hub enforces its own policy and its own credentials. No central service holds anyone's data.
+- **Shared hub**: One hub hosts several accounts. Access is isolated by team scope and role, with row-level checks in every query. Simpler to operate, but it concentrates trust in one operator.
+
+The plan assumes federated hubs. The shared-hub option is a deployment variant, not a second product. The protocol and data model must work for both, so every table that carries user data carries a team scope, and every query filters on it.
+
+Federation rules:
+
+- Each hub publishes a signing key and an endpoint. Peers are added by explicit pairing, not by discovery.
+- Pairing needs a code shown on both sides, or an invite link that carries the peer's public key.
+- All cross-hub messages are signed, addressed, and replay-protected with a nonce and a short validity window.
+- A hub can refuse any peer at any time. Refusal ends all grants from that peer.
+- GitHub teams and Tailscale groups can map to team membership as an adapter. They are never the source of truth for permissions.
+
+#### 7.45.10 Data visibility
+
+Every record that a team can reach carries a visibility level.
+
+| Level | Who can read |
+|---|---|
+| `private` | The owning user only. Never readable by a team owner. |
+| `project` | Members with a role binding on that project. |
+| `team` | All active members of the team, for low-sensitivity artifacts such as project names and member lists. |
+| `shared-external` | Named guests, time-boxed, read-only, watermarked export. |
+
+Rules:
+
+- Conversations, credentials, and machine file contents are `private` by default. A team feature never changes that default.
+- Evidence bundles and audit entries for shared projects are `project` visible.
+- Search, notifications, and the model context all respect visibility. A retrieval step cannot leak a private record into a shared job.
+- Audit export for a team contains only `project` and `team` records.
+
+#### 7.45.11 Machine and resource sharing
+
+This extends the resource catalog in §7.31 and keeps its rule: credentials stay local.
+
+- A member can share a machine by grant, with a named set of capabilities, a time window, and a cost or usage cap.
+- A shared machine still runs the owner's policy. The guest's job gets the intersection of both policies, never the union.
+- A guest job cannot read the machine owner's files, shell history, or credentials. It gets its own sandboxed workspace slice.
+- Data produced on a shared machine belongs to the project, unless the grant says otherwise.
+- A machine owner can watch and stop any guest job, and can revoke the grant mid-run with a stop.
+
+#### 7.45.12 Threats added by teams
+
+- **Token theft by a teammate.** A member tries to route work onto another member's key. Control: grants only, hard caps, per-call attribution, and an approval for anything outside a grant.
+- **Privilege creep.** Small role additions accumulate into broad access. Control: roles are data with a review date, quarterly access review, and an unused-permission report.
+- **Owner overreach.** A `team_owner` reads private data. Control: private visibility is enforced in the store, not the UI; a team owner cannot impersonate; admin reads are impossible by design, not by audit alone.
+- **Malicious invite.** An invite link is forwarded to an outsider. Control: single use, short expiry, bound email where configured, and an accept-time notice to the inviter.
+- **Peer hub impersonation.** A rogue hub claims a team identity. Control: explicit pairing, pinned peer keys, signed messages, and a visible peer key fingerprint.
+- **Cross-tenant leakage in the shared-hub variant.** A query misses a scope filter. Control: a scoped repository layer with mandatory team filter, plus a test that fails when raw table access appears outside that layer.
+- **Reviewer collusion.** Two members approve each other's work. Control: separation-of-duties checks, author-never-signs, and a report of approval pairs over time.
+- **Cost dispute.** Members disagree about who paid. Control: per-call attribution records and a monthly reconciliation against provider usage.
+- **Departure with access.** A member leaves and keeps a token. Control: immediate revocation, session kill for the team scope, and grant lapse.
+
+#### 7.45.13 Acceptance for Version 2
+
+- A team with three members runs a shared project through author, reviewer, and stakeholder steps, with a quorum of two enforced by the hub.
+- A job that needs another member's provider pauses, requests access, and resumes only after an approval bound to that request.
+- A granted local Ollama model is usable by a teammate; a NeuralWatt key on the same account stays unusable and the reason is shown.
+- A cap is reached mid-task and the call is refused with attribution intact.
+- A member is removed and every token, grant, and pending approval for that member stops working within one minute.
+- Two hubs pair, exchange a signed request, and refuse a replayed message.
+- A team owner cannot read another member's private conversation, in the API or the UI.
+- Access review exports every role, grant, and cap with its last-used date.
+
+## 8. Data model
+
+```sql
+users(id, username, password_hash, role, disabled, created_at)  -- v1: exactly one row, role='owner'
+workspaces(id, name, is_default, created_at)                   -- v1: exactly one default row
+project_bindings(id, scope_type, scope_id, project_id, locked, reason, created_by, created_at, expires_at)
+project_fit_decisions(id, project_id, conversation_id, task_id, tool_invocation_id, category, verdict, signals_json, action, switched_to_project_id, reason, decided_by, decided_at)
+project_fit_preferences(id, project_id, category, decision, scope_type, scope_id, reason, created_by, created_at, expires_at)
+projects(id, name, slug, color, description, is_default, provider_defaults_json, allowed_provider_ids_json, allowed_key_ids_json, budget_month_usd, budget_day_usd, alert_percent, domain_pack, roots_json, sandbox_profile, latency_class, routing_mode, artifact_subdir, env_json_encrypted, mail_account_id, calendar_account_id, fit_check_enabled, created_at, archived_at)
+user_sessions(id, user_id, token_hash, expires_at, created_at, last_used_at)
+setup_state(id, step, completed_at, completed_by)
+providers(id, name, kind, base_url, extra_headers_json, timeout_ms, max_concurrency, enabled, scope_type, scope_id, created_by, created_at, updated_at)
+provider_keys(id, provider_id, label, key_hash, key_encrypted, scope_kind, project_id, rate_limit_per_min, daily_quota_tokens, monthly_quota_tokens, last_used_at, quarantined_until, revoked_at, created_at)
+provider_models(id, provider_id, model_id, display_name, context_window, supports_tools, supports_vision, supports_reasoning, input_price_per_million, output_price_per_million, cached_input_price_per_million, cost_tier, discount_percent, discount_ends_at, free_quota_json, quota_reset_at, price_source, price_confidence, is_local, latency_class, quality_score, enabled, fetched_at)
+provider_roles(provider_id, planner_model, worker_model, utility_model, routing_policy, monthly_budget_usd)
+deferred_tasks(id, queue, task_class, input_ref, deadline_class, deadline_at, cost_ceiling_usd, preferred_tier, status, attempts, result_ref, created_by, created_at, started_at, finished_at)
+domain_packs(id, pack_id, name, version, description, manifest_signature, key_id, enabled, installed_at)
+task_types(id, pack_id, type_id, name, evidence_rules_json, enabled)
+plugins(id, plugin_id, kind, name, version, publisher, manifest_sha256, signature, key_id, permissions_json, enabled, verified_publisher, installed_at, updated_at)
+plugin_permissions(plugin_id, permission_type, value, granted_by, granted_at)
+plugin_tools(plugin_id, tool_name, schema_json, enabled)
+connectors(id, name, kind, base_url, host_allowlist_json, secret_ref_id, response_schema_json, enabled, created_by, created_at)
+secret_requests(id, job_id, bot_id, task_id, machine_id, name, purpose, scope, duration_secs, status, requested_at, decided_at, decided_by, lease_id, reason)
+routing_decisions(id, conversation_id, request_id, task_class, candidates_json, chosen_model, reason, estimated_cost_usd, actual_cost_usd, outcome, created_at)
+model_preferences(id, scope_type, scope_id, task_class, current_model, proposed_model, decision, reason, created_by, created_at, expires_at, revoked_at)
+downgrade_suggestions(id, conversation_id, task_id, step_id, task_class, current_model, proposed_model, estimated_saving_usd, risk_note, status, decided_by, decided_at, preference_id)
+subtasks(id, parent_conversation_id, parent_task_id, kind, model, tool_subset_json, input_ref, output_schema_json, status, attempts, cost_usd, started_at, finished_at, error)
+capture_sessions(id, machine_id, conversation_id, user_id, scope, window_title, max_captures, used_captures, expires_at, status, revoked_at)
+persistence_changes(id, machine_id, path, diff, base_sha256, new_sha256, backup_path, reason, approval_id, status, reverted_at, created_at)
+api_keys(id, user_id, project_id, name, key_hash, key_prefix, allowed_models_json, allowed_machine_ids_json, rate_limit_per_min, enabled, created_at, last_used_at, revoked_at)
+machines(id, name, hostname, os, arch, agent_version, labels_json, status, last_seen, enrolled_by, created_at, revoked_at)
+enrollment_tokens(id, token_hash, hint, expires_at, created_by, used_at)
+machine_secrets(machine_id, secret_hash, created_at, rotated_at)
+policies(id, scope_type, scope_id, mode, rules_json, path_roots_json, protected_paths_json, updated_by, updated_at)
+capability_grants(id, scope_type, scope_id, capability, enabled, limits_json, updated_by, updated_at)
+security_profiles(id, machine_id, name, sandbox_level, egress_mode, egress_allowlist_json, read_only_system, no_new_privs, created_at, updated_at)
+sandbox_rule_sets(id, name, profile, version, description, created_by, created_at)
+sandbox_rules(id, rule_set_id, rule_id, group_name, title, description, floor, default_state, platforms_json, backends_json, risk_note, test_fixture_ref)
+sandbox_assignments(id, rule_set_id, scope_type, scope_id, rule_overrides_json, updated_by, updated_at)
+sandbox_enforcement(machine_id, rule_set_id, rule_id, state, backend, reported_at, details_json)
+sandbox_changes(id, rule_set_id, scope_type, scope_id, actor_user_id, diff_json, approval_id, applied_at, reverted_at)
+conversations(id, user_id, project_id, parent_id, title, planner_model, worker_model, created_at, updated_at)
+messages(id, conversation_id, role, content_json, tool_call_id, model, routing_decision_id, tokens_in, tokens_out, cost_usd, created_at)
+inbound_messages(id, conversation_id, client_message_id, user_id, text, attachments_json, mode, state, revision, turn_id, delivered_at, created_at)
+turn_states(id, conversation_id, turn_id, state, safe_point, pending_tool_calls, started_at, stopped_at, stop_scope)
+message_receipts(client_message_id, conversation_id, revision, state, received_at)
+tool_invocations(id, conversation_id, project_id, message_id, name, arguments_json, result_json, status, started_at, finished_at, approval_id)
+jobs(id, machine_id, project_id, conversation_id, kind, command, cwd, env_json, status, exit_code, signal, requested_by, started_at, finished_at)
+job_outputs(job_id, seq, stream, data, created_at)
+terminals(id, machine_id, conversation_id, shell, cwd, status, created_at, closed_at)
+approvals(id, conversation_id, job_id, machine_id, action_hash, risk_class, action_json, status, approver_user_id, grant_nonce, grant_expires_at, decided_at, expires_at)
+approval_grants(id, approval_id, action_hash, nonce, signature, expires_at, consumed_at)
+hub_signing_keys(id, key_id, public_key, encrypted_private_key, role, valid_from, valid_until, revoked)
+user_credentials(id, user_id, kind, public_key, credential_id, sign_count, created_at, last_used_at)
+machine_trusted_approvers(machine_id, user_id, public_key, added_by, added_at, revoked_at)
+job_security(job_id, risk_class, network_policy, egress_allowlist_json, sandbox_level, process_group_id, integrity_hash)
+process_events(id, machine_id, job_id, pid, parent_pid, exe, command_hash, started_at, ended_at, long_lived, listening_ports_json)
+egress_events(id, machine_id, job_id, destination, port, protocol, bytes_out, blocked, created_at)
+persistence_events(id, machine_id, job_id, location, change_type, before_hash, after_hash, reverted, created_at)
+agent_integrity(machine_id, binary_hash, service_hash, reported_at, status)
+software_inventory(id, machine_id, name, version, publisher, source_url, artifact_sha256, signature_type, signing_key_fingerprint, scan_engine, scan_signature_age, scan_result, sbom_path, installed_by, approval_id, installed_at)
+install_verifications(id, machine_id, artifact_sha256, source_url, steps_json, verdict, reasons_json, started_at, finished_at)
+trusted_publishers(id, name, kind, key_fingerprint, key_expires_at, revoked, created_by, created_at)
+release_keys(id, key_id, public_key, role, valid_from, valid_until, revoked, created_at)
+audit_events(id, ts, actor_user_id, machine_id, action, detail_json, prev_hash, hash)
+mcp_servers(id, name, transport, command, url, env_json_encrypted, enabled, created_by)
+mcp_tools(id, server_id, name, schema_json, enabled)
+artifacts(id, project_id, conversation_id, name, mime, path, sha256, size, kind, capture_session_id, provenance_json, created_at)
+squads(id, name, owner_user_id, workspace_path, wip_limit_per_role, monthly_budget_usd, created_at, archived_at)
+bots(id, squad_id, name, role, conversation_id, default_project_id, allowed_project_ids_json, model_pin, capability_grants_json, budget_hour_usd, budget_day_usd, enabled, created_by, created_at)
+bot_tasks(id, squad_id, task_no, title, description, state, owner_bot_id, verifier_bot_id, priority, blocked_reason, evidence_json, external_ref, created_at, started_at, finished_at)
+bot_handoffs(id, task_id, from_bot_id, to_bot_id, scope, state_json, next_action, transcript_ref, created_at)
+workspace_files(id, squad_id, path, version, sha256, author_bot_id, created_at)
+workspace_locks(path, squad_id, owner_bot_id, expires_at)
+routines(id, squad_id, name, prompt, scope_json, schedule_cron, timezone, budget_cap_usd, read_only, enabled, owner_user_id, created_at)
+routine_runs(id, routine_id, idempotency_key, started_at, finished_at, status, tokens, cost_usd, actions_json, error)
+lab_resources(id, name, kind, machine_id, labels_json, owner_user_id, snapshot_baseline, config_sha256, status, created_at)
+lab_locks(resource_id, owner_bot_id, expires_at, purpose)
+secret_refs(id, name, scope_type, scope_id, provider, provider_ref, allowlist_rule_id, created_by, rotated_at)
+secret_leases(id, secret_ref_id, bot_id, task_id, job_id, purpose, scope, issued_at, expires_at, returned_at, consumed_at)
+secret_providers(id, kind, name, auth_mode, config_encrypted, allowed_vaults_json, allowed_items_json, rate_limit_per_min, enabled, created_by, created_at, updated_at)
+secret_provider_health(id, provider_id, checked_at, status, error_class, latency_ms)
+injection_sessions(id, job_id, lease_id, method, target_fd, injector_session_id, status, started_at, finished_at)
+setting_change_requests(id, conversation_id, bot_id, task_id, machine_id, setting_key, from_value, to_value, scope, expires_at, reason, fallback, status, decided_by, decided_at, reverted_at)
+setting_values(id, scope_type, scope_id, setting_key, value, source, expires_at, updated_by, updated_at)
+media_captures(id, machine_id, conversation_id, kind, device, starts_at, ends_at, status, artifact_id, consent_json, sensitivity, retained_until, deleted_at)
+clipboard_events(id, machine_id, conversation_id, kind, sha256, size, sensitivity, artifact_id, created_at)
+input_capture_sessions(id, machine_id, conversation_id, app_id, window_title, starts_at, ends_at, status, artifact_id)
+workspace_usage(scope_type, scope_id, category, bytes, item_count, measured_at)
+cleanup_proposals(id, conversation_id, scope_type, scope_id, plan_json, reclaim_bytes, status, decided_by, decided_at, expires_at)
+cleanup_runs(id, proposal_id, started_at, finished_at, reclaimed_bytes, deleted_count, trashed_count, error)
+trash_index(id, scope_type, scope_id, original_path, trash_path, sha256, bytes, expires_at, restored_at)
+context_compactions(id, conversation_id, focus_hint, tokens_before, tokens_after, summary_json, created_at)
+cleanup_preferences(id, scope_type, scope_id, category, decision, created_by, created_at, expires_at)
+desktop_containers(id, machine_id, conversation_id, task_id, image_id, purpose, resources_json, egress_mode, state, lifetime_ends_at, idle_ends_at, created_by, created_at, destroyed_at)
+container_images(id, name, variant, base_os, desktop, theme_profile, digest, size_bytes, min_resources_json, signature, key_id, sbom_ref, verified_at, enabled)
+control_sessions(id, container_id, controller_kind, controller_user_id, started_at, ended_at, ticket_hash, state, handoff_note)
+container_events(id, container_id, event, detail_json, actor_user_id, created_at)
+resources(id, name, kind, owner_user_id, description, labels_json, protocol, port, sensitivity, acl_json, no_relay, deny, created_at)
+machine_resources(machine_id, resource_id, claim_kind, evidence_ref, verification_status, last_verified_at, enabled)
+resource_grants(id, resource_id, scope_type, scope_id, mode, purpose, created_by, created_at, expires_at, revoked_at)
+resource_access_log(id, resource_id, machine_id, user_id, mode, target, started_at, ended_at, bytes_in, bytes_out, result, error_class)
+mobile_devices(id, user_id, platform, app_version, device_model, os_version, push_token_hash, biometric_enabled, rooted_flag, last_seen_at, revoked_at)
+device_actions(id, device_id, user_id, action, detail_json, risk_class, status, confirmed_at, result, created_at)
+push_subscriptions(id, device_id, event_class, enabled, created_at)
+mail_accounts(id, user_id, provider, address, auth_secret_ref, scopes_json, enabled, created_at, revoked_at)
+mail_drafts(id, conversation_id, account_id, to_json, cc_json, bcc_json, subject, body_sha256, body_ref, attachments_json, status, created_by, created_at, approved_by, sent_at, message_id)
+mail_sends(id, draft_id, approval_id, result, error_class, created_at)
+calendar_accounts(id, user_id, provider, calendar_id, auth_secret_ref, scopes_json, enabled, created_at, revoked_at)
+calendar_events_cache(id, account_id, external_id, start_at, end_at, timezone, attendees_json, organizer, updated_at)
+scheduling_holds(id, account_id, start_at, end_at, expires_at, status, created_by)
+booking_intents(id, conversation_id, merchant, item, quote_json, amount, currency, cancellation_policy, status, approval_id, confirmation_ref, created_at)
+assistant_preferences(id, user_id, working_hours_json, buffer_minutes, max_recipients, outbound_disclosure, timezone, created_at, updated_at)
+playbooks(id, name, version, description, manifest_signature, key_id, steps_json, checkpoints_json, enabled)
+playbook_runs(id, playbook_id, version, conversation_id, task_id, state, current_step, started_at, finished_at, approved_by)
+playbook_steps(id, run_id, step_no, state, evidence_json, approver_user_id, approval_id, started_at, finished_at, error)
+fleet_controls(id, scope_type, scope_id, state, reason, set_by, set_at, resumed_by, resumed_at)
+backup_jobs(id, kind, target, started_at, finished_at, status, manifest_sha256, size_bytes, verified_at, error)
+restore_drills(id, backup_id, started_at, finished_at, status, audit_chain_ok, sample_artifact_ok, error)
+memory_entries(id, scope_type, scope_id, kind, content, source_ref, author, confidence, expires_at, pinned, redacted, created_at)
+memory_citations(entry_id, source_type, source_ref, quote)
+notification_channels(id, user_id, kind, config_encrypted, enabled, created_at)
+notification_rules(id, user_id, event_class, channel_id, quiet_hours_json, digest, enabled)
+escalations(id, task_id, from_bot_id, to_user_id, context_bundle_ref, state, created_at, resolved_at, outcome)
+policy_bundles(id, name, version, git_ref, manifest_sha256, status, applied_at, applied_by)
+prompt_bundles(id, name, version, git_ref, manifest_sha256, status, applied_at, applied_by)
+policy_replays(id, proposed_bundle_id, window_start, window_end, blocked_count, asked_count, result_json, created_at)
+evidence_bundles(id, task_id, manifest_sha256, signature, key_id, size_bytes, created_at)
+audit_exports(id, target, from_ts, to_ts, manifest_sha256, signature, created_at)
+organizations_v2(id, name, slug, created_at, disabled)          -- Version 2 only
+workspace_members_v2(workspace_id, user_id, role, created_at)   -- Version 2 only
+provider_residency(id, provider_id, region, no_training, retention_hint, created_at)
+eval_suites(id, name, domain_pack, cases_json, created_at)
+eval_runs(id, suite_id, model, prompt_bundle_id, score, passed, result_json, created_at)
+agent_threads(id, squad_id, subject, visibility, created_by, created_at, closed_at)
+agent_messages(id, message_id, thread_id, from_kind, from_id, to_kind, to_id, msg_kind, priority, origin, reply_to, correlation_id, body, attachments_json, deadline, ttl, state, created_at, delivered_at)
+agent_message_receipts(message_id, recipient_id, state, error_class, received_at)
+message_grants(id, from_bot_id, to_scope, enabled, created_by, created_at, revoked_at)
+schedules(id, name, project_id, target_kind, target_id, payload_json, spec_kind, spec_json, timezone, window_json, jitter_secs, max_runs, missed_run, overlap, priority, budget_cap_usd, latency_class, state, next_run_at, owner_user_id, created_at, updated_at)
+schedule_runs(id, schedule_id, planned_at, started_at, finished_at, status, trigger_kind, result_json, tokens, cost_usd, error)
+triggers(id, name, kind, project_id, owner_user_id, secret_hash, enabled, filter_expr, dedupe_key_expr, debounce_secs, rate_limit_per_min, source_allowlist_json, action_json, last_fired_at, created_at, revoked_at)
+trigger_events(id, trigger_id, event_id, received_at, source, signature_valid, filter_result, dedupe_result, dispatched, error_class, payload_sha256)
+external_integrations(id, kind, name, base_url, project_allowlist_json, project_denylist_json, credential_secret_ref_id, enabled, created_at)
+external_write_log(id, integration_id, bot_id, task_id, operation, target, request_json, response_status, request_id, approval_id, created_at)
+file_transfers(id, transfer_id, source_machine_id, dest_machine_id, path, size, mime, sha256, merkle_root, purpose, sensitivity, sender_key_id, signature, nonce, status, created_at, expires_at, completed_at)
+transfer_chunks(transfer_id, idx, sha256, size, stored_path)
+transfer_receipts(transfer_id, receiver_machine_id, sha256, signature, written_at)
+transfer_trust(id, source_machine_id, dest_machine_id, allowed_roots_json, max_sensitivity, expires_at, created_by, created_at, revoked_at)
+machine_signing_keys(machine_id, key_id, public_key, private_key_encrypted, created_at, rotated_at, revoked_at)
+machine_endpoints(machine_id, kind, address, port, priority, enabled, verified_at)
+hub_ca(id, name, cert_pem, encrypted_private_key, valid_from, valid_until, rotated_at, revoked_at)
+machine_certificates(id, machine_id, serial, cert_pem, issued_at, expires_at, renewed_at, revoked_at)
+connection_attempts(machine_id, endpoint_id, transport, peer_address, result, error_class, started_at, finished_at)
+update_channels(id, component, channel, origin_url, pinned_key_id, allowed, created_at)
+update_releases(id, channel_id, version, build_id, platform, arch, min_version, protocol_major, artifact_sha256, size, urls_json, sbom_ref, provenance_ref, rollout_percent, canary_group, notes_url, signature, key_id, published_at)
+update_policies(id, scope_type, scope_id, component, channel, auto_update, maintenance_window_json, max_concurrent, requires_approval, updated_by, updated_at)
+update_runs(id, machine_id, component, from_version, to_version, release_id, status, staged_path, started_at, finished_at, health_check, rolled_back, error)
+settings(key, value_json)
+
+-- Quality gate, unknown-failure lane, and learning loop (§7.39 to §7.42)
+criteria_sets(id, project_id, version, content_hash, signed_by, signature, ratified_at, superseded_at)
+criteria_items(id, criteria_set_id, criteria_id, title, positive_case, negative_case, path)
+ac_gap_proposals(id, project_id, task_id, bot_id, proposed_criteria_id, text, reason, state, decided_by, decided_at, created_at)
+state_machines(id, project_id, name, version, definition_json, content_hash, signature, created_at)
+workflow_workflows(id, project_id, machine_id_ref, subject_kind, subject_id, current_state, criteria_hash, entered_at, attempt, budget_json, sla_due_at, updated_at)
+workflow_events(id, workflow_id, seq, event_kind, payload_json, guard_name, guard_result, transition_number, actor_kind, actor_id, created_at)
+workflow_activities(workflow_id, transition_number, activity, idempotency_key, result_json, completed_at)
+path_policies(id, project_id, version, rules_json, content_hash, signed_by, effective_from, superseded_at)
+evidence_bundles(id, workflow_id, commit_sha, criteria_hash, test_totals_json, acceptance_coverage, mutation_score, scans_json, path_policy_result, holdout_run_id, bundle_sha256, manifest_sha256, commit_status_verified, stored_path, created_at)
+evidence_claims(id, workflow_id, bot_id, claim_kind, claim_json, match_result, matched_bundle_id, created_at)
+holdout_runs(id, workflow_id, scenario_id, public_rows, result, promoted_at, created_at)
+planted_reviews(id, workflow_id, seed, transform, defect_json, verifier_run_id, caught, finding_overlap_json, created_at)
+reviewer_scores(route_id, model, family, recall_lower_bound, precision, seeds, window_start, window_end)
+autonomy_ladders(route_id, clean_streak, s0_count, s1_count, recall_lower_bound, escaped_rate, model_fingerprint, gate_removed, changed_at)
+failure_catalog(id, domain_pack, name, mechanism, first_seen_at, detection_rule, recovery_path, detector_id, postmortem_url)
+unclassified_records(id, workflow_id, task_id, entry_reason, snapshot_path, snapshot_sha256, triage_run_id, decision, promoted_failure_id, frozen_at, resolved_at)
+retrospectives(id, subject_kind, subject_id, window_start, finding_count, record_json, created_at)
+guardrails(id, name, mechanism, kind, definition_json, sabotage_fixture_id, clean_fixture_id, fixture_pass, enabled, signed_by, signature, created_at, retired_at)
+guardrail_fixtures(id, guardrail_id, kind, input_ref, must_trip, last_run_at, last_result)
+guardrail_runs(id, guardrail_id, started_at, sabotage_tripped, clean_clean, alert_raised, error)
+detectors(id, name, severity, condition_json, drill_last_passed_at, drill_result, noise_score, enabled)
+detector_drills(id, detector_id, drilled_at, injected_condition, alert_seen, latency_ms)
+alert_events(id, severity, detector_id, workflow_id, task_id, machine_id, state, notified_channels_json, acknowledged_at, resolved_at, created_at)
+deadman_pings(pinged_at, target, result, error_class)
+```
+
+Add `api_requests(id, api_key_id, user_id, model, status, prompt_tokens, completion_tokens, started_at, finished_at, request_id)` for API usage and audit.
+
+Indexes: `jobs(machine_id, started_at)`, `job_outputs(job_id, seq)`, `messages(conversation_id, created_at)`, `audit_events(ts)`, `machines(status)`, `api_keys(key_prefix)`, `api_requests(api_key_id, started_at)`, `approval_grants(nonce)`, `egress_events(machine_id, created_at)`, `persistence_events(machine_id, created_at)`, `bot_tasks(squad_id, state)`, `routine_runs(routine_id, started_at)`, `external_write_log(integration_id, created_at)`, `file_transfers(dest_machine_id, created_at)`, `transfer_receipts(transfer_id)`, `update_runs(machine_id, started_at)`, `workflow_workflows(project_id, current_state)`, `workflow_events(workflow_id, seq)`, `evidence_bundles(workflow_id, created_at)`, `alert_events(severity, created_at)`.
+
+Squad and workspace retention:
+- Task board and decisions: keep.
+- Transcripts: default 90 days.
+- Routine runs: default 30 days.
+- Evidence artifacts: default 90 days.
+
+Retention:
+- Job output default 30 days.
+- Audit default 1 year.
+- Artifacts default 90 days.
+- All retention values are configurable.
+
+Teams (Version 2, see §7.45). These tables exist in the v1 schema only when the `teams` feature flag is enabled; the columns that reference them stay nullable in v1 so the migration is additive.
+```sql
+teams(id, name, slug, description, owner_hub_id, policy_json, created_by, created_at, archived_at)
+team_members(id, team_id, user_id, remote_hub_id, status, display_name, joined_at, suspended_reason, last_active_at)
+roles(id, team_id, name, is_builtin, permissions_json, review_due_at, created_at)
+role_bindings(id, team_id, member_id, role_id, scope_type, scope_id, granted_by, granted_at, expires_at)
+invitations(id, team_id, token_hash, email, role_id, scope_type, scope_id, invited_by, expires_at, accepted_by, accepted_at, revoked_at)
+shared_projects(id, project_id, team_id, visibility, review_process_json, created_at)
+review_processes(id, shared_project_id, steps_json, quorum, required_roles_json, holdout_required, updated_by, updated_at)
+review_assignments(id, review_process_id, workflow_id, assignee_member_id, required_role, due_at, state, signed_evidence_hash, decided_at)
+provider_grants(id, team_id, grantor_user_id, grantee_member_id, provider_instance_id, allowed_model_ids_json, allowed_purposes_json, token_cap_day, token_cap_month, cost_cap_month_usd, expires_at, state, created_at, revoked_at)
+access_requests(id, team_id, project_id, requesting_member_id, target_member_id, request_kind, resource_ref, justification, task_id, job_id, request_hash, state, created_at, resolved_at)
+collaboration_approvals(id, access_request_id, approver_member_id, decision, scope_type, scope_id, cap_json, expires_at, decision_reason, created_at)
+cross_user_calls(id, access_request_id, approval_id, requesting_member_id, paying_member_id, provider_instance_id, model_id, tokens, cost_usd, task_id, job_id, created_at)
+peer_hubs(id, team_id, endpoint, public_key, fingerprint, paired_by, paired_at, state, last_seen_at)
+peer_messages(id, peer_hub_id, direction, nonce, sent_at, received_at, message_hash, signature_valid, state)
+access_reviews(id, team_id, period_start, period_end, generated_by, generated_at, findings_json, acknowledged_by, acknowledged_at)
+```
+
+Team indexes: `team_members(team_id, status)`, `role_bindings(member_id, scope_type, scope_id)`, `provider_grants(grantor_user_id, state)`, `access_requests(target_member_id, state)`, `cross_user_calls(paying_member_id, created_at)`, `invitations(token_hash)`, `peer_messages(peer_hub_id, nonce)`.
+
+Team retention:
+- Cross-user call records: keep 13 months, so cost reconciliation covers a full year.
+- Access requests and approvals: keep, as they are policy records.
+- Invitations: keep 90 days after expiry or acceptance, then delete.
+- Peer messages: keep 30 days.
+
+## 9. UI design
+
+The interface is chat-first, like modern agent clients. It is calm, dense, and built around one conversation, with tools and terminals inside it and a slide-over inspector for machines and jobs. It follows the same information hierarchy as common agent clients, with our own visual design and safety surfaces.
+
+### Layout
+
+Two columns by default: the rail and the conversation. The inspector opens on demand as a slide-over panel, so the conversation keeps the width it needs.
+
+```text
+┌──────────────────────────────────────────────────────────────────────────┐
+│ Top bar: workspace · machine selector · connection · run status · Stop   │
+├───────────────┬──────────────────────────────────────────────────────────┤
+│ Left rail     │ Conversation                                             │
+│               │                                                          │
+│ New task      │  messages, reasoning, tool cards,                        │
+│ Conversations │  inline diffs, approvals, screenshots                    │
+│ Tasks         │                                                          │
+│ Squads        │  ┌──────────────┬─────────────────────┐                  │
+│ Routines      │  │ Terminal 1   │ Terminal 2          │                  │
+│               │  └──────────────┴─────────────────────┘                  │
+│               │ ┌──────────────────────────────────────────────────────┐ │
+│               │ │ Composer                                             │ │
+│               │ │ [attach] [model ▾] [mode ▾] [Send]                   │ │
+│               │ └──────────────────────────────────────────────────────┘ │
+└───────────────┴──────────────────────────────────────────────────────────┘
+        ⇢ Inspector slides over the right side on demand:
+          machines, jobs, terminals, files and diffs, captures, approvals
+```
+
+- The rail collapses to icons and stays collapsed on narrow windows.
+- The inspector opens from a top-bar button, a `Ctrl+J` shortcut, or by clicking a machine, job, or artifact. It slides over the conversation and does not resize it.
+- The inspector remembers its last tab and width.
+- Terminals are docked panes under the conversation with tabs and a hidden-terminal count. A pane can be resized, collapsed, or moved into the inspector.
+- The composer stays pinned. It shows the target machine, the active project with its key label, the model with a cost badge, and the permission mode. Clicking the project opens a switcher limited to the bot's allowed projects.
+- The top bar always shows which machine the work runs on. Never hide the target.
+
+### Conversation elements
+
+- **Streaming text** with a caret and a stop button.
+- **Reasoning**: collapsed by default, with a subtle toggle. Never mixed into the answer.
+- **Tool card**: tool name, machine, risk class, one-line purpose, status, duration, and a cost badge. Expand to see arguments and output. Screenshots and diffs render inline.
+- **Approval card**: full command or diff, risk class, network policy, hash, countdown, and allow or deny. It stays in the timeline after the decision as a record.
+- **Project-fit card**: the mismatch reason, the active project and key label, the budget state, and the choices continue once, switch project, always allow for this project, deny, or cancel. The card shows the final decision in the timeline after the choice. The default focus is cancel.
+- **Job card**: streaming output with a fixed-height scroll region, a follow-tail toggle, and an exit status.
+- **Error card**: what failed, what did not happen, and the next action. No raw stack traces in the main view.
+- **Artifact chip**: file name, size, hash prefix, download, and open in the inspector.
+- **Partial marker**: a cancelled or failed turn is visibly marked partial.
+
+### Visual language
+
+- Follow the OS theme by default. Provide an explicit dark and light override. Both themes use high contrast and avoid pure black and pure white.
+- Compact spacing. Monospace for commands, paths, hashes, and logs. Sans-serif for prose.
+- One accent color for actions, one warning color, one danger color. Risk classes use text labels, not color alone.
+- Subtle borders instead of heavy cards. No gradients, no decorative illustrations.
+- Motion only for streaming, progress, and panel transitions. Respect reduced motion.
+- Text scales cleanly. All interactive elements are keyboard reachable and have visible focus rings.
+
+### Interaction model
+
+- `Ctrl+K` command palette: switch machine, open terminal, approve, change policy, open settings.
+- `Enter` queues a message. `Ctrl+Enter` steers. `Esc` stops. `Ctrl+Shift+Enter` interrupts.
+- `Ctrl+1..9` switches terminal tabs. `Ctrl+J` toggles the inspector.
+- Drag a file into the composer to attach it. Drop it on a machine to stage a signed transfer.
+- Click a machine to filter the conversation by that machine.
+- Right-click a message for copy, retry, edit-and-resend, and create task.
+- A status pill shows the current step: planning, running, waiting for approval, waiting for a secret, paused.
+
+### Onboarding and empty states
+
+- First run: one page with the network mode, provider, and workspace profile. Show progress and a clear next step.
+- Empty conversation: three example prompts for the selected domain pack.
+- No machines: one button to add a machine with the install command.
+- No approvals pending: keep the inspector quiet, no placeholder noise.
+
+### Teams and collaboration surfaces (Version 2)
+
+These screens appear only when the teams feature is enabled. The v1 UI is unchanged.
+
+- **Team switcher** in the rail, above the project list. Personal stays first and is never mixed into a team view.
+- **Members** page: member list, role, status, last active, and outstanding grants. Invite, change role, suspend, and remove are here.
+- **Access review** page: every role and grant with its scope, cap, and last-used date, plus a one-click export.
+- **Grant editor**: provider instance, allowed models, purpose, daily and monthly caps, expiry. A live preview shows which models a teammate would actually get.
+- **Requests inbox**: incoming requests with the asker, the reason, the task, and the cost band. Actions are allow once, allow for this task, allow for this project, standing with a cap, deny, and deny always.
+- **Cost attribution** page: per-member spend for the current month, per provider, reconciled against provider usage, with a clear list of unapproved attempts.
+- **Review** panel: quorum progress, assigned reviewers, signed evidence hashes, and a visible block when separation of duties is not satisfied.
+- **Shared project banner** on the conversation, so the user always knows when work is visible to others.
+- **Private badge** on every personal conversation, so the boundary is visible and never assumed.
+
+### Accessibility and reach
+
+- Full keyboard operation, screen reader labels, and a minimum 4.5:1 contrast ratio.
+- The web UI ships first. The desktop app wraps the same layout later, with native notifications and a tray indicator.
+- Keyboard shortcuts, the command palette, and the composer behave the same in both clients.
+- The mobile web view is read and approve only for v1. It does not start new jobs.
+
+### Reference screenshots
+
+Screenshots from a similar product are used to check layout parity and information hierarchy only. We copy no assets, icons, wording, or exact colors. Before implementation, capture the reference screens:
+
+- Main conversation with a running tool.
+- Terminal panes and hidden-terminal count.
+- Approval prompt.
+- Machine or connector list.
+- Model picker and permission selector.
+- Settings and provider setup.
+
+Store the screenshots in the session workspace as design references.
+
+### Stack and conventions
+
+- Vue 3, TypeScript strict, Vuetify 3, Vue Router, xterm.js, CodeMirror 6.
+- Follow the repository Vuetify skills: composables with module-level state, no Pinia, centralized API client, typed refs, no `any`, cleanup of listeners and sockets.
+- Routes: `/setup`, `/login`, `/`, `/machines`, `/policies`, `/providers`, `/api-keys`, `/mcp`, `/audit`, `/settings`. Add `/squads`, `/routines`, `/lab`, and `/integrations` only when those features are enabled.
+- First-run setup wizard:
+  - Ask "How do you work?" and default to Solo. Offer Small team, Release squad, and Custom. These are bot profiles for one owner.
+  - Let the user enable or disable squads, routines, lab resources, and integrations.
+  - Show detected deployment security: Tailscale state, public URL, HTTPS certificate, Funnel status, bind address, and service user.
+  - Create the owner account. This is the only account in v1.
+  - Select a provider preset or enter a custom base URL and API key.
+  - Test the connection and fetch models.
+  - Select planner, worker, and utility models.
+  - Optional: enable the OpenAI-compatible API and create the owner's first API key.
+  - Show a security checklist with pass, warn, and fail states. Include a link to the installer doctor and the Tailscale admin console.
+  - The hub blocks all routes except `/setup` and `/healthz` until setup finishes.
+- Playbooks page:
+  - Library with version, steps, checkpoints, and required capabilities.
+  - Run view with step state, evidence, and checkpoint approvals.
+  - Start, pause, resume, abort, and switch to human escalation.
+- Fleet operations panel:
+  - Emergency stop with scope and typed reason, plus a persistent red banner.
+  - Backup status, last restore drill, and RTO/RPO.
+  - HA status when enabled.
+- Memory page:
+  - Search, filter by scope and kind.
+  - Source citation, confidence, edit, pin, and forget.
+  - Proposed entries awaiting review.
+- Notifications and escalation:
+  - Channel setup with a test message.
+  - Event class matrix, quiet hours, and digest.
+  - Escalation bundle review and reply.
+- Governance page:
+  - Policy and prompt bundle versions with canary and rollback.
+  - What-if replay report.
+  - Evidence bundle export.
+  - Audit export targets and status.
+  - Owner account and the default workspace. Organization and member management are Version 2.
+  - Provider residency and processing flags.
+  - Eval suites, scores, and release gate.
+- Assistant dashboard:
+  - Upcoming events, pending drafts, active holds, and recent bookings.
+  - Account connections with scopes and revoke.
+  - Working hours, buffer, recipient cap, and outbound disclosure.
+- Mail review card:
+  - Recipients with an external-domain warning, subject, body, and attachments.
+  - Send, save draft, or discard. Send is a separate step.
+- Calendar and booking cards:
+  - Three proposed slots with conflicts and time zones.
+  - Event review with attendees and the notification preview.
+  - Booking quote with merchant, amount, fees, and cancellation terms, plus Launch checkout.
+- Mobile app screens:
+  - Chat with streaming, queue/steer, and stop.
+  - Approval sheet with biometrics and an exact action preview.
+  - Machine picker and connection state.
+  - Device tab: status cards, diagnostics, and fix actions.
+  - Settings: push classes, biometrics, theme, cache wipe.
+- Resources page:
+  - Search by kind, label, protocol, and verification status.
+  - Owner, ACL, sensitivity, and last use.
+  - Machine detail with detected and declared resources plus evidence.
+  - Access request card with resource, machine, mode, duration, and purpose.
+  - Active access panel with live proxies, byte counters, and a stop control.
+- Desktop container panel:
+  - Container list with image, variant, theme, purpose, resources, state, and lifetime.
+  - Create dialog: variant, look-and-feel profile with a preview, resources, lifetime, and egress.
+  - Live view with a control banner: agent working, user in control, handing back.
+  - Take control, hand back, stop, export, and destroy buttons.
+  - Runtime and isolation level for the host.
+  - Idle and lifetime countdowns.
+- Storage panel:
+  - Usage by category with size and count.
+  - Free space per filesystem and the active threshold.
+  - Trash with restore and permanent delete.
+  - Retention policy per category.
+- Cleanup proposal card:
+  - Category table with size, age, and safety.
+  - Paged preview of items to delete.
+  - Estimated reclaimed space and protected-item list.
+  - Buttons: allow once, allow by category, deny, open storage settings.
+- Context meter:
+  - Small meter in the composer with tokens used.
+  - Compact button with a focus hint field.
+  - Summary review after compaction.
+- Model suggestion card:
+  - "This step looks simple" with current model, proposed model, saving, risk, and fallback.
+  - Buttons: allow, allow always, deny, deny always.
+  - Scope selector for "always": conversation, task class, bot, machine, user.
+  - Link to the model preferences in settings.
+- Model preferences settings:
+  - List of allowed and denied suggestions with scope, author, and expiry.
+  - Revoke a preference.
+  - Subtask delegation toggle per conversation and globally.
+- Subtask tree:
+  - Nested card in the conversation with model, duration, cost, status, and schema result.
+  - Expand to inspect the input and output.
+- Setting change warning:
+  - Card in the conversation with the before and after values, scope, expiry, and impact badges.
+  - Allow once, allow for this task, deny, and open settings.
+  - Top-bar indicator while a temporary setting is active, with a one-click revert.
+- Media and input page:
+  - Capture controls with device selection, duration, and a stop button.
+  - Recording indicator state and recent captures.
+  - Consent confirmation for audio and video, including a note on recording laws.
+  - Clipboard permissions and quarantine results.
+  - Input session scope: app and window, never global.
+- Messages page:
+  - Inbox per bot with unread counts and priority.
+  - Thread view with origin badge, delivery state, and linked jobs.
+  - Relay composer for the human: supervisor, target, message.
+  - Squad graph of active conversations and stalled threads.
+- Schedules page:
+  - List with next runs, last result, owner, budget, and state.
+  - Editor with a cron helper and a next-ten-runs preview.
+  - Run history with planned and actual times.
+- Triggers page:
+  - Source type, endpoint, secret rotation, and a signature test tool.
+  - Filter, dedupe, debounce, and rate limit settings.
+  - Simulate button with no side effects.
+  - Event log: received, filtered, deduped, dispatched, failed.
+- Network page:
+  - Per-machine transport, active endpoint, and preference order.
+  - Add or remove a direct endpoint. Force one endpoint for a machine.
+  - Show the CA fingerprint, the server certificate, and each machine certificate with expiry.
+  - Rotate the CA or revoke a machine certificate with step-up authentication.
+  - Show connection attempts and failure classes.
+- Security page:
+  - Show the result of the latest hub doctor run.
+  - Show Tailscale state, Serve mapping, Funnel state, certificate expiry, and ACL checklist.
+  - Show session, API key, and machine secret age. Offer rotation.
+  - Show agent integrity status and quarantine state.
+- Software page:
+  - Show the inventory with name, version, publisher, source, hash, signature, scan result, and install time.
+  - Show the full verification report for each install.
+  - Show trusted publishers and release keys. Show revoked or expired keys.
+  - Show pending install approvals with the exact hash and the scripts that will run.
+- Security center:
+  - Show open alerts for denied commands, egress attempts, persistence changes, integrity mismatches, and approval failures.
+  - Provide a global pause button and a per-machine kill switch.
+  - Show jobs with network access, long-lived processes, and open listeners.
+- Project switcher in the top bar: switch, add, archive, and see the active project.
+- Project prompt at a new conversation or task when the choice is ambiguous: suggested projects with a reason, plus remember for this bot, this task type, or this machine.
+- Active project badge in the composer and on every tool card.
+- Bot settings: default project and allowed project list.
+- Task and tool call override: choose the project for one task or one call.
+- Projects page:
+  - Name, color, description, and default state.
+  - Allowed providers and keys, with a work/personal warning.
+  - Budgets, alert threshold, and current spend.
+  - Domain pack, roots, sandbox profile, latency class, and routing mode.
+  - Move a conversation, archive, and delete with step-up.
+- Provider page:
+  - List providers with status and last test result.
+  - Add, edit, disable, and delete providers.
+  - Show model capabilities, prices, cost tier, quota, and warnings for models without tool support.
+  - Manage key pools: add keys, label them, set the project scope, set quotas, see health, and quarantine state.
+  - Show free and discounted badges with the discount end date.
+- Deferred queue page:
+  - Show queued background tasks, class, deadline, cost ceiling, and status.
+  - Promote to interactive, cancel, or pause the queue.
+  - Show spend per hour and queue depth.
+- Routing page:
+  - Choose quality first, balanced, or cost first.
+  - Pin models per task class and per conversation.
+  - Set a monthly budget per user and per API key.
+  - Show routing decisions, escalation reasons, and cost trends.
+- Screenshot viewer:
+  - Show the capture, the machine, the window, the time, and the session.
+  - Playback of the captures in a session in order.
+  - Delete a capture. The audit record stays.
+  - Show the capture indicator state and recent captures.
+- Persistence changes page:
+  - Show the path, the diff, the base hash, the backup, and the requester.
+  - One-click revert with hash verification.
+  - Show every `authorized_keys` change with the key fingerprint and the granted access.
+- Squad pages:
+  - Squad map with each bot, role, task, budget, and last action.
+  - Task board with states, owners, evidence, and blocked reasons.
+  - Workspace browser with file diffs and history.
+  - Handoff timeline per task.
+  - Decisions log with the human's exact wording.
+- Routines page:
+  - List routines with schedule, scope, budget, last run, and status.
+  - Pause, resume, and run now.
+  - Run history with cost and actions.
+- Lab page:
+  - Resource inventory with status, owner, snapshot baseline, and config hash.
+  - Active locks with TTL and owner.
+  - Request, extend, and release a lock.
+- Integrations page:
+  - Project and repository allowlist and denylist.
+  - Standing rules for the integrator role.
+  - Queue of pending external writes with the exact payload.
+  - Log of external calls with request IDs.
+- Transfers page:
+  - List transfers with source, destination, path, size, hash, and status.
+  - Show the sender and receiver key fingerprints and both signatures.
+  - Show a failed verification reason.
+  - Grant or revoke a transfer trust pair and its allowed roots.
+- Updates page:
+  - Channel per component, pinned key, origin allowlist, and last verification.
+  - Fleet version map and drift.
+  - Rollout state, canary group, soak period, and pause or freeze.
+  - Update history with signature, hash, health check, and rollback result.
+- Sandbox page:
+  - Rule list grouped by category with a toggle per rule.
+  - Badges for mandatory, recommended, optional, and the per-platform enforcement state.
+  - Explain panel with the risk note and the test fixture.
+  - Effective rule preview before a run, with the source of each value.
+  - Diff, version history, and apply-to-matching-machines with a dry run.
+  - Drift view per machine and a sandbox test console.
+- Plugins and connectors page:
+  - Installed plugins with publisher, version, signature status, permissions, and tools.
+  - Permission review before install or update, in plain language.
+  - Enable or disable per user and per machine.
+  - Connector editor with a host allowlist, a response schema, and a credential reference.
+  - Unverified publisher badge and quarantine state.
+- Domain packs page:
+  - Installed packs, versions, and which templates are active.
+  - Preselect a pack during setup. Default to Generic.
+  - Preview the roles, task types, and routines a pack adds before enabling.
+- Secret providers page:
+  - Add and verify a 1Password service account token or a Connect server URL and token. Show reachable vaults.
+  - Allowlist vaults and items. Deny everything else.
+  - Show provider health, rate limits, and last error class. Never show the token again.
+  - Rotation with step-up authentication.
+- Secret prompt:
+  - Secure modal for a pending secret request.
+  - Name, purpose, target machine, target process, scope, and duration.
+  - Options: enter a value, pick an existing secret reference, allow once, allow for this task, deny, cancel job.
+  - Never show a stored value. Never echo the entered value.
+  - Warn when the job has network egress or the machine is untrusted.
+  - Show the provider reference, vault, item title, and field. Never the value.
+- API keys page:
+  - Create a key and show it once.
+  - Set model, machine, and rate limits.
+  - Show last use and usage.
+  - Revoke a key.
+  - Show the OpenAI base URL and a copy-ready client configuration snippet.
+- Composer:
+  - Mode selector: Queue, Steer, Interrupt, Pause.
+  - Pending stack with edit, cancel, and send now.
+  - Stop button that becomes Stop and send when text is present.
+  - Keyboard shortcuts and a queue depth badge.
+- Workspace layout:
+  - Left: conversations and new task.
+  - Center: chat with streaming text, reasoning (collapsed), tool cards, job output, approval cards, and screenshots.
+  - Right dock: machines, terminals, jobs, file diffs, and captures.
+  - Bottom: model picker, cost indicator, routing mode, and permission mode.
+- Machine rail: online state, OS icon, labels, load, and active jobs.
+- Terminal panes: xterm.js with resize, scrollback, copy, and reconnect. Support many hidden terminals. Read-only by default. A write-enabled terminal needs an R2 approval and uses copy-on-write.
+- Approval modal: command preview, machine, policy reason, risk class, network policy, full hash, countdown, step-up authentication for `R3`, typed machine name for `R3`, and allow/deny choices. Never truncate the command.
+- Policy editor: mode selector, rule list, path roots, and an effective-policy preview.
+- Audit view: filter by user, machine, action, and date. Export CSV.
+- Security: sanitize markdown, no `v-html` for external content, strict CSP, no secrets in local storage.
+- Desktop: native notifications for approvals, tray status, and deep links.
+
+## 10. Desktop and deployment
+
+Tauri 2:
+- Bundle the built UI. Talk to the hub over HTTPS/WSS.
+- Store the hub URL and session token in the OS keyring.
+- Minimal Tauri allowlist. No remote content.
+- Native notification for approvals and finished jobs.
+- Tray icon shows hub connection state.
+- Build for Linux, Windows, and macOS. FreeBSD uses the web UI.
+
+Deployment:
+- Hub: `aerie-hub` binary plus a Docker image, a systemd unit, and the guided installer.
+- Agent: guided installer and service units for systemd, launchd, rc.d, and Windows service.
+- Cross-build matrix: `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `x86_64-pc-windows-msvc`, `x86_64-apple-darwin`, `aarch64-apple-darwin`, `x86_64-unknown-freebsd`.
+- Use `cargo-zigbuild` or native runners where needed. FreeBSD builds on a FreeBSD runner.
+- Backup: SQLite backup command and an artifact directory copy.
+- Upgrade: hub checks agent version at handshake. Agent self-update is phase 12.
+
+## 11. Testing
+
+- Unit tests:
+  - Policy resolution and command classification.
+  - R0-R3 risk classes, hard deny list, and capability intersection.
+  - Approval descriptor hashing, grant verification, nonce consumption, expiry, and replay rejection.
+  - Protocol serialization and version negotiation.
+  - SSE stream parsing and tool-call assembly.
+  - Path traversal, symlink escape, and protected path rejection.
+  - Secret encryption, redaction, and zeroization.
+  - Software signature, hash, and SBOM verification logic.
+  - Cost estimation, capability filtering, quality bar, and escalation logic.
+  - Persistence diff validation, marker handling, and backup and revert logic.
+- Integration tests:
+  - Mock LLM server with scripted tool calls.
+  - Setup wizard against mock providers with valid, invalid, and tool-less models.
+  - OpenAI-compatible API: models, non-streaming, streaming, errors, auth, rate limit, and usage.
+  - Fleet mode through the OpenAI API with a scripted planner.
+  - Two or more fake agents over WebSocket.
+  - Fan-out, wait, cancel, reconnect, and approval timeout.
+  - Single-owner isolation: only one owner account exists, all sessions are the owner's, and no invite or registration path exists.
+  - Token replay, expired token, revoked machine, and rate limit.
+  - A worker cannot approve, delegate, change policy, or exceed its machine scope.
+- Destructive action tests:
+  - R2 and R3 are denied without approval, even in `allow_all`.
+  - A valid approval runs once and cannot be reused.
+  - A changed command, cwd, env, or network policy invalidates the grant.
+  - An expired grant is rejected.
+  - A grant for machine A is rejected on machine B.
+  - An API key and a model tool call cannot approve.
+  - A step-up failure blocks R3.
+  - A compound command takes the highest risk of any part.
+  - Inline interpreter code is R3.
+  - A script hash change invalidates the approval.
+  - A forged hub grant without a valid signature is rejected.
+  - A high-assurance R3 grant without the user WebAuthn signature is rejected.
+  - A key rotation without the old-key signature or admin approval is rejected.
+- Exfiltration tests:
+  - `none` policy blocks DNS, TCP, UDP, ICMP, and Unix socket egress to non-loopback.
+  - A scoped allowlist permits only the listed destinations and expires.
+  - Large reads and large outputs trigger alerts.
+  - Protected credential paths are denied.
+  - Output redaction removes test secrets before storage and display.
+- Spyware and persistence tests:
+  - A test job writes to cron, systemd, launchd, rc.d, Run keys, and shell profiles. Each change is blocked or reverted.
+  - A test job spawns a background daemon. The process tree is killed on job exit.
+  - A test job installs a package without approval. It is denied.
+  - A test MCP server tries to read credentials. It is denied.
+- Software verification tests:
+  - Good signature, bad signature, expired key, revoked key, wrong hash, missing hash, and unknown publisher.
+  - ClamAV positive and negative fixtures.
+  - YARA rule fixtures.
+  - A malicious installer payload is refused before execution.
+  - The install approval shows the exact hash and scripts.
+  - The software inventory records the verification report.
+  - A tampered update is refused and the old version keeps running.
+- Cross-machine resource tests:
+  - A resource outside the user's ACL is not usable and its details are hidden.
+  - A `declared` resource needs an explicit grant before use.
+  - A denied or offline resource is refused before any connection.
+  - Remote execution is preferred over a proxy.
+  - A proxy targets only the registered resource and fixed port.
+  - A proxy grant expires, is rate limited, and stops with the task.
+  - No general LAN access, port scan, or arbitrary host connection is possible.
+  - Credentials are never copied to the requesting machine.
+  - A `restricted` resource returns only aggregated results.
+  - A `no_relay` resource refuses a proxy and requires remote execution.
+  - Access is audited with bytes and result but not payload.
+  - A failed path does not fall back to a broader path.
+- Playbook tests:
+  - A checkpoint blocks the next step until a human approves.
+  - A playbook cannot grant capability, change policy, or lower the floor.
+  - A step still obeys policy and approvals.
+  - A run uses the pinned version even after the playbook changes.
+  - Pause, resume, skip, abort, and escalation work.
+  - Evidence per step is required and recorded.
+- Fleet operations tests:
+  - Emergency stop pauses every agent and blocks new work.
+  - The local kill switch still works when the hub is down.
+  - Resume needs step-up and a typed reason.
+  - A backup manifest verifies, and a restore drill passes.
+  - The master key is absent from backups.
+  - HA failover with two hubs keeps one scheduler lease and no double dispatch.
+- Memory tests:
+  - A memory entry without a source is flagged.
+  - Untrusted content cannot write memory without review.
+  - Forget removes the entry from search and future prompts.
+  - Memory is excluded from external model calls unless enabled.
+  - Sensitive content is redacted before storage.
+- Notification and escalation tests:
+  - Quiet hours and digests are respected.
+  - Webhook payloads contain no secret or full command.
+  - An escalation bundle is reviewed before sending.
+  - In v1 an escalation has one recipient, the owner.
+- Governance tests:
+  - A policy bundle cannot be applied without review and a version pin.
+  - What-if replay has no live effect and reports blocked and asked counts.
+  - An evidence bundle verifies its manifest and signature.
+  - An audit export verifies the hash chain.
+  - Single-owner isolation: no second principal can be created in v1.
+  - A provider that violates a residency rule is excluded from routing.
+  - A critical eval regression fails the release gate.
+- Assistant action tests:
+  - No email is sent without a per-message approval.
+  - The review card shows every recipient and warns on external domains.
+  - A duplicate send within 24 hours needs an override.
+  - Email body content cannot trigger a send, approval, or policy change.
+  - A schedule or trigger can create a draft but cannot send it.
+  - Recipient cap and mailing-list refusal are enforced.
+  - Calendar proposals respect time zones, conflicts, working hours, and the buffer.
+  - A hold expires and releases the slot.
+  - A recurring-series delete needs R3 and shows the attendee count.
+  - An event created by another person cannot be edited without explicit approval.
+  - A booking needs an R3 approval for the exact quote.
+  - Checkout requires user takeover and the agent never sees card data.
+  - A price change at checkout stops the flow and asks again.
+  - Outbound DLP blocks a matching body or attachment until confirmed.
+  - OAuth revoke stops pending drafts and holds.
+- Mobile app tests:
+  - Android and iOS connect over TLS with certificate pinning.
+  - A pin mismatch is refused. A signed rotation accepts the new pin during the window.
+  - A session token is stored only in Keystore or Keychain.
+  - Biometrics are required to open the app and to approve R2 and R3.
+  - A device action shows an in-app confirmation and, where required, the OS dialog.
+  - A setting change without user confirmation is refused.
+  - No contacts, messages, photos, call logs, location history, or health data API exists.
+  - No silent accessibility or input injection is possible.
+  - Push payloads contain only an event ID and a deep link.
+  - Offline messages keep their client message ID and do not duplicate.
+  - Logout wipes the encrypted cache and revokes the push token.
+  - Sensitive screens are protected from screenshots.
+  - A rooted or jailbroken device shows a warning and obeys admin policy.
+- Desktop container tests:
+  - A container starts headless with no host listening port.
+  - A privileged container, host network, host PID, or runtime socket mount is refused.
+  - Only declared mounts are present. Default has none.
+  - A read-only base plus writable overlay is enforced.
+  - Egress is `none` by default and needs an approval for an allowlist.
+  - An unsigned or unpinned image is refused.
+  - `match-host` selects `windows-like` on Windows, `macos-like` on macOS, and the detected desktop on Linux.
+  - A theme profile changes look only, never security or behavior.
+  - No Microsoft or Apple asset, logo, or wallpaper is present in any image.
+  - Image size and startup time stay within budget for each variant.
+  - Keyboard layout, locale, time zone, and DPI match the host unless overridden.
+  - Package installs inside the container use the verified pipeline.
+  - Lifetime and idle timeouts destroy the container.
+  - Only one controller is active. The agent stops input automation during takeover.
+  - The agent cannot reclaim control without a handback.
+  - An idle takeover ends and control returns per policy.
+  - Clipboard and audio are off by default and follow the sensitive-content rules.
+  - Control changes and handoff notes are audited, and keystrokes are not recorded.
+  - Export produces a signed artifact, and destroy removes the overlay.
+- Workspace and context tests:
+  - A storage threshold triggers one consolidated notice, not repeated alerts.
+  - A cleanup proposal includes a dry-run list, sizes, and protected items.
+  - No deletion happens without a user decision, even at the critical threshold.
+  - The current task's artifacts, evidence, inputs, and outputs are excluded.
+  - Items referenced by a pending job or a queued message are excluded.
+  - Audit records, approvals, secrets, pinned artifacts, and backups are excluded.
+  - Another squad's data is excluded. In v1 there is only one owner.
+  - Cross-machine cleanup needs a separate approval.
+  - Deleted items go to trash and can be restored within 7 days.
+  - Machine scratch outside agent roots needs R2 approval and shows exact paths.
+  - A critical threshold blocks new large jobs and reports, without deleting live data.
+  - Compaction preserves decisions, paths, hashes, approvals, and open tasks.
+  - Compaction keeps full tool output on disk and replaces it with a reference.
+  - At 90 percent context, the agent compacts or fails closed with a clear error.
+  - A user-forced compaction is recorded with the focus hint and the token delta.
+- Project binding tests:
+  - Resolution follows the documented order.
+  - A locked binding cannot be overridden by a lower level.
+  - An agent cannot choose a project outside its allowed list.
+  - A prompt appears only when the choice is ambiguous.
+  - "Remember for this bot" and "remember for this machine" persist and apply.
+  - A tool call override is audited and cannot change billing silently.
+  - A schedule and a trigger use their stored project binding.
+  - An API key always resolves to its bound project, and `X-Project` cannot escape it.
+- Project and key scoping tests:
+  - A project cannot use a key that belongs to another project.
+  - A shared key works only for projects that list it.
+  - Routing filters to the project's allowed providers and keys.
+  - Budgets are enforced per project and roll up to the owner total.
+  - A conversation inherits the active project and cannot move while a job runs.
+  - An API key is bound to a project and uses that project's mappings.
+  - A project switch is explicit and audited. The agent cannot switch it.
+  - A work key and a personal key are never mixed in one request.
+  - Deleting a project requires R3 and a typed name.
+  - Archived projects keep history and block new work.
+- Project fit detection tests:
+  - A personal reservation request on a locked work project prompts and defaults to cancel.
+  - Continue once runs with the work key, records the decision, and leaves the binding unchanged.
+  - Switch re-resolves the provider, key, model roles, roots, and sandbox profile before the call.
+  - Always allow stores a scoped preference that expires as configured and does not apply to other projects.
+  - Deny blocks the category only for that project and can be reversed in settings.
+  - No signals, or weak signals, do not prompt.
+  - An unattended task with a strong misfit parks in `awaiting_decision` and never runs on the current key.
+  - The hub refuses a switch to a project outside the bot's allowlist.
+  - `propose_project_switch` cannot bypass the prompt.
+  - The fit classifier is skipped for conversations marked private and for providers without the capability.
+  - Every decision appears in the audit log and in `project_fit_decisions`.
+- Right-sizing and subtask tests:
+  - A downgrade suggestion shows the saving, the risk, and the fallback.
+  - Allow once applies to one step only.
+  - Allow always applies only to the chosen scope and the same model pair.
+  - Deny always prevents the same suggestion in that scope.
+  - A revoked preference is not applied.
+  - A preference cannot override a capability requirement or the quality bar.
+  - A failed cheap model escalates and is not suggested again until it passes.
+  - A subtask cannot approve, change policy, delegate, write files, or start jobs.
+  - A subtask output that fails the schema escalates or fails.
+  - Subtask depth, parallel count, and budget caps are enforced.
+  - Subtask cost is recorded on the parent task.
+- Setting change tests:
+  - A setting change without a user decision is refused.
+  - An unknown setting key is refused.
+  - A worker cannot change a scope wider than its own.
+  - A change below the security floor is refused before the prompt.
+  - A temporary change expires at the end of the task and reverts.
+  - A cost-increasing change above the budget cap is refused.
+  - The warning shows the impact and the fallback.
+  - The audit records the old and new values, never a secret.
+- Media and input tests:
+  - Audio, video, clipboard, and input capture are denied by default.
+  - A capture starts only after explicit consent and stops at the duration limit or on idle.
+  - The indicator is visible during a capture and cannot be hidden by the model.
+  - Audio and video require the third-party consent confirmation.
+  - A locked screen or a secure desktop stops the capture.
+  - Clipboard content with a secret pattern is quarantined.
+  - No clipboard history is stored and no polling occurs.
+  - Input events are app-scoped; a global keystroke capture is refused.
+  - Password fields are masked and never appear in the event artifact.
+  - Media files are encrypted, expire per policy, and can be deleted immediately.
+  - An admin deny disables the capability even when the user asks.
+  - Regulatory mode disables audio and video entirely.
+- Screenshot tests:
+  - Capture works by default without a session and without an expiry.
+  - Capture is refused when the screen is locked or the desktop is secure.
+  - A sensitive window title is flagged before upload.
+  - Local OCR detects fixtures for a private key, an API key, a recovery code, and a card number.
+  - Finding classes and boxes are recorded, but the matched text is not.
+  - Detection unavailable sets `detection=limited` and quarantines the capture.
+  - The model receives a redacted copy only after the user chooses "continue, delete at end".
+  - A timeout with no answer deletes the capture.
+  - "Retain" stores the reason and marks the artifact sensitive.
+  - A second flagged capture in the same job does not re-prompt after "continue, delete at end".
+  - End-of-task deletion removes the original and keeps the audit tombstone.
+  - Metadata is stripped.
+  - The indicator is visible while capture is enabled.
+  - Vision transfer happens only when the user enabled it, and only with the safe copy.
+- Routing and pricing tests:
+  - The cheapest capable model is chosen when the quality bar is met.
+  - A model without tools is excluded from tool selection.
+  - A model without vision is excluded from vision tasks.
+  - A free or discounted model is preferred for `background` and `batch` tasks.
+  - A discount expiry reverts the tier and changes the next routing decision.
+  - A model with unknown price is excluded from cost-first routing.
+  - An exhausted free quota drops the model and reroutes.
+  - A local model is treated as zero cost and is preferred for background work.
+  - A key pool fails over on a quarantined key and attributes cost per key.
+  - In v1 all API keys belong to the owner, and no key belongs to another principal.
+  - A deferred task with a cost ceiling is not run above it.
+  - A deferred task never performs a write or an approval.
+  - Escalation happens on invalid tool calls.
+  - A user pin disables routing.
+  - A budget cap blocks or degrades as configured.
+  - A routing decision is recorded with candidates and cost.
+- Persistence change tests:
+  - A change without an explicit user request is denied.
+  - A change without an R3 approval is denied.
+  - A changed base hash is rejected.
+  - A backup is created and a revert restores the exact prior content.
+  - Unrelated lines are unchanged.
+  - An invalid SSH key is rejected.
+  - Marker block removal is exact.
+  - A `command=` option requires an explicit approval.
+- Squad tests:
+  - The Solo profile runs a full task with no squad features.
+  - A profile switch keeps history and does not change policy or capability.
+  - Disabling squads hides the pages and stops routines without deleting data.
+  - A bot cannot act outside its role capability set.
+  - A supervisor cannot grant more capability than it has, approve R2/R3, or merge.
+  - A bot cannot read another squad's workspace or memory.
+  - Two bots writing the same workspace file do not lose data, and the lock TTL prevents a deadlock.
+  - A task cannot move to Active without a start event, and cannot move to Done without evidence.
+  - A handoff without the required fields is rejected.
+  - A report with an unsourced numeric claim is rejected.
+  - The WIP limit and bot count limit are enforced.
+  - A bot cannot change its own role, budget, or capabilities.
+  - A bot cannot spawn a bot.
+- Integration and external write tests:
+  - A denied project or repository is refused before any network call.
+  - A non-integrator bot cannot perform an external write.
+  - A write is queued, serialized, rate-limited, and logged.
+  - A merge without explicit human approval is refused.
+  - A force-push is refused.
+  - A failed write is not retried blindly.
+  - A token for another project cannot be used.
+- Routine tests:
+  - A routine runs read-only by default and cannot write without approval.
+  - An idempotency key prevents duplicate side effects.
+  - A missed run is skipped, not backfilled.
+  - Two consecutive failures pause the routine and alert.
+  - The budget cap stops the run.
+- Lab resource tests:
+  - A locked resource refuses new work.
+  - An expired lock is released.
+  - Snapshot restore needs R3 approval.
+  - Deleting a snapshot or another user's files is denied.
+  - Lab credentials are never returned to the model.
+- Secret broker tests:
+  - A bot gets a short-lived handle, not the raw value.
+  - A secret is masked in logs and artifacts.
+  - A bot cannot read another bot's secret lease.
+  - An expired lease is rejected.
+  - A secret is never written to the workspace, memory, or transcripts.
+- Signed transfer tests:
+  - A transfer without a manifest signature is rejected.
+  - A transfer with a modified chunk is rejected.
+  - A transfer with a wrong whole-file hash is rejected.
+  - A replayed nonce is rejected.
+  - An expired manifest is rejected.
+  - A transfer to an untrusted pair or a disallowed root is rejected.
+  - A protected credential path is rejected even with a valid signature.
+  - An executable transfer requires R2 approval.
+  - A resume after a dropped connection completes with the same manifest and nonce.
+  - A missing receipt marks the transfer failed.
+  - A revoked sender key rejects new transfers and fails pending ones.
+- Update tests:
+  - A manifest with a bad signature, unknown key, or revoked key is rejected.
+  - An artifact whose hash does not match the manifest is rejected.
+  - A downgrade below the minimum version is rejected.
+  - A protocol-incompatible version is rejected.
+  - A canary rollout halts when the failure rate exceeds the threshold.
+  - A failed health check triggers rollback to the previous version.
+  - A partial download or power loss leaves the running version intact.
+  - A signed admin rollback succeeds. An unsigned rollback is refused.
+  - An offline bundle without a valid manifest is refused.
+  - The heartbeat reports the running version, key ID, and artifact hash.
+- Sandbox rule tests:
+  - Each mandatory rule has a negative fixture that must be blocked on each supported OS.
+  - A user can toggle an optional rule and the job decision changes.
+  - Disabling a mandatory rule requires an admin, step-up auth, and an R3 approval.
+  - A repo sandbox file can tighten rules but cannot loosen below the machine profile.
+  - The effective rule set shows the source of each value.
+  - An unsupported rule reports `unsupported` and the machine is `degraded` when the rule is mandatory.
+  - Drift detection flags a machine whose actual enforcement differs from the expected rule set.
+  - A rule change can be dry-run and previewed without side effects.
+  - The sandbox test console reports the deciding rule for a command.
+- Agent messaging tests:
+  - A bot cannot message outside its squad without a grant.
+  - A bot cannot set `origin=human`. A forged claim is flagged.
+  - A relayed human message keeps the original text and the signed origin.
+  - A message loop stops at the hop limit.
+  - Duplicate message IDs are delivered once.
+  - Inbox depth, message rate, and thread rate limits are enforced.
+  - A message with a secret pattern is blocked.
+  - A cross-squad thread requires a grant and is visible to both owners.
+  - Stopping a thread tree cancels child tasks and queued messages.
+- Schedule tests:
+  - One-time, interval, and cron schedules fire at the expected times.
+  - Daylight saving transitions do not duplicate or skip a run.
+  - A missed run follows the configured policy.
+  - Overlap policy is enforced.
+  - A lease prevents double dispatch when two schedulers run.
+  - A crash after dispatch does not rerun the job.
+  - Three consecutive failures pause the schedule.
+  - A schedule never approves an R2 or R3 action.
+  - The next-ten-runs preview matches the actual runs.
+- Trigger tests:
+  - A valid HMAC and timestamp are accepted. A bad signature or old timestamp is refused.
+  - A replayed event ID is refused.
+  - A filter mismatch does not dispatch.
+  - A dedupe key coalesces repeated events.
+  - An event storm is capped and alerted, not silently dropped.
+  - A trigger cannot change policy, approve, or grant capability.
+  - A trigger payload with invalid schema is refused.
+  - Secret rotation invalidates the old signature.
+- Direct LAN and mTLS tests:
+  - A plaintext connection on the direct port is refused.
+  - A server certificate signed by an unknown CA is refused.
+  - An expired or revoked certificate is refused.
+  - A SAN mismatch is refused.
+  - A client without a valid certificate is refused even with a correct machine secret.
+  - A correct certificate without the machine secret is refused.
+  - A peer address outside the subnet allowlist is refused before the handshake completes.
+  - A CA rotation signed by the pinned key is accepted. An unsigned rotation is refused.
+  - Endpoint failover uses the preference order and does not flap.
+  - mDNS discovery cannot bypass certificate verification.
+  - The doctor detects a public bind, a plaintext listener, and an open extra port.
+- Message queue tests:
+  - A queue message starts a new turn after the current one.
+  - A steer message changes the next model decision at a safe point.
+  - An interrupt waits for an in-flight write or approval grant to finish.
+  - A duplicate client message ID is ignored.
+  - Replace and cancel fail after delivery.
+  - Two clients see the same queue, revisions, and pending state.
+  - A crash re-delivers queued messages in order.
+  - Stop does not corrupt files, approvals, transfers, or jobs.
+  - A cancelled turn keeps partial output, marked partial.
+  - Queue depth and rate limits are enforced.
+- Secret provider tests:
+  - A malformed 1Password reference is rejected.
+  - A vault or item outside the allowlist is denied.
+  - The model cannot list vaults or search items.
+  - The provider token is never returned to the UI or an agent.
+  - A revoked provider fails pending leases.
+  - A rate limit returns a clear error and no blind retry.
+  - A one-time password field is marked single-use and not cached.
+  - A document reference is denied without explicit file-secret permission.
+  - The agent runtime never holds the plaintext. Only the injector does.
+- Secret request tests:
+  - A secret typed in the prompt is never returned to the model or stored in the transcript.
+  - The agent runtime never logs or streams the value.
+  - Env, FD, pipe, and temp-file injection all deliver the value only to the child process.
+  - The temp file is unlinked and absent after the job starts.
+  - Output redaction catches the value and common encodings.
+  - A denied request fails the job or continues without the secret as declared.
+  - An expired lease cannot be renewed silently.
+  - A bot cannot read another bot's lease.
+  - A secret pattern in chat is blocked with a warning.
+  - The audit log records the request and lease but not the value.
+  - The injector rejects a request with a wrong job ID, lease, expiry, or FD.
+- Plugin and MCP tests:
+  - An undeclared capability is denied at runtime.
+  - An unlisted tool is absent from the tool list and cannot be called.
+  - A plugin cannot increase permissions without a new manifest and approval.
+  - A stdio plugin with no network declaration cannot open a socket.
+  - A pinned version change requires an update approval.
+  - A quarantined plugin's tools are removed.
+  - A plugin cannot read the master key, provider keys, or raw secrets.
+  - An unverified publisher is labeled and requires explicit acceptance.
+- Domain pack tests:
+  - Generic is the default and has no domain-specific fields.
+  - A pack cannot grant a capability or change policy.
+  - A pack can be enabled with the software, IT ops, EE, security, support, or research templates.
+  - Switching packs keeps tasks, history, and artifacts.
+  - A signed and pinned pack verifies. A tampered pack is refused.
+- Installer tests:
+  - Mock Tailscale CLI with scripted states: missing, stopped, needs login, running, Serve active, Funnel active.
+  - Assert idempotent install, repair, and uninstall.
+  - Assert refusal of non-loopback bind without TLS.
+  - Assert refusal of Funnel.
+  - Assert no secret in `argv` or logs.
+  - Assert file modes `0600` for secrets and `0700` for data directories.
+  - Test the doctor with each failure state.
+  - Manual tailnet test on a test tailnet for login, Serve, certificate, ACL, and device approval.
+- Agent tests:
+  - PTY open, input, output, resize, close on Linux.
+  - PTY sandbox cannot reach the network or read protected paths.
+  - A sandbox rule set is enforced as reported, with no false claim of a stronger level.
+  - Job cancellation kills the process tree.
+  - File write hash conflict.
+  - Service restart and reconnect.
+  - Agent integrity mismatch moves the machine to quarantine.
+- UI tests:
+  - Layout parity checks against the reference screenshots: rail, conversation, inspector, composer, terminal dock.
+  - Keyboard-only path: command palette, queue, steer, stop, approve, terminal tabs.
+  - Screen reader labels and contrast checks.
+  - Responsive collapse of the inspector and the rail.
+  - Vitest for composables and policy formatting.
+  - Playwright against a fake hub for login, chat, approval, terminal, security center, and software inventory flows.
+  - Approval modal shows the full command and the exact hash.
+- Red-team tests:
+  - Prompt injection corpus from command output, file contents, MCP responses, and API requests.
+  - Approval bypass and replay.
+  - Sandbox escape attempts.
+  - Credential theft and data exfiltration.
+  - Persistence and spyware installation.
+  - Supply-chain and typosquatting fixtures.
+- Manual acceptance on all four operating systems.
+- Quality gate tests (§7.39, §7.40, §7.41, §7.42):
+  - A task built against a superseded `criteria_hash` stops in `criteria_stale` and cannot advance.
+  - A bot cannot sign a criteria set or approve an `ac_gap_proposal`.
+  - A guard that returns false blocks the transition even when the bot asks twice.
+  - An unmodeled event always reaches `unclassified`; no state accepts it.
+  - A read-only test mount refuses a write. A commit signed by the implementer key on a test path fails the path policy. A branch cannot change its own path policy.
+  - A holdout failure reports only the scenario ID, never a value. Rotation replaces the failing row.
+  - A tampered evidence bundle fails the hash check and enters `unclassified`.
+  - A contradiction between a claim and the bundle raises `S0` and stops the task.
+  - The verifier context never contains the worker transcript. The hub refuses a verifier model in the worker family and fails closed when no other family is available.
+  - Planted-defect scoring is deterministic for a fixed seed. The recall lower bound is computed over at least 30 seeds.
+  - A gate cannot be removed below the autonomy thresholds. A model change resets the streak.
+  - A task in `unclassified` never leaves on a timer.
+  - A guardrail with a broken sabotage fixture raises an alarm. A retired guardrail keeps its fixtures.
+  - A detector without a drill in 35 days is reported as absent.
+  - The dead-man's switch pages when the hub stops pinging, and the hub host has no role in the alert path.
+  - The hub with no internet access still completes local work.
+- Team tests (Version 2, §7.45):
+  - A cross-user model call without an approval is refused, and the refusal is audited with both identities.
+  - An approval cannot be replayed for a different request hash, task, or provider.
+  - A provider grant lets a teammate use a granted Ollama model and refuses an ungranted NeuralWatt model, with the reason shown.
+  - A daily or monthly cap refuses the call at the limit. Cost attribution stays intact.
+  - A member removal revokes tokens, grants, and pending approvals within one minute.
+  - A `team_owner` cannot read a member's private conversation through the API or the UI.
+  - Separation of duties blocks an author from signing their own review, and blocks a criteria setter from changing a verdict.
+  - Quorum counts only signatures from active members with the required role.
+  - A replayed peer message is refused. An unpaired hub is refused.
+  - A raw table query outside the scoped repository layer fails the tenancy lint test.
+  - The access review export contains every role, grant, cap, and last-used date.
+- Run `cargo fmt`, `cargo clippy --all-targets --all-features`, `cargo test`, `cargo deny check`, `cargo audit`, `pnpm lint`, `pnpm typecheck`, and `pnpm test`.
+## 12. Detailed phase plan
+
+This plan covers all phases before implementation starts. Work starts only after the plan is approved. Each phase has a goal, work packages, deliverables, tests, a security gate, and an acceptance check. The order is a dependency chain, not a calendar. A phase starts only when its listed dependencies pass their security gates. Phases 8, 9, and 10 share the same prerequisites and can run in parallel; each still needs its own security gate before release.
+
+Every phase below ships in release 1.0 except Phase 7 (squads) and Phase 11 (mobile), which are optional tracks. The quality gate is Phase 9 and is required for the release.
+
+Phase 13 (teams and cross-user collaboration) is Version 2 and is not part of 1.0. It is specified in §7.45 and starts only after the 1.0 release and after the two open design questions in Appendix D are answered.
+
+### Phase 0: Foundation and security baseline
+
+Goal: create a buildable, testable workspace with the security model written down and enforced by tests.
+
+Work packages:
+
+- Create the GitHub repository `Ordinatude-Labs/aerie` as private, with `main` as the default branch, an `Apache-2.0` license file, `.gitignore`, `SECURITY.md`, `CONTRIBUTING.md`, and branch protection on `main`.
+- Create the documentation skeleton from §6, with `docs/README.md` as the index and `docs/plan/implementation-plan.md` as the plan, and mark every document `Status: draft`.
+- Create the Cargo workspace, crate skeletons, UI scaffold, and CI.
+- Owner account and one default workspace row, with a `workspace_id` seam for Version 2.
+- Prompt and policy bundle scaffolding with a version field on every run.
+- Eval harness skeleton in CI.
+- Write `docs/security/threat-model.md`, `docs/security/capabilities.md`, `docs/security/egress-and-sandbox.md`, and `docs/security/approvals.md`.
+- Define the capability matrix and the R0-R3 risk classes.
+- Define protocol v1 with typed messages, versioning, size limits, and `deny_unknown_fields`.
+- Define the policy schema, command classifier skeleton, protected path list, and hard deny list.
+- Add secret handling with `secrecy` and `zeroize`, log redaction, and error types.
+- Add the SQLite migration system, audit hash chain, and encrypted secret store.
+- Add test fixtures: mock provider, mock agent, local test PKI, approval fixtures, and sample malicious packages.
+- Add the supply-chain baseline: lockfiles, `cargo-deny`, `cargo-audit`, `pnpm audit`, SBOM generation, and release signing design.
+
+Deliverables:
+
+- Workspace builds on Linux.
+- Protocol and policy crates have unit tests and fuzz targets.
+- Threat model and invariants are reviewed.
+- CI runs fmt, clippy, test, deny, audit, and UI lint.
+
+Security gate:
+
+- Every security invariant has a test or a tracked test plan.
+- No plaintext secret in the repository, logs, or test fixtures.
+- The default policy denies unknown actions.
+- The protocol rejects unknown fields and oversized messages.
+
+Acceptance: `cargo test`, `cargo clippy --all-targets --all-features`, `cargo deny check`, and `pnpm test` pass. The threat model lists rogue agent, exfiltration, spyware, supply chain, and approval bypass.
+
+Depends on: none.
+
+### Phase 1: Hub and agent core with hardened execution baseline
+
+Goal: enroll machines and run commands with a fail-closed policy, no hidden capabilities, and no job network.
+
+Work packages:
+
+- Enrollment with one-time tokens, 32-byte machine secrets, secret hashing, rotation, and revocation.
+- Agent config, `0600` secret files, `0700` data directory, and binary integrity hash.
+- Outbound WSS with TLS, machine authentication, replay protection, heartbeat, and reconnect.
+- Typed job execution: command, cwd, env, timeout, resource limits, and process group or job object.
+- Environment sanitization. Do not pass hub secrets or provider keys to jobs.
+- Allowed file roots and a working directory guard.
+- Local policy enforcement for R0-R3. Fail closed on unknown actions.
+- PTY code exists but is disabled by default.
+- Job process tree kill on exit and orphan detection.
+- Local audit log and hub audit log for every action.
+- Egress prototype on Linux: network namespace and nftables deny by default.
+- Local kill switch, remote job cancellation, and the fleet-wide emergency stop control with scoped pause and step-up resume.
+- Backup job scaffolding: signed manifest, encrypted payload, and a restore drill stub.
+- Approval stub that denies R2 and R3 until the real approval flow ships.
+
+Deliverables:
+
+- `aerie-hub` and `aerie-agent` binaries.
+- A CLI test client.
+- Protocol and policy integration tests with two fake agents.
+- A security test that proves the agent denies writes without an approval.
+
+Security gate:
+
+- The agent cannot reach the network from a job by default.
+- The agent cannot run R2 or R3 without a valid approval grant.
+- The agent kills the full process tree.
+- The agent logs no secret.
+- The hub rejects an unsigned or unauthenticated agent.
+
+Acceptance: enroll this Linux host. Run `uname -a` from the CLI and see streamed output. Attempt `rm -rf` and see a denial. Kill the agent and confirm reconnection. Confirm a job cannot open a network connection.
+
+Depends on: Phase 0.
+
+### Phase 2: Guided installer, Tailscale onboarding, and hardened mode
+
+Goal: install the hub and agent with secure defaults, verified software, and a working doctor.
+
+Work packages:
+
+- Shared installer CLI and TUI, `--dry-run`, `--non-interactive`, repair, and uninstall.
+- Tailscale detection, guided install, login URL, QR, auth key from file, MagicDNS check, and tag assignment.
+- `tailscale serve --bg 8787`, HTTPS verification, and Funnel rejection.
+- Run the §7.11 verification pipeline for Tailscale packages and Aerie artifacts.
+- Install or verify the scanner toolchain: ClamAV, YARA, SBOM, vulnerability scanner, and signing tools.
+- Master key, recovery kit, admin bootstrap token, and one-time enrollment token.
+- Direct LAN mode with mutual TLS: private CA, server certificate, per-agent client certificates with renewal, subnet allowlist, listener hardening, and firewall rules.
+- Endpoint model with a preference order and failover between Tailscale, direct LAN, and local.
+- Hardened mode: dedicated service user, file roots, no sudo, no job network, protected paths, and sandbox scaffolding.
+- Sandbox rule engine: declarative rule sets, enforcement backends, mandatory floor, per-machine enforcement reporting, and degraded state when a mandatory rule is unsupported.
+- Service units for systemd, launchd, rc.d, and Windows service with least privilege.
+- `aerie-hub doctor` and `aerie-agent doctor`.
+- Backup configuration, restore drill, and RTO/RPO reporting.
+- Docs: `docs/tailscale-setup.md`, `docs/security-hardening.md`, and `docs/install-verification.md`.
+
+Deliverables:
+
+- Installers for Linux, Windows, FreeBSD, and macOS.
+- Service unit templates.
+- Doctor commands with clear pass, warn, and fail output.
+- Signed installer manifest and key pinning design.
+
+Security gate:
+
+- A non-loopback bind without TLS is refused.
+- Funnel is refused.
+- A direct LAN listener requires mutual TLS, a private CA, and a subnet allowlist. A plaintext listener is refused.
+- A machine certificate or the machine secret alone is not enough. Both are required.
+- An unverified Tailscale package or Aerie artifact is refused.
+- Secrets are not in `argv` or logs.
+- Secret files are `0600` and data directories are `0700`.
+- Hardened mode cannot read protected paths or reach the network from a job.
+- The doctor detects a wrong service user, missing key, bad TLS, Funnel, and failed provider test.
+
+Acceptance: a fresh Linux host completes the hub wizard and serves the setup page over Tailscale HTTPS. A second machine completes the agent wizard and appears online. The doctor passes. The non-interactive path works with an auth key from a file. A tampered package is rejected. With Tailscale disabled, the same host serves over a direct LAN mTLS endpoint, an agent enrolls with a client certificate, and a plaintext or unknown-CA connection is refused.
+
+Depends on: Phase 1.
+
+### Phase 3: Setup, chat, and sandboxed terminal
+
+Goal: configure any OpenAI-compatible provider and use the planner, with no unsafe terminal.
+
+Work packages:
+
+- First-run setup gate and admin creation.
+- Ask "What kind of work will you do most?" and preselect a domain pack. Default to Generic. Nothing is mandatory.
+- Generic task types: investigate, change, verify, collect, review, report, respond.
+- Provider presets, custom base URL, optional headers, API key encryption, connection test, model discovery, and model roles.
+- Provider-neutral LLM client with streaming, tool calls, reasoning, retries, and token accounting.
+- Planner loop with typed tool schemas, max turns, parallel calls, cancellation, and output truncation.
+- Chat UI with streaming text, reasoning, tool cards, job output, and approval cards.
+- Terminal UI with xterm.js, but PTY is off by default.
+- PTY session flow: explicit session approval, declared purpose, time limit, sandbox profile, no job network, command log, and automatic close on expiry.
+- Terminal sandbox: no host secrets, restricted file roots, no persistence, process tree kill.
+- Cost-aware routing: capability filters, price input, cost tier, quality bar, escalation, user pins, and budgets.
+- Pricing metadata: free, discounted, discount expiry, free quota, price source and confidence, local zero cost.
+- Multiple provider instances and key pools with quotas, health, quarantine, and per-key cost attribution.
+- Latency classes and a deferred queue for light, non-urgent work on free, discounted, local, or off-peak models.
+- Cost anomaly detection against a rolling baseline, with alerting.
+- Long-term memory with local embeddings, source citations, review, pin, and forget.
+- Provider residency and processing flags, enforced at routing time.
+- Model picker shows price, cost tier, quota, capabilities, and the routing reason.
+- Projects with bound providers, keys, budgets, and data. Project prompt when a new conversation or task is ambiguous, with remember options.
+- Project resolution recorded per model call, tool call, job, and artifact.
+- Project fit detection: local signals, an optional cheap classifier, the project-fit card with continue once, switch, always allow, deny, and cancel, scoped preferences, `propose_project_switch`, and audit records.
+- Model right-sizing suggestions with allow, allow always, deny, and deny always, scoped preferences, and a settings page.
+- Context hygiene: usage meter, compaction suggestion at 70 percent, forced compaction at 90 percent, focus hints, and a summary review.
+- Subtask delegation to cheaper models with typed input and output, no tools by default, depth and budget limits.
+- Secret request flow: `request_secret` tool, secure prompt, lease, and FD or pipe injection. The model never sees the value.
+- Message queue: queue, steer, interrupt, pause, stop and send, replace and cancel while pending, durable delivery, and multi-client sync.
+- Security checklist in setup and the security page.
+
+Deliverables:
+
+- Working setup wizard.
+- Working chat with a tool-capable provider.
+- Sandboxed terminal with session approval.
+- Routing engine with recorded decisions and cost accounting.
+- Provider and model tests against a mock server.
+
+Security gate:
+
+- Prompt injection fixtures cannot create an approval or change policy.
+- A PTY session cannot escape its sandbox, reach the network, read protected paths, or write outside its scratch or copy-on-write workspace.
+- A write-enabled PTY requires an R2 session approval and cannot create persistence.
+- The planner cannot call an approval endpoint.
+- No provider key reaches the browser or an agent.
+- The terminal session expires and closes its process tree.
+- A cheaper model does not get more capability or fewer approvals.
+- A stored model preference is scoped, visible, revocable, and never overrides a capability or quality check.
+- A secret typed in the prompt is never returned to the model, stored in the transcript, or written to a log.
+
+Acceptance: configure a provider with a base URL and API key. Fetch models. Ask the planner to run `uname -a`. A suggestion to use a cheaper model appears, and "deny always" stops it for that task class. A job asks for a secret, the user enters it in the secure prompt, the child process uses it, and the model only sees "secret granted". Send a second message while the agent works: queue it, then steer a third, then interrupt. Confirm the order and the safe-point behavior. Open a terminal only after an approval, run a read-only command, and see the session close at expiry. Enable cost-first routing and confirm the cheapest capable model is chosen and recorded.
+
+Depends on: Phase 2.
+
+### Phase 4: Files, policy, approvals, audit, and software verification
+
+Goal: enforce explicit permission for destructive actions and prevent exfiltration, spyware, and unverified installs.
+
+Work packages:
+
+- File read, write, patch, list, and search with allowed roots, canonical paths, no-follow checks, hash checks, and protected paths.
+- Full policy engine with R0-R3, ordered rules, hard deny list, per-user and per-machine overrides, and time limits.
+- Approval protocol: action descriptor, SHA-256 hash, Ed25519 grant, nonce store, expiry, single-use, step-up auth, typed machine name, and agent-side verification.
+- TOTP or WebAuthn enrollment and step-up authentication for R3.
+- Hub approval signing key generation, encrypted storage, agent pinning, and signed rotation.
+- Human-only approval endpoint. Model, agent, API key, and MCP cannot create a grant.
+- Approval UI with the full command, cwd, risk class, network policy, diff preview, and exact hash.
+- Audit hash chain, tamper detection, export, and retention.
+- Security center: alerts, global pause, per-machine kill switch, process monitor, egress monitor, and integrity status.
+- Software verification pipeline from §7.11: source allowlist, signatures, hashes, ClamAV, YARA, static inspection, SBOM, vulnerability scan, sandbox detonation, and inventory.
+- Persistence watcher and auto-revert for unapproved changes.
+- Approved persistence changes: `authorized_keys` and shell profile editing with diff review, backup, validation, and one-click revert.
+- Screenshot capture on by default with no expiry: visible indicator, sensitive-content detection (window denial plus local OCR patterns), quarantine, and the delete-now / delete-at-end / retain decision.
+- Agent-initiated setting changes: catalog, warning card with impact, scope and expiry, step-up for sensitive settings, one-click revert.
+- Workspace self-management: usage report, thresholds, consolidated notices, dry-run cleanup proposals, protected current-task set, trash with restore, retention, and audit.
+- Optional audio, video, clipboard, and input-event capture: off by default, explicit consent, visible indicator, duration limits, secret quarantine, and 7-day retention.
+- 1Password secret provider: service account token or Connect server, vault and item allowlists, strict `op://` references, rate limits, health, rotation.
+- Injector component with one-way pipe injection, lease validation, and zeroization.
+- Egress enforcement on Linux and best-effort controls on the other platforms.
+- Sandbox rule UI: toggles, groups, badges, risk notes, effective preview, diff and history, apply-to-matching-machines, drift view, and test console.
+- Project sandbox file `.aerie/sandbox.toml` with tighten-only rules and a review prompt.
+- Notification channels and rules: in-app, desktop, push, email, Slack, Teams, and webhook, with quiet hours and digests.
+- Human escalation with a reviewed context bundle and a return path.
+- Evidence bundles: signed archive of a task with the audit slice, approvals, commands, artifacts, and hashes.
+- Policy what-if replay over a historical window with no live effect.
+- Policy and prompt bundles in Git with canary, pin, and rollback.
+- Immutable audit export to a SIEM or write-once storage with a signed manifest.
+- Output redaction and read volume limits.
+
+Deliverables:
+
+- Policy and approval services with tests.
+- Software inventory and trusted publisher management.
+- Security center UI.
+- Verification reports and install approval flow.
+- Screenshot viewer with sensitivity badges, a redacted preview, and the delete/retain controls.
+- Persistence change review and revert UI.
+
+Security gate:
+
+- Every R2 and R3 action needs a valid human approval, even in `allow_all`.
+- An approval cannot be replayed, reused on another action, or extended.
+- A changed command after approval is rejected.
+- Protected credential reads are denied by default.
+- A persistence change without approval is blocked or reverted.
+- A persistence change without an explicit user request is denied.
+- Screenshot capture without a session is denied, and the indicator is visible during a session.
+- A malicious test package is detected and refused.
+- A package with a bad signature, wrong hash, expired key, or revoked key is refused.
+- Exfiltration attempts through DNS and direct connections are blocked in `none` mode.
+
+Acceptance: a destructive test command is denied without approval. The same command runs once with a human approval and cannot run again. A credential read is denied. A test persistence change is reverted. The user asks to add an SSH key, reviews the diff, approves it with step-up auth, and reverts it in one click. Two captures are taken with a visible indicator. One is flagged sensitive, quarantined, and deleted immediately. The other is flagged sensitive and kept until task end, then deleted. A known malicious fixture is refused. An unsigned test package is refused. The audit chain verifies. A job requests an `op://` reference, the provider resolves it after the allowlist check, the injector writes it to the child FD, and the model and the agent runtime never see the value.
+
+Depends on: Phase 3.
+
+### Phase 5: OpenAI-compatible API
+
+Goal: expose the fleet as an OpenAI-compatible provider without weakening security.
+
+Work packages:
+
+- `/v1/models`, `/v1/models/{model}`, and `/v1/chat/completions`.
+- API keys are bound to a project. An optional `X-Project` header can only select among the key's allowed projects.
+- Streaming and non-streaming responses with OpenAI error envelopes.
+- Pass-through proxy mode and `aerie` planner mode.
+- `X-Aerie-Machines` scope header.
+- API keys: `aer_` prefix, hash at rest, show once, model and machine scopes, rate limit, revocation, and last-use audit.
+- Usage accounting and `api_requests` records.
+- API approval flow: a request that needs R2 or R3 waits for the human owner. No auto-approval.
+- Client documentation for Cline, Continue, Open WebUI, and the OpenAI SDK.
+
+Deliverables:
+
+- OpenAI-compatible server crate.
+- API key management UI.
+- Client configuration snippets.
+- Contract tests with `curl` and an OpenAI SDK.
+
+Security gate:
+
+- An API key cannot exceed the owner's policy or machine scope.
+- An API key cannot approve R2 or R3.
+- A revoked key fails immediately.
+- A key with a machine limit cannot reach another machine.
+- Prompt injection through the API cannot change policy or create approvals.
+- Rate limits and request size limits work.
+
+Acceptance: an external client lists models and gets a streamed completion. It calls `aerie` and the planner runs a read-only command. A destructive request waits for the owner and fails closed on timeout. A scoped key cannot reach another machine.
+
+Depends on: Phase 3 and Phase 4.
+
+### Phase 6: Multi-machine coordination
+
+Goal: coordinate work across machines without granting any worker more power than the user.
+
+Work packages:
+
+- `run_on_machines` with bounded concurrency and per-machine jobs.
+- `wait_for_jobs` with `all` and `any` modes, timeout, and cancellation.
+- Worker subagents with a restricted toolset, no approval rights, no policy rights, and no delegation.
+- Subtask delegation to cheaper models with typed input and output, no tools by default, schema validation, escalation, and depth and budget limits.
+- Worker prompts with explicit constraints and a required output schema.
+- Context summarization, output cursors, and artifacts.
+- Cross-machine data flow rules. Do not send machine A secrets or protected data to machine B.
+- Resource catalog and discovery: declared, probed, and verified resources, ACL, sensitivity, and deny lists.
+- Brokered access: remote execution first, then subtask, signed transfer, and a scoped proxy, with grants, expiry, rate limits, and audit.
+- Playbooks: signed, versioned multi-step templates with typed inputs, evidence per step, checkpoint approvals, branch rules, and abort or rollback.
+- Playbook runs with pause, resume, skip, and switch to human escalation.
+- Scheduler: one-time, interval, and cron jobs with time zone, window, jitter, max runs, missed-run and overlap policies, durable runs, lease-based single dispatch, and next-run preview.
+- Event triggers: signed inbound webhooks, API pings, machine events, connector polls, and MCP events, with HMAC, replay window, filters, dedupe, debounce, rate limits, and a simulate tool.
+- Signed file transfer: transfer manifests, per-chunk hashes, Merkle root, sender signature, receiver verification, signed receipt, nonce and expiry, transfer trust pairs, DLP checks, and resumable chunking.
+- Per-machine and per-conversation concurrency limits.
+- Coordination tests with two or more fake agents.
+
+Deliverables:
+
+- Fan-out and wait tools.
+- Signed transfer pipeline with manifests, receipts, and a transfer ledger.
+- Resource catalog, discovery, grants, and a scoped proxy.
+- Durable scheduler and trigger service with run history.
+- Worker subagent runtime with parent links.
+- Coordination and transfers UI with per-machine status.
+- Schedules and triggers UI with run history and an event log.
+- Tests for cancellation, partial failure, and tampered transfers.
+
+Security gate:
+
+- Every R2 and R3 action on every machine still needs its own approval.
+- A worker cannot approve, change policy, or delegate.
+- A subtask cannot exceed the parent's capability, and a failed schema check escalates or fails.
+- A resource grant is separate from machine access and cannot be used outside its scope or expiry.
+- A proxy cannot reach an unregistered host or port.
+- A worker cannot read outside its file roots.
+- A worker cannot send protected data to another machine or the planner.
+- A failed or cancelled job kills its process tree.
+- A file transfer without a valid sender signature, an intact chunk set, a matching whole-file hash, a fresh nonce, and a trusted transfer pair is rejected.
+- A transfer of a protected path is rejected even with a valid signature.
+- A trigger or schedule cannot approve, change policy, or grant capability.
+- A bad signature, an old timestamp, or a replayed trigger event is refused.
+
+Acceptance: the planner runs a command on two machines in parallel and summarizes both results. One machine fails and the other succeeds. A worker completes a multi-step task and returns a structured report. A test file transfers from machine A to machine B with a verified signature and receipt. A tampered chunk and a replayed nonce are both rejected. The worker cannot run a destructive action without approval. A schedule runs at the configured time and records its run. A signed test event fires a trigger, and a replayed event is refused. A task on machine A needs a resource only machine B can reach, discovers it, and uses remote execution. A scoped proxy to a registered resource works for 15 minutes and then stops. A credential is never copied to machine A.
+
+Depends on: Phase 4.
+
+### Phase 7: Bot squads, routines, shared workspace, and integrations (optional track)
+
+Goal: make it possible to replicate a multi-bot work week, without making it the default.
+
+This phase is an optional capability track. It can run after Phase 6 in parallel with Phase 8. Release 1.0 can ship without it, because the product defaults to Solo. The gates below apply when the track is enabled.
+
+Work packages:
+
+- Usage profiles: Solo, Small team, Release squad, Custom. Profile templates and switching.
+- Feature toggles for squads, task board, routines, lab resources, and integrations.
+- Promotion from a solo conversation to a squad task, and collapse back to one bot.
+
+- Squad and bot model: roles, identities, separate contexts, per-bot capability grants, policies, and budgets.
+- Bot project bindings: default project and allowed project list, with per-task selection.
+- Agent messaging: envelope, threads, direct/broadcast/group/supervisor-mediated routing, human relay with signed origin, hop and rate limits, loop detection, and inboxes.
+- Thread visibility, cross-squad grants, escalation rules, and thread tree stop.
+- Supervisor loop: decompose work, assign tasks, enforce WIP limits, collect status, and produce one consolidated report.
+- Task board with gated states, start events, evidence requirements, and blocked reasons.
+- Shared workspace: atomic versioned markdown files, locks, diffs, history, and append-only logs.
+- Memory: private and shared, with source citations and a report validator that rejects unsourced claims.
+- Handoff protocol and handoff timeline.
+- Routines: schedule, timezone, idempotency keys, run records, pause and resume, failure auto-pause, budget caps.
+- Secret broker with short-lived leases, log masking, and the human-in-the-loop `request_secret` flow: FD, pipe, or temp-file injection, zeroization, and output redaction.
+- Secret providers: 1Password service account or Connect, vault and item allowlists, strict `op://` references, no model listing, injector component, and no plaintext in the agent runtime.
+- Lab topology inventory, exclusive resource locks with TTL, snapshot and restore gates, and evidence capture.
+- Generic connector interface with a REST connector and optional GitHub, Azure DevOps, Jira, ServiceNow, mail, SIEM, and read-only SQL adapters. No vendor is required.
+- Integrator role as the only external writer, with queued, serialized, rate-limited, logged writes.
+- Standing rules engine: no publish without human approval, no destructive external action, no deletions without approval.
+- Domain packs: Generic, software, IT operations, EE and lab, security operations, support, research and data. Signed, pinned, and tighten-only.
+- Squad map, task board, workspace browser, routines, lab, integrations, plugin, and domain pack UI.
+- Cost routing per bot and per task class, with squad budget rollup.
+
+Deliverables:
+
+- Squad runtime and supervisor.
+- Agent messaging bus with threads, relay, and inboxes.
+- Task board, workspace, and handoff services.
+- Routine scheduler and run history.
+- Secret broker, 1Password provider, injector component, and human-in-the-loop secret prompt.
+- Lab resource locks and evidence flow.
+- Generic REST connector plus optional adapters, all through the integrator queue.
+- Squad, routine, lab, integration, plugin, and domain pack UI.
+
+Security gate:
+
+- A user can run a full task with the Solo profile and no squad features.
+- A profile switch keeps history and does not change the effective policy or capabilities.
+- Disabling squads hides the pages and stops routines without deleting history.
+- A bot cannot exceed its role capabilities or read another squad's data.
+- A supervisor cannot approve, merge, change policy, or grant capability above its own.
+- External writes are refused for a denied host, organization, project, repository, or mailbox, and for a non-integrator bot.
+- A publish, merge, close, delete, send, or policy change requires a human approval bound to the exact action.
+- Secrets are issued as short-lived leases and never appear in chat, memory, workspace, transcripts, or artifacts.
+- A lab resource cannot be used while locked, and snapshot or delete actions need R3 approval.
+- A routine cannot perform a write without approval.
+- Reports with unsourced numeric claims are rejected.
+
+Acceptance: a fresh install works end to end in Solo profile with the Generic pack. A user enables the Release squad profile, selects the software pack, and creates a squad with a coordinator, one worker, one reviewer, and one integrator. The coordinator assigns a task. The worker makes a change on a lab machine and opens a draft through the integrator queue. The reviewer runs tests and attaches a screenshot as evidence. The same flow works with the EE pack and an equipment connector instead of a source-control adapter. The coordinator reports the result with sources. A publish attempt without human approval is refused. A routine runs on schedule and records cost. A locked lab resource refuses a second bot. Switching back to Solo hides squad features and keeps history.
+
+Depends on: Phase 5 and Phase 6. Optional for 1.0.
+
+### Phase 8: Assistant actions: email, calendar, scheduling, reservations
+
+Goal: handle everyday assistant work with draft-first flows and hard confirmations for anything that touches other people, money, or a commitment.
+
+Work packages:
+
+- Email accounts: IMAP/SMTP, optional Gmail and Microsoft Graph, narrow scopes, encrypted OAuth tokens, revoke.
+- Mail tools: search, read, draft, send. Draft-first review card with recipients, subject, body, attachments, and external-domain warnings.
+- Send safeguards: per-message approval, recipient cap, mailing-list refusal, duplicate-send detection, body hash, audit record, no auto-send from schedules or triggers.
+- Prompt-injection defense for email content: label as data, block instruction-following that would send or approve, warn on suspicious content.
+- Calendar accounts: CalDAV, optional Google and Microsoft Graph. Read, create, update, delete, invite.
+- Availability: time zone resolution, conflict checks, working hours, buffer, three-slot proposals, short-lived holds.
+- Event review with attendees and a notification preview. Recurring-series delete is R3.
+- Scheduling flow on top of availability, with reschedule and cancellation handling.
+- Reservations: desktop-container browser flow, quote preparation, R3 approval, checkout handover, confirmation capture.
+- Booking guardrails: price and terms re-check, no stored payment data, no subscriptions, no account creation, cancellation policy confirmation.
+- DLP on outbound bodies and attachments.
+- Assistant dashboard and account settings.
+- Optional email and calendar domain packs and routines, disabled by default.
+
+Deliverables:
+
+- Mail and calendar connectors with account management.
+- Draft, send, event, availability, and booking tools.
+- Review cards and the assistant dashboard.
+- Booking handover flow using the desktop container takeover.
+- Tests and fixtures for injection, duplicates, time zones, and checkout changes.
+
+Security gate:
+
+- No send, invite, event change, hold, or booking without the required human approval.
+- Email body content cannot trigger a send, an approval, or a policy change.
+- A duplicate send is blocked without an override.
+- Recipient caps and mailing-list refusal are enforced.
+- Time zone and conflict checks are correct across DST boundaries.
+- Checkout requires user takeover, and no card data reaches the hub, the agent, or an artifact.
+- A price or terms change stops the flow.
+- OAuth revoke stops all pending drafts and holds.
+
+Acceptance: a user asks for an email to three colleagues. The agent drafts it, the user reviews and sends. A user asks for a meeting next week. The agent proposes three conflict-free slots, holds one, creates the event after approval, and sends the invite. A user asks to book a table. The agent prepares a quote, the user approves with step-up, the agent fills the form, hands over for payment, and stores the confirmation. An email containing an injection attempt does not cause a send.
+
+Depends on: Phase 4 and Phase 6.
+
+### Phase 9: Quality gate, unknown-failure lane, and learning loop
+
+Goal: prove that work is correct, handle surprises without a silent path, and turn recurring mistakes into tested checks.
+
+This phase is in the first release. A project enables the gate with `quality_gate = true`; a project that leaves it off does not pay for it.
+
+The gate does not depend on the optional squad track. Gate roles (check author, implementer, verifier, triage) are internal runtime roles, not squad bots. Each run has its own context, model, capabilities, and budget, so a solo owner gets family separation and review without enabling squads. When the Phase 7 squad track is enabled, a squad role can fill a gate role, subject to the same family and capability rules.
+
+The first evidence source is a local CI runner plus the `git` CLI. A forge adapter is optional and arrives with the integration track. This keeps the gate inside the first release.
+
+Work packages:
+
+1. **Criteria and signing.** `criteria_sets`, `criteria_items`, owner signing, `criteria_hash`, `criteria_stale`, and `ac_gap_proposals`.
+2. **State machine engine.** Machine files as data, guard functions over hub facts, state capabilities and budgets, dwell timers, and `decisions.default`.
+3. **Workflow journal.** Append-only `workflow_events`, idempotent activities keyed by `(workflow_id, transition_number)`, replay, and crash recovery.
+4. **Status authority.** The hub is the only status writer. A reconciler reverts an out-of-band change and alerts.
+5. **Check locking (software).** Read-only mounts, per-role signing keys, the path policy and the base-branch check, and the holdout store with rotation.
+6. **Evidence bundles.** CI bundle format, hash post, download and verify, and the claim parser with the three outcomes.
+7. **Roles.** Check author, implementer, verifier, and triage runs with separate contexts, models, capabilities, and budgets. Family separation and verifier context rules.
+8. **Planted defects.** Seed generation, deterministic transforms, sandbox project, overlap scoring, and the recall lower bound.
+9. **Autonomy ladder.** Counters, thresholds, model fingerprint reset, and owner restore.
+10. **Unknown-failure lane.** Freeze, snapshot, triage, and promote. Failure catalog. No timer release.
+11. **Retrospectives and guardrails.** Mechanism classification, recurrence thresholds, the guardrail registry, sabotage and clean fixtures, the fixture suite, and quarterly retirement.
+12. **Watch system.** Detectors, `S0` to `S3` tiers, kill switch, off-host dead-man's switch, drills, OpenTelemetry attributes, and the noisy-detector report.
+13. **Substitution checks.** Conformance suites for transport, secret store, forge, CI, and alert sink (§7.43).
+
+Deliverables:
+
+- A quality gate per project, enabled from the project settings. The capability ships in the first release; the switch stays per project.
+- A board and a task view that show the state, the criteria hash, the evidence, and the findings.
+- An owner console for criteria signing, gap proposals, contests, autonomy ladders, guardrails, and drills.
+- Policy bundle entries for state machines, path policies, and guardrails.
+
+Tests: the quality gate tests in §11.
+
+Security gate:
+
+- No bot can sign, approve, or set state.
+- A tampered bundle, a fabricated claim, or an integrity mismatch raises `S0` and stops the task.
+- Family separation cannot be bypassed through routing, fallback, or a subtask.
+- The alert path works when the hub host is down.
+- A guardrail cannot approve anything.
+
+Acceptance: 30 seeded reviews produce a reported recall lower bound. A seeded unmodeled event reaches `unclassified`, is snapshotted, triaged, and promoted to a named failure type with a detector. One retrospective produces one guardrail with a passing fixture pair. A project with no forge and no squad track runs the gate end to end on the local runner, including one evidence bundle from a local CI run.
+
+Depends on: Phase 4 and Phase 6. Can run in parallel with Phase 8 and Phase 10. Must complete before Phase 12.
+
+### Phase 10: MCP, desktop app, packaging, and signed releases
+
+Goal: add integrations and distribution without adding unverified code or new attack surface.
+
+Work packages:
+
+- Plugin framework: manifests, declared permissions, signatures, pinning, out-of-process sandbox, quarantine, and declarative UI panels.
+- MCP host with stdio and Streamable HTTP transports.
+- MCP server trust policy: pinned version, source, hash, signature where available, scan, sandbox, and egress allowlist.
+- MCP tool namespacing, per-user enablement, tool allowlist, and schema validation.
+- MCP server approval shows the full tool list and the commands it will run.
+- Tauri 2 desktop app with keyring storage, native notifications, tray status, minimal allowlist, strict CSP, and no remote content.
+- Desktop media integration: microphone, camera, and screen capture permissions, a recording indicator, clipboard access, and app-scoped accessibility events.
+- Linux desktop containers: rootless runtime, pinned signed images, headless virtual display, no host mounts or network by default, resource limits, lifetime and idle timeouts.
+- Lightweight Ubuntu LTS image variants (`lite`, `standard`, `browser`, `full`) with size and startup budgets.
+- Look-and-feel profiles that match the host OS desktop, using open-source themes only, with locale, keyboard, time zone, and DPI inheritance.
+- User takeover: hub-relayed display over TLS, short-lived ticket, exclusive control, "User in control" banner, handback notes, and no keystroke recording.
+- Runtime detection per host, with a clear unsupported message where no Linux container runtime exists.
+- Installers and service units for all OSes.
+- Docker image for the hub.
+- Signed release pipeline with minisign or cosign, SBOM, provenance, and a revocation list.
+- Update channels: stable, beta, pinned. Signed manifests with platform, arch, min version, protocol range, rollout, and notes.
+- In-app updater with staged rollout: canary group, soak period, percentage widening, concurrency cap, maintenance window, pause and freeze, automatic halt on failure.
+- Side-by-side install, pre-start self-check, atomic switch, post-update health check, automatic rollback, and last-two-versions retention.
+- Agent update verification: signature, hash, scan, SBOM diff, admin approval where policy requires it. Failed updates keep the current version.
+- Offline and air-gapped update bundle support with the same verification.
+- Fleet version map, drift view, and update history.
+- Software inventory page for the app, plugins, and MCP servers.
+
+Deliverables:
+
+- MCP host and UI.
+- Desktop builds for Linux, Windows, and macOS.
+- Signed release artifacts and manifests.
+- Install and upgrade docs.
+
+Security gate:
+
+- A malicious MCP test server cannot exceed its sandbox, reach the network, or read protected paths.
+- A setting change cannot bypass the catalog, the security floor, or an admin deny.
+- A desktop container cannot run privileged, reach the host or LAN, or mount undeclared paths.
+- A takeover session is exclusive, uses a short-lived ticket, and cannot be recorded without consent.
+- Media capture requires explicit consent, shows an indicator, and stops on expiry or idle.
+- An unsigned or unverified MCP server is refused.
+- The desktop app loads no remote content and has a minimal allowlist.
+- A tampered update is refused and the old version keeps running.
+- A downgrade, unknown key, revoked key, bad hash, or incompatible protocol version is refused.
+- A failed health check rolls back automatically.
+- A canary rollout halts on a failure-rate spike.
+- The release manifest signature and hashes verify.
+- The offline bundle verifies with the same rules.
+
+Acceptance: the planner calls an approved MCP tool. The desktop app shows an approval notification and uses the OS keyring. An unsigned test MCP server is refused. A tampered update is refused. A staged canary update succeeds on one group and pauses before the rest. A failed update rolls back and the machine stays on the old version. The signed manifest verifies.
+
+Depends on: Phase 5 and Phase 6.
+
+### Phase 11: Mobile apps (optional track)
+
+Goal: a chat-only Android and iOS client with device assistance, using the same encrypted transport and policy.
+
+This track can run after Phase 10. Phase 12 includes it when enabled.
+
+Work packages:
+
+- Capacitor app with the existing Vue chat components, plus native plugins for device actions, push, biometrics, and secure storage.
+- Android 10+ and iOS 16+ packaging, signing, and store metadata.
+- Certificate pinning to the deployed CA or certificate, with a signed rotation window.
+- Session token in Keystore or Keychain. Biometric unlock and approval.
+- Device capability set: `device.info`, `device.diagnostics`, `device.open_setting`, `device.change_setting`, `device.share`, `device.screenshot`, `device.network_test`.
+- Consent UI for each device action, plus the OS dialog where required.
+- Troubleshooting flow with diagnostics, a proposed fix, and verification.
+- Push notifications for approvals, secret requests, failures, and long-task completion, with a payload of only an event ID and a deep link.
+- Offline message queue and reconnect, with idempotent client message IDs.
+- Screenshot protection on sensitive screens, encrypted local cache, logout wipe.
+- Rooted or jailbroken device detection with a warning and admin policy.
+- Mobile UI: single column, bottom sheet inspector, large targets, dynamic type, screen reader labels.
+
+Deliverables:
+
+- Android and iOS builds.
+- Device action plugins with tests.
+- Push service integration.
+- Store-ready metadata and a privacy manifest for each platform.
+
+Security gate:
+
+- The app uses TLS with certificate pinning and refuses a pin mismatch.
+- Tokens live only in the platform keystore.
+- No device action runs without in-app confirmation and, where required, the OS dialog.
+- No API exists for contacts, messages, photos, call logs, location history, or health data.
+- No silent accessibility or input injection.
+- Push payloads contain no secrets, commands, or personal data.
+- Logout wipes the cache and revokes the push token.
+- Sensitive screens are protected from capture.
+
+Acceptance: on Android and iOS, sign in with biometrics, chat with an agent, run a command on a remote machine, approve a job from the phone, and fix a phone setting through a guided flow. Push delivers an approval. Airplane mode queues a message and sends it on reconnect.
+
+Depends on: Phase 10.
+
+### Phase 12: Hardening, red team, and release
+
+Goal: prove the controls, document the residual risk, and ship a hardened release.
+
+Work packages:
+
+- Evals and regression suite: golden tasks per domain pack, model and prompt comparison, and a release gate.
+- High availability: two hub instances, Postgres, shared queue, lease checks, failover, and drain.
+- Backup and restore drill on the release candidate, with RTO/RPO verification.
+- Red-team exercises: prompt injection, approval bypass, replay, credential read, DNS exfiltration, direct egress, persistence, package install, MCP abuse, mobile abuse, assistant action abuse, and sandbox escape.
+- Sandbox profiles: Landlock and seccomp on Linux, restricted token and job object on Windows, sandbox profile on macOS, Capsicum or jail on FreeBSD.
+- Optional high-assurance mode: an ephemeral VM or microVM per job with a read-only base and explicit mounts.
+- Load tests for many machines, jobs, terminals, and approvals.
+- Fuzz protocol, parser, and policy inputs.
+- Penetration test and independent security review.
+- Incident response runbook, secret rotation drill, backup and restore drill.
+- Cross-platform acceptance on Linux, Windows, FreeBSD, and macOS.
+- Publish the security whitepaper, residual risk, and operations guide.
+- Final release signing and SBOM publication.
+
+Deliverables:
+
+- Red-team report with fixes.
+- Independent review report.
+- Hardened release artifacts and security docs.
+- Rotation, backup, and incident runbooks.
+
+Security gate:
+
+- Every security invariant has a passing test.
+- No open critical or high finding from the review.
+- The sandbox profiles block the red-team corpus on each supported OS.
+- The agent cannot exfiltrate data in `none` mode.
+- The approval flow has no bypass found by the red team.
+- Release signatures and SBOMs verify.
+
+Acceptance: all acceptance checks from the earlier phases pass on the release build. The red-team report is closed. The residual risk is documented. The release is signed and reproducible.
+
+Depends on: Phase 10 and Phase 9. When the optional Phase 7 or Phase 11 tracks are enabled, they must also be complete.
+
+### Phase 13: Teams and cross-user collaboration (Version 2, after 1.0)
+
+Goal: let an owner invite other people to a shared project without ever sharing a credential or spending another person's tokens without consent.
+
+This phase is not part of the first release. It starts only after 1.0 is shipped and the two open design questions in Appendix D are answered.
+
+Work packages:
+
+- Scope columns and repository layer: every user-facing table carries a team scope, and every query goes through the scoped repository. A lint test fails on raw table access outside it.
+- Accounts and identity: member records, invite tokens, acceptance, suspension, removal, and offboarding report.
+- Roles as data with the built-in role set from §7.45.3, permission evaluation on role, scope, and resource, and protection of the last `team_owner`.
+- Shared projects: ownership transfer, membership independent of team, shared visibility levels, and the shared-project banner.
+- Review processes as data: steps, quorum, required roles, holdout check, and stakeholder sign-off. Hub-computed status from signed facts.
+- Separation-of-duties enforcement, author-never-signs, and reviewer load assignment.
+- Per-user provider credentials kept separate. Grant editor with provider instance, model allowlist, purpose, and caps.
+- Router integration: grants evaluated after project policy, hard caps, cost attribution per call, and refusal reasons.
+- Access requests and the requests inbox: allow once, task, project, standing with cap, deny, deny always. Request-bound approvals.
+- Notification fan-out for requests, with no secrets in the payload.
+- Machine and resource sharing by grant, with the intersection-of-policies rule and host-owner stop.
+- Federation: hub key publication, explicit pairing, signed and replay-protected messages, peer revocation.
+- Access review: quarterly generation, unused-permission report, approval-pair report, and export.
+- Team audit export, scoped to `project` and `team` visibility only.
+- Adapters for GitHub teams and Tailscale groups that map into membership and never become the source of truth.
+
+Deliverables:
+
+- Team, member, role, grant, and request features with UI from §9.
+- Federation protocol and pairing flow.
+- Access review report and export.
+- Migration from the single-owner schema with no data loss.
+- Threat-model update and a red-team pass on cross-user abuse.
+
+Security gate:
+
+- No path spends another user's tokens without a recorded approval bound to that request.
+- No credential is readable by any user other than its owner, including a `team_owner`.
+- A cap is enforced server-side and cannot be raised by a request from a client.
+- Removal and revocation take effect within one minute.
+- Private records stay unreadable in the API, the UI, the model context, and search.
+- Peer messages fail closed on an unknown key, a stale nonce, or an expired window.
+- Every cross-user action is attributed to both identities in the audit log.
+
+Acceptance: the acceptance list in §7.45.13 passes on the release build. A three-member team completes a shared project through author, reviewer, and stakeholder steps, with a cross-user model call that is approved once and then capped.
+
+Depends on: Phase 12. Optional. Not part of initial setup.
+
+## 13. Security architecture
+
+Security principles:
+
+- Least privilege for users, services, agents, and API keys.
+- Defense in depth. The tailnet, hub login, machine secret, policy, and audit are separate controls.
+- Fail closed. A policy error, a timeout, or a missing secret stops the action.
+- The model is untrusted. Model output never executes directly. Every action passes a typed tool boundary and the policy layer.
+- The network is untrusted. Even tailnet traffic uses TLS and hub authentication.
+- Secure defaults. No public bind, no Funnel, no API access, no allow-all mode, no tool without approval when the action is a write.
+- Minimize secret exposure. Secrets stay on the hub or the agent that needs them. Never put secrets in URLs, logs, or `argv`.
+- Small attack surface. Few dependencies, strict parsing, bounded inputs, and no dynamic plugin loading in the hub process.
+
+Control matrix:
+
+| Area | Controls |
+|---|---|
+| User auth | Argon2id hashes, password strength check, login rate limit, lockout, session rotation on login, logout invalidation, TOTP or WebAuthn step-up for R3 |
+| Sessions | HttpOnly, Secure, SameSite=Strict cookies for web. Bearer session for desktop. Short lifetime. WebSocket ticket, not a token in the URL. |
+| Authorization | Roles, object-level checks on every machine, job, conversation, artifact, and key. No IDOR. Per-machine access lists. |
+| API keys | `aer_` prefix, 32 random bytes, hash at rest, show once, scopes for models and machines, per-key rate limit, revocation, last-use audit |
+| Transport | TLS 1.2 or 1.3 only, HSTS, secure cookies, `wss` only, no mixed content, optional certificate fingerprint pin for agent enrollment |
+| Hub network | Loopback bind by default, Tailscale Serve for TLS, Funnel rejected, startup check for non-loopback without TLS |
+| Agent | One-time enrollment, 32-byte machine secret, `0600` secret file, local policy enforcement, unprivileged user by default, no inbound port |
+| Process execution | Typed request, no shell for file operations, process group kill, timeout, resource limits, sanitized environment, working directory roots |
+| File operations | Canonical paths, allowed roots, symlink and reparse point checks, no-follow open where possible, expected SHA-256 on write, patch base hash |
+| Policy | Four modes, hard deny list, ordered rules, per-machine overrides, approval timeout, audit of every policy change |
+| Capabilities | Explicit per-machine grants for one owner. Default on: metrics, read exec, file read. Default off: write, PTY, egress, install, services, power, credentials, persistence, agent admin. |
+| Destructive actions | Risk classes R0-R3. R2 and R3 always need a per-action human approval, even in allow-all mode. R3 uses step-up auth and typed confirmation. |
+| Approval grants | Ed25519-signed, bound to the action hash, single-use, at most 2 to 5 minutes, nonce store, agent-side verification |
+| Egress | Default no job network. `hub` or scoped allowlist only. Enforced by network namespace, firewall, or sandbox, not by command parsing. |
+| Resource access | Separate grant from machine access, ACL and sensitivity checks, remote execution preferred, registered-resource-only proxy, fixed protocol and port, expiry and rate limits, audit without payload |
+| Resource claims | Declared, probed, or verified status. A claim is never an authorization. Offline and denied resources are excluded. |
+| Transport | Tailscale or direct LAN. Direct LAN requires mutual TLS 1.3, a private CA, SAN verification, a machine certificate plus the machine secret, a subnet allowlist, and no plaintext fallback. |
+| Network mode fallback | Endpoint preference order with backoff and no flapping. Transport never changes authorization. |
+| Anti-exfiltration | Protected credential paths, output redaction, read volume limits, egress monitoring, DNS blocking, alerts |
+| Anti-spyware | Persistence watcher, process tree cleanup, no daemons, package install verification, no plugins, no hidden capabilities |
+| Screen capture | On by default, no expiry. Visible indicator, audited. Local sensitive-content detection, quarantine, redacted preview, and a user decision: delete now, delete at end, or retain with a reason. |
+| Setting changes | Catalog only, user warning with impact, scope and expiry, step-up for sensitive settings, security floor enforced, one-click revert, audit without secrets |
+| Media capture | Off by default, explicit consent plus third-party consent for audio and video, visible indicator, duration and idle limits, encrypted storage, 7-day retention, admin and regulatory denies |
+| Clipboard and input | Off by default, per-use approval, secret quarantine, no history, no polling, app-scoped input events, no raw keystrokes, OS-masked password fields |
+| Cost routing | Capability filter, quality bar, cheapest capable model, escalation, user pin, budget cap, recorded decision. Never changes policy or capability. |
+| Approved persistence | Explicit user request, R3 diff approval, marker blocks, backup, validation, one-click revert, `0600` permissions |
+| Software install | Source allowlist, signature and key check, hash check, malware scan, static inspection, SBOM, sandbox detonation, user approval, inventory record |
+| Kill switch | Local agent panic that stops all jobs and disables remote execution without the hub. Remote panic needs R3. |
+| Squads | Per-bot identity, role capability intersection, no self-approval, no bot spawning, WIP limits, cross-squad isolation, per-bot audit |
+| Workspace memory | Atomic versioned writes, locks, append-only logs, source citations, no secrets, prompt data labeling |
+| Routines | Read-only default, idempotency keys, run records, auto-pause on repeated failure, budget caps |
+| External integrations | Project allowlist and denylist, integrator-only writes, queue and pacing, no blind retries, human approval for merge, close, delete, and force-push |
+| Secret broker | Short-lived leases, role and task scoping, log masking, no storage in workspace, memory, transcripts, or artifacts |
+| Lab resources | Exclusive locks with TTL, snapshot and delete are R3, evidence provenance, gateway access |
+| Sandboxing | Declarative rule sets with per-rule toggles, presets, mandatory floor, OS-specific backends, enforcement reporting, drift detection, and a test console |
+| Model providers | Multiple instances, key pools with quotas and health, encrypted keys, per-key attribution, no key sharing without a grant |
+| Projects | Per-project providers, keys, budgets, domain pack, roots, sandbox profile, and routing. Cross-project key use is refused. Explicit switch, audited move, R3 delete. |
+| Project bindings | Ordered resolution: tool call, task, conversation, bot, API key, schedule or trigger, machine, owner default. Locked bindings win. Prompt only when ambiguous. |
+| Project fit | Local signals plus an optional cheap classifier. Strong mismatch prompts before the call. Continue once, switch, always allow for the project, deny, or cancel. Never silent. Audited. |
+| Repository | Private `Ordinatude-Labs/aerie`, `main` protected, `Apache-2.0`, documentation as the design source of record under `docs/`. |
+| Pricing and discounts | Cost tier, discount and expiry, free quota tracking, price source and confidence, local zero cost, re-check on schedule and at conversation start |
+| Deferred work | Background queue with deadline class, cost ceiling, no writes or approvals, queue depth and spend caps |
+| Right-sizing | Suggestion card with saving, risk, and fallback; allow/allow always/deny/deny always; scoped and revocable preferences; never overrides capability or quality |
+| Workspace hygiene | Usage report, thresholds, one consolidated notice, dry-run cleanup proposal, protected current-task set, trash with restore, per-scope approval |
+| Context hygiene | Usage meter, compaction at thresholds, focus hints, preserved decisions and references, full output kept on disk |
+| Desktop containers | Rootless runtime, signed and digest-pinned images, headless virtual display, no host mounts, host network, or runtime socket, seccomp and MAC profile, resource and disk caps, egress `none` by default, lifetime and idle expiry |
+| Desktop image | Lightweight Ubuntu LTS variants with size and startup budgets, open-source theme packs only, host-matched locale, keyboard, time zone, and DPI |
+| Playbooks | Signed and versioned, typed steps, evidence per step, checkpoint approvals, no capability or policy grant, pinned version per run |
+| Fleet operations | Scoped emergency stop with step-up resume, local kill switch, signed encrypted backups, restore drills, optional HA with Postgres and single-dispatch lease |
+| Memory | Scoped entries with source citations, review before write, edit, pin, forget, local embeddings, excluded from external calls unless enabled |
+| Notifications and escalation | Channel rules, quiet hours, digests, payloads without secrets, reviewed escalation bundles with grants |
+| Governance | Policy and prompt bundles in Git with canary and rollback, what-if replay, signed evidence bundles, immutable audit export, org and workspace isolation, residency enforcement, eval release gate |
+| Assistant actions | Draft-first email, per-message approval, recipient caps, duplicate detection, injection labels, time zone and conflict checks, short holds, R3 bookings, user-completed checkout, DLP, audit without body content |
+| Mobile apps | TLS with certificate pinning, Keystore or Keychain tokens, biometrics for R2 and R3, chat-only scope, consent for every device action, no contacts, photos, messages, location, or health APIs, push payloads with only an event ID and deep link |
+| Takeover | Hub-relayed display over TLS, short-lived ticket, one controller, agent input paused, handback note, no keystroke recording, no port exposure |
+| Subtasks | Typed input and output, model tier, no tools by default, parent capability ceiling, schema validation, escalation, depth and budget caps |
+| Updates | Signed manifest, pinned and revoked keys, min version and protocol range, canary rollout, maintenance window, side-by-side install, health check, automatic rollback, offline bundle |
+| Integrity | Agent self-hash, service file hash, hub expected hash, quarantine on mismatch |
+| Model boundary | Tool schemas, argument validation, output treated as data, tool output labeled and quoted, truncation and summarization, max turns |
+| Prompt injection | Policy runs outside the model. Writes need approval. Tool output cannot change policy. Approval preview shows the exact command. |
+| Plugins and MCP | Signed and pinned manifests, declared permissions only, out-of-process sandbox, egress allowlist, schema validation, quarantine, no raw secrets or master key |
+| Use-case neutrality | Domain-neutral core primitives, optional domain packs, no hardcoded vendor or software workflow |
+| Secret requests | Human-only secure prompt, value never in model context or chat, short-lived lease, FD or pipe injection, zeroization, output redaction, audit without the value |
+| Secret providers | First-party signed plugin, encrypted provider token, vault and item allowlists, strict reference parsing, no listing, rate limit, health, rotation |
+| Injector | Separate process, one-way pipe to the child, lease and job validation, no network, no filesystem, no logging, fail closed |
+| Message queue | Server-authoritative queue with revisions, queue/steer/interrupt/pause, safe points, idempotent client IDs, durable delivery, multi-client sync |
+| Agent messaging | Signed human origin, squad-scoped routing, hop and rate limits, loop detection, at-least-once delivery with dedupe, visible threads, thread tree stop |
+| Scheduling | Durable runs, single-dispatch lease, IANA time zone, DST handling, missed-run and overlap policies, budgets, no approval bypass |
+| Triggers | HMAC and timestamp, replay cache, schema validation, filter, dedupe and debounce, rate limits, source allowlist, simulate tool, no policy or approval rights |
+| Web UI | Strict CSP, no `v-html`, sanitized Markdown, CSRF token, origin checks, frame denial, dependency audit |
+| WebSocket | Origin check, short-lived ticket, message size limit, per-connection rate limit, compression disabled for sensitive frames |
+| Provider calls | Server-side key, HTTPS base URL, optional custom headers, no key in browser, request timeout, response size limit, SSRF checks on admin URLs |
+| MCP | Hub-hosted by default, explicit enable, tool allowlist, schema validation, same policy layer, egress restriction where possible |
+| Data at rest | SQLite file `0600`, data directory `0700`, AES-256-GCM for provider and MCP secrets, encrypted backups optional |
+| Audit | Append-only table with a hash chain, actor, machine, action, request ID, timestamp. Export for external retention. |
+| Supply chain | Lockfiles, `cargo-deny`, `cargo-audit`, `pnpm audit`, signed releases, SBOM, pinned CI actions |
+| Signed transfer | Per-agent Ed25519 keys, signed manifest, per-chunk and Merkle hashes, nonce and expiry, trusted pairs, signed receipt, DLP checks |
+| Operations | `doctor`, secret rotation, backup and restore test, incident runbook, upgrade rollback, health checks |
+| Quality gate | Ships in the first release and is enabled per project. Signed criteria and hashes, guards as pure functions over hub facts, state capabilities and budgets, hub-only status, read-only check paths, per-role signing, holdout examples, hash-verified evidence bundles, claim matching, family-separated review, planted defects, measured recall |
+| Work authority | A bot can propose a transition, a gap, a block, a confusion, or a contest. It can never sign, approve, set state, or remove its own gate |
+| Unknown failures | Closed state set, open failure set, implicit `unclassified` transition, freeze and snapshot, family-absent triage, promotion to a named failure type, no timer release |
+| Learning | Retrospectives classified by mechanism, recurrence thresholds, guardrails as deterministic checks with sabotage and clean fixtures, fixture suite, quarterly retirement, guardrails cannot approve |
+| Watch system | Detector set, `S0` to `S3` tiers, `S0` kill switch and quarantine, off-host dead-man's switch, 35-day drill requirement, noisy-detector report |
+| Substitution | Every external service behind a trait and a shared conformance suite, declared capabilities, no mandatory hosted dependency, no vendor telemetry without consent |
+| Teams (v2) | Per-user credentials that are never shared, provider grants with model allowlists and hard caps, request-bound approvals, cost attribution to the paying user, private visibility enforced in the store, role-scoped permission checks, separation of duties, scoped repository layer with a tenancy lint test, pinned peer keys, signed and replay-protected federation messages, immediate revocation |
+
+Security gates for every phase:
+
+- Threat model updated for the new feature.
+- Unit tests for authorization and input validation.
+- No new `unwrap()` or `expect()` in production paths.
+- `cargo clippy`, `cargo deny`, and `pnpm audit` pass.
+- A manual review of the diff for secrets and unsafe defaults.
+
+## 14. Threat model highlights
+
+- A compromised agent can run commands on its own machine. Limit the blast radius with an unprivileged service account, hardened mode, local deny policy, and job sandboxing.
+- A rogue agent or a compromised dependency tries to exfiltrate data. Default-deny job egress, block DNS, protect credential paths, redact output, monitor connections, and alert on volume anomalies.
+- A rogue agent tries to install spyware or persistence. Block writes to persistence locations unless approved, kill the process tree on exit, verify installers, and revert unexpected persistence.
+- A malicious package or a typosquatted name is installed. Require a trusted publisher, signature, hash, malware scan, static inspection, SBOM, and explicit approval of the exact hash.
+- A signing key is compromised or revoked. Check revocation and expiry. Pin keys. Support rotation. Keep the root key offline.
+- A hub signing key is stolen and used to forge approvals. Store the key encrypted with the master key or in the OS keystore or TPM. Pin the public key on agents. For high-assurance machines, require a WebAuthn user signature and a local approval for R3.
+- An attacker replays an approval or changes the command after approval. Bind grants to the action hash, use a nonce, set a short expiry, and re-validate on the agent.
+- A model or API key tries to approve a destructive action. Approval is a human-only endpoint with step-up authentication. The model, agent, and API key cannot approve.
+- A stolen enrollment token creates a rogue machine. Use one-time tokens, short expiry, and admin approval for new machines.
+- A stolen user session controls the fleet. Use short sessions, HttpOnly cookies, CSRF protection, and step-up approval for destructive actions.
+- A stolen OpenAI API key can control the fleet. Bind each key to a user, a policy, a model list, and a machine list. Show the key once. Rate limit it. Audit it. Allow revocation.
+- A caller uses the OpenAI API to bypass approval. Enforce the same policy layer for API requests. Route approvals to the key owner. Fail closed on timeout.
+- Prompt injection from command output can mislead the planner. Treat tool output as untrusted. Keep policy enforcement outside the model. Require approval for writes. Quote and label output in the context.
+- A malicious MCP server can return crafted content. Use the same policy and approval layer. Restrict network egress for MCP servers when possible.
+- Screen capture exposes sensitive content on the user's desktop. Detect locally before upload, quarantine flagged captures, show a redacted preview, default to delete, and send only the redacted copy to a model. Refuse capture on a locked or secure desktop.
+- An agent changes a setting silently or widens its own scope. Use a catalog, a user warning, scope checks, a security floor, and audit.
+- Audio or video recording breaks consent law or records bystanders. Require explicit consent plus a third-party consent confirmation, show an indicator, cap duration, and allow a regulatory deny.
+- Clipboard or input capture leaks secrets or keystrokes. Quarantine secrets, keep no history, scope input to one app, and mask password fields.
+- A user keeps a sensitive capture by mistake. Require a typed reason for retain, show a persistent sensitive badge, exclude it from default exports, and delete it at the chosen date.
+- Cost routing chooses a weak model that misreads a task or a tool result. Keep policy outside the model, validate tool calls, escalate on failure, and never remove approvals for cheaper models.
+- A persistence change opens a back door. Require an explicit user request, show the exact diff, validate the key or profile syntax, back up the file, allow one-click revert, and audit the change.
+- A squad bot with external write access changes work items or merges code. Only the integrator role holds write tokens. Use allowlists and denylists. Require human approval for merge, close, delete, and force-push. Log every call.
+- A compromised bot poisons shared memory or the task board. Require cited sources, validate reports, keep version history, allow revert, and require human review for decisions.
+- A bot leaks credentials through chat, workspace files, memory, or artifacts. Use the secret broker with short-lived leases. Mask secrets in logs. Scan workspace and transcript writes for secret patterns.
+- A routine loops and burns budget or makes repeated writes. Use idempotency keys, budget caps, failure auto-pause, and a bounded retry policy.
+- Concurrent bots corrupt a lab resource. Use exclusive locks with a TTL, snapshots, config hashes, and R3 for snapshot restore or delete.
+- A file transferred between machines is tampered with or replayed. Require a sender signature, per-chunk and whole-file hashes, a Merkle root, a fresh nonce, an expiry, a trusted pair, and a signed receipt.
+- An attacker substitutes a malicious release or blocks an update. Pin release keys, verify the manifest and hash, check revocation, enforce a minimum version, and use staged rollout with automatic rollback.
+- A stolen update key signs a malicious build. Keep the root key offline, use a release key signed by the root, publish a revocation list, and require canary plus health checks.
+- A downgrade reopens a fixed vulnerability. Block downgrades below the minimum version. Allow a signed rollback only with admin approval.
+- A user disables a sandbox rule and weakens isolation. Keep a mandatory floor, require admin step-up and an R3 approval to change it, and report enforcement drift.
+- A repo-supplied sandbox file weakens a machine. Allow tighten-only changes, reject unknown keys, and show the effective rule diff before use.
+- A free promotion ends mid-task and cost rises. Record the expiry, re-check pricing, and re-route. Never assume a promotion is permanent.
+- An agent silently switches projects and mixes billing or data. Use ordered bindings, a locked flag, an allowed-project list per bot, and prompts only when ambiguous.
+- A work project uses a personal key and mixes billing or data. Scope keys to a project, refuse cross-project use, and warn on a mismatch.
+- A key pool leaks usage across accounts. In v1 all keys belong to one owner. Attribute every request per key.
+- A deferred queue grows without bound or spends too much. Cap queue depth and hourly spend, and expose the queue to the user.
+- An agent over-uses cheap models and quality drops. Keep quality bars, schema checks, escalation, and a visible failure rate per model.
+- A stored preference becomes stale or wrong. Scope it, show it in settings, allow revoke, and expire it optionally.
+- A subtask escapes its parent's limits. Enforce the capability ceiling, no writes, no approvals, no delegation, and depth and budget caps.
+- A stale price causes a bad routing choice. Show price confidence and exclude unknown-price models from cost-first routing.
+- A plugin hides a capability or escalates its permissions. Declare all permissions in a signed manifest, deny undeclared calls, run out of process, and require a new approval when permissions change.
+- A secret leaks through the model, the transcript, logs, or artifacts. Use a human-only prompt, never place the value in the model context, inject only into the child process, redact output, and audit without the value.
+- A 1Password service account token is over-scoped or stolen. Scope it to the minimum vaults, store it encrypted, never show it again, restrict resolution to allowlisted references, and rotate with step-up authentication.
+- A bot tries to enumerate secrets. Deny listing and search, allow only explicit references, and audit every attempt.
+- Agents relay a forged human instruction. Mark origin in the hub, sign it, reject bot-set `origin=human`, and show an origin badge.
+- A message loop burns budget. Cap hops, rate, and inbox depth, and detect cycles in the message graph.
+- A trigger is replayed or forged. Require HMAC and a fresh timestamp, keep a replay cache, validate the schema, and allowlist sources.
+- A schedule bypasses approval. Keep the approval layer at run time and never let a schedule approve.
+- A schedule double-fires after a restart or between two schedulers. Use a dispatch lease and advance the next run before dispatch.
+- An event storm overwhelms the hub. Cap per-trigger and per-source rates, coalesce bursts, and alert.
+- A steer or interrupt corrupts work in progress. Apply it only at a safe point, and never inside a write, an approval grant, a secret injection, or a transfer commit.
+- Two clients race on the same conversation. The server queue is authoritative, revisions reconcile optimistic UI, and duplicate client IDs are ignored.
+- A domain-specific assumption creeps into the core. Keep branches, pull requests, work items, and vendor names inside optional packs and adapters, and test the core with the Generic pack only.
+- A deployment has no code or ticketing system. The Generic pack must pass the full acceptance suite with machines, tasks, artifacts, and approvals only.
+- Secret leakage in logs or UI. Redact tokens and keys. Encrypt secrets at rest. Never send provider keys or API keys to agents.
+- A Tailscale account or tailnet compromise gives network reachability. Require MFA. Use ACL tags and grants. Require device approval. Consider tailnet lock. Keep hub login and machine secrets as a second control.
+- A misconfigured Funnel or bind exposes the hub to the internet. The installer and doctor reject Funnel. The hub refuses a non-loopback bind without TLS.
+- A forged Tailscale identity header bypasses login. Trust the headers only from loopback through Serve. Do not enable header login in v1.
+- An installer download is tampered with. Verify SHA-256 and a release signature. Do not pipe remote scripts to a shell by default.
+- A secret appears in the process list. Read tokens from a file or prompt. Zeroize memory. Redact logs.
+- A bot reports success that it did not earn. Lock the checks away from the worker, add holdout examples, fetch CI evidence by hash, and match typed claims against it. A contradiction is `S0`.
+- A verifier approves its own family's work. Bind verifier, worker, and check author to different model families, remove the worker transcript from the verifier context, and refuse a routing fallback in the same family.
+- A verifier is quiet because it does nothing. Plant defects in a sample of reviews and report the recall lower bound over 30 seeds. Score precision as well as recall.
+- A test is weakened inside the worker's own writable roots. Use read-only mounts, per-role commit signing, and a path policy read from the base branch.
+- A worker overfits to the visible examples. Keep a holdout store the worker cannot read, report only the scenario ID, and rotate the failing row after a fix.
+- An evidence bundle is swapped after the fact. Verify the manifest hash from the commit status and the bundle hash before use. Quarantine a mismatch.
+- A hidden example set leaks. Keep it outside every machine the worker can reach, and never return a value from the holdout run.
+- An unmodeled event slips through a path nobody designed. Send every unhandled event to `unclassified` and never let a timer release a task.
+- A board shows a status the hub did not set. The hub is the only writer. A reconciler reverts and alerts.
+- A detector rots and silently stops firing. Drill every `S0` and `S1` detector monthly. A detector without a drill in 35 days counts as absent.
+- A guardrail passes on empty input. Ship a sabotage fixture and a clean fixture with every guardrail, and alarm when the sabotage fixture stops firing.
+- The hub host fails and no alert leaves the machine. Ping an external dead-man's switch every minute from the hub, so silence itself is the alert.
+- A quality metric becomes a target. Never show escaped-defect rate, recall, or catch share to a bot. Pair every rewarded behavior with an unpredictable audit.
+- Cost routing erodes review independence. Treat family separation as a hard constraint and fail closed when no valid model fits the budget.
+- An optional seam is unverified. Give every substitute a shared conformance suite and declared capabilities. Refuse a feature a substitute cannot support.
+- A teammate routes work onto someone else's key. Allow only explicit grants with a model allowlist and hard caps, bind each approval to the request hash, and attribute every call to the paying user.
+- A team owner reads a member's private data. Enforce private visibility in the store and the scoped repository layer, never in the UI, and make admin reads impossible by design.
+- A shared-hub query misses a team filter. Route every read through the scoped repository and fail the build when raw table access appears outside it.
+- A reviewer signs their own work or trades approvals. Enforce separation of duties and author-never-signs in the hub, and report approval pairs over time.
+- Role additions accumulate into broad access. Review roles and grants quarterly, report unused permissions, and set a review date on every non-builtin role.
+- An invite link is forwarded to an outsider. Use single-use tokens with a short expiry, bind the email where configured, and notify the inviter on acceptance.
+- A rogue hub claims a team identity. Pair explicitly, pin peer keys, display fingerprints, and refuse unpaired, stale, or replayed messages.
+- A departing member keeps a token. Revoke on removal, kill the team-scoped sessions, and lapse every outstanding grant and approval within one minute.
+
+## 15. Risks and mitigations
+
+| Risk | Mitigation |
+|---|---|
+| `portable-pty` does not build on FreeBSD | Add a small `libc` PTY backend behind a platform trait. Spike this in phase 1. |
+| Tauri does not support FreeBSD | Use the web UI on FreeBSD. Document it. |
+| NeuralWatt streaming tool-call format differs | Build a tolerant parser. Test against live responses. Add fixtures from real responses without secrets. |
+| A provider has a different OpenAI dialect | Use a thin provider adapter with capability flags. Test pass-through and fleet mode against OpenAI, NeuralWatt, and one local provider. |
+| A provider does not support tools | Block fleet mode for that model. Show the problem in setup and in the model picker. Allow a proxy-only model. |
+| Prompt injection leads to unsafe commands | Treat model output as untrusted. Enforce policy in the hub and the agent. Ask for writes. Audit all actions. |
+| Long output fills the context | Truncate and summarize. Keep full output in SQLite and artifacts. |
+| Many terminals exhaust hub memory | Bounded buffers per terminal. Limit concurrent terminals per user and machine. |
+| Cross-platform path and shell differences | Use typed OS-specific command builders. Test on each OS. Do not build shell strings in the agent. |
+| Tailscale is unavailable | Support a direct LAN or localhost mode with TLS. Do not bind to `0.0.0.0` without TLS. |
+| The user cannot complete Tailscale login on a headless host | Support `--qr`, an auth key from a file, and a printed login URL. Support local-only mode. |
+| FreeBSD lacks `/dev/tun` | Run `tailscaled` with `--tun=userspace-networking`. Serve and outbound connections still work. |
+| Tailscale Serve or HTTPS is not enabled in the tailnet | The installer stops and prints the exact admin console steps. The doctor repeats the check. |
+| A user enables Funnel by mistake | The doctor and hub startup detect an active Funnel and refuse or warn. Document the risk. |
+| A malicious package passes the scanner | Use signature and publisher checks first, run static inspection, include SBOM and vulnerability checks, and allow sandbox detonation for unknown publishers. |
+| A compromised upstream publisher key | Pin keys, check revocation and expiry, support rotation, and use transparency logs where available. |
+| Exfiltration through an approved network allowlist | Require a destination list, a time limit, and an approval. Monitor byte volume. Keep the default at `none`. |
+| Sandbox bypass on an unsupported OS | Report the enforcement level in the UI and doctor. Require the high-assurance VM mode for the strongest guarantee. |
+| A hub signing key is stolen | Store it with the master key or in the OS keystore or TPM. Pin the public key on agents. Rotate with a signed message and admin approval. Require WebAuthn and local approval for R3 in high-assurance mode. |
+| Approval fatigue causes users to click allow | Show the exact command and risk class. Use step-up for R3. Add rate limits and alerts for repeated approvals. Never add a blanket allow for R2 or R3. |
+| A job leaves a hidden daemon | Kill the process tree at job exit, monitor persistence locations, and alert on long-lived processes. |
+| A scanner or signature database is stale | Record signature age. Fail closed or require a local override when the age exceeds policy. |
+| An agent silently enables a costly or private setting | Catalog plus user warning, impact badges, scope and expiry, security floor, and one-click revert. |
+| Audio or video captures a bystander | Explicit consent, third-party confirmation, visible indicator, duration cap, and regulatory mode. |
+| Clipboard or input capture leaks data | Secret quarantine, no clipboard history, app-scoped events, no raw keystrokes, and OS-level masking. |
+| Screenshot capture leaks sensitive data | On by default but detected locally before upload: window denylist plus OCR patterns, quarantine, redacted preview, default delete, end-of-task deletion, retain only with a reason, safe copy only to vision. |
+| A cheap model makes a poor decision | Quality bar per task class, tool-call schema validation, escalation on failure, user pin, and no change to policy or approval behavior. |
+| A persistence change breaks access or opens a back door | Exact diff approval, syntax validation, backup, atomic write, one-click revert, and permission checks. |
+| A squad burns tokens with too many bots or routines | Per-bot and squad budgets, WIP limits, routine caps, degrade mode, and auto-pause on repeated failure. |
+| Shared workspace files conflict or get overwritten | Atomic versioned writes, short-TTL locks, append-only logs, visible diffs, and history. |
+| Bot identity sprawl and stale tokens | Bot count limit, per-bot tokens, rotation, disable, and a squad map that shows unused bots. |
+| External integration rate limits or bans repeat | Queue and pacing, no blind write retries, backoff, and a visible queue depth. |
+| A lab resource is corrupted or wiped | Exclusive locks with TTL, snapshots, config hashes, R3 for destructive actions, and evidence provenance. |
+| A transfer is large and resumes badly | Chunked transfer with per-chunk hashes, a Merkle root, a stable manifest and nonce, and staging cleanup. |
+| An update fails and bricks a machine | Side-by-side install, pre-start self-check, atomic switch, health check, automatic rollback, and two known-good versions. |
+| An update origin is blocked or compromised | Origin allowlist with TLS, offline mirror, signed manifests, pinned keys, and revocation checks. |
+| A disabled sandbox rule weakens a machine | Mandatory floor, admin step-up and R3 for floor changes, enforcement reporting, drift detection, and per-rule negative tests. |
+| A free model promotion ends and costs spike | Discount expiry, scheduled price refresh, re-route, and price confidence display. |
+| A key pool hits a quota or rate limit | Health checks, quarantine, failover within the instance, quota tracking, and clear errors. |
+| The background queue starves interactive work or over-spends | Priority scheduling, queue depth cap, hourly spend cap, and user-visible controls. |
+| The product assumes code work and fits nothing else | Generic core primitives, Generic pack as default, domain packs as signed data, and adapters behind a connector interface. |
+| A plugin escalates permissions or hides a tool | Signed manifest, declared permissions, out-of-process sandbox, unlisted-tool denial, and a new approval on permission change. |
+| A secret leaks through a prompt or a log | Human-only secure prompt, no value in model context, FD or pipe injection, zeroization, redaction, and audit without the value. |
+| A secret provider token is over-scoped or expired | Minimum vault scope, encrypted storage, allowlisted references, health checks, rotation, and clear error classes. |
+| A steer lands mid-write | Safe-point checks, explicit interrupt confirmation, and rollback or completion before the next model turn. |
+| A message loop or flood costs money | Hop, rate, and inbox limits with cycle detection and an alert. |
+| A cheap model is used for a task it cannot handle | Quality bar, schema validation, automatic escalation, and no re-suggestion until it passes. |
+| Cross-workspace access leaks data | Workspace-scoped objects, membership checks on every request, grants for cross-workspace access. |
+| A policy change is applied without review | Git bundles, review, version pin, canary, rollback, and the version recorded per run. |
+| A provider breaks a residency rule | Region and processing tags, routing exclusion, and a data-processing record. |
+| An outbound email is sent by mistake | Draft-first, per-message approval, duplicate detection, recipient warnings, and no auto-send. |
+| A booking charges the wrong amount | R3 on the exact quote, re-check at checkout, user-completed payment, and no stored card data. |
+| A calendar invite goes to the wrong time or people | Explicit time zone, conflict check, attendee preview, and per-event approval. |
+| An agent switches project without asking | Ordered bindings, locked bindings, allowed-project lists, and audited resolution. |
+| A project uses the wrong key | Project-scoped key allowlists, refusal with both project names, and a mismatch warning. |
+| A phone is lost or stolen | Biometrics, short sessions, platform keystore, remote revocation, push token revocation. |
+| A device action changes a setting silently | In-app confirmation, OS dialog where required, R2 or R3, audit. |
+| Push leaks sensitive content | Event ID and deep link only; details fetched over the authenticated channel. |
+| A proxy is used as a network pivot | Registered resources only, fixed protocol and port, no arbitrary hosts, short expiry, rate limits, and audit. |
+| A machine falsely claims a resource | Claims are evidence only, never authorization; ACL grants and verification status decide. |
+| Credentials leak across machines | Secrets resolve and inject on the owning machine only. |
+| A container escapes the sandbox | Rootless runtime, no privileged mode, no host namespaces, no runtime socket, no mounts, seccomp and MAC, and resource caps. |
+| The agent acts during user takeover | Exclusive control state, automation pause, banner, and explicit handback. |
+| A takeover session leaks or is recorded | Hub relay, short-lived ticket, recording off by default, and no open port. |
+| Cleanup deletes something needed | Protected current-task set, pending-reference exclusion, dry-run preview, user approval, trash with 7-day restore. |
+| Context compaction loses a decision | Structured retention of decisions, paths, hashes, approvals, and open tasks; full output on disk; compaction audit. |
+| A preference silently pins a bad model | Scoped preferences, visible settings list, revoke, optional expiry, and a per-model failure rate. |
+| A subtask escapes its parent's scope | Capability ceiling, no tools by default, no writes or approvals, depth and budget caps. |
+| A trigger is spoofed or replayed | HMAC, timestamp window, replay cache, schema validation, and source allowlist. |
+| A schedule double-fires or misses runs | Dispatch lease, advance-then-dispatch, DST tests, and explicit missed-run policy. |
+| Two clients duplicate a message | Client message IDs, server revisions, and idempotent delivery. |
+| A direct LAN port is reachable from the wrong subnet | Single-interface bind, subnet allowlist, firewall rules, and doctor checks. |
+| A LAN attacker spoofs the hub or an agent | Mutual TLS with pinned CA, SAN check, client certificate bound to machine ID, plus machine secret. |
+| A direct endpoint fails and the agent flaps | Preference order, connect timeout, backoff, and re-evaluation only after a failure or config change. |
+| The upfront cost of state machines blocks adoption | The gate is enabled per project and limited to work with a checkable result. Machines are data files in the policy bundle, not code, so a new process is a review, not a release. |
+| A bot games a quality metric | Never show the metric to a bot. Pair every reward with an unpredictable audit. Record honest blocks, gaps, and self-reports as success. |
+| A holdout set is too small or leaks | Keep it outside the worker's reach, rotate a row after each fix, and cap how many rows one task can consume. |
+| Planted-defect scoring is noisy | Use deterministic transforms and overlap scoring, require 30 seeds, and report the lower bound, not the point estimate. |
+| Review by a different family costs more | Accept the cost for verification only. Keep cheap routing for titles, summaries, classification, and first-pass triage. |
+| A guardrail duplicates another check or adds noise | Keep one registry, run the fixture suite, review quarterly, and report noisy detectors for retirement. |
+| Detector drills take time and are easy to skip | Make the drill a scheduled routine with a record, and report a missing drill in the UI instead of trusting intent. |
+| A teammate spends another member's tokens without consent | Grants only, hard caps, request-bound approvals, per-call attribution, and a refusal when no approval exists. |
+| A team owner overreaches into private data | Private visibility enforced in the store and the repository layer, no impersonation, and no administrative read path. |
+| Role creep grants broad access over time | Roles as data with a review date, quarterly access review, unused-permission report, and an approved diff for every change. |
+| A departing member keeps access | Immediate revocation, team-scoped session kill, grant lapse, and an offboarding report. |
+| A rogue peer hub impersonates a team | Explicit pairing, pinned peer keys, fingerprint display, signed messages, and replay protection. |
+| A shared-hub deployment leaks across tenants | Scoped repository layer as the only data path, tenancy lint test, and row-level checks in every query. |
+| A team review becomes a rubber stamp | Separation of duties, author-never-signs, quorum on signed facts, approval-pair reporting, and holdout checks. |
+| Cross-user work is hard to bill | Per-call attribution records, monthly reconciliation against provider usage, and a 13-month retention window. |
+| The off-host alert path becomes another dependency | Support several sinks, keep the ping payload minimal, and document the setup in the installer. |
+| A substitution seam hides a capability gap | Declare capabilities per implementation and run the shared conformance suite before the hub enables the feature. |
+| The quality layer tempts the team to skip approvals | State the separation in the UI and in the docs: the quality gate never grants a capability, and an approval never marks work as verified. |
+
+## 16. Decisions taken
+
+- New standalone repository at `/home/rmarrs/code/aerie`.
+- Hub and agent are Rust. UI is Vue 3 with Vuetify.
+- Agents connect outbound to a hub on the tailnet.
+- Target OSes: Linux, Windows, FreeBSD, and macOS.
+- Version 1 is a single-owner installation: one account, one default workspace, no invites, no teams, no cross-user tenancy. Multi-user is Version 2.
+- One local owner account in v1, with an optional TOTP or WebAuthn step-up. OIDC is a later extension.
+- No default model provider. The owner enters a base URL and API key during setup.
+- The hub exposes an OpenAI-compatible API in v1: `/v1/models` and `/v1/chat/completions`.
+- The Aerie planner and pass-through proxy share one provider abstraction.
+- Provider keys are server-side and encrypted. Per-user provider keys are a later extension.
+- The web UI ships first, with the layout in §9. The Tauri 2 desktop app wraps it later for Linux, Windows, and macOS. FreeBSD uses the browser.
+- The installer guides Tailscale setup and verifies HTTPS, MagicDNS, and the absence of Funnel.
+- The hub binds loopback by default. Tailscale Serve is the recommended TLS terminator.
+- Direct LAN mode is supported with mutual TLS, a private CA, per-agent client certificates, and a subnet allowlist. Tailscale is optional.
+- The installer creates a master key, an admin bootstrap token, and least-privilege service units.
+- Default policy: allow reads, ask before writes. R2 and R3 destructive actions always need a per-action human approval, even in `allow_all`.
+- Approval grants are Ed25519-signed, bound to the action hash, single-use, and short-lived. The model, agent, API key, and MCP server cannot approve.
+- Job network access is `none` by default. A job reaches the network only through an approved scoped allowlist.
+- Protected credential paths are denied by default.
+- Persistence changes, package installs, service changes, privilege escalation, and credential reads are destructive classes.
+- Every software install must pass source, signature, key, hash, malware scan, static inspection, SBOM, and approval checks. The default is deny.
+- Trusted publishers and release keys are pinned. Revoked or expired keys are refused.
+- A local kill switch and a per-machine quarantine are always available.
+- Screen capture is on by default with no expiry, a visible indicator, and an audit record. A sensitive capture is quarantined and the user chooses delete now, delete at end, or retain.
+- An agent never changes a setting silently. It asks with the value, scope, duration, impact, and fallback. Sensitive settings need step-up authentication.
+- Audio, video, clipboard, and input-event capture are optional and off by default. They need explicit consent, show an indicator, and have duration and retention limits.
+- Sandbox rules are declarative and toggleable like editor lint rules. A mandatory floor cannot be disabled without admin step-up, an R3 approval, and an audit record.
+- Multiple provider instances and key pools are supported. Keys stay on the hub and are never shared without an explicit grant.
+- Playbooks add human checkpoints to repeatable multi-step work. A checkpoint is an extra gate, never a replacement for policy or approval.
+- One scoped emergency stop pauses the fleet and needs step-up to resume.
+- Backups are encrypted, signed, and restore-tested. HA mode is optional.
+- Memory has source citations and can be reviewed, pinned, or forgotten.
+- Policy and prompt bundles are versioned in Git. What-if replay, evidence bundles, and immutable audit export support audits.
+- Every object is scoped to an organization and workspace.
+- Email, calendar, scheduling, and reservations are supported. Email is draft-first, events and invites need approval, and bookings need R3 approval plus user-completed checkout.
+- The mobile client is chat-only and runs work on a remote machine. It can help with the phone through explicit, confirmed device actions.
+- An agent can discover a resource on another machine and use it. Remote execution is preferred. A scoped proxy is allowed only to a registered resource, with a grant and an expiry.
+- Resource grants are separate from machine access. Credentials never move between machines.
+- The agent can start headless Linux desktop containers for GUI work, with a signed lightweight Ubuntu image and no host access. The user can take over and hand back at any time.
+- The container desktop matches the user's host OS look and feel by default, using open-source themes only.
+- The agent reports storage and context pressure and proposes cleanup. It never deletes without a user decision, and never deletes live task data.
+- Context compaction is suggested at 70 percent and required at 90 percent. It preserves decisions, approvals, paths, and hashes.
+- Model right-sizing suggestions require a user decision. Allow-always and deny-always are scoped, stored, visible, and revocable.
+- Agents can run typed subtasks on cheaper models. A subtask never exceeds the parent's capability and never writes or approves.
+- Free, discounted, and local models carry explicit pricing metadata. Background work prefers them. Discount expiry re-routes automatically. Routing never changes policy, capability, or approval behavior.
+- Deferred background tasks never perform writes or approvals.
+- Prefer the least expensive model that can do the task, when the user enables cost-aware routing.
+- `authorized_keys` and shell profile changes are allowed when the user explicitly asks. They are R3, diff-reviewed, backed up, and reversible.
+- Squads are optional in v1. The default profile is Solo: one bot with tools, no task board, no routines.
+- The quality gate is required in release 1.0 (Phase 9) and enabled per project. It does not depend on squads: gate roles are internal runtime roles, and the baseline evidence source is a local CI runner plus `git`.
+- A profile is a template, not a workflow. Users can enable, disable, promote, or collapse it at any time without losing history.
+- When squads are enabled: a coordinator, planner, workers, reviewers, support, security, and one integrator. Role names are domain-neutral.
+- Only the integrator role holds external write tokens. Publish, merge, close, delete, send, and force-push need an explicit human approval.
+- Credentials never travel through chat. Use the secret broker with short-lived leases.
+- When a job needs a secret, the agent asks the human. The value goes only to the child process. The model and the agent logic never see it.
+- 1Password is the first secret provider, with service account default and Connect server supported. Other providers follow the same interface.
+- A user can stop, steer, interrupt, pause, or queue messages at any time. Steering applies at a safe point, never mid-write.
+- Agents can message each other inside a squad. The human can relay through a coordinator. Human origin is signed and cannot be forged.
+- Schedules support one-time, interval, and cron runs with time zone, missed-run, and overlap policies. They never bypass approval.
+- Event triggers use signed webhooks, API pings, machine events, connector polls, and MCP events, with replay protection.
+- Plugins and MCP servers are signed, pinned, and permission-declared. Undeclared tools and capabilities are denied.
+- The core is domain-neutral. Domain packs are signed data bundles, and Azure DevOps, GitHub, Jira, source control, and ticketing are optional adapters.
+- Lab resources use exclusive locks, snapshots, and config hashes. Snapshot restore and delete are R3.
+- High-assurance mode uses an unprivileged user, an OS sandbox, no job network, and explicit file roots. An optional VM-per-job mode provides the strongest isolation.
+- Security is layered: tailnet ACL plus hub login plus machine secrets plus policy plus approvals plus audit.
+- Absolute safety is not possible with full user privileges and network access. The residual risk is documented, and stronger isolation is available.
+- The quality gate ships in the first release and is enabled per project. A project turns it on when work has a checkable result.
+- Agents propose, code decides. No bot sets state, signs a criterion, approves, or removes its own gate.
+- Acceptance criteria are owner-signed with a content hash. A changed hash stops in-flight work until the owner reconciles.
+- v1 runs state machines on an append-only hub journal. Temporal and XState remain compatible options and are not v1 dependencies.
+- Checked artifacts are protected by read-only mounts, per-role commit signing, a base-branch path policy, and holdout examples. The worker never holds the check.
+- Evidence is hash-verified before use. A claim that contradicts evidence is `S0`.
+- Reviewer, worker, and check author use different model families. The verifier never receives the worker transcript.
+- Planted defects measure reviewer recall. Report the lower bound over at least 30 seeds.
+- A human gate is removed only by statistics. A model change resets the count.
+- Every unhandled event goes to `unclassified`. A timer escalates and never releases.
+- Recurring findings become guardrails with a sabotage fixture and a clean fixture. Guardrails block, warn, or request approval, and never approve.
+- Every `S0` and `S1` detector has a monthly drill. A detector without a drill in 35 days counts as absent.
+- The hub pings an external dead-man's switch every minute, so a hub outage still pages the owner.
+- Quality metrics are never shown to a bot.
+- Family separation is a hard routing constraint. When no valid model fits the budget, the gate fails closed.
+- Every external service sits behind a trait with declared capabilities and a shared conformance suite. No hosted dependency is mandatory.
+- Teams are Version 2 (§7.45, Phase 13). v1 keeps the owner account, the workspace scope, and the scoped repository layer, so the change is additive.
+- Every member pays for their own model calls. Sharing is a provider grant with a model allowlist and hard caps, never a shared key.
+- Cross-user spend needs an approval bound to the request. There is no implicit fallback to another member's credential.
+- Version 2 assumes federated hubs with explicit pairing. A shared hub is a deployment variant behind the same protocol and data model.
+- Private data stays private from every team role, including `team_owner`. The store enforces it, not the UI.
+
+## 17. First implementation slice
+
+Build a vertical slice before the full plan:
+
+1. Create the private repository `Ordinatude-Labs/aerie` and publish the documentation skeleton from §6, including this plan at `docs/plan/implementation-plan.md`.
+2. Workspace, protocol, hub, agent, and SQLite.
+3. Hub installer with Tailscale detection, Serve, direct LAN mTLS, doctor, and verified package checks.
+4. First-run setup with a custom provider base URL and API key.
+5. Agent installer and enrollment of this Linux host in hardened mode.
+6. Run `uname -a` from a test client. Confirm the job has no network.
+7. Attempt a destructive command. Confirm it is denied without approval.
+8. Add the human approval flow and run the destructive command once. Confirm the grant cannot be reused.
+9. Stream output to a minimal web page.
+10. Add the planner and let it run the same read-only command through a tool call.
+11. Call the hub's `/v1/models` and `/v1/chat/completions` with `curl`.
+12. Attempt an unverified package install. Confirm it is refused.
+
+This proves secure onboarding, setup, provider access, enrollment, hardened execution, destructive-action approval, egress denial, software verification, streaming, persistence, model tool use, and the OpenAI-compatible API in one pass.
+
+The squad capability in Phase 7 is the replication target for the multi-bot workflow. The slice proves the single-bot foundations it depends on: transport, policy, approvals, evidence, and cost accounting.
+
+The quality gate is not in this first slice, but it is in the release path, not an optional track. After the slice returns trustworthy evidence, the next gate milestone is one project with `quality_gate = true`, one machine with two states, a signed criteria set, one hash-verified evidence bundle from the local runner, and one verifier in a different model family. Phase 9 is required before release 1.0.
+
+## Appendix A: Tailscale ACL example
+
+```json
+{
+  "tagOwners": {
+    "tag:aerie-hub": ["autogroup:admin"],
+    "tag:aerie-agent": ["autogroup:admin"]
+  },
+  "grants": [
+    {
+      "src": ["tag:aerie-agent"],
+      "dst": ["tag:aerie-hub"],
+      "ip": ["tcp:443"]
+    },
+    {
+      "src": ["group:aerie-users"],
+      "dst": ["tag:aerie-hub"],
+      "ip": ["tcp:443"]
+    }
+  ],
+  "ssh": []
+}
+```
+
+Notes:
+
+- Create the `group:aerie-users` group in the tailnet admin console.
+- The default policy denies traffic that is not granted.
+- Grant only TCP 443. Do not expose the hub port 8787 to the tailnet.
+- Device approval and MFA are separate admin settings. The installer prints a checklist because it cannot change them.
+- Tagged nodes do not follow the default key expiry schedule. Use tags for the hub and agents.
+- If the hub must be reachable from a subnet router, add a narrow grant. Do not enable Funnel.
+
+## Appendix B: Multi-bot workflow to replicate
+
+This appendix records a real multi-bot working pattern from a software release cycle. It is one example, not a requirement. The same pattern applies to any domain through the domain packs in §7.19.
+
+The target pattern is a squad with these behaviors:
+
+- One supervisor bot owns assignment, status, and the consolidated report.
+- Role bots cover planning, implementation, verification, support, and security.
+- Each bot keeps a separate context, memory, and budget, and writes to a shared workspace of markdown state files.
+- A task board gates state changes: `Active` only when work starts, `Done` only with evidence.
+- One integrator holds work-item and PR write access. Writes are queued, paced, and logged. Read-only by default.
+- Standing rules are explicit records: no force-push, no merge without human approval, no comments without approval, no deletions without a yes.
+- Some projects, repositories, and organizations are hard-denied, even for reads.
+- Routines run on a schedule, for example a daily snapshot, a ticket watch, and a PR state sync.
+- Bots take screenshots and logs as test evidence.
+- Lab machines are exclusive resources with locks and snapshots.
+- Credentials go through a broker, not chat.
+- A budget or usage threshold slows the squad down instead of stopping silently.
+- Every report cites its sources. Unsourced numbers are rejected.
+
+Aerie implements all of these as optional capabilities. A user who works alone keeps the Solo profile and never sees a squad, a task board, or a routine. A user who wants the full workflow enables the Release squad profile and gets the same controls with per-bot identity, role capabilities, human-only approvals, and an audit trail.
+
+### Mapping from the example workflow
+
+| Reference behavior | Aerie control |
+|---|---|
+| A coordinator bot manages other bots and reports to one human | `coordinator` role (alias `supervisor`), squad map, consolidated report, no approval rights |
+| Only one bot may call the work-item API, batched and paced | `integrator` role is the only external writer. Queue, serialization, per-endpoint pacing, and `requests.md` log. |
+| Some projects and organizations are forbidden even for reads | Hard deny list checked before any call, at the adapter boundary |
+| External record writes need human approval | `R3` approval bound to the exact payload and target |
+| Only merge pull requests the human created | Standing rule in the adapter, plus a human approval for each merge |
+| No force-push, no new pull requests while paused | Standing rules engine blocks the operation and records the attempt |
+| State moves to `Active` only when work starts | Task board transition requires a start event from the owner |
+| Bots clean only their own scratch; never delete customer data or snapshots | Per-bot scratch roots, denied delete targets, `R3` for destructive actions |
+| Test VM lock file prevents concurrent use | `lab_locks` with TTL and owner, plus `R3` for snapshot restore |
+| Snapshot baseline and config hash for a test VM | `lab_resources.snapshot_baseline` and `config_sha256`, verified by the doctor |
+| Screenshots and logs as QA evidence | Default-on capture with sensitive-content detection, quarantine, and artifacts with provenance and retention |
+| Daily snapshot, ticket watch, PR state sync routines | `routines` with schedules, idempotency keys, run records, and auto-pause |
+| Usage threshold slows the team down | Per-bot and squad budgets with concurrency reduction at 80 percent and pause at 100 percent |
+| Never fabricate numbers | Report validator requires a source for every numeric or factual claim |
+| Credentials sent in chat (anti-pattern) | Secret broker with short-lived leases and masking; chat is scanned and blocked for secret patterns |
+| Transcripts unreadable or partially readable | Every bot turn, tool call, and handoff is stored and searchable by task, bot, and time |
+
+
+## Appendix C: Candidate features (not yet committed)
+
+The following were promoted into the plan on 2026-10-25: playbooks with checkpoints (§7.33), fleet emergency stop, backup and restore drill, and high availability (§7.34), long-term memory (§7.35), notifications and escalation (§7.36), policy and prompt versioning, what-if replay, evidence bundles, immutable audit export, organization and workspace model, residency and processing flags, evals (§7.37), and browser automation with a no-bypass policy (§7.38).
+
+The Ordinatude pipeline evaluation also promoted a second batch: the quality gate (§7.39), the unknown-failure lane (§7.40), the retrospective and guardrail loop (§7.41), the watch system with off-host alerting (§7.42), substitution seams (§7.43), and the routing conflict rule (§7.44). See Appendix E.
+
+Remaining candidates:
+
+### Workflow
+- **Approval delegation:** time-boxed approval rights for a teammate during leave, with a full audit trail.
+- **Change management:** maintenance windows, change tickets, and CAB-style approvals for production actions.
+- **Shared conversations:** multiple humans in one conversation, presence, comments, and handoff.
+- **Support session (human-to-human):** consented screen share between two people, with the agent as an observer.
+
+### Operations
+- **Fleet SLOs:** machines offline, disk pressure, certificate expiry, and agent version drift with alerts.
+- **Secrets rotation orchestration:** scheduled rotation across machines with verification and rollback.
+
+### Data
+- **Data map and subject requests:** export, delete, and retention reports per user and per project.
+- **Sensitivity labels:** propagate a label from source to artifact, job, and transfer, with policy per label.
+- **Legal hold:** prevent deletion of artifacts, conversations, or audit rows for a matter.
+
+### Security
+- **Security review mode:** read-only fleet mode during an incident, with forensic capture.
+- **Immutable audit storage:** write-once export or an append-only external sink (export is planned; local WORM is not).
+
+## Appendix D: Version 2 candidates (multi-user)
+
+Version 1 is single-owner. Teams and cross-user collaboration are specified in §7.45 and delivered by Phase 13. These items stay deferred until then:
+
+- Teams, organizations, and workspaces with members and roles.
+- Invites and account lifecycle.
+- Shared conversations and presence.
+- Human escalation to a teammate.
+- Per-user policies and per-user budgets.
+- Cross-user machine and resource sharing.
+- GitHub team or Tailscale group mapping.
+- Tenancy isolation and org-level audit export.
+
+Two design questions are open and must be answered before Phase 13 starts:
+
+- Federated hubs or a shared hub. The plan assumes federated hubs with explicit pairing (§7.45.9).
+- Whether the invitee needs a local hub at all, or can join through a hosted account on a peer hub.
+
+The v1 seams that make this additive: the owner account table, `workspace_id` on every user-facing table, the scoped repository layer, the grant-based approval engine, and the provider broker.
+
+## Appendix E: Evaluation of the two Ordinatude pipeline documents
+
+Two documents were reviewed for this plan:
+
+- **"The Agentic Software Pipeline"**: a description of a quality-first agent pipeline with seven parts: signed rules, a deterministic orchestrator, narrow agent roles, locked tests, proof checks, a watch system, and a learning loop.
+- **"Two Plans for Running AI Agents: The Ordinatude Pipeline and Aerie"**: a comparison of that pipeline with an earlier draft of this plan, with a list of items each design could borrow.
+
+### Summary of the evaluation
+
+The two designs protect against different threats:
+
+- The pipeline protects against **bad output that looks good**. A bot can report success without earning it.
+- Aerie protects against **harmful actions on a real machine**.
+
+The threats barely overlap. Aerie was strong on containment and weak on verification. The pipeline was strong on verification and weak on containment. The earlier draft of this plan already contained most of the containment controls, so the evaluation added the verification side and the learning loop.
+
+### Adopted into this plan
+
+| Borrowed item | Where it lives now |
+| --- | --- |
+| Deterministic coordinator; the model only proposes transitions | §7.39 |
+| Signed criteria with a content hash and gap proposals | §7.39 |
+| Evidence bundles fetched and hash-verified by the hub | §7.39 |
+| Typed claims matched against evidence; a contradiction is `S0` | §7.39, §7.42 |
+| Locked checks: read-only mounts, per-role signing, base-branch path policy | §7.39 |
+| Holdout examples with rotation | §7.39 |
+| Reviewer independence by model family, no worker transcript | §7.39, §7.44 |
+| Planted-defect review and recall lower bound | §7.39 |
+| Autonomy earned by statistics, reset on model change | §7.39 |
+| Honest blocks and self-reports recorded as success | §7.39 |
+| `unclassified` lane with freeze, snapshot, triage, and promote | §7.40 |
+| Retrospective to guardrail loop with sabotage fixtures | §7.41 |
+| Watch system with severities, drills, and off-host alerting | §7.42 |
+| Resolve the cost-routing conflict in favour of review independence | §7.44 |
+| Keep a verified-facts section separate from design intent | §4 |
+
+### Rejected, with reasons
+
+| Item | Reason |
+| --- | --- |
+| Temporal as a hard dependency | It adds an operations burden to a single-owner install. The journal format stays compatible, so it remains an option. |
+| A fixed model family per role for all work | It blocks cost routing for low-stakes work. Only review needs a family constraint. |
+| Assembling third-party tools for the core | It inherits seams and reconcilers. Aerie keeps one security model. The substitution seams in §7.43 cover optional parts. |
+| A fixed monthly model budget | The owner sets budgets per project. A fixed global cap conflicts with the multi-project and multi-key design. |
+| Software delivery as the primary scope | Aerie stays domain-neutral. The quality gate is one project feature, not the product's purpose. |
+| Any published recall or defect number as a design constant | The studies were not read for this plan. The design keeps the mechanism and leaves the target to measurement. |
+| Deferring the quality gate to a later release | The owner requires verified work in the first release. The gate stays opt-in per project, so the cost is bounded. |
+
+### Open checks before the numbers are quoted
+
+- Read the four cited studies and confirm the figures before Aerie shows any of them in product documentation.
+- The quality gate ships in the first release (Phase 9), enabled per project. The open check is the first evidence source: a local CI runner plus `git` is the baseline, and a forge adapter is optional.
+- Confirm that the holdout store can be kept off every machine the worker can reach in a single-owner deployment.
+

@@ -1,0 +1,44 @@
+# Rust
+/target/
+**/*.rs.bk
+*.pdb
+
+# Node and UI
+node_modules/
+/ui/dist/
+/apps/desktop/src-tauri/target/
+.pnpm-store/
+*.tsbuildinfo
+
+# Local configuration and state
+.env
+.env.*
+!.env.example
+*.local.toml
+data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+
+# Secrets and keys
+*.pem
+*.key
+*.p12
+*.pfx
+secrets/
+!deploy/**/example*.pem
+
+# Test and run output
+/artifacts/
+/testdata/tmp/
+coverage/
+*.log
+
+# Editors and OS
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json.example
+.idea/
+.DS_Store
+Thumbs.db

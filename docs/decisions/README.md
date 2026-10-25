@@ -1,0 +1,26 @@
+# Architecture decision records
+
+Status: draft.
+
+Parent: [docs/README.md](../README.md).
+
+An ADR records one decision, its context, and its consequences. A decision that changes later gets a new ADR that supersedes the old one. The old ADR stays in the repository.
+
+| ADR | Title | Status |
+|---|---|---|
+| [0001](0001-single-owner-deployment.md) | Single-owner deployment for version 1 | draft |
+| [0002](0002-outbound-websocket-transport.md) | Outbound WebSocket transport | draft |
+| [0003](0003-project-scoped-provider-keys.md) | Project-scoped provider keys and ordered binding | draft |
+| [0004](0004-per-action-approval-grants.md) | Per-action approval grants | draft |
+| [0005](0005-federated-teams-v2.md) | Federated teams for version 2 | draft, Version 2 |
+
+## Format
+
+Each record has these sections: title, status, parent, context, decision, consequences, alternatives considered, and references.
+
+## Adding a record
+
+1. Copy the nearest record.
+2. Use the next free number.
+3. Set `Status: draft`.
+4. Link the record from this table and from the affected documents.

@@ -1,0 +1,41 @@
+# Aerie
+
+Aerie runs agent work on your own machines and coordinates them from one place.
+
+- One owner, many machines. Version 1 is a single-owner install.
+- Agents connect outbound to a hub. No machine needs an inbound port.
+- Any OpenAI-compatible provider. You enter the base URL and the API key at setup. There is no default vendor.
+- The hub also exposes an OpenAI-compatible API, so other tools can use the fleet as a provider.
+- Destructive actions need a per-action human approval. The model cannot approve its own work.
+
+Aerie is pre-release. There is no code yet. The design is complete and the phases are planned.
+
+## Status
+
+| Area | State |
+|---|---|
+| Design | Complete, `Status: draft` |
+| Code | Not started; Phase 0 is the first slice |
+| Release 1.0 | Phases 0 to 12; Phases 7 and 11 are optional tracks |
+| Teams | Version 2 (Phase 13), design only |
+
+## Read the plan
+
+- [docs/README.md](docs/README.md): documentation index and reading order.
+- [docs/plan/implementation-plan.md](docs/plan/implementation-plan.md): the full design.
+- [docs/plan/phases.md](docs/plan/phases.md): phase order and dependencies.
+
+## Intended stack
+
+- Hub and agent: Rust, one Cargo workspace, shared protocol and policy crates.
+- UI: Vue 3, Vuetify, xterm.js. Web first, wrapped with Tauri 2 for desktop.
+- Storage: SQLite with a migration system and an audit hash chain.
+- Transport: outbound WebSocket Secure over Tailscale or direct LAN mutual TLS.
+
+## Security
+
+Read [SECURITY.md](SECURITY.md) before you report a problem. Do not open a public issue for a vulnerability.
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE).

@@ -1,0 +1,124 @@
+# Aerie documentation
+
+Status: draft.
+
+This folder is the design source of record. A code change that alters behaviour updates the matching document in the same pull request.
+
+## Reading order
+
+1. [Plan](plan/implementation-plan.md): the full design. Start here.
+2. [Phase plan](plan/phases.md): the phase gates and the dependency order.
+3. [Architecture overview](architecture/overview.md): components, trust boundaries, and data flow.
+4. Security: [threat model](security/threat-model.md), [capabilities](security/capabilities.md), [approvals](security/approvals.md), [egress and sandbox](security/egress-and-sandbox.md).
+5. Components and features, as needed for the task.
+6. [Decisions](decisions/README.md): why the main choices were made.
+
+## Status values
+
+- `draft`: written, not yet reviewed at a phase gate.
+- `accepted`: reviewed and agreed; implementation may start.
+- `implemented`: the code exists and the document matches it.
+
+## Plan
+
+| Document | Purpose |
+|---|---|
+| [implementation-plan.md](plan/implementation-plan.md) | Full design: problem, architecture, components, data model, UI, phases, security, threats, risks, decisions, appendices. |
+| [phases.md](plan/phases.md) | Phase list with goal and dependencies. |
+
+## Architecture
+
+| Document | Purpose |
+|---|---|
+| [overview.md](architecture/overview.md) | Hub, agents, trust boundaries, data flow. |
+| [protocol.md](architecture/protocol.md) | Wire protocol, versions, message families. |
+| [data-model.md](architecture/data-model.md) | Tables, ownership, retention. |
+| [ui.md](architecture/ui.md) | Layout, interaction, visual language, stack. |
+
+## Security
+
+| Document | Purpose |
+|---|---|
+| [threat-model.md](security/threat-model.md) | Assets, adversaries, mitigations. |
+| [capabilities.md](security/capabilities.md) | Capability classes and risk classes R0 to R3. |
+| [approvals.md](security/approvals.md) | Signed, single-use, action-bound grants. |
+| [supply-chain.md](security/supply-chain.md) | Install verification, signatures, SBOM, updates. |
+| [screenshot-and-media.md](security/screenshot-and-media.md) | Capture, sensitive-data handling, consent. |
+| [egress-and-sandbox.md](security/egress-and-sandbox.md) | Egress policy, sandbox floors, backends. |
+
+## Components
+
+| Document | Purpose |
+|---|---|
+| [hub.md](components/hub.md) | Control plane. |
+| [agent.md](components/agent.md) | Machine daemon. |
+| [providers-and-projects.md](components/providers-and-projects.md) | Providers, keys, projects, fit detection. |
+| [orchestrator.md](components/orchestrator.md) | Planner loop, tools, queue, steering. |
+| [policy.md](components/policy.md) | Command classification and decision resolution. |
+| [plugins-and-mcp.md](components/plugins-and-mcp.md) | Domain packs, plugins, MCP. |
+| [secrets.md](components/secrets.md) | Secret requests and injection. |
+| [quality-gate.md](components/quality-gate.md) | Criteria, guards, evidence, reviewers. |
+
+## Quality
+
+| Document | Purpose |
+|---|---|
+| [acceptance-criteria.md](quality/acceptance-criteria.md) | Criterion format, signing, hashing, gaps. |
+| [state-machines.md](quality/state-machines.md) | Machine format, guards, budgets, journal. |
+| [evidence-bundles.md](quality/evidence-bundles.md) | Bundle schema, hashes, claim matching. |
+| [reviewer-independence.md](quality/reviewer-independence.md) | Family separation, holdouts, planted defects. |
+| [autonomy-ladder.md](quality/autonomy-ladder.md) | Thresholds to remove a review gate, and reset rules. |
+| [unknown-failures.md](quality/unknown-failures.md) | Freeze, snapshot, triage, promote. |
+| [guardrails.md](quality/guardrails.md) | Registry, fixtures, retirement. |
+| [watch-system.md](quality/watch-system.md) | Detectors, severities, alerts, drills. |
+
+## Features
+
+| Document | Purpose |
+|---|---|
+| [scheduling-and-triggers.md](features/scheduling-and-triggers.md) | Schedules and event triggers. |
+| [agent-messaging.md](features/agent-messaging.md) | Agent-to-agent messages and human relay. |
+| [squads.md](features/squads.md) | Role bots in a shared workspace. |
+| [signed-transfers.md](features/signed-transfers.md) | Signed file transfer between machines. |
+| [updates.md](features/updates.md) | Signed releases, canary, rollback. |
+| [desktop-containers.md](features/desktop-containers.md) | Headless Linux desktop and user takeover. |
+| [resource-broker.md](features/resource-broker.md) | Cross-machine resource discovery and grants. |
+| [mobile.md](features/mobile.md) | Android and iOS chat client. |
+| [assistant-actions.md](features/assistant-actions.md) | Email, calendar, scheduling, reservations. |
+| [memory.md](features/memory.md) | Long-term memory with citations. |
+| [notifications.md](features/notifications.md) | Escalation and human handoff. |
+| [governance.md](features/governance.md) | Versioned policy, replay, audit export. |
+| [workspace-hygiene.md](features/workspace-hygiene.md) | Disk and context pressure, cleanup, compaction. |
+| [teams-v2.md](features/teams-v2.md) | Teams, roles, grants, requests, federation. |
+
+## Operations
+
+| Document | Purpose |
+|---|---|
+| [install.md](operations/install.md) | Guided hub and agent setup. |
+| [tailscale.md](operations/tailscale.md) | Tailscale setup and verification. |
+| [direct-lan.md](operations/direct-lan.md) | Direct LAN mode with mutual TLS. |
+| [doctor.md](operations/doctor.md) | Pre-flight and post-change checks. |
+| [backup-and-restore.md](operations/backup-and-restore.md) | Encrypted, signed, restore-tested backups. |
+| [upgrade-and-rollback.md](operations/upgrade-and-rollback.md) | Upgrade and rollback. |
+
+## Decisions
+
+| Document | Purpose |
+|---|---|
+| [decisions/README.md](decisions/README.md) | ADR index and format. |
+
+## Appendix
+
+| Document | Purpose |
+|---|---|
+| [tailscale-acl.md](appendix/tailscale-acl.md) | Example ACL for a single-owner tailnet. |
+| [workflow-mapping.md](appendix/workflow-mapping.md) | Reference workflow mapped to Aerie parts. |
+| [backlog.md](appendix/backlog.md) | Candidates that are not yet committed. |
+| [v2-multi-user.md](appendix/v2-multi-user.md) | Deferred multi-user items. |
+
+## Conventions
+
+- Every document starts with `Status:`.
+- Diagrams use Mermaid, so they render on the repository page.
+- A document holds no secret, no real token, no private hostname, and no personal email address. Examples use placeholders.
