@@ -42,6 +42,14 @@ else
   echo "cargo-audit is not installed; skipping. Install with: cargo install cargo-audit --locked"
 fi
 
+echo "== keystore =="
+# The kernel keyring needs no system library, so this runs on any Linux host.
+if [ "$(uname -s)" = "Linux" ]; then
+  cargo test -p aerie-store --features keystore keystore:: --quiet
+else
+  echo "skipping the keystore tests outside Linux"
+fi
+
 echo "== ui =="
 if command -v pnpm >/dev/null 2>&1; then
   (cd ui && pnpm install --frozen-lockfile && pnpm lint && pnpm test && pnpm build)

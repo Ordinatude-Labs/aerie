@@ -110,7 +110,11 @@ impl KeyMethod {
     pub fn availability(&self) -> Availability {
         match self {
             Self::File { path } => Availability::Ready {
-                detail: format!("{} ({} bytes)", path.display(), path.metadata().map(|m| m.len()).unwrap_or(0)),
+                detail: format!(
+                    "{} ({} bytes)",
+                    path.display(),
+                    path.metadata().map(|m| m.len()).unwrap_or(0)
+                ),
             },
             Self::Env { var } => {
                 if std::env::var_os(var).is_some() {
@@ -120,16 +124,14 @@ impl KeyMethod {
                 } else {
                     Availability::Missing {
                         reason: format!("{var} is not set"),
-                        fix: format!("export {var} before you start the hub, or use the file method"),
+                        fix: format!(
+                            "export {var} before you start the hub, or use the file method"
+                        ),
                     }
                 }
             }
             Self::Tpm { .. } => tpm_availability(),
-            Self::Keystore { .. } => Availability::Missing {
-                reason: "this build has no secret-store backend; it needs a Secret Service or Keychain provider"
-                    .to_owned(),
-                fix: "run a keyring provider, or use the file or passkey method".to_owned(),
-            },
+            Self::Keystore { .. } => keystore_availability(),
             Self::Passkey { .. } => Availability::Ready {
                 detail: "a passkey unlock is available; it needs the browser flow".to_owned(),
             },
@@ -143,6 +145,29 @@ impl KeyMethod {
     #[must_use]
     pub const fn needs_input(&self) -> bool {
         matches!(self, Self::Passkey { .. } | Self::Recovery)
+    }
+}
+
+/// Reports the credential-store state for this build and this machine.
+fn keystore_availability() -> Availability {
+    #[cfg(feature = "keystore")]
+    {
+        match crate::keystore::probe() {
+            Ok(detail) => Availability::Ready { detail },
+            Err(error) => Availability::Missing {
+                reason: format!("the platform credential store is not usable: {error}"),
+                fix: "start a Secret Service provider on Linux, or use the file, passkey, or TPM method"
+                    .to_owned(),
+            },
+        }
+    }
+    #[cfg(not(feature = "keystore"))]
+    {
+        Availability::Missing {
+            reason: "this build has no credential-store backend; build with --features keystore"
+                .to_owned(),
+            fix: "use the file, passkey, TPM, or recovery method".to_owned(),
+        }
     }
 }
 
@@ -249,13 +274,14 @@ mod tests {
     }
 
     #[test]
-    fn keystore_reports_what_is_missing() {
+    fn the_keystore_reports_a_ready_state_or_a_reason() {
+        // The same rule as the TPM: a method either works or says why not.
         match KeyMethod::parse("keystore", &dir()).unwrap().availability() {
+            Availability::Ready { detail } => assert!(!detail.is_empty()),
             Availability::Missing { reason, fix } => {
                 assert!(!reason.is_empty());
                 assert!(!fix.is_empty());
             }
-            other => panic!("expected missing for keystore, got {other:?}"),
         }
     }
 

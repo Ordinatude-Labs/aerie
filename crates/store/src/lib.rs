@@ -19,6 +19,8 @@ pub mod auth;
 pub mod bootstrap;
 pub mod bundles;
 pub mod keys;
+#[cfg(feature = "keystore")]
+pub mod keystore;
 pub mod master_key;
 pub mod passkey;
 pub mod pool;

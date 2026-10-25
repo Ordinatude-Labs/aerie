@@ -40,6 +40,12 @@ scripts/tpm-dev.sh cargo clippy -p aerie-store --features tpm --all-targets
 The default build does not include the TPM backend. See
 [devcontainer/tpm/README.md](devcontainer/tpm/README.md).
 
+The credential-store backend needs no system library, so it runs anywhere:
+
+```bash
+cargo test -p aerie-store --features keystore
+```
+
 ## License
 
 By contributing, you agree that your contribution is licensed under Apache-2.0.

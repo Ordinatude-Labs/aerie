@@ -3554,13 +3554,14 @@ method is an error with a reason, never a silent fallback.
 | `passkey` | The WebAuthn PRF extension on a platform authenticator | A stolen data directory, a stolen laptop with an unlocked disk, a copied backup | Done |
 | `recovery` | The offline recovery string, through Argon2id | Loss of the key file | Done |
 | `tpm` | A TPM 2.0 sealed blob bound to a PCR policy | Disk theft on the same machine, and a changed boot chain | Done. Built and tested in `devcontainer/tpm` against a software TPM |
-| `keystore` | The operating system secret store | Disk theft on the same machine | Not built: needs a Secret Service or Keychain provider |
+| `keystore` | The operating system credential store | Disk theft on a powered-off machine, when the store is locked | Done. Linux kernel keyring or Secret Service, macOS Keychain, Windows Credential Manager |
 
 Rules:
 
 - The unlock method is a startup choice, not a per-request one. A hub either has the master key or refuses to serve.
 - A method that is not available stops the start with the reason and a suggested fix. The doctor prints the same text.
 - The TPM sealed blob carries a PCR policy over PCR 7, which holds the secure-boot state. An unseal on a changed boot chain fails. The object leaves `userWithAuth` clear on purpose: with it set, a plain password would open the object and the policy would not apply to `unseal`.
+- The credential-store method is built with `--features keystore`. It needs no system library: Linux uses the kernel keyring or the Secret Service, macOS uses the Keychain, and Windows uses Credential Manager. A probe proves the store works before the method is offered.
 - The TPM method is built with `--features tpm` inside `devcontainer/tpm`. The container supplies the TSS 2.0 libraries and a software TPM, so no developer host needs either.
 - Two methods may be enrolled at once. The passkey and the recovery key can both open the same master key, which is the point: one for daily use, one for a disaster.
 - An envelope records the method, the key derivation, the salt, the wrapped master key, and a verifier. The verifier gives a wrong secret a clear message instead of a generic decrypt failure.

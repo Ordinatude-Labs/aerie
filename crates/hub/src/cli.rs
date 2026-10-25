@@ -87,6 +87,18 @@ pub enum KeyAction {
         #[arg(long)]
         replace: bool,
     },
+    /// Copy the master key into this machine's credential store.
+    KeystoreStore {
+        /// The entry name. It must be unique per install on this machine.
+        #[arg(long, default_value = "master-key")]
+        entry: String,
+    },
+    /// Restore the master key from this machine's credential store.
+    KeystoreUnlock {
+        /// Replace an existing master key file.
+        #[arg(long)]
+        replace: bool,
+    },
     /// Unlock the master key with a passkey assertion.
     PasskeyUnlock {
         /// A JSON file that holds the assertion.
@@ -259,6 +271,12 @@ async fn run_key(data_dir: &std::path::Path, action: KeyAction, store: &Store) -
             }
             KeyAction::TpmEnrol { label } => tpm_enrol(data_dir, store.pool(), &label).await,
             KeyAction::TpmUnlock { replace } => tpm_unlock(data_dir, store.pool(), replace).await,
+            KeyAction::KeystoreStore { entry } => {
+                keystore_store(data_dir, store.pool(), &entry).await
+            }
+            KeyAction::KeystoreUnlock { replace } => {
+                keystore_unlock(data_dir, store.pool(), replace).await
+            }
             KeyAction::PasskeyEnrol { json } => passkey_enrol(data_dir, store.pool(), &json).await,
             KeyAction::PasskeyUnlock { json, challenge } => {
                 passkey_unlock(data_dir, store.pool(), &json, &challenge).await
@@ -322,6 +340,65 @@ async fn tpm_enrol(data_dir: &std::path::Path, pool: &sqlx::SqlitePool, label: &
     .await?;
     tracing::info!(envelope_id = id, "master key sealed to the TPM");
     Ok(())
+}
+
+#[cfg(feature = "keystore")]
+async fn keystore_store(
+    data_dir: &std::path::Path,
+    pool: &sqlx::SqlitePool,
+    entry: &str,
+) -> Result<()> {
+    let master = MasterKey::load_or_create(&data_dir.join("master.key"))?;
+    let id = aerie_store::keystore::enrol_keystore(pool, entry, master.expose()).await?;
+    append_audit(
+        pool,
+        None,
+        None,
+        "key.keystore_stored",
+        &json!({"envelope_id": id, "entry": entry}),
+    )
+    .await?;
+    tracing::info!(
+        envelope_id = id,
+        entry,
+        "master key copied to the credential store"
+    );
+    Ok(())
+}
+
+#[cfg(not(feature = "keystore"))]
+async fn keystore_store(
+    _data_dir: &std::path::Path,
+    _pool: &sqlx::SqlitePool,
+    _entry: &str,
+) -> Result<()> {
+    Err(AerieError::Config(
+        "this build has no credential-store backend; build with --features keystore".to_owned(),
+    ))
+}
+
+#[cfg(feature = "keystore")]
+async fn keystore_unlock(
+    data_dir: &std::path::Path,
+    pool: &sqlx::SqlitePool,
+    replace: bool,
+) -> Result<()> {
+    let master = aerie_store::keystore::unlock_keystore(pool).await?;
+    write_master_key(data_dir, &master, replace)?;
+    append_audit(pool, None, None, "key.keystore_unlock", &json!({})).await?;
+    tracing::info!("master key restored from the credential store");
+    Ok(())
+}
+
+#[cfg(not(feature = "keystore"))]
+async fn keystore_unlock(
+    _data_dir: &std::path::Path,
+    _pool: &sqlx::SqlitePool,
+    _replace: bool,
+) -> Result<()> {
+    Err(AerieError::Config(
+        "this build has no credential-store backend; build with --features keystore".to_owned(),
+    ))
 }
 
 #[cfg(feature = "tpm")]

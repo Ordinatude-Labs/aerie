@@ -49,7 +49,7 @@ error with a reason, never a fallback.
 | `passkey` | The WebAuthn PRF extension | Done |
 | `recovery` | The offline recovery string, Argon2id | Done |
 | `tpm` | A TPM 2.0 sealed blob, bound to PCR 7 | Done, built in `devcontainer/tpm` |
-| `keystore` | The operating system secret store | Not built: needs a Secret Service or Keychain provider |
+| `keystore` | The operating system credential store | Done, no system library needed |
 
 Select the method with `AERIE_KEY_METHOD`. The default is `file`.
 
@@ -154,6 +154,29 @@ A TPM test run is serialized on purpose: a TPM has a small number of transient
 object and session slots, and a parallel run exhausts them with
 `TPM_RC_OBJECT_MEMORY`.
 
+## Credential store unlock
+
+The master key is copied into the platform store under the service name `aerie`
+and an entry name that the operator chooses. `key status` proves the store works
+with a write and read probe before the method is offered.
+
+```bash
+aerie-hub --data-dir /var/lib/aerie key keystore-store --entry workstation
+aerie-hub --data-dir /var/lib/aerie key keystore-unlock
+```
+
+| Platform | Store | Survives a reboot | Lost on power loss |
+|---|---|---|---|
+| Linux, kernel keyring | Kernel memory, persistent user keyring | Yes | Yes |
+| Linux, Secret Service | Desktop keyring provider | Yes | No, if the disk is encrypted |
+| macOS | Keychain | Yes | No, if FileVault is on |
+| Windows | Credential Manager | Yes | No, if BitLocker is on |
+
+A weaker property than the passkey: the store is unlocked by the login session,
+so an attacker who already runs as the owner in that session can read the key.
+The passkey method is the answer to that case, and the recovery key is the
+fallback for every case.
+
 ## Recovery key
 
 - 52 Crockford base32 characters plus a 4-character checksum, in 14 groups of 4.
@@ -234,6 +257,10 @@ A rotation adds a new key version, seals new rows with it, and leaves old rows r
 - `recovery::tests::enrol_then_recover`
 - `recovery::tests::a_typo_is_caught_by_the_checksum`
 - `recovery::tests::the_envelope_does_not_hold_the_master_key_in_clear`
+- `keystore::tests::store_then_load_round_trips`
+- `keystore::tests::two_users_do_not_collide`
+- `keystore::tests::enrol_then_unlock_through_the_database`
+- `keystore::tests::the_envelope_holds_no_key_material`
 - `keys::tests::a_row_sealed_with_an_old_version_still_opens`
 - `keys::tests::a_revoked_key_is_refused`
 - `keys::tests::rotation_keeps_old_rows_readable`
@@ -245,8 +272,10 @@ A rotation adds a new key version, seals new rows with it, and leaves old rows r
 - The PCR selection is fixed to PCR 7. A user cannot choose another PCR set yet.
 - A software TPM cannot prove that the sealed object never leaves the chip. Only
   hardware can prove that.
-- The OS keystore backend needs a Secret Service or Keychain provider. The same
-  rule applies.
+- The credential-store backend is built only with `--features keystore`. A
+  default build reports the reason and refuses `AERIE_KEY_METHOD=keystore`.
+- `key status` probes the store with a write and read, so a broken provider is
+  reported before the method is used.
 - The WebAuthn browser flow is a Phase 3 item. The hub side is done and tested.
 - A passkey enrolment is not yet bound to a TPM or a platform authenticator
   policy. That is Phase 2.

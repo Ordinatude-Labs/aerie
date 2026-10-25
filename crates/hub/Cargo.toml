@@ -29,6 +29,8 @@ tracing-subscriber.workspace = true
 [features]
 # The TPM 2.0 unlock backend. Build inside devcontainer/tpm.
 tpm = ["aerie-store/tpm"]
+# The operating system credential store. No system library is needed.
+keystore = ["aerie-store/keystore"]
 
 [dev-dependencies]
 tempfile = "3"

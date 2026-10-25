@@ -67,7 +67,14 @@ Supporting rules:
 - The TPM backend was first left unbuilt, because the host had no TSS 2.0
   libraries. It is now built and tested inside `devcontainer/tpm`, which carries
   the libraries and a software TPM. The host stays clean and CI can run the same
-  image. The keystore backend stays unbuilt.
+  image.
+- The credential-store backend is now built as well, behind `--features
+  keystore`. It needs no system library, because each platform offers one:
+  the kernel keyring or the Secret Service on Linux, the Keychain on macOS, and
+  Credential Manager on Windows. A probe check proves the store works before the
+  method is offered, and the limits are written down rather than glossed over:
+  a store unlocked by the login session does not stop an attacker already
+  running in that session.
 
 ## Update: the TPM backend in a container
 
