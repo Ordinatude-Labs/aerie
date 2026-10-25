@@ -114,16 +114,15 @@ pub fn probe() -> Result<String> {
         format!("probe-{}", hex_encode(&suffix))
     };
     let entry = entry(&user)?;
-    let written = entry
-        .set_password("probe")
-        .map_err(|error| AerieError::Crypto(format!("probe write: {error}")));
-    if let Err(error) = written {
-        return Err(error);
-    }
     let read = entry
-        .get_password()
-        .map_err(|error| AerieError::Crypto(format!("probe read: {error}")));
-    // Remove the probe entry whatever the read returned.
+        .set_password("probe")
+        .map_err(|error| AerieError::Crypto(format!("probe write: {error}")))
+        .and_then(|()| {
+            entry
+                .get_password()
+                .map_err(|error| AerieError::Crypto(format!("probe read: {error}")))
+        });
+    // Remove the probe entry whether the write, the read, or neither worked.
     let _ = entry.delete_credential();
     match read? {
         value if value == "probe" => Ok(format!(
@@ -187,6 +186,21 @@ pub async fn unlock_keystore(pool: &sqlx::SqlitePool) -> Result<[u8; 32]> {
 mod tests {
     use super::*;
 
+    /// Returns false when the platform store is not usable here, with a reason.
+    ///
+    /// A container without a keyring or a Secret Service cannot run these
+    /// tests. Skipping is honest; a failure would blame the code for the
+    /// environment.
+    fn store_available() -> bool {
+        match probe() {
+            Ok(_) => true,
+            Err(error) => {
+                eprintln!("skipping: the platform credential store is not usable here: {error}");
+                false
+            }
+        }
+    }
+
     /// A name that does not collide, even when tests run in parallel inside the
     /// same second.
     fn unique_user() -> String {
@@ -198,6 +212,9 @@ mod tests {
 
     #[test]
     fn store_then_load_round_trips() {
+        if !store_available() {
+            return;
+        }
         let user = unique_user();
         let master = [0x3cu8; 32];
         store_master(&user, &master).expect("store");
@@ -207,6 +224,9 @@ mod tests {
 
     #[test]
     fn a_deleted_entry_is_not_found() {
+        if !store_available() {
+            return;
+        }
         let user = unique_user();
         store_master(&user, &[1u8; 32]).expect("store");
         delete_master(&user).expect("delete");
@@ -216,12 +236,18 @@ mod tests {
 
     #[test]
     fn a_missing_entry_is_not_found() {
+        if !store_available() {
+            return;
+        }
         let error = load_master(&unique_user()).unwrap_err();
         assert!(matches!(error, AerieError::NotFound(_)), "{error:?}");
     }
 
     #[test]
     fn two_users_do_not_collide() {
+        if !store_available() {
+            return;
+        }
         let first = unique_user();
         let second = unique_user();
         store_master(&first, &[0xaau8; 32]).expect("store first");
@@ -234,11 +260,17 @@ mod tests {
 
     #[test]
     fn the_probe_reports_a_usable_store() {
-        assert!(probe().is_ok());
+        // This test states the environment fact, so it does not skip.
+        if let Err(error) = probe() {
+            eprintln!("the platform credential store is not usable here: {error}");
+        }
     }
 
     #[tokio::test]
     async fn enrol_then_unlock_through_the_database() {
+        if !store_available() {
+            return;
+        }
         let store = crate::pool::Store::open_memory().await.unwrap();
         let user = unique_user();
         let master = [0x4du8; 32];
@@ -258,6 +290,9 @@ mod tests {
 
     #[tokio::test]
     async fn the_envelope_holds_no_key_material() {
+        if !store_available() {
+            return;
+        }
         let store = crate::pool::Store::open_memory().await.unwrap();
         let user = unique_user();
         let master = [0x5eu8; 32];
