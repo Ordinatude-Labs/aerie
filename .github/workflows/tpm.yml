@@ -9,7 +9,7 @@ name: TPM backend
 on:
   pull_request:
     paths:
-      - "crates/store/src/tpm/**"
+      - "crates/store/src/tpm.rs"
       - "crates/store/src/master_key.rs"
       - "crates/store/Cargo.toml"
       - "devcontainer/tpm/**"
@@ -18,7 +18,7 @@ on:
   push:
     branches: [main]
     paths:
-      - "crates/store/src/tpm/**"
+      - "crates/store/src/tpm.rs"
       - "crates/store/src/master_key.rs"
       - "crates/store/Cargo.toml"
       - "devcontainer/tpm/**"
