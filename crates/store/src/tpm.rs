@@ -231,21 +231,19 @@ fn decode_hex(text: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Mutex, MutexGuard, PoisonError};
-
     /// A TPM has a small number of transient object and session slots. Run one
     /// test at a time, or a parallel test run exhausts them and the TPM returns
     /// `TPM_RC_OBJECT_MEMORY`.
-    static TPM_LOCK: Mutex<()> = Mutex::new(());
-
-    fn serial() -> MutexGuard<'static, ()> {
-        TPM_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
-    }
+    ///
+    /// An async mutex lets a synchronous test hold the guard with
+    /// `blocking_lock` and an async test hold it across an `await` without
+    /// tripping `clippy::await_holding_lock`.
+    static TPM_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     // These tests need a TPM. Run them inside devcontainer/tpm.
     #[test]
     fn a_sealed_key_unseals_to_the_same_bytes() {
-        let _guard = serial();
+        let _guard = TPM_LOCK.blocking_lock();
         let master = [0x5au8; 32];
         let blob = seal(&master).expect("seal");
         assert_ne!(blob.private_hex, blob.public_hex);
@@ -254,7 +252,7 @@ mod tests {
 
     #[test]
     fn the_blob_does_not_hold_the_key_in_clear() {
-        let _guard = serial();
+        let _guard = TPM_LOCK.blocking_lock();
         let master = [0x5au8; 32];
         let blob = seal(&master).expect("seal");
         assert!(!blob.private_hex.contains(&hex_encode(&master)));
@@ -263,7 +261,7 @@ mod tests {
 
     #[test]
     fn a_tampered_public_part_is_refused() {
-        let _guard = serial();
+        let _guard = TPM_LOCK.blocking_lock();
         let master = [0x11u8; 32];
         let mut blob = seal(&master).expect("seal");
         blob.public_hex = "00".repeat(8);
@@ -272,7 +270,7 @@ mod tests {
 
     #[test]
     fn a_tampered_private_part_is_refused() {
-        let _guard = serial();
+        let _guard = TPM_LOCK.blocking_lock();
         let master = [0x22u8; 32];
         let mut blob = seal(&master).expect("seal");
         let mut bytes = decode_hex(&blob.private_hex).expect("hex");
@@ -298,7 +296,7 @@ mod tests {
 
     #[tokio::test]
     async fn enrol_then_unlock_through_the_database() {
-        let _guard = serial();
+        let _guard = TPM_LOCK.lock().await;
         let store = crate::pool::Store::open_memory().await.unwrap();
         let master = [0x7eu8; 32];
         let id = enrol_tpm(store.pool(), &master, "this machine")
@@ -334,7 +332,7 @@ mod tests {
 
     #[test]
     fn the_tpm_describes_itself() {
-        let _guard = serial();
+        let _guard = TPM_LOCK.blocking_lock();
         let summary = describe().expect("a TPM must be reachable in this container");
         assert!(summary.contains("TPM 2.0"));
     }
