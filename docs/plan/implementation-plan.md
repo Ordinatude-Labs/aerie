@@ -183,7 +183,9 @@ aerie/
   ui/                         # Vue 3 + Vuetify + xterm.js
   deploy/                     # systemd, launchd, rc.d, Windows service, Docker
   docs/                       # published design and operations documentation
-  scripts/                    # dev bootstrap, cross-build, e2e
+  devcontainer/
+    tpm/                      # TSS 2.0 libraries and a software TPM for the TPM backend
+  scripts/                    # dev bootstrap, cross-build, e2e, check, fuzz, PKI, tpm-dev
   .github/workflows/          # CI build and test matrix
 ```
 
@@ -357,7 +359,8 @@ Core message families:
 - Storage:
   - SQLite in WAL mode with `sqlx` migrations.
   - Store artifacts on disk with SHA-256 names. Keep metadata in SQLite.
-  - Encrypt secret values at rest with AES-256-GCM. Load the master key from the environment or a `0600` file.
+  - Encrypt secret values with AES-256-GCM under a per-class data key, wrapped by the master key. See 7.46.
+  - Unlock the master key with one of six methods: a `0600` file, an environment variable, a WebAuthn passkey, the offline recovery key, a TPM 2.0 sealed blob, or the operating system credential store. A method that cannot work stops the start with a reason. See 7.46.3.
 - Observability:
   - `tracing` JSON logs.
   - `/healthz` and `/readyz`.
@@ -872,7 +875,8 @@ Hardened mode controls:
    - Run `tailscale funnel status`. Stop if any funnel mapping is active. Funnel is not supported.
    - Record the public URL in the hub config.
 4. Generate secrets:
-   - Create a 32-byte master key. Write it to `master.key` with mode `0600`.
+   - Create a 32-byte master key. Write it to `master.key` with mode `0600`, or keep it in the TPM or the credential store.
+   - Generate the offline recovery key, enrol it, and print it once on standard output. It is the only way back if the master key is lost. See 7.46.3.2.
    - Create a recovery kit only when the user asks. Write it with mode `0600`. Never print the key to the terminal.
    - Create the admin bootstrap token. Store only its hash. Expire it after 15 minutes.
 5. Install the service:
@@ -944,7 +948,8 @@ aerie-agent install \
 
 - The bind address is loopback or TLS is configured.
 - The service runs as the expected user and the data directory has safe permissions.
-- The master key exists and has mode `0600`.
+- The master key exists through the selected method, and a recovery envelope exists.
+- A key method that cannot work reports the reason and stops the start, with no fallback.
 - Tailscale is running. MagicDNS resolves. `tailscale serve` maps 443 to the hub.
 - The HTTPS certificate chain is valid and the URL responds.
 - Funnel is off.
@@ -3695,11 +3700,58 @@ The installer prints the recovery key once, requires the owner to confirm it, an
 - A key method that is unavailable stops the start with a reason and a fix.
 - A TPM unseal succeeds while PCR 7 keeps its value and fails after PCR 7 changes, proven by `scripts/tpm-dev.sh pcr-check`.
 
+### 7.47 What the foundation build proved
+
+Phase 0 to the key work is implemented. This section records what the code proved, what it corrected in this plan, and what a later phase must not undo.
+
+#### 7.47.1 Two crates beyond the original layout
+
+`aerie-core` holds identifiers, errors, canonical JSON, hashing, redaction, and the secret wrapper. `aerie-store` holds the schema, the audit chain, and the key hierarchy. Both binaries need them, and a copy in each would drift. See ADR 0006.
+
+#### 7.47.2 Corrections to this plan
+
+| Correction | Why | Where |
+|---|---|---|
+| The master key is not a file. It is unlocked by one of six methods. | A file alone does not survive a copied data directory or a lost key. | 7.46.3 |
+| A destructive action needs a risk floor that a rule cannot cross. | The first engine let an `allow` rule win over R2. The floor now wins. | 7.6, 7.10 |
+| A hard deny pattern must match on a word boundary. | `rm -rf /` must not match `rm -rf /opt/data`, and `rm -rf /*` must match. | 7.10 |
+| A TPM sealed object must leave `userWithAuth` clear. | With it set, a password opens the object and the PCR policy never applies to `unseal`. The first attempt sealed, compiled, and still unsealed after the PCR changed. | 7.46.3 |
+| A key envelope is never deleted, only revoked. | A delete loses the history that an audit needs. | 7.46.6 |
+| Canonical JSON must sort keys and refuse a non-finite number. | An action hash must not depend on key order, or an approval could be replayed against a different command. | 7.10 |
+| The audit table refuses `UPDATE` and `DELETE` with a trigger, and the chain detects a dropped trigger. | The trigger is a guard. The chain is the detection. | 13 |
+
+#### 7.47.3 Rules a later phase must not undo
+
+1. The risk floor wins over every rule, mode, key, and automation. A test proves it: `engine::tests::an_allow_rule_cannot_remove_the_risk_floor`.
+2. The agent repeats the policy check. A hub bug must not be enough to run a command.
+3. A secret never reaches a log, a model, an agent process, a tool result, or a support bundle. The wrapper has no `Display` and no `Serialize`, so a mistake is a compile error.
+4. A sealed row names its key class and version. A revocation must be able to refuse an old row.
+5. A key method either works or reports why not. There is no silent fallback.
+6. A capture or artifact key cannot open a provider key. The classes are separate for that reason.
+7. A challenge is single use, and it is consumed in the same transaction as the counter update.
+
+#### 7.47.4 Open items this work created
+
+- The PCR selection is fixed to PCR 7. A user cannot choose a different set yet.
+- A passkey enrolment is not bound to a platform-authenticator attestation policy.
+- A software TPM cannot prove that the sealed object never leaves the chip.
+- The credential store on Linux defaults to the kernel keyring, which is lost on power loss. A desktop install should use the Secret Service variant.
+
 ## 8. Data model
 
 ```sql
 users(id, username, password_hash, role, disabled, created_at)  -- v1: exactly one row, role='owner'
 workspaces(id, name, is_default, created_at)                   -- v1: exactly one default row
+setup_state(id, step, completed_at, completed_by)              -- one row; setup is a one-time path
+policy_bundles(id, name, version, manifest_sha256, status, applied_at, applied_by)
+prompt_bundles(id, name, version, manifest_sha256, status, applied_at, applied_by)
+runs(id, conversation_id, policy_bundle_id, policy_bundle_version, policy_bundle_sha256, prompt_bundle_id, prompt_bundle_version, prompt_bundle_sha256, created_at)
+hub_keys(key_id, role, public_key, private_key_encrypted, valid_from, valid_until, revoked)
+key_versions(id, key_class, version, wrapped_key, state, created_at, retired_at, revoked_at)
+key_envelopes(id, method, label, kdf, kdf_params, salt_hex, wrapped_key, verifier, created_at, last_used_at, revoked_at)
+passkey_credentials(id, credential_id, label, rp_id, cose_key_hex, alg, sign_count, backup_eligible, created_at, last_used_at, revoked_at)
+passkey_challenges(challenge_hex, purpose, issued_at, expires_at, consumed_at)
+sealed_secrets(id, purpose, key_class, key_version, ciphertext, created_at)
 project_bindings(id, scope_type, scope_id, project_id, locked, reason, created_by, created_at, expires_at)
 project_fit_decisions(id, project_id, conversation_id, task_id, tool_invocation_id, category, verdict, signals_json, action, switched_to_project_id, reason, decided_by, decided_at)
 project_fit_preferences(id, project_id, category, decision, scope_type, scope_id, reason, created_by, created_at, expires_at)
@@ -3759,7 +3811,7 @@ software_inventory(id, machine_id, name, version, publisher, source_url, artifac
 install_verifications(id, machine_id, artifact_sha256, source_url, steps_json, verdict, reasons_json, started_at, finished_at)
 trusted_publishers(id, name, kind, key_fingerprint, key_expires_at, revoked, created_by, created_at)
 release_keys(id, key_id, public_key, role, valid_from, valid_until, revoked, created_at)
-audit_events(id, ts, actor_user_id, machine_id, action, detail_json, prev_hash, hash)
+audit_events(id, ts, actor_user_id, machine_id, action, detail_json, prev_hash, hash)  -- append-only; update and delete are refused by a trigger
 mcp_servers(id, name, transport, command, url, env_json_encrypted, enabled, created_by)
 mcp_tools(id, server_id, name, schema_json, enabled)
 artifacts(id, project_id, conversation_id, name, mime, path, sha256, size, kind, capture_session_id, provenance_json, created_at)
@@ -3882,6 +3934,15 @@ deadman_pings(pinged_at, target, result, error_class)
 ```
 
 Add `api_requests(id, api_key_id, user_id, model, status, prompt_tokens, completion_tokens, started_at, finished_at, request_id)` for API usage and audit.
+
+Constraints that the v1 schema enforces in the database, not only in code:
+
+- One owner row. A trigger refuses a second insert.
+- One default workspace. A second row with `is_default = 1` is refused.
+- One active data key per class. A partial unique index refuses a second.
+- A key version row is never deleted. A trigger refuses a delete.
+- Audit rows are append-only. Triggers refuse `UPDATE` and `DELETE`.
+- A passkey challenge is single use. The consume step updates only an unused, unexpired row.
 
 Indexes: `jobs(machine_id, started_at)`, `job_outputs(job_id, seq)`, `messages(conversation_id, created_at)`, `audit_events(ts)`, `machines(status)`, `api_keys(key_prefix)`, `api_requests(api_key_id, started_at)`, `approval_grants(nonce)`, `egress_events(machine_id, created_at)`, `persistence_events(machine_id, created_at)`, `bot_tasks(squad_id, state)`, `routine_runs(routine_id, started_at)`, `external_write_log(integration_id, created_at)`, `file_transfers(dest_machine_id, created_at)`, `transfer_receipts(transfer_id)`, `update_runs(machine_id, started_at)`, `workflow_workflows(project_id, current_state)`, `workflow_events(workflow_id, seq)`, `evidence_bundles(workflow_id, created_at)`, `alert_events(severity, created_at)`.
 

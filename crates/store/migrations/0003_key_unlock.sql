@@ -1,5 +1,8 @@
 -- How the master key is unlocked on this machine.
 --
+-- Migration 0003. The file was numbered 0004 while the numbering was in flux;
+-- no install existed, so the gap is closed here.
+--
 -- One row per unlock method. The row holds the master key sealed under a key
 -- that the method supplies, never the master key itself.
 --

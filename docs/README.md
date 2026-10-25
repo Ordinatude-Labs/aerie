@@ -43,7 +43,7 @@ This folder is the design source of record. A code change that alters behaviour 
 | [capabilities.md](security/capabilities.md) | Capability classes and risk classes R0 to R3. |
 | [approvals.md](security/approvals.md) | Signed, single-use, action-bound grants. |
 | [supply-chain.md](security/supply-chain.md) | Install verification, signatures, SBOM, updates. |
-| [asset-protection.md](security/asset-protection.md) | Key hierarchy, envelope encryption, rotation, loss. |
+| [asset-protection.md](security/asset-protection.md) | Key hierarchy, envelope encryption, unlock methods, rotation, loss. |
 | [screenshot-and-media.md](security/screenshot-and-media.md) | Capture, sensitive-data handling, consent. |
 | [egress-and-sandbox.md](security/egress-and-sandbox.md) | Egress policy, sandbox floors, backends. |
 
@@ -117,6 +117,12 @@ This folder is the design source of record. A code change that alters behaviour 
 | [workflow-mapping.md](appendix/workflow-mapping.md) | Reference workflow mapped to Aerie parts. |
 | [backlog.md](appendix/backlog.md) | Candidates that are not yet committed. |
 | [v2-multi-user.md](appendix/v2-multi-user.md) | Deferred multi-user items. |
+
+## How to read the plan after the foundation build
+
+Section 7.47 records what the implementation proved and what it corrected in the
+plan. Read it before you trust an earlier section: the master key, the risk
+floor, and the hard deny matching all changed as a result of working code.
 
 ## Build and test containers
 
