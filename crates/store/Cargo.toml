@@ -34,11 +34,14 @@ zeroize.workspace = true
 tpm = ["dep:tss-esapi"]
 # The operating system credential store. No system library is needed: Linux uses
 # the kernel keyring, macOS uses the Keychain, and Windows uses Credential Manager.
-keystore = ["dep:keyring"]
+keystore = ["dep:keyring", "keyring/linux-native"]
+# A desktop Linux store, through the Secret Service over D-Bus. This one needs
+# libdbus-1-dev and pkg-config at build time, so it is not the default.
+keystore-secret-service = ["keystore", "keyring/sync-secret-service", "keyring/crypto-rust"]
 
 # One backend per platform, because the crate picks the store at compile time.
 [target.'cfg(target_os = "linux")'.dependencies]
-keyring = { version = "3", optional = true, features = ["linux-native", "sync-secret-service", "crypto-rust"] }
+keyring = { version = "3", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", optional = true, features = ["apple-native"] }

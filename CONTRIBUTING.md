@@ -44,6 +44,9 @@ The credential-store backend needs no system library, so it runs anywhere:
 
 ```bash
 cargo test -p aerie-store --features keystore
+
+# The desktop Linux variant, which needs libdbus-1-dev and pkg-config.
+cargo test -p aerie-store --features keystore-secret-service
 ```
 
 ## License

@@ -165,6 +165,17 @@ aerie-hub --data-dir /var/lib/aerie key keystore-store --entry workstation
 aerie-hub --data-dir /var/lib/aerie key keystore-unlock
 ```
 
+Two build variants exist:
+
+| Feature | Store | Build dependency |
+|---|---|---|
+| `keystore` | Linux kernel keyring, macOS Keychain, Windows Credential Manager | None |
+| `keystore-secret-service` | Linux Secret Service over D-Bus | `libdbus-1-dev`, `pkg-config` |
+
+`keystore` is the default because it needs nothing on the host. A desktop
+install should use `keystore-secret-service`, which is unlocked by the login
+session and is stronger than kernel memory.
+
 | Platform | Store | Survives a reboot | Lost on power loss |
 |---|---|---|---|
 | Linux, kernel keyring | Kernel memory, persistent user keyring | Yes | Yes |
