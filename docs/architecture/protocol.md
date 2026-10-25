@@ -33,7 +33,9 @@ The connection is the transport, not a message family. The rules are:
 - The agent dials out. The hub never dials an agent, so a network position that
   an attacker holds cannot open a port that does not exist.
 - The credential is an `Authorization` header on the upgrade request:
-  - `Aerie-Enrol <one-time-token>` for the first connection;
+  - `Aerie-Enrol <one-time-token>:<attempt>` for the first connection, where
+    `attempt` identifies the installation so a retry can reclaim a failed
+    enrolment. See ADR 0011;
   - `Aerie <machine-id>:<machine-secret>` for every later connection.
 - A missing or malformed header is refused with `401` before the upgrade
   completes.
@@ -45,6 +47,8 @@ The connection is the transport, not a message family. The rules are:
   no copy of the plaintext.
 - Then `welcome`, then `heartbeat` frames. The hub closes a session that misses
   three intervals.
+- An enrolment leaves the machine `pending`. A later connection that presents
+  the machine secret sets it `active` and updates `last_seen`.
 
 Why the secret crosses the wire in a header and a receipt frame rather than in
 the message layer: the message layer derives `Debug` and `Serialize` everywhere,

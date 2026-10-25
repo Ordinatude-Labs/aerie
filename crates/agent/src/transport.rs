@@ -27,6 +27,13 @@ use crate::config::AgentConfig;
 /// The file that holds the machine identifier and its secret.
 pub const IDENTITY_FILE: &str = "machine.json";
 
+/// The file that holds the enrolment attempt identifier.
+///
+/// The value must survive a restart and every retry of the same enrolment, so it
+/// lives in a file rather than in memory. It is not a secret, but the same rules
+/// apply because it names one installation.
+pub const ATTEMPT_FILE: &str = "enrolment-attempt";
+
 /// The header that carries the credential.
 const AUTH_HEADER: &str = "authorization";
 
@@ -106,6 +113,45 @@ impl Identity {
             .map_err(|e| AerieError::Config(format!("sync the identity: {e}")))?;
         Ok(path)
     }
+}
+
+/// Returns the attempt identifier, creating it on first use.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Config`] when the file cannot be read or written.
+pub fn enrolment_attempt(data_dir: &Path) -> Result<String> {
+    let path = data_dir.join(ATTEMPT_FILE);
+    if path.exists() {
+        check_private(&path)?;
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| AerieError::Config(format!("read the attempt: {e}")))?;
+        let text = text.trim().to_owned();
+        if text.is_empty() {
+            return Err(AerieError::Config("the attempt file is empty".to_owned()));
+        }
+        return Ok(text);
+    }
+    use rand::RngCore as _;
+    let mut bytes = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    let attempt = aerie_core::hash::hex_encode(&bytes);
+    std::fs::create_dir_all(data_dir)
+        .map_err(|e| AerieError::Config(format!("create the data directory: {e}")))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&path)
+        .map_err(|e| AerieError::Config(format!("write the attempt: {e}")))?;
+    use std::io::Write as _;
+    file.write_all(attempt.as_bytes())
+        .map_err(|e| AerieError::Config(format!("write the attempt: {e}")))?;
+    Ok(attempt)
 }
 
 fn check_private(path: &Path) -> Result<()> {
@@ -228,7 +274,8 @@ pub async fn enrol(
     token: &str,
     data_dir: &Path,
 ) -> Result<Identity> {
-    let mut socket = dial(hub_url, &format!("{ENROL_SCHEME} {token}")).await?;
+    let attempt = enrolment_attempt(data_dir)?;
+    let mut socket = dial(hub_url, &format!("{ENROL_SCHEME} {token}:{attempt}")).await?;
     socket
         .send(text(&hello(config))?)
         .await
@@ -381,6 +428,22 @@ mod tests {
         let text = format!("{identity:?}");
         assert!(text.contains("[redacted]"));
         assert!(!text.contains("abab"));
+    }
+
+    #[test]
+    fn the_attempt_is_stable_and_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = enrolment_attempt(dir.path()).unwrap();
+        let second = enrolment_attempt(dir.path()).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(first.len(), 32);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.path().join(ATTEMPT_FILE);
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 
     #[test]

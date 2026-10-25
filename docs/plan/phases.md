@@ -115,6 +115,9 @@ proved is plan
 | Heartbeat and reconnect with backoff and jitter | done | `transport::session`, `connect_forever` |
 | TLS on the agent connection | pending | Plaintext on loopback only; the listener refuses a remote bind until Phase 2 issues certificates |
 | One session per machine and a replay window | done | `crates/hub/src/session.rs` |
+| A failed enrolment is reclaimed, not orphaned | done | `enrolment::reclaim`, ADR 0011 |
+| A machine starts `pending` and becomes `active` on first use | done | `enrolment::tests::a_new_machine_is_pending_until_it_connects` |
+| Pruning an abandoned enrolment | done | `machine prune` |
 | PTY, disabled by default | pending | |
 | Orphan detection across the process tree | pending | |
 | Egress prototype: network namespace and nftables default deny | pending | |

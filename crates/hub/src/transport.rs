@@ -67,8 +67,13 @@ pub struct HubContext {
 /// The credential that the upgrade request carried.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Credential {
-    /// A one-time enrolment token.
-    Enrol(String),
+    /// A one-time enrolment token and the attempt identifier of the agent.
+    Enrol {
+        /// The one-time token.
+        token: String,
+        /// The identifier that the agent keeps for every retry of this enrolment.
+        attempt: String,
+    },
     /// A machine identifier and its secret.
     Machine(MachineId, String),
 }
@@ -87,7 +92,15 @@ impl Credential {
             .ok_or_else(|| AerieError::Invalid("the credential is malformed".to_owned()))?;
         let rest = rest.trim();
         match scheme {
-            ENROL_SCHEME => Ok(Self::Enrol(rest.to_owned())),
+            ENROL_SCHEME => {
+                let (token, attempt) = rest
+                    .split_once(':')
+                    .ok_or_else(|| AerieError::Invalid("the credential is malformed".to_owned()))?;
+                Ok(Self::Enrol {
+                    token: token.to_owned(),
+                    attempt: attempt.to_owned(),
+                })
+            }
             MACHINE_SCHEME => {
                 let (id, secret) = rest
                     .split_once(':')
@@ -190,11 +203,13 @@ async fn handle(stream: TcpStream, context: Arc<HubContext>) -> Result<()> {
         return Ok(());
     };
 
+    let mut returning = true;
     let (machine_id, receipt) = match credential {
-        Credential::Enrol(token) => {
+        Credential::Enrol { token, attempt } => {
             let enrolled = aerie_store::enrolment::enrol_machine(
                 context.store.pool(),
                 &token,
+                &attempt,
                 &aerie_store::enrolment::EnrolRequest {
                     hostname: hello.hostname.clone(),
                     os: hello.os.clone(),
@@ -224,6 +239,13 @@ async fn handle(stream: TcpStream, context: Arc<HubContext>) -> Result<()> {
                 }),
             )
             .await?;
+            returning = false;
+            if enrolled.reclaimed {
+                tracing::info!(
+                    machine_id = %enrolled.machine_id,
+                    "an earlier enrolment was reclaimed by a retry"
+                );
+            }
             (
                 enrolled.machine_id,
                 Some(EnrolmentReceipt {
@@ -263,7 +285,12 @@ async fn handle(stream: TcpStream, context: Arc<HubContext>) -> Result<()> {
     if handle.evicted {
         tracing::info!(machine_id = %machine_id, "an earlier session was replaced");
     }
-    aerie_store::jobs::touch_machine(context.store.pool(), &machine_id).await?;
+    // An enrolment connection leaves the row `pending` until the agent comes
+    // back with its secret. That is what lets a failed enrolment be reclaimed
+    // instead of leaving an orphan.
+    if returning {
+        aerie_store::jobs::touch_machine(context.store.pool(), &machine_id).await?;
+    }
 
     let welcome = Envelope {
         protocol: PROTOCOL_VERSION,
@@ -416,8 +443,11 @@ mod tests {
     #[test]
     fn an_enrolment_credential_parses() {
         assert_eq!(
-            Credential::parse("Aerie-Enrol abc").unwrap(),
-            Credential::Enrol("abc".to_owned())
+            Credential::parse("Aerie-Enrol abc:a1").unwrap(),
+            Credential::Enrol {
+                token: "abc".to_owned(),
+                attempt: "a1".to_owned(),
+            }
         );
     }
 
@@ -434,6 +464,7 @@ mod tests {
         assert!(Credential::parse("Aerie-no-space").is_err());
         assert!(Credential::parse("Aerie not-a-uuid:secret").is_err());
         assert!(Credential::parse("Aerie no-colon").is_err());
+        assert!(Credential::parse("Aerie-Enrol abc").is_err());
     }
 
     #[tokio::test]
@@ -454,6 +485,9 @@ mod integration {
     use aerie_core::UserId;
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    /// The attempt identifier that a retrying agent keeps.
+    const ATTEMPT: &str = "attempt-for-tests";
 
     async fn context() -> (Arc<HubContext>, Store, UserId) {
         let store = Store::open_memory().await.unwrap();
@@ -519,7 +553,7 @@ mod integration {
     }
 
     async fn enrolled(address: std::net::SocketAddr, token: &str) -> (MachineId, String) {
-        let mut socket = connect(address, &format!("Aerie-Enrol {token}")).await;
+        let mut socket = connect(address, &format!("Aerie-Enrol {token}:{ATTEMPT}")).await;
         socket.send(text(&hello())).await.unwrap();
         let receipt = EnrolmentReceipt::from_frame(&next_text(&mut socket).await).unwrap();
         let welcome = Envelope::from_bytes(next_text(&mut socket).await.as_bytes()).unwrap();
@@ -551,6 +585,78 @@ mod integration {
         socket.send(text(&heartbeat())).await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(context.registry.len().unwrap(), 1);
+
+        server.abort();
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_retry_reclaims_the_enrolment_instead_of_orphaning_it() {
+        let (context, store, owner) = context().await;
+        let listener = bind("127.0.0.1:0", false).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve(listener, Arc::clone(&context)));
+
+        let token = aerie_store::enrolment::issue_token(store.pool(), &owner, 600)
+            .await
+            .unwrap();
+        let (first_id, first_secret) = enrolled(address, &token.token).await;
+        // The agent never read the receipt. A retry with the same token on the
+        // same host reclaims the row instead of creating a second machine.
+        let (second_id, second_secret) = enrolled(address, &token.token).await;
+        assert_eq!(second_id, first_id);
+        assert_ne!(second_secret, first_secret);
+
+        let machines: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM machines")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(machines, 1);
+
+        // The old secret is dead, so the retry did not leave two live keys.
+        let mut stale = connect(address, &format!("Aerie {first_id}:{first_secret}")).await;
+        stale.send(text(&hello())).await.unwrap();
+        let reply = Envelope::from_bytes(next_text(&mut stale).await.as_bytes()).unwrap();
+        assert!(matches!(
+            reply.message,
+            Payload::Rejected(Rejected {
+                reason: RejectReason::UnknownMachine,
+                ..
+            })
+        ));
+
+        server.abort();
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_enrolled_machine_starts_pending() {
+        let (context, store, owner) = context().await;
+        let listener = bind("127.0.0.1:0", false).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve(listener, Arc::clone(&context)));
+
+        let token = aerie_store::enrolment::issue_token(store.pool(), &owner, 600)
+            .await
+            .unwrap();
+        let (machine_id, secret) = enrolled(address, &token.token).await;
+        let status: String = sqlx::query_scalar("SELECT status FROM machines WHERE id = ?")
+            .bind(machine_id.to_string())
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(status, "pending");
+
+        let mut socket = connect(address, &format!("Aerie {machine_id}:{secret}")).await;
+        socket.send(text(&hello())).await.unwrap();
+        let _ = next_text(&mut socket).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let status: String = sqlx::query_scalar("SELECT status FROM machines WHERE id = ?")
+            .bind(machine_id.to_string())
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(status, "active");
 
         server.abort();
         store.close().await;
@@ -591,7 +697,11 @@ mod integration {
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(serve(listener, Arc::clone(&context)));
 
-        let mut socket = connect(address, &format!("Aerie-Enrol {}", "ab".repeat(32))).await;
+        let mut socket = connect(
+            address,
+            &format!("Aerie-Enrol {}:{ATTEMPT}", "ab".repeat(32)),
+        )
+        .await;
         socket.send(text(&hello())).await.unwrap();
         let reply = Envelope::from_bytes(next_text(&mut socket).await.as_bytes()).unwrap();
         assert!(matches!(

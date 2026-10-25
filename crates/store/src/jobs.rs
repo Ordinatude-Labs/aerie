@@ -118,11 +118,14 @@ pub struct MachineRow {
 ///
 /// Returns [`AerieError::Storage`] when the update fails.
 pub async fn touch_machine(pool: &SqlitePool, machine_id: &aerie_core::MachineId) -> Result<()> {
-    sqlx::query("UPDATE machines SET last_seen = ? WHERE id = ? AND status = 'active'")
-        .bind(now_unix())
-        .bind(machine_id.to_string())
-        .execute(pool)
-        .await?;
+    sqlx::query(
+        "UPDATE machines SET last_seen = ?, status = 'active' \
+         WHERE id = ? AND status IN ('pending', 'active')",
+    )
+    .bind(now_unix())
+    .bind(machine_id.to_string())
+    .execute(pool)
+    .await?;
     Ok(())
 }
 

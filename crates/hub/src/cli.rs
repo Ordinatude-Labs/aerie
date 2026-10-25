@@ -88,6 +88,12 @@ pub enum MachineAction {
         /// The machine identifier.
         id: String,
     },
+    /// Revoke machines that enrolled and never connected.
+    Prune {
+        /// The minimum age in seconds. The default is one day.
+        #[arg(long, default_value_t = 86_400)]
+        older_than: i64,
+    },
 }
 
 /// Master key actions.
@@ -370,6 +376,19 @@ async fn run_machine(pool: &sqlx::SqlitePool, action: MachineAction) -> Result<(
             )
             .await?;
             tracing::info!(machine_id = %id, "machine revoked");
+            Ok(())
+        }
+        MachineAction::Prune { older_than } => {
+            let pruned = enrolment::prune_pending(pool, older_than).await?;
+            append_audit(
+                pool,
+                Some(&actor),
+                None,
+                "machine.pruned",
+                &json!({"count": pruned, "older_than_secs": older_than}),
+            )
+            .await?;
+            tracing::info!(count = pruned, "pending machines revoked");
             Ok(())
         }
         MachineAction::Rotate { id } => {

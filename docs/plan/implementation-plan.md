@@ -3857,6 +3857,10 @@ when a build, a test, or a review teaches something the plan did not say.
 | A second session replaces the first | `transport::integration::a_second_session_replaces_the_first` |
 | A plaintext listener refuses a remote address | `transport::tests::a_remote_plaintext_bind_is_refused` |
 | The hub records liveness from the heartbeat | The end-to-end run updated `machines.last_seen` every interval for a live session |
+| A failed enrolment is reclaimed, not orphaned | `transport::integration::a_retry_reclaims_the_enrolment_instead_of_orphaning_it` |
+| A reclaim rotates the secret, so the old one dies | `enrolment::tests::a_retry_reclaims_the_row_and_rotates_the_secret` |
+| A machine starts `pending` and becomes `active` on its first real session | `enrolment::tests::a_new_machine_is_pending_until_it_connects` |
+| An abandoned machine can be pruned | `enrolment::tests::pruning_revokes_only_a_machine_that_never_connected` |
 
 #### 7.49.2 Corrections to this plan
 
@@ -3874,6 +3878,10 @@ when a build, a test, or a review teaches something the plan did not say.
 | One session per machine, with a 64-entry request-identifier window. | A reconnecting agent must not wait for a timeout, and a stale session must end on its next frame. | 7.1, ADR 0010 |
 | The listener refuses a non-loopback bind without an explicit flag. | A plaintext port that a default opens is a plaintext port that stays open. | 7.1 |
 | A clippy allow on the upgrade callback carries a reason. | The error type size is fixed by the library, so the lint cannot be satisfied. An allow with no comment becomes a habit. | 7.1 |
+
+| An enrolment is reclaimed by a retry, keyed on an attempt identifier that the agent keeps in its data directory. | The hub must commit the machine row before the agent can read the secret, so a client failure leaves a row. Deriving the attempt from the host name failed the first time: the agent read `HOSTNAME` and the test client read the kernel name, so the two did not match. A value the agent stores is stable, survives a rename, and is reproducible on a retry. | 7.2, 7.49.6, ADR 0011 |
+| A machine starts `pending` and becomes `active` after its first real session. | Without the split, an enrolment connection looked like a live machine, and a reclaim could take a row that was in use. The enrolment connection also no longer updates `last_seen`. | 7.2, ADR 0011 |
+| An abandoned enrolment can be pruned. | A token is spent at enrolment, so a client that never returns leaves a row that the fleet view would show forever. | 7.2 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -3893,7 +3901,6 @@ when a build, a test, or a review teaches something the plan did not say.
 - The output spill file is not fsynced before the row that points at it commits. A crash can leave a row that points at a short file.
 - The 64 MiB cap is fixed. A user cannot raise it per job.
 - A job over the transport is not implemented yet. The hub accepts `heartbeat` and drops every other family with a warning, so the session is alive but carries no work.
-- The hub enrols a machine before the agent can read the receipt. A client that fails after that point leaves an orphan machine row and a spent token. The operator cleans up with `machine revoke`. A later slice should let the agent ask the hub whether the enrolment landed, so a retry does not need a new token.
 - The receipt frame is the one frame that is not an envelope. A second such frame would need the same care, so add a family to the protocol instead when the payload holds no secret.
 
 #### 7.49.5 Decision: two hash functions, chosen by entropy
@@ -3909,6 +3916,37 @@ The rule: if the plaintext came from the operating system, hash it with
 SHA-256; if a person typed it, hash it with Argon2id. Never the other way round,
 because a fast hash on a password is a break and a slow hash on a secret is a
 cost with no benefit.
+
+#### 7.49.6 Resolved: the orphan enrolment
+
+The open item from the first transport slice is closed. Three changes did it.
+
+1. **The attempt identifier.** The agent keeps a random 16-byte value in
+   `enrolment-attempt` in its data directory, mode `0600`, and sends it in the
+   enrolment credential: `Aerie-Enrol <token>:<attempt>`. The hub stores it on
+   the machine row.
+2. **The reclaim.** When the token is already spent, the hub looks for a machine
+   that the same attempt created and that is still `pending` with no
+   `last_seen`. Inside a 300-second window it rotates the secret, returns the
+   same machine row, and the retry continues. Outside the window, or from a
+   different attempt, the answer is the same refusal as an unknown token.
+3. **The status split.** A new machine is `pending`. Only a session that arrives
+   with a machine secret makes it `active` and updates `last_seen`, so an
+   enrolment that nobody confirmed is visibly different from a machine in use.
+
+Two rules make it safe. The reclaim rotates the secret, so a retry cannot leave
+two live keys. The reclaim refuses a row that has ever been seen alive, so a
+machine in service is never silently re-keyed.
+
+The first attempt at this derived the attempt from the token and the host name.
+It failed in the end-to-end test: the agent read the `HOSTNAME` environment
+variable, which was unset in a non-interactive shell, and the test client read
+the kernel name. The lesson is in 7.49.2: an identity that two processes must
+agree on has to be stored, not inferred.
+
+`machine prune --older-than <secs>` revokes what is left: a machine that
+enrolled and never connected. `machine list` shows the status, so an operator
+sees a `pending` row before it becomes a puzzle.
 
 ## 8. Data model
 

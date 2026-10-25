@@ -29,6 +29,8 @@ The data directory defaults to `./data` and can be set with `--data-dir` or
 | `machine list` | Lists the enrolled machines. |
 | `machine revoke <id>` | Revokes a machine and removes its secret. |
 | `machine rotate <id>` | Rotates a machine secret and prints the new one. |
+| `machine prune --older-than <secs>` | Revokes machines that enrolled and never connected. |
+| `serve --bind <addr> [--allow-remote]` | Serves agent connections. The default is loopback. |
 
 Standard output holds data only: a token, a secret, or a challenge. The log
 goes to standard error, so a caller can pipe the data into another command.
@@ -45,6 +47,12 @@ The plaintext prints once. A new plaintext can only come from a rotation.
 A token is spent inside the same transaction that writes the machine row, so a
 failed insert does not consume the token. The spend is a conditional update, so
 two agents that race with one token cannot both succeed.
+
+A machine starts `pending` and becomes `active` when it connects with its secret.
+A client that fails before it reads the receipt therefore leaves a `pending` row
+that a retry reclaims: the retry presents the same attempt identifier, the hub
+rotates the secret, and the same row is reused. The window is five minutes. What
+is left after that is revoked by `machine prune`.
 
 A revoked machine, a quarantined machine, and a wrong secret all return the same
 answer, so a caller cannot learn which case applies.
