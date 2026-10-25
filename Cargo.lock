@@ -19,13 +19,16 @@ dependencies = [
  "aerie-core",
  "aerie-policy",
  "aerie-protocol",
+ "aerie-store",
  "clap",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
