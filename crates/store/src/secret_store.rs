@@ -28,6 +28,29 @@ impl MasterKey {
         Self(bytes)
     }
 
+    /// Copies a byte slice into a master key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AerieError::Crypto`] when the slice is not exactly 32 bytes.
+    pub fn from_slice(bytes: &[u8]) -> Result<Self> {
+        let array: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| AerieError::Crypto("the master key must be 32 bytes".to_owned()))?;
+        Ok(Self(array))
+    }
+
+    /// Writes the key to a new file with mode `0600`.
+    ///
+    /// The file must not exist, so a recovery never overwrites a live key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AerieError::Storage`] when the file exists or cannot be written.
+    pub fn write_new(&self, path: &Path) -> Result<()> {
+        write_private(path, &self.0)
+    }
+
     /// Reads the key from a file, or creates it with mode `0600`.
     ///
     /// # Errors
@@ -74,7 +97,7 @@ impl std::fmt::Debug for MasterKey {
 
 /// The sealer for one master key.
 pub struct SecretStore {
-    cipher: Aes256Gcm,
+    key: [u8; 32],
 }
 
 impl SecretStore {
@@ -85,9 +108,13 @@ impl SecretStore {
     /// Returns [`AerieError::Crypto`] when the key length is not 32 bytes. The
     /// type makes that impossible, so the error is a guard.
     pub fn new(key: &MasterKey) -> Result<Self> {
-        let cipher = Aes256Gcm::new_from_slice(key.expose())
-            .map_err(|_| AerieError::Crypto("invalid master key".to_owned()))?;
-        Ok(Self { cipher })
+        // A zero key would encrypt but never protect. Refuse it.
+        if key.expose().iter().all(|byte| *byte == 0) {
+            return Err(AerieError::Crypto(
+                "the master key is all zeroes".to_owned(),
+            ));
+        }
+        Ok(Self { key: *key.expose() })
     }
 
     /// Seals a secret and returns the stored form.
@@ -96,17 +123,7 @@ impl SecretStore {
     ///
     /// Returns [`AerieError::Crypto`] when encryption fails.
     pub fn seal(&self, plaintext: &str) -> Result<String> {
-        let mut nonce_bytes = [0u8; 12];
-        rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
-        let nonce = Nonce::from_slice(&nonce_bytes);
-        let ciphertext = self
-            .cipher
-            .encrypt(nonce, plaintext.as_bytes())
-            .map_err(|_| AerieError::Crypto("seal failed".to_owned()))?;
-        let mut sealed = Vec::with_capacity(12 + ciphertext.len());
-        sealed.extend_from_slice(&nonce_bytes);
-        sealed.extend_from_slice(&ciphertext);
-        Ok(format!("v1:{}", hex_encode(&sealed)))
+        seal_with_key(&self.key, plaintext.as_bytes())
     }
 
     /// Opens a sealed secret.
@@ -116,39 +133,11 @@ impl SecretStore {
     /// Returns [`AerieError::Crypto`] when the form is not `v1`, the hex is
     /// invalid, or the tag does not verify. A wrong key also lands here.
     pub fn open(&self, sealed: &str) -> Result<SecretValue> {
-        let body = sealed
-            .strip_prefix("v1:")
-            .ok_or_else(|| AerieError::Crypto("unknown sealed secret version".to_owned()))?;
-        let bytes = decode_hex(body)
-            .ok_or_else(|| AerieError::Crypto("sealed secret is not valid hex".to_owned()))?;
-        if bytes.len() <= 12 {
-            return Err(AerieError::Crypto("sealed secret is too short".to_owned()));
-        }
-        let nonce = Nonce::from_slice(&bytes[..12]);
-        let plaintext = self
-            .cipher
-            .decrypt(nonce, &bytes[12..])
-            .map_err(|_| AerieError::Crypto("open failed".to_owned()))?;
+        let plaintext = open_with_key(&self.key, sealed)?;
         let text = String::from_utf8(plaintext)
             .map_err(|_| AerieError::Crypto("secret is not UTF-8".to_owned()))?;
         Ok(SecretValue::new(text))
     }
-}
-
-fn decode_hex(text: &str) -> Option<Vec<u8>> {
-    if text.len() % 2 != 0 {
-        return None;
-    }
-    let mut out = Vec::with_capacity(text.len() / 2);
-    let bytes = text.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        let high = (bytes[index] as char).to_digit(16)?;
-        let low = (bytes[index + 1] as char).to_digit(16)?;
-        out.push(u8::try_from(high * 16 + low).ok()?);
-        index += 2;
-    }
-    Some(out)
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -185,6 +174,65 @@ fn check_mode(path: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Seals bytes with a raw 32-byte key and returns `v1:<hex>`.
+///
+/// The form holds the 12-byte nonce and the ciphertext with its tag.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Crypto`] when the key is invalid or encryption fails.
+pub(crate) fn seal_with_key(key: &[u8; 32], plaintext: &[u8]) -> Result<String> {
+    let cipher =
+        Aes256Gcm::new_from_slice(key).map_err(|_| AerieError::Crypto("invalid key".to_owned()))?;
+    let mut nonce_bytes = [0u8; 12];
+    rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
+    let ciphertext = cipher
+        .encrypt(Nonce::from_slice(&nonce_bytes), plaintext)
+        .map_err(|_| AerieError::Crypto("seal failed".to_owned()))?;
+    let mut sealed = Vec::with_capacity(12 + ciphertext.len());
+    sealed.extend_from_slice(&nonce_bytes);
+    sealed.extend_from_slice(&ciphertext);
+    Ok(format!("v1:{}", hex_encode(&sealed)))
+}
+
+/// Opens a `v1:<hex>` value with a raw 32-byte key.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Crypto`] when the form, the hex, or the tag is invalid.
+pub(crate) fn open_with_key(key: &[u8; 32], sealed: &str) -> Result<Vec<u8>> {
+    let body = sealed
+        .strip_prefix("v1:")
+        .ok_or_else(|| AerieError::Crypto("unknown sealed version".to_owned()))?;
+    let bytes = decode_hex(body)
+        .ok_or_else(|| AerieError::Crypto("sealed value is not valid hex".to_owned()))?;
+    if bytes.len() <= 12 {
+        return Err(AerieError::Crypto("sealed value is too short".to_owned()));
+    }
+    Aes256Gcm::new_from_slice(key)
+        .map_err(|_| AerieError::Crypto("invalid key".to_owned()))?
+        .decrypt(Nonce::from_slice(&bytes[..12]), &bytes[12..])
+        .map_err(|_| AerieError::Crypto("open failed".to_owned()))
+}
+
+/// Decodes lowercase or uppercase hex.
+#[must_use]
+pub fn decode_hex(text: &str) -> Option<Vec<u8>> {
+    if text.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(text.len() / 2);
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        let high = (bytes[index] as char).to_digit(16)?;
+        let low = (bytes[index + 1] as char).to_digit(16)?;
+        out.push(u8::try_from(high * 16 + low).ok()?);
+        index += 2;
+    }
+    Some(out)
 }
 
 #[cfg(test)]

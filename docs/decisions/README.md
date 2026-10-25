@@ -15,6 +15,7 @@ An ADR records one decision, its context, and its consequences. A decision that 
 | [0005](0005-federated-teams-v2.md) | Federated teams for version 2 | draft, Version 2 |
 | [0006](0006-shared-core-and-store-crates.md) | Shared core and storage crates | draft |
 | [0007](0007-envelope-encryption-and-key-classes.md) | Envelope encryption with per-class data keys | draft |
+| [0008](0008-passkey-and-recovery-unlock.md) | Passkey and recovery unlock for the master key | draft |
 
 ## Format
 

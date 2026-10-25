@@ -22,6 +22,10 @@ thiserror.workspace = true
 uuid.workspace = true
 aes-gcm.workspace = true
 argon2 = "0.5"
+ciborium = "0.2"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+hkdf = "0.12"
+p256 = { version = "0.14", features = ["ecdsa"] }
 zeroize.workspace = true
 
 [dev-dependencies]

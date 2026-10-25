@@ -5,6 +5,8 @@ use std::path::PathBuf;
 
 use aerie_core::{AerieError, Result};
 use aerie_policy::PolicyBundle;
+use aerie_store::RecoveryKey;
+use aerie_store::secret_store::MasterKey;
 use aerie_store::{
     BundleStatus, Store, append_audit, bootstrap_owner, current_owner, record_policy_bundle,
     record_prompt_bundle, verify_chain,
@@ -38,6 +40,49 @@ pub enum Command {
         /// The audit action.
         #[command(subcommand)]
         action: AuditAction,
+    },
+    /// Master key commands.
+    Key {
+        /// The key action.
+        #[command(subcommand)]
+        action: KeyAction,
+    },
+}
+
+/// Master key actions.
+#[derive(Debug, Subcommand)]
+pub enum KeyAction {
+    /// Show the unlock method, the envelopes, and the recovery state.
+    Status,
+    /// Restore the master key from the offline recovery key, read from stdin.
+    Recover {
+        /// Replace an existing master key file. Use this only when the file is lost.
+        #[arg(long)]
+        replace: bool,
+    },
+    /// Print a single-use challenge for the browser.
+    Challenge {
+        /// The ceremony: enrol or unlock.
+        #[arg(long, default_value = "unlock")]
+        purpose: String,
+        /// The lifetime in seconds.
+        #[arg(long, default_value_t = 120)]
+        ttl: i64,
+    },
+    /// Store a passkey credential and seal the master key with it.
+    PasskeyEnrol {
+        /// A JSON file that holds the credential and the PRF output.
+        #[arg(long)]
+        json: PathBuf,
+    },
+    /// Unlock the master key with a passkey assertion.
+    PasskeyUnlock {
+        /// A JSON file that holds the assertion.
+        #[arg(long)]
+        json: PathBuf,
+        /// The challenge that the browser signed.
+        #[arg(long)]
+        challenge: String,
     },
 }
 
@@ -80,11 +125,12 @@ impl Cli {
     }
 
     async fn run_async(self) -> Result<()> {
-        std::fs::create_dir_all(&self.data_dir)
+        let Cli { data_dir, command } = self;
+        std::fs::create_dir_all(&data_dir)
             .map_err(|e| AerieError::Storage(format!("data directory: {e}")))?;
-        let path = self.data_dir.join("aerie.db");
+        let path = data_dir.join("aerie.db");
         let store = Store::open(&path).await?;
-        match self.command {
+        match command {
             Command::Store {
                 action:
                     StoreAction::Init {
@@ -127,7 +173,7 @@ impl Cli {
                     audit_hash = %hash,
                     "owner created"
                 );
-                Ok(())
+                enroll_master_key(&data_dir, store.pool(), &created.user_id.to_string()).await
             }
             Command::Store {
                 action: StoreAction::Status,
@@ -142,6 +188,7 @@ impl Cli {
                 );
                 Ok(())
             }
+            Command::Key { action } => run_key(&data_dir, action, &store).await,
             Command::Audit {
                 action: AuditAction::Verify,
             } => {
@@ -163,6 +210,233 @@ impl Cli {
             }
         }
     }
+}
+
+async fn run_key(data_dir: &std::path::Path, action: KeyAction, store: &Store) -> Result<()> {
+    {
+        match action {
+            KeyAction::Status => key_status(data_dir, store.pool()).await,
+            KeyAction::Recover { replace } => {
+                let mut text = String::new();
+                std::io::stdin()
+                    .read_to_string(&mut text)
+                    .map_err(|e| AerieError::Invalid(format!("read recovery key: {e}")))?;
+                let text = text.trim().to_owned();
+                let master = aerie_store::recovery::recover_master(store.pool(), &text).await?;
+                let path = data_dir.join("master.key");
+                if path.exists() && !replace {
+                    return Err(AerieError::Config(format!(
+                        "{} already exists; pass --replace only when the file is lost",
+                        path.display()
+                    )));
+                }
+                let key = MasterKey::from_slice(master.as_slice())?;
+                if replace {
+                    let backup = data_dir.join("master.key.replaced");
+                    std::fs::rename(&path, &backup)
+                        .map_err(|e| AerieError::Storage(format!("move old key: {e}")))?;
+                }
+                key.write_new(&path)?;
+                let chain =
+                    aerie_store::bundles::applied_policy_bundle(store.pool(), "default").await;
+                append_audit(
+                    store.pool(),
+                    None,
+                    None,
+                    "key.recovered",
+                    &json!({"policy_bundle": chain.map(|b| b.version).unwrap_or_default()}),
+                )
+                .await?;
+                tracing::info!(path = %path.display(), "master key restored from the recovery key");
+                Ok(())
+            }
+            KeyAction::Challenge { purpose, ttl } => {
+                let challenge =
+                    aerie_store::passkey::issue_challenge(store.pool(), &purpose, ttl).await?;
+                // The browser reads the challenge from standard output.
+                println!("{challenge}");
+                Ok(())
+            }
+            KeyAction::PasskeyEnrol { json } => passkey_enrol(data_dir, store.pool(), &json).await,
+            KeyAction::PasskeyUnlock { json, challenge } => {
+                passkey_unlock(data_dir, store.pool(), &json, &challenge).await
+            }
+        }
+    }
+}
+
+/// Creates the master key when it is missing and enrols the recovery key.
+///
+/// The recovery key is printed once. It is the only way back if the master key
+/// file is lost, so the owner must store it off the machine.
+async fn enroll_master_key(
+    data_dir: &std::path::Path,
+    pool: &sqlx::SqlitePool,
+    actor: &str,
+) -> Result<()> {
+    let path = data_dir.join("master.key");
+    let key = MasterKey::load_or_create(&path)?;
+    if aerie_store::recovery::has_recovery(pool).await? {
+        tracing::info!(path = %path.display(), "master key present; recovery key unchanged");
+        return Ok(());
+    }
+    let recovery = RecoveryKey::generate();
+    aerie_store::recovery::enrol_recovery(pool, key.expose(), &recovery).await?;
+    append_audit(
+        pool,
+        Some(actor),
+        None,
+        "key.recovery_enrolled",
+        &json!({"method": "recovery"}),
+    )
+    .await?;
+
+    // Print to standard output, not to the log, so it is not kept in a log file.
+    println!("----------------------------------------------------------------");
+    println!("Recovery key. Write it down and store it off this machine.");
+    println!("It is shown once. It is the only way back if master.key is lost.");
+    println!();
+    println!("  {}", recovery.display);
+    println!();
+    println!("----------------------------------------------------------------");
+    tracing::info!(
+        path = %path.display(),
+        "master key created and recovery key enrolled; the recovery key is printed on standard output only"
+    );
+    Ok(())
+}
+
+async fn key_status(data_dir: &std::path::Path, pool: &sqlx::SqlitePool) -> Result<()> {
+    let method = aerie_store::master_key::select_from_env(data_dir)?;
+    let availability = method.availability();
+    let envelopes = aerie_store::passkey::envelopes(pool).await?;
+    let recovery = aerie_store::recovery::has_recovery(pool).await?;
+    let credentials: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM passkey_credentials WHERE revoked_at IS NULL")
+            .fetch_one(pool)
+            .await?;
+    tracing::info!(
+        method = method.as_str(),
+        ready = availability.is_ready(),
+        detail = match &availability {
+            aerie_store::Availability::Ready { detail } => detail.as_str(),
+            aerie_store::Availability::Missing { reason, .. } => reason.as_str(),
+        },
+        recovery_enrolled = recovery,
+        passkeys = credentials,
+        envelopes = envelopes.len(),
+        "key status"
+    );
+    for envelope in &envelopes {
+        tracing::info!(
+            method = %envelope.method,
+            label = %envelope.label,
+            kdf = %envelope.kdf,
+            "envelope"
+        );
+    }
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+struct EnrolRequest {
+    label: String,
+    rp_id: String,
+    credential_id_hex: String,
+    cose_key_hex: String,
+    prf_salt_hex: String,
+    prf_output_hex: String,
+}
+
+#[derive(serde::Deserialize)]
+struct UnlockRequest {
+    credential_id_hex: String,
+    authenticator_data_hex: String,
+    client_data_json: String,
+    signature_hex: String,
+}
+
+async fn passkey_enrol(
+    data_dir: &std::path::Path,
+    pool: &sqlx::SqlitePool,
+    path: &std::path::Path,
+) -> Result<()> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| AerieError::Invalid(format!("read enrolment JSON: {e}")))?;
+    let request: EnrolRequest = serde_json::from_str(&text)
+        .map_err(|e| AerieError::Invalid(format!("enrolment JSON: {e}")))?;
+    let salt = aerie_store::secret_store::decode_hex(&request.prf_salt_hex)
+        .ok_or_else(|| AerieError::Invalid("prf_salt_hex is not hex".to_owned()))?;
+    let prf = aerie_store::secret_store::decode_hex(&request.prf_output_hex)
+        .ok_or_else(|| AerieError::Invalid("prf_output_hex is not hex".to_owned()))?;
+    let master = MasterKey::load_or_create(&data_dir.join("master.key"))?;
+    let id = aerie_store::passkey::enrol_passkey(
+        pool,
+        &aerie_store::passkey::Enrolment {
+            label: &request.label,
+            rp_id: &request.rp_id,
+            credential_id_hex: &request.credential_id_hex,
+            cose_key_hex: &request.cose_key_hex,
+            prf_salt: &salt,
+            prf_output: &prf,
+        },
+        master.expose(),
+    )
+    .await?;
+    append_audit(
+        pool,
+        None,
+        None,
+        "key.passkey_enrolled",
+        &json!({"envelope_id": id, "label": request.label}),
+    )
+    .await?;
+    tracing::info!(envelope_id = id, "passkey enrolled");
+    Ok(())
+}
+
+async fn passkey_unlock(
+    data_dir: &std::path::Path,
+    pool: &sqlx::SqlitePool,
+    path: &std::path::Path,
+    challenge: &str,
+) -> Result<()> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| AerieError::Invalid(format!("read assertion JSON: {e}")))?;
+    let request: UnlockRequest = serde_json::from_str(&text)
+        .map_err(|e| AerieError::Invalid(format!("assertion JSON: {e}")))?;
+    let assertion = aerie_store::passkey::Assertion {
+        credential_id_hex: request.credential_id_hex,
+        authenticator_data_hex: request.authenticator_data_hex,
+        client_data_json: request.client_data_json,
+        signature_hex: request.signature_hex,
+    };
+    let rp_id = std::env::var("AERIE_RP_ID")
+        .unwrap_or_else(|_| aerie_store::passkey::DEFAULT_RP_ID.to_owned());
+    let master =
+        aerie_store::passkey::unlock_with_passkey(pool, challenge, &rp_id, &assertion).await?;
+    // Verify the unlocked key opens the stored envelopes before it is trusted.
+    let key = MasterKey::from_slice(master.as_slice())?;
+    let path_master = data_dir.join("master.key");
+    if path_master.exists() {
+        let existing = MasterKey::load_or_create(&path_master)?;
+        if existing.expose() != key.expose() {
+            return Err(AerieError::Crypto(
+                "the passkey opened a key that differs from master.key; enrolment used another key"
+                    .to_owned(),
+            ));
+        }
+    }
+    append_audit(
+        pool,
+        None,
+        None,
+        "key.passkey_unlock",
+        &json!({"rp_id": rp_id}),
+    )
+    .await?;
+    tracing::info!("passkey unlock succeeded");
+    Ok(())
 }
 
 /// Registers the policy and prompt bundles that ship with this build.

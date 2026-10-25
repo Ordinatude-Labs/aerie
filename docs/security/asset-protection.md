@@ -37,6 +37,93 @@ flowchart TD
 | TLS key | Tailscale Serve, or a `0600` file | 90 days |
 | Backup key | Offline, never with the backup | Per backup set |
 
+## Unlock methods
+
+The master key is opened by one method at start. An unavailable method is an
+error with a reason, never a fallback.
+
+| Method | Key comes from | Status |
+|---|---|---|
+| `file` | `master.key`, `0600` | Done |
+| `env` | `AERIE_MASTER_KEY` | Done, discouraged |
+| `passkey` | The WebAuthn PRF extension | Done |
+| `recovery` | The offline recovery string, Argon2id | Done |
+| `tpm` | A TPM 2.0 sealed blob | Not built: needs the TSS 2.0 libraries |
+| `keystore` | The operating system secret store | Not built: needs a Secret Service or Keychain provider |
+
+Select the method with `AERIE_KEY_METHOD`. The default is `file`.
+
+```bash
+AERIE_KEY_METHOD=passkey aerie-hub --data-dir /var/lib/aerie store status
+aerie-hub --data-dir /var/lib/aerie key status
+```
+
+`key status` prints the selected method, whether it is ready, the reason when it
+is not, the number of passkeys, and the envelopes that hold the master key.
+
+## Passkey unlock
+
+A passkey is a WebAuthn credential. With the PRF extension the authenticator
+returns a stable 32-byte secret for a salt that Aerie chooses. Aerie derives a
+key-encryption key from it with HKDF-SHA256 and seals the master key with that
+key.
+
+What this buys: the sealed master key is on disk, but it is useless without the
+authenticator. A copied data directory does not open it.
+
+The hub verifies the assertion offline:
+
+1. The credential identifier matches a stored credential.
+2. The challenge was issued by this hub and is unused.
+3. `rpIdHash` is the SHA-256 of the relying party identifier.
+4. The user-presence flag is set.
+5. The signature verifies over `authenticatorData || SHA-256(clientDataJSON)`.
+6. The counter did not go backwards.
+7. The PRF result is 32 bytes.
+
+Accepted algorithms: ES256 and EdDSA over Ed25519. Any other COSE algorithm is
+refused.
+
+Commands:
+
+```bash
+# Issue a single-use challenge for the browser.
+aerie-hub key challenge --purpose unlock --ttl 120
+
+# Store a credential and seal the master key with it.
+aerie-hub key passkey-enrol --json enrol.json
+
+# Unlock with an assertion from the browser.
+aerie-hub key passkey-unlock --json assertion.json --challenge <hex>
+```
+
+`enrol.json` holds `label`, `rp_id`, `credential_id_hex`, `cose_key_hex`,
+`prf_salt_hex`, and `prf_output_hex`. The assertion file holds
+`credential_id_hex`, `authenticator_data_hex`, `client_data_json`, and
+`signature_hex`.
+
+The relying party identifier comes from `AERIE_RP_ID`, and defaults to
+`localhost`.
+
+## Recovery key
+
+- 52 Crockford base32 characters plus a 4-character checksum, in 14 groups of 4.
+- A typo is caught by the checksum before the key derivation runs.
+- Case, dashes, and spaces are ignored. I, L, and O read as 1 and 0.
+- The wrapping key comes from Argon2id at 64 MiB, 3 iterations, 1 lane.
+- Printed once at setup, on standard output, never to the log.
+- `aerie-hub key recover` reads it from standard input and writes `master.key`.
+  It refuses to overwrite an existing file without `--replace`, and moves the old
+  file to `master.key.replaced` first.
+
+```bash
+aerie-hub --data-dir /var/lib/aerie store init --password-stdin
+# The recovery key is printed once. Store it off this machine.
+
+# Later, if master.key is lost:
+aerie-hub --data-dir /var/lib/aerie key recover
+```
+
 ## Envelope encryption
 
 A row is sealed with a data key. The data key is sealed with the master key. The sealed row records the data key version, so a rotation does not need to re-seal every row at once.
@@ -87,13 +174,28 @@ A rotation adds a new key version, seals new rows with it, and leaves old rows r
 
 - `secret_store::tests::another_key_cannot_open`
 - `secret_store::tests::tampering_is_detected`
+- `master_key::tests::tpm_and_keystore_report_what_is_missing`
+- `passkey::tests::a_valid_assertion_verifies`
+- `passkey::tests::a_replayed_counter_is_refused`
+- `passkey::tests::enrol_then_unlock_end_to_end`
+- `passkey::tests::a_challenge_is_single_use`
+- `recovery::tests::enrol_then_recover`
+- `recovery::tests::a_typo_is_caught_by_the_checksum`
+- `recovery::tests::the_envelope_does_not_hold_the_master_key_in_clear`
 - `keys::tests::a_row_sealed_with_an_old_version_still_opens`
 - `keys::tests::a_revoked_key_is_refused`
 - `keys::tests::rotation_keeps_old_rows_readable`
 
 ## Gaps
 
-- The TPM and OS keystore backends are Phase 2.
+- The TPM backend needs the TSS 2.0 development libraries, which are not
+  available in the current build environment. `AERIE_KEY_METHOD=tpm` stops with
+  the reason and a fix.
+- The OS keystore backend needs a Secret Service or Keychain provider. The same
+  rule applies.
+- The WebAuthn browser flow is a Phase 3 item. The hub side is done and tested.
+- A passkey enrolment is not yet bound to a TPM or a platform authenticator
+  policy. That is Phase 2.
 - The background re-seal job is Phase 2.
 - SQLCipher is Phase 10.
 - The support-bundle scanner is Phase 10.

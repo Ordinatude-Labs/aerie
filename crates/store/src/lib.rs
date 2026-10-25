@@ -19,12 +19,17 @@ pub mod auth;
 pub mod bootstrap;
 pub mod bundles;
 pub mod keys;
+pub mod master_key;
+pub mod passkey;
 pub mod pool;
+pub mod recovery;
 pub mod secret_store;
 
 pub use audit::{AuditVerification, append_audit, verify_chain};
 pub use bootstrap::{Bootstrap, bootstrap_owner, current_owner};
 pub use bundles::{BundleStatus, record_policy_bundle, record_prompt_bundle, start_run};
 pub use keys::{ClassKeyring, KeyClass, KeyState};
+pub use master_key::{Availability, KeyMethod};
 pub use pool::Store;
+pub use recovery::RecoveryKey;
 pub use secret_store::{MasterKey, SecretStore};

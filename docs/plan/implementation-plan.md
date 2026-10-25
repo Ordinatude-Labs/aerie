@@ -3542,7 +3542,69 @@ flowchart TD
 | Transport | TLS key | Tailscale Serve owns it, or rustls reads a `0600` file | 90 days, automatic |
 | Backup | Backup key | Offline or in a hardware token, separate from the master key | Per backup set |
 
-#### 7.46.3 Asset by asset
+#### 7.46.3 Unlock methods
+
+How the master key is opened at start. The owner picks one, and an unavailable
+method is an error with a reason, never a silent fallback.
+
+| Method | The key comes from | Protects against | Status |
+|---|---|---|---|
+| `file` | `master.key`, mode `0600` | Another local user | Done |
+| `env` | `AERIE_MASTER_KEY`, explicit only | Nothing extra; leaks to child processes | Done, discouraged |
+| `passkey` | The WebAuthn PRF extension on a platform authenticator | A stolen data directory, a stolen laptop with an unlocked disk, a copied backup | Done |
+| `recovery` | The offline recovery string, through Argon2id | Loss of the key file | Done |
+| `tpm` | A TPM 2.0 sealed blob bound to a PCR policy | Disk theft on the same machine | Not built: needs the TSS 2.0 libraries |
+| `keystore` | The operating system secret store | Disk theft on the same machine | Not built: needs a Secret Service or Keychain provider |
+
+Rules:
+
+- The unlock method is a startup choice, not a per-request one. A hub either has the master key or refuses to serve.
+- A method that is not available stops the start with the reason and a suggested fix. The doctor prints the same text.
+- Two methods may be enrolled at once. The passkey and the recovery key can both open the same master key, which is the point: one for daily use, one for a disaster.
+- An envelope records the method, the key derivation, the salt, the wrapped master key, and a verifier. The verifier gives a wrong secret a clear message instead of a generic decrypt failure.
+- A key envelope is never deleted. Revocation is the only way to stop its use.
+
+#### 7.46.3.1 Passkey unlock
+
+A passkey is a WebAuthn credential. With the PRF extension, the authenticator
+returns a stable 32-byte secret for a salt that Aerie chooses. Aerie turns that
+secret into a key-encryption key with HKDF-SHA256 and seals the master key with
+it.
+
+Why this matters: the sealed master key sits on disk, but it is useless without
+the authenticator. A copy of the data directory does not open it, and neither
+does a stolen laptop with the disk already unlocked.
+
+The hub verifies an assertion with no network:
+
+1. The credential identifier matches a stored credential.
+2. The challenge was issued by this hub and is unused.
+3. `rpIdHash` equals the SHA-256 of the relying party identifier.
+4. The user-presence flag is set.
+5. The signature verifies over `authenticatorData || SHA-256(clientDataJSON)`.
+6. The signature counter did not go backwards.
+7. The PRF extension returned a 32-byte result.
+
+Accepted algorithms: ES256 (`-7`) and EdDSA over Ed25519 (`-8`). Any other COSE
+algorithm is refused, so a weak or unexpected credential cannot be enrolled.
+
+A challenge is single use and short lived. It is consumed in the same
+transaction as the counter update, so a replay fails even under a race.
+
+The relying party identifier must match the host that the browser used. A
+credential enrolled on one host is not accepted on another.
+
+#### 7.46.3.2 Recovery key
+
+- 256 bits of random material, shown as 52 Crockford base32 characters plus a 4-character checksum, in 14 groups of 4.
+- The checksum is the first 20 bits of SHA-256 over the secret, so a typo is caught before the key derivation runs.
+- Case, dashes, and spaces are ignored. I, L, and O are read as 1 and 0, which is the Crockford rule.
+- The wrapping key comes from Argon2id: 64 MiB, 3 iterations, 1 lane. The parameters are stored with the envelope, so a later change stays readable.
+- The key is printed once, on standard output, never to the log. The owner must store it off the machine.
+- `aerie-hub key recover` reads the key from standard input and writes `master.key`. It refuses to overwrite an existing file unless `--replace` is given, and it moves the old file to `master.key.replaced` first.
+- Recovery writes an audit row.
+
+#### 7.46.4 Asset by asset
 
 | Asset | Protection | Encrypted with | Notes |
 |---|---|---|---|
@@ -3564,7 +3626,7 @@ flowchart TD
 | Configuration files | Cleartext | None | They hold no secret. A secret reference is an identifier, not a value. |
 | Crash dumps and logs | Redaction at the source | None | The redactor runs before a write. A panic hook drops the payload. |
 
-#### 7.46.4 Where each key must not be
+#### 7.46.5 Where each key must not be
 
 - The master key is not in the database, not in a backup, not in a container image, and not in an environment variable of a long-lived service when a `0600` file is available.
 - A provider key is not in a job environment, a model prompt, a tool result, an agent config, or a support bundle.
@@ -3572,7 +3634,7 @@ flowchart TD
 - A backup key is not stored with the backup.
 - A TLS key is not shared between the hub and an agent.
 
-#### 7.46.5 Database at rest
+#### 7.46.6 Database at rest
 
 Two options, chosen per install:
 
@@ -3581,7 +3643,7 @@ Two options, chosen per install:
 
 v1 implements option 1. Column-level sealing is the control that matters, because it survives a database copy. Option 2 stays a configuration flag in Phase 10.
 
-#### 7.46.6 Rotation
+#### 7.46.7 Rotation
 
 | Key | Trigger | Procedure | Old data |
 |---|---|---|---|
@@ -3595,7 +3657,7 @@ v1 implements option 1. Column-level sealing is the control that matters, becaus
 
 A rotation writes an audit row with the key identifier, the reason, and the actor. A rotation that fails to verify stops and keeps the old key active.
 
-#### 7.46.7 Loss and recovery
+#### 7.46.8 Loss and recovery
 
 | Lost | Effect | Recovery |
 |---|---|---|
@@ -3607,7 +3669,7 @@ A rotation writes an audit row with the key identifier, the reason, and the acto
 
 The installer prints the recovery key once, requires the owner to confirm it, and stores a hash so a later entry can be checked.
 
-#### 7.46.8 Threats this design addresses
+#### 7.46.9 Threats this design addresses
 
 - **Database copy.** Column sealing keeps provider keys and secrets out of reach.
 - **Stolen backup.** The archive needs the backup key, which is not in the archive.
@@ -3617,13 +3679,17 @@ The installer prints the recovery key once, requires the owner to confirm it, an
 - **Key in a container image.** The installer generates the key at first start, never at build time.
 - **Key in a support bundle.** The bundle builder refuses any file that matches a key pattern.
 
-#### 7.46.9 Acceptance
+#### 7.46.10 Acceptance
 
 - A database copy without the master key yields no provider key and no secret, proven by a test that opens the copy and fails to decrypt.
 - `master.key` with a mode looser than `0600` refuses to load.
 - A rotation of the data key re-seals every row and the audit chain still verifies.
 - A backup restores on a clean host with the backup key and the manifest signature.
 - A log line, a tool result, and a support bundle hold no key material, proven by a scan over a test run.
+- A passkey unlocks the master key, and the same assertion cannot be used twice.
+- A recovery key restores the identical master key after the key file is deleted.
+- A recovery key with a typo is refused before the key derivation runs.
+- A key method that is unavailable stops the start with a reason and a fix.
 
 ## 8. Data model
 
