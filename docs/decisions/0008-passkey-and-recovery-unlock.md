@@ -83,6 +83,12 @@ design problem. A container removes that reason:
 - `.github/workflows/tpm.yml` runs the clippy step and the test step in the same
   image, and only when a TPM path changes.
 
+The sealed object is bound to a PCR policy over PCR 7. The object keeps
+`userWithAuth` clear, because with it set a plain password opens the object and
+the policy is bypassed for `unseal`. Verified in the container: an unseal with
+the original PCR 7 value succeeds, and an unseal after `tpm2_pcrextend 7` is
+refused.
+
 Verified in the container: seal and unseal round trip, the blob holds no
 plaintext key, a tampered private part is refused, a tampered public part is
 refused, and an end-to-end `key tpm-enrol` then `key tpm-unlock` restores a

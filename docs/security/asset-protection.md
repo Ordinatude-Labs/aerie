@@ -48,7 +48,7 @@ error with a reason, never a fallback.
 | `env` | `AERIE_MASTER_KEY` | Done, discouraged |
 | `passkey` | The WebAuthn PRF extension | Done |
 | `recovery` | The offline recovery string, Argon2id | Done |
-| `tpm` | A TPM 2.0 sealed blob | Done, built in `devcontainer/tpm` |
+| `tpm` | A TPM 2.0 sealed blob, bound to PCR 7 | Done, built in `devcontainer/tpm` |
 | `keystore` | The operating system secret store | Not built: needs a Secret Service or Keychain provider |
 
 Select the method with `AERIE_KEY_METHOD`. The default is `file`.
@@ -114,6 +114,23 @@ to be stored.
 
 The sealed blob lives in `key_envelopes` as `private|public`, both in hex. The
 plaintext key never touches the disk.
+
+The object carries an authorization policy over PCR 7, the PCR that holds the
+secure-boot state. The policy digest comes from a trial session with the same
+selection, so it does not depend on the live PCR values. At unseal, the TPM
+compares the policy with the live values and refuses on a mismatch.
+
+`userWithAuth` stays clear on purpose. With it set, a plain password would open
+the object and the policy would not apply to `unseal`.
+
+The check that proves it:
+
+```bash
+scripts/tpm-dev.sh pcr-check
+```
+
+It seals, unseals, extends PCR 7, and unseals again. The second unseal must
+fail.
 
 Build and test need the TSS 2.0 libraries and a TPM:
 
@@ -225,8 +242,9 @@ A rotation adds a new key version, seals new rows with it, and leaves old rows r
 
 - The TPM backend is built only with `--features tpm`. A default build reports
   the reason and refuses `AERIE_KEY_METHOD=tpm`.
-- A PCR policy is not bound yet. The sealed blob opens on the same TPM from any
-  boot state. A PCR policy is the next step for disk-theft resistance.
+- The PCR selection is fixed to PCR 7. A user cannot choose another PCR set yet.
+- A software TPM cannot prove that the sealed object never leaves the chip. Only
+  hardware can prove that.
 - The OS keystore backend needs a Secret Service or Keychain provider. The same
   rule applies.
 - The WebAuthn browser flow is a Phase 3 item. The hub side is done and tested.

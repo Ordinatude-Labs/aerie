@@ -16,13 +16,16 @@ use aerie_core::{AerieError, Result, now_unix};
 use sqlx::{Row, SqlitePool};
 use tss_esapi::Context;
 use tss_esapi::attributes::ObjectAttributesBuilder;
+use tss_esapi::constants::SessionType;
 use tss_esapi::handles::ObjectHandle;
 use tss_esapi::interface_types::algorithm::{HashingAlgorithm, PublicAlgorithm};
 use tss_esapi::interface_types::key_bits::RsaKeyBits;
 use tss_esapi::interface_types::resource_handles::Hierarchy;
+use tss_esapi::interface_types::session_handles::{AuthSession, PolicySession};
 use tss_esapi::structures::{
-    KeyedHashScheme, Private, Public, PublicBuilder, PublicKeyedHashParameters,
-    PublicRsaParametersBuilder, SensitiveData, SymmetricDefinitionObject,
+    Digest, KeyedHashScheme, PcrSelectionList, PcrSelectionListBuilder, Private, Public,
+    PublicBuilder, PublicKeyedHashParameters, PublicRsaParametersBuilder, SensitiveData,
+    SymmetricDefinition, SymmetricDefinitionObject,
 };
 use tss_esapi::tcti_ldr::TctiNameConf;
 use tss_esapi::traits::{Marshall, UnMarshall};
@@ -72,6 +75,88 @@ fn context() -> Result<Context> {
     })
 }
 
+/// The PCR that the sealed blob is bound to.
+///
+/// PCR 7 holds the secure-boot state. It is stable across a normal reboot and
+/// changes when the boot chain changes, which is the point: a changed boot
+/// state cannot unseal the key.
+pub const POLICY_PCR_SLOTS: [tss_esapi::structures::PcrSlot; 1] =
+    [tss_esapi::structures::PcrSlot::Slot7];
+
+/// Builds the PCR selection list that the policy covers.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Crypto`] when the TPM refuses the selection.
+fn pcr_selection() -> Result<PcrSelectionList> {
+    PcrSelectionListBuilder::new()
+        .with_selection(HashingAlgorithm::Sha256, &POLICY_PCR_SLOTS)
+        .build()
+        .map_err(|error| AerieError::Crypto(format!("PCR selection: {error}")))
+}
+
+/// Returns the policy digest for the current selection.
+///
+/// The digest depends on the selection only, not on the PCR values. The TPM
+/// compares the digest with the live PCR values when the policy is used.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Crypto`] when the TPM refuses the trial session.
+fn policy_digest(context: &mut Context) -> Result<Digest> {
+    let selection = pcr_selection()?;
+    let session = context
+        .start_auth_session(
+            None,
+            None,
+            None,
+            SessionType::Trial,
+            SymmetricDefinition::AES_128_CFB,
+            HashingAlgorithm::Sha256,
+        )
+        .map_err(|error| AerieError::Crypto(format!("trial policy session: {error}")))?;
+    let Some(AuthSession::PolicySession(policy)) = session else {
+        return Err(AerieError::Crypto(
+            "the TPM did not return a policy session".to_owned(),
+        ));
+    };
+    let digest = context
+        .policy_pcr(policy, Digest::default(), selection)
+        .and_then(|()| context.policy_get_digest(policy));
+    context
+        .flush_context(tss_esapi::handles::SessionHandle::from(policy).into())
+        .map_err(|error| AerieError::Crypto(format!("flush trial session: {error}")))?;
+    digest.map_err(|error| AerieError::Crypto(format!("policy digest: {error}")))
+}
+
+/// Opens a policy session that satisfies the PCR policy.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Crypto`] when the TPM refuses the session.
+fn policy_session(context: &mut Context) -> Result<PolicySession> {
+    let selection = pcr_selection()?;
+    let session = context
+        .start_auth_session(
+            None,
+            None,
+            None,
+            SessionType::Policy,
+            SymmetricDefinition::AES_128_CFB,
+            HashingAlgorithm::Sha256,
+        )
+        .map_err(|error| AerieError::Crypto(format!("policy session: {error}")))?;
+    let Some(AuthSession::PolicySession(policy)) = session else {
+        return Err(AerieError::Crypto(
+            "the TPM did not return a policy session".to_owned(),
+        ));
+    };
+    context
+        .policy_pcr(policy, Digest::default(), selection)
+        .map_err(|error| AerieError::Crypto(format!("policy PCR: {error}")))?;
+    Ok(policy)
+}
+
 /// Builds the primary storage key template.
 ///
 /// The template is fixed, so the primary key is the same on every start.
@@ -111,17 +196,21 @@ fn primary_template() -> Result<Public> {
 /// # Errors
 ///
 /// Returns [`AerieError::Crypto`] when the TPM refuses the template.
-fn sealed_template() -> Result<Public> {
+fn sealed_template(policy: Digest) -> Result<Public> {
     let attributes = ObjectAttributesBuilder::new()
         .with_fixed_tpm(true)
         .with_fixed_parent(true)
-        .with_user_with_auth(true)
+        // `user_with_auth` stays clear on purpose. With it clear, the USER role
+        // is governed by `auth_policy`, so an unseal without a policy session
+        // fails. With it set, a plain password would open the object and the
+        // PCR policy would not apply to `unseal`.
         .build()
         .map_err(|error| AerieError::Crypto(format!("sealed attributes: {error}")))?;
     PublicBuilder::new()
         .with_public_algorithm(PublicAlgorithm::KeyedHash)
         .with_name_hashing_algorithm(HashingAlgorithm::Sha256)
         .with_object_attributes(attributes)
+        .with_auth_policy(policy)
         .with_keyed_hash_parameters(PublicKeyedHashParameters::new(KeyedHashScheme::Null))
         .with_keyed_hash_unique_identifier(Default::default())
         .build()
@@ -137,7 +226,7 @@ fn sealed_template() -> Result<Public> {
 pub fn seal(master: &[u8; 32]) -> Result<SealedBlob> {
     let mut context = context()?;
     let primary = primary_template()?;
-    let sealed = sealed_template()?;
+    let sealed = sealed_template(policy_digest(&mut context)?)?;
     let sensitive = SensitiveData::try_from(master.to_vec())
         .map_err(|error| AerieError::Crypto(format!("sealed data: {error}")))?;
 
@@ -175,17 +264,29 @@ pub fn unseal(blob: &SealedBlob) -> Result<[u8; 32]> {
         .map_err(|error| AerieError::Crypto(format!("sealed public part: {error}")))?;
     let primary = primary_template()?;
     let mut context = context()?;
+    let policy = policy_session(&mut context)?;
 
-    let result = context.execute_with_nullauth_session(|context| {
-        let parent = context.create_primary(Hierarchy::Owner, primary, None, None, None, None)?;
-        let loaded = context.load(parent.key_handle, private, public)?;
-        let unsealed = context.unseal(ObjectHandle::from(loaded))?;
-        context.flush_context(loaded.into())?;
-        context.flush_context(parent.key_handle.into())?;
-        Ok::<Vec<u8>, tss_esapi::Error>(unsealed.value().to_vec())
-    });
-    let bytes = result
-        .map_err(|error| AerieError::Crypto(format!("the TPM refused to unseal: {error}")))?;
+    let result = context
+        .execute_with_nullauth_session(|context| {
+            let parent =
+                context.create_primary(Hierarchy::Owner, primary, None, None, None, None)?;
+            let loaded = context.load(parent.key_handle, private, public)?;
+            // The sealed object needs the policy session, not a password.
+            context.set_sessions((Some(AuthSession::PolicySession(policy)), None, None));
+            let unsealed = context.unseal(ObjectHandle::from(loaded))?;
+            context.flush_context(loaded.into())?;
+            context.flush_context(parent.key_handle.into())?;
+            Ok::<Vec<u8>, tss_esapi::Error>(unsealed.value().to_vec())
+        })
+        .and_then(|bytes| {
+            context.clear_sessions();
+            Ok(bytes)
+        });
+    let bytes = result.map_err(|error| {
+        AerieError::Crypto(format!(
+            "the TPM refused to unseal, which also happens when the PCR policy does not match: {error}"
+        ))
+    })?;
     let key: [u8; 32] = bytes
         .as_slice()
         .try_into()

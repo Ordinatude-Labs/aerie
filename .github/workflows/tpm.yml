@@ -14,6 +14,7 @@ on:
       - "crates/store/Cargo.toml"
       - "devcontainer/tpm/**"
       - "scripts/tpm-dev.sh"
+      - "devcontainer/tpm/pcr-check.sh"
       - ".github/workflows/tpm.yml"
   push:
     branches: [main]
@@ -23,6 +24,7 @@ on:
       - "crates/store/Cargo.toml"
       - "devcontainer/tpm/**"
       - "scripts/tpm-dev.sh"
+      - "devcontainer/tpm/pcr-check.sh"
       - ".github/workflows/tpm.yml"
   workflow_dispatch:
 
@@ -49,14 +51,22 @@ jobs:
           docker run --rm --user "$(id -u):$(id -g)" \
             --volume "$PWD:/src/aerie" \
             --volume "$HOME/.cargo:/cargo" \
-            --env CARGO_HOME=/cargo --env HOME=/tmp/home \
+            --env CARGO_HOME=/cargo --env HOME=/tmp/home --env RUSTUP_HOME=/usr/local/rustup \
             --workdir /src/aerie \
             aerie-tpm-dev cargo clippy -p aerie-store --features tpm --all-targets -- -D warnings
+      - name: PCR policy check
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" \
+            --volume "$PWD:/src/aerie" \
+            --volume "$HOME/.cargo:/cargo" \
+            --env CARGO_HOME=/cargo --env HOME=/tmp/home --env RUSTUP_HOME=/usr/local/rustup \
+            --workdir /src/aerie \
+            aerie-tpm-dev sh -c "cargo build -q -p aerie-hub --features tpm && sh devcontainer/tpm/pcr-check.sh"
       - name: Test against the software TPM
         run: |
           docker run --rm --user "$(id -u):$(id -g)" \
             --volume "$PWD:/src/aerie" \
             --volume "$HOME/.cargo:/cargo" \
-            --env CARGO_HOME=/cargo --env HOME=/tmp/home \
+            --env CARGO_HOME=/cargo --env HOME=/tmp/home --env RUSTUP_HOME=/usr/local/rustup \
             --workdir /src/aerie \
             aerie-tpm-dev cargo test -p aerie-store --features tpm

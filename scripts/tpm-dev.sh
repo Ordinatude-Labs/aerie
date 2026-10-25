@@ -29,6 +29,11 @@ case "${1:-test}" in
     shift || true
     set -- cargo test -p aerie-store --features tpm "$@"
     ;;
+  pcr-check)
+    # Proves that the PCR policy bites: the key unseals with the original PCR 7
+    # value and is refused after PCR 7 changes.
+    set -- sh /src/aerie/devcontainer/tpm/pcr-check.sh
+    ;;
 esac
 
 # Run as the host user so files under target/ are not owned by root.

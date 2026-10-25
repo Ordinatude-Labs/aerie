@@ -45,6 +45,16 @@ scripts/tpm-dev.sh cargo clippy -p aerie-store --features tpm --all-targets
 scripts/tpm-dev.sh tpm2_getrandom 8
 ```
 
+## PCR policy check
+
+```bash
+scripts/tpm-dev.sh pcr-check
+```
+
+The check seals the master key, unseals it, extends PCR 7, and unseals again.
+The second unseal must fail, which proves that the policy is bound to the boot
+state.
+
 ## What the container changes
 
 | Item | Effect |

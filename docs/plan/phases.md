@@ -54,6 +54,7 @@ Status: draft. Last update 2026-10-25.
 | Envelope encryption with per-class data keys | done | `crates/store/src/keys.rs`, migration `0002` |
 | Unlock methods: file, env, passkey, recovery | done | `crates/store/src/master_key.rs`, `passkey.rs`, `recovery.rs` |
 | TPM unlock | done | `crates/store/src/tpm.rs`, built and tested in `devcontainer/tpm` against a software TPM |
+| TPM PCR policy | done | PCR 7 policy; `scripts/tpm-dev.sh pcr-check` proves a changed PCR refuses the unseal |
 | OS keystore unlock | blocked | needs a Secret Service or Keychain provider; the method stops with the reason |
 | Offline recovery key | done | printed once at `store init`, `key recover` restores the same key |
 | Test fixtures | partial | mock provider, mock agent, approval fixtures, malicious samples, test PKI script |
