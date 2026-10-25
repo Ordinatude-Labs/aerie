@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { VApp, VContainer, VMain } from 'vuetify/components'
 import StatusCard from './components/StatusCard.vue'
+import PasskeyPanel from './components/PasskeyPanel.vue'
 import { phaseStatus } from './status'
 </script>
 
@@ -15,6 +16,7 @@ import { phaseStatus } from './status'
           Remote execution and multi-machine coordination for one owner.
         </p>
         <StatusCard :lines="phaseStatus" />
+        <PasskeyPanel />
       </VContainer>
     </VMain>
   </VApp>
