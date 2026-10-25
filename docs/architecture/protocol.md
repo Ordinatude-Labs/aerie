@@ -26,6 +26,47 @@ Code: `crates/protocol`.
 
 Tests: `envelope::tests::unknown_envelope_field_is_refused`, `envelope::tests::unknown_body_field_is_refused`, `envelope::tests::unknown_type_is_refused`, `envelope::tests::incompatible_version_is_refused`.
 
+## Connection and authentication
+
+The connection is the transport, not a message family. The rules are:
+
+- The agent dials out. The hub never dials an agent, so a network position that
+  an attacker holds cannot open a port that does not exist.
+- The credential is an `Authorization` header on the upgrade request:
+  - `Aerie-Enrol <one-time-token>` for the first connection;
+  - `Aerie <machine-id>:<machine-secret>` for every later connection.
+- A missing or malformed header is refused with `401` before the upgrade
+  completes.
+- After the upgrade the agent sends `hello`. The hub then enrols the machine or
+  verifies the secret, and refuses with `rejected` before it sends anything else.
+- On enrolment only, the hub sends one receipt frame before `welcome`. The
+  receipt holds the machine identifier and the new secret. It is the only frame
+  that carries a secret, its `Debug` form prints `[redacted]`, and the hub keeps
+  no copy of the plaintext.
+- Then `welcome`, then `heartbeat` frames. The hub closes a session that misses
+  three intervals.
+
+Why the secret crosses the wire in a header and a receipt frame rather than in
+the message layer: the message layer derives `Debug` and `Serialize` everywhere,
+so a secret there would eventually reach a log. The receipt type in
+`crates/protocol/src/enrolment.rs` hand-writes `Debug` for that reason.
+
+## Session identity and replay
+
+A machine has at most one session. A second connection takes the slot and marks
+the earlier one stale; the stale session ends on its next frame. The registry also
+remembers the last 64 request identifiers of a session and drops a repeat.
+
+This closes an accident and a naive replay. It is not the whole defence: the
+secret is what proves the machine, and the tailnet is what proves the network.
+
+## Transport security
+
+This phase is plaintext on loopback. The listener refuses a non-loopback address
+unless the operator passes `--allow-remote`, so a plaintext port is never exposed
+by accident. The guided installer issues certificates in Phase 2, and TLS 1.3 with
+a private CA replaces this.
+
 ## Limits
 
 | Limit | Value |

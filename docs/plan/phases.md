@@ -111,7 +111,10 @@ proved is plan
 | Hybrid job output storage | done | `crates/store/src/jobs.rs`, migration `0004` |
 | Local audit log for every job | partial | The audit chain exists; the runner does not write a row yet |
 | Binary integrity hash | pending | |
-| Outbound WSS with TLS, machine authentication, heartbeat, reconnect | pending | |
+| Outbound connection with machine authentication | done | `crates/hub/src/transport.rs`, `crates/agent/src/transport.rs` |
+| Heartbeat and reconnect with backoff and jitter | done | `transport::session`, `connect_forever` |
+| TLS on the agent connection | pending | Plaintext on loopback only; the listener refuses a remote bind until Phase 2 issues certificates |
+| One session per machine and a replay window | done | `crates/hub/src/session.rs` |
 | PTY, disabled by default | pending | |
 | Orphan detection across the process tree | pending | |
 | Egress prototype: network namespace and nftables default deny | pending | |
@@ -128,6 +131,8 @@ proved is plan
 | The agent cannot run R2 or R3 without an approval grant | pass, a test proves the refusal and the empty table |
 | The agent kills the full process tree | pass, a timeout test kills `tail -f` |
 | The agent logs no secret | pass, the environment is cleared and the job never sees the agent secret |
-| The hub rejects an unsigned or unauthenticated agent | pending, needs the transport |
+| The hub rejects an unsigned or unauthenticated agent | pass, no credential means no upgrade, and a wrong secret gets `rejected` before a session opens |
 
-The next work is the outbound WebSocket transport between the hub and the agent.
+The transport works end to end on loopback: `aerie-hub serve`, `aerie-hub machine
+token`, `aerie-agent enrol`, `aerie-agent connect`. The next work is a job over
+the transport, so the session carries work and not only heartbeats.

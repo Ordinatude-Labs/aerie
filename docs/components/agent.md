@@ -21,6 +21,8 @@ Parent: [docs/README.md](../README.md).
 | `aerie-agent check` | Checks the config, the data directory mode, and the policy bundle. |
 | `aerie-agent explain -- <argv>` | Prints the classification and the decision. Runs nothing. |
 | `aerie-agent run -- <argv>` | Classifies, authorises, runs, and records the job. |
+| `aerie-agent enrol --hub <url> --token-stdin` | Spends a one-time token and writes the identity file. |
+| `aerie-agent connect` | Keeps a session open to the hub and reconnects forever. |
 
 `run` also takes `--timeout` in seconds, default 300.
 
@@ -63,9 +65,21 @@ writes a temporary file in the same directory, syncs it, and renames it over the
 target. A stale hash fails the write and leaves the file unchanged. A symbolic
 link target is refused, so a write cannot escape an allowed root through a link.
 
+## The connection to the hub
+
+The agent dials out, so no port is open on the machine. The credential is an
+`Authorization` header on the upgrade. The identity file holds the machine
+identifier and the secret, is written with mode `0600`, and is refused on load
+when another user can read it.
+
+A session sends a heartbeat every interval that the hub asks for. A broken
+session is retried forever with exponential backoff and jitter, capped at 60
+seconds. A refusal from the hub is not retried, because a refusal does not get
+better.
+
 ## Open items
 
-- The hub transport. Enrolment tokens and the outbound WebSocket land next.
+- A job over the transport. The session carries heartbeats only.
 - Terminals.
 - The network namespace and the nftables default deny.
 - The approval channel, which turns the current refusal into a signed grant.

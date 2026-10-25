@@ -3851,6 +3851,12 @@ when a build, a test, or a review teaches something the plan did not say.
 | The lock is released after a write | `fsops::tests::the_lock_is_released_so_a_second_writer_proceeds` |
 | One token enrols one machine | `enrolment::tests::a_token_works_once` |
 | A rotation invalidates the old secret | `enrolment::tests::a_rotation_replaces_the_secret` |
+| An agent enrols over a socket, then reconnects with its secret | `transport::integration::an_agent_enrols_then_reconnects_with_its_secret` |
+| A wrong secret is refused before a session opens | `transport::integration::a_wrong_secret_is_refused` |
+| A connection with no credential never reaches the upgrade | `transport::integration::a_connection_without_a_credential_is_refused` |
+| A second session replaces the first | `transport::integration::a_second_session_replaces_the_first` |
+| A plaintext listener refuses a remote address | `transport::tests::a_remote_plaintext_bind_is_refused` |
+| The hub records liveness from the heartbeat | The end-to-end run updated `machines.last_seen` every interval for a live session |
 
 #### 7.49.2 Corrections to this plan
 
@@ -3862,6 +3868,12 @@ when a build, a test, or a review teaches something the plan did not say.
 | The supervisor log goes to standard error. | A token was printed to standard output and the log line landed in the same stream, so a pipe received JSON and a token. | 7.2 |
 | The agent uses `rustix`, not `libc`, for `flock` and `kill`. | The workspace forbids unsafe code. A `forbid` lint is a better control than a review comment. | 7.2 |
 | A job row stores the class the classifier returned. | The first draft wrote a fixed `R0`, which would have made the audit useless. | 7.2, 8 |
+
+| The credential is an `Authorization` header on the upgrade, and the receipt is one pre-handshake frame. | The message layer derives `Debug` and `Serialize` everywhere, so a secret in a message family would eventually reach a log. The receipt type hand-writes `Debug`. | 7.1, ADR 0010 |
+| The hub enrols only after it reads `hello`. | The machine facts come from `hello`, and a token must not be spent by a client that never identifies itself. | 7.2, ADR 0010 |
+| One session per machine, with a 64-entry request-identifier window. | A reconnecting agent must not wait for a timeout, and a stale session must end on its next frame. | 7.1, ADR 0010 |
+| The listener refuses a non-loopback bind without an explicit flag. | A plaintext port that a default opens is a plaintext port that stays open. | 7.1 |
+| A clippy allow on the upgrade callback carries a reason. | The error type size is fixed by the library, so the lint cannot be satisfied. An allow with no comment becomes a habit. | 7.1 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -3880,6 +3892,9 @@ when a build, a test, or a review teaches something the plan did not say.
 - `allowed_roots` is validated but not enforced. The file operations take any path, because the caller that supplies a path does not exist yet.
 - The output spill file is not fsynced before the row that points at it commits. A crash can leave a row that points at a short file.
 - The 64 MiB cap is fixed. A user cannot raise it per job.
+- A job over the transport is not implemented yet. The hub accepts `heartbeat` and drops every other family with a warning, so the session is alive but carries no work.
+- The hub enrols a machine before the agent can read the receipt. A client that fails after that point leaves an orphan machine row and a spent token. The operator cleans up with `machine revoke`. A later slice should let the agent ask the hub whether the enrolment landed, so a retry does not need a new token.
+- The receipt frame is the one frame that is not an envelope. A second such frame would need the same care, so add a family to the protocol instead when the payload holds no secret.
 
 #### 7.49.5 Decision: two hash functions, chosen by entropy
 

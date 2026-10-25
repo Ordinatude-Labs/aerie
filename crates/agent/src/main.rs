@@ -17,6 +17,7 @@ mod doctor;
 #[allow(dead_code)]
 mod fsops;
 mod runner;
+mod transport;
 
 use std::process::ExitCode;
 
@@ -49,6 +50,20 @@ enum Command {
         #[arg(required = true, trailing_var_arg = true)]
         argv: Vec<String>,
     },
+    /// Enrol this machine with a one-time token from the hub.
+    Enrol {
+        /// The hub WebSocket URL.
+        #[arg(long)]
+        hub: String,
+        /// The one-time token. Prefer `--token-stdin`, so it stays out of the process list.
+        #[arg(long, conflicts_with = "token_stdin")]
+        token: Option<String>,
+        /// Read the token from standard input.
+        #[arg(long)]
+        token_stdin: bool,
+    },
+    /// Keep a session open to the hub and reconnect forever.
+    Connect,
     /// Run one job locally and record it in the store.
     ///
     /// This is the manual verification path. The hub drives the same runner.
@@ -78,6 +93,12 @@ fn main() -> ExitCode {
         Command::Check => doctor::check(cli.config.as_deref()),
         Command::Explain { argv } => doctor::explain(cli.config.as_deref(), &argv),
         Command::Run { timeout, argv } => run_job(cli.config.as_deref(), &argv, timeout),
+        Command::Enrol {
+            hub,
+            token,
+            token_stdin,
+        } => enrol(cli.config.as_deref(), &hub, token, token_stdin),
+        Command::Connect => connect(cli.config.as_deref()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -111,11 +132,7 @@ fn run_job(
         .map_err(|e| AerieError::Config(format!("create the output directory: {e}")))?;
     let bundle = PolicyBundle::from_json(doctor::DEFAULT_POLICY_BUNDLE)?;
     let capabilities = aerie_policy::CapabilitySet::baseline();
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| AerieError::Internal(format!("runtime: {e}")))?;
-    runtime.block_on(async {
+    runtime()?.block_on(async {
         let store = aerie_store::Store::open(&data_dir.join("aerie.db")).await?;
         let outcome = runner::run(
             &config,
@@ -141,6 +158,78 @@ fn run_job(
         );
         Ok(())
     })
+}
+
+/// Reads a one-time token, never from an argument when the caller can avoid it.
+fn read_token(token: Option<String>, from_stdin: bool) -> Result<String> {
+    use std::io::Read as _;
+    let text = match (token, from_stdin) {
+        (Some(token), _) => token,
+        (None, true) => {
+            let mut text = String::new();
+            std::io::stdin()
+                .read_to_string(&mut text)
+                .map_err(|e| AerieError::Config(format!("read the token: {e}")))?;
+            text
+        }
+        (None, false) => {
+            return Err(AerieError::Config(
+                "pass --token or --token-stdin".to_owned(),
+            ));
+        }
+    };
+    let text = text.trim().to_owned();
+    if text.is_empty() {
+        return Err(AerieError::Config("the token is empty".to_owned()));
+    }
+    Ok(text)
+}
+
+fn runtime() -> Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| AerieError::Internal(format!("runtime: {e}")))
+}
+
+fn data_dir(config: &AgentConfig) -> Result<std::path::PathBuf> {
+    config
+        .data_dir
+        .clone()
+        .ok_or_else(|| AerieError::Config("the config needs a data directory".to_owned()))
+}
+
+/// Enrols this machine and writes the identity file.
+fn enrol(
+    config_path: Option<&std::path::Path>,
+    hub: &str,
+    token: Option<String>,
+    token_stdin: bool,
+) -> Result<()> {
+    use crate::config::is_safe_hub_url;
+    let config = AgentConfig::load(config_path)?;
+    config.validate()?;
+    if !is_safe_hub_url(hub) {
+        return Err(AerieError::Config(format!(
+            "the hub URL must use wss:// or a loopback address: {hub}"
+        )));
+    }
+    let token = read_token(token, token_stdin)?;
+    let dir = data_dir(&config)?;
+    runtime()?.block_on(async {
+        let identity = transport::enrol(&config, hub, &token, &dir).await?;
+        tracing::info!(machine_id = %identity.machine_id, "identity written");
+        Ok(())
+    })
+}
+
+/// Runs the reconnect loop.
+fn connect(config_path: Option<&std::path::Path>) -> Result<()> {
+    let config = AgentConfig::load(config_path)?;
+    config.validate()?;
+    let dir = data_dir(&config)?;
+    let identity = transport::Identity::load(&dir)?;
+    runtime()?.block_on(transport::connect_forever(&config, &identity))
 }
 
 #[cfg(test)]

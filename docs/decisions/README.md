@@ -17,6 +17,7 @@ An ADR records one decision, its context, and its consequences. A decision that 
 | [0007](0007-envelope-encryption-and-key-classes.md) | Envelope encryption with per-class data keys | draft |
 | [0008](0008-passkey-and-recovery-unlock.md) | Passkey and recovery unlock for the master key | draft |
 | [0009](0009-high-entropy-secrets-use-sha-256.md) | A high-entropy secret is hashed with SHA-256, a password with Argon2id | draft |
+| [0010](0010-agent-authentication-and-session-identity.md) | Agent authentication in a header, one session per machine | draft |
 
 ## Format
 

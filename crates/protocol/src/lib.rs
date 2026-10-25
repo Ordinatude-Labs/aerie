@@ -20,6 +20,7 @@
     allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, missing_docs)
 )]
 
+pub mod enrolment;
 pub mod envelope;
 pub mod limits;
 pub mod messages;

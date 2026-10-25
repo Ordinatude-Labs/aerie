@@ -47,6 +47,18 @@ pub enum Command {
         #[command(subcommand)]
         action: KeyAction,
     },
+    /// Serve agent connections.
+    Serve {
+        /// The listen address. Defaults to loopback.
+        #[arg(long, default_value = "127.0.0.1:8787")]
+        bind: String,
+        /// Allow a non-loopback listen address. The transport is plaintext until the installer issues certificates.
+        #[arg(long)]
+        allow_remote: bool,
+        /// The heartbeat interval that the hub asks for, in seconds.
+        #[arg(long, default_value_t = 5)]
+        heartbeat: u32,
+    },
     /// Machine commands.
     Machine {
         /// The machine action.
@@ -243,6 +255,11 @@ impl Cli {
             }
             Command::Key { action } => run_key(&data_dir, action, &store).await,
             Command::Machine { action } => run_machine(store.pool(), action).await,
+            Command::Serve {
+                bind,
+                allow_remote,
+                heartbeat,
+            } => serve(&store, &bind, allow_remote, heartbeat).await,
             Command::Audit {
                 action: AuditAction::Verify,
             } => {
@@ -264,6 +281,44 @@ impl Cli {
             }
         }
     }
+}
+
+/// Serves agent connections until the process stops.
+async fn serve(
+    store: &Store,
+    address: &str,
+    allow_remote: bool,
+    heartbeat_interval_secs: u32,
+) -> Result<()> {
+    let listener = crate::transport::bind(address, allow_remote).await?;
+    let local = listener
+        .local_addr()
+        .map_err(|e| AerieError::Storage(format!("listen address: {e}")))?;
+    let context = std::sync::Arc::new(crate::transport::HubContext {
+        store: store.clone(),
+        registry: crate::session::SessionRegistry::new(),
+        approval_public_key: approval_public_key(store.pool()).await?,
+        heartbeat_interval_secs,
+    });
+    tracing::info!(address = %local, allow_remote, "agent listener started");
+    crate::transport::serve(listener, context).await
+}
+
+/// Returns the pinned approval public key, or a zero key when none is set.
+///
+/// A hub with no approval key cannot accept an approval, and the agent refuses
+/// an R2 or R3 action anyway, so a zero key fails closed.
+async fn approval_public_key(pool: &sqlx::SqlitePool) -> Result<String> {
+    // The approval key pair is generated with the approval flow. Until then the
+    // key is all zeros, which no signature can match, so an approval fails
+    // closed instead of being accepted.
+    let row: Option<String> = sqlx::query_scalar(
+        "SELECT public_key FROM hub_keys WHERE role = 'approval' AND revoked = 0 \
+         ORDER BY valid_from DESC LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.unwrap_or_else(|| "00".repeat(32)))
 }
 
 /// Runs a machine command and writes an audit row for each change.

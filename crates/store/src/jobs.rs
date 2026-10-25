@@ -112,6 +112,20 @@ pub struct MachineRow {
     pub arch: String,
 }
 
+/// Records that a machine is alive.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the update fails.
+pub async fn touch_machine(pool: &SqlitePool, machine_id: &aerie_core::MachineId) -> Result<()> {
+    sqlx::query("UPDATE machines SET last_seen = ? WHERE id = ? AND status = 'active'")
+        .bind(now_unix())
+        .bind(machine_id.to_string())
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Lists the machines, newest first.
 ///
 /// # Errors

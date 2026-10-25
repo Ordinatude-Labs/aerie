@@ -9,6 +9,8 @@
 )]
 
 mod cli;
+mod session;
+mod transport;
 
 use std::process::ExitCode;
 
