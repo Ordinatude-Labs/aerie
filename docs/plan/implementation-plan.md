@@ -168,6 +168,8 @@ The hub is the control plane. Agents make outbound WebSocket connections to the 
 aerie/
   Cargo.toml                  # workspace
   crates/
+    core/                     # identifiers, errors, canonical JSON, redaction, secrets
+    store/                    # SQLite schema, migrations, audit chain, secret sealing
     protocol/                 # shared message types, versioning
     policy/                   # command classification and policy resolution
     llm/                      # provider-neutral OpenAI-compatible client
@@ -1544,8 +1546,8 @@ Role names are domain-neutral. Each role has an alias for software work. The cap
 | `planner` | analyst | Read all squad state, write plans and estimates, read repositories and documents | No shell on lab machines, no external write |
 | `worker` | implementer | Read and write inside assigned roots, run builds and tests, produce drafts | No merge or publish, no external write beyond drafts, no policy change |
 | `reviewer` | verifier | Read assigned roots, run tests and checks, capture screenshots, write evidence | No source writes, no merge or publish |
-| `support` | — | Read tickets, read logs, run diagnostics on allowlisted machines | No source writes, no ticket writes without approval |
-| `security` | — | Read advisories, scan code and dependencies, write findings | No remediation writes without approval |
+| `support` | none | Read tickets, read logs, run diagnostics on allowlisted machines | No source writes, no ticket writes without approval |
+| `security` | none | Read advisories, scan code and dependencies, write findings | No remediation writes without approval |
 | `integrator` | connector | The only bot with external write tokens, queued and rate-limited | No publish without explicit human approval |
 
 Domain examples:
@@ -2662,8 +2664,8 @@ All variants include: a terminal, a file manager, a screenshot tool, a clipboard
 Look-and-feel profiles:
 
 - `match-host` (default): the agent detects the host OS and desktop, and picks the closest profile.
-  - Windows host: `windows-like` — a bottom taskbar with a centered start area, a light or dark accent theme, and a familiar file manager layout.
-  - macOS host: `macos-like` — a top menu bar, a bottom dock, and a light or dark theme.
+  - Windows host: `windows-like`, a bottom taskbar with a centered start area, a light or dark accent theme, and a familiar file manager layout.
+  - macOS host: `macos-like`, a top menu bar, a bottom dock, and a light or dark theme.
   - Linux host: match the detected desktop (GNOME, KDE, Xfce, or Cinnamon) or use `ubuntu-default`.
 - Explicit profiles: `windows-like`, `macos-like`, `gnome-like`, `kde-like`, `ubuntu-default`, `minimal`.
 - The user can set a profile per user, per machine, or per container. The container dialog shows a preview screenshot.

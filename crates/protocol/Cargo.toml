@@ -1,0 +1,23 @@
+[package]
+name = "aerie-protocol"
+description = "Versioned wire protocol shared by the Aerie hub and the Aerie agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+aerie-core.workspace = true
+aerie-policy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true

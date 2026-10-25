@@ -1,0 +1,31 @@
+[package]
+name = "aerie-agent"
+description = "The Aerie machine daemon: local policy, jobs, terminals, and files"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "aerie-agent"
+path = "src/main.rs"
+
+[dependencies]
+aerie-core.workspace = true
+aerie-policy.workspace = true
+aerie-protocol.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

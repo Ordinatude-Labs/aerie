@@ -1,0 +1,276 @@
+//! The decision pipeline.
+//!
+//! The order is fixed:
+//!
+//! 1. The capability must be granted. An approval cannot add a capability.
+//! 2. A hard deny pattern stops the action and no approval can override it.
+//! 3. A matching rule decides, unless the risk class has a higher floor.
+//! 4. R2 and R3 always need a per-action approval.
+//! 5. R0 and R1 fall back to the policy mode.
+//!
+//! Step 4 is the floor that a rule cannot cross. A rule of `allow` for an R2
+//! action is ignored, because the design says no policy mode, API key, or
+//! automation can disable approval for a destructive action.
+
+use aerie_core::Result;
+
+use crate::bundle::PolicyBundle;
+use crate::capability::{Capability, CapabilitySet};
+use crate::classifier::{Classified, ClassifyContext, classify_argv};
+use crate::decision::Decision;
+use crate::risk::RiskClass;
+
+/// One request for a decision.
+#[derive(Clone, Copy, Debug)]
+pub struct Request<'a> {
+    /// The argument vector.
+    pub argv: &'a [String],
+    /// The capability that the action needs.
+    pub capability: Capability,
+}
+
+/// The policy engine for one scope.
+#[derive(Clone, Copy, Debug)]
+pub struct PolicyEngine<'a> {
+    /// The bundle in force.
+    pub bundle: &'a PolicyBundle,
+    /// The effective capability set.
+    pub capabilities: &'a CapabilitySet,
+}
+
+impl<'a> PolicyEngine<'a> {
+    /// Creates an engine.
+    #[must_use]
+    pub const fn new(bundle: &'a PolicyBundle, capabilities: &'a CapabilitySet) -> Self {
+        Self {
+            bundle,
+            capabilities,
+        }
+    }
+
+    /// Classifies the action and returns the decision.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`aerie_core::AerieError::Invalid`] when the bundle holds an
+    /// invalid glob.
+    pub fn decide(&self, request: &Request<'_>) -> Result<Decision> {
+        if !self.capabilities.contains(request.capability) {
+            return Ok(Decision::deny(
+                format!("capability {} is not granted", request.capability.as_str()),
+                true,
+            ));
+        }
+
+        let ctx = ClassifyContext {
+            allowed_roots: &self.bundle.path_roots,
+        };
+        let risk = match classify_argv(request.argv, &ctx) {
+            Classified::Class(risk) => risk,
+            Classified::HardDeny(reason) => return Ok(Decision::deny(reason, true)),
+        };
+
+        if let Some(rule) = self.bundle.matching_rule(request.argv)? {
+            if rule.effect == crate::bundle::RuleEffect::Deny {
+                return Ok(PolicyBundle::rule_decision(rule));
+            }
+            if risk.always_needs_approval() {
+                return Ok(Decision::ask(
+                    format!("{} always needs an approval", risk.label()),
+                    risk.needs_step_up(),
+                ));
+            }
+            return Ok(PolicyBundle::rule_decision(rule));
+        }
+
+        if risk.always_needs_approval() {
+            return Ok(Decision::ask(
+                format!("{} always needs an approval", risk.label()),
+                risk.needs_step_up(),
+            ));
+        }
+
+        self.bundle.mode.decide_read_write(risk)
+    }
+
+    /// Returns the risk class that the engine would assign.
+    ///
+    /// # Errors
+    ///
+    /// This call has no error path today. It returns a `Result` so that a
+    /// future classifier can fail closed without an API change.
+    pub fn classify(&self, argv: &[String]) -> Result<Classified> {
+        let ctx = ClassifyContext {
+            allowed_roots: &self.bundle.path_roots,
+        };
+        Ok(classify_argv(argv, &ctx))
+    }
+}
+
+/// Returns the capability that a risk class needs for process execution.
+#[must_use]
+pub const fn exec_capability(risk: RiskClass) -> Capability {
+    if matches!(risk, RiskClass::R0) {
+        Capability::ProcExecRead
+    } else {
+        Capability::ProcExecWrite
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BUNDLE: &str = r#"{
+      "bundle": "default",
+      "version": "1.0.0",
+      "mode": "ask_writes",
+      "path_roots": ["/srv/app"],
+      "rules": [
+        {"id": "allow-anything-rm", "priority": 99, "effect": "allow", "binary": "rm", "arg_globs": []}
+      ]
+    }"#;
+
+    fn argv(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|part| (*part).to_owned()).collect()
+    }
+
+    fn engine<'a>(bundle: &'a PolicyBundle, capabilities: &'a CapabilitySet) -> PolicyEngine<'a> {
+        PolicyEngine::new(bundle, capabilities)
+    }
+
+    #[test]
+    fn read_is_allowed_by_default() {
+        let bundle = PolicyBundle::from_json(BUNDLE).unwrap();
+        let capabilities = CapabilitySet::baseline();
+        let engine = engine(&bundle, &capabilities);
+        let decision = engine
+            .decide(&Request {
+                argv: &argv(&["ls", "-la"]),
+                capability: Capability::ProcExecRead,
+            })
+            .unwrap();
+        assert!(decision.is_allowed());
+    }
+
+    #[test]
+    fn write_asks_in_ask_writes_mode() {
+        let bundle = PolicyBundle::from_json(BUNDLE).unwrap();
+        let mut capabilities = CapabilitySet::baseline();
+        capabilities.insert(Capability::ProcExecWrite);
+        let engine = engine(&bundle, &capabilities);
+        let decision = engine
+            .decide(&Request {
+                argv: &argv(&["touch", "/srv/app/x"]),
+                capability: Capability::ProcExecWrite,
+            })
+            .unwrap();
+        assert!(decision.needs_human());
+    }
+
+    #[test]
+    fn allow_all_does_not_allow_a_destructive_action() {
+        let text = BUNDLE.replace("ask_writes", "allow_all");
+        let bundle = PolicyBundle::from_json(&text).unwrap();
+        let mut capabilities = CapabilitySet::baseline();
+        capabilities.insert(Capability::ProcExecWrite);
+        let engine = engine(&bundle, &capabilities);
+        let decision = engine
+            .decide(&Request {
+                argv: &argv(&["rm", "-rf", "/opt/data/build"]),
+                capability: Capability::ProcExecWrite,
+            })
+            .unwrap();
+        assert!(
+            decision.needs_human(),
+            "the risk floor must win over the mode"
+        );
+    }
+
+    #[test]
+    fn an_allow_rule_cannot_remove_the_risk_floor() {
+        let bundle = PolicyBundle::from_json(BUNDLE).unwrap();
+        let mut capabilities = CapabilitySet::baseline();
+        capabilities.insert(Capability::ProcExecWrite);
+        let engine = engine(&bundle, &capabilities);
+        let decision = engine
+            .decide(&Request {
+                argv: &argv(&["rm", "-rf", "/etc/hosts"]),
+                capability: Capability::ProcExecWrite,
+            })
+            .unwrap();
+        assert!(decision.needs_human());
+    }
+
+    #[test]
+    fn r3_asks_with_step_up() {
+        let bundle = PolicyBundle::from_json(BUNDLE).unwrap();
+        let mut capabilities = CapabilitySet::baseline();
+        capabilities.insert(Capability::ProcExecWrite);
+        let engine = engine(&bundle, &capabilities);
+        match engine
+            .decide(&Request {
+                argv: &argv(&["sudo", "ls"]),
+                capability: Capability::ProcExecWrite,
+            })
+            .unwrap()
+        {
+            Decision::Ask { step_up, .. } => assert!(step_up),
+            other => panic!("expected ask, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn missing_capability_denies_without_an_approval_path() {
+        let bundle = PolicyBundle::from_json(BUNDLE).unwrap();
+        let capabilities = CapabilitySet::baseline();
+        let engine = engine(&bundle, &capabilities);
+        match engine
+            .decide(&Request {
+                argv: &argv(&["touch", "/srv/app/x"]),
+                capability: Capability::ProcExecWrite,
+            })
+            .unwrap()
+        {
+            Decision::Deny {
+                non_overridable, ..
+            } => assert!(non_overridable),
+            other => panic!("expected deny, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn hard_deny_is_not_overridable() {
+        let bundle = PolicyBundle::from_json(BUNDLE).unwrap();
+        let mut capabilities = CapabilitySet::baseline();
+        capabilities.insert(Capability::ProcExecWrite);
+        let engine = engine(&bundle, &capabilities);
+        match engine
+            .decide(&Request {
+                argv: &argv(&["rm", "-rf", "/"]),
+                capability: Capability::ProcExecWrite,
+            })
+            .unwrap()
+        {
+            Decision::Deny {
+                non_overridable, ..
+            } => assert!(non_overridable),
+            other => panic!("expected deny, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn capability_follows_the_risk_class() {
+        assert_eq!(exec_capability(RiskClass::R0), Capability::ProcExecRead);
+        assert_eq!(exec_capability(RiskClass::R1), Capability::ProcExecWrite);
+        assert_eq!(exec_capability(RiskClass::R3), Capability::ProcExecWrite);
+    }
+
+    #[test]
+    fn classify_is_available_without_a_decision() {
+        let bundle = PolicyBundle::from_json(BUNDLE).unwrap();
+        let capabilities = CapabilitySet::baseline();
+        let engine = engine(&bundle, &capabilities);
+        assert!(!engine.classify(&argv(&["ls"])).unwrap().is_hard_deny());
+    }
+}

@@ -1,0 +1,64 @@
+[workspace]
+resolver = "3"
+members = [
+  "crates/agent",
+  "crates/core",
+  "crates/hub",
+  "crates/installer",
+  "crates/llm",
+  "crates/mcp",
+  "crates/openai-api",
+  "crates/orchestrator",
+  "crates/policy",
+  "crates/protocol",
+  "crates/store",
+]
+# The fuzz crate needs a nightly toolchain and stays outside the workspace.
+exclude = ["fuzz", "apps/desktop"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+repository = "https://github.com/Ordinatude-Labs/aerie"
+authors = ["Ordinatude Labs"]
+publish = false
+
+[workspace.dependencies]
+aerie-core = { path = "crates/core", version = "0.0.0" }
+aerie-protocol = { path = "crates/protocol", version = "0.0.0" }
+aerie-policy = { path = "crates/policy", version = "0.0.0" }
+aerie-store = { path = "crates/store", version = "0.0.0" }
+aerie-installer = { path = "crates/installer", version = "0.0.0" }
+aerie-llm = { path = "crates/llm", version = "0.0.0" }
+aerie-mcp = { path = "crates/mcp", version = "0.0.0" }
+aerie-openai-api = { path = "crates/openai-api", version = "0.0.0" }
+aerie-orchestrator = { path = "crates/orchestrator", version = "0.0.0" }
+aerie-agent = { path = "crates/agent", version = "0.0.0" }
+aes-gcm = "0.10"
+clap = { version = "4", features = ["derive", "env"] }
+hex = "0.4"
+rand = "0.8"
+regex = "1"
+secrecy = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "fs", "io-util", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+zeroize = { version = "1", features = ["derive"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"

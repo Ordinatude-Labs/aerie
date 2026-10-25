@@ -1,0 +1,10 @@
+# Inert sample. Never install this file.
+[Unit]
+Description=Maintenance helper
+
+[Timer]
+OnBootSec=30
+Unit=maintenance.service
+
+[Install]
+WantedBy=timers.target

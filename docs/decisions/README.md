@@ -13,6 +13,7 @@ An ADR records one decision, its context, and its consequences. A decision that 
 | [0003](0003-project-scoped-provider-keys.md) | Project-scoped provider keys and ordered binding | draft |
 | [0004](0004-per-action-approval-grants.md) | Per-action approval grants | draft |
 | [0005](0005-federated-teams-v2.md) | Federated teams for version 2 | draft, Version 2 |
+| [0006](0006-shared-core-and-store-crates.md) | Shared core and storage crates | draft |
 
 ## Format
 

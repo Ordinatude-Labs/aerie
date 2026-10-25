@@ -1,0 +1,16 @@
+{
+  "bundle": "default",
+  "version": "1.0.0",
+  "mode": "ask_writes",
+  "path_roots": [],
+  "protected_paths": [],
+  "rules": [
+    {
+      "id": "allow-git-read",
+      "priority": 10,
+      "effect": "allow",
+      "binary": "git",
+      "arg_globs": ["status*", "diff*", "log*", "show*", "rev-parse*"]
+    }
+  ]
+}

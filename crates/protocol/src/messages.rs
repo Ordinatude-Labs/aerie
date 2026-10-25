@@ -1,0 +1,832 @@
+//! Message families.
+//!
+//! Every body struct rejects an unknown field. The family name in `type` is a
+//! closed set: an unknown name fails to parse.
+
+use std::collections::BTreeMap;
+
+use aerie_core::{JobId, MachineId, RequestId};
+use aerie_policy::{ActionDescriptor, ApprovalGrant, NetworkPolicy, RiskClass};
+use serde::{Deserialize, Serialize};
+
+use crate::version::Version;
+
+/// One message body, tagged by family name.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum Payload {
+    /// First message from an agent. Carries the version and the machine facts.
+    #[serde(rename = "hello")]
+    Hello(Hello),
+    /// The hub accepts the agent. Carries the pinned approval key.
+    #[serde(rename = "welcome")]
+    Welcome(Welcome),
+    /// The hub refuses the agent.
+    #[serde(rename = "rejected")]
+    Rejected(Rejected),
+    /// A keep-alive with the agent integrity hash.
+    #[serde(rename = "heartbeat")]
+    Heartbeat(Heartbeat),
+    /// Machine metrics for the fleet view.
+    #[serde(rename = "stats")]
+    Stats(Stats),
+    /// Start a job on the machine.
+    #[serde(rename = "job.start")]
+    JobStart(JobStart),
+    /// The job started and has a process identifier.
+    #[serde(rename = "job.started")]
+    JobStarted(JobStarted),
+    /// One output chunk.
+    #[serde(rename = "job.output")]
+    JobOutput(JobOutput),
+    /// The job ended.
+    #[serde(rename = "job.exit")]
+    JobExit(JobExit),
+    /// Cancel a running job.
+    #[serde(rename = "job.cancel")]
+    JobCancel(JobCancel),
+    /// Open an interactive terminal.
+    #[serde(rename = "pty.open")]
+    PtyOpen(PtyOpen),
+    /// The terminal is ready.
+    #[serde(rename = "pty.opened")]
+    PtyOpened(PtyOpened),
+    /// Terminal input from the user.
+    #[serde(rename = "pty.input")]
+    PtyInput(PtyInput),
+    /// Terminal output to the user.
+    #[serde(rename = "pty.output")]
+    PtyOutput(PtyOutput),
+    /// Resize the terminal window.
+    #[serde(rename = "pty.resize")]
+    PtyResize(PtyResize),
+    /// Close the terminal.
+    #[serde(rename = "pty.close")]
+    PtyClose(PtyClose),
+    /// Read a file.
+    #[serde(rename = "fs.read")]
+    FsRead(FsRead),
+    /// The contents of a file.
+    #[serde(rename = "fs.read_result")]
+    FsReadResult(FsReadResult),
+    /// Write a file.
+    #[serde(rename = "fs.write")]
+    FsWrite(FsWrite),
+    /// Apply a patch to a file.
+    #[serde(rename = "fs.patch")]
+    FsPatch(FsPatch),
+    /// List a directory.
+    #[serde(rename = "fs.list")]
+    FsList(FsList),
+    /// One directory entry.
+    #[serde(rename = "fs.entry")]
+    FsEntry(FsEntry),
+    /// Stat a path.
+    #[serde(rename = "fs.stat")]
+    FsStat(FsStat),
+    /// Metadata for a path.
+    #[serde(rename = "fs.stat_result")]
+    FsStatResult(FsStatResult),
+    /// Search inside a root.
+    #[serde(rename = "fs.search")]
+    FsSearch(FsSearch),
+    /// Plan a persistence change.
+    #[serde(rename = "fs.persist.plan")]
+    FsPersistPlan(FsPersistPlan),
+    /// Apply a planned persistence change.
+    #[serde(rename = "fs.persist.apply")]
+    FsPersistApply(FsPersistApply),
+    /// Revert a persistence change.
+    #[serde(rename = "fs.persist.revert")]
+    FsPersistRevert(FsPersistRevert),
+    /// Start a screen capture session.
+    #[serde(rename = "capture.start")]
+    CaptureStart(CaptureStart),
+    /// One captured frame.
+    #[serde(rename = "capture.frame")]
+    CaptureFrame(CaptureFrame),
+    /// Stop a capture session.
+    #[serde(rename = "capture.stop")]
+    CaptureStop(CaptureStop),
+    /// List the windows that the agent can capture.
+    #[serde(rename = "capture.list_windows")]
+    CaptureListWindows(CaptureListWindows),
+    /// The hub asks the user for a decision.
+    #[serde(rename = "approval.request")]
+    ApprovalRequest(ApprovalRequest),
+    /// The hub sends the decision to the agent.
+    #[serde(rename = "approval.decision")]
+    ApprovalDecision(ApprovalDecision),
+    /// List the MCP servers on the machine.
+    #[serde(rename = "mcp.list")]
+    McpList(McpList),
+    /// Call a tool on an MCP server.
+    #[serde(rename = "mcp.call")]
+    McpCall(McpCall),
+    /// Update the agent to a signed release.
+    #[serde(rename = "agent.update")]
+    AgentUpdate(AgentUpdate),
+    /// Restart the agent.
+    #[serde(rename = "agent.restart")]
+    AgentRestart(AgentRestart),
+}
+
+/// First message from an agent.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hello {
+    /// The agent build version.
+    pub agent_version: String,
+    /// The machine identifier after enrolment. Absent before enrolment.
+    pub machine_id: Option<MachineId>,
+    /// The host name. The hub shows it; the UI never assumes it is unique.
+    pub hostname: String,
+    /// The operating system family.
+    pub os: String,
+    /// The CPU architecture.
+    pub arch: String,
+    /// The capability names that the agent offers.
+    pub capabilities: Vec<String>,
+}
+
+/// The hub accepts the agent.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Welcome {
+    /// The hub build version.
+    pub hub_version: String,
+    /// The protocol version of the hub.
+    pub protocol: Version,
+    /// The machine identifier that the hub assigned.
+    pub machine_id: MachineId,
+    /// How often the agent must send a heartbeat, in seconds.
+    pub heartbeat_interval_secs: u32,
+    /// The Ed25519 approval public key, in hex. The agent pins it.
+    pub approval_public_key: String,
+    /// The effective capability names for this machine.
+    pub capabilities: Vec<String>,
+}
+
+/// Why the hub refused the agent.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RejectReason {
+    /// The protocol version is not compatible.
+    VersionIncompatible,
+    /// The enrolment token is not valid.
+    BadEnrolmentToken,
+    /// The machine is not enrolled.
+    UnknownMachine,
+    /// The machine is revoked.
+    RevokedMachine,
+    /// The machine is quarantined after an integrity mismatch.
+    Quarantined,
+}
+
+/// The hub refuses the agent.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rejected {
+    /// The machine-readable reason.
+    pub reason: RejectReason,
+    /// A short explanation for the log.
+    pub message: String,
+}
+
+/// A keep-alive with the agent integrity hash.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Heartbeat {
+    /// When the agent sent the message, in Unix seconds.
+    pub sent_at: i64,
+    /// The SHA-256 of the agent binary, in hex.
+    pub integrity_hash: String,
+    /// The one-minute load average.
+    pub load1: f32,
+}
+
+/// Machine metrics for the fleet view.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Stats {
+    /// CPU use in percent.
+    pub cpu_percent: f32,
+    /// Used memory in bytes.
+    pub mem_used_bytes: u64,
+    /// Total memory in bytes.
+    pub mem_total_bytes: u64,
+    /// Free disk in bytes on the data volume.
+    pub disk_free_bytes: u64,
+    /// Total disk in bytes on the data volume.
+    pub disk_total_bytes: u64,
+    /// Host uptime in seconds.
+    pub uptime_secs: u64,
+}
+
+/// Start a job on the machine.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobStart {
+    /// The job identifier.
+    pub job_id: JobId,
+    /// The argument vector. The agent never passes this through a shell.
+    pub argv: Vec<String>,
+    /// The working directory.
+    pub cwd: String,
+    /// The environment. The agent strips its own secrets before it runs.
+    pub env: BTreeMap<String, String>,
+    /// The wall-clock limit in seconds.
+    pub timeout_secs: u32,
+    /// The network policy for the job.
+    pub network_policy: NetworkPolicy,
+    /// The risk class that the hub assigned.
+    pub risk_class: RiskClass,
+    /// The approval for an R2 or R3 action. Absent for R0 and R1.
+    pub approval: Option<ApprovalGrant>,
+}
+
+/// The job started.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobStarted {
+    /// The job identifier.
+    pub job_id: JobId,
+    /// The process identifier of the job leader.
+    pub pid: u32,
+    /// When the job started, in Unix seconds.
+    pub started_at: i64,
+}
+
+/// Which output stream a chunk came from.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stream {
+    /// Standard output.
+    Stdout,
+    /// Standard error.
+    Stderr,
+}
+
+/// One output chunk.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobOutput {
+    /// The job identifier.
+    pub job_id: JobId,
+    /// The sequence number. A gap stops the job.
+    pub seq: u64,
+    /// The stream.
+    pub stream: Stream,
+    /// The chunk in hex. Hex is larger than base64 but needs no dependency.
+    pub data_hex: String,
+    /// True when the agent redacted at least one secret in this chunk.
+    pub redacted: bool,
+}
+
+/// The job ended.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobExit {
+    /// The job identifier.
+    pub job_id: JobId,
+    /// The exit code when the process exited on its own.
+    pub exit_code: Option<i32>,
+    /// The signal number when the process was killed.
+    pub signal: Option<i32>,
+    /// The duration in milliseconds.
+    pub duration_ms: u64,
+    /// True when the output limit cut the capture.
+    pub truncated: bool,
+}
+
+/// Cancel a running job.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobCancel {
+    /// The job identifier.
+    pub job_id: JobId,
+    /// Why the hub cancelled the job.
+    pub reason: String,
+}
+
+/// Open an interactive terminal.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PtyOpen {
+    /// The terminal identifier.
+    pub terminal_id: String,
+    /// The shell to run.
+    pub shell: String,
+    /// The working directory.
+    pub cwd: String,
+    /// Columns.
+    pub cols: u16,
+    /// Rows.
+    pub rows: u16,
+    /// True when the session cannot write.
+    pub read_only: bool,
+}
+
+/// The terminal is ready.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PtyOpened {
+    /// The terminal identifier.
+    pub terminal_id: String,
+}
+
+/// Terminal input from the user.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PtyInput {
+    /// The terminal identifier.
+    pub terminal_id: String,
+    /// The input in hex.
+    pub data_hex: String,
+}
+
+/// Terminal output to the user.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PtyOutput {
+    /// The terminal identifier.
+    pub terminal_id: String,
+    /// The sequence number.
+    pub seq: u64,
+    /// The output in hex.
+    pub data_hex: String,
+}
+
+/// Resize the terminal window.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PtyResize {
+    /// The terminal identifier.
+    pub terminal_id: String,
+    /// Columns.
+    pub cols: u16,
+    /// Rows.
+    pub rows: u16,
+}
+
+/// Close the terminal.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PtyClose {
+    /// The terminal identifier.
+    pub terminal_id: String,
+}
+
+/// Read a file.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FsRead {
+    /// The path. The agent resolves it against the allowed roots.
+    pub path: String,
+    /// The maximum number of bytes to read.
+    pub max_bytes: u64,
+}
+
+/// The contents of a file.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FsReadResult {
+    /// The path that the agent read.
+    pub path: String,
+    /// The SHA-256 of the contents, in hex.
+    pub sha256: String,
+    /// The file size in bytes.
+    pub size: u64,
+    /// True when `max_bytes` cut the read.
+    pub truncated: bool,
+    /// The contents in hex.
+    pub data_hex: String,
+}
+
+/// Write a file.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FsWrite {
+    /// The path.
+    pub path: String,
+    /// The new contents in hex.
+    pub data_hex: String,
+    /// The SHA-256 of the file that the caller expects to replace.
+    pub expected_sha256: Option<String>,
+    /// The approval for the write.
+    pub approval: Option<ApprovalGrant>,
+}
+
+/// Apply a patch to a file.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FsPatch {
+    /// The path.
+    pub path: String,
+    /// The unified diff.
+    pub diff: String,
+    /// The SHA-256 of the file that the caller expects to patch.
+    pub expected_sha256: Option<String>,
+    /// The approval for the patch.
+    pub approval: Option<ApprovalGrant>,
+}
+
+/// List a directory.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FsList {
+    /// The directory.
+    pub path: String,
+}
+
+/// One directory entry.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FsEntry {
+    /// The path of the entry.
+    pub path: String,
+    /// True for a directory.
+    pub is_dir: bool,
+    /// The size in bytes.
+    pub size: u64,
+    /// The modification time in Unix seconds.
+    pub modified_at: i64,
+}
+
+/// Stat a path.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FsStat {
+    /// The path.
+    pub path: String,
+}
+
+/// Metadata for a path.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FsStatResult {
+    /// The path.
+    pub path: String,
+    /// True for a directory.
+    pub is_dir: bool,
+    /// True for a symbolic link.
+    pub is_symlink: bool,
+    /// The size in bytes.
+    pub size: u64,
+    /// The modification time in Unix seconds.
+    pub modified_at: i64,
+    /// The permission bits.
+    pub mode: u32,
+}
+
+/// Search inside a root.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FsSearch {
+    /// The root to search.
+    pub path: String,
+    /// The literal text to find.
+    pub query: String,
+    /// The maximum number of matches.
+    pub max_matches: u32,
+}
+
+/// Plan a persistence change.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FsPersistPlan {
+    /// The persistence path, for example a unit file or a cron file.
+    pub path: String,
+    /// The new contents in hex.
+    pub data_hex: String,
+    /// Why the change is needed. The user sees this text.
+    pub reason: String,
+}
+
+/// Apply a planned persistence change.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FsPersistApply {
+    /// The plan identifier from the plan step.
+    pub plan_id: String,
+    /// The SHA-256 of the plan body, so the user approves the exact change.
+    pub plan_sha256: String,
+    /// The approval for the change.
+    pub approval: ApprovalGrant,
+}
+
+/// Revert a persistence change.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FsPersistRevert {
+    /// The change identifier.
+    pub change_id: String,
+    /// The approval for the revert.
+    pub approval: ApprovalGrant,
+}
+
+/// Which surface to capture.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureScope {
+    /// The whole screen.
+    Screen,
+    /// One window.
+    Window,
+}
+
+/// Start a screen capture session.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaptureStart {
+    /// The capture identifier.
+    pub capture_id: String,
+    /// The surface.
+    pub scope: CaptureScope,
+    /// The window title when `scope` is `window`.
+    pub window_title: Option<String>,
+    /// The maximum number of frames.
+    pub max_frames: u32,
+    /// When the session expires, in Unix seconds.
+    pub expires_at: i64,
+}
+
+/// One captured frame.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaptureFrame {
+    /// The capture identifier.
+    pub capture_id: String,
+    /// The frame sequence number.
+    pub seq: u64,
+    /// The image format, for example `png`.
+    pub format: String,
+    /// The image SHA-256, in hex.
+    pub sha256: String,
+    /// The image in hex.
+    pub data_hex: String,
+    /// True when the local sensitive-content check flagged the frame.
+    pub sensitive: bool,
+}
+
+/// Stop a capture session.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaptureStop {
+    /// The capture identifier.
+    pub capture_id: String,
+}
+
+/// List the windows that the agent can capture.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaptureListWindows {
+    /// The request identifier that the reply must echo.
+    pub reply_to: RequestId,
+}
+
+/// The hub asks the user for a decision.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalRequest {
+    /// The approval identifier.
+    pub approval_id: String,
+    /// The exact action.
+    pub action: ActionDescriptor,
+    /// The SHA-256 of the canonical action, in hex.
+    pub action_hash: String,
+    /// The risk class.
+    pub risk_class: RiskClass,
+    /// When the request expires, in Unix seconds.
+    pub expires_at: i64,
+}
+
+/// The decision value.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalOutcome {
+    /// The user allowed this one action.
+    AllowOnce,
+    /// The user denied the action.
+    Deny,
+}
+
+/// The hub sends the decision to the agent.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalDecision {
+    /// The approval identifier.
+    pub approval_id: String,
+    /// The decision.
+    pub outcome: ApprovalOutcome,
+    /// The signed grant. Present only for `allow_once`.
+    pub grant: Option<ApprovalGrant>,
+}
+
+/// List the MCP servers on the machine.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpList {
+    /// The request identifier that the reply must echo.
+    pub reply_to: RequestId,
+}
+
+/// Call a tool on an MCP server.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpCall {
+    /// The server name.
+    pub server: String,
+    /// The tool name without the server prefix.
+    pub tool: String,
+    /// The arguments. The server validates them.
+    pub arguments: serde_json::Value,
+}
+
+/// Update the agent to a signed release.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentUpdate {
+    /// The target version.
+    pub target_version: String,
+    /// The SHA-256 of the artifact, in hex.
+    pub artifact_sha256: String,
+    /// The detached signature of the manifest, in hex.
+    pub signature: String,
+    /// The key identifier that signed the manifest.
+    pub key_id: String,
+}
+
+/// Restart the agent.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentRestart {
+    /// Why the hub asked for a restart.
+    pub reason: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Envelope;
+
+    fn round_trip(payload: Payload) {
+        let bytes = Envelope::new(payload.clone()).to_bytes().unwrap();
+        let back = Envelope::from_bytes(&bytes).unwrap();
+        assert_eq!(back.message, payload);
+    }
+
+    #[test]
+    fn all_families_round_trip() {
+        let grant = ApprovalGrant::unsigned_for_test("hash", 1);
+        let job_id = JobId::new();
+        round_trip(Payload::Stats(Stats {
+            cpu_percent: 1.0,
+            mem_used_bytes: 1,
+            mem_total_bytes: 2,
+            disk_free_bytes: 3,
+            disk_total_bytes: 4,
+            uptime_secs: 5,
+        }));
+        round_trip(Payload::JobStart(JobStart {
+            job_id,
+            argv: vec!["uname".to_owned(), "-a".to_owned()],
+            cwd: "/tmp".to_owned(),
+            env: BTreeMap::new(),
+            timeout_secs: 30,
+            network_policy: NetworkPolicy::None,
+            risk_class: RiskClass::R0,
+            approval: Some(grant.clone()),
+        }));
+        round_trip(Payload::JobOutput(JobOutput {
+            job_id,
+            seq: 1,
+            stream: Stream::Stdout,
+            data_hex: "00".to_owned(),
+            redacted: false,
+        }));
+        round_trip(Payload::JobExit(JobExit {
+            job_id,
+            exit_code: Some(0),
+            signal: None,
+            duration_ms: 5,
+            truncated: false,
+        }));
+        round_trip(Payload::JobCancel(JobCancel {
+            job_id,
+            reason: "user".to_owned(),
+        }));
+        round_trip(Payload::PtyOpen(PtyOpen {
+            terminal_id: "t1".to_owned(),
+            shell: "/bin/bash".to_owned(),
+            cwd: "/tmp".to_owned(),
+            cols: 80,
+            rows: 24,
+            read_only: true,
+        }));
+        round_trip(Payload::PtyOpened(PtyOpened {
+            terminal_id: "t1".to_owned(),
+        }));
+        round_trip(Payload::PtyInput(PtyInput {
+            terminal_id: "t1".to_owned(),
+            data_hex: "00".to_owned(),
+        }));
+        round_trip(Payload::PtyOutput(PtyOutput {
+            terminal_id: "t1".to_owned(),
+            seq: 2,
+            data_hex: "00".to_owned(),
+        }));
+        round_trip(Payload::PtyResize(PtyResize {
+            terminal_id: "t1".to_owned(),
+            cols: 100,
+            rows: 40,
+        }));
+        round_trip(Payload::PtyClose(PtyClose {
+            terminal_id: "t1".to_owned(),
+        }));
+        round_trip(Payload::FsRead(FsRead {
+            path: "/tmp/a".to_owned(),
+            max_bytes: 100,
+        }));
+        round_trip(Payload::FsReadResult(FsReadResult {
+            path: "/tmp/a".to_owned(),
+            sha256: "00".to_owned(),
+            size: 1,
+            truncated: false,
+            data_hex: "00".to_owned(),
+        }));
+        round_trip(Payload::FsList(FsList {
+            path: "/tmp".to_owned(),
+        }));
+        round_trip(Payload::FsEntry(FsEntry {
+            path: "/tmp/a".to_owned(),
+            is_dir: false,
+            size: 1,
+            modified_at: 1,
+        }));
+        round_trip(Payload::FsStat(FsStat {
+            path: "/tmp".to_owned(),
+        }));
+        round_trip(Payload::FsStatResult(FsStatResult {
+            path: "/tmp".to_owned(),
+            is_dir: true,
+            is_symlink: false,
+            size: 0,
+            modified_at: 1,
+            mode: 0o755,
+        }));
+        round_trip(Payload::FsSearch(FsSearch {
+            path: "/tmp".to_owned(),
+            query: "x".to_owned(),
+            max_matches: 10,
+        }));
+        round_trip(Payload::CaptureStart(CaptureStart {
+            capture_id: "c1".to_owned(),
+            scope: CaptureScope::Window,
+            window_title: Some("Editor".to_owned()),
+            max_frames: 4,
+            expires_at: 10,
+        }));
+        round_trip(Payload::CaptureFrame(CaptureFrame {
+            capture_id: "c1".to_owned(),
+            seq: 1,
+            format: "png".to_owned(),
+            sha256: "00".to_owned(),
+            data_hex: "89504e47".to_owned(),
+            sensitive: false,
+        }));
+        round_trip(Payload::CaptureStop(CaptureStop {
+            capture_id: "c1".to_owned(),
+        }));
+        round_trip(Payload::ApprovalDecision(ApprovalDecision {
+            approval_id: "a1".to_owned(),
+            outcome: ApprovalOutcome::AllowOnce,
+            grant: Some(grant),
+        }));
+        round_trip(Payload::AgentRestart(AgentRestart {
+            reason: "config".to_owned(),
+        }));
+    }
+
+    #[test]
+    fn dotted_family_names_are_stable() {
+        let bytes = Envelope::new(Payload::JobCancel(JobCancel {
+            job_id: JobId::new(),
+            reason: "r".to_owned(),
+        }))
+        .to_bytes()
+        .unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.contains(r#""type":"job.cancel""#));
+    }
+
+    #[test]
+    fn unknown_stream_is_refused() {
+        let text = format!(
+            r#"{{"protocol":{{"major":1,"minor":0}},"request_id":"{}","message":{{"type":"job.output","data":{{"job_id":"{}","seq":1,"stream":"sideways","data_hex":"00","redacted":false}}}}}}"#,
+            RequestId::new(),
+            JobId::new()
+        );
+        assert!(Envelope::from_bytes(text.as_bytes()).is_err());
+    }
+}

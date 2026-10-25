@@ -2,14 +2,51 @@
 
 Status: draft.
 
-A job has no network access by default. It reaches the network only through an approved scoped allowlist. Sandbox rules are declarative and a mandatory floor cannot be disabled without step-up.
+A job has no network by default. The network policy is enforced outside the command, not by reading the command text.
 
 Parent: [docs/README.md](../README.md).
+Design source: [7.10 Capabilities, destructive actions, and anti-rogue controls](../plan/implementation-plan.md#710-capabilities-destructive-actions-and-anti-rogue-controls), [7.16 Configurable sandbox rules](../plan/implementation-plan.md#716-configurable-sandbox-rules).
 
-## Design source
+## Network policy
 
-- [7.16 Configurable sandbox rules](../plan/implementation-plan.md#716-configurable-sandbox-rules)
+| Value | Meaning | Approval |
+|---|---|---|
+| `none` | Loopback only. DNS is blocked. This is the default. | None |
+| `hub` | The hub address and port only. | None, for the control channel |
+| `allowlist` | Named hosts and ports, with an expiry. | R2 per action |
 
-## Open items
+The type is `aerie_policy::NetworkPolicy`. It is part of the action hash, so a change to the policy invalidates an approval.
 
-- This document is a stub. Fill it from the design source at the phase gate that implements the area.
+## Enforcement
+
+| Platform | Mechanism | Level in v1 |
+|---|---|---|
+| Linux | Network namespace plus nftables, or a cgroup with nftables | Required |
+| Windows | Windows Filtering Platform for the job token or AppContainer | Strongest available |
+| macOS | Sandbox profile with network deny, or pf rules | Strongest available |
+| FreeBSD | pf rules, a jail, or a dedicated user | Strongest available |
+
+The UI and the doctor show the level that the machine reports. A machine that cannot enforce `none` shows a warning and refuses a job that needs the default level.
+
+## Anti-exfiltration rules
+
+- The control channel and a job use separate network identities.
+- The agent records connection attempts, DNS queries, and byte counts.
+- The agent redacts secrets from output before the hub stores anything.
+- A job has a read volume limit.
+- A large read or a large upload raises an alert.
+- A protected path is denied before the read starts.
+
+## Sandbox rules
+
+A sandbox rule is data with these fields: identifier, group, title, description, floor flag, default state, platform list, backend list, risk note, and a test fixture. An owner toggles a rule like an editor lint rule.
+
+The floor cannot be disabled without an admin step-up, an R3 approval, and an audit row.
+
+Phase 0 has no sandbox enforcement. The Phase 0 work is the `NetworkPolicy` type, the classifier classes, and the protected path list. The sandbox rule set, the assignment table, and the enforcement report land in Phase 1 and Phase 4.
+
+## Tests today
+
+- `classifier::tests::unknown_binary_is_r2` proves that an uncertain command does not run as a read.
+- `paths::tests::protected_paths_match` proves that a credential path is recognized.
+- `paths::tests::persistence_paths_match` proves that a persistence path is recognized.

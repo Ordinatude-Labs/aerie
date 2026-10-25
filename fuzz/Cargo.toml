@@ -1,0 +1,31 @@
+[package]
+name = "aerie-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+aerie-core = { path = "../crates/core" }
+aerie-policy = { path = "../crates/policy" }
+aerie-protocol = { path = "../crates/protocol" }
+libfuzzer-sys = "0.4"
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "envelope"
+path = "fuzz_targets/envelope.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "classifier"
+path = "fuzz_targets/classifier.rs"
+test = false
+doc = false
+
+[workspace]

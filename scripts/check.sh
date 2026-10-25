@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Runs the same checks as .github/workflows/ci.yml.
+# Usage: scripts/check.sh [--fix]
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+fix=0
+if [[ "${1:-}" == "--fix" ]]; then
+  fix=1
+fi
+
+echo "== format =="
+if [[ $fix -eq 1 ]]; then
+  cargo fmt --all
+else
+  cargo fmt --all --check
+fi
+
+echo "== clippy =="
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+echo "== test =="
+cargo test --workspace --all-features
+
+echo "== deny =="
+if command -v cargo-deny >/dev/null 2>&1; then
+  cargo deny check
+else
+  echo "cargo-deny is not installed; skipping. Install with: cargo install cargo-deny --locked"
+fi
+
+echo "== audit =="
+if command -v cargo-audit >/dev/null 2>&1; then
+  cargo audit --db "${AERIE_AUDIT_DB:-$HOME/.cargo/advisory-db-audit}"
+else
+  echo "cargo-audit is not installed; skipping. Install with: cargo install cargo-audit --locked"
+fi
+
+echo "== ui =="
+if command -v pnpm >/dev/null 2>&1; then
+  (cd ui && pnpm install --frozen-lockfile && pnpm lint && pnpm test && pnpm build)
+else
+  echo "pnpm is not installed; skipping the UI checks"
+fi
+
+echo "all checks passed"

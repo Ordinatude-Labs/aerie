@@ -1,0 +1,70 @@
+//! Protocol version and compatibility.
+
+use serde::{Deserialize, Serialize};
+
+/// The protocol version that this build speaks.
+pub const PROTOCOL_VERSION: Version = Version::new(1, 0);
+
+/// A protocol version.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Version {
+    /// The major number. A different major number is not compatible.
+    pub major: u16,
+    /// The minor number. A newer minor number adds fields.
+    pub minor: u16,
+}
+
+impl Version {
+    /// Creates a version.
+    #[must_use]
+    pub const fn new(major: u16, minor: u16) -> Self {
+        Self { major, minor }
+    }
+
+    /// Returns true when this side can talk to the other side.
+    ///
+    /// The major numbers must match. The other minor number must not be newer,
+    /// because a newer side can send a field that this side rejects.
+    #[must_use]
+    pub const fn is_compatible_with(&self, other: &Self) -> bool {
+        self.major == other.major && other.minor <= self.minor
+    }
+}
+
+impl std::fmt::Display for Version {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}", self.major, self.minor)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_version_is_compatible() {
+        assert!(PROTOCOL_VERSION.is_compatible_with(&PROTOCOL_VERSION));
+    }
+
+    #[test]
+    fn older_peer_minor_is_compatible() {
+        assert!(Version::new(1, 2).is_compatible_with(&Version::new(1, 1)));
+    }
+
+    #[test]
+    fn newer_peer_minor_is_refused() {
+        assert!(!Version::new(1, 1).is_compatible_with(&Version::new(1, 2)));
+    }
+
+    #[test]
+    fn different_major_is_refused() {
+        assert!(!Version::new(2, 0).is_compatible_with(&Version::new(1, 0)));
+        assert!(!Version::new(1, 0).is_compatible_with(&Version::new(2, 0)));
+    }
+
+    #[test]
+    fn display_is_dotted() {
+        assert_eq!(Version::new(1, 0).to_string(), "1.0");
+    }
+}

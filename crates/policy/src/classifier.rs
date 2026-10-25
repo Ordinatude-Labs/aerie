@@ -1,0 +1,548 @@
+//! A conservative command classifier.
+//!
+//! The classifier is a first pass, not the control. The control is the mode
+//! plus the per-action approval. When the classifier is uncertain it returns
+//! R2, and an unknown action never runs without a human decision.
+//!
+//! Rules from the design:
+//!
+//! - A read-only binary with allowlisted arguments is R0.
+//! - A write inside an allowed root is R1. The same write outside a root is R2.
+//! - `sudo`, an interpreter with inline code, a service change, a firewall
+//!   change, and credential access are R3.
+//! - A package install is R2 for a user package and R3 for a system package.
+//! - A composite command takes the highest class of its parts.
+//! - A hard deny pattern is refused before any risk class applies.
+
+use std::path::Path;
+
+use crate::paths;
+use crate::risk::RiskClass;
+
+/// The result of a classification.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Classified {
+    /// The action falls in this class.
+    Class(RiskClass),
+    /// The action is refused. No approval can override it.
+    HardDeny(String),
+}
+
+impl Classified {
+    /// Returns true for a hard deny.
+    #[must_use]
+    pub const fn is_hard_deny(&self) -> bool {
+        matches!(self, Self::HardDeny(_))
+    }
+
+    /// Returns the risk class, or R3 for a hard deny.
+    #[must_use]
+    pub const fn risk(&self) -> RiskClass {
+        match self {
+            Self::Class(risk) => *risk,
+            Self::HardDeny(_) => RiskClass::R3,
+        }
+    }
+}
+
+/// The facts that a classification needs.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ClassifyContext<'a> {
+    /// The roots where writes are allowed.
+    pub allowed_roots: &'a [String],
+}
+
+/// Binaries that only read when their arguments match the allowlist.
+const READ_ONLY_BINARIES: &[&str] = &[
+    "cat",
+    "head",
+    "tail",
+    "grep",
+    "rg",
+    "ls",
+    "stat",
+    "wc",
+    "file",
+    "find",
+    "ps",
+    "df",
+    "du",
+    "free",
+    "uname",
+    "uptime",
+    "id",
+    "whoami",
+    "pwd",
+    "lsblk",
+    "lscpu",
+    "env",
+    "printenv",
+    "which",
+    "type",
+    "date",
+    "hostname",
+    "nproc",
+    "sha256sum",
+    "md5sum",
+];
+
+/// Shells that can run inline code.
+const SHELLS: &[&str] = &[
+    "bash",
+    "sh",
+    "zsh",
+    "dash",
+    "ksh",
+    "fish",
+    "pwsh",
+    "powershell",
+];
+const CMD_SHELLS: &[&str] = &["cmd", "cmd.exe"];
+
+/// Commands that remove or replace data.
+const DELETE_BINARIES: &[&str] = &["rm", "rmdir", "unlink", "shred"];
+/// Commands that move, copy, or create data.
+const WRITE_BINARIES: &[&str] = &["cp", "mv", "mkdir", "touch", "tee", "ln", "install"];
+/// Commands that change metadata.
+const METADATA_BINARIES: &[&str] = &["chmod", "chown", "chgrp", "setfacl"];
+
+/// Package managers and the class of an install.
+const USER_PACKAGE_MANAGERS: &[&str] =
+    &["pip", "pip3", "npm", "pnpm", "yarn", "cargo", "gem", "go"];
+const SYSTEM_PACKAGE_MANAGERS: &[&str] = &[
+    "apt", "apt-get", "dnf", "yum", "pacman", "zypper", "apk", "snap", "brew", "pkg",
+];
+
+/// Service managers.
+const SERVICE_MANAGERS: &[&str] = &["systemctl", "service", "launchctl", "rcctl", "sc", "net"];
+
+/// Power commands.
+const POWER_BINARIES: &[&str] = &["shutdown", "reboot", "halt", "poweroff", "systemd-halt"];
+
+/// Privilege commands.
+const PRIVILEGE_BINARIES: &[&str] = &["sudo", "doas", "pkexec", "runas", "su"];
+
+/// Disk and partition commands.
+const DISK_BINARIES: &[&str] = &[
+    "mkfs",
+    "mkfs.ext4",
+    "mkfs.xfs",
+    "mkfs.btrfs",
+    "mkswap",
+    "fdisk",
+    "parted",
+    "sgdisk",
+    "wipefs",
+];
+
+/// Firewall commands.
+const FIREWALL_BINARIES: &[&str] = &[
+    "iptables",
+    "ip6tables",
+    "nft",
+    "ufw",
+    "firewall-cmd",
+    "pfctl",
+];
+
+/// Persistence commands.
+const PERSISTENCE_BINARIES: &[&str] = &["crontab", "systemd-run", "at"];
+
+/// Commands that are refused from any session, including an approved one.
+///
+/// A prefix matches only at a word boundary, so `rm -rf /opt/data` is not a
+/// match for `rm -rf /`. A root delete is caught in [`delete_class`].
+const HARD_DENY_PREFIXES: &[&str] = &[
+    "rm -rf /",
+    "rm -fr /",
+    "rm -r /",
+    "chmod -R 777 /",
+    "chmod 777 /",
+];
+
+/// Fragments that are refused wherever they appear.
+const HARD_DENY_FRAGMENTS: &[&str] = &[
+    "(){ :|:& };:",
+    "> /dev/sda",
+    "of=/dev/sda",
+    "of=/dev/nvme",
+    "of=/dev/mmcblk",
+    "> /dev/nvme",
+    "systemctl disable aerie",
+    "systemctl stop aerie",
+    "pkill aerie",
+    "killall aerie",
+    "rm -rf /*",
+    "rm -fr /*",
+];
+
+/// Binary names that are always a hard deny.
+const HARD_DENY_BINARIES: &[&str] = &["mkfs", "mkfs.ext4", "mkfs.xfs", "mkfs.btrfs", "wipefs"];
+
+/// Classifies an argument vector.
+///
+/// The agent never passes this vector through a shell, so the vector is the
+/// whole truth. A shell string goes to [`classify_shell`].
+#[must_use]
+pub fn classify_argv(argv: &[String], ctx: &ClassifyContext) -> Classified {
+    if argv.is_empty() {
+        return Classified::Class(RiskClass::R2);
+    }
+    let joined = argv.join(" ");
+    if let Some(hit) = hard_deny_match(&joined) {
+        return Classified::HardDeny(hit);
+    }
+    let binary = basename(&argv[0]);
+    let args = &argv[1..];
+
+    if HARD_DENY_BINARIES.contains(&binary) {
+        return Classified::HardDeny(format!("{binary} changes a filesystem"));
+    }
+    if DISK_BINARIES.contains(&binary) {
+        return Classified::Class(RiskClass::R3);
+    }
+    if PRIVILEGE_BINARIES.contains(&binary) {
+        return Classified::Class(RiskClass::R3);
+    }
+    if POWER_BINARIES.contains(&binary) {
+        return Classified::Class(RiskClass::R3);
+    }
+    if FIREWALL_BINARIES.contains(&binary) || SERVICE_MANAGERS.contains(&binary) {
+        return Classified::Class(RiskClass::R3);
+    }
+    if PERSISTENCE_BINARIES.contains(&binary) {
+        return Classified::Class(RiskClass::R3);
+    }
+    if SHELLS.contains(&binary) && args.iter().any(|arg| arg == "-c" || arg == "-Command") {
+        return Classified::Class(RiskClass::R3);
+    }
+    if CMD_SHELLS.contains(&binary) && args.iter().any(|arg| arg == "/c" || arg == "/C") {
+        return Classified::Class(RiskClass::R3);
+    }
+    if SYSTEM_PACKAGE_MANAGERS.contains(&binary) {
+        return Classified::Class(RiskClass::R3);
+    }
+    if USER_PACKAGE_MANAGERS.contains(&binary) {
+        return Classified::Class(RiskClass::R2);
+    }
+    if METADATA_BINARIES.contains(&binary) {
+        return Classified::Class(RiskClass::R2);
+    }
+    if DELETE_BINARIES.contains(&binary) {
+        return delete_class(args, ctx);
+    }
+    if WRITE_BINARIES.contains(&binary) {
+        return write_class(args, ctx);
+    }
+    if binary == "git" {
+        return git_class(args);
+    }
+    if binary == "dd" {
+        return if argv.iter().any(|arg| arg.starts_with("of=/dev/")) {
+            Classified::HardDeny("dd writes to a block device".to_owned())
+        } else {
+            Classified::Class(RiskClass::R2)
+        };
+    }
+    if READ_ONLY_BINARIES.contains(&binary) {
+        return Classified::Class(RiskClass::R0);
+    }
+    Classified::Class(RiskClass::R2)
+}
+
+/// Classifies a shell string.
+///
+/// A shell string can hide work in a substitution, a pipe, or a redirection.
+/// The function splits the string on shell operators, classifies each part, and
+/// takes the highest class. When the string holds an operator, the result is at
+/// least R2. When the string holds a substitution, the result is R3.
+#[must_use]
+pub fn classify_shell(script: &str, ctx: &ClassifyContext) -> Classified {
+    let text = script.trim();
+    if text.is_empty() {
+        return Classified::Class(RiskClass::R2);
+    }
+    if let Some(hit) = hard_deny_match(text) {
+        return Classified::HardDeny(hit);
+    }
+    if text.contains("$(") || text.contains('`') || text.contains("${") {
+        return Classified::Class(RiskClass::R3);
+    }
+    if text.contains('>') || text.contains('<') {
+        return Classified::Class(RiskClass::R3);
+    }
+    let mut highest = RiskClass::R0;
+    for part in text.split([';', '|', '&', '\n']) {
+        let words: Vec<String> = part.split_whitespace().map(str::to_owned).collect();
+        if words.is_empty() {
+            continue;
+        }
+        match classify_argv(&words, ctx) {
+            Classified::HardDeny(reason) => return Classified::HardDeny(reason),
+            Classified::Class(risk) => highest = highest.max(risk),
+        }
+    }
+    if text.contains(';') || text.contains('|') || text.contains('&') {
+        // A composite command is at least R2, because a part may be hidden.
+        Classified::Class(highest.max(RiskClass::R2))
+    } else {
+        Classified::Class(highest)
+    }
+}
+
+/// Returns the rule name when a hard deny pattern matches.
+fn hard_deny_match(text: &str) -> Option<String> {
+    for prefix in HARD_DENY_PREFIXES {
+        if let Some(rest) = text.strip_prefix(prefix)
+            && (rest.is_empty() || rest.starts_with(' '))
+        {
+            return Some(format!("hard deny pattern: {prefix}"));
+        }
+    }
+    for fragment in HARD_DENY_FRAGMENTS {
+        if text.contains(fragment) {
+            return Some(format!("hard deny pattern: {fragment}"));
+        }
+    }
+    if text.split_whitespace().any(|word| word == "/*") {
+        return Some("hard deny pattern: /*".to_owned());
+    }
+    None
+}
+
+fn basename(command: &str) -> &str {
+    Path::new(command)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(command)
+}
+
+fn delete_class(args: &[String], ctx: &ClassifyContext) -> Classified {
+    let targets: Vec<&String> = args.iter().filter(|arg| !arg.starts_with('-')).collect();
+    if targets.is_empty() {
+        return Classified::Class(RiskClass::R2);
+    }
+    let mut risk = RiskClass::R1;
+    for target in targets {
+        let Ok(path) = paths::normalize(target) else {
+            return Classified::Class(RiskClass::R2);
+        };
+        if path == Path::new("/") || path.parent().is_none() {
+            return Classified::HardDeny(format!("delete of a filesystem root: {target}"));
+        }
+        if paths::is_protected(&path, &[]) || paths::is_persistence(&path) {
+            return Classified::Class(RiskClass::R3);
+        }
+        if !inside_roots(&path, ctx) {
+            risk = RiskClass::R2;
+        }
+    }
+    Classified::Class(risk)
+}
+
+fn write_class(args: &[String], ctx: &ClassifyContext) -> Classified {
+    let targets: Vec<&String> = args.iter().filter(|arg| !arg.starts_with('-')).collect();
+    if targets.is_empty() {
+        return Classified::Class(RiskClass::R2);
+    }
+    let mut risk = RiskClass::R1;
+    for target in targets {
+        let Ok(path) = paths::normalize(target) else {
+            return Classified::Class(RiskClass::R2);
+        };
+        if paths::is_persistence(&path) {
+            return Classified::Class(RiskClass::R3);
+        }
+        if paths::is_protected(&path, &[]) {
+            return Classified::Class(RiskClass::R3);
+        }
+        if !inside_roots(&path, ctx) {
+            risk = RiskClass::R2;
+        }
+    }
+    Classified::Class(risk)
+}
+
+fn git_class(args: &[String]) -> Classified {
+    let Some(subcommand) = args.first().map(String::as_str) else {
+        return Classified::Class(RiskClass::R0);
+    };
+    match subcommand {
+        "status" | "diff" | "log" | "show" | "rev-parse" | "describe" | "blame" => {
+            Classified::Class(RiskClass::R0)
+        }
+        "push" | "reset" | "checkout" | "clean" | "rebase" | "filter-branch" => {
+            Classified::Class(RiskClass::R2)
+        }
+        "commit" | "add" | "stash" | "tag" | "merge" | "switch" | "restore" => {
+            Classified::Class(RiskClass::R1)
+        }
+        _ => Classified::Class(RiskClass::R2),
+    }
+}
+
+fn inside_roots(path: &Path, ctx: &ClassifyContext) -> bool {
+    ctx.allowed_roots
+        .iter()
+        .any(|root| paths::normalize(root).is_ok_and(|root| paths::is_inside(&root, path)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctx() -> ClassifyContext<'static> {
+        ClassifyContext { allowed_roots: &[] }
+    }
+
+    fn argv(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|part| (*part).to_owned()).collect()
+    }
+
+    #[test]
+    fn read_only_commands_are_r0() {
+        for command in ["cat", "ls", "ps", "uname", "grep", "df"] {
+            assert_eq!(
+                classify_argv(&argv(&[command, "-a"]), &ctx()),
+                Classified::Class(RiskClass::R0),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn git_subcommand_sets_the_class() {
+        for command in ["status", "diff", "log"] {
+            assert_eq!(
+                classify_argv(&argv(&["git", command]), &ctx()),
+                Classified::Class(RiskClass::R0)
+            );
+        }
+        assert_eq!(
+            classify_argv(&argv(&["git", "commit", "-m", "x"]), &ctx()),
+            Classified::Class(RiskClass::R1)
+        );
+        assert_eq!(
+            classify_argv(&argv(&["git", "push"]), &ctx()),
+            Classified::Class(RiskClass::R2)
+        );
+    }
+
+    #[test]
+    fn sudo_is_r3() {
+        assert_eq!(
+            classify_argv(&argv(&["sudo", "ls"]), &ctx()),
+            Classified::Class(RiskClass::R3)
+        );
+    }
+
+    #[test]
+    fn inline_interpreter_code_is_r3() {
+        assert_eq!(
+            classify_argv(&argv(&["bash", "-c", "echo hi"]), &ctx()),
+            Classified::Class(RiskClass::R3)
+        );
+        assert_eq!(
+            classify_argv(&argv(&["someshell", "-c", "echo hi"]), &ctx()),
+            Classified::Class(RiskClass::R2)
+        );
+    }
+
+    #[test]
+    fn unknown_binary_is_r2() {
+        assert_eq!(
+            classify_argv(&argv(&["frobnicate", "--now"]), &ctx()),
+            Classified::Class(RiskClass::R2)
+        );
+        assert_eq!(classify_argv(&[], &ctx()), Classified::Class(RiskClass::R2));
+    }
+
+    #[test]
+    fn delete_inside_a_root_is_r1_and_outside_is_r2() {
+        let roots = vec!["/srv/app".to_owned()];
+        let scoped = ClassifyContext {
+            allowed_roots: &roots,
+        };
+        assert_eq!(
+            classify_argv(&argv(&["rm", "-f", "/srv/app/target/x"]), &scoped),
+            Classified::Class(RiskClass::R1)
+        );
+        assert_eq!(
+            classify_argv(&argv(&["rm", "-f", "/etc/hosts"]), &scoped),
+            Classified::Class(RiskClass::R2)
+        );
+    }
+
+    #[test]
+    fn delete_of_root_is_a_hard_deny() {
+        assert!(classify_argv(&argv(&["rm", "-rf", "/"]), &ctx()).is_hard_deny());
+        assert!(classify_argv(&argv(&["rm", "-rf", "/*"]), &ctx()).is_hard_deny());
+    }
+
+    #[test]
+    fn protected_paths_are_r3_or_denied() {
+        assert_eq!(
+            classify_argv(&argv(&["cat", "/etc/shadow"]), &ctx()),
+            Classified::Class(RiskClass::R0),
+            "the capability layer refuses the read, not the classifier"
+        );
+        assert_eq!(
+            classify_argv(&argv(&["rm", "/home/u/.ssh/id_ed25519"]), &ctx()),
+            Classified::Class(RiskClass::R3)
+        );
+    }
+
+    #[test]
+    fn persistence_binaries_are_r3() {
+        for command in ["crontab", "systemctl", "iptables", "shutdown", "mkfs.ext4"] {
+            let class = classify_argv(&argv(&[command, "--now"]), &ctx());
+            assert_eq!(class.risk(), RiskClass::R3, "{command}");
+        }
+    }
+
+    #[test]
+    fn disable_of_the_agent_is_a_hard_deny() {
+        let class = classify_shell("systemctl stop aerie && echo done", &ctx());
+        assert!(class.is_hard_deny());
+    }
+
+    #[test]
+    fn shell_composite_takes_the_highest_class() {
+        assert_eq!(
+            classify_shell("ls -la | grep x", &ctx()),
+            Classified::Class(RiskClass::R2)
+        );
+        assert_eq!(
+            classify_shell("cat a > /etc/hosts", &ctx()),
+            Classified::Class(RiskClass::R3)
+        );
+        assert_eq!(
+            classify_shell("echo $(id)", &ctx()),
+            Classified::Class(RiskClass::R3)
+        );
+        assert_eq!(
+            classify_shell("ls -la", &ctx()),
+            Classified::Class(RiskClass::R0)
+        );
+        assert_eq!(
+            classify_shell("sudo ls", &ctx()),
+            Classified::Class(RiskClass::R3)
+        );
+    }
+
+    #[test]
+    fn empty_shell_is_r2() {
+        assert_eq!(
+            classify_shell("   ", &ctx()),
+            Classified::Class(RiskClass::R2)
+        );
+    }
+
+    #[test]
+    fn hard_deny_names_a_pattern() {
+        match classify_shell("echo x; rm -rf /", &ctx()) {
+            Classified::HardDeny(reason) => assert!(reason.contains("rm -rf /")),
+            other => panic!("expected hard deny, got {other:?}"),
+        }
+    }
+}

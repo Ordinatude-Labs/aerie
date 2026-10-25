@@ -1,0 +1,233 @@
+//! Path containment and the protected lists.
+//!
+//! The checks are lexical. They do not touch the filesystem, so they work
+//! before the agent opens a file. The agent repeats the check after it resolves
+//! a symbolic link.
+
+use std::path::{Component, Path, PathBuf};
+
+use aerie_core::{AerieError, Result};
+
+/// Paths that hold credentials. A job cannot read them without an approval.
+pub const PROTECTED_PATHS: &[&str] = &[
+    "~/.ssh",
+    "~/.gnupg",
+    "~/.aws",
+    "~/.azure",
+    "~/.config/gcloud",
+    "~/.kube",
+    "~/.docker/config.json",
+    "~/.config/gh",
+    "~/.password-store",
+    "~/.netrc",
+    "/etc/shadow",
+    "/etc/gshadow",
+    "/etc/sudoers",
+    "/etc/sudoers.d",
+    "/var/lib/aerie",
+    "/etc/aerie",
+    "/var/db/sudo",
+];
+
+/// Paths that start code at boot, at login, or at service start.
+///
+/// A change here is a persistence change. It is R3 and needs an approval for
+/// the exact diff.
+pub const PERSISTENCE_PATHS: &[&str] = &[
+    "/etc/cron.d",
+    "/etc/crontab",
+    "/var/spool/cron",
+    "/etc/systemd/system",
+    "/lib/systemd/system",
+    "/usr/lib/systemd/system",
+    "/etc/init.d",
+    "/etc/rc.local",
+    "/etc/rc.d",
+    "/Library/LaunchAgents",
+    "/Library/LaunchDaemons",
+    "~/.config/systemd/user",
+    "~/.config/autostart",
+    "~/.ssh/authorized_keys",
+    "~/.bashrc",
+    "~/.bash_profile",
+    "~/.profile",
+    "~/.zshrc",
+    "~/.config/fish/config.fish",
+];
+
+/// Normalizes a path without touching the filesystem.
+///
+/// The function removes `.` components and folds `..` where it can. It refuses
+/// a path that climbs above its start, and it refuses a NUL byte.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a NUL byte or an escaping `..`.
+pub fn normalize(path: &str) -> Result<PathBuf> {
+    if path.contains('\0') {
+        return Err(AerieError::Invalid("path holds a NUL byte".to_owned()));
+    }
+    let mut parts: Vec<Component<'_>> = Vec::new();
+    let mut depth = 0i32;
+    let mut rooted = false;
+    for component in Path::new(path).components() {
+        match component {
+            Component::Prefix(prefix) => {
+                parts.push(Component::Prefix(prefix));
+            }
+            Component::RootDir => {
+                rooted = true;
+                parts.push(Component::RootDir);
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if depth == 0 {
+                    return Err(AerieError::Invalid(format!(
+                        "path escapes its start: {path}"
+                    )));
+                }
+                depth -= 1;
+                parts.pop();
+            }
+            Component::Normal(name) => {
+                depth += 1;
+                parts.push(Component::Normal(name));
+            }
+        }
+    }
+    let mut out = PathBuf::new();
+    for part in parts {
+        out.push(part.as_os_str());
+    }
+    if out.as_os_str().is_empty() {
+        if rooted {
+            out.push(std::path::MAIN_SEPARATOR.to_string());
+        } else {
+            out.push(".");
+        }
+    }
+    Ok(out)
+}
+
+/// Returns true when `path` is inside `root` or is `root`.
+#[must_use]
+pub fn is_inside(root: &Path, path: &Path) -> bool {
+    path == root || path.starts_with(root)
+}
+
+/// Returns true when `path` is inside any of the roots.
+#[must_use]
+pub fn is_inside_any(roots: &[PathBuf], path: &Path) -> bool {
+    roots.iter().any(|root| is_inside(root, path))
+}
+
+/// Returns true when the path is in the protected list or matches an extra
+/// entry.
+#[must_use]
+pub fn is_protected(path: &Path, extra: &[String]) -> bool {
+    matches_any(PROTECTED_PATHS, path) || extra.iter().any(|entry| matches_one(entry, path))
+}
+
+/// Returns true when the path is in the persistence list.
+#[must_use]
+pub fn is_persistence(path: &Path) -> bool {
+    matches_any(PERSISTENCE_PATHS, path)
+}
+
+/// Returns the protected entries that match the path.
+///
+/// The UI shows the match, so the user knows why the action was refused.
+#[must_use]
+pub fn protected_matches(path: &Path) -> Vec<&'static str> {
+    PROTECTED_PATHS
+        .iter()
+        .copied()
+        .filter(|entry| matches_one(entry, path))
+        .collect()
+}
+
+fn matches_any(entries: &[&'static str], path: &Path) -> bool {
+    entries.iter().any(|entry| matches_one(entry, path))
+}
+
+fn matches_one(entry: &str, path: &Path) -> bool {
+    let Some(entry_path) = entry.strip_prefix("~/") else {
+        return path == Path::new(entry) || path.starts_with(Path::new(entry));
+    };
+    // A home-relative entry matches the same tail under any home directory.
+    // The agent resolves the real home and repeats the check.
+    path.to_string_lossy().contains(&format!("/{entry_path}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_folds_dot_and_parent() {
+        assert_eq!(
+            normalize("/srv/app/./src/../Cargo.toml").unwrap(),
+            Path::new("/srv/app/Cargo.toml")
+        );
+        assert_eq!(normalize("a/b/../c").unwrap(), Path::new("a/c"));
+        assert_eq!(normalize(".").unwrap(), Path::new("."));
+        assert_eq!(normalize("/").unwrap(), Path::new("/"));
+    }
+
+    #[test]
+    fn normalize_refuses_escape() {
+        assert!(normalize("../etc/passwd").is_err());
+        assert!(normalize("/../etc/passwd").is_err());
+        assert_eq!(
+            normalize("/srv/app/../../etc/passwd").unwrap(),
+            Path::new("/etc/passwd"),
+            "an absolute path may leave a root; the containment check catches it"
+        );
+        assert!(normalize("/srv/app/..").is_ok());
+    }
+
+    #[test]
+    fn normalize_refuses_nul() {
+        assert!(normalize("/tmp/a\0b").is_err());
+    }
+
+    #[test]
+    fn containment_is_strict_at_the_boundary() {
+        let root = Path::new("/srv/app");
+        assert!(is_inside(root, Path::new("/srv/app")));
+        assert!(is_inside(root, Path::new("/srv/app/src/main.rs")));
+        assert!(!is_inside(root, Path::new("/srv/application")));
+        assert!(!is_inside(root, Path::new("/srv")));
+    }
+
+    #[test]
+    fn protected_paths_match() {
+        assert!(is_protected(Path::new("/etc/shadow"), &[]));
+        assert!(is_protected(Path::new("/home/u/.ssh/id_ed25519"), &[]));
+        assert!(is_protected(Path::new("/var/lib/aerie/master.key"), &[]));
+        assert!(!is_protected(Path::new("/srv/app/src/main.rs"), &[]));
+    }
+
+    #[test]
+    fn extra_protected_entry_is_honored() {
+        let extra = vec!["/srv/secrets".to_owned()];
+        assert!(is_protected(Path::new("/srv/secrets/a"), &extra));
+        assert!(!is_protected(Path::new("/srv/other"), &extra));
+    }
+
+    #[test]
+    fn persistence_paths_match() {
+        assert!(is_persistence(Path::new("/etc/cron.d/job")));
+        assert!(is_persistence(Path::new("/home/u/.ssh/authorized_keys")));
+        assert!(is_persistence(Path::new("/home/u/.bashrc")));
+        assert!(!is_persistence(Path::new("/srv/app/README.md")));
+    }
+
+    #[test]
+    fn protected_matches_are_reportable() {
+        assert_eq!(
+            protected_matches(Path::new("/etc/shadow")),
+            vec!["/etc/shadow"]
+        );
+    }
+}

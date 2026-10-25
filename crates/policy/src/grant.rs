@@ -1,0 +1,291 @@
+//! The signed, single-use approval grant.
+//!
+//! The hub signs a grant with its Ed25519 key. The agent verifies the
+//! signature, the action hash, the expiry, and the single-use flag, then
+//! consumes the nonce. A mismatch stops the action.
+//!
+//! The model, an agent, an API key, and an MCP server cannot create a grant,
+//! because they do not hold the hub signing key.
+
+use aerie_core::hash::{hex_encode, sha256_hex};
+use aerie_core::{Nonce, Result, UserId};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use serde::{Deserialize, Serialize};
+
+/// What is signed. The signature covers the canonical JSON of this struct.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrantBody {
+    /// The approval identifier in the hub database.
+    pub approval_id: String,
+    /// The SHA-256 of the action descriptor, in hex.
+    pub action_hash: String,
+    /// The user who allowed the action.
+    pub approver_user_id: UserId,
+    /// The single-use value.
+    pub nonce: Nonce,
+    /// When the grant stops being valid, in Unix seconds.
+    pub expires_at: i64,
+    /// Always true. The field is explicit so a verifier must check it.
+    pub single_use: bool,
+}
+
+/// A signed approval.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalGrant {
+    /// The signed facts.
+    pub body: GrantBody,
+    /// The Ed25519 signature of the canonical body, in hex.
+    pub signature: String,
+    /// The hub key that signed the grant.
+    pub key_id: String,
+}
+
+/// Why a grant was refused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GrantError {
+    /// The grant is past its expiry.
+    Expired,
+    /// The grant belongs to another action.
+    ActionMismatch,
+    /// The signature does not verify under the pinned key.
+    BadSignature,
+    /// The grant is not marked single-use.
+    NotSingleUse,
+    /// The body cannot be written in canonical form.
+    Malformed,
+}
+
+impl std::fmt::Display for GrantError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = match self {
+            Self::Expired => "the grant expired",
+            Self::ActionMismatch => "the grant is for another action",
+            Self::BadSignature => "the grant signature is not valid",
+            Self::NotSingleUse => "the grant is not single-use",
+            Self::Malformed => "the grant body is malformed",
+        };
+        f.write_str(text)
+    }
+}
+
+impl std::error::Error for GrantError {}
+
+impl ApprovalGrant {
+    /// Signs a grant body with the hub key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`aerie_core::AerieError::Crypto`] when the body cannot be
+    /// written in canonical form.
+    pub fn sign(signing_key: &SigningKey, key_id: &str, body: GrantBody) -> Result<Self> {
+        let bytes = canonical_body(&body)?;
+        let signature: Signature = signing_key.sign(&bytes);
+        Ok(Self {
+            body,
+            signature: hex_encode(&signature.to_bytes()),
+            key_id: key_id.to_owned(),
+        })
+    }
+
+    /// Verifies the grant for one action at one time.
+    ///
+    /// The caller checks the nonce against its consumed set after this call
+    /// succeeds, and consumes it in the same transaction as the action.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GrantError`] when the grant is expired, belongs to another
+    /// action, is not single-use, or has a bad signature.
+    pub fn verify(
+        &self,
+        verifying_key: &VerifyingKey,
+        action_hash: &str,
+        now: i64,
+    ) -> std::result::Result<(), GrantError> {
+        if !self.body.single_use {
+            return Err(GrantError::NotSingleUse);
+        }
+        if self.body.action_hash != action_hash {
+            return Err(GrantError::ActionMismatch);
+        }
+        if self.body.expires_at <= now {
+            return Err(GrantError::Expired);
+        }
+        let bytes = canonical_body(&self.body).map_err(|_| GrantError::Malformed)?;
+        let signature_bytes = decode_hex(&self.signature).ok_or(GrantError::BadSignature)?;
+        let signature =
+            Signature::from_slice(&signature_bytes).map_err(|_| GrantError::BadSignature)?;
+        verifying_key
+            .verify(&bytes, &signature)
+            .map_err(|_| GrantError::BadSignature)
+    }
+
+    /// Builds an unsigned grant. Tests and protocol fixtures use it.
+    ///
+    /// A real grant always comes from [`ApprovalGrant::sign`].
+    #[doc(hidden)]
+    #[must_use]
+    pub fn unsigned_for_test(action_hash: &str, expires_at: i64) -> Self {
+        Self {
+            body: GrantBody {
+                approval_id: "test".to_owned(),
+                action_hash: action_hash.to_owned(),
+                approver_user_id: UserId::new(),
+                nonce: Nonce::new(),
+                expires_at,
+                single_use: true,
+            },
+            signature: "0".repeat(128),
+            key_id: "test".to_owned(),
+        }
+    }
+}
+
+fn canonical_body(body: &GrantBody) -> Result<Vec<u8>> {
+    let value = serde_json::to_value(body)
+        .map_err(|e| aerie_core::AerieError::Crypto(format!("grant body: {e}")))?;
+    aerie_core::canonical::to_canonical_bytes(&value)
+        .map_err(|e| aerie_core::AerieError::Crypto(format!("grant body: {e}")))
+}
+
+fn decode_hex(text: &str) -> Option<Vec<u8>> {
+    if text.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(text.len() / 2);
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        let high = (bytes[index] as char).to_digit(16)?;
+        let low = (bytes[index + 1] as char).to_digit(16)?;
+        out.push(u8::try_from(high * 16 + low).ok()?);
+        index += 2;
+    }
+    Some(out)
+}
+
+/// Returns the SHA-256 of the canonical body, in hex.
+///
+/// The hub stores it with the audit row, so a re-signed grant with the same
+/// body is detectable.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError::Crypto`] when the body cannot be written
+/// in canonical form.
+pub fn grant_body_sha256(body: &GrantBody) -> Result<String> {
+    Ok(sha256_hex(&canonical_body(body)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::rngs::OsRng;
+
+    fn signing_key() -> SigningKey {
+        SigningKey::generate(&mut OsRng)
+    }
+
+    fn body(action_hash: &str, expires_at: i64) -> GrantBody {
+        GrantBody {
+            approval_id: "a1".to_owned(),
+            action_hash: action_hash.to_owned(),
+            approver_user_id: UserId::new(),
+            nonce: Nonce::new(),
+            expires_at,
+            single_use: true,
+        }
+    }
+
+    #[test]
+    fn valid_grant_verifies() {
+        let key = signing_key();
+        let grant = ApprovalGrant::sign(&key, "key1", body("abc", 100)).unwrap();
+        assert!(grant.verify(&key.verifying_key(), "abc", 99).is_ok());
+    }
+
+    #[test]
+    fn expired_grant_is_refused() {
+        let key = signing_key();
+        let grant = ApprovalGrant::sign(&key, "key1", body("abc", 100)).unwrap();
+        assert_eq!(
+            grant.verify(&key.verifying_key(), "abc", 100),
+            Err(GrantError::Expired)
+        );
+    }
+
+    #[test]
+    fn grant_for_another_action_is_refused() {
+        let key = signing_key();
+        let grant = ApprovalGrant::sign(&key, "key1", body("abc", 100)).unwrap();
+        assert_eq!(
+            grant.verify(&key.verifying_key(), "def", 99),
+            Err(GrantError::ActionMismatch)
+        );
+    }
+
+    #[test]
+    fn bad_signature_is_refused() {
+        let key = signing_key();
+        let other = signing_key();
+        let grant = ApprovalGrant::sign(&key, "key1", body("abc", 100)).unwrap();
+        assert_eq!(
+            grant.verify(&other.verifying_key(), "abc", 99),
+            Err(GrantError::BadSignature)
+        );
+    }
+
+    #[test]
+    fn tampered_body_is_refused() {
+        let key = signing_key();
+        let mut grant = ApprovalGrant::sign(&key, "key1", body("abc", 100)).unwrap();
+        grant.body.expires_at = 10_000;
+        assert_eq!(
+            grant.verify(&key.verifying_key(), "abc", 99),
+            Err(GrantError::BadSignature)
+        );
+    }
+
+    #[test]
+    fn non_single_use_grant_is_refused() {
+        let key = signing_key();
+        let mut facts = body("abc", 100);
+        facts.single_use = false;
+        let grant = ApprovalGrant::sign(&key, "key1", facts).unwrap();
+        assert_eq!(
+            grant.verify(&key.verifying_key(), "abc", 99),
+            Err(GrantError::NotSingleUse)
+        );
+    }
+
+    #[test]
+    fn malformed_signature_hex_is_refused() {
+        let key = signing_key();
+        let mut grant = ApprovalGrant::sign(&key, "key1", body("abc", 100)).unwrap();
+        grant.signature = "zz".to_owned();
+        assert_eq!(
+            grant.verify(&key.verifying_key(), "abc", 99),
+            Err(GrantError::BadSignature)
+        );
+    }
+
+    #[test]
+    fn body_hash_is_stable() {
+        let facts = body("abc", 100);
+        assert_eq!(
+            grant_body_sha256(&facts).unwrap(),
+            grant_body_sha256(&facts).unwrap()
+        );
+    }
+
+    #[test]
+    fn grant_json_round_trips() {
+        let key = signing_key();
+        let grant = ApprovalGrant::sign(&key, "key1", body("abc", 100)).unwrap();
+        let json = serde_json::to_string(&grant).unwrap();
+        let back: ApprovalGrant = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, grant);
+    }
+}

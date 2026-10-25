@@ -1,0 +1,254 @@
+//! The append-only audit log with a SHA-256 hash chain.
+//!
+//! Each row holds the hash of the row before it. A change to any row breaks the
+//! chain at that row, and [`verify_chain`] reports the first broken row.
+//!
+//! The table rejects `UPDATE` and `DELETE` with a trigger. The trigger is a
+//! guard, not the detection: an attacker with database access can drop it. The
+//! chain is the detection.
+
+use aerie_core::{AerieError, Result, hash, now_unix};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::{Row, SqlitePool};
+
+/// The result of a chain check.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditVerification {
+    /// The number of rows that were checked.
+    pub count: i64,
+    /// True when every row matches its hash and links to the row before it.
+    pub ok: bool,
+    /// The identifier of the first bad row.
+    pub first_bad_id: Option<i64>,
+    /// The hash of the last row.
+    pub head_hash: String,
+}
+
+/// Appends one audit row and returns its hash.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the insert fails, and
+/// [`AerieError::Invalid`] when the detail cannot be written as JSON.
+pub async fn append_audit(
+    pool: &SqlitePool,
+    actor_user_id: Option<&str>,
+    machine_id: Option<&str>,
+    action: &str,
+    detail: &Value,
+) -> Result<String> {
+    if action.is_empty() {
+        return Err(AerieError::Invalid("empty audit action".to_owned()));
+    }
+    let mut tx = pool.begin().await?;
+    let head: Option<(i64, String)> =
+        sqlx::query_as("SELECT id, hash FROM audit_events ORDER BY id DESC LIMIT 1")
+            .fetch_optional(&mut *tx)
+            .await?;
+    let (next_id, prev_hash) = match head {
+        Some((id, head_hash)) => (id + 1, head_hash),
+        None => (1, hash::genesis_hash()),
+    };
+    let ts = now_unix();
+    let detail_json = serde_json::to_string(detail)
+        .map_err(|e| AerieError::Invalid(format!("audit detail: {e}")))?;
+    let row_hash = row_hash(
+        next_id,
+        ts,
+        actor_user_id,
+        machine_id,
+        action,
+        detail,
+        &prev_hash,
+    )?;
+    sqlx::query(
+        "INSERT INTO audit_events (id, ts, actor_user_id, machine_id, action, detail_json, prev_hash, hash) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(next_id)
+    .bind(ts)
+    .bind(actor_user_id)
+    .bind(machine_id)
+    .bind(action)
+    .bind(detail_json)
+    .bind(&prev_hash)
+    .bind(&row_hash)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(row_hash)
+}
+
+/// Verifies the chain from the first row to the last.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn verify_chain(pool: &SqlitePool) -> Result<AuditVerification> {
+    let rows = sqlx::query(
+        "SELECT id, ts, actor_user_id, machine_id, action, detail_json, prev_hash, hash \
+         FROM audit_events ORDER BY id ASC",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let mut expected_prev = hash::genesis_hash();
+    let mut first_bad_id = None;
+    let mut head_hash = expected_prev.clone();
+    let mut count = 0i64;
+
+    for row in &rows {
+        count += 1;
+        let id: i64 = row.try_get("id")?;
+        let ts: i64 = row.try_get("ts")?;
+        let actor: Option<String> = row.try_get("actor_user_id")?;
+        let machine: Option<String> = row.try_get("machine_id")?;
+        let action: String = row.try_get("action")?;
+        let detail_json: String = row.try_get("detail_json")?;
+        let prev_hash: String = row.try_get("prev_hash")?;
+        let stored_hash: String = row.try_get("hash")?;
+
+        let detail: Value = serde_json::from_str(&detail_json).map_err(|e| {
+            AerieError::Storage(format!("audit row {id} holds invalid detail JSON: {e}"))
+        })?;
+        let recomputed = row_hash(
+            id,
+            ts,
+            actor.as_deref(),
+            machine.as_deref(),
+            &action,
+            &detail,
+            &prev_hash,
+        )?;
+
+        if (prev_hash != expected_prev || recomputed != stored_hash) && first_bad_id.is_none() {
+            first_bad_id = Some(id);
+        }
+        expected_prev = stored_hash.clone();
+        head_hash = stored_hash;
+    }
+
+    Ok(AuditVerification {
+        count,
+        ok: first_bad_id.is_none(),
+        first_bad_id,
+        head_hash,
+    })
+}
+
+fn row_hash(
+    id: i64,
+    ts: i64,
+    actor_user_id: Option<&str>,
+    machine_id: Option<&str>,
+    action: &str,
+    detail: &Value,
+    prev_hash: &str,
+) -> Result<String> {
+    aerie_core::canonical::canonical_sha256_hex(&json!({
+        "id": id,
+        "ts": ts,
+        "actor_user_id": actor_user_id,
+        "machine_id": machine_id,
+        "action": action,
+        "detail": detail,
+        "prev_hash": prev_hash,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pool::Store;
+
+    #[tokio::test]
+    async fn appends_a_linked_chain() {
+        let store = Store::open_memory().await.unwrap();
+        let first = append_audit(
+            store.pool(),
+            Some("u1"),
+            None,
+            "setup.complete",
+            &json!({"step": "owner"}),
+        )
+        .await
+        .unwrap();
+        let second = append_audit(store.pool(), None, Some("m1"), "job.start", &json!({}))
+            .await
+            .unwrap();
+        assert_ne!(first, second);
+        let report = verify_chain(store.pool()).await.unwrap();
+        assert!(report.ok);
+        assert_eq!(report.count, 2);
+        assert_eq!(report.head_hash, second);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn empty_chain_verifies() {
+        let store = Store::open_memory().await.unwrap();
+        let report = verify_chain(store.pool()).await.unwrap();
+        assert!(report.ok);
+        assert_eq!(report.count, 0);
+        assert_eq!(report.head_hash, aerie_core::hash::genesis_hash());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn tampering_is_detected() {
+        let store = Store::open_memory().await.unwrap();
+        append_audit(store.pool(), None, None, "a", &json!({"x": 1}))
+            .await
+            .unwrap();
+        append_audit(store.pool(), None, None, "b", &json!({"x": 2}))
+            .await
+            .unwrap();
+        // An attacker with database access can drop the guard trigger.
+        sqlx::query("DROP TRIGGER audit_events_no_update")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE audit_events SET detail_json = '{\"x\":9}' WHERE id = 1")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let report = verify_chain(store.pool()).await.unwrap();
+        assert!(!report.ok);
+        assert_eq!(report.first_bad_id, Some(1));
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn update_and_delete_are_refused() {
+        let store = Store::open_memory().await.unwrap();
+        append_audit(store.pool(), None, None, "a", &json!({}))
+            .await
+            .unwrap();
+        assert!(
+            sqlx::query("UPDATE audit_events SET action = 'b' WHERE id = 1")
+                .execute(store.pool())
+                .await
+                .is_err()
+        );
+        assert!(
+            sqlx::query("DELETE FROM audit_events WHERE id = 1")
+                .execute(store.pool())
+                .await
+                .is_err()
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn empty_action_is_refused() {
+        let store = Store::open_memory().await.unwrap();
+        assert!(
+            append_audit(store.pool(), None, None, "", &json!({}))
+                .await
+                .is_err()
+        );
+        store.close().await;
+    }
+}

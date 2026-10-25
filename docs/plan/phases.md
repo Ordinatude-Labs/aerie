@@ -32,3 +32,39 @@ Parent: [docs/README.md](../README.md).
 The full work packages, deliverables, security gates, and acceptance checks are in the design source:
 
 - [12. Detailed phase plan](implementation-plan.md#12-detailed-phase-plan)
+
+## Phase 0 status
+
+Status: draft. Last update 2026-10-25.
+
+| Work package | State | Evidence |
+|---|---|---|
+| Repository, license, `.gitignore`, `SECURITY.md`, `CONTRIBUTING.md` | done | commit `22be21b` |
+| Documentation skeleton from plan §6 | done | `docs/` |
+| Cargo workspace and crate skeletons | done | `Cargo.toml`, `crates/` |
+| Owner account and one default workspace | done | `crates/store/src/bootstrap.rs` |
+| Policy and prompt bundle versioning | done | `bundles/`, `crates/store/src/bundles.rs` |
+| Eval harness skeleton in CI | pending | Phase 1 adds the harness runner |
+| Security docs | done | `docs/security/` |
+| Capability matrix and R0 to R3 | done | `crates/policy/src/capability.rs`, `risk.rs` |
+| Protocol v1 | done | `crates/protocol` |
+| Policy schema and classifier | done | `crates/policy` |
+| Secret handling and redaction | done | `crates/core/src/secret.rs`, `redact.rs` |
+| SQLite migrations, audit chain, sealed store | done | `crates/store/migrations`, `audit.rs`, `secret_store.rs` |
+| Test fixtures | partial | mock provider, mock agent, approval fixtures, malicious samples, test PKI script |
+| Supply-chain baseline | partial | lockfiles, `deny.toml`, `audit.toml`, CI. SBOM is Phase 10. |
+
+### Phase 0 gate
+
+| Gate item | State |
+|---|---|
+| The workspace builds on Linux | pass |
+| Protocol and policy crates have unit tests | pass, 72 policy tests and 12 protocol tests |
+| Fuzz targets exist | pass, `fuzz/`. CI runs them later. |
+| Every invariant has a test or a tracked plan | pass, see the threat model table |
+| No plaintext secret in the repository | pass |
+| The default policy denies an unknown action | pass |
+| The protocol rejects an unknown field and an oversized message | pass |
+| The threat model review | pending, needs the owner |
+
+The next work is Phase 1: enrolment, outbound WSS, and the hardened job runner.
