@@ -38,7 +38,9 @@ jobs:
       - name: Licenses, bans, and sources
         run: cargo deny check
       - name: Advisories
-        run: cargo audit
+        # cargo-deny already owns ~/.cargo/advisory-db, so cargo-audit uses
+        # its own clone of the database.
+        run: cargo audit --db "$HOME/.cargo/advisory-db-audit"
 
   ui:
     name: UI
