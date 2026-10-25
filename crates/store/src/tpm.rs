@@ -266,22 +266,18 @@ pub fn unseal(blob: &SealedBlob) -> Result<[u8; 32]> {
     let mut context = context()?;
     let policy = policy_session(&mut context)?;
 
-    let result = context
-        .execute_with_nullauth_session(|context| {
-            let parent =
-                context.create_primary(Hierarchy::Owner, primary, None, None, None, None)?;
-            let loaded = context.load(parent.key_handle, private, public)?;
-            // The sealed object needs the policy session, not a password.
-            context.set_sessions((Some(AuthSession::PolicySession(policy)), None, None));
-            let unsealed = context.unseal(ObjectHandle::from(loaded))?;
-            context.flush_context(loaded.into())?;
-            context.flush_context(parent.key_handle.into())?;
-            Ok::<Vec<u8>, tss_esapi::Error>(unsealed.value().to_vec())
-        })
-        .map(|bytes| {
-            context.clear_sessions();
-            bytes
-        });
+    let result = context.execute_with_nullauth_session(|context| {
+        let parent = context.create_primary(Hierarchy::Owner, primary, None, None, None, None)?;
+        let loaded = context.load(parent.key_handle, private, public)?;
+        // The sealed object needs the policy session, not a password.
+        context.set_sessions((Some(AuthSession::PolicySession(policy)), None, None));
+        let unsealed = context.unseal(ObjectHandle::from(loaded))?;
+        context.flush_context(loaded.into())?;
+        context.flush_context(parent.key_handle.into())?;
+        Ok::<Vec<u8>, tss_esapi::Error>(unsealed.value().to_vec())
+    });
+    // Drop the policy session whatever the outcome.
+    context.clear_sessions();
     let bytes = result.map_err(|error| {
         AerieError::Crypto(format!(
             "the TPM refused to unseal, which also happens when the PCR policy does not match: {error}"
