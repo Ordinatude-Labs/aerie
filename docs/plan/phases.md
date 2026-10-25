@@ -91,4 +91,41 @@ Status: draft. Last update 2026-10-25.
 | The protocol rejects an unknown field and an oversized message | pass |
 | The threat model review | pending, needs the owner |
 
-The next work is Phase 1: enrolment, outbound WSS, and the hardened job runner.
+## Phase 1 status
+
+Status: partial. Last update 2026-10-25.
+
+| Work package | State | Evidence |
+|---|---|---|
+| Enrolment with a one-time token and a 32-byte secret | done | `crates/store/src/enrolment.rs`, `machine token` |
+| Secret hashing, rotation, and revocation | done | `machine rotate`, `machine revoke`, `enrolment::revoke_machine` |
+| Audit row for every machine change | done | `machine.token_issued`, `machine.revoked`, `machine.secret_rotated` |
+| Typed job execution with a process group and a timeout | done | `crates/agent/src/runner.rs` |
+| Environment sanitization | done | The runner clears the environment and keeps `PATH` and `HOME` only |
+| Local policy enforcement, fail closed | done | `runner::authorise` |
+| Approval stub that denies R2 and R3 | done | The refusal is an error and no job row is written |
+| Allowed file roots and a working directory guard | partial | `AgentConfig::allowed_roots`; the guard is not enforced yet |
+| Exclusive file locks and the atomic write | done | `crates/agent/src/fsops.rs` |
+| Hybrid job output storage | done | `crates/store/src/jobs.rs`, migration `0004` |
+| Local audit log for every job | partial | The audit chain exists; the runner does not write a row yet |
+| Binary integrity hash | pending | |
+| Outbound WSS with TLS, machine authentication, heartbeat, reconnect | pending | |
+| PTY, disabled by default | pending | |
+| Orphan detection across the process tree | pending | |
+| Egress prototype: network namespace and nftables default deny | pending | |
+| Kill switch, remote cancellation, fleet emergency stop | pending | |
+| Backup job scaffolding | pending | |
+| CLI test client | pending | |
+| Integration tests with two fake agents | pending | |
+
+### Phase 1 gate
+
+| Gate item | State |
+|---|---|
+| The agent cannot reach the network from a job by default | pending, needs the egress work |
+| The agent cannot run R2 or R3 without an approval grant | pass, a test proves the refusal and the empty table |
+| The agent kills the full process tree | pass, a timeout test kills `tail -f` |
+| The agent logs no secret | pass, the environment is cleared and the job never sees the agent secret |
+| The hub rejects an unsigned or unauthenticated agent | pending, needs the transport |
+
+The next work is the outbound WebSocket transport between the hub and the agent.

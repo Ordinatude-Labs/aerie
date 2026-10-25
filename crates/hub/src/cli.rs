@@ -47,6 +47,35 @@ pub enum Command {
         #[command(subcommand)]
         action: KeyAction,
     },
+    /// Machine commands.
+    Machine {
+        /// The machine action.
+        #[command(subcommand)]
+        action: MachineAction,
+    },
+}
+
+/// Machine actions.
+#[derive(Debug, Subcommand)]
+pub enum MachineAction {
+    /// Issue a one-time enrolment token. The token prints once.
+    Token {
+        /// The lifetime in seconds. The default is one hour.
+        #[arg(long, default_value_t = 3600)]
+        lifetime: i64,
+    },
+    /// List the enrolled machines.
+    List,
+    /// Revoke a machine and remove its secret.
+    Revoke {
+        /// The machine identifier.
+        id: String,
+    },
+    /// Rotate a machine secret and print the new one, once.
+    Rotate {
+        /// The machine identifier.
+        id: String,
+    },
 }
 
 /// Master key actions.
@@ -213,6 +242,7 @@ impl Cli {
                 Ok(())
             }
             Command::Key { action } => run_key(&data_dir, action, &store).await,
+            Command::Machine { action } => run_machine(store.pool(), action).await,
             Command::Audit {
                 action: AuditAction::Verify,
             } => {
@@ -232,6 +262,76 @@ impl Cli {
                     )))
                 }
             }
+        }
+    }
+}
+
+/// Runs a machine command and writes an audit row for each change.
+async fn run_machine(pool: &sqlx::SqlitePool, action: MachineAction) -> Result<()> {
+    use aerie_store::enrolment;
+    let owner = current_owner(pool).await?;
+    let actor = owner.user_id.to_string();
+    match action {
+        MachineAction::Token { lifetime } => {
+            let issued = enrolment::issue_token(pool, &owner.user_id, lifetime).await?;
+            append_audit(
+                pool,
+                Some(&actor),
+                None,
+                "machine.token_issued",
+                &json!({"token_id": issued.id, "hint": issued.hint, "expires_at": issued.expires_at}),
+            )
+            .await?;
+            // The token goes to standard output, so a caller can pipe it. It is
+            // never logged.
+            println!("{}", issued.token);
+            tracing::info!(
+                token_id = %issued.id,
+                hint = %issued.hint,
+                expires_at = issued.expires_at,
+                "enrolment token issued; it prints once"
+            );
+            Ok(())
+        }
+        MachineAction::List => {
+            let rows = aerie_store::jobs::list_machines(pool).await?;
+            for machine in rows {
+                println!(
+                    "{}\t{}\t{}\t{}\t{}",
+                    machine.id, machine.status, machine.hostname, machine.os, machine.arch
+                );
+            }
+            Ok(())
+        }
+        MachineAction::Revoke { id } => {
+            let machine_id = aerie_core::MachineId::parse(&id)?;
+            enrolment::revoke_machine(pool, &machine_id).await?;
+            append_audit(
+                pool,
+                Some(&actor),
+                None,
+                "machine.revoked",
+                &json!({"machine_id": id}),
+            )
+            .await?;
+            tracing::info!(machine_id = %id, "machine revoked");
+            Ok(())
+        }
+        MachineAction::Rotate { id } => {
+            let machine_id = aerie_core::MachineId::parse(&id)?;
+            let secret = enrolment::rotate_secret(pool, &machine_id).await?;
+            append_audit(
+                pool,
+                Some(&actor),
+                None,
+                "machine.secret_rotated",
+                &json!({"machine_id": id}),
+            )
+            .await?;
+            // The new secret prints once, for the agent to write to its file.
+            println!("{secret}");
+            tracing::info!(machine_id = %id, "machine secret rotated; it prints once");
+            Ok(())
         }
     }
 }

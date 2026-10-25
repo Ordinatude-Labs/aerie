@@ -97,6 +97,45 @@ pub struct NewJob<'a> {
     pub requested_by: Option<&'a str>,
 }
 
+/// One enrolled machine, as the fleet view shows it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MachineRow {
+    /// The machine identifier.
+    pub id: String,
+    /// The status name.
+    pub status: String,
+    /// The host name.
+    pub hostname: String,
+    /// The operating system family.
+    pub os: String,
+    /// The CPU architecture.
+    pub arch: String,
+}
+
+/// Lists the machines, newest first.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn list_machines(pool: &SqlitePool) -> Result<Vec<MachineRow>> {
+    let rows = sqlx::query(
+        "SELECT id, status, hostname, os, arch FROM machines ORDER BY created_at DESC, id DESC",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut machines = Vec::with_capacity(rows.len());
+    for row in rows {
+        machines.push(MachineRow {
+            id: row.try_get("id")?,
+            status: row.try_get("status")?,
+            hostname: row.try_get("hostname")?,
+            os: row.try_get("os")?,
+            arch: row.try_get("arch")?,
+        });
+    }
+    Ok(machines)
+}
+
 /// Records the local machine, when it is not known yet.
 ///
 /// The hub enrols a machine and writes the row. The agent calls this before its

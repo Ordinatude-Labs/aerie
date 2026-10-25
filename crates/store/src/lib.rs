@@ -18,6 +18,7 @@ pub mod audit;
 pub mod auth;
 pub mod bootstrap;
 pub mod bundles;
+pub mod enrolment;
 pub mod jobs;
 pub mod keys;
 #[cfg(feature = "keystore")]

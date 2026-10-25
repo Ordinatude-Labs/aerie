@@ -1,0 +1,423 @@
+//! Machine enrolment and machine authentication.
+//!
+//! Two different secrets live here and they get two different hash functions.
+//!
+//! An enrolment token and a machine secret are both 32 random bytes, so a
+//! single SHA-256 is enough: there is nothing to guess. Argon2id is for a
+//! password, where an attacker can try a dictionary. Using Argon2 for 256 bits
+//! of entropy would only slow down the hub on every connect.
+//!
+//! The rule for both: the plaintext leaves the hub exactly once, and a new
+//! plaintext can only come from a rotation.
+
+use aerie_core::hash::{hex_encode, sha256};
+use aerie_core::{AerieError, MachineId, Result, UserId, now_unix};
+use rand::RngCore;
+use sqlx::{Row, SqlitePool};
+
+/// The number of random bytes in a token or a secret.
+pub const SECRET_BYTES: usize = 32;
+
+/// The shortest accepted token, in characters, after decoding.
+const TOKEN_HEX_LEN: usize = SECRET_BYTES * 2;
+
+/// A token that the hub issues once and an agent spends once.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IssuedToken {
+    /// The row identifier.
+    pub id: String,
+    /// The plaintext token. The hub shows it once and keeps no copy.
+    pub token: String,
+    /// A short prefix for the UI, so a user can tell two tokens apart.
+    pub hint: String,
+    /// When the token stops working, in Unix seconds.
+    pub expires_at: i64,
+}
+
+/// The result of a successful enrolment.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Enrolled {
+    /// The machine identifier that the hub assigned.
+    pub machine_id: MachineId,
+    /// The plaintext machine secret. The agent writes it to a `0600` file.
+    pub secret: String,
+}
+
+/// The machine facts that enrolment records.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EnrolRequest {
+    /// The host name as the agent reports it.
+    pub hostname: String,
+    /// The operating system family.
+    pub os: String,
+    /// The CPU architecture.
+    pub arch: String,
+    /// The agent build version.
+    pub agent_version: String,
+    /// The binary integrity hash, when the agent computed one.
+    pub integrity_hash: Option<String>,
+}
+
+/// Returns a fresh random value as lowercase hex.
+#[must_use]
+pub fn random_secret() -> String {
+    let mut bytes = [0u8; SECRET_BYTES];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    hex_encode(&bytes)
+}
+
+/// Returns the stored hash of a token or a secret.
+#[must_use]
+pub fn hash_secret(value: &str) -> String {
+    hex_encode(&sha256(value.as_bytes()))
+}
+
+/// Checks the shape of a token before any database work.
+///
+/// A malformed token is refused with the same error as an unknown one, so a
+/// caller cannot tell the two apart from the outside.
+fn check_token_shape(token: &str) -> Result<()> {
+    if token.len() != TOKEN_HEX_LEN || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(AerieError::Invalid(
+            "the enrolment token is not valid".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Issues one enrolment token.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the lifetime is not positive, and
+/// [`AerieError::Storage`] when the insert fails.
+pub async fn issue_token(
+    pool: &SqlitePool,
+    created_by: &UserId,
+    lifetime_secs: i64,
+) -> Result<IssuedToken> {
+    if lifetime_secs <= 0 {
+        return Err(AerieError::Invalid(
+            "the token lifetime must be positive".to_owned(),
+        ));
+    }
+    let token = random_secret();
+    let id = uuid::Uuid::new_v4().to_string();
+    let hint = token.chars().take(8).collect::<String>();
+    let now = now_unix();
+    let expires_at = now.saturating_add(lifetime_secs);
+    sqlx::query(
+        "INSERT INTO enrollment_tokens (id, token_hash, hint, uses_left, expires_at, created_by, \
+         created_at) VALUES (?, ?, ?, 1, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(hash_secret(&token))
+    .bind(&hint)
+    .bind(expires_at)
+    .bind(created_by.to_string())
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(IssuedToken {
+        id,
+        token,
+        hint,
+        expires_at,
+    })
+}
+
+/// Spends one enrolment token inside a transaction.
+///
+/// The update is conditional, so two agents that race with the same token
+/// cannot both succeed.
+async fn spend_token(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, token: &str) -> Result<()> {
+    check_token_shape(token)?;
+    let now = now_unix();
+    let result = sqlx::query(
+        "UPDATE enrollment_tokens SET uses_left = uses_left - 1, used_at = ? \
+         WHERE token_hash = ? AND uses_left > 0 AND expires_at > ?",
+    )
+    .bind(now)
+    .bind(hash_secret(token))
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+    if result.rows_affected() != 1 {
+        return Err(AerieError::Invalid(
+            "the enrolment token is expired, spent, or unknown".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Enrols a machine with a one-time token.
+///
+/// The token and the machine row are written in one transaction, so a failed
+/// insert does not spend the token.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a bad token, and
+/// [`AerieError::Storage`] when a write fails.
+pub async fn enrol_machine(
+    pool: &SqlitePool,
+    token: &str,
+    request: &EnrolRequest,
+) -> Result<Enrolled> {
+    let machine_id = MachineId::new();
+    let secret = random_secret();
+    let mut tx = pool.begin().await?;
+    spend_token(&mut tx, token).await?;
+    sqlx::query(
+        "INSERT INTO machines (id, name, hostname, os, arch, agent_version, integrity_hash, status, \
+         created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?)",
+    )
+    .bind(machine_id.to_string())
+    .bind(&request.hostname)
+    .bind(&request.hostname)
+    .bind(&request.os)
+    .bind(&request.arch)
+    .bind(&request.agent_version)
+    .bind(request.integrity_hash.as_deref())
+    .bind(now_unix())
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO machine_secrets (machine_id, secret_hash, created_at) VALUES (?, ?, ?)",
+    )
+    .bind(machine_id.to_string())
+    .bind(hash_secret(&secret))
+    .bind(now_unix())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Enrolled { machine_id, secret })
+}
+
+/// Checks a machine secret.
+///
+/// A revoked, quarantined, or unknown machine returns `false`, and so does a
+/// wrong secret. The caller cannot tell the cases apart on purpose.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn verify_machine_secret(
+    pool: &SqlitePool,
+    machine_id: &MachineId,
+    secret: &str,
+) -> Result<bool> {
+    let row = sqlx::query(
+        "SELECT s.secret_hash FROM machine_secrets s JOIN machines m ON m.id = s.machine_id \
+         WHERE s.machine_id = ? AND m.status = 'active'",
+    )
+    .bind(machine_id.to_string())
+    .fetch_optional(pool)
+    .await?;
+    let Some(row) = row else {
+        return Ok(false);
+    };
+    let stored: String = row.try_get("secret_hash")?;
+    Ok(constant_time_eq(
+        stored.as_bytes(),
+        hash_secret(secret).as_bytes(),
+    ))
+}
+
+/// Rotates the machine secret and returns the new plaintext.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] for an unknown machine, and
+/// [`AerieError::Storage`] when the write fails.
+pub async fn rotate_secret(pool: &SqlitePool, machine_id: &MachineId) -> Result<String> {
+    let secret = random_secret();
+    let result = sqlx::query(
+        "UPDATE machine_secrets SET secret_hash = ?, rotated_at = ? WHERE machine_id = ?",
+    )
+    .bind(hash_secret(&secret))
+    .bind(now_unix())
+    .bind(machine_id.to_string())
+    .execute(pool)
+    .await?;
+    if result.rows_affected() != 1 {
+        return Err(AerieError::NotFound(format!("machine {machine_id}")));
+    }
+    Ok(secret)
+}
+
+/// Revokes a machine and removes its secret in one transaction.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] for an unknown machine.
+pub async fn revoke_machine(pool: &SqlitePool, machine_id: &MachineId) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    let result = sqlx::query("UPDATE machines SET status = 'revoked', revoked_at = ? WHERE id = ?")
+        .bind(now_unix())
+        .bind(machine_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+    if result.rows_affected() != 1 {
+        return Err(AerieError::NotFound(format!("machine {machine_id}")));
+    }
+    sqlx::query("DELETE FROM machine_secrets WHERE machine_id = ?")
+        .bind(machine_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Compares two byte slices without an early exit on the first difference.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (left, right) in a.iter().zip(b.iter()) {
+        diff |= left ^ right;
+    }
+    diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn store_with_owner() -> (crate::Store, UserId) {
+        let store = crate::Store::open_memory().await.unwrap();
+        let owner = crate::bootstrap_owner(store.pool(), "owner", "correct horse battery", "Main")
+            .await
+            .unwrap();
+        (store, owner.user_id)
+    }
+
+    fn request() -> EnrolRequest {
+        EnrolRequest {
+            hostname: "host-a".to_owned(),
+            os: "linux".to_owned(),
+            arch: "x86_64".to_owned(),
+            agent_version: "0.0.0".to_owned(),
+            integrity_hash: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_token_enrols_one_machine() {
+        let (store, owner) = store_with_owner().await;
+        let issued = issue_token(store.pool(), &owner, 600).await.unwrap();
+        let enrolled = enrol_machine(store.pool(), &issued.token, &request())
+            .await
+            .unwrap();
+        assert!(
+            verify_machine_secret(store.pool(), &enrolled.machine_id, &enrolled.secret)
+                .await
+                .unwrap()
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_token_works_once() {
+        let (store, owner) = store_with_owner().await;
+        let issued = issue_token(store.pool(), &owner, 600).await.unwrap();
+        enrol_machine(store.pool(), &issued.token, &request())
+            .await
+            .unwrap();
+        let second = enrol_machine(store.pool(), &issued.token, &request()).await;
+        assert!(second.is_err());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_expired_token_is_refused() {
+        let (store, owner) = store_with_owner().await;
+        let issued = issue_token(store.pool(), &owner, 600).await.unwrap();
+        sqlx::query("UPDATE enrollment_tokens SET expires_at = 0 WHERE id = ?")
+            .bind(&issued.id)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        assert!(
+            enrol_machine(store.pool(), &issued.token, &request())
+                .await
+                .is_err()
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_malformed_token_is_refused_before_the_query() {
+        let (store, _owner) = store_with_owner().await;
+        assert!(check_token_shape("short").is_err());
+        let long = "z".repeat(TOKEN_HEX_LEN);
+        assert!(check_token_shape(&long).is_err());
+        assert!(check_token_shape(&"a".repeat(TOKEN_HEX_LEN)).is_ok());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_wrong_secret_is_refused() {
+        let (store, owner) = store_with_owner().await;
+        let issued = issue_token(store.pool(), &owner, 600).await.unwrap();
+        let enrolled = enrol_machine(store.pool(), &issued.token, &request())
+            .await
+            .unwrap();
+        let wrong = random_secret();
+        assert!(
+            !verify_machine_secret(store.pool(), &enrolled.machine_id, &wrong)
+                .await
+                .unwrap()
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_revoked_machine_is_refused() {
+        let (store, owner) = store_with_owner().await;
+        let issued = issue_token(store.pool(), &owner, 600).await.unwrap();
+        let enrolled = enrol_machine(store.pool(), &issued.token, &request())
+            .await
+            .unwrap();
+        revoke_machine(store.pool(), &enrolled.machine_id)
+            .await
+            .unwrap();
+        assert!(
+            !verify_machine_secret(store.pool(), &enrolled.machine_id, &enrolled.secret)
+                .await
+                .unwrap()
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_rotation_replaces_the_secret() {
+        let (store, owner) = store_with_owner().await;
+        let issued = issue_token(store.pool(), &owner, 600).await.unwrap();
+        let enrolled = enrol_machine(store.pool(), &issued.token, &request())
+            .await
+            .unwrap();
+        let new_secret = rotate_secret(store.pool(), &enrolled.machine_id)
+            .await
+            .unwrap();
+        assert!(
+            !verify_machine_secret(store.pool(), &enrolled.machine_id, &enrolled.secret)
+                .await
+                .unwrap()
+        );
+        assert!(
+            verify_machine_secret(store.pool(), &enrolled.machine_id, &new_secret)
+                .await
+                .unwrap()
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_token_lifetime_must_be_positive() {
+        let (store, owner) = store_with_owner().await;
+        assert!(issue_token(store.pool(), &owner, 0).await.is_err());
+        store.close().await;
+    }
+}

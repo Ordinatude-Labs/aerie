@@ -1,6 +1,6 @@
 # Hub
 
-Status: draft.
+Status: partial. Storage, the key hierarchy, the audit chain, and the machine enrolment commands work. The network server, the orchestrator, and the OpenAI-compatible API are open.
 
 The hub is the control plane. It serves the UI, terminates agent connections, runs the orchestrator, and exposes the OpenAI-compatible API. It binds to loopback by default.
 
@@ -10,7 +10,49 @@ Parent: [docs/README.md](../README.md).
 
 - [7.3 Hub crate](../plan/implementation-plan.md#73-hub-crate)
 - [7.8 OpenAI-compatible server](../plan/implementation-plan.md#78-openai-compatible-server)
+- [7.48 Audit response](../plan/implementation-plan.md#748-audit-response)
+
+## Command line
+
+The data directory defaults to `./data` and can be set with `--data-dir` or
+`AERIE_DATA_DIR`.
+
+| Command | Effect |
+| --- | --- |
+| `store init --password-stdin` | Creates the owner, the workspace, the master key, and the recovery key. |
+| `store status` | Shows the owner, the workspace, and the schema version. |
+| `audit verify` | Checks the audit hash chain. A break is an error. |
+| `key status` | Shows the unlock method and the key state. |
+| `key recover --replace` | Restores the master key from the recovery key, read from standard input. |
+| `machine token --lifetime <secs>` | Issues a one-time enrolment token. |
+| `machine list` | Lists the enrolled machines. |
+| `machine revoke <id>` | Revokes a machine and removes its secret. |
+| `machine rotate <id>` | Rotates a machine secret and prints the new one. |
+
+Standard output holds data only: a token, a secret, or a challenge. The log
+goes to standard error, so a caller can pipe the data into another command.
+
+## Machine enrolment
+
+An enrolment token and a machine secret are both 32 random bytes. Both are
+stored as a single SHA-256 hash. Argon2id is for a password, where an attacker
+can guess; there is nothing to guess in 256 bits, and a memory-hard hash on
+every agent connect would only cost the hub.
+
+The plaintext prints once. A new plaintext can only come from a rotation.
+
+A token is spent inside the same transaction that writes the machine row, so a
+failed insert does not consume the token. The spend is a conditional update, so
+two agents that race with one token cannot both succeed.
+
+A revoked machine, a quarantined machine, and a wrong secret all return the same
+answer, so a caller cannot learn which case applies.
+
+Every machine change writes an audit row.
 
 ## Open items
 
-- This document is a stub. Fill it from the design source at the phase gate that implements the area.
+- The outbound WebSocket listener and the session state.
+- The orchestrator loop.
+- The OpenAI-compatible API.
+- The UI server.
