@@ -26,7 +26,9 @@ use std::time::Duration;
 
 use aerie_core::{AerieError, MachineId, Result};
 use aerie_protocol::enrolment::EnrolmentReceipt;
-use aerie_protocol::messages::{Heartbeat, JobStart, Payload, RejectReason, Rejected, Welcome};
+use aerie_protocol::messages::{
+    Heartbeat, JobCancel, JobStart, Payload, RejectReason, Rejected, Welcome,
+};
 use aerie_protocol::{Envelope, PROTOCOL_VERSION};
 use aerie_store::Store;
 use futures_util::{SinkExt, StreamExt};
@@ -396,9 +398,39 @@ async fn session_loop(
                     return Ok(());
                 }
                 dispatch(context, &mut sink, handle).await?;
+                send_cancels(context, &mut sink, handle).await?;
             }
         }
     }
+}
+
+/// Sends one `job.cancel` for each job with a pending request.
+async fn send_cancels(
+    context: &Arc<HubContext>,
+    sink: &mut futures_util::stream::SplitSink<
+        tokio_tungstenite::WebSocketStream<TcpStream>,
+        Message,
+    >,
+    handle: &crate::session::SessionHandle,
+) -> Result<()> {
+    for id in aerie_store::jobs::pending_cancels(context.store.pool(), &handle.machine_id).await? {
+        let Ok(job_id) = aerie_core::JobId::parse(&id) else {
+            continue;
+        };
+        let cancel = Envelope::new(Payload::JobCancel(JobCancel {
+            job_id,
+            reason: "cancelled by the user".to_owned(),
+        }));
+        let bytes = cancel.to_bytes()?;
+        sink.send(Message::Text(
+            String::from_utf8_lossy(&bytes).into_owned().into(),
+        ))
+        .await
+        .map_err(|e| AerieError::Protocol(format!("send cancel: {e}")))?;
+        aerie_store::jobs::clear_cancel(context.store.pool(), &id).await?;
+        tracing::info!(job_id = %id, machine_id = %handle.machine_id, "cancel sent");
+    }
+    Ok(())
 }
 
 /// Sends the oldest queued job to the agent, when there is one.
@@ -493,7 +525,11 @@ async fn on_exit(
     handle: &crate::session::SessionHandle,
     exit: &aerie_protocol::messages::JobExit,
 ) -> Result<()> {
-    let status = if exit.exit_code == Some(0) {
+    // A signal means the process was stopped. The agent distinguishes a cancel
+    // from a timeout on its own row; the hub records the visible fact.
+    let status = if exit.signal.is_some() {
+        aerie_store::jobs::JobStatus::Cancelled
+    } else if exit.exit_code == Some(0) {
         aerie_store::jobs::JobStatus::Exited
     } else {
         aerie_store::jobs::JobStatus::Failed
@@ -866,6 +902,72 @@ mod integration {
             .unwrap();
         assert_eq!(status, "exited");
         assert_eq!(code, Some(0));
+
+        server.abort();
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_cancel_request_reaches_the_agent_once() {
+        let (context, store, owner) = context().await;
+        let listener = bind("127.0.0.1:0", false).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve(listener, Arc::clone(&context)));
+
+        let token = aerie_store::enrolment::issue_token(store.pool(), &owner, 600)
+            .await
+            .unwrap();
+        let (machine_id, secret) = enrolled(address, &token.token).await;
+        let mut socket = connect(address, &format!("Aerie {machine_id}:{secret}")).await;
+        socket.send(text(&hello())).await.unwrap();
+        let _ = next_text(&mut socket).await;
+
+        let argv = vec!["uname".to_owned()];
+        let job_id = aerie_core::JobId::new().to_string();
+        aerie_store::jobs::create_job(
+            store.pool(),
+            &aerie_store::jobs::NewJob {
+                machine_id: &machine_id.to_string(),
+                conversation_id: None,
+                argv: &argv,
+                cwd: "/tmp",
+                env_json: "{}",
+                risk_class: "R0",
+                network_policy: "none",
+                requested_by: None,
+            },
+            &job_id,
+        )
+        .await
+        .unwrap();
+        // Take the job out of the queue, so only the cancel path can fire.
+        aerie_store::jobs::mark_running(store.pool(), &job_id)
+            .await
+            .unwrap();
+        aerie_store::jobs::request_cancel(store.pool(), &job_id)
+            .await
+            .unwrap();
+
+        let mut cancelled = false;
+        for _ in 0..20 {
+            let frame = socket.next().await.unwrap().unwrap();
+            let text = frame.into_text().unwrap();
+            let Ok(envelope) = Envelope::from_bytes(text.as_bytes()) else {
+                continue;
+            };
+            if let Payload::JobCancel(cancel) = envelope.message {
+                assert_eq!(cancel.job_id.to_string(), job_id);
+                cancelled = true;
+                break;
+            }
+        }
+        assert!(cancelled, "no job.cancel frame arrived");
+        assert!(
+            aerie_store::jobs::pending_cancels(store.pool(), &machine_id.to_string())
+                .await
+                .unwrap()
+                .is_empty()
+        );
 
         server.abort();
         store.close().await;

@@ -62,6 +62,11 @@ pub enum Command {
         #[arg(long, default_value_t = 5)]
         heartbeat: u32,
     },
+    /// Ask a running job to stop.
+    Cancel {
+        /// The job identifier.
+        job: String,
+    },
     /// Queue a job on a machine and wait for it.
     Run {
         /// The machine identifier.
@@ -278,6 +283,19 @@ impl Cli {
                 Ok(())
             }
             Command::Key { action } => run_key(&data_dir, action, &store).await,
+            Command::Cancel { job } => {
+                aerie_store::jobs::request_cancel(store.pool(), &job).await?;
+                append_audit(
+                    store.pool(),
+                    None,
+                    None,
+                    "job.cancel_requested",
+                    &json!({"job_id": job}),
+                )
+                .await?;
+                tracing::info!(job_id = %job, "cancel requested");
+                Ok(())
+            }
             Command::Run {
                 machine,
                 cwd,
@@ -388,12 +406,12 @@ async fn run_job_on_machine(
             .await?;
             eprint!("{errors}");
             tracing::info!(job_id = %job_id, status = %status, exit_code = ?exit_code, "job finished");
-            return if status == "exited" {
-                Ok(())
-            } else {
-                Err(AerieError::PolicyDenied(format!(
-                    "the job ended with status {status}"
-                )))
+            return match status.as_str() {
+                "exited" => Ok(()),
+                "cancelled" => Err(AerieError::Cancelled(format!("job {job_id}"))),
+                other => Err(AerieError::Internal(format!(
+                    "the job ended with status {other}"
+                ))),
             };
         }
         if started.elapsed() > deadline {

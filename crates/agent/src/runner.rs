@@ -32,6 +32,8 @@ pub struct RunOutcome {
     pub signal: Option<i32>,
     /// True when the timeout killed the process.
     pub timed_out: bool,
+    /// True when a cancel killed the process.
+    pub cancelled: bool,
     /// The number of output chunks recorded.
     pub chunks: u64,
     /// The wall-clock duration in milliseconds.
@@ -117,6 +119,8 @@ pub struct JobSpec<'a> {
     pub job_id: Option<&'a str>,
     /// Where the events go, when a caller is watching.
     pub sink: Option<&'a EventSink>,
+    /// Set to true when the caller wants the process tree killed.
+    pub cancel: Option<&'a tokio::sync::watch::Receiver<bool>>,
 }
 
 /// Runs a job and records it.
@@ -138,6 +142,7 @@ pub async fn run(
         timeout,
         job_id,
         sink,
+        cancel,
     } = spec;
     let (decision, risk) = authorise(bundle, capabilities, argv)?;
     if !decision.is_allowed() {
@@ -209,29 +214,31 @@ pub async fn run(
     }
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let timed_out = match tokio::time::timeout(
-        *timeout,
-        pump(store, spill_root, &job_id, stdout, stderr, &chunks, *sink),
-    )
-    .await
-    {
-        Ok(result) => {
+    // Three outcomes race: the streams end, the clock runs out, or the caller
+    // cancels. Whichever wins, the process group is killed before the wait, so a
+    // grandchild cannot keep the pipe open.
+    let stopped = tokio::select! {
+        result = pump(store, spill_root, &job_id, stdout, stderr, &chunks, *sink) => {
             result?;
-            false
+            None
         }
-        Err(_) => {
-            // The timeout fired. Kill the group, then drain what is left.
-            let _ = kill_group(&child);
-            true
-        }
+        () = tokio::time::sleep(*timeout) => Some(Stop::Timeout),
+        () = wait_for_cancel(*cancel) => Some(Stop::Cancel),
     };
+    if stopped.is_some() {
+        let _ = kill_group(&child);
+    }
+    let timed_out = matches!(stopped, Some(Stop::Timeout));
+    let cancelled = matches!(stopped, Some(Stop::Cancel));
 
     let status = child
         .wait()
         .await
         .map_err(|e| AerieError::Storage(format!("wait: {e}")))?;
-    let finished = if timed_out {
+    let finished = if cancelled {
         JobStatus::Cancelled
+    } else if timed_out {
+        JobStatus::Failed
     } else if status.success() {
         JobStatus::Exited
     } else {
@@ -247,9 +254,37 @@ pub async fn run(
         exit_code: status.code(),
         signal,
         timed_out,
+        cancelled,
         chunks: chunks.load(std::sync::atomic::Ordering::Relaxed),
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
     })
+}
+
+/// Why a job stopped before its streams ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Stop {
+    /// The wall-clock limit was reached.
+    Timeout,
+    /// The caller asked for a cancel.
+    Cancel,
+}
+
+/// Resolves when the caller cancels, or never when nobody is watching.
+async fn wait_for_cancel(cancel: Option<&tokio::sync::watch::Receiver<bool>>) {
+    let Some(cancel) = cancel else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    let mut cancel = cancel.clone();
+    loop {
+        if *cancel.borrow() {
+            return;
+        }
+        if cancel.changed().await.is_err() {
+            std::future::pending::<()>().await;
+            return;
+        }
+    }
 }
 
 async fn pump(
@@ -451,6 +486,7 @@ mod tests {
                 timeout: Duration::from_secs(10),
                 job_id: None,
                 sink: None,
+                cancel: None,
             },
         )
         .await;
@@ -480,6 +516,7 @@ mod tests {
                 timeout: Duration::from_secs(10),
                 job_id: None,
                 sink: None,
+                cancel: None,
             },
         )
         .await
@@ -518,12 +555,49 @@ mod tests {
                 timeout: Duration::from_millis(300),
                 job_id: None,
                 sink: None,
+                cancel: None,
             },
         )
         .await
         .unwrap();
         assert!(outcome.timed_out);
         assert!(outcome.duration_ms < 5_000);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_cancel_kills_the_process() {
+        let (store, dir, machine) = fixture().await;
+        let config = AgentConfig {
+            allowed_roots: vec![dir.path().to_string_lossy().into_owned()],
+            ..AgentConfig::default()
+        };
+        let file = dir.path().join("wait.txt");
+        std::fs::write(&file, "x\n").unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let (sender, receiver) = tokio::sync::watch::channel(false);
+        let argv = argv(&["tail", "-f", &path]);
+        let spec = JobSpec {
+            machine_id: &machine,
+            spill_root: dir.path(),
+            argv: &argv,
+            timeout: Duration::from_secs(30),
+            job_id: None,
+            sink: None,
+            cancel: Some(&receiver),
+        };
+        let bundle = bundle();
+        let caps = caps();
+        let running = run(&config, &bundle, &caps, &store, &spec);
+        let cancel = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let _ = sender.send(true);
+        };
+        let (outcome, ()) = tokio::join!(running, cancel);
+        let outcome = outcome.unwrap();
+        assert!(outcome.cancelled);
+        assert!(!outcome.timed_out);
+        assert_eq!(outcome.signal, Some(9));
         store.close().await;
     }
 
@@ -543,6 +617,7 @@ mod tests {
                 timeout: Duration::from_secs(5),
                 job_id: None,
                 sink: None,
+                cancel: None,
             },
         )
         .await;

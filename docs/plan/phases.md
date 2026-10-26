@@ -118,7 +118,7 @@ proved is plan
 | A failed enrolment is reclaimed, not orphaned | done | `enrolment::reclaim`, ADR 0011 |
 | A job crosses the session with output and exit code | done | `transport::integration::a_queued_job_is_dispatched_to_the_agent` |
 | `aerie-hub run --machine <id> -- uname -a` | done | Manual run, output in about a second |
-| Cancellation over the session | pending | `job.cancel` is logged and ignored |
+| Cancellation over the session | done | `aerie-hub cancel`, `RunningJobs`, `runner::wait_for_cancel` |
 | A machine starts `pending` and becomes `active` on first use | done | `enrolment::tests::a_new_machine_is_pending_until_it_connects` |
 | Pruning an abandoned enrolment | done | `machine prune` |
 | PTY, disabled by default | pending | |
@@ -144,5 +144,5 @@ The Phase 1 acceptance criterion passes on loopback: `aerie-hub serve`,
 `aerie-hub run --machine <id> -- uname -a`. A destructive vector is refused at
 the hub before it is queued, and the agent would refuse it again.
 
-The next work is cancellation, then the egress baseline and the provider
-broker.
+The next work is the egress baseline (network namespace and nftables default
+deny) and the serialized provider broker.

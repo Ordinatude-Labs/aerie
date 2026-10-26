@@ -32,6 +32,7 @@ The data directory defaults to `./data` and can be set with `--data-dir` or
 | `machine prune --older-than <secs>` | Revokes machines that enrolled and never connected. |
 | `serve --bind <addr> [--allow-remote]` | Serves agent connections. The default is loopback. |
 | `run --machine <id> -- <argv>` | Queues a job, waits, prints the output, and exits with the status. |
+| `cancel <job>` | Asks a running or queued job to stop. |
 
 Standard output holds data only: a token, a secret, or a challenge. The log
 goes to standard error, so a caller can pipe the data into another command.
@@ -73,10 +74,20 @@ an authenticated control channel, which is a later phase.
 An approval class is refused before the job is queued. The agent refuses it too,
 as a second check.
 
+## Cancellation
+
+`cancel` sets `jobs.cancel_requested`. The listener sends one `job.cancel` per
+request and clears the flag. The agent kills the process group and reports the
+exit, so the job ends as `cancelled` and a waiting `run` exits with the
+`cancelled` code.
+
+A timeout is not a cancel: the agent records `failed`, because a hung job and a
+deliberate stop are different facts.
+
 ## Open items
 
 - A remote control channel, so a command line does not need the store.
-- Cancellation.
+- A Ctrl-C in `run` does not request a cancel yet.
 - The orchestrator loop.
 - The OpenAI-compatible API.
 - The UI server.

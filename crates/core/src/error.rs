@@ -40,6 +40,10 @@ pub enum AerieError {
     #[error("invalid input: {0}")]
     Invalid(String),
 
+    /// The action stopped before it finished, because a caller asked.
+    #[error("cancelled: {0}")]
+    Cancelled(String),
+
     /// An internal invariant was violated.
     #[error("internal error: {0}")]
     Internal(String),
@@ -60,6 +64,7 @@ impl AerieError {
             Self::Protocol(_) => "protocol",
             Self::NotFound(_) => "not_found",
             Self::Invalid(_) => "invalid",
+            Self::Cancelled(_) => "cancelled",
             Self::Internal(_) => "internal",
         }
     }

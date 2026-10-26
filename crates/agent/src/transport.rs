@@ -333,15 +333,30 @@ const fn wire_stream(stream: aerie_store::jobs::Stream) -> aerie_protocol::messa
     }
 }
 
-/// Runs one job and reports it to the hub as it goes.
-async fn run_remote_job(
+/// The state that a remote job needs.
+struct RemoteJob {
     config: AgentConfig,
     store: aerie_store::Store,
     data_dir: std::path::PathBuf,
     bundle: aerie_policy::PolicyBundle,
     start: JobStart,
     sink: tokio::sync::mpsc::UnboundedSender<String>,
-) {
+    cancel: tokio::sync::watch::Receiver<bool>,
+    running: RunningJobs,
+}
+
+/// Runs one job and reports it to the hub as it goes.
+async fn run_remote_job(job: RemoteJob) {
+    let RemoteJob {
+        config,
+        store,
+        data_dir,
+        bundle,
+        start,
+        sink,
+        cancel,
+        running,
+    } = job;
     let job_id = start.job_id.to_string();
     let timeout = Duration::from_secs(u64::from(start.timeout_secs.max(1)));
     let spill_root = data_dir.join("job-output");
@@ -390,6 +405,7 @@ async fn run_remote_job(
             timeout,
             job_id: Some(&job_id),
             sink: Some(&events_ref),
+            cancel: Some(&cancel),
         },
     )
     .await;
@@ -419,6 +435,59 @@ async fn run_remote_job(
     };
     if let Ok(bytes) = Envelope::new(Payload::JobExit(exit)).to_bytes() {
         let _ = sink.send(String::from_utf8_lossy(&bytes).into_owned());
+    }
+    running.finished(&job_id);
+}
+
+/// The jobs that a session is running, so a cancel can reach one.
+#[derive(Clone, Debug, Default)]
+pub struct RunningJobs(
+    std::sync::Arc<
+        std::sync::Mutex<std::collections::HashMap<String, tokio::sync::watch::Sender<bool>>>,
+    >,
+);
+
+impl RunningJobs {
+    /// Creates an empty registry.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a job and returns the receiver that the runner watches.
+    fn start(&self, job_id: &str) -> tokio::sync::watch::Receiver<bool> {
+        let (sender, receiver) = tokio::sync::watch::channel(false);
+        if let Ok(mut jobs) = self.0.lock() {
+            jobs.insert(job_id.to_owned(), sender);
+        }
+        receiver
+    }
+
+    /// Removes a job.
+    fn finished(&self, job_id: &str) {
+        if let Ok(mut jobs) = self.0.lock() {
+            jobs.remove(job_id);
+        }
+    }
+
+    /// Asks one job to stop.
+    ///
+    /// Returns false when the job is not running, so the caller can tell a
+    /// cancel that landed from one that found nothing.
+    pub fn cancel(&self, job_id: &str) -> bool {
+        let Ok(jobs) = self.0.lock() else {
+            return false;
+        };
+        let Some(sender) = jobs.get(job_id) else {
+            return false;
+        };
+        sender.send(true).is_ok()
+    }
+
+    /// Returns the number of running jobs.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.lock().map(|jobs| jobs.len()).unwrap_or(0)
     }
 }
 
@@ -482,6 +551,7 @@ pub async fn session(
         })
     };
 
+    let running = RunningJobs::new();
     let interval = Duration::from_secs(u64::from(heartbeat_interval_secs.max(1)));
     let mut ticker = tokio::time::interval(interval);
     let outcome = loop {
@@ -516,12 +586,30 @@ pub async fn session(
                                 let data_dir = data_dir.to_path_buf();
                                 let bundle = bundle.clone();
                                 let out = outgoing.clone();
+                                let receiver = running.start(&start.job_id.to_string());
+                                let jobs = running.clone();
                                 tokio::spawn(async move {
-                                    run_remote_job(config, store, data_dir, bundle, start, out).await;
+                                    run_remote_job(RemoteJob {
+                                        config,
+                                        store,
+                                        data_dir,
+                                        bundle,
+                                        start,
+                                        sink: out,
+                                        cancel: receiver,
+                                        running: jobs,
+                                    })
+                                    .await;
                                 });
                             }
                             Payload::JobCancel(cancel) => {
-                                tracing::warn!(job_id = %cancel.job_id, "cancel is not implemented yet");
+                                let landed = running.cancel(&cancel.job_id.to_string());
+                                tracing::info!(
+                                    job_id = %cancel.job_id,
+                                    landed,
+                                    running = running.len(),
+                                    "cancel requested"
+                                );
                             }
                             Payload::Heartbeat(_) => {}
                             other => {

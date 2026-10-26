@@ -146,6 +146,7 @@ fn run_job(
                 timeout: std::time::Duration::from_secs(timeout_secs),
                 job_id: None,
                 sink: None,
+                cancel: None,
             },
         )
         .await?;

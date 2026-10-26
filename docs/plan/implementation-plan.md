@@ -3865,6 +3865,8 @@ when a build, a test, or a review teaches something the plan did not say.
 | Output and the exit code come back and are recorded | `transport::integration::an_output_chunk_and_an_exit_are_recorded` |
 | The queue is oldest first and belongs to one machine | `jobs::tests::the_queue_is_oldest_first_and_per_machine` |
 | `uname -a` runs on an enrolled machine end to end | Manual run: hub `serve`, agent `connect`, `aerie-hub run`, output in one second |
+| A cancel kills the process tree | `runner::tests::a_cancel_kills_the_process` |
+| A cancel reaches the agent once | `transport::integration::a_cancel_request_reaches_the_agent_once`, `jobs::tests::a_cancel_is_delivered_once_and_only_to_a_live_job` |
 
 #### 7.49.2 Corrections to this plan
 
@@ -3890,6 +3892,8 @@ when a build, a test, or a review teaches something the plan did not say.
 | The hub refuses an approval class before it queues the job. | The agent refuses it too, but a queued job that the agent will refuse shows up as a failed run. Fail fast keeps the transcript honest, and the agent still repeats the check. | 7.2, 7.3 |
 | A dispatch that finds the job already running is not an error. | The first version ended the session on `NotFound` from `mark_running`, so any second writer dropped the connection. A session must survive a store race. | 7.1 |
 | The job queue is the database, not a second channel. | One owner, one store, one write path. The command and the listener share the file. A job also survives a hub restart, which the manual run proved when a queued job completed after the hub was restarted. | 7.3, 7.49.7 |
+| A cancel is a row and reaches the job through the session. | The command and the listener are separate processes, so a cancel cannot be a call. The listener sends one `job.cancel` per request and clears the flag, so a repeated cancel does not repeat the message. | 7.2, 7.49.8 |
+| A timeout and a cancel are different statuses. | The first version recorded both as `cancelled`, which hid a hung job behind a user action. A timeout is `failed`; a cancel is `cancelled`. The hub sees a signal and records `cancelled`, because it cannot tell the two apart and the agent's row is authoritative. | 7.2, 7.49.8 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -3984,6 +3988,28 @@ Three things this shape gives away, all recorded:
 - Output ordering across the two streams is by the agent's counter, and the hub
   does not check for a gap yet. The protocol carries the counter for that
   purpose.
+
+#### 7.49.8 A cancel crosses the session
+
+`aerie-hub cancel <job>` sets a flag on the job row. The listener sends one
+`job.cancel` per request and clears the flag. The agent looks the job up in its
+running set, flips a watch channel, and the runner kills the process group. The
+agent's row records `cancelled`; the hub records `cancelled` too, because the
+exit carries a signal.
+
+Verified by hand: a `tail -f` job was cancelled after 25 seconds, the agent
+logged `landed: true`, the process group died with signal 9, and the waiting
+`run` command reported a cancellation and exited non-zero.
+
+Two things this slice got wrong first, both now fixed:
+
+- A timeout and a cancel both recorded `cancelled`. A hung job and a deliberate
+  stop are different facts, so a timeout is now `failed`.
+- A cancelled job surfaced as `policy_denied` at the command line, which blamed
+  the policy for a user action. `AerieError::Cancelled` exists for this.
+
+What is still missing: a Ctrl-C in `aerie-hub run` does not request a cancel, so
+the job keeps running until the timeout. The `cancel` command is the way.
 
 ## 8. Data model
 

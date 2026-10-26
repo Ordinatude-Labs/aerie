@@ -155,6 +155,60 @@ pub async fn next_queued(pool: &SqlitePool, machine_id: &str) -> Result<Option<Q
     }))
 }
 
+/// Asks the listener to cancel a job.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when the job does not exist.
+pub async fn request_cancel(pool: &SqlitePool, job_id: &str) -> Result<()> {
+    let result = sqlx::query(
+        "UPDATE jobs SET cancel_requested = 1 WHERE id = ? AND status IN ('queued', 'running')",
+    )
+    .bind(job_id)
+    .execute(pool)
+    .await?;
+    if result.rows_affected() != 1 {
+        let (status, _) = job_status(pool, job_id).await?;
+        return Err(AerieError::Invalid(format!(
+            "the job is {status}, so it cannot be cancelled"
+        )));
+    }
+    Ok(())
+}
+
+/// Returns the jobs of a machine that have a pending cancel.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn pending_cancels(pool: &SqlitePool, machine_id: &str) -> Result<Vec<String>> {
+    let rows = sqlx::query(
+        "SELECT id FROM jobs WHERE machine_id = ? AND cancel_requested = 1 \
+         AND status IN ('queued', 'running')",
+    )
+    .bind(machine_id)
+    .fetch_all(pool)
+    .await?;
+    let mut ids = Vec::with_capacity(rows.len());
+    for row in rows {
+        ids.push(row.try_get("id")?);
+    }
+    Ok(ids)
+}
+
+/// Clears the cancel flag, so one request sends one cancel.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the update fails.
+pub async fn clear_cancel(pool: &SqlitePool, job_id: &str) -> Result<()> {
+    sqlx::query("UPDATE jobs SET cancel_requested = 0 WHERE id = ?")
+        .bind(job_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Returns the status and the exit code of a job.
 ///
 /// # Errors
@@ -881,6 +935,30 @@ mod tests {
         assert_eq!(status, "queued");
         assert!(code.is_none());
         assert!(job_status(store.pool(), "missing").await.is_err());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_cancel_is_delivered_once_and_only_to_a_live_job() {
+        let (store, dir, machine) = store_with_machine().await;
+        let job = new_job(store.pool(), &machine).await;
+        request_cancel(store.pool(), &job).await.unwrap();
+        let pending = pending_cancels(store.pool(), &machine).await.unwrap();
+        assert_eq!(pending, vec![job.clone()]);
+        clear_cancel(store.pool(), &job).await.unwrap();
+        assert!(
+            pending_cancels(store.pool(), &machine)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        finish_job(store.pool(), &job, JobStatus::Exited, Some(0), None)
+            .await
+            .unwrap();
+        let error = request_cancel(store.pool(), &job).await;
+        assert!(error.is_err(), "a finished job cannot be cancelled");
+        let _ = dir;
         store.close().await;
     }
 

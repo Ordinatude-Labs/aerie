@@ -87,9 +87,17 @@ writable.
 The local store keeps the same job under the same identifier, so an operator can
 read the output on the machine as well as at the hub.
 
+## Cancellation
+
+A `job.cancel` looks the job up in the running set and flips a watch channel. The
+runner kills the process group and reports the exit with a signal. A job that is
+already gone is reported as `landed: false`, so a cancel that found nothing is
+visible in the log.
+
+A timeout records `failed`; a cancel records `cancelled`.
+
 ## Open items
 
-- A cancel is logged and ignored, so a long job runs to its timeout.
 - Terminals.
 - The network namespace and the nftables default deny.
 - The approval channel, which turns the current refusal into a signed grant.
