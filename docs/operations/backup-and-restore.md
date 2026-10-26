@@ -38,7 +38,10 @@ Three rules hold:
 
 The command records the path and the time in the store, and writes a
 `backup.written` audit event. `aerie-hub doctor` reads that record: it warns when
-no backup has succeeded, and when the last one is more than seven days old.
+no backup has succeeded, it warns when the last one is more than seven days old,
+and it fails when the recorded file is not on disk. The last one is a failure and
+not a warning, because the record says the fleet is covered and the file says
+otherwise.
 
 ## What the copy does not hold
 

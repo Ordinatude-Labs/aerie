@@ -689,7 +689,16 @@ async fn doctor(data_dir: &std::path::Path, store: &Store, as_json: bool) -> Res
         Ok(Some((when, path))) => {
             let age = aerie_core::now_unix().saturating_sub(when);
             let days = age / 86_400;
-            if age > 7 * 86_400 {
+            if !std::path::Path::new(&path).is_file() {
+                // The record says a backup exists and the file does not. A
+                // missing file is worse than an old one, because the operator
+                // believes the fleet is covered.
+                report.push(Finding::fail(
+                    "backup",
+                    &format!("the recorded backup {path} is not on disk"),
+                    "run `aerie-hub backup` again, and keep the copy on another host",
+                ));
+            } else if age > 7 * 86_400 {
                 report.push(Finding::warn(
                     "backup",
                     &format!("the last backup was {days} days ago: {path}"),

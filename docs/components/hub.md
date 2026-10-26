@@ -103,7 +103,8 @@ not a fault.
 refuses to overwrite an existing file, sets mode `0600`, and verifies the copy by
 opening it: the migrations must match and the audit chain must verify. The last
 successful backup is a row in `settings`, and the doctor warns when there is none
-or when it is more than seven days old. See
+or when it is more than seven days old, and fails when the recorded file is
+missing. See
 [docs/operations/backup-and-restore.md](../operations/backup-and-restore.md).
 
 ## Quarantine
