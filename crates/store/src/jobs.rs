@@ -377,6 +377,46 @@ pub async fn set_machine_status(
     Ok(previous)
 }
 
+/// Returns the recorded binary integrity hash of a machine.
+///
+/// An empty value means that no hash is recorded yet.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when the machine is not enrolled.
+pub async fn machine_integrity(pool: &SqlitePool, machine_id: &str) -> Result<String> {
+    let row = sqlx::query(
+        "SELECT COALESCE(integrity_hash, '') AS integrity_hash FROM machines WHERE id = ?",
+    )
+    .bind(machine_id)
+    .fetch_optional(pool)
+    .await?;
+    match row {
+        Some(row) => Ok(row.try_get("integrity_hash")?),
+        None => Err(AerieError::NotFound(format!("machine {machine_id}"))),
+    }
+}
+
+/// Records the binary integrity hash of a machine, when none is recorded yet.
+///
+/// The first hash wins. A later heartbeat cannot replace it, because a changed
+/// hash is the signal that the binary changed.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the update fails.
+pub async fn record_integrity(pool: &SqlitePool, machine_id: &str, hash: &str) -> Result<()> {
+    sqlx::query(
+        "UPDATE machines SET integrity_hash = ? \
+         WHERE id = ? AND (integrity_hash IS NULL OR integrity_hash = '')",
+    )
+    .bind(hash)
+    .bind(machine_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Records the local machine, when it is not known yet.
 ///
 /// The hub enrols a machine and writes the row. The agent calls this before its
@@ -855,6 +895,31 @@ mod tests {
         );
         assert!(
             machine_status(store.pool(), "no-such-machine")
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_integrity_hash_is_recorded_once() {
+        let (store, _dir, machine) = store_with_machine().await;
+        assert_eq!(machine_integrity(store.pool(), &machine).await.unwrap(), "");
+        record_integrity(store.pool(), &machine, "aa")
+            .await
+            .unwrap();
+        assert_eq!(
+            machine_integrity(store.pool(), &machine).await.unwrap(),
+            "aa"
+        );
+        record_integrity(store.pool(), &machine, "bb")
+            .await
+            .unwrap();
+        assert_eq!(
+            machine_integrity(store.pool(), &machine).await.unwrap(),
+            "aa"
+        );
+        assert!(
+            machine_integrity(store.pool(), "no-such-machine")
                 .await
                 .is_err()
         );

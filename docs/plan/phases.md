@@ -111,14 +111,14 @@ The running record of what the build proved is plan
 | Environment sanitization | done | The runner clears the environment and keeps `PATH` and `HOME` only |
 | Local policy enforcement, fail closed | done | `runner::authorise` |
 | Approval stub that denies R2 and R3 | done | The refusal is an error and no job row is written |
-| Allowed file roots and a working directory guard | partial | `AgentConfig::allowed_roots`; the guard is not enforced yet |
+| Allowed file roots and a working directory guard | done | `crates/agent/src/guard.rs`: canonical roots, component match, symlink and `..` refusal, empty list fails closed |
 | Exclusive file locks and the atomic write | done | `crates/agent/src/fsops.rs` |
 | Hybrid job output storage | done | `crates/store/src/jobs.rs`, migration `0004` |
-| Local audit log for every job | partial | The audit chain exists; the runner does not write a row yet |
-| Binary integrity hash | pending | |
+| Local audit log for every job | done | `job.started`, `job.finished`, and `job.refused` from `runner.rs`; the start row fails the job when it cannot be written |
+| Binary integrity hash | done | `crates/agent/src/integrity.rs`, heartbeat carries the hash, the hub quarantines a mismatch |
 | Outbound connection with machine authentication | done | `crates/hub/src/transport.rs`, `crates/agent/src/transport.rs` |
 | Heartbeat and reconnect with backoff and jitter | done | `transport::session`, `connect_forever` |
-| TLS on the agent connection | pending | Plaintext on loopback only; the listener refuses a remote bind until Phase 2 issues certificates |
+| TLS on the agent connection | partial | The agent speaks TLS to a `wss://` hub with the public root store; the hub listener is still loopback and a private CA is not built |
 | One session per machine and a replay window | done | `crates/hub/src/session.rs` |
 | A failed enrolment is reclaimed, not orphaned | done | `enrolment::reclaim`, ADR 0011 |
 | A job crosses the session with output and exit code | done | `transport::integration::a_queued_job_is_dispatched_to_the_agent` |
@@ -126,8 +126,8 @@ The running record of what the build proved is plan
 | Cancellation over the session | done | `aerie-hub cancel`, `RunningJobs`, `runner::wait_for_cancel` |
 | A machine starts `pending` and becomes `active` on first use | done | `enrolment::tests::a_new_machine_is_pending_until_it_connects` |
 | Pruning an abandoned enrolment | done | `machine prune` |
-| PTY, disabled by default | pending | |
-| Orphan detection across the process tree | pending | |
+| PTY, disabled by default | partial | `crates/agent/src/clients.rs` and `clients` in the config and the doctor; the terminal transport is not built |
+| Orphan detection across the process tree | done | `runner.rs` scans the group through `/proc`, kills survivors, and writes `job.orphans_killed`; a Linux test covers it |
 | Egress baseline: network namespace with loopback only | done | `crates/agent/src/egress.rs`, probe re-execs the agent |
 | nftables rules inside the namespace and an allowlist | pending | Phase 2 |
 | Serialized provider request broker with a token bucket | done | `crates/hub/src/broker.rs`, 7 tests. The Phase 3 client is the caller. |

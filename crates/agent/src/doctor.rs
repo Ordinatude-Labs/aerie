@@ -126,6 +126,23 @@ pub fn doctor(config_path: Option<&Path>) -> Result<Report> {
         report.push(Finding::pass("config-values", "the values pass validation"));
     }
 
+    if config.clients.pty || config.clients.files {
+        let mut enabled = Vec::new();
+        if config.clients.pty {
+            enabled.push("terminals");
+        }
+        if config.clients.files {
+            enabled.push("files");
+        }
+        report.push(Finding::warn(
+            "clients",
+            &format!("{} are on", enabled.join(" and ")),
+            "turn it off unless the machine is dedicated",
+        ));
+    } else {
+        report.push(Finding::pass("clients", "terminals and files are off"));
+    }
+
     match config.data_dir.as_deref() {
         None => report.push(Finding::warn(
             "data-directory",

@@ -4008,6 +4008,7 @@ that only lives in a commit message is lost on the next clone.
 | 33 | `--no-tailscale` must skip the Tailscale check. | The preflight ran the check whatever the answer was, so a host with no tailnet read a warning about a certificate that the operator had already decided not to use. A warning on a path that cannot apply teaches the operator to ignore warnings. | 7.9, 7.49.17 |
 | 34 | A clear that clears nothing must not report success. | `clear_hold` counted the row it updated, and the seeded hold row is always there, so a release on a running fleet said it had released a hold. A caller cannot tell a no-op from a change, which is how a script reports a stop that never happened. The update now matches only a set row. | 7.10, 7.49.18 |
 | 35 | A `wss://` hub URL passed validation and could not connect. | The config refused a plaintext remote URL and accepted `wss://`, and the agent binary had no TLS stack compiled in, so the only URL that passed validation for a remote hub could never work. The feature is on, and the process installs the rustls provider at start: without one, a `wss://` dial aborts the process instead of returning an error. | 7.2, 7.49.19 |
+| 36 | A remote job ignored the working directory that the hub asked for. | `aerie-hub run --cwd /etc` stored `/etc` in the row and the agent ran the process in the first allowed root, so a caller read one directory and the work happened in another. The directory now travels in `JobSpec`, the guard approves it, and the runner uses it. The guard itself was also missing: the config had `allowed_roots` and nothing enforced them. | 7.2, 7.49.20 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -6787,4 +6788,23 @@ cannot fall back to a plain socket without failing the test.
 
 A private CA and mutual TLS are still absent; docs/operations/direct-lan.md says
 so and lists what the mode must do.
+
+#### 7.49.20 The roots guard, and the directory a job runs in
+
+Phase 1 held `allowed_roots` and a working directory guard as one item, partial,
+because the config existed and nothing read it. The guard now runs before a
+remote job starts: it canonicalises the directory and every root, matches by path
+component so `/srv/app` does not allow `/srv/app2`, refuses a `..` part and a
+symlink that leaves a root, and refuses every job when the root list is empty.
+
+Building it exposed a second defect. The runner never changed directory: it ran
+every job in the first allowed root, whatever the hub sent, while the store
+recorded the directory the hub asked for. A caller read one directory and the
+work happened in another. The directory is now part of `JobSpec`, the transport
+passes it, and the runner uses it after the guard approves it. A local run still
+takes the first root, because it has no directory to honour.
+
+The same pass closed the other open Phase 1 rows: the binary integrity hash, the
+audit row for every job, orphan detection, and terminals and files off by
+default. See rows 36 and the Phase 1 table.
 

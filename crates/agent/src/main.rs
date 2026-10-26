@@ -10,6 +10,7 @@
     allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, missing_docs)
 )]
 
+mod clients;
 mod config;
 mod doctor;
 mod egress;
@@ -17,6 +18,11 @@ mod egress;
 // transfer work. The unit tests exercise them until then.
 #[allow(dead_code)]
 mod fsops;
+// The file tool is the first caller of the path check, and it lands with the
+// transfer work. The unit tests exercise the guard until then.
+#[allow(dead_code)]
+mod guard;
+mod integrity;
 mod runner;
 mod switch;
 mod transport;
@@ -213,6 +219,7 @@ fn run_job(
             &store,
             &runner::JobSpec {
                 machine_id: &machine_id,
+                cwd: None,
                 spill_root: &spill_root,
                 argv,
                 timeout: std::time::Duration::from_secs(timeout_secs),

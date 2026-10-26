@@ -30,6 +30,21 @@ impl AgentMode {
     }
 }
 
+/// The client surfaces that the agent offers.
+///
+/// Both are off by default. A terminal can run commands and a file browser
+/// can read the host, so an operator opts in per machine.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientsConfig {
+    /// Offer an interactive terminal.
+    #[serde(default)]
+    pub pty: bool,
+    /// Offer a file browser.
+    #[serde(default)]
+    pub files: bool,
+}
+
 /// Paths that a hardened agent refuses as a job root, because a root there is
 /// the whole machine.
 const FORBIDDEN_ROOTS: [&str; 3] = ["/", "/root", "/home"];
@@ -54,6 +69,9 @@ pub struct AgentConfig {
     /// dedicated service user does not need.
     #[serde(default)]
     pub mode: AgentMode,
+    /// The client surfaces. Both are off unless the operator opts in.
+    #[serde(default)]
+    pub clients: ClientsConfig,
 }
 
 impl AgentConfig {
@@ -275,9 +293,24 @@ mod tests {
             allowed_roots: vec!["/srv/app".to_owned()],
             egress: EgressMode::Netns,
             mode: AgentMode::Hardened,
+            clients: ClientsConfig::default(),
         };
         std::fs::write(&path, serde_json::to_string(&config).unwrap()).unwrap();
         assert_eq!(AgentConfig::load(Some(&path)).unwrap(), config);
+    }
+
+    #[test]
+    fn clients_are_off_when_the_field_is_absent() {
+        let parsed: AgentConfig = serde_json::from_str(r#"{"egress":"off"}"#).unwrap();
+        assert!(!parsed.clients.pty);
+        assert!(!parsed.clients.files);
+    }
+
+    #[test]
+    fn clients_parse_one_flag() {
+        let parsed: AgentConfig = serde_json::from_str(r#"{"clients":{"pty":true}}"#).unwrap();
+        assert!(parsed.clients.pty);
+        assert!(!parsed.clients.files);
     }
 
     #[test]

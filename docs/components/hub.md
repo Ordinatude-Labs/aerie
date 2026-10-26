@@ -112,6 +112,14 @@ or when it is more than seven days old, and fails when the recorded file is
 missing. See
 [docs/operations/backup-and-restore.md](../operations/backup-and-restore.md).
 
+## Integrity of an agent
+
+The heartbeat carries the agent's own binary hash. The hub stores the first value
+in `machines.integrity_hash` and compares later ones. A difference quarantines
+the machine, which keeps the session for a cancel and stops dispatch. The hub
+logs both hashes, and the row survives a restart, so a machine that goes back to
+an older binary is not silently trusted again.
+
 ## Machines
 
 `aerie-hub machine list` prints one machine per line, tab-separated: identifier,

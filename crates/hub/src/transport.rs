@@ -617,8 +617,29 @@ async fn on_heartbeat(
     heartbeat: &Heartbeat,
 ) -> Result<()> {
     let machine_id = MachineId::parse(&handle.machine_id)?;
-    aerie_store::jobs::touch_machine(context.store.pool(), &machine_id).await?;
-    let _ = heartbeat;
+    let pool = context.store.pool();
+    aerie_store::jobs::touch_machine(pool, &machine_id).await?;
+    if heartbeat.integrity_hash.is_empty() {
+        return Ok(());
+    }
+    let recorded = aerie_store::jobs::machine_integrity(pool, &handle.machine_id).await?;
+    if recorded.is_empty() {
+        aerie_store::jobs::record_integrity(pool, &handle.machine_id, &heartbeat.integrity_hash)
+            .await?;
+        return Ok(());
+    }
+    if recorded != heartbeat.integrity_hash {
+        let previous =
+            aerie_store::jobs::set_machine_status(pool, &handle.machine_id, "quarantined").await?;
+        if previous != "quarantined" {
+            tracing::warn!(
+                machine_id = %handle.machine_id,
+                recorded = %recorded,
+                reported = %heartbeat.integrity_hash,
+                "binary integrity mismatch; the machine is quarantined"
+            );
+        }
+    }
     Ok(())
 }
 

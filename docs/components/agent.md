@@ -29,6 +29,56 @@ Parent: [docs/README.md](../README.md).
 
 `run` also takes `--timeout` in seconds, default 300.
 
+## Integrity
+
+The agent hashes its own executable once at start and sends that hash in every
+heartbeat. The hub records the first value it sees and compares the rest. A
+mismatch means the binary changed under the service, so the hub logs both hashes
+and quarantines the machine: the session stays open for a cancel and a
+heartbeat, and no new job is dispatched.
+
+## The roots guard
+
+A job may only run in a directory that the config allows. Before the process
+starts, the agent canonicalises the working directory and every root, then
+requires the directory to equal a root or sit under it. The comparison is by
+path component, so `/srv/app` does not allow the sibling `/srv/app2`, and a
+symlink or a `..` part cannot leave a root. An empty root list refuses every
+job, because a guard that fails open is not a guard.
+
+The job then runs in that directory. Before this, the runner used the first
+allowed root whatever the hub asked for, so `--cwd` was a flag with no effect.
+
+The same check covers a file path that the file tool will write. It allows a
+path that does not exist yet when its parent is inside a root, and it refuses a
+link that does not resolve.
+
+## Terminals and file browsers
+
+Both are off by default. A terminal can run commands and a file browser can read
+the host, so an operator turns them on per machine with `clients.pty` or
+`clients.files`. The doctor reports the choice and warns when either is on.
+
+## Job audit
+
+Every job writes to the audit chain: `job.started` before the process starts,
+`job.finished` with the status and the exit code, and `job.refused` when the
+policy refuses it. A failure to write the start row fails the job, because a job
+that runs with no record must not run. A failure to write the finish row is
+logged and the job keeps its own outcome, because the work is already done.
+
+The argument vector is not in the audit detail. It can carry a secret, so the
+row keeps its length and the risk class.
+
+## Orphans
+
+The job runs in its own process group. When the leader exits, the agent looks for
+survivors in that group on Linux through `/proc`, kills them, logs how many, and
+writes a `job.orphans_killed` row. The job keeps the leader's exit status: a
+command that started a daemon and returned zero did exit zero, and the row is
+what records the leak. On Windows the job object owns the tree, so the check is
+not needed there.
+
 ## Transport
 
 The agent dials its hub over a WebSocket. `ws://` is accepted only for loopback,

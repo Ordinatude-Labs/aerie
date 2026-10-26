@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use aerie_core::{AerieError, Result};
 use aerie_policy::{Classified, Decision, PolicyBundle, PolicyEngine, Request, RiskClass};
 use aerie_store::jobs::{self, JobStatus, Stream};
+use serde_json::json;
 use tokio::io::AsyncReadExt;
 
 use crate::config::AgentConfig;
@@ -109,6 +110,9 @@ pub type EventSink = tokio::sync::mpsc::UnboundedSender<RunnerEvent>;
 pub struct JobSpec<'a> {
     /// The enrolled machine identifier.
     pub machine_id: &'a str,
+    /// The directory to run in, when the caller asked for one. A local run
+    /// leaves this empty and the first allowed root is used.
+    pub cwd: Option<&'a str>,
     /// The directory that holds spilled output.
     pub spill_root: &'a std::path::Path,
     /// The command and its arguments. No shell is involved.
@@ -146,10 +150,25 @@ pub async fn run(
         sink,
         cancel,
         egress,
+        cwd: spec_cwd,
     } = spec;
+    // The identifier is resolved first, so a refusal can name the job even
+    // though no job row exists.
+    let job_id = job_id
+        .map(str::to_owned)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let (decision, risk) = authorise(bundle, capabilities, argv)?;
     if !decision.is_allowed() {
         tracing::warn!(reason = decision.reason(), "job refused by policy");
+        // No started row is written, so a reader can tell a job that never ran
+        // from a job that stopped.
+        audit(
+            store,
+            machine_id,
+            "job.refused",
+            &json!({"job_id": job_id, "reason": decision.reason()}),
+        )
+        .await?;
         return Err(AerieError::PolicyDenied(decision.reason().to_owned()));
     }
 
@@ -158,21 +177,28 @@ pub async fn run(
     // The classifier saw `argv`. The wrapper is added after the decision, so a
     // job can never hide behind `unshare`.
     let launch = crate::egress::wrap(*egress, argv)?;
-    let job_id = job_id
-        .map(str::to_owned)
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let cwd = config
-        .allowed_roots
-        .first()
-        .cloned()
-        .unwrap_or_else(|| ".".to_owned());
+    // A remote job names its directory and the guard has already approved it.
+    // A local run has no directory to honour, so the first allowed root is the
+    // default, and an agent with no root runs where the service started.
+    let owned;
+    let cwd: &str = match spec_cwd {
+        Some(cwd) => cwd,
+        None => {
+            owned = config
+                .allowed_roots
+                .first()
+                .cloned()
+                .unwrap_or_else(|| ".".to_owned());
+            &owned
+        }
+    };
     jobs::create_job(
         store.pool(),
         &jobs::NewJob {
             machine_id,
             conversation_id: None,
             argv,
-            cwd: &cwd,
+            cwd,
             env_json: "{}",
             risk_class: risk.as_str(),
             network_policy: "none",
@@ -183,11 +209,27 @@ pub async fn run(
     .await?;
     jobs::mark_running(store.pool(), &job_id).await?;
 
+    // Fail closed: the audit row is part of the guarantee, so a job does not
+    // start when the row cannot be written. The detail holds the length of the
+    // vector and the risk class, never the vector itself, because an argument
+    // can hold a secret.
+    audit(
+        store,
+        machine_id,
+        "job.started",
+        &json!({
+            "job_id": job_id,
+            "argv_len": argv.len(),
+            "risk_class": risk.as_str(),
+        }),
+    )
+    .await?;
+
     let started = Instant::now();
     let mut command = tokio::process::Command::new(&launch[0]);
     command
         .args(&launch[1..])
-        .current_dir(&cwd)
+        .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -220,8 +262,11 @@ pub async fn run(
         .map_err(|e| AerieError::Storage(format!("spawn {}: {e}", argv[0])))?;
 
     let chunks = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    // The identifier is read before the wait, because a waited child reports
+    // none. The process group identifier equals the leader identifier.
+    let leader = child.id();
     if let Some(sink) = sink
-        && let Some(pid) = child.id()
+        && let Some(pid) = leader
     {
         let _ = sink.send(RunnerEvent::Started { pid });
     }
@@ -257,11 +302,61 @@ pub async fn run(
     } else {
         JobStatus::Failed
     };
+    // The leader exited, so the group can be checked for members that it left
+    // behind. The leader's status stays the job's result: a successful command
+    // that leaked a daemon still exited zero, so changing the status would lose
+    // the real result. The audit row below is the record of the leak.
+    let survivors = kill_orphans(leader);
+    if survivors > 0 {
+        tracing::warn!(
+            job_id = %job_id,
+            survivors = survivors,
+            "job left processes in its group; killed them"
+        );
+        if let Err(error) = audit(
+            store,
+            machine_id,
+            "job.orphans_killed",
+            &json!({"job_id": job_id, "survivors": survivors}),
+        )
+        .await
+        {
+            tracing::warn!(%error, job_id = %job_id, "audit row for job.orphans_killed failed");
+        }
+    }
+
     #[cfg(unix)]
     let signal = std::os::unix::process::ExitStatusExt::signal(&status);
     #[cfg(not(unix))]
     let signal = None;
     jobs::finish_job(store.pool(), &job_id, finished, status.code(), signal).await?;
+
+    let outcome_status = if cancelled {
+        "cancelled"
+    } else if timed_out {
+        "timeout"
+    } else if status.success() {
+        "exited"
+    } else {
+        "failed"
+    };
+    // The work is already done, so a failed audit write must not replace the
+    // job's own outcome: warn and keep it. Pretending the job failed would lose
+    // a result that the caller can still use.
+    if let Err(error) = audit(
+        store,
+        machine_id,
+        "job.finished",
+        &json!({
+            "job_id": job_id,
+            "status": outcome_status,
+            "exit_code": status.code(),
+        }),
+    )
+    .await
+    {
+        tracing::warn!(%error, job_id = %job_id, "audit row for job.finished failed");
+    }
 
     Ok(RunOutcome {
         exit_code: status.code(),
@@ -271,6 +366,33 @@ pub async fn run(
         chunks: chunks.load(std::sync::atomic::Ordering::Relaxed),
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
     })
+}
+
+/// Appends one audit row for a job.
+///
+/// The actor is always `None`: a local job has no signed-in user. The machine
+/// is the enrolled machine that runs the job.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the insert fails, and
+/// [`AerieError::Invalid`] when the detail cannot be written as JSON.
+async fn audit(
+    store: &aerie_store::Store,
+    machine_id: &str,
+    action: &str,
+    detail: &serde_json::Value,
+) -> Result<String> {
+    aerie_store::append_audit(store.pool(), None, Some(machine_id), action, detail).await
+}
+
+/// Kills the processes that remain in a job's group after its leader exits.
+///
+/// This is a no-op on Windows: the job object owns the whole tree, so the
+/// leader cannot leave a member behind. The tree kill is `taskkill /T`.
+#[cfg(windows)]
+fn kill_orphans(_leader: Option<u32>) -> usize {
+    0
 }
 
 /// Kills the job's process tree on Windows.
@@ -423,6 +545,71 @@ fn kill_group(child: &tokio::process::Child) -> std::io::Result<()> {
     kill_process_group(pid, Signal::KILL).map_err(std::io::Error::from)
 }
 
+/// Kills the processes that remain in a job's group after its leader exits.
+///
+/// Returns the number of survivors that were found and killed. The group
+/// identifier equals the leader identifier, because the runner starts the job
+/// with `process_group(0)`.
+///
+/// The check reads `/proc`, so it is available on Linux. Another Unix system has
+/// no `/proc`, and this call reports no survivors there. A zombie is not a
+/// survivor: it holds no work, and the reaper of its parent removes it.
+#[cfg(unix)]
+fn kill_orphans(leader: Option<u32>) -> usize {
+    let survivors = group_members(leader);
+    if survivors.is_empty() {
+        return 0;
+    }
+    // The group identifier stays valid while a member holds it, so one kill
+    // reaches every member, including a member that started after the scan.
+    let pid = leader.and_then(|pid| i32::try_from(pid).ok());
+    if let Some(pid) = pid.and_then(rustix::process::Pid::from_raw)
+        && let Err(error) = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL)
+    {
+        tracing::warn!(%error, "kill of the remaining process group failed");
+    }
+    survivors.len()
+}
+
+/// Returns the identifiers of the live processes in a job's group.
+///
+/// The state and the group identifier are the third and the fifth field of
+/// `/proc/<pid>/stat`. The second field is the command name in parentheses, so
+/// the parse starts after the last `)`.
+#[cfg(unix)]
+fn group_members(leader: Option<u32>) -> Vec<u32> {
+    let Some(group) = leader.and_then(|pid| i32::try_from(pid).ok()) else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut members = Vec::new();
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let Some((_, fields)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        let mut fields = fields.split_whitespace();
+        let state = fields.next();
+        let _parent = fields.next();
+        let member_group = fields.next().and_then(|field| field.parse::<i32>().ok());
+        if member_group == Some(group) && state != Some("Z") {
+            members.push(pid);
+        }
+    }
+    members
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -509,6 +696,17 @@ mod tests {
         aerie_store::test_support::job_count(store.pool()).await
     }
 
+    async fn audit_rows(store: &aerie_store::Store) -> Vec<(String, serde_json::Value)> {
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT action, detail_json FROM audit_events ORDER BY id")
+                .fetch_all(store.pool())
+                .await
+                .unwrap();
+        rows.into_iter()
+            .map(|(action, detail)| (action, serde_json::from_str(&detail).unwrap()))
+            .collect()
+    }
+
     #[tokio::test]
     async fn a_shell_string_is_refused() {
         let (store, dir, machine) = fixture().await;
@@ -524,6 +722,7 @@ mod tests {
             &store,
             &JobSpec {
                 machine_id: &machine,
+                cwd: None,
                 spill_root: dir.path(),
                 argv: &argv(&["sh", "-c", "echo hello"]),
                 timeout: Duration::from_secs(10),
@@ -555,6 +754,7 @@ mod tests {
             &store,
             &JobSpec {
                 machine_id: &machine,
+                cwd: None,
                 spill_root: dir.path(),
                 argv: &argv(&["cat", &path]),
                 timeout: Duration::from_secs(10),
@@ -595,6 +795,7 @@ mod tests {
             &store,
             &JobSpec {
                 machine_id: &machine,
+                cwd: None,
                 spill_root: dir.path(),
                 argv: &argv(&["tail", "-f", &path]),
                 timeout: Duration::from_millis(300),
@@ -624,6 +825,7 @@ mod tests {
         let (sender, receiver) = tokio::sync::watch::channel(false);
         let argv = argv(&["tail", "-f", &path]);
         let spec = JobSpec {
+            cwd: None,
             machine_id: &machine,
             spill_root: dir.path(),
             argv: &argv,
@@ -659,6 +861,7 @@ mod tests {
             &store,
             &JobSpec {
                 machine_id: &machine,
+                cwd: None,
                 spill_root: dir.path(),
                 argv: &argv(&["rm", "-rf", "/var/tmp/x"]),
                 timeout: Duration::from_secs(5),
@@ -672,6 +875,223 @@ mod tests {
         assert!(result.is_err());
         let jobs = job_count(&store).await;
         assert_eq!(jobs, 0);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_successful_job_writes_started_and_finished_audit_rows() {
+        let (store, dir, machine) = fixture().await;
+        let config = AgentConfig {
+            allowed_roots: vec![dir.path().to_string_lossy().into_owned()],
+            ..AgentConfig::default()
+        };
+        let file = dir.path().join("note.txt");
+        std::fs::write(&file, "hello from aerie\n").unwrap();
+        let path = file.to_string_lossy().into_owned();
+        run(
+            &config,
+            &bundle(),
+            &caps(),
+            &store,
+            &JobSpec {
+                machine_id: &machine,
+                cwd: None,
+                spill_root: dir.path(),
+                argv: &argv(&["cat", &path]),
+                timeout: Duration::from_secs(10),
+                egress: crate::egress::EgressMode::Off,
+                job_id: None,
+                sink: None,
+                cancel: None,
+            },
+        )
+        .await
+        .unwrap();
+        let job = newest_job(&store).await;
+        let rows: Vec<_> = audit_rows(&store)
+            .await
+            .into_iter()
+            .filter(|(_, detail)| detail["job_id"] == job.as_str())
+            .collect();
+        let actions: Vec<&str> = rows.iter().map(|(action, _)| action.as_str()).collect();
+        assert_eq!(actions, ["job.started", "job.finished"]);
+        let (_, started) = &rows[0];
+        assert_eq!(started["argv_len"], 2);
+        assert_eq!(started["risk_class"], "R0");
+        assert!(
+            started.get("argv").is_none(),
+            "the vector must not be logged"
+        );
+        let (_, finished) = &rows[1];
+        assert_eq!(finished["status"], "exited");
+        assert_eq!(finished["exit_code"], 0);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_job_writes_a_refused_row_and_no_started_row() {
+        let (store, dir, machine) = fixture().await;
+        let config = AgentConfig::default();
+        let result = run(
+            &config,
+            &bundle(),
+            &caps(),
+            &store,
+            &JobSpec {
+                machine_id: &machine,
+                cwd: None,
+                spill_root: dir.path(),
+                argv: &argv(&["rm", "-rf", "/var/tmp/x"]),
+                timeout: Duration::from_secs(5),
+                egress: crate::egress::EgressMode::Off,
+                job_id: None,
+                sink: None,
+                cancel: None,
+            },
+        )
+        .await;
+        assert!(result.is_err());
+        let rows = audit_rows(&store).await;
+        let actions: Vec<&str> = rows.iter().map(|(action, _)| action.as_str()).collect();
+        assert_eq!(actions, ["job.refused"]);
+        assert!(
+            rows[0].1["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("per-action approval"))
+        );
+        store.close().await;
+    }
+
+    /// Returns true when the process exists and is not a zombie.
+    #[cfg(target_os = "linux")]
+    fn is_alive(pid: u32) -> bool {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        stat.rsplit_once(')')
+            .and_then(|(_, fields)| fields.split_whitespace().next())
+            != Some("Z")
+    }
+
+    /// A command that exits can leave a child in its group. The runner kills
+    /// the child and records the leak, and the exit status stays zero.
+    ///
+    /// `find` is read-only to the classifier, and it runs the shell as its own
+    /// child. The shell starts a daemon, records its identifier, and exits. The
+    /// daemon redirects its output, so it does not hold the job's pipes open.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_job_runs_in_the_directory_that_the_hub_named() {
+        // The hub sends a directory, the guard approves it, and the runner has
+        // to use it. A job that silently ran somewhere else would do the right
+        // work in the wrong place.
+        let (store, dir, machine) = fixture().await;
+        let inside = dir.path().join("project");
+        std::fs::create_dir_all(&inside).unwrap();
+        let config = AgentConfig {
+            data_dir: Some(dir.path().to_path_buf()),
+            allowed_roots: vec![dir.path().display().to_string()],
+            egress: crate::egress::EgressMode::Off,
+            ..AgentConfig::default()
+        };
+        let cwd = inside.display().to_string();
+        let spec = JobSpec {
+            cwd: Some(&cwd),
+            machine_id: &machine,
+            spill_root: &dir.path().join("spill"),
+            argv: &argv(&["pwd"]),
+            timeout: std::time::Duration::from_secs(10),
+            egress: crate::egress::EgressMode::Off,
+            job_id: None,
+            sink: None,
+            cancel: None,
+        };
+        let outcome = run(&config, &bundle(), &caps(), &store, &spec)
+            .await
+            .unwrap();
+        assert_eq!(outcome.exit_code, Some(0));
+        use sqlx::Row;
+        let row = sqlx::query("SELECT cwd FROM jobs ORDER BY created_at DESC LIMIT 1")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        let recorded: String = row.get("cwd");
+        assert_eq!(recorded, cwd);
+    }
+
+    #[tokio::test]
+    async fn a_job_that_leaves_a_child_behind_records_and_kills_it() {
+        let (store, dir, machine) = fixture().await;
+        let config = AgentConfig {
+            allowed_roots: vec![dir.path().to_string_lossy().into_owned()],
+            ..AgentConfig::default()
+        };
+        let pid_file = dir.path().join("child.pid");
+        let script = format!(
+            "sleep 30 >/dev/null 2>&1 & echo $! > '{}'; exit 0",
+            pid_file.display()
+        );
+        let outcome = run(
+            &config,
+            &bundle(),
+            &caps(),
+            &store,
+            &JobSpec {
+                machine_id: &machine,
+                cwd: None,
+                spill_root: dir.path(),
+                argv: &argv(&[
+                    "find",
+                    ".",
+                    "-maxdepth",
+                    "0",
+                    "-exec",
+                    "sh",
+                    "-c",
+                    &script,
+                    ";",
+                ]),
+                timeout: Duration::from_secs(10),
+                egress: crate::egress::EgressMode::Off,
+                job_id: None,
+                sink: None,
+                cancel: None,
+            },
+        )
+        .await
+        .unwrap();
+        // The leak does not change the leader's status.
+        assert_eq!(outcome.exit_code, Some(0));
+        assert!(!outcome.timed_out);
+
+        let job = newest_job(&store).await;
+        let rows = audit_rows(&store).await;
+        let orphan = rows
+            .iter()
+            .find(|(action, detail)| {
+                action == "job.orphans_killed" && detail["job_id"] == job.as_str()
+            })
+            .unwrap_or_else(|| panic!("no orphan row for {job}: {rows:?}"));
+        assert!(
+            orphan.1["survivors"].as_u64().unwrap_or(0) >= 1,
+            "row was {:?}",
+            orphan.1
+        );
+
+        let child: u32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let mut alive = true;
+        for _ in 0..100 {
+            alive = is_alive(child);
+            if !alive {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!alive, "child {child} survived the job");
         store.close().await;
     }
 }

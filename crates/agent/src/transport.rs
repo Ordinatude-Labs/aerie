@@ -375,6 +375,23 @@ async fn run_remote_job(job: RemoteJob) {
         running.finished(&job_id);
         return;
     }
+    // A job may only run inside the allowed roots. The check happens here, before
+    // the process starts, and it fails closed when the config sets no root.
+    if let Err(error) = crate::guard::check_cwd(&start.cwd, &config.allowed_roots) {
+        tracing::warn!(job_id = %job_id, error = %error, "the allowed roots refused a job");
+        let exit = JobExit {
+            job_id: aerie_core::JobId::parse(&job_id).unwrap_or_else(|_| aerie_core::JobId::new()),
+            exit_code: None,
+            signal: None,
+            duration_ms: 0,
+            truncated: false,
+        };
+        if let Ok(bytes) = Envelope::new(Payload::JobExit(exit)).to_bytes() {
+            let _ = sink.send(String::from_utf8_lossy(&bytes).into_owned());
+        }
+        running.finished(&job_id);
+        return;
+    }
     let timeout = Duration::from_secs(u64::from(start.timeout_secs.max(1)));
     let spill_root = data_dir.join("job-output");
     let capabilities = CapabilitySet::baseline();
@@ -433,6 +450,7 @@ async fn run_remote_job(job: RemoteJob) {
         &store,
         &JobSpec {
             machine_id: &config.machine_id.clone().unwrap_or_default(),
+            cwd: Some(&start.cwd),
             spill_root: &spill_root,
             argv: &start.argv,
             timeout,
@@ -587,6 +605,13 @@ pub async fn session(
     };
 
     let running = RunningJobs::new();
+    let integrity_hash = match crate::integrity::self_hash() {
+        Ok(hash) => hash,
+        Err(error) => {
+            tracing::warn!(error = %error, "cannot hash the agent binary");
+            String::new()
+        }
+    };
     let interval = Duration::from_secs(u64::from(heartbeat_interval_secs.max(1)));
     let mut ticker = tokio::time::interval(interval);
     let outcome = loop {
@@ -594,7 +619,7 @@ pub async fn session(
             _ = ticker.tick() => {
                 let beat = Envelope::new(Payload::Heartbeat(Heartbeat {
                     sent_at: aerie_core::now_unix(),
-                    integrity_hash: String::new(),
+                    integrity_hash: integrity_hash.clone(),
                     load1: 0.0,
                 }));
                 let _ = outgoing.send(String::from_utf8_lossy(&beat.to_bytes()?).into_owned());
