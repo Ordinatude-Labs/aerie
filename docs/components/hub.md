@@ -116,6 +116,23 @@ agent checks again before it executes, so a change between the two checks does
 not slip through. The list of installer programs lives in one place,
 `artefacts::is_installer`, and both sides read it.
 
+## Tasks
+
+`aerie-hub task add <title> [--parent <id>]` records a task in a graph, `task
+list` and `task show` read it, and `task cancel` cancels a task and every
+descendant that has not reached a terminal state, in one statement.
+
+A task is claimed once. The claim is a single update whose affected rows are the
+answer, so two machines cannot both win, and a machine that is not active is
+refused with its state in the message. `dispatch` and `collect` in
+`crates/hub/src/tasks.rs` hand a task to a machine as a job: the job goes through
+the same admin path as any other, so policy, approvals, the artefact gate, and the
+fleet hold apply unchanged and a worker gains nothing it did not have.
+
+No command reaches dispatch yet. The CLI speaks to the listener over the admin
+socket, and the dispatch functions need the listener context, so a request type
+has to come first.
+
 ## Approvals
 
 An R2 job needs a grant for its exact argument vector. `aerie-hub approve

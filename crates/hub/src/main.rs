@@ -17,6 +17,7 @@ mod planner;
 mod prompt;
 mod provider;
 mod session;
+mod tasks;
 mod tls;
 mod transport;
 

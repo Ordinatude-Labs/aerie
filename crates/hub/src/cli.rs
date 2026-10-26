@@ -223,6 +223,12 @@ pub enum Command {
         #[arg(long)]
         machine: Option<String>,
     },
+    /// Task graph commands for multi-machine work.
+    Task {
+        /// The task action.
+        #[command(subcommand)]
+        action: TaskAction,
+    },
     /// Machine commands.
     Machine {
         /// The machine action.
@@ -569,6 +575,44 @@ pub enum ArtefactAction {
     },
 }
 
+/// Task actions.
+#[derive(Debug, Subcommand)]
+pub enum TaskAction {
+    /// Add one task and print its identifier.
+    Add {
+        /// The task title.
+        title: String,
+        /// The parent task identifier.
+        #[arg(long)]
+        parent: Option<String>,
+    },
+    /// List tasks, oldest first.
+    List {
+        /// Show only the children of this task.
+        #[arg(long)]
+        parent: Option<String>,
+        /// Show only tasks in this state.
+        #[arg(long)]
+        state: Option<String>,
+        /// Print one JSON object per task, for a script.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one task.
+    Show {
+        /// The task identifier.
+        id: String,
+        /// Print the task as JSON, for a script.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Cancel one task and every descendant that has not ended.
+    Cancel {
+        /// The task identifier.
+        id: String,
+    },
+}
+
 /// Storage actions.
 #[derive(Debug, Subcommand)]
 pub enum StoreAction {
@@ -720,6 +764,7 @@ impl Cli {
                 approve(&data_dir, store.pool(), &machine, ttl, &argv).await
             }
             Command::Approvals { machine } => list_approvals(store.pool(), machine).await,
+            Command::Task { action } => run_task(store.pool(), action).await,
             Command::Machine { action } => run_machine(store.pool(), action).await,
             Command::Pki { action } => run_pki(store.pool(), action).await,
             Command::Fleet { action } => run_fleet(&data_dir, store.pool(), action).await,
@@ -1414,6 +1459,86 @@ async fn list_approvals(pool: &sqlx::SqlitePool, machine: Option<String>) -> Res
             } else {
                 "signed"
             }
+        );
+    }
+    Ok(())
+}
+
+async fn run_task(pool: &sqlx::SqlitePool, action: TaskAction) -> Result<()> {
+    match action {
+        TaskAction::Add { title, parent } => {
+            let owner = current_owner(pool).await?;
+            let requested_by = owner.user_id.to_string();
+            let id =
+                aerie_store::tasks::create(pool, &title, parent.as_deref(), &requested_by, "{}")
+                    .await?;
+            append_audit(
+                pool,
+                Some(&requested_by),
+                None,
+                "task.created",
+                &json!({"task_id": &id, "parent": &parent}),
+            )
+            .await?;
+            println!("{id}");
+            Ok(())
+        }
+        TaskAction::List {
+            parent,
+            state,
+            json,
+        } => {
+            let tasks = aerie_store::tasks::list(pool, parent.as_deref(), state.as_deref()).await?;
+            print_tasks(&tasks, json)
+        }
+        TaskAction::Show { id, json } => {
+            let task = aerie_store::tasks::get(pool, &id).await?;
+            print_tasks(std::slice::from_ref(&task), json)
+        }
+        TaskAction::Cancel { id } => {
+            let task = aerie_store::tasks::get(pool, &id).await?;
+            let count = aerie_store::tasks::cascade_cancel(pool, &id).await?;
+            let owner = current_owner(pool).await?;
+            append_audit(
+                pool,
+                Some(&owner.user_id.to_string()),
+                None,
+                "task.cancelled",
+                &json!({"task_id": &id, "parent": &task.parent}),
+            )
+            .await?;
+            tracing::info!(task_id = %id, count, "task cancelled");
+            Ok(())
+        }
+    }
+}
+
+fn print_tasks(tasks: &[aerie_store::tasks::Task], json_rows: bool) -> Result<()> {
+    if json_rows {
+        for task in tasks {
+            let row = json!({
+                "id": task.id,
+                "parent": task.parent,
+                "title": task.title,
+                "state": task.state,
+                "machine": task.machine,
+                "result": task.result,
+            });
+            let text = serde_json::to_string(&row)
+                .map_err(|e| AerieError::Internal(format!("task json: {e}")))?;
+            println!("{text}");
+        }
+        return Ok(());
+    }
+    println!("ID\tSTATE\tMACHINE\tPARENT\tTITLE");
+    for task in tasks {
+        println!(
+            "{}\t{}\t{}\t{}\t{}",
+            task.id,
+            task.state,
+            task.machine.as_deref().unwrap_or("-"),
+            task.parent.as_deref().unwrap_or("-"),
+            task.title
         );
     }
     Ok(())
