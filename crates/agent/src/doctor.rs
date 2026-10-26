@@ -12,6 +12,7 @@ use aerie_policy::{PolicyBundle, PolicyEngine, Request};
 use aerie_installer::doctor::{Finding, Report};
 
 use crate::config::{AgentConfig, AgentMode};
+use crate::sandbox::{self, Enforcement};
 
 /// The policy bundle that ships with this build.
 ///
@@ -124,6 +125,23 @@ pub fn doctor(config_path: Option<&Path>) -> Result<Report> {
         ));
     } else {
         report.push(Finding::pass("config-values", "the values pass validation"));
+    }
+
+    match sandbox::enforcement() {
+        Enforcement::Full => report.push(Finding::pass(
+            "sandbox",
+            "full: no_new_privs, rlimits, Landlock, and seccomp",
+        )),
+        Enforcement::Partial(reason) => report.push(Finding::warn(
+            "sandbox",
+            reason,
+            "install a build with Landlock and seccomp to get the full sandbox",
+        )),
+        Enforcement::None(reason) => report.push(Finding::warn(
+            "sandbox",
+            reason,
+            "run the agent on Linux to get sandbox limits",
+        )),
     }
 
     if config.clients.pty || config.clients.files {
@@ -339,6 +357,22 @@ mod tests {
         assert_eq!(bundle.bundle, "default");
         assert!(!bundle.version.is_empty());
         assert_eq!(bundle.sha256_hex().unwrap().len(), 64);
+    }
+
+    #[test]
+    fn the_report_names_the_sandbox_enforcement() {
+        let report = doctor(None).unwrap();
+        let finding = report
+            .findings
+            .iter()
+            .find(|finding| finding.check.name == "sandbox")
+            .unwrap();
+        match sandbox::enforcement() {
+            Enforcement::Full => assert!(finding.check.detail.contains("full")),
+            Enforcement::Partial(reason) | Enforcement::None(reason) => {
+                assert_eq!(finding.check.detail, reason);
+            }
+        }
     }
 
     #[test]

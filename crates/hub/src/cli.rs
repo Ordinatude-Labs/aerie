@@ -61,9 +61,18 @@ pub enum Command {
         /// The listen address. Defaults to loopback.
         #[arg(long, default_value = "127.0.0.1:8787")]
         bind: String,
-        /// Allow a non-loopback listen address. The transport is plaintext until the installer issues certificates.
+        /// Allow a non-loopback plaintext listen address. A TLS listener does not need this.
         #[arg(long)]
         allow_remote: bool,
+        /// The listener certificate chain, in PEM form. Give all three TLS options, or none.
+        #[arg(long, value_name = "PEM", requires_all = ["tls_key", "client_ca"])]
+        tls_cert: Option<PathBuf>,
+        /// The private key for the listener certificate, in PEM form.
+        #[arg(long, value_name = "PEM", requires = "tls_cert")]
+        tls_key: Option<PathBuf>,
+        /// The certificate authority that signs agent certificates, in PEM form.
+        #[arg(long = "client-ca", value_name = "PEM", requires = "tls_cert")]
+        client_ca: Option<PathBuf>,
         /// The heartbeat interval that the hub asks for, in seconds.
         #[arg(long, default_value_t = 5)]
         heartbeat: u32,
@@ -77,7 +86,7 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Stop the whole fleet: cancel every running job and dispatch no new one.
+    /// Stop the fleet, or one machine: cancel running jobs and dispatch no new one.
     Fleet {
         /// The action.
         #[command(subcommand)]
@@ -114,16 +123,29 @@ pub enum Command {
 /// Fleet actions.
 #[derive(Debug, Subcommand)]
 pub enum FleetAction {
-    /// Cancel every running job and dispatch no new one until released.
+    /// Cancel running jobs and dispatch no new one until released.
+    ///
+    /// Without `--machine` the hold is global and stops every machine.
     Stop {
         /// Why the fleet is stopping. It is stored and shown to the next person.
         #[arg(long)]
         reason: String,
+        /// Stop only this machine.
+        #[arg(long)]
+        machine: Option<String>,
     },
     /// Dispatch jobs again.
-    Release,
+    Release {
+        /// Release only this machine.
+        #[arg(long)]
+        machine: Option<String>,
+    },
     /// Report the hold and the running jobs.
-    Status,
+    Status {
+        /// Report only this machine.
+        #[arg(long)]
+        machine: Option<String>,
+    },
 }
 
 /// Machine actions.
@@ -373,14 +395,29 @@ impl Cli {
                 argv,
             } => run_job(&data_dir, &machine, cwd, timeout, &argv).await,
             Command::Machine { action } => run_machine(store.pool(), action).await,
-            Command::Fleet { action } => run_fleet(&data_dir, action).await,
+            Command::Fleet { action } => run_fleet(&data_dir, store.pool(), action).await,
             Command::Backup { to, json } => backup(&store, &to, json).await,
             Command::Doctor { json } => doctor(&data_dir, &store, json).await,
             Command::Serve {
                 bind,
                 allow_remote,
                 heartbeat,
-            } => serve(&store, &data_dir, &bind, allow_remote, heartbeat).await,
+                tls_cert,
+                tls_key,
+                client_ca,
+            } => {
+                serve(
+                    &store,
+                    &data_dir,
+                    &bind,
+                    allow_remote,
+                    heartbeat,
+                    tls_cert,
+                    tls_key,
+                    client_ca,
+                )
+                .await
+            }
             Command::Audit {
                 action: AuditAction::Verify,
             } => {
@@ -451,11 +488,22 @@ async fn backup(store: &Store, to: &std::path::Path, json: bool) -> Result<()> {
 }
 
 /// Runs a fleet action over the admin channel.
-async fn run_fleet(data_dir: &std::path::Path, action: FleetAction) -> Result<()> {
+async fn run_fleet(
+    data_dir: &std::path::Path,
+    pool: &sqlx::SqlitePool,
+    action: FleetAction,
+) -> Result<()> {
     let request = match action {
-        FleetAction::Stop { reason } => crate::admin::Request::FleetStop { reason },
-        FleetAction::Release => crate::admin::Request::FleetRelease,
-        FleetAction::Status => crate::admin::Request::FleetStatus,
+        FleetAction::Stop { reason, machine } => crate::admin::Request::FleetStop {
+            reason,
+            machine: scoped_machine(pool, machine).await?,
+        },
+        FleetAction::Release { machine } => crate::admin::Request::FleetRelease {
+            machine: scoped_machine(pool, machine).await?,
+        },
+        FleetAction::Status { machine } => crate::admin::Request::FleetStatus {
+            machine: scoped_machine(pool, machine).await?,
+        },
     };
     match crate::admin::call(data_dir, &request).await? {
         crate::admin::Response::Fleet {
@@ -463,18 +511,20 @@ async fn run_fleet(data_dir: &std::path::Path, action: FleetAction) -> Result<()
             reason,
             since,
             running,
+            machine,
         } => {
+            let scope = machine.as_deref().unwrap_or("the fleet");
             if held {
-                tracing::info!(held, reason = %reason, since, running, "the fleet is on hold");
+                tracing::info!(held, scope, reason = %reason, since, running, "the hold is set");
             } else if reason.is_empty() {
-                tracing::info!(held, running, "the fleet is running");
+                tracing::info!(held, scope, running, "jobs are dispatching");
             } else {
-                tracing::info!(held, note = %reason, running, "the fleet is not on hold");
+                tracing::info!(held, scope, note = %reason, running, "the hold is not set");
             }
             Ok(())
         }
         crate::admin::Response::Accepted { job_id } => {
-            tracing::info!(result = %job_id, "the fleet is on hold");
+            tracing::info!(result = %job_id, "the hold is set");
             Ok(())
         }
         crate::admin::Response::Rejected { code, message } => Err(rejection(&code, &message)),
@@ -482,6 +532,22 @@ async fn run_fleet(data_dir: &std::path::Path, action: FleetAction) -> Result<()
             "the listener sent an unexpected answer: {other:?}"
         ))),
     }
+}
+
+/// Checks an optional machine argument, and returns its canonical form.
+///
+/// A machine that is not enrolled is a [`AerieError::NotFound`], so a typo
+/// cannot look like a successful scoped stop.
+async fn scoped_machine(
+    pool: &sqlx::SqlitePool,
+    machine: Option<String>,
+) -> Result<Option<String>> {
+    let Some(machine) = machine else {
+        return Ok(None);
+    };
+    let machine_id = aerie_core::MachineId::parse(&machine)?.to_string();
+    aerie_store::jobs::machine_status(pool, &machine_id).await?;
+    Ok(Some(machine_id))
 }
 
 async fn run_job(
@@ -814,14 +880,38 @@ async fn doctor(data_dir: &std::path::Path, store: &Store, as_json: bool) -> Res
 }
 
 /// Serves agent connections until the process stops.
+#[allow(clippy::too_many_arguments)]
 async fn serve(
     store: &Store,
     data_dir: &std::path::Path,
     address: &str,
     allow_remote: bool,
     heartbeat_interval_secs: u32,
+    tls_cert: Option<PathBuf>,
+    tls_key: Option<PathBuf>,
+    client_ca: Option<PathBuf>,
 ) -> Result<()> {
-    let listener = crate::transport::bind(address, allow_remote).await?;
+    let tls = match (tls_cert, tls_key, client_ca) {
+        (None, None, None) => None,
+        (Some(cert), Some(key), Some(client_ca)) => {
+            // rustls has no default provider until one is installed, and a
+            // handshake without one aborts the process. Install it once, before
+            // the listener accepts.
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            let config = crate::tls::load(&crate::tls::Config {
+                cert,
+                key,
+                client_ca,
+            })?;
+            Some(std::sync::Arc::new(config))
+        }
+        _ => {
+            return Err(AerieError::Config(
+                "give --tls-cert, --tls-key, and --client-ca together, or none".to_owned(),
+            ));
+        }
+    };
+    let listener = crate::transport::bind(address, allow_remote || tls.is_some()).await?;
     let local = listener
         .local_addr()
         .map_err(|e| AerieError::Storage(format!("listen address: {e}")))?;
@@ -832,7 +922,7 @@ async fn serve(
         heartbeat_interval_secs,
         spill_root: data_dir.join("job-output"),
     });
-    tracing::info!(address = %local, allow_remote, "agent listener started");
+    tracing::info!(address = %local, allow_remote, tls = tls.is_some(), "agent listener started");
     let admin = {
         let context = std::sync::Arc::clone(&context);
         let data_dir = data_dir.to_path_buf();
@@ -842,7 +932,7 @@ async fn serve(
             }
         })
     };
-    let result = crate::transport::serve(listener, context).await;
+    let result = crate::transport::serve(listener, context, tls).await;
     admin.abort();
     let _ = crate::admin::remove_socket(data_dir);
     result

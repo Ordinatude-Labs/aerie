@@ -12,6 +12,7 @@ mod admin;
 mod broker;
 mod cli;
 mod session;
+mod tls;
 mod transport;
 
 use std::process::ExitCode;

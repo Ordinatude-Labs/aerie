@@ -16,10 +16,10 @@
 //! 5. The agent sends `heartbeat` frames. The hub closes a session that goes
 //!    quiet for three intervals.
 //!
-//! Transport security is the network layer in this phase: loopback until the
-//! guided installer issues certificates. The listener refuses a non-loopback
-//! address unless the caller passes `--allow-remote`, so a plaintext port is
-//! never exposed by accident.
+//! Transport security is the network layer: a plaintext listener stays on
+//! loopback unless the caller passes `--allow-remote`, so a plaintext port is
+//! never exposed by accident. A TLS listener may bind a remote address, because
+//! every agent must then present a certificate that the operator signed.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -32,7 +32,10 @@ use aerie_protocol::messages::{
 use aerie_protocol::{Envelope, PROTOCOL_VERSION};
 use aerie_store::Store;
 use futures_util::{SinkExt, StreamExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::rustls::ServerConfig;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 
@@ -124,19 +127,36 @@ impl Credential {
 
 /// Serves agent connections until the listener stops.
 ///
+/// When `tls` is present, each accepted socket completes a TLS handshake before
+/// the WebSocket upgrade runs on the encrypted stream. Without it the listener
+/// stays plaintext.
+///
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the socket cannot be accepted. A single
 /// failed connection is logged and does not stop the listener.
-pub async fn serve(listener: TcpListener, context: Arc<HubContext>) -> Result<()> {
+pub async fn serve(
+    listener: TcpListener,
+    context: Arc<HubContext>,
+    tls: Option<Arc<ServerConfig>>,
+) -> Result<()> {
+    let acceptor = tls.map(TlsAcceptor::from);
     loop {
         let (stream, peer) = listener
             .accept()
             .await
             .map_err(|e| AerieError::Storage(format!("accept: {e}")))?;
         let context = Arc::clone(&context);
+        let acceptor = acceptor.clone();
         tokio::spawn(async move {
-            if let Err(error) = handle(stream, context).await {
+            let result = match acceptor {
+                Some(acceptor) => match acceptor.accept(stream).await {
+                    Ok(stream) => handle(stream, context).await,
+                    Err(error) => Err(AerieError::Protocol(format!("tls handshake: {error}"))),
+                },
+                None => handle(stream, context).await,
+            };
+            if let Err(error) = result {
                 tracing::warn!(peer = %peer, error = %error, "agent connection ended");
             }
         });
@@ -146,7 +166,10 @@ pub async fn serve(listener: TcpListener, context: Arc<HubContext>) -> Result<()
 // The upgrade callback signature is fixed by the library, so the size of its
 // error type is not ours to choose.
 #[allow(clippy::result_large_err)]
-async fn handle(stream: TcpStream, context: Arc<HubContext>) -> Result<()> {
+async fn handle<S>(stream: S, context: Arc<HubContext>) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let seen: Arc<Mutex<Option<Credential>>> = Arc::new(Mutex::new(None));
     let capture = Arc::clone(&seen);
     let callback = move |request: &Request,
@@ -330,12 +353,15 @@ async fn handle(stream: TcpStream, context: Arc<HubContext>) -> Result<()> {
     outcome
 }
 
-async fn session_loop(
-    socket: tokio_tungstenite::WebSocketStream<TcpStream>,
+async fn session_loop<S>(
+    socket: tokio_tungstenite::WebSocketStream<S>,
     context: &Arc<HubContext>,
     handle: &crate::session::SessionHandle,
     quiet: Duration,
-) -> Result<()> {
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let (mut sink, mut incoming) = socket.split();
     let mut ticker = tokio::time::interval(DISPATCH_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -405,14 +431,14 @@ async fn session_loop(
 }
 
 /// Sends one `job.cancel` for each job with a pending request.
-async fn send_cancels(
+async fn send_cancels<S>(
     context: &Arc<HubContext>,
-    sink: &mut futures_util::stream::SplitSink<
-        tokio_tungstenite::WebSocketStream<TcpStream>,
-        Message,
-    >,
+    sink: &mut futures_util::stream::SplitSink<tokio_tungstenite::WebSocketStream<S>, Message>,
     handle: &crate::session::SessionHandle,
-) -> Result<()> {
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     for id in aerie_store::jobs::pending_cancels(context.store.pool(), &handle.machine_id).await? {
         let Ok(job_id) = aerie_core::JobId::parse(&id) else {
             continue;
@@ -434,20 +460,29 @@ async fn send_cancels(
 }
 
 /// Sends the oldest queued job to the agent, when there is one.
-async fn dispatch(
+async fn dispatch<S>(
     context: &Arc<HubContext>,
-    sink: &mut futures_util::stream::SplitSink<
-        tokio_tungstenite::WebSocketStream<TcpStream>,
-        Message,
-    >,
+    sink: &mut futures_util::stream::SplitSink<tokio_tungstenite::WebSocketStream<S>, Message>,
     handle: &crate::session::SessionHandle,
-) -> Result<()> {
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     // A hold stops the whole fleet. Cancels still travel, because a hold is a
     // stop and not a pause that leaves a running job alive.
     if aerie_store::fleet::hold(context.store.pool())
         .await?
         .is_some()
     {
+        return Ok(());
+    }
+    // A machine hold stops this machine only. It is checked after the global
+    // hold, so a global release never resumes a machine that is held on its own.
+    if aerie_store::fleet::machine_hold(context.store.pool(), &handle.machine_id)
+        .await?
+        .is_some()
+    {
+        tracing::debug!(machine_id = %handle.machine_id, "the machine is on hold");
         return Ok(());
     }
     // A quarantined machine takes no new job. The session stays open, so the
@@ -643,11 +678,14 @@ async fn on_heartbeat(
     Ok(())
 }
 
-async fn reject(
-    socket: &mut tokio_tungstenite::WebSocketStream<TcpStream>,
+async fn reject<S>(
+    socket: &mut tokio_tungstenite::WebSocketStream<S>,
     reason: RejectReason,
     message: &str,
-) -> Result<()> {
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let envelope = Envelope::new(Payload::Rejected(Rejected {
         reason,
         message: message.to_owned(),
@@ -821,7 +859,7 @@ mod integration {
         let (context, store, owner) = context().await;
         let listener = bind("127.0.0.1:0", false).await.unwrap();
         let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(serve(listener, Arc::clone(&context)));
+        let server = tokio::spawn(serve(listener, Arc::clone(&context), None));
 
         let token = aerie_store::enrolment::issue_token(store.pool(), &owner, 600)
             .await
@@ -850,7 +888,7 @@ mod integration {
         let (context, store, owner) = context().await;
         let listener = bind("127.0.0.1:0", false).await.unwrap();
         let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(serve(listener, Arc::clone(&context)));
+        let server = tokio::spawn(serve(listener, Arc::clone(&context), None));
 
         let token = aerie_store::enrolment::issue_token(store.pool(), &owner, 600)
             .await
@@ -909,7 +947,7 @@ mod integration {
         let (context, store, owner) = context().await;
         let listener = bind("127.0.0.1:0", false).await.unwrap();
         let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(serve(listener, Arc::clone(&context)));
+        let server = tokio::spawn(serve(listener, Arc::clone(&context), None));
 
         let token = aerie_store::enrolment::issue_token(store.pool(), &owner, 600)
             .await
@@ -988,7 +1026,7 @@ mod integration {
         let (context, store, owner) = context().await;
         let listener = bind("127.0.0.1:0", false).await.unwrap();
         let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(serve(listener, Arc::clone(&context)));
+        let server = tokio::spawn(serve(listener, Arc::clone(&context), None));
 
         let token = aerie_store::enrolment::issue_token(store.pool(), &owner, 600)
             .await
@@ -1050,7 +1088,7 @@ mod integration {
         let (context, store, owner) = context().await;
         let listener = bind("127.0.0.1:0", false).await.unwrap();
         let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(serve(listener, Arc::clone(&context)));
+        let server = tokio::spawn(serve(listener, Arc::clone(&context), None));
 
         let token = aerie_store::enrolment::issue_token(store.pool(), &owner, 600)
             .await
@@ -1134,7 +1172,7 @@ mod integration {
         let (context, store, owner) = context().await;
         let listener = bind("127.0.0.1:0", false).await.unwrap();
         let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(serve(listener, Arc::clone(&context)));
+        let server = tokio::spawn(serve(listener, Arc::clone(&context), None));
 
         let token = aerie_store::enrolment::issue_token(store.pool(), &owner, 600)
             .await
@@ -1200,7 +1238,7 @@ mod integration {
         let (context, store, owner) = context().await;
         let listener = bind("127.0.0.1:0", false).await.unwrap();
         let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(serve(listener, Arc::clone(&context)));
+        let server = tokio::spawn(serve(listener, Arc::clone(&context), None));
 
         let token = aerie_store::enrolment::issue_token(store.pool(), &owner, 600)
             .await
@@ -1326,7 +1364,7 @@ mod integration {
         let (context, store, owner) = context().await;
         let listener = bind("127.0.0.1:0", false).await.unwrap();
         let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(serve(listener, Arc::clone(&context)));
+        let server = tokio::spawn(serve(listener, Arc::clone(&context), None));
 
         // Two machines, each with its own token, secret, and session.
         let mut machines = Vec::new();
@@ -1393,7 +1431,7 @@ mod integration {
 
         let listener = bind("127.0.0.1:0", false).await.unwrap();
         let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(serve(listener, Arc::clone(&context)));
+        let server = tokio::spawn(serve(listener, Arc::clone(&context), None));
         let (machine_id, _) = machines.remove(0);
         let token_secret = aerie_store::enrolment::rotate_secret(store.pool(), &machine_id)
             .await
@@ -1420,7 +1458,7 @@ mod integration {
         let (context, store, owner) = context().await;
         let listener = bind("127.0.0.1:0", false).await.unwrap();
         let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(serve(listener, Arc::clone(&context)));
+        let server = tokio::spawn(serve(listener, Arc::clone(&context), None));
 
         let token = aerie_store::enrolment::issue_token(store.pool(), &owner, 600)
             .await
@@ -1459,7 +1497,7 @@ mod integration {
         let (context, store, owner) = context().await;
         let listener = bind("127.0.0.1:0", false).await.unwrap();
         let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(serve(listener, Arc::clone(&context)));
+        let server = tokio::spawn(serve(listener, Arc::clone(&context), None));
 
         let token = aerie_store::enrolment::issue_token(store.pool(), &owner, 600)
             .await
@@ -1492,7 +1530,7 @@ mod integration {
         let (context, store, owner) = context().await;
         let listener = bind("127.0.0.1:0", false).await.unwrap();
         let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(serve(listener, Arc::clone(&context)));
+        let server = tokio::spawn(serve(listener, Arc::clone(&context), None));
 
         let token = aerie_store::enrolment::issue_token(store.pool(), &owner, 600)
             .await
@@ -1520,7 +1558,7 @@ mod integration {
         let (context, store, _owner) = context().await;
         let listener = bind("127.0.0.1:0", false).await.unwrap();
         let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(serve(listener, Arc::clone(&context)));
+        let server = tokio::spawn(serve(listener, Arc::clone(&context), None));
 
         let mut socket = connect(
             address,
@@ -1546,7 +1584,7 @@ mod integration {
         let (context, store, _owner) = context().await;
         let listener = bind("127.0.0.1:0", false).await.unwrap();
         let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(serve(listener, Arc::clone(&context)));
+        let server = tokio::spawn(serve(listener, Arc::clone(&context), None));
 
         let request = format!("ws://{address}/agent")
             .into_client_request()
@@ -1562,7 +1600,7 @@ mod integration {
         let (context, store, owner) = context().await;
         let listener = bind("127.0.0.1:0", false).await.unwrap();
         let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(serve(listener, Arc::clone(&context)));
+        let server = tokio::spawn(serve(listener, Arc::clone(&context), None));
 
         let token = aerie_store::enrolment::issue_token(store.pool(), &owner, 600)
             .await

@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::egress::EgressMode;
 
+// `main.rs` registers the modules, and it is owned by another change. The
+// path attribute keeps this module at `src/sandbox.rs` until `main.rs` gets
+
 /// How much the agent trusts the host's other users.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -72,6 +75,9 @@ pub struct AgentConfig {
     /// The client surfaces. Both are off unless the operator opts in.
     #[serde(default)]
     pub clients: ClientsConfig,
+    /// The sandbox rules for a job.
+    #[serde(default)]
+    pub sandbox: crate::sandbox::Rules,
 }
 
 impl AgentConfig {
@@ -110,6 +116,7 @@ impl AgentConfig {
                 return Err(AerieError::Config("an allowed root is empty".to_owned()));
             }
         }
+        crate::sandbox::validate(&self.sandbox)?;
         if self.mode == AgentMode::Hardened {
             self.validate_hardened()?;
         }
@@ -294,6 +301,7 @@ mod tests {
             egress: EgressMode::Netns,
             mode: AgentMode::Hardened,
             clients: ClientsConfig::default(),
+            sandbox: crate::sandbox::Rules::hardened(),
         };
         std::fs::write(&path, serde_json::to_string(&config).unwrap()).unwrap();
         assert_eq!(AgentConfig::load(Some(&path)).unwrap(), config);
@@ -311,6 +319,20 @@ mod tests {
         let parsed: AgentConfig = serde_json::from_str(r#"{"clients":{"pty":true}}"#).unwrap();
         assert!(parsed.clients.pty);
         assert!(!parsed.clients.files);
+    }
+
+    #[test]
+    fn the_sandbox_defaults_when_the_field_is_absent() {
+        let parsed: AgentConfig = serde_json::from_str(r#"{"egress":"off"}"#).unwrap();
+        assert!(parsed.sandbox.no_new_privs);
+        assert_eq!(parsed.sandbox.cpu_seconds, None);
+    }
+
+    #[test]
+    fn a_sandbox_without_no_new_privs_fails_validation() {
+        let parsed: AgentConfig =
+            serde_json::from_str(r#"{"sandbox":{"no_new_privs":false}}"#).unwrap();
+        assert!(parsed.validate().is_err());
     }
 
     #[test]

@@ -129,7 +129,7 @@ The running record of what the build proved is plan
 | PTY, disabled by default | partial | `crates/agent/src/clients.rs` and `clients` in the config and the doctor; the terminal transport is not built |
 | Orphan detection across the process tree | done | `runner.rs` scans the group through `/proc`, kills survivors, and writes `job.orphans_killed`; a Linux test covers it |
 | Egress baseline: network namespace with loopback only | done | `crates/agent/src/egress.rs`, probe re-execs the agent |
-| nftables rules inside the namespace and an allowlist | pending | Phase 2 |
+| nftables rules inside the namespace and an allowlist | partial | `crates/agent/src/nft.rs` renders a drop-by-default ruleset with per-address rules, and `egress::wrap_policy` runs it before the job; the runner does not pass the policy yet, so allowlist mode is unreachable |
 | Serialized provider request broker with a token bucket | done | `crates/hub/src/broker.rs`, 7 tests. The Phase 3 client is the caller. |
 | Output gap detection | done | migration 0007, `jobs::missing_seqs`, `transport::integration::a_lost_chunk_fails_the_job_without_dropping_the_session` |
 | An admin channel, so the command line does not open the store | done | `crates/hub/src/admin.rs`, `admin.sock` at `0600` |
@@ -150,13 +150,13 @@ Status: complete, with three items carried into Phase 2 by dependency. Last upda
 | Windows installer built in a container | done | `installer/windows/`, `docs/operations/windows-installer.md` |
 | Linux packages: `.deb`, `.rpm`, shell installer | done (unsigned) | `installer/linux/`, `docs/operations/linux-packages.md` |
 | macOS `.pkg` | unverified | Scripts written; needs the `macOS package` workflow to run |
-| Direct LAN mode with mutual TLS | pending | |
+| Direct LAN mode with mutual TLS | partial | `aerie-hub serve --tls-cert --tls-key --client-ca` serves TLS 1.3 with a required client certificate; the private CA, per-agent certificates, renewal, and the subnet allowlist are pending |
 | Run the verification pipeline for Tailscale and Aerie artefacts | partial | `aerie-install verify` checks an artefact against `SHA256SUMS` and checks the Ed25519 signature over that file; the release key, the pipeline, and the Tailscale artefact are pending |
 | Hardened mode | partial | The agent refuses the settings that hardened mode forbids (`mode: hardened`) and the doctor reports them; the dedicated user, rlimits, Landlock, and seccomp are pending |
-| Sandbox rule engine | pending | |
+| Sandbox rule engine | partial | `crates/agent/src/sandbox.rs`: `no_new_privs`, rlimits, validation, and an honest `Enforcement` report; Landlock and seccomp are not in this build |
 | Service units | done (Linux) | `installer/linux/systemd/aerie-{hub,agent}.service` |
 | Doctor | done | `aerie-hub doctor` runs 9 checks, `aerie-agent doctor` runs 7; `--json` for a script; `docs/operations/doctor.md` |
-| Kill switch, remote cancellation, fleet emergency stop | partial | Remote cancel, the fleet hold (`aerie-hub fleet stop`), and the local switch (`aerie-agent panic`) are done; a scoped stop and step-up resume are pending |
+| Kill switch, remote cancellation, fleet emergency stop | partial | Remote cancel, the fleet hold (global and per machine), and the local switch are done; step-up approval for a resume is pending |
 | Backup job scaffolding | partial | `aerie-hub backup --to <file>` writes and verifies a consistent copy, mode 0600, recorded for the doctor; encryption, signing, off-host, and a drill are pending |
 | CLI test client | done | `aerie-hub run`, `cancel`, and `job_status` over the admin channel; `run` waits for the exit code and reports the status |
 | Integration tests with two fake agents | done | `transport::integration::two_machines_run_their_own_jobs_and_the_queue_survives_a_restart` |

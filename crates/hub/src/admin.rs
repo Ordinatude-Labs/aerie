@@ -57,11 +57,22 @@ pub enum Request {
     FleetStop {
         /// Why the fleet is stopping.
         reason: String,
+        /// The machine to stop. When absent, the stop is global.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<String>,
     },
     /// Dispatch jobs again.
-    FleetRelease,
+    FleetRelease {
+        /// The machine to release. When absent, the global hold is released.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<String>,
+    },
     /// Report the hold and the running jobs.
-    FleetStatus,
+    FleetStatus {
+        /// The machine to report. When absent, the report is global.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<String>,
+    },
 }
 
 /// One response to the command line.
@@ -96,6 +107,9 @@ pub enum Response {
         since: i64,
         /// The jobs that are running now.
         running: u64,
+        /// The machine that the report covers. Absent when it is global.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<String>,
     },
     /// The request was refused.
     Rejected {
@@ -226,60 +240,126 @@ async fn answer(context: &Arc<HubContext>, request: Request) -> Response {
             }
         }
         Request::JobStatus { job } => status(context, &job).await,
-        Request::FleetStop { reason } => match fleet_stop(context, &reason).await {
-            Ok(stopped) => Response::Accepted {
-                job_id: format!("{stopped} cancelled"),
-            },
-            Err(error) => from_error(&error),
-        },
-        Request::FleetRelease => match release(context).await {
+        Request::FleetStop { reason, machine } => {
+            match fleet_stop(context, &reason, machine.as_deref()).await {
+                Ok(stopped) => Response::Accepted {
+                    job_id: format!("{stopped} cancelled"),
+                },
+                Err(error) => from_error(&error),
+            }
+        }
+        Request::FleetRelease { machine } => match release(context, machine.as_deref()).await {
             Ok(response) => response,
             Err(error) => from_error(&error),
         },
-        Request::FleetStatus => match fleet_status(context).await {
+        Request::FleetStatus { machine } => match fleet_status(context, machine.as_deref()).await {
             Ok(response) => response,
             Err(error) => from_error(&error),
         },
     }
 }
 
-/// Clears the hold and records that it did.
+/// Resolves a machine argument, and refuses one that is not enrolled.
 #[cfg(unix)]
-async fn release(context: &Arc<HubContext>) -> Result<Response> {
+async fn known_machine(context: &Arc<HubContext>, machine: &str) -> Result<MachineId> {
+    let machine_id = MachineId::parse(machine)?;
+    aerie_store::jobs::machine_status(context.store.pool(), &machine_id.to_string()).await?;
+    Ok(machine_id)
+}
+
+/// Clears a hold and records that it did.
+///
+/// The hold is global when `machine` is absent, and scoped to one machine
+/// otherwise.
+#[cfg(unix)]
+async fn release(context: &Arc<HubContext>, machine: Option<&str>) -> Result<Response> {
     let pool = context.store.pool();
-    let was_held = aerie_store::fleet::clear_hold(pool).await?;
+    let Some(machine) = machine else {
+        let was_held = aerie_store::fleet::clear_hold(pool).await?;
+        if was_held {
+            aerie_store::append_audit(pool, None, None, "fleet.release", &serde_json::json!({}))
+                .await?;
+            tracing::warn!("the fleet hold is released");
+        }
+        return Ok(Response::Fleet {
+            held: false,
+            reason: if was_held {
+                String::new()
+            } else {
+                "the fleet was not held".to_owned()
+            },
+            since: 0,
+            running: running(context).await.unwrap_or(0),
+            machine: None,
+        });
+    };
+    let machine_id = known_machine(context, machine).await?;
+    let was_held = aerie_store::fleet::clear_machine_hold(pool, &machine_id.to_string()).await?;
     if was_held {
-        aerie_store::append_audit(pool, None, None, "fleet.release", &serde_json::json!({}))
-            .await?;
-        tracing::warn!("the fleet hold is released");
+        aerie_store::append_audit(
+            pool,
+            None,
+            None,
+            "fleet.release",
+            &serde_json::json!({"machine_id": machine_id.to_string()}),
+        )
+        .await?;
+        tracing::warn!(machine_id = %machine_id, "the machine hold is released");
     }
     Ok(Response::Fleet {
         held: false,
         reason: if was_held {
             String::new()
         } else {
-            "the fleet was not held".to_owned()
+            "the machine was not held".to_owned()
         },
         since: 0,
-        running: running(context).await.unwrap_or(0),
+        running: running_machine(context, &machine_id.to_string())
+            .await
+            .unwrap_or(0),
+        machine: Some(machine_id.to_string()),
     })
 }
 
-/// Sets the hold, then asks every running job to stop.
+/// Sets a hold, then asks running jobs to stop.
+///
+/// The hold is global when `machine` is absent, and scoped to one machine
+/// otherwise. A global hold stops every machine, so the machine hold is only a
+/// narrower stop.
 #[cfg(unix)]
-async fn fleet_stop(context: &Arc<HubContext>, reason: &str) -> Result<u64> {
+async fn fleet_stop(context: &Arc<HubContext>, reason: &str, machine: Option<&str>) -> Result<u64> {
     let pool = context.store.pool();
-    aerie_store::fleet::set_hold(pool, reason).await?;
-    let cancelled = aerie_store::fleet::cancel_running(pool).await?;
+    let Some(machine) = machine else {
+        aerie_store::fleet::set_hold(pool, reason).await?;
+        let cancelled = aerie_store::fleet::cancel_running(pool).await?;
+        aerie_store::append_audit(
+            pool,
+            None,
+            None,
+            "fleet.hold",
+            &serde_json::json!({"reason": reason, "cancelled": cancelled}),
+        )
+        .await?;
+        tracing::warn!(cancelled, "the fleet is on hold");
+        return Ok(cancelled);
+    };
+    let machine_id = known_machine(context, machine).await?;
+    let machine_id = machine_id.to_string();
+    aerie_store::fleet::hold_machine(pool, &machine_id, reason).await?;
+    let cancelled = aerie_store::fleet::cancel_running_machine(pool, &machine_id).await?;
     aerie_store::append_audit(
         pool,
         None,
         None,
         "fleet.hold",
-        &serde_json::json!({"reason": reason, "cancelled": cancelled}),
+        &serde_json::json!({
+            "machine_id": machine_id,
+            "reason": reason,
+            "cancelled": cancelled,
+        }),
     )
     .await?;
-    tracing::warn!(cancelled, "the fleet is on hold");
+    tracing::warn!(cancelled, machine_id = %machine_id, "the machine is on hold");
     Ok(cancelled)
 }
 
@@ -292,14 +372,44 @@ async fn running(context: &Arc<HubContext>) -> Result<u64> {
 }
 
 #[cfg(unix)]
-async fn fleet_status(context: &Arc<HubContext>) -> Result<Response> {
+async fn running_machine(context: &Arc<HubContext>, machine_id: &str) -> Result<u64> {
+    let row: (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM jobs WHERE status = 'running' AND machine_id = ?")
+            .bind(machine_id)
+            .fetch_one(context.store.pool())
+            .await?;
+    Ok(u64::try_from(row.0).unwrap_or(0))
+}
+
+/// Reports the hold, global or for one machine, and the running jobs.
+#[cfg(unix)]
+async fn fleet_status(context: &Arc<HubContext>, machine: Option<&str>) -> Result<Response> {
     let pool = context.store.pool();
-    let hold = aerie_store::fleet::hold(pool).await?;
+    let Some(machine) = machine else {
+        let hold = aerie_store::fleet::hold(pool).await?;
+        return Ok(Response::Fleet {
+            held: hold.is_some(),
+            reason: hold.as_ref().map(|h| h.reason.clone()).unwrap_or_default(),
+            since: hold.as_ref().map(|h| h.since).unwrap_or(0),
+            running: running(context).await?,
+            machine: None,
+        });
+    };
+    let machine_id = known_machine(context, machine).await?;
+    let machine_id = machine_id.to_string();
+    // A global hold stops every machine, so it is the effective state of this
+    // one. An operator who asks about a machine must not see "running" while the
+    // dispatcher sends it no job.
+    let hold = match aerie_store::fleet::hold(pool).await? {
+        Some(hold) => Some(hold),
+        None => aerie_store::fleet::machine_hold(pool, &machine_id).await?,
+    };
     Ok(Response::Fleet {
         held: hold.is_some(),
         reason: hold.as_ref().map(|h| h.reason.clone()).unwrap_or_default(),
         since: hold.as_ref().map(|h| h.since).unwrap_or(0),
-        running: running(context).await?,
+        running: running_machine(context, &machine_id).await?,
+        machine: Some(machine_id),
     })
 }
 
@@ -356,6 +466,14 @@ async fn queue(
         return Err(AerieError::PolicyDenied(format!(
             "machine {machine} is {}; it takes no job until it is active",
             row.status
+        )));
+    }
+    if let Some(hold) =
+        aerie_store::fleet::machine_hold(context.store.pool(), &machine_id.to_string()).await?
+    {
+        return Err(AerieError::Busy(format!(
+            "machine {machine} is on hold: {}; release it before you queue a job",
+            hold.reason
         )));
     }
     let bundle = aerie_policy::PolicyBundle::from_json(crate::cli::DEFAULT_POLICY_BUNDLE)?;
@@ -492,7 +610,39 @@ mod tests {
     fn a_fleet_stop_round_trips() {
         request_round_trips(Request::FleetStop {
             reason: "drill".to_owned(),
+            machine: None,
         });
+        request_round_trips(Request::FleetStop {
+            reason: "drill".to_owned(),
+            machine: Some("m-1".to_owned()),
+        });
+    }
+
+    #[test]
+    fn a_scoped_fleet_request_round_trips() {
+        request_round_trips(Request::FleetRelease {
+            machine: Some("m-1".to_owned()),
+        });
+        request_round_trips(Request::FleetStatus {
+            machine: Some("m-1".to_owned()),
+        });
+        request_round_trips(Request::FleetStatus { machine: None });
+    }
+
+    #[test]
+    fn an_unscoped_fleet_request_round_trips_without_a_machine() {
+        let text = serde_json::to_string(&Request::FleetStatus { machine: None }).unwrap();
+        assert_eq!(text, r#"{"request":"fleet_status"}"#);
+        let text = serde_json::to_string(&Request::FleetRelease { machine: None }).unwrap();
+        assert_eq!(text, r#"{"request":"fleet_release"}"#);
+        assert_eq!(
+            serde_json::from_str::<Request>(r#"{"request":"fleet_stop","reason":"drill"}"#)
+                .unwrap(),
+            Request::FleetStop {
+                reason: "drill".to_owned(),
+                machine: None,
+            }
+        );
     }
 
     #[test]
@@ -502,6 +652,17 @@ mod tests {
             reason: "drill".to_owned(),
             since: 1_700_000_000,
             running: 2,
+            machine: None,
+        };
+        let text = serde_json::to_string(&response).unwrap();
+        assert_eq!(serde_json::from_str::<Response>(&text).unwrap(), response);
+
+        let response = Response::Fleet {
+            held: true,
+            reason: "drill".to_owned(),
+            since: 1_700_000_000,
+            running: 2,
+            machine: Some("m-1".to_owned()),
         };
         let text = serde_json::to_string(&response).unwrap();
         assert_eq!(serde_json::from_str::<Response>(&text).unwrap(), response);
