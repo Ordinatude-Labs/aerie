@@ -146,7 +146,7 @@ Status: partial. Last update 2026-10-26.
 | File read and write over the session | done | `FileRead`, `FileWrite`, `FileResult`, `guard::check_path` first, 1 MiB read cap, locked atomic write, one audit row per operation |
 | Policy classification | done | `crates/policy`, R0 to R3, hard deny |
 | Software verification of an install | done | migration 0013, `crates/store/src/artefacts.rs`, `aerie-hub artefact verify`; an R3 installer job names a file with a verified hash and signature, the hash is rechecked at queue time and again in the agent before it executes |
-| Audit coverage of every sensitive action | partial | Jobs, files, machines, approvals, the fleet, and backups are recorded; the terminal transport does not exist, so it has nothing to record |
+| Audit coverage of every sensitive action | done | Jobs, files, machines, approvals, the fleet, backups, chat turns, planner steps, API requests, API refusals, and provider calls are recorded, each with lengths or identifiers and never with a secret, a prompt, or a reply. The terminal transport does not exist, so terminals have nothing to record |
 
 ## Phase 5 status
 

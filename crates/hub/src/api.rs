@@ -25,7 +25,7 @@ use aerie_openai_api::{
     parse_request,
 };
 use aerie_store::Store;
-use serde_json::json;
+use serde_json::{Value, json};
 use sqlx::SqlitePool;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -55,6 +55,12 @@ const CORS_ALLOW_METHODS: &str = "POST, OPTIONS";
 /// The time that a browser may cache the preflight reply, in seconds.
 const CORS_MAX_AGE: &str = "600";
 
+/// The number of token characters that the audit row keeps as a key hint.
+///
+/// This matches the hint that the key row stores. The full token never reaches
+/// the audit log.
+const API_KEY_HINT_CHARS: usize = 12;
+
 /// The listener options that the command line sets.
 #[derive(Clone, Debug, Default)]
 pub struct Options {
@@ -78,6 +84,15 @@ pub trait Api: Send + Sync {
 
     /// Returns the configured model name that a reply reports.
     fn model(&self) -> &str;
+
+    /// Returns the store pool for the audit rows, or `None` when the caller
+    /// keeps no audit log.
+    ///
+    /// The default keeps a test free of a store. The listener writes a row only
+    /// when the pool is present.
+    fn pool(&self) -> Option<&SqlitePool> {
+        None
+    }
 }
 
 /// The production implementation: the store for keys and the provider for
@@ -127,6 +142,10 @@ impl Api for Hub {
 
     fn model(&self) -> &str {
         &self.config.model
+    }
+
+    fn pool(&self) -> Option<&SqlitePool> {
+        Some(&self.pool)
     }
 }
 
@@ -185,6 +204,9 @@ pub async fn serve(
         ui = options.ui_dir.is_some(),
         "OpenAI-compatible API listener started"
     );
+    // The provider path has no pool of its own, so the listener installs the
+    // audit pool once here.
+    crate::provider::set_audit_pool(store.pool().clone());
     serve_listener(
         listener,
         Arc::new(Hub::new(store.pool().clone(), config)),
@@ -245,22 +267,22 @@ async fn serve_listener<A: Api + 'static>(
         tokio::spawn(async move {
             match acceptor {
                 Some(acceptor) => match acceptor.accept(stream).await {
-                    Ok(stream) => exchange(stream, state, options).await,
+                    Ok(stream) => exchange(stream, state, options, peer).await,
                     Err(error) => tracing::warn!(%peer, %error, "the TLS handshake failed"),
                 },
-                None => exchange(stream, state, options).await,
+                None => exchange(stream, state, options, peer).await,
             }
         });
     }
 }
 
 /// Reads one request, writes one response, and closes the connection.
-async fn exchange<A: Api, S>(mut stream: S, state: Arc<A>, options: Arc<Options>)
+async fn exchange<A: Api, S>(mut stream: S, state: Arc<A>, options: Arc<Options>, peer: SocketAddr)
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let response = match tokio::time::timeout(READ_TIMEOUT, read_request(&mut stream)).await {
-        Ok(Ok(raw)) => handle(&*state, &raw, &options).await,
+        Ok(Ok(raw)) => handle(&*state, &raw, &options, peer).await,
         Ok(Err(response)) => response,
         Err(_) => error_response(
             ApiErrorCode::InvalidRequest,
@@ -331,7 +353,7 @@ fn content_length(head: &[u8]) -> Option<usize> {
 }
 
 /// Handles one complete request.
-async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options) -> Response {
+async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAddr) -> Response {
     let Some(end) = head_end(raw) else {
         return error_response(
             ApiErrorCode::InvalidRequest,
@@ -368,7 +390,7 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options) -> Response {
         if method == "OPTIONS" {
             return preflight(origin);
         }
-        let mut response = chat(state, method, &headers, raw, end).await;
+        let mut response = chat(state, method, &headers, raw, end, peer).await;
         if let Some(origin) = origin {
             response
                 .headers
@@ -386,31 +408,62 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options) -> Response {
 }
 
 /// Handles one chat request after the CORS decision.
+///
+/// The row for a valid key is written after the work, because it holds the
+/// status that the listener returns. The row never holds the token, the body,
+/// or the prompt.
 async fn chat<A: Api>(
     state: &A,
     method: &str,
     headers: &[&str],
     raw: &[u8],
     end: usize,
+    peer: SocketAddr,
 ) -> Response {
     if method != "POST" {
         return method_not_allowed("use POST for /v1/chat/completions");
     }
     let Some(token) = bearer_token(headers) else {
+        refuse(state, peer).await;
         return error_response(ApiErrorCode::InvalidApiKey, "the API key is missing");
     };
     let user_id = match state.user_for_token(&token).await {
         Ok(Some(user_id)) => user_id,
         Ok(None) => {
+            refuse(state, peer).await;
             return error_response(ApiErrorCode::InvalidApiKey, "the API key is not valid");
         }
         Err(error) => {
             tracing::error!(%error, "cannot check the API key");
+            refuse(state, peer).await;
             return error_response(ApiErrorCode::Internal, "the API key check failed");
         }
     };
 
     let body = &raw[end..];
+    let response = turn(state, &user_id, body).await;
+    // `api_keys::verify` returns only the user id, so the key row identifier is
+    // not available here. The key id needs a small change to the verify
+    // signature that this change does not make. The row keeps the same 12
+    // character hint that the key row stores, and the user id.
+    record(
+        state,
+        Some(&user_id),
+        "api.request",
+        &json!({
+            "route": CHAT_PATH,
+            "api_key_id": token_hint(&token),
+            "user_id": user_id,
+            "status": response.status,
+            "bytes_in": body.len(),
+        }),
+    )
+    .await;
+    response
+}
+
+/// Runs the work for one authenticated chat request.
+async fn turn<A: Api>(state: &A, user_id: &str, body: &[u8]) -> Response {
     if body.len() > MAX_BODY_BYTES {
         return too_large_response();
     }
@@ -429,13 +482,49 @@ async fn chat<A: Api>(
         return error_response(ApiErrorCode::InvalidRequest, "the user message is empty");
     }
 
-    match state.ask(&user_id, &prompt).await {
+    match state.ask(user_id, &prompt).await {
         Ok(reply) if request.stream => stream_response(state.model(), reply),
         Ok(reply) => json_response(200, &completion(state.model(), reply)),
         Err(error) => {
             tracing::error!(%error, "the chat turn failed");
             error_response(ApiErrorCode::Internal, "the chat turn failed")
         }
+    }
+}
+
+/// Returns the key hint that an audit row keeps.
+///
+/// The hint is the first 12 characters of the token, the same rule that the key
+/// row uses. It is not enough to use the key.
+fn token_hint(token: &str) -> String {
+    token.chars().take(API_KEY_HINT_CHARS).collect()
+}
+
+/// Appends one `api.refused` audit row for a caller that fails authentication.
+///
+/// The row holds the route and the peer address. It holds no key material.
+async fn refuse<A: Api>(state: &A, peer: SocketAddr) {
+    record(
+        state,
+        None,
+        "api.refused",
+        &json!({
+            "route": CHAT_PATH,
+            "peer": peer.to_string(),
+        }),
+    )
+    .await;
+}
+
+/// Appends one API audit row when the state has a store.
+///
+/// A failed row write is a warning, because the reply is already decided.
+async fn record<A: Api>(state: &A, actor_user_id: Option<&str>, action: &str, detail: &Value) {
+    let Some(pool) = state.pool() else {
+        return;
+    };
+    if let Err(error) = aerie_store::append_audit(pool, actor_user_id, None, action, detail).await {
+        tracing::warn!(%error, %action, "cannot write the API audit row");
     }
 }
 
@@ -820,6 +909,14 @@ mod tests {
     struct Fake {
         prompts: Mutex<Vec<(String, String)>>,
         reply: String,
+        pool: Option<SqlitePool>,
+        endpoint: Option<FakeEndpoint>,
+    }
+
+    /// A provider endpoint on loopback that [`crate::provider::call`] can reach.
+    struct FakeEndpoint {
+        broker: crate::broker::Broker,
+        base_url: String,
     }
 
     impl Fake {
@@ -827,13 +924,26 @@ mod tests {
             Self {
                 prompts: Mutex::new(Vec::new()),
                 reply: reply.to_owned(),
+                pool: None,
+                endpoint: None,
             }
         }
     }
 
+    /// Returns a peer address for a test that calls [`exchange`] directly.
+    fn peer() -> SocketAddr {
+        "127.0.0.1:1".parse().unwrap()
+    }
+
+    const GOOD_TOKEN: &str = "aerie-good-token-0123456789";
+    const BAD_TOKEN: &str = "aerie-bad-token-9876543210";
+    const PROMPT: &str = "prompt-secret-7c1";
+    const AUDIT_BODY: &[u8] =
+        br#"{"model":"ignored","messages":[{"role":"user","content":"prompt-secret-7c1"}]}"#;
+
     impl Api for Fake {
         async fn user_for_token(&self, token: &str) -> Result<Option<String>> {
-            if token == "test-token" {
+            if token == GOOD_TOKEN || token == "test-token" {
                 Ok(Some("user-1".to_owned()))
             } else {
                 Ok(None)
@@ -845,11 +955,31 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((user_id.to_owned(), prompt.to_owned()));
-            Ok(self.reply.clone())
+            let Some(endpoint) = &self.endpoint else {
+                return Ok(self.reply.clone());
+            };
+            let context = crate::provider::Context {
+                broker: &endpoint.broker,
+                key: crate::broker::InstanceKey::new("fake", "test"),
+                pace: crate::broker::Pace::default(),
+                config: Config {
+                    base_url: endpoint.base_url.clone(),
+                    api_key: aerie_llm::SecretKey::new("provider-key-secret"),
+                    model: "test-model".to_owned(),
+                },
+            };
+            let messages = [aerie_llm::Message::User {
+                content: prompt.to_owned(),
+            }];
+            crate::provider::call(&context, &messages).await
         }
 
         fn model(&self) -> &str {
             "test-model"
+        }
+
+        fn pool(&self) -> Option<&SqlitePool> {
+            self.pool.as_ref()
         }
     }
 
@@ -968,6 +1098,49 @@ mod tests {
 
     fn get(path: &str) -> String {
         format!("GET {path} HTTP/1.1\r\nHost: test\r\n\r\n")
+    }
+
+    /// Starts a loopback provider that answers one call with `reply`.
+    async fn start_provider(reply: &str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let body = json!({
+            "choices": [{"message": {"role": "assistant", "content": reply}}],
+        })
+        .to_string();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let count = stream.read(&mut chunk).await.unwrap();
+                if count == 0 {
+                    break;
+                }
+                buffer.extend_from_slice(&chunk[..count]);
+                if let Some(end) = head_end(&buffer) {
+                    let length = content_length(&buffer[..end]).unwrap_or(0);
+                    if buffer.len() >= end + length {
+                        break;
+                    }
+                }
+            }
+            let length = body.len();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.shutdown().await.unwrap();
+        });
+        format!("http://127.0.0.1:{}/v1", address.port())
+    }
+
+    /// Returns the action and the detail JSON of each audit row in order.
+    async fn audit_rows(pool: &SqlitePool) -> Vec<(String, String)> {
+        sqlx::query_as("SELECT action, detail_json FROM audit_events ORDER BY id")
+            .fetch_all(pool)
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
@@ -1090,7 +1263,12 @@ mod tests {
     async fn a_closed_socket_ends_the_stream_without_a_failure() {
         let (mut client, server) = tokio::io::duplex(64);
         let state = Arc::new(Fake::with_reply(&"é".repeat(500)));
-        let task = tokio::spawn(exchange(server, state, Arc::new(Options::default())));
+        let task = tokio::spawn(exchange(
+            server,
+            state,
+            Arc::new(Options::default()),
+            peer(),
+        ));
         let mut request = chat_head(None, STREAM_BODY.len()).into_bytes();
         request.extend_from_slice(STREAM_BODY);
         client.write_all(&request).await.unwrap();
@@ -1118,6 +1296,119 @@ mod tests {
             fake.prompts.lock().unwrap().as_slice(),
             &[("user-1".to_owned(), "hi".to_owned())]
         );
+    }
+
+    #[tokio::test]
+    async fn a_good_request_writes_one_api_row_and_one_provider_row() {
+        let store = Store::open_memory().await.unwrap();
+        crate::provider::set_audit_pool(store.pool().clone());
+        let base_url = start_provider("the reply").await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let state = Arc::new(Fake {
+            prompts: Mutex::new(Vec::new()),
+            reply: "the reply".to_owned(),
+            pool: Some(store.pool().clone()),
+            endpoint: Some(FakeEndpoint {
+                broker: crate::broker::Broker::new(),
+                base_url,
+            }),
+        });
+        tokio::spawn(serve_listener(
+            listener,
+            Arc::clone(&state),
+            None,
+            Arc::new(Options::default()),
+        ));
+
+        let (status, body) = send(
+            address,
+            &head("POST", CHAT_PATH, Some(GOOD_TOKEN), AUDIT_BODY.len()),
+            AUDIT_BODY,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["choices"][0]["message"]["content"], "the reply");
+
+        let rows = audit_rows(store.pool()).await;
+        let requests = rows.iter().filter(|row| row.0 == "api.request").count();
+        let calls = rows.iter().filter(|row| row.0 == "provider.call").count();
+        assert_eq!(requests, 1);
+        assert_eq!(calls, 1);
+        for (action, detail) in &rows {
+            assert!(!detail.contains(GOOD_TOKEN), "{action}: {detail}");
+            assert!(!detail.contains(PROMPT), "{action}: {detail}");
+        }
+        let (_, detail) = rows.iter().find(|row| row.0 == "api.request").unwrap();
+        let detail: Value = serde_json::from_str(detail).unwrap();
+        assert_eq!(detail["route"], CHAT_PATH);
+        assert_eq!(detail["api_key_id"], token_hint(GOOD_TOKEN));
+        assert_eq!(detail["status"], 200);
+        assert_eq!(detail["bytes_in"], AUDIT_BODY.len());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_request_writes_one_refused_row_and_no_request_row() {
+        let store = Store::open_memory().await.unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let state = Arc::new(Fake {
+            prompts: Mutex::new(Vec::new()),
+            reply: "the reply".to_owned(),
+            pool: Some(store.pool().clone()),
+            endpoint: None,
+        });
+        tokio::spawn(serve_listener(
+            listener,
+            Arc::clone(&state),
+            None,
+            Arc::new(Options::default()),
+        ));
+
+        let (status, _) = send(
+            address,
+            &head("POST", CHAT_PATH, Some(BAD_TOKEN), AUDIT_BODY.len()),
+            AUDIT_BODY,
+        )
+        .await;
+        assert_eq!(status, 401);
+
+        let rows = audit_rows(store.pool()).await;
+        let refused = rows.iter().filter(|row| row.0 == "api.refused").count();
+        let requests = rows.iter().filter(|row| row.0 == "api.request").count();
+        assert_eq!(refused, 1);
+        assert_eq!(requests, 0);
+        for (action, detail) in &rows {
+            assert!(!detail.contains(BAD_TOKEN), "{action}: {detail}");
+            assert!(!detail.contains(PROMPT), "{action}: {detail}");
+            assert!(detail.contains("127.0.0.1"), "{action}: {detail}");
+        }
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_health_check_writes_no_audit_row() {
+        let store = Store::open_memory().await.unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let state = Arc::new(Fake {
+            prompts: Mutex::new(Vec::new()),
+            reply: "the reply".to_owned(),
+            pool: Some(store.pool().clone()),
+            endpoint: None,
+        });
+        tokio::spawn(serve_listener(
+            listener,
+            Arc::clone(&state),
+            None,
+            Arc::new(Options::default()),
+        ));
+
+        let (status, _) = send(address, &head("GET", HEALTH_PATH, None, 0), b"").await;
+        assert_eq!(status, 200);
+        assert!(audit_rows(store.pool()).await.is_empty());
+        store.close().await;
     }
 
     #[tokio::test]

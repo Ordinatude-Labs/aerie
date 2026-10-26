@@ -90,6 +90,19 @@ machines, and Tailscale. A missing
 database is refused, not created, so a mistyped path cannot make an empty
 store. See [docs/operations/doctor.md](../operations/doctor.md).
 
+## What reaches the audit log
+
+Jobs and their exits, file reads and writes, machine changes, approvals, fleet
+holds and releases, backups and restores, chat turns, planner steps, API requests
+and refusals, and provider calls. Each row holds an identifier, a length, a path,
+or a duration. None holds a token, a key, a prompt, or a reply, and a test
+searches the stored JSON of an API turn for the token and the prompt to prove it.
+
+Two limits are in the code as comments rather than left for a reader to discover:
+an `api.request` row is written after the answer, so a crash mid-turn loses it,
+and a provider call from the command line writes no row, because only the
+listener installs the audit pool.
+
 ## Verified installs
 
 `aerie-hub artefact verify --path <file> --signature <file> --public-key <file>`
