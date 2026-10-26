@@ -17,10 +17,20 @@ Aerie is a single-owner project. Contributions are welcome when they match the d
 - A security control needs a test. A control without a test is not done.
 - Do not add a secret, a real token, a private hostname, or a personal email address to the repository or to a test fixture.
 - Write prose in Simplified Technical English: short sentences, active voice, one idea per sentence.
+- A defect the build finds gets a numbered row in plan section 7.49.2, and the commit that fixes it names the row. Use two lines in the commit body:
+
+  ```
+  Defect: <one line, what was wrong and what it broke>
+  Plan: 7.49.2 #<row>
+  ```
+
+  `scripts/check-findings.py` enforces this on the commits that are not on `origin/main`, and `scripts/check.sh` runs it. A defect that lives only in a commit message is lost on the next clone.
 
 ## Commit messages
 
 Use the imperative mood. Describe the change, not the activity. Add the co-author trailer when a tool helped write the change.
+
+A commit that reports a defect also carries `Defect:` and `Plan: 7.49.2 #<row>`. See the rule above.
 
 ## Checks
 

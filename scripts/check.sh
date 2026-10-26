@@ -57,4 +57,9 @@ else
   echo "pnpm is not installed; skipping the UI checks"
 fi
 
+echo "== findings =="
+# A defect must have a row in plan 7.49.2. The range is the commits on this branch
+# that are not on origin/main; a checkout without that history is skipped.
+python3 scripts/check-findings.py origin/main..HEAD
+
 echo "all checks passed"
