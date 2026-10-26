@@ -96,7 +96,7 @@ pub fn write_locked(path: &Path, contents: &[u8], expected: Option<&str>) -> Res
 
     let temporary = temporary_name(directory, path);
     {
-        let mut out = File::create(&temporary).map_err(|e| map_io(&temporary, e))?;
+        let mut out = create_temporary(&temporary, replacement_mode(path))?;
         out.write_all(contents).map_err(|e| map_io(&temporary, e))?;
         out.sync_all().map_err(|e| map_io(&temporary, e))?;
     }
@@ -185,13 +185,48 @@ fn open_for_write(path: &Path) -> Result<File> {
             path.display()
         )));
     }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // The mode applies only when the call creates the file. A new file is
+        // private; an existing file keeps its mode.
+        options.mode(0o600);
+    }
+    options.open(path).map_err(|e| map_io(path, e))
+}
+
+/// Returns the mode of the replacement file.
+///
+/// A new target is private, because its contents were not in the tree before.
+/// An existing target keeps its mode.
+#[cfg(unix)]
+fn replacement_mode(path: &Path) -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).map_or(0o600, |meta| meta.mode() & 0o777)
+}
+
+#[cfg(not(unix))]
+fn replacement_mode(_path: &Path) -> u32 {
+    0
+}
+
+#[cfg(unix)]
+fn create_temporary(path: &Path, mode: u32) -> Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
-        .read(true)
-        .create(true)
-        .truncate(false)
         .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(mode)
         .open(path)
         .map_err(|e| map_io(path, e))
+}
+
+#[cfg(not(unix))]
+fn create_temporary(path: &Path, _mode: u32) -> Result<File> {
+    File::create(path).map_err(|e| map_io(path, e))
 }
 
 fn temporary_name(directory: &Path, path: &Path) -> PathBuf {

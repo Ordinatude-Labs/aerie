@@ -94,6 +94,15 @@ active machine, so a revoked machine cannot renew. The agent writes
 `client.crt.pem`, `client.key.pem`, and `client.not_after` at `0600` and updates
 its identity. The first certificate comes from `aerie-hub pki issue`.
 
+## Files
+
+`FileRead` and `FileWrite` travel over the authenticated session. The guard runs
+before anything else, so a path outside the allowed roots returns a refusal with
+no bytes and no audit row. A read is capped at 1 MiB. A write goes through the
+locked atomic replace, creates a new file at `0600`, and keeps the mode of one
+that exists. The `file.write` audit row is written before the file, so a row that
+cannot be recorded refuses the write.
+
 ## Orphans
 
 The job runs in its own process group. When the leader exits, the agent looks for

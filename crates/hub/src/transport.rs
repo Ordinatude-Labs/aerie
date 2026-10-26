@@ -21,13 +21,15 @@
 //! never exposed by accident. A TLS listener may bind a remote address, because
 //! every agent must then present a certificate that the operator signed.
 
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use aerie_core::{AerieError, MachineId, Result};
+use aerie_core::{AerieError, MachineId, RequestId, Result};
 use aerie_protocol::enrolment::EnrolmentReceipt;
 use aerie_protocol::messages::{
-    CertIssued, CertRenew, Heartbeat, JobCancel, JobStart, Payload, RejectReason, Rejected, Welcome,
+    CertIssued, CertRenew, FileResult, Heartbeat, JobCancel, JobStart, Payload, RejectReason,
+    Rejected, Welcome,
 };
 use aerie_protocol::{Envelope, PROTOCOL_VERSION};
 use aerie_store::Store;
@@ -58,6 +60,148 @@ const MISSED_HEARTBEATS: u32 = 3;
 
 /// How often a session looks for queued work.
 const DISPATCH_INTERVAL: Duration = Duration::from_millis(200);
+
+/// How long the hub waits for a file result from an agent.
+const FILE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The outbound frame channel of each live session, by machine identifier.
+///
+/// A file request comes from the admin channel, which runs in another task, so
+/// it cannot borrow the socket of the session loop. The loop registers a
+/// channel here and forwards every frame that the channel carries.
+static FILE_CHANNELS: OnceLock<Mutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<String>>>> =
+    OnceLock::new();
+
+/// The pending file results, by request identifier.
+static FILE_RESULTS: OnceLock<Mutex<HashMap<RequestId, tokio::sync::oneshot::Sender<FileResult>>>> =
+    OnceLock::new();
+
+fn file_channels() -> &'static Mutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<String>>> {
+    FILE_CHANNELS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn file_results() -> &'static Mutex<HashMap<RequestId, tokio::sync::oneshot::Sender<FileResult>>> {
+    FILE_RESULTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Removes the frame channel of a session when the session ends.
+///
+/// A newer session for the same machine replaces the channel. The guard removes
+/// the entry only when it still owns it, so a closing session cannot remove the
+/// channel of its replacement.
+struct FileChannelGuard {
+    machine_id: String,
+    sender: tokio::sync::mpsc::UnboundedSender<String>,
+}
+
+impl FileChannelGuard {
+    fn register(machine_id: &str, sender: tokio::sync::mpsc::UnboundedSender<String>) -> Self {
+        if let Ok(mut channels) = file_channels().lock() {
+            channels.insert(machine_id.to_owned(), sender.clone());
+        }
+        Self {
+            machine_id: machine_id.to_owned(),
+            sender,
+        }
+    }
+}
+
+impl Drop for FileChannelGuard {
+    fn drop(&mut self) {
+        if let Ok(mut channels) = file_channels().lock() {
+            let owned = channels
+                .get(&self.machine_id)
+                .is_some_and(|sender| sender.same_channel(&self.sender));
+            if owned {
+                channels.remove(&self.machine_id);
+            }
+        }
+    }
+}
+
+/// Sends one file read or write to a live machine and waits for the result.
+///
+/// The request travels on the authenticated session of the machine, so the
+/// agent answers only the machine that the hub named.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when the machine has no open session,
+/// [`AerieError::Busy`] when the agent does not answer within 30 seconds, and a
+/// protocol error when the frame cannot be sent.
+pub async fn file_request(
+    machine: &str,
+    payload: Payload,
+    request: RequestId,
+) -> Result<FileResult> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    file_results()
+        .lock()
+        .map_err(|_| AerieError::Internal("the file result map lock".to_owned()))?
+        .insert(request, sender);
+
+    let outcome = send_file_request(machine, payload, request).await;
+    let answer = match outcome {
+        Ok(()) => tokio::time::timeout(FILE_TIMEOUT, receiver).await,
+        Err(error) => {
+            if let Ok(mut pending) = file_results().lock() {
+                pending.remove(&request);
+            }
+            return Err(error);
+        }
+    };
+    if let Ok(mut pending) = file_results().lock() {
+        pending.remove(&request);
+    }
+    match answer {
+        Ok(Ok(result)) => Ok(result),
+        Ok(Err(_)) => Err(AerieError::Protocol(
+            "the file result channel closed".to_owned(),
+        )),
+        Err(_) => Err(AerieError::Busy(format!(
+            "the machine {machine} did not answer the file request in {} seconds",
+            FILE_TIMEOUT.as_secs()
+        ))),
+    }
+}
+
+async fn send_file_request(machine: &str, payload: Payload, request: RequestId) -> Result<()> {
+    let frame = Envelope {
+        protocol: PROTOCOL_VERSION,
+        request_id: request,
+        message: payload,
+    };
+    let text = String::from_utf8_lossy(&frame.to_bytes()?).into_owned();
+    let sender = file_channels()
+        .lock()
+        .map_err(|_| AerieError::Internal("the file channel map lock".to_owned()))?
+        .get(machine)
+        .cloned();
+    let Some(sender) = sender else {
+        return Err(AerieError::NotFound(format!(
+            "the machine {machine} has no open session"
+        )));
+    };
+    sender
+        .send(text)
+        .map_err(|_| AerieError::Protocol(format!("the session of the machine {machine} closed")))
+}
+
+/// Hands one file result to the task that waits for it.
+fn on_file_result(result: &FileResult) {
+    let sender = file_results()
+        .lock()
+        .ok()
+        .and_then(|mut pending| pending.remove(&result.request));
+    match sender {
+        Some(sender) => {
+            let _ = sender.send(result.clone());
+        }
+        None => {
+            tracing::warn!(request_id = %result.request, "unexpected file result; dropped");
+        }
+    }
+}
 
 /// The state that a connection needs.
 #[derive(Debug)]
@@ -375,6 +519,8 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let (mut sink, mut incoming) = socket.split();
+    let (file_sender, mut file_requests) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let _file_channel = FileChannelGuard::register(&handle.machine_id, file_sender);
     let mut ticker = tokio::time::interval(DISPATCH_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_frame = std::time::Instant::now();
@@ -417,6 +563,9 @@ where
                             Payload::JobExit(exit) => {
                                 on_exit(context, handle, &exit).await?;
                             }
+                            Payload::FileResult(result) => {
+                                on_file_result(&result);
+                            }
                             Payload::Hello(_) => {
                                 tracing::warn!("a second hello in one session; dropped");
                             }
@@ -432,6 +581,11 @@ where
                     Message::Close(_) => return Ok(()),
                     Message::Frame(_) => {}
                 }
+            }
+            Some(text) = file_requests.recv() => {
+                sink.send(Message::Text(text.into()))
+                    .await
+                    .map_err(|e| AerieError::Protocol(format!("send file request: {e}")))?;
             }
             _ = ticker.tick() => {
                 if last_frame.elapsed() > quiet {
@@ -1113,6 +1267,72 @@ mod integration {
 
         server.abort();
         store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_file_request_travels_on_the_session_and_returns_the_result() {
+        let (context, store, owner) = context().await;
+        let listener = bind("127.0.0.1:0", false).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve(listener, Arc::clone(&context), None));
+
+        let token = aerie_store::enrolment::issue_token(store.pool(), &owner, 600)
+            .await
+            .unwrap();
+        let (machine_id, secret) = enrolled(address, &token.token).await;
+
+        let mut socket = connect(address, &format!("Aerie {machine_id}:{secret}")).await;
+        socket.send(text(&hello())).await.unwrap();
+        let _ = next_text(&mut socket).await;
+        // The session loop registers its frame channel after the welcome.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let request = RequestId::new();
+        let payload = Payload::FileRead(aerie_protocol::messages::FileRead {
+            request,
+            path: "/srv/a".to_owned(),
+        });
+        let machine = machine_id.to_string();
+        let worker = tokio::spawn(async move { file_request(&machine, payload, request).await });
+
+        let frame = Envelope::from_bytes(next_text(&mut socket).await.as_bytes()).unwrap();
+        let Payload::FileRead(read) = frame.message else {
+            panic!("expected a file read, got {:?}", frame.message);
+        };
+        assert_eq!(read.request, request);
+        let answer = Envelope {
+            protocol: PROTOCOL_VERSION,
+            request_id: read.request,
+            message: Payload::FileResult(FileResult {
+                request: read.request,
+                path: read.path,
+                data_hex: "00ff".to_owned(),
+                error: None,
+            }),
+        };
+        socket.send(text(&answer)).await.unwrap();
+
+        let result = worker.await.unwrap().unwrap();
+        assert_eq!(result.data_hex, "00ff");
+        assert!(result.error.is_none());
+
+        server.abort();
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_file_request_without_a_session_is_refused() {
+        let error = file_request(
+            "00000000-0000-0000-0000-000000000000",
+            Payload::FileRead(aerie_protocol::messages::FileRead {
+                request: RequestId::new(),
+                path: "/srv/a".to_owned(),
+            }),
+            RequestId::new(),
+        )
+        .await
+        .expect_err("a machine without a session has no file result");
+        assert_eq!(error.code(), "not_found");
     }
 
     #[tokio::test]

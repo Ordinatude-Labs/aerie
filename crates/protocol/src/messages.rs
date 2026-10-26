@@ -63,6 +63,15 @@ pub enum Payload {
     /// Close the terminal.
     #[serde(rename = "pty.close")]
     PtyClose(PtyClose),
+    /// Read one file on the machine.
+    #[serde(rename = "file.read")]
+    FileRead(FileRead),
+    /// Write one file on the machine.
+    #[serde(rename = "file.write")]
+    FileWrite(FileWrite),
+    /// The result of a file read or write.
+    #[serde(rename = "file.result")]
+    FileResult(FileResult),
     /// Read a file.
     #[serde(rename = "fs.read")]
     FsRead(FsRead),
@@ -381,6 +390,42 @@ pub struct PtyResize {
 pub struct PtyClose {
     /// The terminal identifier.
     pub terminal_id: String,
+}
+
+/// Read one file on the machine.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileRead {
+    /// The request identifier. The result repeats it.
+    pub request: RequestId,
+    /// The path. The agent resolves it against the allowed roots.
+    pub path: String,
+}
+
+/// Write one file on the machine.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileWrite {
+    /// The request identifier. The result repeats it.
+    pub request: RequestId,
+    /// The path. The agent resolves it against the allowed roots.
+    pub path: String,
+    /// The new contents in hex.
+    pub data_hex: String,
+}
+
+/// The result of a file read or write.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileResult {
+    /// The request identifier of the read or the write.
+    pub request: RequestId,
+    /// The path that the agent handled.
+    pub path: String,
+    /// The contents in hex. Empty when `error` is set.
+    pub data_hex: String,
+    /// The refusal text. Absent on success.
+    pub error: Option<String>,
 }
 
 /// Read a file.
@@ -775,6 +820,27 @@ mod tests {
         }));
         round_trip(Payload::PtyClose(PtyClose {
             terminal_id: "t1".to_owned(),
+        }));
+        round_trip(Payload::FileRead(FileRead {
+            request: RequestId::new(),
+            path: "/tmp/a".to_owned(),
+        }));
+        round_trip(Payload::FileWrite(FileWrite {
+            request: RequestId::new(),
+            path: "/tmp/a".to_owned(),
+            data_hex: "00ff".to_owned(),
+        }));
+        round_trip(Payload::FileResult(FileResult {
+            request: RequestId::new(),
+            path: "/tmp/a".to_owned(),
+            data_hex: "00ff".to_owned(),
+            error: None,
+        }));
+        round_trip(Payload::FileResult(FileResult {
+            request: RequestId::new(),
+            path: "/tmp/a".to_owned(),
+            data_hex: String::new(),
+            error: Some("the path is outside the allowed roots".to_owned()),
         }));
         round_trip(Payload::FsRead(FsRead {
             path: "/tmp/a".to_owned(),

@@ -144,6 +144,12 @@ pub enum Command {
         #[command(subcommand)]
         action: FleetAction,
     },
+    /// Read or write one file on a machine.
+    File {
+        /// The file action.
+        #[command(subcommand)]
+        action: FileAction,
+    },
     /// Ask a running job to stop.
     Cancel {
         /// The job identifier.
@@ -242,6 +248,35 @@ pub enum ProviderAction {
         /// The model identifier.
         #[arg(long)]
         model: String,
+    },
+}
+
+/// File actions.
+#[derive(Debug, Subcommand)]
+pub enum FileAction {
+    /// Read one file and write it to standard output or a file.
+    Get {
+        /// The machine identifier.
+        #[arg(long)]
+        machine: String,
+        /// The path on the machine.
+        #[arg(long)]
+        path: String,
+        /// The file to write. Without it, the data goes to standard output.
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+    },
+    /// Write one file from standard input or a file.
+    Put {
+        /// The machine identifier.
+        #[arg(long)]
+        machine: String,
+        /// The path on the machine.
+        #[arg(long)]
+        path: String,
+        /// The file to read. Without it, the data comes from standard input.
+        #[arg(long = "in", value_name = "FILE")]
+        input: Option<PathBuf>,
     },
 }
 
@@ -589,6 +624,7 @@ impl Cli {
             Command::Machine { action } => run_machine(store.pool(), action).await,
             Command::Pki { action } => run_pki(store.pool(), action).await,
             Command::Fleet { action } => run_fleet(&data_dir, store.pool(), action).await,
+            Command::File { action } => run_file(&data_dir, action).await,
             Command::Backup {
                 to,
                 signing_key,
@@ -1347,6 +1383,102 @@ async fn run_job(
 }
 
 /// Rebuilds an error from a refusal, so a caller sees the same code.
+/// Runs one file action over the admin channel.
+///
+/// The hub sends the request on the authenticated session of the machine and
+/// waits up to 30 seconds for the result.
+async fn run_file(data_dir: &Path, action: FileAction) -> Result<()> {
+    match action {
+        FileAction::Get { machine, path, out } => {
+            let answer = crate::admin::call(
+                data_dir,
+                &crate::admin::Request::FileRead {
+                    machine,
+                    path: path.clone(),
+                },
+            )
+            .await?;
+            let data_hex = match answer {
+                crate::admin::Response::File {
+                    data_hex, error, ..
+                } => {
+                    if let Some(error) = error {
+                        return Err(AerieError::PolicyDenied(error));
+                    }
+                    data_hex
+                }
+                crate::admin::Response::Rejected { code, message } => {
+                    return Err(rejection(&code, &message));
+                }
+                other => {
+                    return Err(AerieError::Protocol(format!(
+                        "the listener sent an unexpected answer: {other:?}"
+                    )));
+                }
+            };
+            let bytes = aerie_core::hash::hex_decode(&data_hex)
+                .map_err(|e| AerieError::Protocol(format!("the file result is not hex: {e}")))?;
+            match out {
+                Some(file) => {
+                    std::fs::write(&file, &bytes).map_err(|e| {
+                        AerieError::Storage(format!("write {}: {e}", file.display()))
+                    })?;
+                    tracing::info!(path = %path, bytes = bytes.len(), "file written");
+                }
+                None => {
+                    let mut stdout = std::io::stdout();
+                    stdout
+                        .write_all(&bytes)
+                        .and_then(|()| stdout.flush())
+                        .map_err(|e| AerieError::Storage(format!("write standard output: {e}")))?;
+                }
+            }
+            Ok(())
+        }
+        FileAction::Put {
+            machine,
+            path,
+            input,
+        } => {
+            let bytes = match input {
+                Some(file) => std::fs::read(&file)
+                    .map_err(|e| AerieError::Storage(format!("read {}: {e}", file.display())))?,
+                None => {
+                    let mut buffer = Vec::new();
+                    std::io::stdin()
+                        .read_to_end(&mut buffer)
+                        .map_err(|e| AerieError::Storage(format!("read standard input: {e}")))?;
+                    buffer
+                }
+            };
+            let answer = crate::admin::call(
+                data_dir,
+                &crate::admin::Request::FileWrite {
+                    machine,
+                    path: path.clone(),
+                    data_hex: aerie_core::hash::hex_encode(&bytes),
+                },
+            )
+            .await?;
+            match answer {
+                crate::admin::Response::File { error, .. } => {
+                    if let Some(error) = error {
+                        return Err(AerieError::PolicyDenied(error));
+                    }
+                    tracing::info!(path = %path, bytes = bytes.len(), "file written");
+                    Ok(())
+                }
+                crate::admin::Response::Rejected { code, message } => {
+                    Err(rejection(&code, &message))
+                }
+                other => Err(AerieError::Protocol(format!(
+                    "the listener sent an unexpected answer: {other:?}"
+                ))),
+            }
+        }
+    }
+}
+
 fn rejection(code: &str, message: &str) -> AerieError {
     match code {
         "not_found" => AerieError::NotFound(message.to_owned()),

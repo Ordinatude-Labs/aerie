@@ -16,7 +16,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use aerie_core::{AerieError, MachineId, Result};
+use aerie_core::{AerieError, MachineId, RequestId, Result};
+use aerie_protocol::messages::Payload;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -85,6 +86,22 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         machine: Option<String>,
     },
+    /// Read one file on a machine.
+    FileRead {
+        /// The machine identifier.
+        machine: String,
+        /// The path on the machine.
+        path: String,
+    },
+    /// Write one file on a machine.
+    FileWrite {
+        /// The machine identifier.
+        machine: String,
+        /// The path on the machine.
+        path: String,
+        /// The new contents in hex.
+        data_hex: String,
+    },
 }
 
 /// One response to the command line.
@@ -122,6 +139,16 @@ pub enum Response {
         /// The machine that the report covers. Absent when it is global.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         machine: Option<String>,
+    },
+    /// The result of a file read or write.
+    File {
+        /// The path that the agent handled.
+        path: String,
+        /// The contents in hex. Empty for a write, and on a refusal.
+        data_hex: String,
+        /// The refusal text. Absent on success.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     /// The request was refused.
     Rejected {
@@ -280,6 +307,62 @@ async fn answer(context: &Arc<HubContext>, request: Request) -> Response {
             Ok(response) => response,
             Err(error) => from_error(&error),
         },
+        Request::FileRead { machine, path } => file_read(context, &machine, &path).await,
+        Request::FileWrite {
+            machine,
+            path,
+            data_hex,
+        } => file_write(context, &machine, &path, &data_hex).await,
+    }
+}
+
+/// Answers one file read from a machine.
+#[cfg(unix)]
+async fn file_read(context: &Arc<HubContext>, machine: &str, path: &str) -> Response {
+    let machine = match known_machine(context, machine).await {
+        Ok(machine) => machine.to_string(),
+        Err(error) => return from_error(&error),
+    };
+    let request = RequestId::new();
+    let payload = Payload::FileRead(aerie_protocol::messages::FileRead {
+        request,
+        path: path.to_owned(),
+    });
+    match crate::transport::file_request(&machine, payload, request).await {
+        Ok(result) => Response::File {
+            path: result.path,
+            data_hex: result.data_hex,
+            error: result.error,
+        },
+        Err(error) => from_error(&error),
+    }
+}
+
+/// Answers one file write to a machine.
+#[cfg(unix)]
+async fn file_write(
+    context: &Arc<HubContext>,
+    machine: &str,
+    path: &str,
+    data_hex: &str,
+) -> Response {
+    let machine = match known_machine(context, machine).await {
+        Ok(machine) => machine.to_string(),
+        Err(error) => return from_error(&error),
+    };
+    let request = RequestId::new();
+    let payload = Payload::FileWrite(aerie_protocol::messages::FileWrite {
+        request,
+        path: path.to_owned(),
+        data_hex: data_hex.to_owned(),
+    });
+    match crate::transport::file_request(&machine, payload, request).await {
+        Ok(result) => Response::File {
+            path: result.path,
+            data_hex: String::new(),
+            error: result.error,
+        },
+        Err(error) => from_error(&error),
     }
 }
 

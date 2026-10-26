@@ -11,13 +11,14 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use aerie_core::hash::{hex_decode, hex_encode};
 use aerie_core::{AerieError, MachineId, RequestId, Result};
 use aerie_policy::{CapabilitySet, NetworkPolicy};
 use aerie_protocol::Envelope;
 use aerie_protocol::enrolment::EnrolmentReceipt;
 use aerie_protocol::messages::{
-    CertIssued, CertRenew, Heartbeat, Hello, JobExit, JobOutput, JobStart, JobStarted, Payload,
-    Rejected, Welcome,
+    CertIssued, CertRenew, FileRead, FileResult, FileWrite, Heartbeat, Hello, JobExit, JobOutput,
+    JobStart, JobStarted, Payload, Rejected, Welcome,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -644,6 +645,124 @@ impl RunningJobs {
     }
 }
 
+/// The largest file that the agent will send or accept in one message.
+const MAX_FILE_BYTES: usize = 1024 * 1024;
+
+/// Builds a refusal result.
+fn refused_file(request: RequestId, path: String, error: &str) -> Payload {
+    Payload::FileResult(FileResult {
+        request,
+        path,
+        data_hex: String::new(),
+        error: Some(error.to_owned()),
+    })
+}
+
+/// Appends one audit row for a file operation.
+///
+/// The detail holds the path and the byte count, never the contents.
+async fn audit_file(
+    store: &aerie_store::Store,
+    machine_id: &str,
+    action: &str,
+    path: &str,
+    bytes: usize,
+) -> Result<()> {
+    aerie_store::append_audit(
+        store.pool(),
+        None,
+        Some(machine_id),
+        action,
+        &serde_json::json!({"path": path, "bytes": bytes}),
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Answers one file read for the machine that owns the session.
+///
+/// The guard runs first, so a path outside the roots has no row and no bytes.
+async fn answer_read(
+    config: &AgentConfig,
+    store: &aerie_store::Store,
+    machine_id: &str,
+    read: FileRead,
+) -> Payload {
+    let FileRead { request, path } = read;
+    if let Err(error) = crate::guard::check_path(&path, &config.allowed_roots) {
+        return refused_file(request, path, &error.to_string());
+    }
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let error = AerieError::Storage(format!("read the file {path}: {error}"));
+            return refused_file(request, path, &error.to_string());
+        }
+    };
+    if bytes.len() > MAX_FILE_BYTES {
+        let error = AerieError::Config(format!(
+            "the file {path} is {} bytes; the limit is {MAX_FILE_BYTES}",
+            bytes.len()
+        ));
+        return refused_file(request, path, &error.to_string());
+    }
+    if let Err(error) = audit_file(store, machine_id, "file.read", &path, bytes.len()).await {
+        return refused_file(request, path, &error.to_string());
+    }
+    Payload::FileResult(FileResult {
+        request,
+        path,
+        data_hex: hex_encode(&bytes),
+        error: None,
+    })
+}
+
+/// Answers one file write for the machine that owns the session.
+///
+/// The guard runs first. The audit row is written before the file, so a row
+/// that cannot be written refuses the write (fail closed).
+async fn answer_write(
+    config: &AgentConfig,
+    store: &aerie_store::Store,
+    machine_id: &str,
+    write: FileWrite,
+) -> Payload {
+    let FileWrite {
+        request,
+        path,
+        data_hex,
+    } = write;
+    if let Err(error) = crate::guard::check_path(&path, &config.allowed_roots) {
+        return refused_file(request, path, &error.to_string());
+    }
+    let bytes = match hex_decode(&data_hex) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let error = AerieError::Invalid(format!("the contents are not hex: {error}"));
+            return refused_file(request, path, &error.to_string());
+        }
+    };
+    if bytes.len() > MAX_FILE_BYTES {
+        let error = AerieError::Config(format!(
+            "the contents are {} bytes; the limit is {MAX_FILE_BYTES}",
+            bytes.len()
+        ));
+        return refused_file(request, path, &error.to_string());
+    }
+    if let Err(error) = audit_file(store, machine_id, "file.write", &path, bytes.len()).await {
+        return refused_file(request, path, &error.to_string());
+    }
+    if let Err(error) = crate::fsops::write_locked(Path::new(&path), &bytes, None) {
+        return refused_file(request, path, &error.to_string());
+    }
+    Payload::FileResult(FileResult {
+        request,
+        path,
+        data_hex: String::new(),
+        error: None,
+    })
+}
+
 /// Runs one session: hello, welcome, then heartbeat until the hub closes.
 ///
 /// A job runs in its own task, so a long job does not stop the heartbeat and a
@@ -784,6 +903,32 @@ pub async fn session(
                                     running = running.len(),
                                     "cancel requested"
                                 );
+                            }
+                            Payload::FileRead(read) => {
+                                let machine_id = identity.machine_id.to_string();
+                                tracing::info!(path = %read.path, "file read requested");
+                                let answer =
+                                    answer_read(config, store, &machine_id, read).await;
+                                let reply = Envelope {
+                                    protocol: aerie_protocol::PROTOCOL_VERSION,
+                                    request_id,
+                                    message: answer,
+                                };
+                                let _ = outgoing
+                                    .send(String::from_utf8_lossy(&reply.to_bytes()?).into_owned());
+                            }
+                            Payload::FileWrite(write) => {
+                                let machine_id = identity.machine_id.to_string();
+                                tracing::info!(path = %write.path, "file write requested");
+                                let answer =
+                                    answer_write(config, store, &machine_id, write).await;
+                                let reply = Envelope {
+                                    protocol: aerie_protocol::PROTOCOL_VERSION,
+                                    request_id,
+                                    message: answer,
+                                };
+                                let _ = outgoing
+                                    .send(String::from_utf8_lossy(&reply.to_bytes()?).into_owned());
                             }
                             Payload::CertIssued(issued) => {
                                 if pending_renewal == Some(issued.reply_to) {
@@ -983,8 +1128,126 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_world_readable_identity_is_refused() {
+    #[tokio::test]
+    async fn a_path_outside_the_roots_is_refused_with_no_audit_row() {
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("outside.txt");
+        std::fs::write(&target, "secret").unwrap();
+        let config = AgentConfig {
+            allowed_roots: vec![root.path().to_string_lossy().into_owned()],
+            ..AgentConfig::default()
+        };
+
+        let answer = answer_read(
+            &config,
+            &store,
+            "machine",
+            FileRead {
+                request: RequestId::new(),
+                path: target.to_string_lossy().into_owned(),
+            },
+        )
+        .await;
+
+        let Payload::FileResult(result) = answer else {
+            panic!("expected a file result");
+        };
+        assert!(result.error.is_some());
+        assert!(result.data_hex.is_empty());
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_events")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(rows, 0);
+    }
+
+    #[tokio::test]
+    async fn a_read_of_two_mebibytes_is_refused_as_config() {
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("big.bin");
+        std::fs::write(&target, vec![b'a'; 2 * 1024 * 1024]).unwrap();
+        let config = AgentConfig {
+            allowed_roots: vec![root.path().to_string_lossy().into_owned()],
+            ..AgentConfig::default()
+        };
+
+        let answer = answer_read(
+            &config,
+            &store,
+            "machine",
+            FileRead {
+                request: RequestId::new(),
+                path: target.to_string_lossy().into_owned(),
+            },
+        )
+        .await;
+
+        let Payload::FileResult(result) = answer else {
+            panic!("expected a file result");
+        };
+        let error = result.error.unwrap();
+        assert!(error.contains("configuration error"), "{error}");
+        assert!(result.data_hex.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_write_replaces_the_file_and_leaves_a_new_file_private() {
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("new.txt");
+        let config = AgentConfig {
+            allowed_roots: vec![root.path().to_string_lossy().into_owned()],
+            ..AgentConfig::default()
+        };
+
+        let answer = answer_write(
+            &config,
+            &store,
+            "machine",
+            FileWrite {
+                request: RequestId::new(),
+                path: target.to_string_lossy().into_owned(),
+                data_hex: aerie_core::hash::hex_encode(b"first"),
+            },
+        )
+        .await;
+        let Payload::FileResult(result) = answer else {
+            panic!("expected a file result");
+        };
+        assert!(result.error.is_none(), "{:?}", result.error);
+        assert_eq!(std::fs::read(&target).unwrap(), b"first");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let answer = answer_write(
+            &config,
+            &store,
+            "machine",
+            FileWrite {
+                request: RequestId::new(),
+                path: target.to_string_lossy().into_owned(),
+                data_hex: aerie_core::hash::hex_encode(b"second"),
+            },
+        )
+        .await;
+        let Payload::FileResult(result) = answer else {
+            panic!("expected a file result");
+        };
+        assert!(result.error.is_none(), "{:?}", result.error);
+        assert_eq!(std::fs::read(&target).unwrap(), b"second");
+        let entries = std::fs::read_dir(root.path()).unwrap().count();
+        assert_eq!(entries, 1);
+    }
+
+    #[tokio::test]
+    async fn a_world_readable_identity_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let identity = Identity {
             machine_id: MachineId::new(),

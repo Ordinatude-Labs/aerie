@@ -135,7 +135,20 @@ The running record of what the build proved is plan
 | An admin channel, so the command line does not open the store | done | `crates/hub/src/admin.rs`, `admin.sock` at `0600` |
 | Two fake agents against one listener, with a restart | done | `transport::integration::two_machines_run_their_own_jobs_and_the_queue_survives_a_restart` |
 
-### Phase 5 status
+### Phase 4 status
+
+Status: partial. Last update 2026-10-26.
+
+| Work package | State | Evidence |
+|---|---|---|
+| Signed single-use approval grants | done | migration 0011, `crates/store/src/approvals.rs`, HMAC over id, machine, action hash, and expiry |
+| Step-up approval for a fleet resume | done | `fleet release --approval <id>` |
+| File read and write over the session | done | `FileRead`, `FileWrite`, `FileResult`, `guard::check_path` first, 1 MiB read cap, locked atomic write, one audit row per operation |
+| Policy classification | done | `crates/policy`, R0 to R3, hard deny |
+| Software verification of an install | pending | The release path verifies a hash and a signature; a job that installs software does not yet check either |
+| Audit coverage of every sensitive action | partial | Jobs, files, machines, approvals, the fleet, and backups are recorded; the terminal transport does not exist, so it has nothing to record |
+
+## Phase 5 status
 
 Status: started. Last update 2026-10-26.
 
