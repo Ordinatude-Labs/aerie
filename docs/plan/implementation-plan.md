@@ -4028,6 +4028,7 @@ that only lives in a commit message is lost on the next clone.
 | 39 | The six gaps from row 38 were fixed in the classifier and the bundle. | Credential reads are R3, a download or decode piped into a shell is R3, a setuid or setgid `chmod` is R3, and `nsenter`, `unshare` against another process, and `docker run --privileged` are R3. The samples assert the new classes with no `TODO(security)` left, and `cat /etc/hostname` stays R0 so the credential rule did not swallow every read. | 7.5, 7.49.23 |
 | 40 | An approval lives in the hub store and the agent checks its own store, so an approved R2 terminal cannot open on a separate machine. | The live attempt with a real pseudo-terminal reached the agent and was refused for a per-action approval that exists in the hub database. The stores are separate by design. The grant has to travel in the open request as a signed value that the agent verifies with the key it holds, and the check that reads a local approvals table has to stop being the only path. | 7.10, 7.49.24 |
 | 41 | The eval harness tested a copy of the hub planner. | The hub crate was a binary with no library target, so the harness agent copied `parse`, `gate`, and `Proposal` into `crates/eval/src/planner.rs` with a note to keep the copy in step. A check that runs against a copy proves the copy, not the hub: a later change to the hub gate would leave the harness green. The reply parser and the gate moved to `crates/protocol/src/proposal.rs`, and both the hub and the harness import them, so one definition serves both. | 7.41, 7.49.25 |
+| 42 | A derived signing key had a zero fallback. | `approvals::derive_signing_key` returned `[0u8; 32]` when the HKDF expand step failed, with a comment that the failure cannot happen. The failure cannot happen, and the fallback was a fixed key that anyone who reads the source knows: an impossible branch had a catastrophic answer, and the criteria module copied it. `crates/store/src/kdf.rs` now holds a one-block HKDF-Expand built on the RFC 4231-tested HMAC in the policy crate, so the derivation has no error path at all. A test proves the output is byte-identical to the `hkdf` crate, so keys derived before the change stay valid. | 7.46, 7.49.26 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -6926,3 +6927,38 @@ reply, and the harness has a test that a wrong expectation produces a `FAIL` lin
 and not a panic. The point is that the suite has to be able to fail.
 
 See row 41.
+
+#### 7.49.26 A key with a zero fallback
+
+`approvals::derive_signing_key` derives the approval signing key from the master
+key with HKDF-SHA256. The expand step returns a `Result`, and the function had
+this shape:
+
+```rust
+let mut key = [0u8; KEY_LEN];
+// 32 bytes is a valid HKDF length for SHA-256, so this cannot fail.
+if hkdf.expand(b"approval-grant-hmac-v1", &mut key).is_err() {
+    return [0u8; KEY_LEN];
+}
+key
+```
+
+The comment is true. RFC 5869 allows 255 blocks and the call asks for one, so
+the error arm is unreachable. The arm is still wrong, because it answers
+"the key could not be derived" with "use this key instead", and the key it names
+is the same in every build and on every machine. An unreachable branch that
+fails open is worse than a reachable one that fails closed: nothing will ever
+notice it, and if it did run, the result would be forgeable approvals that still
+verify.
+
+The new `crates/store/src/kdf.rs` writes the one case the store needs. Extract
+is `HMAC(salt, ikm)`, and expand for a 32-byte output is `HMAC(PRK, info || 0x01)`.
+The HMAC is the one in `aerie_policy::hmac`, which is 40 lines and carries the
+RFC 4231 vectors. There is no error type to mishandle, so there is no fallback
+to get wrong.
+
+The test compares the new function with `Hkdf::<Sha256>::expand` on three inputs,
+including the two labels the store uses, so the change cannot silently invalidate
+an approval or a criteria signature that was made before it.
+
+See row 42.

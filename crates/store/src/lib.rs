@@ -27,6 +27,7 @@ pub mod conversations;
 pub mod enrolment;
 pub mod fleet;
 pub mod jobs;
+pub mod kdf;
 pub mod keys;
 #[cfg(feature = "keystore")]
 pub mod keystore;

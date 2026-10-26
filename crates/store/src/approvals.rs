@@ -17,15 +17,11 @@
 //! an approval cannot be issued and no row verifies, so the check fails closed.
 
 use aerie_core::{AerieError, Result, now_unix};
-use hkdf::Hkdf;
-use sha2::Sha256;
 use sqlx::{Row, SqlitePool};
 
 use crate::jobs::NewJob;
+use crate::kdf::{KEY_LEN, expand_sha256_32};
 use crate::secret_store::MasterKey;
-
-/// The number of bytes in the approval signing key.
-const KEY_LEN: usize = 32;
 
 /// The key that signs and verifies approval rows in this process.
 ///
@@ -38,16 +34,15 @@ static SIGNING_KEY: std::sync::RwLock<Option<[u8; KEY_LEN]>> = std::sync::RwLock
 ///
 /// The derivation is HKDF-SHA256 with a fixed info string, so every hub process
 /// that holds the same master key derives the same approval key, and no other
-/// use of the master key reveals this one.
+/// use of the master key reveals this one. [`expand_sha256_32`] has no failure
+/// path, so a key is never a fallback value.
 #[must_use]
 pub fn derive_signing_key(master: &MasterKey) -> [u8; KEY_LEN] {
-    let hkdf = Hkdf::<Sha256>::new(Some(b"aerie approval signature"), master.expose());
-    let mut key = [0u8; KEY_LEN];
-    // 32 bytes is a valid HKDF length for SHA-256, so this cannot fail.
-    if hkdf.expand(b"approval-grant-hmac-v1", &mut key).is_err() {
-        return [0u8; KEY_LEN];
-    }
-    key
+    expand_sha256_32(
+        b"aerie approval signature",
+        b"approval-grant-hmac-v1",
+        master.expose(),
+    )
 }
 
 /// Installs the key that this process uses to sign and verify approvals.
