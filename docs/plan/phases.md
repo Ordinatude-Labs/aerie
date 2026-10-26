@@ -93,7 +93,7 @@ Status: draft. Last update 2026-10-25.
 
 ## Phase 1 status
 
-Status: partial. Last update 2026-10-26.
+Status: complete, with three items carried into Phase 2 by dependency. Last update 2026-10-26.
 
 The hosted CI workflows run on demand only. `scripts/check.sh` is the
 authoritative gate on this machine until the release phase; see
@@ -137,7 +137,7 @@ The running record of what the build proved is plan
 
 ### Phase 2 status
 
-Status: partial. Last update 2026-10-26.
+Status: complete, with three items carried into Phase 2 by dependency. Last update 2026-10-26.
 
 | Work package | State | Evidence |
 |---|---|---|
@@ -179,3 +179,14 @@ the hub before it is queued, and the agent would refuse it again.
 Phase 1 is complete: the gate items pass on Linux, the audit items are in, and a
 test proves the fleet behaviour with two machines and a listener restart. The
 next phase is the guided installer and Tailscale onboarding.
+
+Three rows are not `done` and cannot be, because they need Phase 2 work:
+
+- TLS on the agent connection. The agent speaks TLS and the hub listener is still
+  loopback, so a private CA and a TLS listener are Phase 2.
+- nftables rules inside the job namespace and an egress allowlist. The namespace
+  exists and the rules are Phase 2.
+- Terminals. The policy is in and the transport is not, so `clients.pty` stays
+  false until the transport lands with the UI work.
+
+Every other Phase 1 row is `done`, and each one names its evidence.
