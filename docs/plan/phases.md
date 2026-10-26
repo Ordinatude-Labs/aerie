@@ -180,7 +180,10 @@ Status: started. Last update 2026-10-26.
 | No silent path | done | an event the current state does not accept goes to `decisions.default` and records the configured reason; a guard that returns false leaves the state unchanged and names the guard |
 | `workflow check`, `create`, `advance`, `events` | done | `aerie-hub workflow`, audited with the workflow id, the transition number, and the event, never a fact value |
 | Task status written only by the hub, and a reconciler that reverts an out-of-band change | pending | plan §7.39 |
-| Evidence bundle with a manifest hash | pending | plan §7.39 |
+| Evidence bundle with a manifest hash | done | migration 0017, `crates/store/src/evidence.rs`; the hub computes the canonical hash, compares it with the declared manifest hash and with the hash the caller supplies, and compares `criteria_hash` with a signed set |
+| A quarantined bundle cannot be used | done | a quarantine stores a reason and no metric, and `facts` returns `None` for it, so a guard cannot read one number from a bundle that failed a check |
+| `evidence receive`, `show`, `list` | done | `aerie-hub evidence`, audited with the bundle id, the commit, and the status, never a metric value; a quarantine exits 0 because it is a recorded state |
+| Fetch the expected hash from the commit status instead of the prompt | pending | the CI integration; the v1 path takes the hash from the owner |
 | Unknown-failure lane without a silent path | pending | plan §7.40 |
 | Learning loop: retrospective to guardrail | pending | plan §7.41 |
 

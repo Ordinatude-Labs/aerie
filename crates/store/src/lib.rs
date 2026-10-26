@@ -26,6 +26,7 @@ pub mod capabilities;
 pub mod conversations;
 pub mod criteria;
 pub mod enrolment;
+pub mod evidence;
 pub mod fleet;
 pub mod jobs;
 pub mod kdf;

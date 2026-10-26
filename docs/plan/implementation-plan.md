@@ -3298,7 +3298,9 @@ Instrument checks measure the strength of the checks, not the coverage of the co
 
 - CI produces one JSON artifact per commit: `commit_sha`, `criteria_hash`, test totals, acceptance coverage, mutation score, scan results, path policy result, and the holdout run ID.
 - CI posts the bundle hash as a commit status. The hub downloads the bundle, verifies the manifest hash and the bundle hash, and only then uses the contents as facts.
-- A bundle that fails a hash check is quarantined and the task enters `unclassified`.
+- A bundle that fails a hash check is quarantined and the task enters `unclassified`. A quarantined bundle stores a reason and no metric, so no guard can read a single number from it.
+- The bundle carries its manifest hash and leaves that field out of the canonical form, so the form can equal the hash that names it. The declared hash, the computed hash, and the hash the caller supplies must all agree.
+- The v1 owner path takes the expected hash from the owner at the prompt. Fetching it from the commit status is the CI integration, and until that lands the manual path is the owner's, not a bot's: a bot cannot run the hub command.
 
 #### Claims versus evidence
 

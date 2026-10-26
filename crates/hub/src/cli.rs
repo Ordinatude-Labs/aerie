@@ -241,6 +241,12 @@ pub enum Command {
         #[command(subcommand)]
         action: WorkflowAction,
     },
+    /// Hash-verified evidence bundle commands.
+    Evidence {
+        /// The evidence action.
+        #[command(subcommand)]
+        action: EvidenceAction,
+    },
     /// Machine commands.
     Machine {
         /// The machine action.
@@ -748,6 +754,35 @@ pub enum WorkflowAction {
     },
 }
 
+/// Hash-verified evidence actions.
+#[derive(Debug, Subcommand)]
+pub enum EvidenceAction {
+    /// Verify one bundle, store it, and print its state.
+    Receive {
+        /// The bundle file, in JSON form.
+        #[arg(long)]
+        file: PathBuf,
+        /// The hash that CI posted as a commit status, in hex.
+        #[arg(long)]
+        manifest_hash: String,
+        /// Where the bundle came from, for example `ci`.
+        #[arg(long, default_value = "ci")]
+        source: String,
+    },
+    /// Show one bundle and, when it is verified, its metrics.
+    Show {
+        /// The evidence bundle identifier.
+        #[arg(long)]
+        id: String,
+    },
+    /// List the bundles of one commit, oldest first.
+    List {
+        /// The commit SHA.
+        #[arg(long)]
+        commit: String,
+    },
+}
+
 /// Storage actions.
 #[derive(Debug, Subcommand)]
 pub enum StoreAction {
@@ -902,6 +937,7 @@ impl Cli {
             Command::Task { action } => run_task(&data_dir, store.pool(), action).await,
             Command::Criteria { action } => run_criteria(&data_dir, store.pool(), action).await,
             Command::Workflow { action } => run_workflow(store.pool(), action).await,
+            Command::Evidence { action } => run_evidence(store.pool(), action).await,
             Command::Machine { action } => run_machine(store.pool(), action).await,
             Command::Pki { action } => run_pki(store.pool(), action).await,
             Command::Fleet { action } => run_fleet(&data_dir, store.pool(), action).await,
@@ -1942,6 +1978,101 @@ async fn run_workflow(pool: &sqlx::SqlitePool, action: WorkflowAction) -> Result
                     row.actor,
                     row.reason,
                     row.created_at
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Runs one evidence bundle command.
+///
+/// A bundle that fails a hash check is a recorded quarantine and not an
+/// error, so the command prints the state and exits with success. Every
+/// receive writes one audit row with the bundle identifier, the commit, and
+/// the state. A metric value never goes into the audit log.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Config`] when the bundle file cannot be read,
+/// [`AerieError::Invalid`] when the file is not a bundle,
+/// [`AerieError::NotFound`] when an identifier names no bundle, and
+/// [`AerieError::Storage`] when the store fails.
+async fn run_evidence(pool: &sqlx::SqlitePool, action: EvidenceAction) -> Result<()> {
+    match action {
+        EvidenceAction::Receive {
+            file,
+            manifest_hash,
+            source,
+        } => {
+            let text = std::fs::read_to_string(&file)
+                .map_err(|e| AerieError::Config(format!("read {}: {e}", file.display())))?;
+            let bundle = aerie_store::evidence::Bundle::from_json(&text)?;
+            let received =
+                aerie_store::evidence::receive(pool, &text, &manifest_hash, &source).await?;
+            let status = received.status().as_str();
+            append_audit(
+                pool,
+                None,
+                None,
+                "evidence.received",
+                &json!({
+                    "bundle_id": received.id(),
+                    "commit_sha": &bundle.commit_sha,
+                    "status": status,
+                }),
+            )
+            .await?;
+            println!("id\t{}", received.id());
+            println!("commit_sha\t{}", bundle.commit_sha);
+            println!("manifest_hash\t{manifest_hash}");
+            println!("status\t{status}");
+            if let Some(reason) = received.reason() {
+                println!("reason\t{reason}");
+            }
+            tracing::info!(
+                bundle_id = received.id(),
+                status,
+                "evidence bundle received"
+            );
+            Ok(())
+        }
+        EvidenceAction::Show { id } => {
+            let record = aerie_store::evidence::get(pool, &id)
+                .await?
+                .ok_or_else(|| AerieError::NotFound(format!("evidence bundle {id}")))?;
+            println!("id\t{}", record.id);
+            println!("commit_sha\t{}", record.commit_sha);
+            println!("criteria_hash\t{}", record.criteria_hash);
+            println!("manifest_hash\t{}", record.manifest_hash);
+            println!("bundle_hash\t{}", record.bundle_hash);
+            println!("status\t{}", record.status.as_str());
+            println!("source\t{}", record.source);
+            println!("received_at\t{}", record.received_at);
+            if let Some(reason) = &record.reason {
+                println!("reason\t{reason}");
+            }
+            if let Some(facts) = aerie_store::evidence::facts(pool, &record.id).await? {
+                println!("metric\ttest_total\t{}", facts.test_total);
+                println!("metric\ttest_failed\t{}", facts.test_failed);
+                println!("metric\tmutation_score\t{}", facts.mutation_score);
+                println!("metric\tacceptance_covered\t{}", facts.acceptance_covered);
+                println!("metric\tacceptance_total\t{}", facts.acceptance_total);
+                println!("metric\tscan_result\t{}", facts.scan_result);
+                println!("metric\tpath_policy_result\t{}", facts.path_policy_result);
+                println!("metric\tholdout_run\t{}", facts.holdout_run);
+            }
+            Ok(())
+        }
+        EvidenceAction::List { commit } => {
+            for record in aerie_store::evidence::list(pool, &commit).await? {
+                println!(
+                    "{}\t{}\t{}\t{}\t{}",
+                    record.id,
+                    record.commit_sha,
+                    record.status.as_str(),
+                    record.reason.as_deref().unwrap_or("-"),
+                    record.received_at
                 );
             }
             Ok(())
@@ -3710,6 +3841,50 @@ mod tests {
                 assert_eq!(actor, "check_author");
                 assert!(checks_signed_by_author);
             }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_evidence_commands_parse() {
+        let cli = Cli::try_parse_from([
+            "aerie-hub",
+            "evidence",
+            "receive",
+            "--file",
+            "/data/bundle.json",
+            "--manifest-hash",
+            "abc123",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Evidence {
+                action:
+                    EvidenceAction::Receive {
+                        file,
+                        manifest_hash,
+                        source,
+                    },
+            } => {
+                assert_eq!(file, PathBuf::from("/data/bundle.json"));
+                assert_eq!(manifest_hash, "abc123");
+                assert_eq!(source, "ci");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "aerie-hub",
+            "evidence",
+            "list",
+            "--commit",
+            "0123456789abcdef0123456789abcdef01234567",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Evidence {
+                action: EvidenceAction::List { commit },
+            } => assert_eq!(commit, "0123456789abcdef0123456789abcdef01234567"),
             other => panic!("unexpected command: {other:?}"),
         }
     }
