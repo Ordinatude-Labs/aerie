@@ -27,6 +27,7 @@ mod landlock_sandbox;
 mod nft;
 mod runner;
 mod sandbox;
+mod seccomp;
 mod switch;
 mod transport;
 
@@ -96,12 +97,13 @@ enum Command {
     /// connect failed, which is what isolation looks like.
     #[command(hide = true)]
     EgressProbe,
-    /// Internal: apply a Landlock ruleset and then run the job.
+    /// Internal: apply the sandbox controls and then run the job.
     ///
     /// The runner places this subcommand inside the namespace and `setpriv`
-    /// chain. The ruleset applies in this process, and the job replaces it, so
-    /// the restriction cannot be dropped. Exit code 126 means the ruleset was
-    /// not applied and the job did not run.
+    /// chain. The ruleset and the seccomp filter apply in this process, and the
+    /// job replaces it, so the restriction cannot be dropped. Exit code 126
+    /// means the ruleset was not applied. Exit code 125 means the filter was
+    /// not installed. The job did not run in either case.
     #[command(hide = true)]
     SandboxExec {
         /// A path that the job may read and execute.
@@ -110,8 +112,15 @@ enum Command {
         /// A path that the job may read and write.
         #[arg(long, value_name = "PATH")]
         write: Vec<std::path::PathBuf>,
+        /// Install the seccomp filter after the ruleset.
+        #[arg(long)]
+        seccomp: bool,
+        /// Install a filter with no rule and exit, to prove that this kernel
+        /// accepts one.
+        #[arg(long)]
+        probe: bool,
         /// The command and its arguments.
-        #[arg(required = true, trailing_var_arg = true)]
+        #[arg(trailing_var_arg = true, required_unless_present = "probe")]
         argv: Vec<String>,
     },
     /// Run one job locally and record it in the store.
@@ -157,14 +166,37 @@ fn main() -> ExitCode {
         } => enrol(cli.config.as_deref(), &hub, token, token_stdin),
         Command::Connect => connect(cli.config.as_deref()),
         Command::EgressProbe => egress_probe(),
-        Command::SandboxExec { read, write, argv } => {
-            match landlock_sandbox::run(&read, &write, &argv) {
+        Command::SandboxExec {
+            read,
+            write,
+            seccomp,
+            probe,
+            argv,
+        } => {
+            if probe {
+                // The probe runs in a child that exits, so the agent keeps its
+                // own system calls.
+                return match crate::seccomp::probe() {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(error) => {
+                        eprintln!("aerie-agent sandbox-exec: {error}");
+                        ExitCode::from(crate::seccomp::EXIT_FILTER_FAILED)
+                    }
+                };
+            }
+            match landlock_sandbox::run(&read, &write, seccomp, &argv) {
                 Ok(()) => Ok(()),
                 Err(landlock_sandbox::SandboxError::Ruleset(message)) => {
                     // Keep the failure closed: the job did not run, and the runner
                     // can tell this exit code from a job failure.
                     eprintln!("aerie-agent sandbox-exec: {message}");
                     return ExitCode::from(landlock_sandbox::EXIT_RULESET_FAILED);
+                }
+                Err(landlock_sandbox::SandboxError::Seccomp(message)) => {
+                    // The caller asked for the filter, so a filter that does not
+                    // install stops the job instead of running it without one.
+                    eprintln!("aerie-agent sandbox-exec: {message}");
+                    return ExitCode::from(crate::seccomp::EXIT_FILTER_FAILED);
                 }
                 Err(error) => Err(AerieError::Internal(error.to_string())),
             }

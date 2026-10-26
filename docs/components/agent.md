@@ -82,9 +82,18 @@ where a job may write, and system libraries and `/dev` are allowed so an ordinar
 command can start. Everything else is denied. Exit code 126 means the ruleset was
 not applied and the job did not run.
 
-Seccomp is not in this build. `enforcement()` reports `Full` when Landlock is
-available and `setpriv` exists, and `Partial` with the reason when either is
-missing, so the doctor never claims a control this build cannot show.
+Seccomp is a deny list, not an allow list, because a deny list cannot stop a job
+from starting and a wrong allow list breaks every job in a way that is hard to
+diagnose. It returns `EPERM` for `ptrace`, the process memory calls, mount and
+namespace changes, `bpf`, `perf_event_open`, `userfaultfd`, the keyring calls,
+module loading, kexec, reboot, swap, `acct`, `quotactl`, and `syslog`. `clone3`
+returns `ENOSYS` rather than `EPERM`, because glibc uses it for threads and only
+falls back to `clone` on that error.
+
+Exit 125 means the seccomp filter did not install, distinct from 126 for Landlock,
+and the job does not run in either case. `enforcement()` reports `Full` only when
+Landlock, `setpriv`, and seccomp are all available, and `Partial` with the reason
+when one is missing, so the doctor never claims a control this build cannot show.
 
 ## Job audit
 

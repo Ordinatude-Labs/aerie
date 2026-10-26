@@ -7,6 +7,10 @@
 //! again as `sandbox-exec`, applies the ruleset, and then replaces itself with
 //! the job through `exec`.
 //!
+//! When the caller asks for it, `sandbox-exec` also installs the seccomp filter
+//! from [`crate::seccomp`] after the ruleset and before the `exec`, so one
+//! process holds both controls.
+//!
 //! The module holds no `unsafe` code. The `landlock` crate wraps the system
 //! calls, and `CommandExt::exec` is a safe function.
 //!
@@ -72,6 +76,8 @@ const RUNTIME_WRITE: &[&str] = &["/dev"];
 pub enum SandboxError {
     /// The ruleset could not be built or applied. The job did not run.
     Ruleset(String),
+    /// The seccomp filter could not be installed. The job did not run.
+    Seccomp(String),
     /// The ruleset is applied, but the job could not be started.
     Exec(std::io::Error),
 }
@@ -82,6 +88,7 @@ impl fmt::Display for SandboxError {
             Self::Ruleset(message) => {
                 write!(formatter, "cannot apply the Landlock ruleset: {message}")
             }
+            Self::Seccomp(message) => write!(formatter, "{message}"),
             Self::Exec(error) => write!(formatter, "cannot start the job: {error}"),
         }
     }
@@ -90,7 +97,7 @@ impl fmt::Display for SandboxError {
 impl std::error::Error for SandboxError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Ruleset(_) => None,
+            Self::Ruleset(_) | Self::Seccomp(_) => None,
             Self::Exec(error) => Some(error),
         }
     }
@@ -117,7 +124,8 @@ pub fn available() -> bool {
     false
 }
 
-/// Applies the ruleset and then replaces this process with the job.
+/// Applies the ruleset, then the seccomp filter when it is requested, and then
+/// replaces this process with the job.
 ///
 /// The function returns only when the job does not start.
 ///
@@ -125,10 +133,17 @@ pub fn available() -> bool {
 ///
 /// Returns [`SandboxError::Ruleset`] when the kernel cannot apply the ruleset,
 /// when a requested path does not exist, or when the kernel does not enforce
-/// the ruleset. The caller must not run the job in that case. Returns
-/// [`SandboxError::Exec`] when the ruleset is applied but the job cannot start.
+/// the ruleset. Returns [`SandboxError::Seccomp`] when `seccomp` is true and
+/// the filter does not install. The caller must not run the job in either case.
+/// Returns [`SandboxError::Exec`] when the controls are applied but the job
+/// cannot start.
 #[cfg(target_os = "linux")]
-pub fn run(read: &[PathBuf], write: &[PathBuf], argv: &[String]) -> Result<(), SandboxError> {
+pub fn run(
+    read: &[PathBuf],
+    write: &[PathBuf],
+    seccomp: bool,
+    argv: &[String],
+) -> Result<(), SandboxError> {
     let Some((program, args)) = argv.split_first() else {
         return Err(SandboxError::Exec(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -136,6 +151,9 @@ pub fn run(read: &[PathBuf], write: &[PathBuf], argv: &[String]) -> Result<(), S
         )));
     };
     apply(read, write)?;
+    if seccomp {
+        crate::seccomp::apply().map_err(|error| SandboxError::Seccomp(error.to_string()))?;
+    }
     use std::os::unix::process::CommandExt as _;
     Err(SandboxError::Exec(
         std::process::Command::new(program).args(args).exec(),
@@ -144,7 +162,12 @@ pub fn run(read: &[PathBuf], write: &[PathBuf], argv: &[String]) -> Result<(), S
 
 /// Returns the error that a platform without Landlock reports.
 #[cfg(not(target_os = "linux"))]
-pub fn run(_read: &[PathBuf], _write: &[PathBuf], _argv: &[String]) -> Result<(), SandboxError> {
+pub fn run(
+    _read: &[PathBuf],
+    _write: &[PathBuf],
+    _seccomp: bool,
+    _argv: &[String],
+) -> Result<(), SandboxError> {
     Err(SandboxError::Ruleset(
         "Landlock is a Linux feature, so this platform cannot apply a ruleset".to_owned(),
     ))
@@ -245,6 +268,8 @@ mod tests {
     struct Spec {
         read: Vec<PathBuf>,
         write: Vec<PathBuf>,
+        #[serde(default)]
+        seccomp: bool,
         argv: Vec<String>,
     }
 
@@ -274,7 +299,7 @@ mod tests {
             return;
         };
         let spec: Spec = serde_json::from_str(&text).unwrap();
-        match run(&spec.read, &spec.write, &spec.argv) {
+        match run(&spec.read, &spec.write, spec.seccomp, &spec.argv) {
             Ok(()) => {}
             Err(SandboxError::Ruleset(message)) => {
                 eprintln!("{message}");
@@ -312,6 +337,7 @@ mod tests {
         let spec = Spec {
             read: vec![dir.path().to_path_buf()],
             write: vec![dir.path().to_path_buf()],
+            seccomp: false,
             argv: vec!["cat".to_owned(), file.to_string_lossy().into_owned()],
         };
         let output = sandboxed(&spec);
@@ -349,6 +375,7 @@ mod tests {
         let spec = Spec {
             read: vec![dir.path().to_path_buf()],
             write: vec![dir.path().to_path_buf()],
+            seccomp: false,
             argv: vec!["cat".to_owned(), target.to_owned()],
         };
         let output = sandboxed(&spec);
@@ -371,6 +398,7 @@ mod tests {
         let spec = Spec {
             read: vec![PathBuf::from("/nonexistent-aerie-sandbox-path")],
             write: Vec::new(),
+            seccomp: false,
             argv: vec!["true".to_owned()],
         };
         let output = sandboxed(&spec);

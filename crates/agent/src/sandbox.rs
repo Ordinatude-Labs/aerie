@@ -44,13 +44,25 @@ pub fn available() -> bool {
     crate::landlock_sandbox::available()
 }
 
+/// Returns true when this kernel accepts a seccomp filter.
+///
+/// The probe installs a filter with no rule in a short-lived child, so the
+/// agent process keeps its own system calls. The answer is cached, because the
+/// kernel of a running machine does not change its seccomp support.
+#[must_use]
+pub fn seccomp_available() -> bool {
+    crate::seccomp::available()
+}
+
 /// Wraps an argument vector in the Landlock wrapper.
 ///
 /// The wrapper runs this binary again as `sandbox-exec`, which applies the
 /// ruleset and then replaces itself with the vector. The read paths allow read
-/// and execute. The write paths allow read and write. The caller must place the
-/// wrapper inside the namespace and `setpriv` chain, so the job gets the network
-/// isolation and `no_new_privs` as well.
+/// and execute. The write paths allow read and write. When this kernel accepts
+/// a seccomp filter, the wrapper also asks `sandbox-exec` to install it, so the
+/// job keeps the system calls that it needs and no more. The caller must place
+/// the wrapper inside the namespace and `setpriv` chain, so the job gets the
+/// network isolation and `no_new_privs` as well.
 ///
 /// # Errors
 ///
@@ -62,7 +74,7 @@ pub fn landlock_launch(read: &[String], write: &[String], argv: &[String]) -> Re
             "the sandbox needs the agent binary path and the system refused it: {e}"
         ))
     })?;
-    let mut wrapped: Vec<String> = Vec::with_capacity(argv.len() + read.len() + write.len() + 5);
+    let mut wrapped: Vec<String> = Vec::with_capacity(argv.len() + read.len() + write.len() + 6);
     wrapped.push(exe.to_string_lossy().into_owned());
     wrapped.push("sandbox-exec".to_owned());
     for path in read {
@@ -72,6 +84,9 @@ pub fn landlock_launch(read: &[String], write: &[String], argv: &[String]) -> Re
     for path in write {
         wrapped.push("--write".to_owned());
         wrapped.push(path.clone());
+    }
+    if seccomp_available() {
+        wrapped.push("--seccomp".to_owned());
     }
     wrapped.push("--".to_owned());
     wrapped.extend_from_slice(argv);
@@ -84,7 +99,7 @@ pub fn landlock_launch(read: &[String], write: &[String], argv: &[String]) -> Re
 /// A release build runs `current_exe`, which is the agent. A unit test runs the
 /// test harness, which has no subcommand, so the test build finds or builds the
 /// real binary beside the harness.
-fn agent_binary() -> std::io::Result<std::path::PathBuf> {
+pub(crate) fn agent_binary() -> std::io::Result<std::path::PathBuf> {
     #[cfg(test)]
     {
         if let Some(path) = tests::agent_binary() {
@@ -217,10 +232,11 @@ pub enum Enforcement {
 
 /// Returns what this build enforces for a job.
 ///
-/// On a Linux host with both `setpriv` and Landlock the kernel gets
-/// `no_new_privs` for the whole job tree and a ruleset that denies every path
-/// outside the allowed roots, so every rule in [`Rules`] that this build
-/// implements is enforced. Without either control the reason names what is
+/// On a Linux host with `setpriv`, Landlock, and seccomp the kernel gets
+/// `no_new_privs` for the whole job tree, a ruleset that denies every path
+/// outside the allowed roots, and a filter that denies the system calls that a
+/// job never needs. Every rule in [`Rules`] that this build implements is then
+/// enforced. Without one of the three controls the reason names what is
 /// missing. Another platform has no part of this control.
 #[must_use]
 pub fn enforcement() -> Enforcement {
@@ -228,16 +244,29 @@ pub fn enforcement() -> Enforcement {
     {
         let setpriv = setpriv_available();
         let landlock = available();
-        match (setpriv, landlock) {
-            (true, true) => Enforcement::Full,
-            (false, true) => Enforcement::Partial(
-                "rlimits and Landlock only; setpriv is not installed, so no_new_privs is absent",
+        let seccomp = seccomp_available();
+        match (setpriv, landlock, seccomp) {
+            (true, true, true) => Enforcement::Full,
+            (false, true, true) => Enforcement::Partial(
+                "rlimits, Landlock, and the syscall filter only; setpriv is not installed, so no_new_privs is absent",
             ),
-            (true, false) => Enforcement::Partial(
-                "rlimits and no_new_privs only; the kernel does not support Landlock, so a job can write outside its roots",
+            (true, false, true) => Enforcement::Partial(
+                "rlimits, no_new_privs, setpriv, and the syscall filter only; the kernel does not support Landlock, so a job can write outside its roots",
             ),
-            (false, false) => Enforcement::Partial(
-                "rlimits only; setpriv is not installed and the kernel does not support Landlock",
+            (true, true, false) => Enforcement::Partial(
+                "rlimits, no_new_privs, setpriv, and Landlock only; the kernel does not support a seccomp filter, so a job keeps the system calls that it does not need",
+            ),
+            (false, false, true) => Enforcement::Partial(
+                "rlimits and the syscall filter only; setpriv is not installed and the kernel does not support Landlock",
+            ),
+            (false, true, false) => Enforcement::Partial(
+                "rlimits and Landlock only; setpriv is not installed and the kernel does not support a seccomp filter",
+            ),
+            (true, false, false) => Enforcement::Partial(
+                "rlimits, no_new_privs, and setpriv only; the kernel does not support Landlock or a seccomp filter",
+            ),
+            (false, false, false) => Enforcement::Partial(
+                "rlimits only; setpriv is not installed, the kernel does not support Landlock, and the kernel does not support a seccomp filter",
             ),
         }
     }
@@ -255,15 +284,15 @@ mod tests {
     use super::*;
 
     /// The agent binary that the runner tests re-exec.
-    static AGENT_BINARY: OnceLock<Option<PathBuf>> = OnceLock::new();
+    static AGENT: OnceLock<Option<PathBuf>> = OnceLock::new();
 
     /// Returns the real agent binary, and builds it when `cargo test` did not.
     ///
-    /// `cargo test` builds the test harness only, so the runner tests need the
-    /// plain binary to exercise `sandbox-exec`. The answer is cached, so the
-    /// build runs once per test process.
+    /// `cargo test` builds the test harness and not always the plain binary, so
+    /// the runner tests ask for the binary and build it when it is absent or
+    /// stale. The answer is cached, so the build runs once per test process.
     pub(super) fn agent_binary() -> Option<PathBuf> {
-        AGENT_BINARY
+        AGENT
             .get_or_init(|| {
                 let exe = std::env::current_exe().ok()?;
                 let binary = exe.parent()?.parent()?.join(if cfg!(windows) {
@@ -271,9 +300,8 @@ mod tests {
                 } else {
                     "aerie-agent"
                 });
-                if binary.is_file() {
-                    return Some(binary);
-                }
+                // A build that fails leaves the old binary in place, so the
+                // tests report the failure of the command and not of the build.
                 let status = Command::new(env!("CARGO"))
                     .args(["build", "-p", "aerie-agent", "--bin", "aerie-agent"])
                     .status()

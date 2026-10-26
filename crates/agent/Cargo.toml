@@ -45,6 +45,12 @@ tempfile = "3"
 [target.'cfg(target_os = "linux")'.dependencies]
 # Landlock is a Linux security module, so the crate is a Linux-only dependency.
 landlock = "0.4"
+# The filter is a seccomp BPF program. The crate compiles and installs it
+# through a safe API, so this crate needs no `unsafe` code for the filter.
+seccompiler = "0.5"
+# The deny list names each system call with the `libc` constant for this
+# architecture, so the filter needs no hard-coded system call number.
+libc = "0.2"
 
 [target.'cfg(unix)'.dependencies]
 # The terminal opens a pty pair and sets its window size. Both need the `pty`
