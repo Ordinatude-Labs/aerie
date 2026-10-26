@@ -98,7 +98,7 @@ This folder is the design source of record. A code change that alters behaviour 
 |---|---|
 | [install.md](operations/install.md) | Guided hub and agent setup. |
 | [tailscale.md](operations/tailscale.md) | Tailscale setup and verification. |
-| [direct-lan.md](operations/direct-lan.md) | Direct LAN mode with mutual TLS. |
+| [direct-lan.md](operations/direct-lan.md) | Direct LAN mode with mutual TLS, and why it is not built yet. |
 | [doctor.md](operations/doctor.md) | Pre-flight and post-change checks. |
 | [backup-and-restore.md](operations/backup-and-restore.md) | A consistent, verified copy of the database, and how to restore it. |
 | [upgrade-and-rollback.md](operations/upgrade-and-rollback.md) | Upgrade and rollback. |
