@@ -229,6 +229,12 @@ pub enum Command {
         #[command(subcommand)]
         action: TaskAction,
     },
+    /// Owner-signed acceptance criteria commands.
+    Criteria {
+        /// The criteria action.
+        #[command(subcommand)]
+        action: CriteriaAction,
+    },
     /// Machine commands.
     Machine {
         /// The machine action.
@@ -628,6 +634,49 @@ pub enum TaskAction {
     },
 }
 
+/// Acceptance criteria actions.
+#[derive(Debug, Subcommand)]
+pub enum CriteriaAction {
+    /// Add one criterion to a project and print its identifier.
+    Add {
+        /// The criterion identifier, for example `AC-LOBBY-007`.
+        id: String,
+        /// The project that owns the criterion.
+        #[arg(long)]
+        project: String,
+        /// The short, testable statement.
+        #[arg(long)]
+        text: String,
+        /// The case that must pass.
+        #[arg(long)]
+        positive_case: String,
+        /// The case that must fail.
+        #[arg(long)]
+        negative_case: String,
+    },
+    /// List the criteria of a project, in identifier order.
+    List {
+        /// The project that owns the criteria.
+        #[arg(long)]
+        project: String,
+        /// Print one JSON object per criterion, for a script.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Sign the current criteria set of a project and print its hash.
+    Sign {
+        /// The project that owns the criteria.
+        #[arg(long)]
+        project: String,
+    },
+    /// Show the signed criteria set of a project.
+    Show {
+        /// The project that owns the criteria.
+        #[arg(long)]
+        project: String,
+    },
+}
+
 /// Storage actions.
 #[derive(Debug, Subcommand)]
 pub enum StoreAction {
@@ -780,6 +829,7 @@ impl Cli {
             }
             Command::Approvals { machine } => list_approvals(store.pool(), machine).await,
             Command::Task { action } => run_task(&data_dir, store.pool(), action).await,
+            Command::Criteria { action } => run_criteria(&data_dir, store.pool(), action).await,
             Command::Machine { action } => run_machine(store.pool(), action).await,
             Command::Pki { action } => run_pki(store.pool(), action).await,
             Command::Fleet { action } => run_fleet(&data_dir, store.pool(), action).await,
@@ -1611,6 +1661,110 @@ async fn run_task(data_dir: &Path, pool: &sqlx::SqlitePool, action: TaskAction) 
                     "the listener sent an unexpected answer: {other:?}"
                 ))),
             }
+        }
+    }
+}
+
+async fn run_criteria(
+    data_dir: &Path,
+    pool: &sqlx::SqlitePool,
+    action: CriteriaAction,
+) -> Result<()> {
+    match action {
+        CriteriaAction::Add {
+            id,
+            project,
+            text,
+            positive_case,
+            negative_case,
+        } => {
+            aerie_store::criteria::add_criterion(
+                pool,
+                &project,
+                &id,
+                &text,
+                &positive_case,
+                &negative_case,
+            )
+            .await?;
+            let owner = current_owner(pool).await?;
+            append_audit(
+                pool,
+                Some(&owner.user_id.to_string()),
+                None,
+                "criteria.added",
+                &json!({"project": &project, "criterion_id": &id}),
+            )
+            .await?;
+            println!("{id}");
+            tracing::info!(project = %project, criterion = %id, "criterion added");
+            Ok(())
+        }
+        CriteriaAction::List {
+            project,
+            json: json_rows,
+        } => {
+            let criteria = aerie_store::criteria::list_criteria(pool, &project).await?;
+            for criterion in criteria {
+                if json_rows {
+                    println!(
+                        "{}",
+                        json!({
+                            "id": criterion.id,
+                            "project": criterion.project,
+                            "text": criterion.text,
+                            "positive_case": criterion.positive_case,
+                            "negative_case": criterion.negative_case,
+                            "created_at": criterion.created_at,
+                        })
+                    );
+                } else {
+                    println!(
+                        "{}\t{}\t{}\t{}",
+                        criterion.id,
+                        criterion.text,
+                        criterion.positive_case,
+                        criterion.negative_case
+                    );
+                }
+            }
+            Ok(())
+        }
+        CriteriaAction::Sign { project } => {
+            let master = open_master_key(data_dir)?;
+            let hash = aerie_store::criteria::sign_criteria(pool, &master, &project).await?;
+            let owner = current_owner(pool).await?;
+            append_audit(
+                pool,
+                Some(&owner.user_id.to_string()),
+                None,
+                "criteria.signed",
+                &json!({"project": &project, "criteria_hash": &hash}),
+            )
+            .await?;
+            println!("{hash}");
+            tracing::info!(project = %project, criteria_hash = %hash, "criteria signed");
+            Ok(())
+        }
+        CriteriaAction::Show { project } => {
+            let master = open_master_key(data_dir)?;
+            let set = aerie_store::criteria::verify_criteria(pool, &master, &project)
+                .await?
+                .ok_or_else(|| {
+                    AerieError::NotFound(format!("a signed criteria set for project {project}"))
+                })?;
+            let current = aerie_store::criteria::criteria_hash(pool, &project).await?;
+            println!("criteria_hash\t{}", set.criteria_hash);
+            println!("signer\t{}", set.signer);
+            println!("signed_at\t{}", set.signed_at);
+            if current != set.criteria_hash {
+                eprintln!(
+                    "criteria_stale: the current criteria hash is {current}, and the signed \
+                     hash is {}; the owner must reconcile the set and sign it again",
+                    set.criteria_hash
+                );
+            }
+            Ok(())
         }
     }
 }
@@ -3266,6 +3420,43 @@ mod tests {
 
         assert!(write_private(&path, b"second").is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"first");
+    }
+
+    #[test]
+    fn the_criteria_commands_parse() {
+        let cli = Cli::try_parse_from([
+            "aerie-hub",
+            "criteria",
+            "add",
+            "--project",
+            "lobby",
+            "AC-LOBBY-007",
+            "--text",
+            "The lobby door opens after a valid badge.",
+            "--positive-case",
+            "A valid badge opens the door.",
+            "--negative-case",
+            "No badge keeps the door closed.",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Criteria {
+                action:
+                    CriteriaAction::Add {
+                        id,
+                        project,
+                        positive_case,
+                        negative_case,
+                        ..
+                    },
+            } => {
+                assert_eq!(id, "AC-LOBBY-007");
+                assert_eq!(project, "lobby");
+                assert!(!positive_case.is_empty());
+                assert!(!negative_case.is_empty());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 
     #[test]

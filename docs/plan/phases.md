@@ -171,7 +171,12 @@ Status: started. Last update 2026-10-26.
 | The harness runs the same code as the hub | done | `crates/protocol/src/proposal.rs` holds `Proposal`, `parse`, and `gate`; the hub re-exports them and the harness imports them |
 | A suite that can fail | done | `crates/eval/tests/run.rs` asserts a wrong expectation prints `FAIL` and does not panic; the shipped set holds two allowed, two refused, and one malformed reply |
 | The harness is part of the gate | done | `scripts/check.sh` runs `aerie-eval --cases crates/eval/cases/basic.json` |
-| Quality gate: criteria, signed state machine, evidence bundle | pending | plan §7.39 |
+| Owner-signed acceptance criteria | done | migration 0015, `crates/store/src/criteria.rs`; a criterion states the positive case and the negative case, `criteria_hash` is a canonical SHA-256 over the id-ordered set, `sign_criteria` signs it with a key derived under its own label, and `verify_criteria` fails closed on a bad signature |
+| A stale criterion set is visible | done | `aerie-hub criteria show` prints the signed hash and the current hash and reports `criteria_stale` on standard error when they differ; an edit to any statement, case, or the id set changes the hash |
+| Gap proposals from a bot | pending | plan §7.39 |
+| State machines as data, with guards over collected facts | pending | plan §7.39 |
+| Task status written only by the hub | pending | plan §7.39 |
+| Evidence bundle with a manifest hash | pending | plan §7.39 |
 | Unknown-failure lane without a silent path | pending | plan §7.40 |
 | Learning loop: retrospective to guardrail | pending | plan §7.41 |
 

@@ -24,6 +24,7 @@ pub mod bootstrap;
 pub mod bundles;
 pub mod capabilities;
 pub mod conversations;
+pub mod criteria;
 pub mod enrolment;
 pub mod fleet;
 pub mod jobs;
