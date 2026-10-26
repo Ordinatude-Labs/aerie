@@ -1,8 +1,8 @@
 //! The terminal transport.
 //!
-//! A terminal is one pseudo-terminal that runs one program. The program is the
-//! command of the request, and the hub sends the keystrokes on the same
-//! authenticated session as the jobs.
+//! A terminal is one pseudo-terminal that runs one program with its arguments.
+//! The argument vector is the command of the request, and the hub sends the
+//! keystrokes on the same authenticated session as the jobs.
 //!
 //! The gate is the same gate as a job:
 //!
@@ -67,8 +67,9 @@ pub type PtySink = tokio::sync::mpsc::UnboundedSender<String>;
 pub struct PtySpec {
     /// The terminal identifier.
     pub terminal_id: String,
-    /// The program to run, as an absolute path.
-    pub shell: String,
+    /// The program and its arguments. The first element is the program, as an
+    /// absolute path.
+    pub argv: Vec<String>,
     /// The working directory.
     pub cwd: String,
     /// Columns.
@@ -222,7 +223,12 @@ pub async fn gate(
                 .to_owned(),
         ));
     }
-    let command = Path::new(&spec.shell);
+    let Some(program) = spec.argv.first() else {
+        return Err(AerieError::Invalid(
+            "the terminal command is empty".to_owned(),
+        ));
+    };
+    let command = Path::new(program);
     if !command.is_absolute() {
         return Err(AerieError::Invalid(
             "the terminal command must be an absolute path".to_owned(),
@@ -230,17 +236,16 @@ pub async fn gate(
     }
     if !command.exists() {
         return Err(AerieError::Invalid(format!(
-            "the terminal command {} does not exist",
-            spec.shell
+            "the terminal command {program} does not exist"
         )));
     }
     crate::guard::check_cwd(&spec.cwd, &config.allowed_roots)?;
-    let argv = [spec.shell.clone()];
+    let argv = &spec.argv;
     // The job runner refuses an action that needs an approval before the
     // caller can supply one. A terminal supplies one here, so the terminal
     // reads the class and the policy decision directly.
     let engine = aerie_policy::PolicyEngine::new(bundle, capabilities);
-    let risk = match engine.classify(&argv)? {
+    let risk = match engine.classify(argv)? {
         aerie_policy::Classified::HardDeny(reason) => {
             return Err(AerieError::PolicyDenied(format!(
                 "the terminal command is refused: {reason}"
@@ -249,7 +254,7 @@ pub async fn gate(
         aerie_policy::Classified::Class(risk) => risk,
     };
     let decision = engine.decide(&aerie_policy::Request {
-        argv: &argv,
+        argv,
         capability: aerie_policy::exec_capability(risk),
     })?;
     if decision.is_denied() {
@@ -277,7 +282,7 @@ pub async fn gate(
             approval_id: None,
         });
     }
-    let action_hash = aerie_policy::grant::action_hash(&argv);
+    let action_hash = aerie_policy::grant::action_hash(argv);
     match aerie_store::approvals::find_unconsumed(store.pool(), machine_id, &action_hash).await? {
         Some(approval_id) => Ok(GateAllowance {
             risk,
@@ -287,7 +292,7 @@ pub async fn gate(
             "the terminal command is {}, and it needs a per-action approval for this exact \
              command; run `aerie-hub approve --machine {machine_id} -- {}` first",
             risk.label(),
-            spec.shell
+            spec.argv.join(" ")
         ))),
     }
 }
@@ -336,7 +341,7 @@ pub async fn open(
         let error = AerieError::PolicyDenied(format!(
             "the approval was already used or has expired; issue a new one with `aerie-hub \
              approve --machine {machine_id} -- {}`",
-            spec.shell
+            spec.argv.join(" ")
         ));
         audit_refused(store, machine_id, &spec.terminal_id, &error).await;
         return Err(error);
@@ -349,7 +354,7 @@ pub async fn open(
         "pty.open",
         &json!({
             "terminal_id": spec.terminal_id,
-            "argv_len": 1,
+            "argv_len": spec.argv.len(),
             "cwd": spec.cwd,
             "risk_class": risk.as_str(),
             "approval_id": approval_id,
@@ -615,7 +620,8 @@ const fn size(cols: u16, rows: u16) -> Winsize {
 /// sits inside the namespace, because it must run in the namespace that the
 /// terminal gets. `setpriv` sits outside, so `no_new_privs` covers the tree.
 fn launch_vector(config: &AgentConfig, spec: &PtySpec) -> Result<Vec<String>> {
-    let mut argv = vec!["setsid".to_owned(), "--ctty".to_owned(), spec.shell.clone()];
+    let mut argv = vec!["setsid".to_owned(), "--ctty".to_owned()];
+    argv.extend(spec.argv.iter().cloned());
     argv = crate::egress::wrap_policy(
         config.egress,
         aerie_policy::NetworkPolicy::None,
@@ -849,10 +855,21 @@ mod tests {
         (store, dir, config, machine)
     }
 
-    fn spec(dir: &std::path::Path, shell: &str, read_only: bool) -> PtySpec {
+    fn spec(dir: &std::path::Path, program: &str, read_only: bool) -> PtySpec {
         PtySpec {
             terminal_id: "t1".to_owned(),
-            shell: shell.to_owned(),
+            argv: vec![program.to_owned()],
+            cwd: dir.to_string_lossy().into_owned(),
+            cols: 80,
+            rows: 24,
+            read_only,
+        }
+    }
+
+    fn spec_argv(dir: &std::path::Path, argv: &[&str], read_only: bool) -> PtySpec {
+        PtySpec {
+            terminal_id: "t1".to_owned(),
+            argv: argv.iter().map(|part| (*part).to_owned()).collect(),
             cwd: dir.to_string_lossy().into_owned(),
             cols: 80,
             rows: 24,
@@ -871,10 +888,11 @@ mod tests {
             .collect()
     }
 
-    /// Issues one signed approval for an exact command on the machine.
-    async fn grant(store: &aerie_store::Store, machine: &str, shell: &str) -> String {
+    /// Issues one signed approval for an exact command line on the machine.
+    async fn grant(store: &aerie_store::Store, machine: &str, argv: &[&str]) -> String {
         let owner = aerie_store::current_owner(store.pool()).await.unwrap();
-        let hash = aerie_policy::grant::action_hash(&[shell.to_owned()]);
+        let argv: Vec<String> = argv.iter().map(|part| (*part).to_owned()).collect();
+        let hash = aerie_policy::grant::action_hash(&argv);
         aerie_store::approvals::issue(
             store.pool(),
             machine,
@@ -957,7 +975,7 @@ mod tests {
     #[tokio::test]
     async fn an_r2_terminal_with_an_approval_is_allowed() {
         let (store, dir, config, machine) = fixture().await;
-        let approval = grant(&store, &machine, "/bin/sh").await;
+        let approval = grant(&store, &machine, &["/bin/sh"]).await;
         let allowance = gate(
             &config,
             &bundle(),
@@ -990,6 +1008,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_welcome_capability_lets_an_approved_r2_terminal_open() {
+        let (store, dir, config, machine) = fixture().await;
+        let _approval = grant(&store, &machine, &["/bin/sh"]).await;
+        let with = crate::transport::capabilities_from_welcome(&[
+            "proc.exec.read".to_owned(),
+            "proc.exec.write".to_owned(),
+        ]);
+        let allowance = gate(
+            &config,
+            &bundle(),
+            &with,
+            &store,
+            &machine,
+            &spec(dir.path(), "/bin/sh", true),
+        )
+        .await
+        .unwrap();
+        assert_eq!(allowance.risk(), RiskClass::R2);
+        assert!(allowance.approval_id().is_some());
+
+        let without = crate::transport::capabilities_from_welcome(&["proc.exec.read".to_owned()]);
+        let error = gate(
+            &config,
+            &bundle(),
+            &without,
+            &store,
+            &machine,
+            &spec(dir.path(), "/bin/sh", true),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), "policy_denied");
+        assert!(
+            error.message().contains("proc.exec.write"),
+            "the refusal names the missing capability: {}",
+            error.message()
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_approval_covers_the_whole_argument_vector() {
+        let (store, dir, config, machine) = fixture().await;
+        let _other = grant(&store, &machine, &["/bin/sh", "untrusted.sh"]).await;
+        let request = spec_argv(dir.path(), &["/bin/sh", "trusted.sh"], true);
+        let error = gate(&config, &bundle(), &caps(), &store, &machine, &request)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "policy_denied");
+        assert!(
+            error.message().contains("needs a per-action approval"),
+            "an approval for another vector does not authorise this one: {}",
+            error.message()
+        );
+
+        let _exact = grant(&store, &machine, &["/bin/sh", "trusted.sh"]).await;
+        let allowance = gate(&config, &bundle(), &caps(), &store, &machine, &request)
+            .await
+            .unwrap();
+        assert_eq!(allowance.risk(), RiskClass::R2);
+        assert!(allowance.approval_id().is_some());
+        store.close().await;
+    }
+
+    #[tokio::test]
     async fn an_r3_terminal_is_refused_even_with_an_approval() {
         let (store, dir, config, machine) = fixture().await;
         // `sudo` is R3 and an unknown command is also R2, so the link gives a
@@ -997,7 +1080,7 @@ mod tests {
         let privileged = dir.path().join("sudo");
         std::os::unix::fs::symlink("/bin/true", &privileged).unwrap();
         let shell = privileged.to_string_lossy().into_owned();
-        let _approval = grant(&store, &machine, &shell).await;
+        let _approval = grant(&store, &machine, &[&shell]).await;
         let error = gate(
             &config,
             &bundle(),
@@ -1020,7 +1103,7 @@ mod tests {
     #[tokio::test]
     async fn opening_an_r2_terminal_consumes_the_approval() {
         let (store, dir, config, machine) = fixture().await;
-        let approval = grant(&store, &machine, "/bin/sh").await;
+        let approval = grant(&store, &machine, &["/bin/sh"]).await;
         let (sink, _frames) = tokio::sync::mpsc::unbounded_channel();
         let (handle, task) = open(
             &config,

@@ -176,7 +176,7 @@ pub enum Command {
         /// The approval identifier for a command that needs one.
         #[arg(long)]
         approval: Option<String>,
-        /// The program. The transport carries one program and no arguments.
+        /// The program and its arguments. The approval covers the exact vector.
         #[arg(trailing_var_arg = true)]
         argv: Vec<String>,
     },
@@ -395,6 +395,36 @@ pub enum MachineAction {
         /// The minimum age in seconds. The default is one day.
         #[arg(long, default_value_t = 86_400)]
         older_than: i64,
+    },
+    /// Grant, revoke, or list an extra capability for one machine.
+    Capability {
+        /// The capability action.
+        #[command(subcommand)]
+        action: MachineCapabilityAction,
+    },
+}
+
+/// Machine capability actions.
+#[derive(Debug, Subcommand)]
+pub enum MachineCapabilityAction {
+    /// Grant one extra capability to a machine.
+    Grant {
+        /// The machine identifier.
+        id: String,
+        /// The capability name, for example `proc.pty`.
+        name: String,
+    },
+    /// Revoke one extra capability from a machine.
+    Revoke {
+        /// The machine identifier.
+        id: String,
+        /// The capability name, for example `proc.pty`.
+        name: String,
+    },
+    /// List the extra capabilities of a machine.
+    List {
+        /// The machine identifier.
+        id: String,
     },
 }
 
@@ -2226,6 +2256,7 @@ async fn run_machine(pool: &sqlx::SqlitePool, action: MachineAction) -> Result<(
             tracing::info!(count = pruned, "pending machines revoked");
             Ok(())
         }
+        MachineAction::Capability { action } => run_machine_capability(pool, &actor, action).await,
         MachineAction::Rotate { id } => {
             let machine_id = aerie_core::MachineId::parse(&id)?;
             let secret = enrolment::rotate_secret(pool, &machine_id).await?;
@@ -2240,6 +2271,52 @@ async fn run_machine(pool: &sqlx::SqlitePool, action: MachineAction) -> Result<(
             // The new secret prints once, for the agent to write to its file.
             println!("{secret}");
             tracing::info!(machine_id = %id, "machine secret rotated; it prints once");
+            Ok(())
+        }
+    }
+}
+
+/// Runs a machine capability command and writes an audit row for each change.
+async fn run_machine_capability(
+    pool: &sqlx::SqlitePool,
+    actor: &str,
+    action: MachineCapabilityAction,
+) -> Result<()> {
+    use aerie_store::capabilities;
+    match action {
+        MachineCapabilityAction::Grant { id, name } => {
+            let id = aerie_core::MachineId::parse(&id)?.to_string();
+            capabilities::grant(pool, &id, &name).await?;
+            append_audit(
+                pool,
+                Some(actor),
+                Some(&id),
+                "machine.capability_granted",
+                &json!({"machine_id": id, "capability": name}),
+            )
+            .await?;
+            eprintln!("warning: granting {name} widens what machine {id} may do");
+            Ok(())
+        }
+        MachineCapabilityAction::Revoke { id, name } => {
+            let id = aerie_core::MachineId::parse(&id)?.to_string();
+            let removed = capabilities::revoke(pool, &id, &name).await?;
+            append_audit(
+                pool,
+                Some(actor),
+                Some(&id),
+                "machine.capability_revoked",
+                &json!({"machine_id": id, "capability": name, "removed": removed}),
+            )
+            .await?;
+            eprintln!("warning: revoking {name} narrows what machine {id} may do");
+            Ok(())
+        }
+        MachineCapabilityAction::List { id } => {
+            let id = aerie_core::MachineId::parse(&id)?.to_string();
+            for name in capabilities::list(pool, &id).await? {
+                println!("{name}");
+            }
             Ok(())
         }
     }

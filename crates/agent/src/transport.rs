@@ -375,6 +375,23 @@ fn hostname() -> String {
     aerie_core::host::host_name_or_unknown()
 }
 
+/// Returns the capabilities that the hub sent in its welcome frame.
+///
+/// The set never holds a capability that the hub did not send. An unknown name
+/// is not granted, and an empty list gives an empty set.
+pub(crate) fn capabilities_from_welcome(names: &[String]) -> CapabilitySet {
+    let mut set = CapabilitySet::empty();
+    for name in names {
+        match aerie_policy::Capability::from_name(name) {
+            Ok(capability) => set.insert(capability),
+            Err(error) => {
+                tracing::warn!(capability = %name, error = %error, "the hub sent an unknown capability");
+            }
+        }
+    }
+    set
+}
+
 fn text(envelope: &Envelope) -> Result<Message> {
     let bytes = envelope.to_bytes()?;
     Ok(Message::Text(
@@ -504,6 +521,7 @@ struct RemoteJob {
     store: aerie_store::Store,
     data_dir: std::path::PathBuf,
     bundle: aerie_policy::PolicyBundle,
+    capabilities: CapabilitySet,
     start: JobStart,
     sink: tokio::sync::mpsc::UnboundedSender<String>,
     cancel: tokio::sync::watch::Receiver<bool>,
@@ -517,6 +535,7 @@ async fn run_remote_job(job: RemoteJob) {
         store,
         data_dir,
         bundle,
+        capabilities,
         start,
         sink,
         cancel,
@@ -560,7 +579,6 @@ async fn run_remote_job(job: RemoteJob) {
     }
     let timeout = Duration::from_secs(u64::from(start.timeout_secs.max(1)));
     let spill_root = data_dir.join("job-output");
-    let capabilities = CapabilitySet::baseline();
     let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
     let events_ref = events.clone();
     let forward_job_id = job_id.clone();
@@ -863,30 +881,42 @@ fn refuse_terminal(
     );
 }
 
+/// The state that one terminal open needs.
+#[cfg(unix)]
+struct PtyOpenContext {
+    config: AgentConfig,
+    store: aerie_store::Store,
+    bundle: aerie_policy::PolicyBundle,
+    capabilities: CapabilitySet,
+    machine_id: String,
+    terminals: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, pty::PtyHandle>>>,
+    sink: tokio::sync::mpsc::UnboundedSender<String>,
+}
+
 /// Opens one terminal and keeps its handle in the map.
 ///
 /// The gate and the audit rows live in the terminal module. A refusal travels
 /// back as `pty.error`, so the caller knows why the terminal did not open.
 #[cfg(unix)]
-async fn on_pty_open(
-    config: AgentConfig,
-    store: aerie_store::Store,
-    bundle: aerie_policy::PolicyBundle,
-    machine_id: String,
-    terminals: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, pty::PtyHandle>>>,
-    sink: tokio::sync::mpsc::UnboundedSender<String>,
-    request: PtyOpen,
-) {
+async fn on_pty_open(context: PtyOpenContext, request: PtyOpen) {
+    let PtyOpenContext {
+        config,
+        store,
+        bundle,
+        capabilities,
+        machine_id,
+        terminals,
+        sink,
+    } = context;
     let terminal_id = request.terminal_id.clone();
     let spec = pty::PtySpec {
         terminal_id: request.terminal_id,
-        shell: request.shell,
+        argv: request.argv,
         cwd: request.cwd,
         cols: request.cols,
         rows: request.rows,
         read_only: request.read_only,
     };
-    let capabilities = CapabilitySet::baseline();
     match pty::open(
         &config,
         &bundle,
@@ -1038,6 +1068,7 @@ pub async fn session(
     let welcome = next_envelope(&mut incoming).await?;
     let Payload::Welcome(Welcome {
         heartbeat_interval_secs,
+        capabilities,
         ..
     }) = welcome.message
     else {
@@ -1047,9 +1078,11 @@ pub async fn session(
         }
         return Err(AerieError::Protocol("expected welcome".to_owned()));
     };
+    let capabilities = capabilities_from_welcome(&capabilities);
     tracing::info!(
         machine_id = %identity.machine_id,
         heartbeat_interval_secs,
+        capabilities = ?capabilities.names(),
         "session open"
     );
 
@@ -1129,6 +1162,7 @@ pub async fn session(
                                 let store = store.clone();
                                 let data_dir = data_dir.to_path_buf();
                                 let bundle = bundle.clone();
+                                let capabilities = capabilities.clone();
                                 let out = outgoing.clone();
                                 let receiver = running.start(&start.job_id.to_string());
                                 let jobs = running.clone();
@@ -1138,6 +1172,7 @@ pub async fn session(
                                         store,
                                         data_dir,
                                         bundle,
+                                        capabilities,
                                         start,
                                         sink: out,
                                         cancel: receiver,
@@ -1185,12 +1220,15 @@ pub async fn session(
                                 #[cfg(unix)]
                                 {
                                     on_pty_open(
-                                        config.clone(),
-                                        store.clone(),
-                                        bundle.clone(),
-                                        identity.machine_id.to_string(),
-                                        std::sync::Arc::clone(&terminals),
-                                        outgoing.clone(),
+                                        PtyOpenContext {
+                                            config: config.clone(),
+                                            store: store.clone(),
+                                            bundle: bundle.clone(),
+                                            capabilities: capabilities.clone(),
+                                            machine_id: identity.machine_id.to_string(),
+                                            terminals: std::sync::Arc::clone(&terminals),
+                                            sink: outgoing.clone(),
+                                        },
                                         request,
                                     )
                                     .await;

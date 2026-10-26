@@ -420,10 +420,10 @@ struct TerminalOpen {
 async fn check_terminal_approval(
     context: &Arc<HubContext>,
     machine_id: &str,
-    program: &str,
+    argv: &[String],
     approval: Option<&str>,
 ) -> Result<()> {
-    let action_hash = aerie_policy::grant::action_hash(&[program.to_owned()]);
+    let action_hash = aerie_policy::grant::action_hash(argv);
     let found =
         aerie_store::approvals::find_unconsumed(context.store.pool(), machine_id, &action_hash)
             .await?;
@@ -434,7 +434,8 @@ async fn check_terminal_approval(
         )),
         None => Err(AerieError::PolicyDenied(format!(
             "this command needs a per-action approval; run `aerie-hub approve --machine \
-             {machine_id} -- {program}` first"
+             {machine_id} -- {}` first",
+            argv.join(" ")
         ))),
     }
 }
@@ -446,23 +447,15 @@ async fn open_terminal(
     request: &TerminalOpen,
 ) -> Result<crate::transport::PtyStream> {
     let machine_id = known_machine(context, &request.machine).await?.to_string();
-    let program = match request.argv.as_slice() {
-        [] => {
-            return Err(AerieError::Invalid(
-                "the terminal command is empty".to_owned(),
-            ));
-        }
-        [program] => program,
-        _ => {
-            return Err(AerieError::Invalid(
-                "the terminal transport carries one program and no arguments".to_owned(),
-            ));
-        }
-    };
+    if request.argv.is_empty() {
+        return Err(AerieError::Invalid(
+            "the terminal command is empty".to_owned(),
+        ));
+    }
     let bundle = aerie_policy::PolicyBundle::from_json(crate::cli::DEFAULT_POLICY_BUNDLE)?;
     let capabilities = aerie_policy::CapabilitySet::baseline();
     let engine = aerie_policy::PolicyEngine::new(&bundle, &capabilities);
-    let classified = engine.classify(std::slice::from_ref(program))?;
+    let classified = engine.classify(&request.argv)?;
     if let aerie_policy::Classified::HardDeny(reason) = classified {
         return Err(AerieError::PolicyDenied(reason));
     }
@@ -474,14 +467,19 @@ async fn open_terminal(
             ));
         }
         aerie_policy::RiskClass::R2 => {
-            check_terminal_approval(context, &machine_id, program, request.approval.as_deref())
-                .await?;
+            check_terminal_approval(
+                context,
+                &machine_id,
+                &request.argv,
+                request.approval.as_deref(),
+            )
+            .await?;
         }
         _ => {}
     }
     let open = aerie_protocol::messages::PtyOpen {
         terminal_id: RequestId::new().to_string(),
-        shell: program.clone(),
+        argv: request.argv.clone(),
         cwd: request.cwd.clone(),
         cols: request.cols,
         rows: request.rows,
@@ -1732,11 +1730,11 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn a_terminal_with_arguments_is_refused() {
+        async fn a_terminal_with_arguments_reaches_the_agent() {
             let (context, _store) = context().await;
             let request = TerminalOpen {
                 machine: MACHINE.to_owned(),
-                argv: vec!["/bin/bash".to_owned(), "-l".to_owned()],
+                argv: vec!["/bin/cat".to_owned(), "/etc/hostname".to_owned()],
                 cwd: ".".to_owned(),
                 cols: 80,
                 rows: 24,
@@ -1744,7 +1742,11 @@ mod tests {
                 approval: None,
             };
             let error = open_terminal(&context, &request).await.unwrap_err();
-            assert_eq!(error.code(), "invalid");
+            assert_eq!(
+                error.code(),
+                "not_found",
+                "the request moved past the argument check to a machine without a session"
+            );
         }
 
         #[tokio::test]

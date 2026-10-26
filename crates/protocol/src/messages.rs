@@ -336,8 +336,8 @@ pub struct JobCancel {
 pub struct PtyOpen {
     /// The terminal identifier.
     pub terminal_id: String,
-    /// The shell to run.
-    pub shell: String,
+    /// The argument vector. The first element is the program to run.
+    pub argv: Vec<String>,
     /// The working directory.
     pub cwd: String,
     /// Columns.
@@ -828,7 +828,7 @@ mod tests {
         }));
         round_trip(Payload::PtyOpen(PtyOpen {
             terminal_id: "t1".to_owned(),
-            shell: "/bin/bash".to_owned(),
+            argv: vec!["/bin/bash".to_owned(), "-l".to_owned()],
             cwd: "/tmp".to_owned(),
             cols: 80,
             rows: 24,

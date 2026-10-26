@@ -104,10 +104,14 @@ is refused with no approval path. `pty.open` and `pty.close` are audited with th
 argv length, the working directory, the risk class, and the duration. Keystrokes
 and output never reach the log.
 
-Three limits are real: the local terminal stays in cooked mode, so full-screen
-programs do not draw and local echo is on; a terminal runs one program with no
-arguments; and the agent verifies a grant only when it can read the hub key, which
-means a separate data directory needs the grant carried in the open request.
+An R2 command needs `proc.exec.write`, which a machine receives only through
+`aerie-hub machine capability grant`. A shell is the normal case: grant it, issue
+an approval for the exact command line, and the terminal opens.
+
+Two limits are real. The local terminal stays in cooked mode, so full-screen
+programs do not draw and local echo is on. And the agent verifies a grant only
+when it can read the hub key, so a separate data directory needs the grant
+carried in the open request.
 
 ## Files
 

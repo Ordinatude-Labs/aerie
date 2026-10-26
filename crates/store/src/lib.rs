@@ -22,6 +22,7 @@ pub mod auth;
 pub mod backup;
 pub mod bootstrap;
 pub mod bundles;
+pub mod capabilities;
 pub mod conversations;
 pub mod enrolment;
 pub mod fleet;

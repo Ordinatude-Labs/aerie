@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use aerie_core::{AerieError, MachineId, RequestId, Result};
+use aerie_policy::{Capability, CapabilitySet};
 use aerie_protocol::enrolment::EnrolmentReceipt;
 use aerie_protocol::messages::{
     CertIssued, CertRenew, FileResult, Heartbeat, JobCancel, JobStart, Payload, PtyClose, PtyError,
@@ -549,6 +550,37 @@ pub async fn serve(
     }
 }
 
+/// Builds the capability names for the `welcome` frame.
+///
+/// The set starts from the baseline, and only the stored names are added. A
+/// read failure keeps the baseline, because a session with no extra capability
+/// is the safe direction.
+fn welcome_capabilities(stored: Result<Vec<String>>) -> Vec<String> {
+    let mut capabilities = CapabilitySet::baseline();
+    match stored {
+        Ok(names) => {
+            for name in names {
+                match Capability::from_name(&name) {
+                    Ok(capability) => capabilities.insert(capability),
+                    Err(_) => {
+                        tracing::warn!(capability = %name, "ignoring an unknown stored capability");
+                    }
+                }
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, "could not read machine capabilities; sending the baseline");
+        }
+    }
+    capabilities.names()
+}
+
+/// Reads the stored capabilities of one machine and builds the welcome list.
+async fn machine_capabilities(pool: &sqlx::SqlitePool, machine_id: &MachineId) -> Vec<String> {
+    let machine_id = machine_id.to_string();
+    welcome_capabilities(aerie_store::capabilities::list(pool, &machine_id).await)
+}
+
 // The upgrade callback signature is fixed by the library, so the size of its
 // error type is not ours to choose.
 #[allow(clippy::result_large_err)]
@@ -717,7 +749,7 @@ where
             machine_id,
             heartbeat_interval_secs: context.heartbeat_interval_secs,
             approval_public_key: context.approval_public_key.clone(),
-            capabilities: aerie_policy::CapabilitySet::baseline().names(),
+            capabilities: machine_capabilities(context.store.pool(), &machine_id).await,
         }),
     };
     socket
@@ -1330,6 +1362,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_stored_capability_is_added_to_the_baseline() {
+        let names = welcome_capabilities(Ok(vec!["proc.pty".to_owned()]));
+        assert!(names.contains(&"proc.pty".to_owned()));
+        let baseline = CapabilitySet::baseline().names();
+        for name in &baseline {
+            assert!(names.contains(name));
+        }
+        assert_eq!(names.len(), baseline.len() + 1);
+    }
+
+    #[test]
+    fn a_storage_error_keeps_the_baseline() {
+        let names = welcome_capabilities(Err(AerieError::Storage("boom".to_owned())));
+        assert_eq!(names, CapabilitySet::baseline().names());
+    }
+
+    #[test]
     fn an_enrolment_credential_parses() {
         assert_eq!(
             Credential::parse("Aerie-Enrol abc:a1").unwrap(),
@@ -1583,7 +1632,7 @@ mod integration {
         let terminal_id = RequestId::new().to_string();
         let open = PtyOpen {
             terminal_id: terminal_id.clone(),
-            shell: "/bin/cat".to_owned(),
+            argv: vec!["/bin/cat".to_owned()],
             cwd: "/srv".to_owned(),
             cols: 80,
             rows: 24,
@@ -1656,7 +1705,7 @@ mod integration {
             "00000000-0000-0000-0000-000000000000",
             PtyOpen {
                 terminal_id: "t1".to_owned(),
-                shell: "/bin/cat".to_owned(),
+                argv: vec!["/bin/cat".to_owned()],
                 cwd: "/srv".to_owned(),
                 cols: 80,
                 rows: 24,

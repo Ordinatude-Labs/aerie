@@ -182,6 +182,15 @@ router, and a refusal for any path that canonicalises outside the directory.
 is no wildcard, because a wildcard would let any page on the machine spend the
 operator's key.
 
+## Capabilities per machine
+
+`aerie-hub machine capability grant <id> <name>` adds a capability to what one
+machine is sent in `Welcome`; `revoke` removes it and `list` shows it. The
+baseline is always there and nothing else is unless it was granted. Both actions
+are audited, and both print a line that says whether the change widens or narrows
+what that machine may do. A storage read that fails falls back to the baseline,
+because a session with no extra capability is the safe direction.
+
 ## Certificates
 
 `aerie-hub pki show` prints the private CA certificate and one line per enrolled
