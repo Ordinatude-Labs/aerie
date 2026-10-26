@@ -363,9 +363,7 @@ pub async fn ensure_local_machine(pool: &SqlitePool, machine_id: &str) -> Result
 }
 
 fn local_hostname() -> String {
-    std::env::var("HOSTNAME")
-        .or_else(|_| std::env::var("COMPUTERNAME"))
-        .unwrap_or_else(|_| "unknown".to_owned())
+    aerie_core::host::host_name_or_unknown()
 }
 
 /// Records a job and returns its identifier.

@@ -143,5 +143,6 @@ the finding changes. A finding that stays in a chat message is lost.
 
 - Every document starts with `Status:`.
 - A decision that is not obvious gets an ADR. A finding that changes the plan goes in section 7.49 of the plan and in the section it changes.
+- Every defect the build finds gets a numbered row in plan 7.49.2, even when a later subsection tells the whole story. The table is the index; a defect that lives only in a commit message is lost on the next clone.
 - Diagrams use Mermaid, so they render on the repository page.
 - A document holds no secret, no real token, no private hostname, and no personal email address. Examples use placeholders.

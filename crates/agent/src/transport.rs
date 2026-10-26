@@ -211,9 +211,8 @@ fn hello(config: &AgentConfig) -> Envelope {
 }
 
 fn hostname() -> String {
-    std::env::var("HOSTNAME")
-        .or_else(|_| std::env::var("COMPUTERNAME"))
-        .unwrap_or_else(|_| "unknown".to_owned())
+    // The kernel, not the environment: `HOSTNAME` is absent in a service.
+    aerie_core::host::host_name_or_unknown()
 }
 
 fn text(envelope: &Envelope) -> Result<Message> {

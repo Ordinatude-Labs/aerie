@@ -3880,34 +3880,41 @@ when a build, a test, or a review teaches something the plan did not say.
 
 #### 7.49.2 Corrections to this plan
 
-| Correction | Why | Where |
-|---|---|---|
-| A high-entropy secret is hashed with SHA-256, not Argon2id. | The audit table said "Argon2id hash" for `machine_secrets`. There is nothing to guess in 256 bits, and a memory-hard hash on every agent connect only costs the hub. | 7.2, 7.49.5, ADR 0009 |
-| The runner refuses an approval class instead of recording it as `denied`. | A `denied` row and a refused call differ: the audit chain already records the attempt, and an empty table is a simpler invariant to test. | 7.2 |
-| The agent writes its own machine row before its first local job. | The foreign key on `jobs.machine_id` is correct, and a manual run must work with no hub. The insert is `ON CONFLICT DO NOTHING`, so it never overwrites an enrolment. | 7.2 |
-| The supervisor log goes to standard error. | A token was printed to standard output and the log line landed in the same stream, so a pipe received JSON and a token. | 7.2 |
-| The agent uses `rustix`, not `libc`, for `flock` and `kill`. | The workspace forbids unsafe code. A `forbid` lint is a better control than a review comment. | 7.2 |
-| A job row stores the class the classifier returned. | The first draft wrote a fixed `R0`, which would have made the audit useless. | 7.2, 8 |
+Every defect the build found gets a row here, in the order it was found, even
+when a later subsection tells the story in full. The table is the index; a defect
+that only lives in a commit message is lost on the next clone.
 
-| The credential is an `Authorization` header on the upgrade, and the receipt is one pre-handshake frame. | The message layer derives `Debug` and `Serialize` everywhere, so a secret in a message family would eventually reach a log. The receipt type hand-writes `Debug`. | 7.1, ADR 0010 |
-| The hub enrols only after it reads `hello`. | The machine facts come from `hello`, and a token must not be spent by a client that never identifies itself. | 7.2, ADR 0010 |
-| One session per machine, with a 64-entry request-identifier window. | A reconnecting agent must not wait for a timeout, and a stale session must end on its next frame. | 7.1, ADR 0010 |
-| The listener refuses a non-loopback bind without an explicit flag. | A plaintext port that a default opens is a plaintext port that stays open. | 7.1 |
-| A clippy allow on the upgrade callback carries a reason. | The error type size is fixed by the library, so the lint cannot be satisfied. An allow with no comment becomes a habit. | 7.1 |
-
-| An enrolment is reclaimed by a retry, keyed on an attempt identifier that the agent keeps in its data directory. | The hub must commit the machine row before the agent can read the secret, so a client failure leaves a row. Deriving the attempt from the host name failed the first time: the agent read `HOSTNAME` and the test client read the kernel name, so the two did not match. A value the agent stores is stable, survives a rename, and is reproducible on a retry. | 7.2, 7.49.6, ADR 0011 |
-| A machine starts `pending` and becomes `active` after its first real session. | Without the split, an enrolment connection looked like a live machine, and a reclaim could take a row that was in use. The enrolment connection also no longer updates `last_seen`. | 7.2, ADR 0011 |
-| An abandoned enrolment can be pruned. | A token is spent at enrolment, so a client that never returns leaves a row that the fleet view would show forever. | 7.2 |
-
-| The hub refuses an approval class before it queues the job. | The agent refuses it too, but a queued job that the agent will refuse shows up as a failed run. Fail fast keeps the transcript honest, and the agent still repeats the check. | 7.2, 7.3 |
-| A dispatch that finds the job already running is not an error. | The first version ended the session on `NotFound` from `mark_running`, so any second writer dropped the connection. A session must survive a store race. | 7.1 |
-| The job queue is the database, not a second channel. | One owner, one store, one write path. The command and the listener share the file. A job also survives a hub restart, which the manual run proved when a queued job completed after the hub was restarted. | 7.3, 7.49.7 |
-| A cancel is a row and reaches the job through the session. | The command and the listener are separate processes, so a cancel cannot be a call. The listener sends one `job.cancel` per request and clears the flag, so a repeated cancel does not repeat the message. | 7.2, 7.49.8 |
-| The command line talks to the listener over a Unix socket, not the database. | The first version wrote a job row straight into the shared store. That works on one host and fails the moment the command line is not on the hub, and it needs the store, which is the hub's private state. A socket in the data directory, mode `0600`, lets the operating system decide who may use it. | 7.3, 7.49.12 |
-| A refusal carries its code across the channel, and the message without the prefix. | The first version rebuilt `policy_denied` from `error.to_string()`, which already starts with the prefix, so a caller saw the phrase twice. `AerieError::message` exists for this. | 7.3 |
-| A job runs inside a network namespace, and the probe re-execs the agent binary. | `unshare --net -- true` proves that `unshare` runs, not that the child has no route. A probe that connects proves the opposite of what the file says. The child has to try a real connection. | 7.16, 7.49.9 |
-| A machine that cannot isolate refuses every job. | A fallback to "run without isolation and log it" turns the control into a warning. An operator who wants that sets `egress: off` and owns the decision. | 7.16, 7.49.9 |
-| A timeout and a cancel are different statuses. | The first version recorded both as `cancelled`, which hid a hung job behind a user action. A timeout is `failed`; a cancel is `cancelled`. The hub sees a signal and records `cancelled`, because it cannot tell the two apart and the agent's row is authoritative. | 7.2, 7.49.8 |
+| # | Correction | Why | Where |
+|---|---|---|---|
+| 1 | A high-entropy secret is hashed with SHA-256, not Argon2id. | The asset table said "Argon2id hash" for `machine_secrets`. There is nothing to guess in 256 bits, and a memory-hard hash on every agent connect only costs the hub. | 7.2, 7.49.5, ADR 0009 |
+| 2 | The runner refuses an approval class instead of recording it as `denied`. | A `denied` row and a refused call differ: the audit chain already records the attempt, and an empty table is a simpler invariant to test. | 7.2 |
+| 3 | The agent writes its own machine row before its first local job. | The foreign key on `jobs.machine_id` is correct, and a manual run must work with no hub. The insert is `ON CONFLICT DO NOTHING`, so it never overwrites an enrolment. | 7.2 |
+| 4 | The supervisor log goes to standard error. | A token was printed to standard output and the log line landed in the same stream, so a pipe received JSON and a token. | 7.2 |
+| 5 | The agent uses `rustix`, not `libc`, for `flock` and `kill`. | The workspace forbids unsafe code. A `forbid` lint is a better control than a review comment. | 7.2 |
+| 6 | A job row stores the class the classifier returned. | The first draft wrote a fixed `R0`, which would have made the audit useless. | 7.2, 8 |
+| 7 | The credential is an `Authorization` header on the upgrade, and the receipt is one pre-handshake frame. | The message layer derives `Debug` and `Serialize` everywhere, so a secret in a message family would eventually reach a log. The receipt type hand-writes `Debug`. | 7.1, ADR 0010 |
+| 8 | The hub enrols only after it reads `hello`. | The machine facts come from `hello`, and a token must not be spent by a client that never identifies itself. | 7.2, ADR 0010 |
+| 9 | One session per machine, with a 64-entry request-identifier window. | A reconnecting agent must not wait for a timeout, and a stale session must end on its next frame. | 7.1, ADR 0010 |
+| 10 | The listener refuses a non-loopback bind without an explicit flag. | A plaintext port that a default opens is a plaintext port that stays open. | 7.1 |
+| 11 | A clippy allow on the upgrade callback carries a reason. | The error type size is fixed by the library, so the lint cannot be satisfied. An allow with no comment becomes a habit. | 7.1 |
+| 12 | An enrolment is reclaimed by a retry, keyed on an attempt identifier that the agent stores. | The hub must commit the machine row before the agent can read the secret, so a client failure leaves a row. Deriving the attempt from the host name failed the first time: the agent read `HOSTNAME` and the test client read the kernel name, so the two did not match. A stored value is stable and survives a rename. | 7.2, 7.49.6, ADR 0011 |
+| 13 | A machine starts `pending` and becomes `active` after its first real session. | Without the split, an enrolment connection looked like a live machine, and a reclaim could take a row that was in use. The enrolment connection also no longer updates `last_seen`. | 7.2, ADR 0011 |
+| 14 | An abandoned enrolment can be pruned. | A token is spent at enrolment, so a client that never returns leaves a row that the fleet view would show forever. | 7.2 |
+| 15 | The hub refuses an approval class before it queues the job. | The agent refuses it too, but a queued job that the agent will refuse shows up as a failed run. Fail fast keeps the transcript honest, and the agent still repeats the check. | 7.2, 7.3 |
+| 16 | A dispatch that finds the job already running is not an error. | The first version ended the session on `NotFound` from `mark_running`, so any second writer dropped the connection. A session must survive a store race. | 7.1 |
+| 17 | The job queue is the database, not a second channel. | One owner, one store, one write path. A job also survives a hub restart, which a manual run proved when a queued job completed after the hub was restarted. | 7.3, 7.49.7 |
+| 18 | A cancel is a row and reaches the job through the session. | The command and the listener are separate processes, so a cancel cannot be a call. The listener sends one `job.cancel` per request and clears the flag, so a repeated cancel does not repeat the message. | 7.2, 7.49.8 |
+| 19 | A timeout and a cancel are different statuses. | The first version recorded both as `cancelled`, which hid a hung job behind a user action. A timeout is `failed`; a cancel is `cancelled`. | 7.2, 7.49.8 |
+| 20 | A cancelled job does not surface as `policy_denied`. | The command line reused the policy error for "the job ended with status cancelled", which blamed the policy for a user action. `AerieError::Cancelled` exists for this. | 7.2, 7.49.8 |
+| 21 | A job runs inside a network namespace, and the probe re-execs the agent binary. | `unshare --net -- true` proves that `unshare` runs, not that the child has no route. The child has to try a real connection. | 7.16, 7.49.9 |
+| 22 | The probe passes a subcommand, not a flag. | The probe sent `--egress-probe`, but the CLI declares `egress-probe` as a subcommand, so the child exited with a usage error. The probe reported "exit status 2", which a weaker check would have read as isolation. | 7.16, 7.49.9 |
+| 23 | A machine that cannot isolate refuses every job. | A fallback to "run without isolation and log it" turns the control into a warning. An operator who wants that sets `egress: off` and owns the decision. | 7.16, 7.49.9 |
+| 24 | The chunk counter advances even when no sink is attached. | It only advanced inside the sink branch, so a local run reported zero chunks while storing the output. A count that is sometimes right is worse than none. | 7.2, 7.49.9 |
+| 25 | Output is numbered per stream, not per job. | The store refuses a chunk that skips a number, and two interleaved streams cannot promise contiguity on one counter. A job that wrote to stdout and stderr would have had a chunk refused and failed for no reason. | 7.1, 7.49.11 |
+| 26 | A gap marked at arrival is consulted at exit. | A refused chunk leaves stored rows that look contiguous, so the exit check found nothing. The exit path now reads the flag as well as the rows. | 8, 7.49.11 |
+| 27 | The command line talks to the listener over a Unix socket, not the database. | The first version wrote a job row straight into the shared store. That works on one host and fails the moment the command line is not on the hub, and it needs the store, which is the hub's private state. A socket at `0600` lets the operating system decide who may use it. | 7.3, 7.49.12 |
+| 28 | A refusal carries its code across the channel, and the message without the prefix. | The first version rebuilt `policy_denied` from `error.to_string()`, which already starts with the prefix, so a caller saw the phrase twice. `AerieError::message` exists for this. | 7.3, 7.49.12 |
+| 29 | The host name comes from the kernel, not from `HOSTNAME`. | The agent and the store read the environment variable, which a service does not set, so the fleet view showed `unknown`. An operator cannot tell two machines apart, and the enrolment attempt identifier no longer depends on it. | 7.2, 7.49.13 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -4131,6 +4138,17 @@ output, a destructive vector was refused at queue time with one prefix, and a
 
 Still local. A command line on another host needs the authenticated API, which is
 the OpenAI-compatible surface in Phase 5 plus its admin routes.
+
+#### 7.49.13 The host name comes from the kernel
+
+The agent read `HOSTNAME` for the hello frame and the store read it for the local
+machine row. A service and a non-interactive shell do not set it, so the fleet
+view showed `unknown` for a machine that was working. `aerie_core::host` asks the
+kernel through `rustix::system::uname`, falls back to `COMPUTERNAME` on Windows,
+and returns an error rather than a placeholder when neither works.
+
+This is also why the enrolment attempt identifier no longer derives from the host
+name: an identity that depends on the environment is not an identity.
 
 ## 8. Data model
 

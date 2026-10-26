@@ -12,6 +12,7 @@
 pub mod canonical;
 pub mod error;
 pub mod hash;
+pub mod host;
 pub mod id;
 pub mod redact;
 pub mod secret;
