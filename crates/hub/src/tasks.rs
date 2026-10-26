@@ -147,6 +147,40 @@ pub async fn collect(context: &Arc<HubContext>, task_id: &str) -> Result<Option<
     Ok(Some(result))
 }
 
+/// Dispatches every pending child of one task that is done.
+///
+/// Returns the job identifiers of the dispatched children, in creation order.
+/// A child that is not pending keeps its state and gets no job.
+///
+/// # Errors
+///
+/// Returns [`AerieError::PolicyDenied`] when the parent is not done, and the
+/// error from [`dispatch`] when one child cannot be dispatched. Every refusal
+/// names the parent and its state.
+// The admin channel does not call this yet, so a release build has no caller.
+#[cfg_attr(not(test), allow(dead_code))]
+pub async fn dispatch_children(context: &Arc<HubContext>, parent_id: &str) -> Result<Vec<String>> {
+    let pool = context.store.pool();
+    let parent = aerie_store::tasks::get(pool, parent_id).await?;
+    match parent.state.as_str() {
+        "done" => {}
+        // A failed or a cancelled parent leaves its children where they are.
+        "failed" | "cancelled" => return Ok(Vec::new()),
+        state => {
+            return Err(AerieError::PolicyDenied(format!(
+                "task {parent_id} is {state}; its children wait until it is done"
+            )));
+        }
+    }
+    let mut job_ids = Vec::new();
+    for child in aerie_store::tasks::children(pool, parent_id).await? {
+        if child.state == "pending" {
+            job_ids.push(dispatch(context, &child.id).await?);
+        }
+    }
+    Ok(job_ids)
+}
+
 /// Returns the stored payload text of one task.
 ///
 /// [`aerie_store::tasks::Task`] does not carry the payload, so this reads the
@@ -340,6 +374,23 @@ mod tests {
             .unwrap()
     }
 
+    async fn child_task(store: &Store, parent: &str, payload: serde_json::Value) -> String {
+        let owner = aerie_store::current_owner(store.pool())
+            .await
+            .unwrap()
+            .user_id
+            .to_string();
+        aerie_store::tasks::create(
+            store.pool(),
+            "a child task",
+            Some(parent),
+            &owner,
+            &payload.to_string(),
+        )
+        .await
+        .unwrap()
+    }
+
     fn read_argv() -> serde_json::Value {
         json!({ "machine": MACHINE, "argv": ["uname", "-a"] })
     }
@@ -462,5 +513,46 @@ mod tests {
         assert!(error.message().contains("claimed"), "{}", error.message());
         let stored = aerie_store::tasks::get(store.pool(), &id).await.unwrap();
         assert_eq!(stored.state, "claimed");
+    }
+
+    #[tokio::test]
+    async fn dispatch_children_refuses_while_the_parent_is_not_done() {
+        let (context, store) = context().await;
+        active_machine(&store).await;
+        let parent = task(&store, read_argv()).await;
+        let child = child_task(&store, &parent, read_argv()).await;
+        aerie_store::tasks::claim(store.pool(), &parent, MACHINE)
+            .await
+            .unwrap();
+
+        let error = dispatch_children(&context, &parent).await.unwrap_err();
+
+        assert!(matches!(error, AerieError::PolicyDenied(_)), "{error:?}");
+        assert!(error.message().contains(&parent), "{}", error.message());
+        assert!(error.message().contains("claimed"), "{}", error.message());
+        let stored = aerie_store::tasks::get(store.pool(), &child).await.unwrap();
+        assert_eq!(stored.state, "pending");
+        assert_eq!(aerie_store::test_support::job_count(store.pool()).await, 0);
+    }
+
+    #[tokio::test]
+    async fn dispatch_children_leaves_the_children_of_a_failed_parent_pending() {
+        let (context, store) = context().await;
+        active_machine(&store).await;
+        let parent = task(&store, read_argv()).await;
+        let child = child_task(&store, &parent, read_argv()).await;
+        aerie_store::tasks::claim(store.pool(), &parent, MACHINE)
+            .await
+            .unwrap();
+        aerie_store::tasks::finish(store.pool(), &parent, "failed", None)
+            .await
+            .unwrap();
+
+        let dispatched = dispatch_children(&context, &parent).await.unwrap();
+
+        assert!(dispatched.is_empty());
+        let stored = aerie_store::tasks::get(store.pool(), &child).await.unwrap();
+        assert_eq!(stored.state, "pending");
+        assert_eq!(aerie_store::test_support::job_count(store.pool()).await, 0);
     }
 }

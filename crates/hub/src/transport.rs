@@ -2293,6 +2293,161 @@ mod integration {
         job_id
     }
 
+    /// Creates one task that names one machine and one argv.
+    async fn task_for(
+        store: &Store,
+        owner: &UserId,
+        parent: Option<&str>,
+        machine: &MachineId,
+        argv: &[&str],
+    ) -> String {
+        let payload = serde_json::json!({
+            "machine": machine.to_string(),
+            "argv": argv,
+        });
+        aerie_store::tasks::create(
+            store.pool(),
+            "a task",
+            parent,
+            &owner.to_string(),
+            &payload.to_string(),
+        )
+        .await
+        .unwrap()
+    }
+
+    fn job_exit(job_id: aerie_core::JobId, exit_code: i32) -> Envelope {
+        Envelope::new(Payload::JobExit(aerie_protocol::messages::JobExit {
+            job_id,
+            exit_code: Some(exit_code),
+            signal: None,
+            duration_ms: 5,
+            truncated: false,
+        }))
+    }
+
+    /// Waits for one job start, or fails when the machine gets none.
+    async fn job_start(
+        socket: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+    ) -> aerie_protocol::messages::JobStart {
+        let envelope = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_until(socket, |payload| matches!(payload, Payload::JobStart(_))),
+        )
+        .await
+        .expect("the machine got no job.start")
+        .expect("the machine closed before job.start");
+        let Payload::JobStart(start) = envelope.message else {
+            panic!("expected job.start");
+        };
+        start
+    }
+
+    /// Returns true when the machine gets no job start within a short window.
+    async fn receives_no_job_start(
+        socket: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+    ) -> bool {
+        tokio::time::timeout(
+            Duration::from_millis(300),
+            read_until(socket, |payload| matches!(payload, Payload::JobStart(_))),
+        )
+        .await
+        .is_err()
+    }
+
+    /// Polls [`crate::tasks::collect`] until the task ends.
+    async fn collected(context: &Arc<HubContext>, task_id: &str) -> String {
+        for _ in 0..50 {
+            if let Some(result) = crate::tasks::collect(context, task_id).await.unwrap() {
+                return result;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("task {task_id} did not end");
+    }
+
+    #[tokio::test]
+    async fn two_machines_run_their_own_tasks() {
+        let (context, store, owner) = context().await;
+        let listener = bind("127.0.0.1:0", false).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve(listener, Arc::clone(&context), None));
+
+        // Two enrolled machines, both active, each with its own session.
+        let mut enrolled_machines = Vec::new();
+        for _ in 0..2 {
+            let token = aerie_store::enrolment::issue_token(store.pool(), &owner, 600)
+                .await
+                .unwrap();
+            let (machine_id, secret) = enrolled(address, &token.token).await;
+            let mut socket = connect(address, &format!("Aerie {machine_id}:{secret}")).await;
+            socket.send(text(&hello())).await.unwrap();
+            let _ = next_text(&mut socket).await;
+            aerie_store::jobs::set_machine_status(store.pool(), &machine_id.to_string(), "active")
+                .await
+                .unwrap();
+            enrolled_machines.push((machine_id, socket));
+        }
+        let (first_id, mut first) = enrolled_machines.remove(0);
+        let (second_id, mut second) = enrolled_machines.remove(0);
+
+        // The parent names the first machine and ends with exit zero there.
+        let parent = task_for(&store, &owner, None, &first_id, &["uname", "-a"]).await;
+        let parent_job = crate::tasks::dispatch(&context, &parent).await.unwrap();
+        let start = job_start(&mut first).await;
+        assert_eq!(start.job_id.to_string(), parent_job);
+        let output = Envelope::new(Payload::JobOutput(aerie_protocol::messages::JobOutput {
+            job_id: start.job_id,
+            seq: 0,
+            stream: aerie_protocol::messages::Stream::Stdout,
+            data_hex: aerie_core::hash::hex_encode(b"aerie\n"),
+            redacted: false,
+        }));
+        first.send(text(&output)).await.unwrap();
+        first.send(text(&job_exit(start.job_id, 0))).await.unwrap();
+
+        let result = collected(&context, &parent).await;
+        let value: serde_json::Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(value["exit_code"], 0);
+        let stored = aerie_store::tasks::get(store.pool(), &parent)
+            .await
+            .unwrap();
+        assert_eq!(stored.state, "done");
+
+        // The second machine never saw the parent's job.
+        assert!(
+            receives_no_job_start(&mut second).await,
+            "the second machine got the parent's job"
+        );
+
+        // The child names the second machine and ends with a non-zero exit.
+        let child = task_for(&store, &owner, Some(&parent), &second_id, &["uname", "-a"]).await;
+        let child_job = crate::tasks::dispatch(&context, &child).await.unwrap();
+        let start = job_start(&mut second).await;
+        assert_eq!(start.job_id.to_string(), child_job);
+        assert_ne!(start.job_id.to_string(), parent_job);
+        second.send(text(&job_exit(start.job_id, 2))).await.unwrap();
+
+        let result = collected(&context, &child).await;
+        let value: serde_json::Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(value["exit_code"], 2);
+        let stored = aerie_store::tasks::get(store.pool(), &child).await.unwrap();
+        assert_eq!(stored.state, "failed");
+
+        // The first machine never saw the child's job.
+        assert!(
+            receives_no_job_start(&mut first).await,
+            "the first machine got the child's job"
+        );
+
+        server.abort();
+        store.close().await;
+    }
+
     #[tokio::test]
     async fn two_machines_run_their_own_jobs_and_the_queue_survives_a_restart() {
         let (context, store, owner) = context().await;

@@ -158,8 +158,8 @@ Status: started. Last update 2026-10-26.
 | A task is claimed once, by an active machine | done | one `UPDATE` with `rows_affected` as success; a quarantined or pending machine is refused with the state in the message |
 | `task add`, `list`, `show`, `cancel` | done | audited with the task id and the parent, never the payload |
 | Dispatch a task to a machine as a job | done | `task dispatch <id>` and `task collect <id>` over the admin socket; the job goes through the same path as any other, so policy, approvals, the artefact gate, and the fleet hold apply unchanged |
-| Lead and worker protocol | pending | |
-| A test with two machines passing a task between them | pending | |
+| Lead and worker protocol | partial | `dispatch_children` releases the pending children of a `done` parent, refuses a parent that is not finished with its state named, and releases nothing when the parent failed. No command reaches it yet |
+| A test with two machines passing a task between them | done | `transport::integration::two_machines_run_their_own_tasks`: the parent runs on A and ends `done`, the child runs on B and ends `failed`, and neither machine sees the other's job |
 
 ## Phase 5 status
 
