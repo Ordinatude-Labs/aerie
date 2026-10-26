@@ -29,6 +29,23 @@ Parent: [docs/README.md](../README.md).
 
 `run` also takes `--timeout` in seconds, default 300.
 
+## Modes
+
+`mode` is `standard` or `hardened`. Standard is the default and keeps the rules
+that the flags carry. Hardened refuses four settings, because a dedicated
+unprivileged user does not need them:
+
+| Setting | Hardened requires |
+| --- | --- |
+| `egress` | `netns`. A job with the host network reaches the hub and the tailnet. |
+| `data_dir` | Set, so the identity and the job output live under a private directory. |
+| `allowed_roots` | Not empty, and not `/`, `/root`, or `/home`. Name the project directory. |
+| the user | Not root. The service user is dedicated and unprivileged. |
+
+The refusal names the setting and the fix, and it happens before anything runs,
+so a misconfigured hardened agent never starts. The doctor reports the mode and
+the four checks, so an operator can see which line broke the start.
+
 ## The local kill switch
 
 `aerie-agent panic` writes one file in the data directory, mode `0600`. While the

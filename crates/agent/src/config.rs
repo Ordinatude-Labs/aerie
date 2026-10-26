@@ -7,6 +7,33 @@ use serde::{Deserialize, Serialize};
 
 use crate::egress::EgressMode;
 
+/// How much the agent trusts the host's other users.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentMode {
+    /// The agent runs as the invoking user, with policy and approvals.
+    #[default]
+    Standard,
+    /// The agent runs as a dedicated unprivileged user with explicit roots, no
+    /// job network, and a private data directory.
+    Hardened,
+}
+
+impl AgentMode {
+    /// Returns the stored name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Hardened => "hardened",
+        }
+    }
+}
+
+/// Paths that a hardened agent refuses as a job root, because a root there is
+/// the whole machine.
+const FORBIDDEN_ROOTS: [&str; 3] = ["/", "/root", "/home"];
+
 /// The agent config file.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -23,6 +50,10 @@ pub struct AgentConfig {
     /// How a job is isolated from the network. The default is a namespace.
     #[serde(default)]
     pub egress: EgressMode,
+    /// The mode that the installer chose. Hardened refuses the settings that a
+    /// dedicated service user does not need.
+    #[serde(default)]
+    pub mode: AgentMode,
 }
 
 impl AgentConfig {
@@ -59,6 +90,57 @@ impl AgentConfig {
         for root in &self.allowed_roots {
             if root.trim().is_empty() {
                 return Err(AerieError::Config("an allowed root is empty".to_owned()));
+            }
+        }
+        if self.mode == AgentMode::Hardened {
+            self.validate_hardened()?;
+        }
+        Ok(())
+    }
+
+    /// Checks the settings that hardened mode refuses.
+    ///
+    /// Every refusal names the setting and the fix, because an operator who
+    /// chose hardened mode wants to know which line broke it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AerieError::Config`] for a job network with no namespace, no
+    /// data directory, a root at the top of the machine, or an agent that runs
+    /// as root.
+    pub fn validate_hardened(&self) -> Result<()> {
+        if self.egress != EgressMode::Netns {
+            return Err(AerieError::Config(
+                "hardened mode needs `egress` set to `netns`, because a job with the host network can reach the hub and the tailnet"
+                    .to_owned(),
+            ));
+        }
+        if self.data_dir.is_none() {
+            return Err(AerieError::Config(
+                "hardened mode needs a `data_dir`, so the identity and the job output live under a private directory".to_owned(),
+            ));
+        }
+        if self.allowed_roots.is_empty() {
+            return Err(AerieError::Config(
+                "hardened mode needs explicit `allowed_roots`; an empty list leaves the policy to decide and the service user owns nothing"
+                    .to_owned(),
+            ));
+        }
+        for root in &self.allowed_roots {
+            let trimmed = root.trim().trim_end_matches('/');
+            if trimmed.is_empty() || FORBIDDEN_ROOTS.contains(&trimmed) {
+                return Err(AerieError::Config(format!(
+                    "hardened mode refuses `{root}` as a root; name the project directory instead"
+                )));
+            }
+        }
+        #[cfg(unix)]
+        {
+            if rustix::process::geteuid().as_raw() == 0 {
+                return Err(AerieError::Config(
+                    "hardened mode refuses to run as root; use a dedicated unprivileged user"
+                        .to_owned(),
+                ));
             }
         }
         Ok(())
@@ -100,6 +182,68 @@ mod tests {
         assert!(config.validate().is_err());
     }
 
+    fn hardened() -> AgentConfig {
+        AgentConfig {
+            mode: AgentMode::Hardened,
+            data_dir: Some(std::path::PathBuf::from("/var/lib/aerie")),
+            allowed_roots: vec!["/srv/project".to_owned()],
+            ..AgentConfig::default()
+        }
+    }
+
+    #[test]
+    fn hardened_mode_accepts_a_narrow_config() {
+        hardened().validate().unwrap();
+    }
+
+    #[test]
+    fn hardened_mode_refuses_a_job_network() {
+        let config = AgentConfig {
+            egress: EgressMode::Off,
+            ..hardened()
+        };
+        let error = config.validate().unwrap_err();
+        assert!(error.message().contains("netns"), "{}", error.message());
+    }
+
+    #[test]
+    fn hardened_mode_refuses_the_top_of_the_machine() {
+        for root in ["/", "/root", "/home", "/home/", " "] {
+            let config = AgentConfig {
+                allowed_roots: vec![root.to_owned()],
+                ..hardened()
+            };
+            assert!(config.validate().is_err(), "{root}");
+        }
+    }
+
+    #[test]
+    fn hardened_mode_refuses_an_empty_root_list() {
+        let config = AgentConfig {
+            allowed_roots: Vec::new(),
+            ..hardened()
+        };
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn hardened_mode_needs_a_data_directory() {
+        let config = AgentConfig {
+            data_dir: None,
+            ..hardened()
+        };
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn standard_mode_keeps_the_old_rules() {
+        let config = AgentConfig {
+            egress: EgressMode::Off,
+            ..AgentConfig::default()
+        };
+        config.validate().unwrap();
+    }
+
     #[test]
     fn a_secure_hub_is_accepted() {
         for url in ["wss://hub.tailnet.ts.net", "ws://127.0.0.1:8787"] {
@@ -130,6 +274,7 @@ mod tests {
             data_dir: Some(PathBuf::from("/var/lib/aerie")),
             allowed_roots: vec!["/srv/app".to_owned()],
             egress: EgressMode::Netns,
+            mode: AgentMode::Hardened,
         };
         std::fs::write(&path, serde_json::to_string(&config).unwrap()).unwrap();
         assert_eq!(AgentConfig::load(Some(&path)).unwrap(), config);

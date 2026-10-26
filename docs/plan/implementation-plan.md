@@ -917,6 +917,13 @@ Hardened mode controls:
 - No agent-local MCP in v1.
 - No self-update without a signed release and admin approval.
 
+Implemented in Phase 2: the agent has a `mode`, and `hardened` refuses to start
+on a job network, a missing data directory, an empty root list, a root at `/`,
+`/root`, or `/home`, and a root user. `aerie-agent doctor` reports the mode and
+the refusals. The controls that need operating-system support, which are the
+dedicated user, the rlimits, `no_new_privs`, Landlock, and seccomp, are not in
+the build.
+
 #### Hub installer flow
 
 1. Preflight:

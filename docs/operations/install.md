@@ -164,6 +164,26 @@ tailnet for the operator.
 
 `--no-tailscale` keeps the hub on loopback and skips the check.
 
+## Agent modes
+
+The installer sets up a hub and not an agent. When you write the agent config by
+hand, choose the mode deliberately:
+
+```json
+{
+  "mode": "hardened",
+  "hub_url": "wss://hub.example.ts.net",
+  "data_dir": "/var/lib/aerie",
+  "egress": "netns",
+  "allowed_roots": ["/srv/project"]
+}
+```
+
+`hardened` refuses a job network, a missing data directory, no roots, `/`,
+`/root`, `/home`, and root. The refusal names the setting, so the agent does not
+start on a config that contradicts the choice. See
+[docs/components/agent.md](../components/agent.md).
+
 ## What is not automated
 
 - The group, the service user, and the service unit. The packages install the

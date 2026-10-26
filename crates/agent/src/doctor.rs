@@ -11,7 +11,7 @@ use aerie_policy::{PolicyBundle, PolicyEngine, Request};
 
 use aerie_installer::doctor::{Finding, Report};
 
-use crate::config::AgentConfig;
+use crate::config::{AgentConfig, AgentMode};
 
 /// The policy bundle that ships with this build.
 ///
@@ -99,6 +99,23 @@ pub fn doctor(config_path: Option<&Path>) -> Result<Report> {
         }
     };
 
+    report.push(Finding::pass(
+        "mode",
+        &format!("{} mode", config.mode.as_str()),
+    ));
+    if config.mode == AgentMode::Hardened && !config.allowed_roots.is_empty() {
+        for root in &config.allowed_roots {
+            let trimmed = root.trim().trim_end_matches('/');
+            if trimmed.is_empty() || matches!(trimmed, "/root" | "/home") {
+                report.push(Finding::fail(
+                    "root-scope",
+                    &format!("{root} is too wide for hardened mode"),
+                    "name the project directory in allowed_roots",
+                ));
+                break;
+            }
+        }
+    }
     if let Err(error) = config.validate() {
         report.push(Finding::fail(
             "config-values",
