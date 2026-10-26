@@ -61,8 +61,9 @@ Dokploy runs services. A build job is not a service, so treat it as a one-shot:
 3. Open a terminal on the container and copy the file out, or mount the volume
    on a helper container.
 
-The Compose file sets `APP_VERSION` to `0.0.0`. Change it, or pass the workspace
-version at deploy time, or the file name will not match the build.
+Set `APP_VERSION` in the Dokploy environment, or the file name will not match the
+build. The Compose file falls back to `0.0.0`, which is the workspace version at
+the time of writing, and a stale fallback is worse than a failed build.
 
 This is a compromise, not a design. Dokploy is a deployment platform, and an
 artefact that a release needs should come from a build that records what it

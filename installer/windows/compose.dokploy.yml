@@ -17,7 +17,10 @@ services:
       dockerfile: installer/windows/Dockerfile
       target: artefacts
       args:
-        APP_VERSION: "0.0.0"
+        # Set APP_VERSION in the Dokploy environment, or the file name will not
+        # match the build. The default is the workspace version at the time this
+        # file was written.
+        APP_VERSION: "${APP_VERSION:-0.0.0}"
     volumes:
       - aerie-dist:/out
     restart: "no"
