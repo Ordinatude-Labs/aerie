@@ -1,0 +1,590 @@
+//! An OpenAI-compatible chat client.
+//!
+//! The client sends one request and reads one reply. It uses the TLS stack
+//! that the workspace already uses: rustls with the public roots. The key
+//! lives in [`SecretKey`], so a log line or an error cannot show it.
+//!
+//! A remote plaintext base URL is refused. A loopback address may use
+//! `http://`, because the traffic does not leave the machine.
+
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+
+use aerie_core::{AerieError, Result};
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, RootCertStore};
+use serde_json::json;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+use zeroize::Zeroize;
+
+use crate::Message;
+use crate::is_transport_safe_url;
+
+/// The time allowed for one request and its reply.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The largest response that the client reads.
+const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// The largest provider message that an error keeps.
+const MAX_PROVIDER_MESSAGE: usize = 500;
+
+/// An API key that never appears in a log.
+///
+/// `Debug` prints `Secret(<redacted>)`. The buffer is zeroed on drop.
+pub struct SecretKey {
+    inner: String,
+}
+
+impl SecretKey {
+    /// Wraps a key.
+    #[must_use]
+    pub fn new(value: impl Into<String>) -> Self {
+        Self {
+            inner: value.into(),
+        }
+    }
+
+    /// Returns the key for the one request that needs it.
+    ///
+    /// Do not store the result.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.inner
+    }
+
+    /// Returns true when the key is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+}
+
+impl fmt::Debug for SecretKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret(<redacted>)")
+    }
+}
+
+impl Drop for SecretKey {
+    fn drop(&mut self) {
+        self.inner.zeroize();
+    }
+}
+
+/// The configuration for one provider endpoint.
+#[derive(Debug)]
+pub struct Config {
+    /// The base URL, for example `https://api.example.com/v1`.
+    pub base_url: String,
+    /// The API key.
+    pub api_key: SecretKey,
+    /// The model identifier.
+    pub model: String,
+}
+
+impl Config {
+    /// Checks the base URL, the key, and the model.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AerieError::Config`] when the base URL is plaintext and remote,
+    /// when the key is empty, or when the model is empty.
+    pub fn validate(&self) -> Result<()> {
+        if !is_transport_safe_url(&self.base_url) {
+            return Err(AerieError::Config(format!(
+                "the provider base URL must use https, unless it is loopback: {}",
+                self.base_url
+            )));
+        }
+        if self.api_key.is_empty() {
+            return Err(AerieError::Config("the provider key is empty".to_owned()));
+        }
+        if self.model.trim().is_empty() {
+            return Err(AerieError::Config("the provider model is empty".to_owned()));
+        }
+        Ok(())
+    }
+}
+
+/// One request that is ready to send.
+#[derive(Debug, Eq, PartialEq)]
+pub struct PreparedRequest {
+    /// The full URL.
+    pub url: String,
+    /// The JSON body.
+    pub body: String,
+}
+
+/// Builds the URL and the JSON body for one call, without a network.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Config`] when the configuration fails validation or
+/// the base URL does not parse. Returns [`AerieError::Internal`] when the body
+/// cannot be encoded.
+pub fn prepare(config: &Config, messages: &[Message]) -> Result<PreparedRequest> {
+    config.validate()?;
+    let endpoint = Endpoint::parse(&config.base_url)?;
+    let body = serde_json::to_string(&json!({
+        "model": config.model,
+        "messages": messages,
+    }))
+    .map_err(|e| AerieError::Internal(format!("cannot encode the provider request: {e}")))?;
+    Ok(PreparedRequest {
+        url: endpoint.url(),
+        body,
+    })
+}
+
+/// Sends one chat request and returns the reply text.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Config`] when the configuration is invalid, the
+/// connection or the TLS handshake fails, the provider answers with a non-2xx
+/// status, or the response holds no reply. The message never holds the key.
+pub async fn complete(config: &Config, messages: &[Message]) -> Result<String> {
+    let prepared = prepare(config, messages)?;
+    let endpoint = Endpoint::parse(&config.base_url)?;
+    let exchange = exchange(&endpoint, &prepared, config.api_key.expose());
+    let raw = tokio::time::timeout(REQUEST_TIMEOUT, exchange)
+        .await
+        .map_err(|_| {
+            AerieError::Config(format!(
+                "the provider did not answer within {} s",
+                REQUEST_TIMEOUT.as_secs()
+            ))
+        })??;
+    decode_response(&raw, config.api_key.expose())
+}
+
+/// One parsed base URL.
+#[derive(Debug, Eq, PartialEq)]
+struct Endpoint {
+    host: String,
+    port: u16,
+    tls: bool,
+    path: String,
+}
+
+impl Endpoint {
+    fn parse(base_url: &str) -> Result<Self> {
+        let (tls, rest) = if let Some(rest) = base_url.strip_prefix("https://") {
+            (true, rest)
+        } else if let Some(rest) = base_url.strip_prefix("http://") {
+            (false, rest)
+        } else {
+            return Err(AerieError::Config(
+                "the provider base URL must start with https:// or http://".to_owned(),
+            ));
+        };
+        let (authority, path) = match rest.find('/') {
+            Some(index) => (&rest[..index], &rest[index..]),
+            None => (rest, ""),
+        };
+        if authority.is_empty() {
+            return Err(AerieError::Config(
+                "the provider base URL has no host".to_owned(),
+            ));
+        }
+        let (host, port) = split_authority(authority, tls)?;
+        Ok(Self {
+            host,
+            port,
+            tls,
+            path: path.trim_end_matches('/').to_owned(),
+        })
+    }
+
+    fn url(&self) -> String {
+        let scheme = if self.tls { "https" } else { "http" };
+        let default = if self.tls { 443 } else { 80 };
+        let host = if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        if self.port == default {
+            format!("{scheme}://{host}{}", self.request_path())
+        } else {
+            format!("{scheme}://{host}:{}{}", self.port, self.request_path())
+        }
+    }
+
+    fn request_path(&self) -> String {
+        format!("{}/chat/completions", self.path)
+    }
+
+    fn host_header(&self) -> String {
+        let default = if self.tls { 443 } else { 80 };
+        let host = if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        if self.port == default {
+            host
+        } else {
+            format!("{host}:{}", self.port)
+        }
+    }
+}
+
+/// Splits an authority into a host and a port.
+fn split_authority(authority: &str, tls: bool) -> Result<(String, u16)> {
+    let default = if tls { 443 } else { 80 };
+    if let Some(rest) = authority.strip_prefix('[') {
+        let end = rest.find(']').ok_or_else(|| {
+            AerieError::Config("the provider base URL has an invalid IPv6 host".to_owned())
+        })?;
+        let host = &rest[..end];
+        let after = &rest[end + 1..];
+        let port = if after.is_empty() {
+            default
+        } else if let Some(port) = after.strip_prefix(':') {
+            parse_port(port)?
+        } else {
+            return Err(AerieError::Config(
+                "the provider base URL has text after the IPv6 host".to_owned(),
+            ));
+        };
+        return Ok((host.to_owned(), port));
+    }
+    match authority.rsplit_once(':') {
+        Some((host, port)) if !host.is_empty() => Ok((host.to_owned(), parse_port(port)?)),
+        _ => Ok((authority.to_owned(), default)),
+    }
+}
+
+fn parse_port(text: &str) -> Result<u16> {
+    text.parse::<u16>().map_err(|_| {
+        AerieError::Config(format!("the provider base URL has an invalid port: {text}"))
+    })
+}
+
+/// A stream that is either plain TCP or TLS.
+trait IoStream: AsyncRead + AsyncWrite + Unpin + Send {}
+
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> IoStream for T {}
+
+/// Connects to the endpoint and returns the stream.
+async fn connect(endpoint: &Endpoint) -> Result<Box<dyn IoStream>> {
+    let tcp = TcpStream::connect((endpoint.host.as_str(), endpoint.port))
+        .await
+        .map_err(|e| {
+            AerieError::Config(format!(
+                "cannot connect to {}:{}: {e}",
+                endpoint.host, endpoint.port
+            ))
+        })?;
+    let _ = tcp.set_nodelay(true);
+    if !endpoint.tls {
+        return Ok(Box::new(tcp));
+    }
+    let connector = TlsConnector::from(Arc::new(client_config()?));
+    let name = ServerName::try_from(endpoint.host.clone()).map_err(|e| {
+        AerieError::Config(format!("`{}` is not a server name: {e}", endpoint.host))
+    })?;
+    let tls = connector
+        .connect(name, tcp)
+        .await
+        .map_err(|e| AerieError::Config(format!("cannot start TLS with {}: {e}", endpoint.host)))?;
+    Ok(Box::new(tls))
+}
+
+/// Builds the client configuration with the public roots and the ring provider.
+fn client_config() -> Result<ClientConfig> {
+    // rustls needs one process-wide provider. A second install is not an error:
+    // it means that another part of the process already installed one.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    Ok(ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth())
+}
+
+/// Sends one prepared request and returns the raw response.
+async fn exchange(endpoint: &Endpoint, request: &PreparedRequest, key: &str) -> Result<Vec<u8>> {
+    let mut stream = connect(endpoint).await?;
+    let head = format!(
+        "POST {} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        endpoint.request_path(),
+        endpoint.host_header(),
+        request.body.len()
+    );
+    stream
+        .write_all(head.as_bytes())
+        .await
+        .map_err(|e| AerieError::Config(format!("cannot send the provider request: {e}")))?;
+    stream
+        .write_all(request.body.as_bytes())
+        .await
+        .map_err(|e| AerieError::Config(format!("cannot send the provider body: {e}")))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| AerieError::Config(format!("cannot flush the provider request: {e}")))?;
+
+    let mut raw = Vec::new();
+    stream
+        .take(MAX_RESPONSE_BYTES)
+        .read_to_end(&mut raw)
+        .await
+        .map_err(|e| AerieError::Config(format!("cannot read the provider reply: {e}")))?;
+    Ok(raw)
+}
+
+/// Returns the status, the headers, and the body of a response.
+fn split_response(raw: &[u8]) -> Result<(&[u8], &[u8])> {
+    if let Some(index) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+        return Ok((&raw[..index], &raw[index + 4..]));
+    }
+    if let Some(index) = raw.windows(2).position(|window| window == b"\n\n") {
+        return Ok((&raw[..index], &raw[index + 2..]));
+    }
+    Err(AerieError::Config(
+        "the provider response has no header terminator".to_owned(),
+    ))
+}
+
+/// Reads the status and the body of a response and returns the reply text.
+fn decode_response(raw: &[u8], key: &str) -> Result<String> {
+    let (head, body) = split_response(raw)?;
+    let head = std::str::from_utf8(head).map_err(|_| {
+        AerieError::Config("the provider sent response headers that are not UTF-8".to_owned())
+    })?;
+    let mut lines = head.lines();
+    let status_line = lines
+        .next()
+        .ok_or_else(|| AerieError::Config("the provider sent an empty status line".to_owned()))?;
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|text| text.parse::<u16>().ok())
+        .ok_or_else(|| {
+            AerieError::Config(format!(
+                "the provider sent an invalid status line: {status_line}"
+            ))
+        })?;
+
+    let mut content_length = None;
+    let mut chunked = false;
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            let name = name.trim().to_ascii_lowercase();
+            let value = value.trim();
+            if name == "content-length" {
+                content_length = value.parse::<usize>().ok();
+            }
+            if name == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked") {
+                chunked = true;
+            }
+        }
+    }
+
+    let body = if chunked {
+        decode_chunked(body)?
+    } else if let Some(length) = content_length {
+        body.get(..length)
+            .ok_or_else(|| {
+                AerieError::Config(format!(
+                    "the provider response is shorter than its content length ({length} bytes)"
+                ))
+            })?
+            .to_vec()
+    } else {
+        body.to_vec()
+    };
+
+    if !(200..300).contains(&status) {
+        return Err(AerieError::Config(format!(
+            "the provider returned HTTP {status}: {}",
+            redact(&provider_message(&body), key)
+        )));
+    }
+    reply_content(&body)
+}
+
+/// Replaces the key in a provider text, because a provider may echo it.
+fn redact(text: &str, key: &str) -> String {
+    if key.is_empty() {
+        return text.to_owned();
+    }
+    text.replace(key, "Secret(<redacted>)")
+}
+
+/// Decodes an HTTP chunked body.
+fn decode_chunked(body: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut rest = body;
+    loop {
+        let end = rest
+            .windows(2)
+            .position(|window| window == b"\r\n")
+            .ok_or_else(|| {
+                AerieError::Config("the provider sent a truncated chunk header".to_owned())
+            })?;
+        let line = std::str::from_utf8(&rest[..end]).map_err(|_| {
+            AerieError::Config("the provider sent a chunk header that is not UTF-8".to_owned())
+        })?;
+        let size_text = line.split(';').next().unwrap_or(line).trim();
+        let size = usize::from_str_radix(size_text, 16).map_err(|_| {
+            AerieError::Config(format!(
+                "the provider sent an invalid chunk size: {size_text}"
+            ))
+        })?;
+        rest = &rest[end + 2..];
+        if size == 0 {
+            return Ok(out);
+        }
+        let chunk = rest
+            .get(..size)
+            .ok_or_else(|| AerieError::Config("the provider sent a truncated chunk".to_owned()))?;
+        out.extend_from_slice(chunk);
+        rest = rest
+            .get(size..)
+            .ok_or_else(|| AerieError::Config("the provider sent a truncated chunk".to_owned()))?;
+        rest = rest.strip_prefix(b"\r\n").unwrap_or(rest);
+    }
+}
+
+/// Returns the provider message from an error body.
+fn provider_message(body: &[u8]) -> String {
+    let text = String::from_utf8_lossy(body);
+    let message = serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("error")
+                .and_then(|error| error.get("message"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| text.trim().to_owned());
+    let message = message.trim();
+    if message.is_empty() {
+        return "no message".to_owned();
+    }
+    message.chars().take(MAX_PROVIDER_MESSAGE).collect()
+}
+
+/// Returns `choices[0].message.content`.
+fn reply_content(body: &[u8]) -> Result<String> {
+    let value: serde_json::Value = serde_json::from_slice(body)
+        .map_err(|e| AerieError::Config(format!("the provider response is not JSON: {e}")))?;
+    value
+        .get("choices")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|choices| choices.first())
+        .and_then(|choice| choice.get("message"))
+        .and_then(|message| message.get("content"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            AerieError::Config("the provider response has no choices[0].message.content".to_owned())
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(base_url: &str) -> Config {
+        Config {
+            base_url: base_url.to_owned(),
+            api_key: SecretKey::new("sk-test-secret"),
+            model: "gpt-4o-mini".to_owned(),
+        }
+    }
+
+    fn user(content: &str) -> Message {
+        Message::User {
+            content: content.to_owned(),
+        }
+    }
+
+    #[test]
+    fn the_url_and_body_are_built_from_the_config() {
+        let config = config("https://api.example.com/v1/");
+        let prepared = prepare(&config, &[user("hi")]).unwrap();
+        assert_eq!(prepared.url, "https://api.example.com/v1/chat/completions");
+        let body: serde_json::Value = serde_json::from_str(&prepared.body).unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "model": "gpt-4o-mini",
+                "messages": [{"role": "user", "content": "hi"}],
+            })
+        );
+    }
+
+    #[test]
+    fn the_url_keeps_a_non_default_port() {
+        let config = config("http://127.0.0.1:11434/v1");
+        let prepared = prepare(&config, &[]).unwrap();
+        assert_eq!(prepared.url, "http://127.0.0.1:11434/v1/chat/completions");
+    }
+
+    #[test]
+    fn debug_of_the_config_redacts_the_key() {
+        let config = config("https://api.example.com/v1");
+        let text = format!("{config:?}");
+        assert!(!text.contains("sk-test-secret"));
+        assert!(text.contains("Secret(<redacted>)"));
+        assert_eq!(format!("{:?}", config.api_key), "Secret(<redacted>)");
+    }
+
+    #[test]
+    fn a_plaintext_remote_base_url_is_refused() {
+        let config = config("http://api.example.com/v1");
+        let error = prepare(&config, &[user("hi")]).unwrap_err();
+        assert!(matches!(error, AerieError::Config(_)));
+        assert!(!error.to_string().contains("sk-test-secret"));
+    }
+
+    #[test]
+    fn a_plaintext_loopback_base_url_is_allowed() {
+        assert!(prepare(&config("http://127.0.0.1:11434/v1"), &[]).is_ok());
+        assert!(prepare(&config("http://localhost:11434/v1"), &[]).is_ok());
+    }
+
+    #[test]
+    fn a_non_2xx_status_carries_the_provider_message() {
+        let raw = b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\n\r\n\
+                    {\"error\":{\"message\":\"invalid api key\"}}";
+        let error = decode_response(raw, "sk-test-secret").unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("401"));
+        assert!(text.contains("invalid api key"));
+        assert!(!text.contains("sk-test-secret"));
+    }
+
+    #[test]
+    fn a_provider_that_echoes_the_key_does_not_leak_it() {
+        let raw = b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\n\r\n\
+                    {\"error\":{\"message\":\"bad key sk-test-secret\"}}";
+        let error = decode_response(raw, "sk-test-secret").unwrap_err();
+        let text = error.to_string();
+        assert!(!text.contains("sk-test-secret"));
+        assert!(text.contains("Secret(<redacted>)"));
+    }
+
+    #[test]
+    fn a_reply_is_read_from_the_first_choice() {
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 45\r\n\r\n\
+                    {\"choices\":[{\"message\":{\"content\":\"hello\"}}]}";
+        assert_eq!(decode_response(raw, "sk-test-secret").unwrap(), "hello");
+    }
+
+    #[test]
+    fn a_chunked_reply_is_decoded() {
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+                    5\r\n{\"cho\r\n25\r\nices\":[{\"message\":{\"content\":\"hi\"}}]}\r\n0\r\n\r\n";
+        assert_eq!(decode_response(raw, "sk-test-secret").unwrap(), "hi");
+    }
+}

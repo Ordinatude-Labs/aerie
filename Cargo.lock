@@ -58,6 +58,7 @@ version = "0.0.0"
 dependencies = [
  "aerie-core",
  "aerie-installer",
+ "aerie-llm",
  "aerie-policy",
  "aerie-protocol",
  "aerie-store",
@@ -101,10 +102,14 @@ name = "aerie-llm"
 version = "0.0.0"
 dependencies = [
  "aerie-core",
+ "rustls",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
+ "tokio-rustls",
+ "webpki-roots 0.26.11",
+ "zeroize",
 ]
 
 [[package]]

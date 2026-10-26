@@ -135,7 +135,20 @@ The running record of what the build proved is plan
 | An admin channel, so the command line does not open the store | done | `crates/hub/src/admin.rs`, `admin.sock` at `0600` |
 | Two fake agents against one listener, with a restart | done | `transport::integration::two_machines_run_their_own_jobs_and_the_queue_survives_a_restart` |
 
-### Phase 2 status
+### Phase 3 status
+
+Status: started. Last update 2026-10-26.
+
+| Work package | State | Evidence |
+|---|---|---|
+| OpenAI-compatible chat client | done | `crates/llm/src/client.rs`: request build, HTTP over rustls, chunked and content-length bodies, 16 MiB cap, 60 s timeout |
+| The provider key never prints | done | `SecretKey` with a redacting `Debug`, a test that formats the config and looks for the key |
+| The call goes through the broker | done | `crates/hub/src/provider.rs` takes a broker slot and returns `Busy` unchanged |
+| Provider test command | done | `aerie-hub provider test --base-url --model`, key on standard input only, plaintext remote URL refused |
+| Planner and orchestrator | pending | |
+| Chat surface in the UI | pending | |
+
+## Phase 2 status
 
 Status: complete, with three items carried into Phase 2 by dependency. Last update 2026-10-26.
 

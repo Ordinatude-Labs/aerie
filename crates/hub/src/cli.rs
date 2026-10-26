@@ -127,6 +127,28 @@ pub enum Command {
         #[command(subcommand)]
         action: PkiAction,
     },
+    /// Provider commands.
+    Provider {
+        /// The provider action.
+        #[command(subcommand)]
+        action: ProviderAction,
+    },
+}
+
+/// Provider actions.
+#[derive(Clone, Debug, Subcommand)]
+pub enum ProviderAction {
+    /// Send one request to a provider, directly and without the broker.
+    ///
+    /// The key is read from standard input only.
+    Test {
+        /// The base URL, for example `https://api.example.com/v1`.
+        #[arg(long)]
+        base_url: String,
+        /// The model identifier.
+        #[arg(long)]
+        model: String,
+    },
 }
 
 /// Fleet actions.
@@ -339,6 +361,11 @@ impl Cli {
 
     async fn run_async(self) -> Result<()> {
         let Cli { data_dir, command } = self;
+        // A provider test needs no store, so it returns before the data
+        // directory is created.
+        if let Command::Provider { action } = &command {
+            return run_provider(action.clone()).await;
+        }
         std::fs::create_dir_all(&data_dir)
             .map_err(|e| AerieError::Storage(format!("data directory: {e}")))?;
         let path = data_dir.join("aerie.db");
@@ -443,6 +470,8 @@ impl Cli {
             Command::Fleet { action } => run_fleet(&data_dir, store.pool(), action).await,
             Command::Backup { to, json } => backup(&store, &to, json).await,
             Command::Doctor { json } => doctor(&data_dir, &store, json).await,
+            // The provider command returned before the store opened.
+            Command::Provider { action } => run_provider(action).await,
             Command::Serve {
                 bind,
                 allow_remote,
@@ -595,6 +624,37 @@ async fn scoped_machine(
     let machine_id = aerie_core::MachineId::parse(&machine)?.to_string();
     aerie_store::jobs::machine_status(pool, &machine_id).await?;
     Ok(Some(machine_id))
+}
+
+/// Sends one request to a provider and prints the reply.
+async fn run_provider(action: ProviderAction) -> Result<()> {
+    match action {
+        ProviderAction::Test { base_url, model } => {
+            let mut key = String::new();
+            std::io::stdin()
+                .read_to_string(&mut key)
+                .map_err(|e| AerieError::Invalid(format!("read the provider key: {e}")))?;
+            let end = key.trim_end_matches(['\n', '\r']).len();
+            key.truncate(end);
+            if key.is_empty() {
+                return Err(AerieError::Invalid(
+                    "the provider key is empty; pipe it on standard input".to_owned(),
+                ));
+            }
+            let config = aerie_llm::Config {
+                base_url,
+                api_key: aerie_llm::SecretKey::new(key),
+                model,
+            };
+            config.validate()?;
+            let messages = [aerie_llm::Message::User {
+                content: "Reply with the word ok.".to_owned(),
+            }];
+            let reply = aerie_llm::complete(&config, &messages).await?;
+            println!("{reply}");
+            Ok(())
+        }
+    }
 }
 
 /// Runs a certificate authority action.

@@ -11,6 +11,7 @@
 mod admin;
 mod broker;
 mod cli;
+mod provider;
 mod session;
 mod tls;
 mod transport;

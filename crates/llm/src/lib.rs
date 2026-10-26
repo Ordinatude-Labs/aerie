@@ -1,14 +1,31 @@
-//! Provider-neutral OpenAI-compatible model client
+//! Provider-neutral OpenAI-compatible model client.
 //!
-//! Phase 0 holds the data types and the cost math. The HTTP client lands in
-//! Phase 3, behind the same interface.
+//! The crate holds the data types, the cost math, and the HTTP client. The hub
+//! calls the client through its broker, so one provider instance paces its
+//! calls.
 
 #![cfg_attr(
     test,
     allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, missing_docs)
 )]
 
+pub mod client;
+
 use serde::{Deserialize, Serialize};
+
+pub use client::{Config, PreparedRequest, SecretKey, complete, prepare};
+
+/// Returns true when a URL uses TLS or a loopback address.
+///
+/// A provider call carries the conversation and the key, so a plaintext
+/// remote URL is refused.
+#[must_use]
+pub fn is_transport_safe_url(url: &str) -> bool {
+    url.starts_with("https://")
+        || url.starts_with("http://127.0.0.1")
+        || url.starts_with("http://localhost")
+        || url.starts_with("http://[::1]")
+}
 
 /// The interface that a provider client implements.
 ///
@@ -58,11 +75,7 @@ impl ProviderConfig {
     /// remote URL is refused.
     #[must_use]
     pub fn is_transport_safe(&self) -> bool {
-        let url = self.base_url.as_str();
-        url.starts_with("https://")
-            || url.starts_with("http://127.0.0.1")
-            || url.starts_with("http://localhost")
-            || url.starts_with("http://[::1]")
+        is_transport_safe_url(&self.base_url)
     }
 }
 
@@ -144,6 +157,9 @@ pub enum ChatMessage {
         content: String,
     },
 }
+
+/// One message in an OpenAI-compatible request.
+pub type Message = ChatMessage;
 
 /// A chat request.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]

@@ -16,6 +16,7 @@ path = "src/main.rs"
 [dependencies]
 aerie-core.workspace = true
 aerie-installer.workspace = true
+aerie-llm.workspace = true
 aerie-policy.workspace = true
 aerie-protocol.workspace = true
 aerie-store.workspace = true
