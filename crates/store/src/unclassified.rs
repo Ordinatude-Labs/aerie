@@ -246,8 +246,9 @@ fn case_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Case> {
     })
 }
 
-/// Records a new case at the `frozen` stage, holds the named machine, and writes
-/// one audit row.
+/// Records a new case at the `frozen` stage, holds the named machine, asks the
+/// machine's running jobs to stop through the freeze path, and writes one audit
+/// row.
 ///
 /// The audit row holds the case identifier, the project, the subject, and the
 /// reason. It never holds the detail text.
@@ -304,6 +305,17 @@ pub async fn enter(
             pool,
             machine,
             &format!("unclassified case {id} waits for the owner"),
+        )
+        .await?;
+        // The hold stops new work. The running work has to stop as well, and it
+        // has to stop through the freeze path, because the process state is the
+        // evidence that triage reads. A cancel with this reason reaches the
+        // agent, which revokes egress, stops the group, verifies the stop, and
+        // records the report before it kills.
+        fleet::cancel_running_machine_with_reason(
+            pool,
+            machine,
+            crate::jobs::CancelReason::Unclassified,
         )
         .await?;
     }
@@ -694,6 +706,99 @@ mod tests {
         assert!(detail.contains(&case.id));
         assert!(detail.contains("unmodeled_event"));
         assert!(!detail.contains("an event arrived"));
+    }
+
+    #[tokio::test]
+    async fn entry_asks_the_machines_running_work_to_freeze() {
+        let store = store().await;
+        sqlx::query(
+            "INSERT INTO machines (id, name, hostname, os, arch, agent_version, status, created_at) \
+             VALUES ('m-1', 'm', 'h', 'linux', 'x86_64', '0', 'active', 0)",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let job = uuid::Uuid::new_v4().to_string();
+        crate::jobs::create_job(
+            store.pool(),
+            &crate::jobs::NewJob {
+                machine_id: "m-1",
+                conversation_id: None,
+                argv: &["true".to_owned()],
+                cwd: "/tmp",
+                env_json: "{}",
+                risk_class: "R0",
+                network_policy: "none",
+                requested_by: None,
+            },
+            &job,
+        )
+        .await
+        .unwrap();
+        crate::jobs::mark_running(store.pool(), &job).await.unwrap();
+
+        let _case = frozen_case(store.pool()).await;
+
+        let reason: Option<String> =
+            sqlx::query_scalar("SELECT cancel_reason FROM jobs WHERE id = ?")
+                .bind(&job)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(
+            reason.as_deref(),
+            Some("unclassified"),
+            "a case must stop the running work through the freeze path and not kill it"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_case_without_a_machine_cancels_nothing() {
+        let store = store().await;
+        sqlx::query(
+            "INSERT INTO machines (id, name, hostname, os, arch, agent_version, status, created_at) \
+             VALUES ('m-1', 'm', 'h', 'linux', 'x86_64', '0', 'active', 0)",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let job = uuid::Uuid::new_v4().to_string();
+        crate::jobs::create_job(
+            store.pool(),
+            &crate::jobs::NewJob {
+                machine_id: "m-1",
+                conversation_id: None,
+                argv: &["true".to_owned()],
+                cwd: "/tmp",
+                env_json: "{}",
+                risk_class: "R0",
+                network_policy: "none",
+                requested_by: None,
+            },
+            &job,
+        )
+        .await
+        .unwrap();
+        crate::jobs::mark_running(store.pool(), &job).await.unwrap();
+
+        enter(
+            store.pool(),
+            "lobby",
+            "task-1",
+            None,
+            Reason::BotConfusion,
+            "a bot is confused",
+        )
+        .await
+        .unwrap();
+
+        let flagged: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM jobs WHERE id = ? AND cancel_requested = 1")
+                .bind(&job)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(flagged, 0, "a case without a machine stops nothing");
     }
 
     #[tokio::test]

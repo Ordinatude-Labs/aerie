@@ -188,6 +188,25 @@ pub async fn clear_machine_hold(pool: &SqlitePool, machine_id: &str) -> Result<b
 /// Returns [`AerieError::Invalid`] when the machine identifier is empty, and
 /// [`AerieError::Storage`] when the write fails.
 pub async fn cancel_running_machine(pool: &SqlitePool, machine_id: &str) -> Result<u64> {
+    cancel_running_machine_with_reason(pool, machine_id, crate::jobs::CancelReason::Fleet).await
+}
+
+/// Asks every running job of one machine to stop for a reason, and returns how
+/// many were asked.
+///
+/// The reason reaches the agent, and the agent chooses the stop path from it: an
+/// unknown-failure stop freezes the group before the kill, and the other reasons
+/// kill directly.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the machine identifier is empty, and
+/// [`AerieError::Storage`] when the write fails.
+pub async fn cancel_running_machine_with_reason(
+    pool: &SqlitePool,
+    machine_id: &str,
+    reason: crate::jobs::CancelReason,
+) -> Result<u64> {
     let machine_id = machine_id.trim();
     if machine_id.is_empty() {
         return Err(AerieError::Invalid(
@@ -195,9 +214,10 @@ pub async fn cancel_running_machine(pool: &SqlitePool, machine_id: &str) -> Resu
         ));
     }
     let result = sqlx::query(
-        "UPDATE jobs SET cancel_requested = 1, cancel_reason = 'fleet' \
+        "UPDATE jobs SET cancel_requested = 1, cancel_reason = ? \
          WHERE machine_id = ? AND status = 'running' AND cancel_requested = 0",
     )
+    .bind(reason.as_str())
     .bind(machine_id)
     .execute(pool)
     .await?;
