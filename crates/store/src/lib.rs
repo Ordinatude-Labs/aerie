@@ -16,6 +16,7 @@
 
 pub mod audit;
 pub mod auth;
+pub mod backup;
 pub mod bootstrap;
 pub mod bundles;
 pub mod enrolment;

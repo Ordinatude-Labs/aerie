@@ -97,6 +97,15 @@ a caller learns at once instead of watching a job sit in the queue.
 running. The doctor reports a hold as a warning, because a hold is a decision and
 not a fault.
 
+## Backup
+
+`aerie-hub backup --to <file>` writes a consistent copy with `VACUUM INTO`,
+refuses to overwrite an existing file, sets mode `0600`, and verifies the copy by
+opening it: the migrations must match and the audit chain must verify. The last
+successful backup is a row in `settings`, and the doctor warns when there is none
+or when it is more than seven days old. See
+[docs/operations/backup-and-restore.md](../operations/backup-and-restore.md).
+
 ## Quarantine
 
 `aerie-hub machine quarantine <id> --reason <text>` moves a machine out of

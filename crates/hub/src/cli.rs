@@ -68,6 +68,15 @@ pub enum Command {
         #[arg(long, default_value_t = 5)]
         heartbeat: u32,
     },
+    /// Write a consistent copy of the database and verify it.
+    Backup {
+        /// The file to write. It must not exist.
+        #[arg(long)]
+        to: std::path::PathBuf,
+        /// Print the summary as JSON, for a script.
+        #[arg(long)]
+        json: bool,
+    },
     /// Stop the whole fleet: cancel every running job and dispatch no new one.
     Fleet {
         /// The action.
@@ -361,6 +370,7 @@ impl Cli {
             } => run_job(&data_dir, &machine, cwd, timeout, &argv).await,
             Command::Machine { action } => run_machine(store.pool(), action).await,
             Command::Fleet { action } => run_fleet(&data_dir, action).await,
+            Command::Backup { to, json } => backup(&store, &to, json).await,
             Command::Doctor { json } => doctor(&data_dir, &store, json).await,
             Command::Serve {
                 bind,
@@ -395,6 +405,47 @@ impl Cli {
 /// The command never touches the database: it asks the listener, which owns it.
 /// That is what lets a command line live somewhere other than the hub once the
 /// remote API exists.
+/// Writes a backup and reports it.
+async fn backup(store: &Store, to: &std::path::Path, json: bool) -> Result<()> {
+    let backup = aerie_store::backup::snapshot(store.pool(), to).await?;
+    if json {
+        let body = json!({
+            "path": backup.path,
+            "schema_version": backup.schema_version,
+            "audit_rows": backup.audit_rows,
+            "audit_head": backup.audit_head,
+            "machines": backup.machines,
+            "jobs": backup.jobs,
+            "bytes": backup.bytes,
+        });
+        println!("{body}");
+    } else {
+        println!(
+            "{}: {} migrations, {} audit rows, {} machines, {} jobs, {} bytes",
+            backup.path,
+            backup.schema_version,
+            backup.audit_rows,
+            backup.machines,
+            backup.jobs,
+            backup.bytes
+        );
+        tracing::info!(
+            path = %backup.path,
+            audit_head = %backup.audit_head,
+            "backup written and verified"
+        );
+    }
+    append_audit(
+        store.pool(),
+        None,
+        None,
+        "backup.written",
+        &json!({"path": backup.path, "audit_head": backup.audit_head, "bytes": backup.bytes}),
+    )
+    .await?;
+    Ok(())
+}
+
 /// Runs a fleet action over the admin channel.
 async fn run_fleet(data_dir: &std::path::Path, action: FleetAction) -> Result<()> {
     let request = match action {
@@ -627,6 +678,35 @@ async fn doctor(data_dir: &std::path::Path, store: &Store, as_json: bool) -> Res
             "no listener is running",
             "start `aerie-hub serve`; `run` and `cancel` need it",
         ));
+    }
+
+    match aerie_store::backup::last(pool).await {
+        Ok(None) => report.push(Finding::warn(
+            "backup",
+            "no backup has succeeded on this hub",
+            "run `aerie-hub backup --to /var/backups/aerie/<name>.db`",
+        )),
+        Ok(Some((when, path))) => {
+            let age = aerie_core::now_unix().saturating_sub(when);
+            let days = age / 86_400;
+            if age > 7 * 86_400 {
+                report.push(Finding::warn(
+                    "backup",
+                    &format!("the last backup was {days} days ago: {path}"),
+                    "run `aerie-hub backup` again, and keep the copy off this machine",
+                ));
+            } else {
+                report.push(Finding::pass(
+                    "backup",
+                    &format!("the last backup is {age}s old"),
+                ));
+            }
+        }
+        Err(error) => report.push(Finding::fail(
+            "backup",
+            error.message(),
+            "the settings table is unreadable; check the database",
+        )),
     }
 
     match aerie_store::fleet::hold(pool).await {
