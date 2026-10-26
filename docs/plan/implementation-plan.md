@@ -4009,6 +4009,7 @@ that only lives in a commit message is lost on the next clone.
 | 34 | A clear that clears nothing must not report success. | `clear_hold` counted the row it updated, and the seeded hold row is always there, so a release on a running fleet said it had released a hold. A caller cannot tell a no-op from a change, which is how a script reports a stop that never happened. The update now matches only a set row. | 7.10, 7.49.18 |
 | 35 | A `wss://` hub URL passed validation and could not connect. | The config refused a plaintext remote URL and accepted `wss://`, and the agent binary had no TLS stack compiled in, so the only URL that passed validation for a remote hub could never work. The feature is on, and the process installs the rustls provider at start: without one, a `wss://` dial aborts the process instead of returning an error. | 7.2, 7.49.19 |
 | 36 | A remote job ignored the working directory that the hub asked for. | `aerie-hub run --cwd /etc` stored `/etc` in the row and the agent ran the process in the first allowed root, so a caller read one directory and the work happened in another. The directory now travels in `JobSpec`, the guard approves it, and the runner uses it. The guard itself was also missing: the config had `allowed_roots` and nothing enforced them. | 7.2, 7.49.20 |
+| 37 | A new dependency pulled a crate with a known denial-of-service advisory. | `rcgen` for the private CA resolved `time` 0.3.45, which RUSTSEC-2026-0009 rates medium: a stack exhaustion on a crafted value. The gate runs `cargo audit`, so the build stopped before the commit rather than after a release. `time` is at 0.3.47, and the workspace minimum Rust version moved from 1.85 to 1.88 because that fix needs it. | 4.1, 7.49.21 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -6807,4 +6808,19 @@ takes the first root, because it has no directory to honour.
 The same pass closed the other open Phase 1 rows: the binary integrity hash, the
 audit row for every job, orphan detection, and terminals and files off by
 default. See rows 36 and the Phase 1 table.
+
+#### 7.49.21 The private CA and its dependency
+
+The CA needs certificate generation, so the hub gained `rcgen`. That brought
+`time` 0.3.45, and `cargo audit` refused the tree: RUSTSEC-2026-0009 is a stack
+exhaustion on a crafted value, rated medium. The fix is `time` 0.3.47, and that
+release needs Rust 1.88, so the workspace minimum moved from 1.85. The
+alternative was to keep an advisory in a security product, which is not a
+trade.
+
+The move also woke three clippy lints that the old minimum had suppressed,
+because clippy reads the MSRV: `is_multiple_of` replaces four hand-written
+modulo checks, and one nested `if let` became a single `if let` chain.
+
+See row 37.
 

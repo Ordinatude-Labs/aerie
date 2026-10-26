@@ -27,6 +27,7 @@ pub mod keys;
 pub mod keystore;
 pub mod master_key;
 pub mod passkey;
+pub mod pki;
 pub mod pool;
 pub mod recovery;
 pub mod secret_store;

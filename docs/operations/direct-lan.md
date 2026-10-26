@@ -1,8 +1,9 @@
 # Direct LAN
 
-Status: not implemented. The transport in the build is a plaintext WebSocket on
-loopback, or a WebSocket behind `tailscale serve`. There is no TLS listener in
-the hub and no mutual TLS anywhere.
+Status: partial. The hub serves TLS 1.3 with a required client certificate
+when it is given a certificate, a key, and a client CA, and it holds a private CA
+that issues and renews per-agent certificates. Renewal over the agent channel
+and the subnet allowlist are not built.
 
 This document says what direct LAN mode must do, and what a reader may and may
 not assume today.
@@ -19,8 +20,8 @@ Parent: [docs/README.md](../README.md).
 | --- | --- |
 | Loopback WebSocket for the agent | Built. `aerie-hub serve` binds `127.0.0.1` and refuses a remote plaintext bind. |
 | Tailscale HTTPS in front of loopback | Planned by the installer; the tailnet on the development host has no certificate, so it has not run. |
-| TLS listener in the hub | Not built. |
-| Private CA, server certificate, per-agent client certificates | Not built. |
+| TLS listener in the hub | Built: `serve --tls-cert --tls-key --client-ca`. |
+| Private CA, server certificate, per-agent client certificates | Built: `aerie-hub pki show`, `pki issue`, `pki renew`. |
 | Certificate renewal over the authenticated channel | Not built. |
 | Subnet allowlist and firewall rules | Not built. |
 

@@ -455,6 +455,13 @@ async fn run_remote_job(job: RemoteJob) {
             argv: &start.argv,
             timeout,
             egress: config.egress,
+            // The wire form is already the policy crate type, decoded from the
+            // `none`, `hub`, or `allowlist` string.
+            network_policy: start.network_policy,
+            // The allowlist policy has no configured addresses yet, so an
+            // `allowlist` job is refused by `wrap_policy` (fail closed) rather
+            // than run with no rules.
+            allowlist: None,
             job_id: Some(&job_id),
             sink: Some(&events_ref),
             cancel: Some(&cancel),

@@ -121,12 +121,88 @@ pub struct JobSpec<'a> {
     pub timeout: Duration,
     /// How to isolate the job from the network.
     pub egress: crate::egress::EgressMode,
+    /// The network policy for the job.
+    pub network_policy: aerie_policy::NetworkPolicy,
+    /// The approved egress allowlist. An `allowlist` policy needs this value,
+    /// and a missing value refuses the job.
+    pub allowlist: Option<&'a crate::nft::Allowlist>,
     /// The job identifier. The hub assigns one; a local run gets a new one.
     pub job_id: Option<&'a str>,
     /// Where the events go, when a caller is watching.
     pub sink: Option<&'a EventSink>,
     /// Set to true when the caller wants the process tree killed.
     pub cancel: Option<&'a tokio::sync::watch::Receiver<bool>>,
+}
+
+/// The exit status that the limit script returns when a limit cannot be set.
+#[cfg(unix)]
+const LIMIT_FAILED: &str = " || exit 125";
+
+/// The shell that runs the limit script.
+///
+/// `bash` sets all four limits. A POSIX shell may refuse `ulimit -u`, and a
+/// limit that cannot be set stops the job, so `bash` is used when it is there.
+#[cfg(unix)]
+fn limit_shell() -> &'static str {
+    ["/bin/bash", "/usr/bin/bash"]
+        .into_iter()
+        .find(|path| std::path::Path::new(path).exists())
+        .unwrap_or("sh")
+}
+
+/// Appends one `ulimit` line to the limit script.
+#[cfg(unix)]
+fn push_limit(script: &mut String, flag: &str, value: u64) {
+    script.push_str("ulimit ");
+    script.push_str(flag);
+    script.push(' ');
+    script.push_str(&value.to_string());
+    script.push_str(LIMIT_FAILED);
+    script.push_str("; ");
+}
+
+/// Wraps a job vector in the script that applies the sandbox limits.
+///
+/// The script is a constant plus numbers from the config, and the argv arrives
+/// as positional parameters, so no caller data is interpolated into shell text.
+/// Each limit line stops the job when the host cannot set the limit.
+///
+/// The limit script is the safe part of the rule set. Landlock and seccomp are
+/// still absent. Config validation already refuses `no_new_privs` set to false,
+/// so this function does not repeat that check.
+#[cfg(unix)]
+fn with_limits(rules: &crate::sandbox::Rules, argv: &[String]) -> Vec<String> {
+    let mut script = String::new();
+    if let Some(seconds) = rules.cpu_seconds {
+        push_limit(&mut script, "-t", seconds);
+    }
+    if let Some(bytes) = rules.memory_bytes {
+        // `ulimit -v` takes kilobytes.
+        push_limit(&mut script, "-v", (bytes / 1024).max(1));
+    }
+    if let Some(files) = rules.open_files {
+        push_limit(&mut script, "-n", files);
+    }
+    if let Some(processes) = rules.processes {
+        push_limit(&mut script, "-u", processes);
+    }
+    script.push_str("exec \"$@\"");
+    let mut limited = vec![
+        limit_shell().to_owned(),
+        "-c".to_owned(),
+        script,
+        "aerie-job".to_owned(),
+    ];
+    limited.extend_from_slice(argv);
+    limited
+}
+
+/// Returns the vector unchanged where rlimits do not exist.
+#[cfg(not(unix))]
+fn with_limits(_rules: &crate::sandbox::Rules, argv: &[String]) -> Vec<String> {
+    // [`crate::sandbox::enforcement`] reports that no part of this control is
+    // present on another platform.
+    argv.to_vec()
 }
 
 /// Runs a job and records it.
@@ -150,6 +226,8 @@ pub async fn run(
         sink,
         cancel,
         egress,
+        network_policy,
+        allowlist,
         cwd: spec_cwd,
     } = spec;
     // The identifier is resolved first, so a refusal can name the job even
@@ -174,9 +252,11 @@ pub async fn run(
 
     jobs::ensure_local_machine(store.pool(), machine_id).await?;
 
-    // The classifier saw `argv`. The wrapper is added after the decision, so a
-    // job can never hide behind `unshare`.
-    let launch = crate::egress::wrap(*egress, argv)?;
+    // The classifier saw `argv`. The limit script and the egress wrapper are
+    // added after the decision, so a job can never hide behind `sh` or
+    // `unshare`.
+    let limited = with_limits(&config.sandbox, argv);
+    let launch = crate::egress::wrap_policy(*egress, *network_policy, *allowlist, &limited)?;
     // A remote job names its directory and the guard has already approved it.
     // A local run has no directory to honour, so the first allowed root is the
     // default, and an agent with no root runs where the service started.
@@ -727,6 +807,8 @@ mod tests {
                 argv: &argv(&["sh", "-c", "echo hello"]),
                 timeout: Duration::from_secs(10),
                 egress: crate::egress::EgressMode::Off,
+                network_policy: aerie_policy::NetworkPolicy::None,
+                allowlist: None,
                 job_id: None,
                 sink: None,
                 cancel: None,
@@ -759,6 +841,8 @@ mod tests {
                 argv: &argv(&["cat", &path]),
                 timeout: Duration::from_secs(10),
                 egress: crate::egress::EgressMode::Off,
+                network_policy: aerie_policy::NetworkPolicy::None,
+                allowlist: None,
                 job_id: None,
                 sink: None,
                 cancel: None,
@@ -800,6 +884,8 @@ mod tests {
                 argv: &argv(&["tail", "-f", &path]),
                 timeout: Duration::from_millis(300),
                 egress: crate::egress::EgressMode::Off,
+                network_policy: aerie_policy::NetworkPolicy::None,
+                allowlist: None,
                 job_id: None,
                 sink: None,
                 cancel: None,
@@ -831,6 +917,8 @@ mod tests {
             argv: &argv,
             timeout: Duration::from_secs(30),
             egress: crate::egress::EgressMode::Off,
+            network_policy: aerie_policy::NetworkPolicy::None,
+            allowlist: None,
             job_id: None,
             sink: None,
             cancel: Some(&receiver),
@@ -866,6 +954,8 @@ mod tests {
                 argv: &argv(&["rm", "-rf", "/var/tmp/x"]),
                 timeout: Duration::from_secs(5),
                 egress: crate::egress::EgressMode::Off,
+                network_policy: aerie_policy::NetworkPolicy::None,
+                allowlist: None,
                 job_id: None,
                 sink: None,
                 cancel: None,
@@ -900,6 +990,8 @@ mod tests {
                 argv: &argv(&["cat", &path]),
                 timeout: Duration::from_secs(10),
                 egress: crate::egress::EgressMode::Off,
+                network_policy: aerie_policy::NetworkPolicy::None,
+                allowlist: None,
                 job_id: None,
                 sink: None,
                 cancel: None,
@@ -944,6 +1036,8 @@ mod tests {
                 argv: &argv(&["rm", "-rf", "/var/tmp/x"]),
                 timeout: Duration::from_secs(5),
                 egress: crate::egress::EgressMode::Off,
+                network_policy: aerie_policy::NetworkPolicy::None,
+                allowlist: None,
                 job_id: None,
                 sink: None,
                 cancel: None,
@@ -1002,6 +1096,8 @@ mod tests {
             argv: &argv(&["pwd"]),
             timeout: std::time::Duration::from_secs(10),
             egress: crate::egress::EgressMode::Off,
+            network_policy: aerie_policy::NetworkPolicy::None,
+            allowlist: None,
             job_id: None,
             sink: None,
             cancel: None,
@@ -1053,6 +1149,8 @@ mod tests {
                 ]),
                 timeout: Duration::from_secs(10),
                 egress: crate::egress::EgressMode::Off,
+                network_policy: aerie_policy::NetworkPolicy::None,
+                allowlist: None,
                 job_id: None,
                 sink: None,
                 cancel: None,
@@ -1092,6 +1190,78 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(!alive, "child {child} survived the job");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_job_under_the_limit_script_runs_and_exits_zero() {
+        let (store, dir, machine) = fixture().await;
+        let config = AgentConfig {
+            allowed_roots: vec![dir.path().to_string_lossy().into_owned()],
+            sandbox: crate::sandbox::Rules {
+                cpu_seconds: Some(60),
+                memory_bytes: Some(1024 * 1024 * 1024),
+                open_files: Some(256),
+                processes: Some(4096),
+                ..crate::sandbox::Rules::default()
+            },
+            ..AgentConfig::default()
+        };
+        let outcome = run(
+            &config,
+            &bundle(),
+            &caps(),
+            &store,
+            &JobSpec {
+                machine_id: &machine,
+                cwd: None,
+                spill_root: dir.path(),
+                argv: &argv(&["ls"]),
+                timeout: Duration::from_secs(10),
+                egress: crate::egress::EgressMode::Off,
+                network_policy: aerie_policy::NetworkPolicy::None,
+                allowlist: None,
+                job_id: None,
+                sink: None,
+                cancel: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.exit_code, Some(0));
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_allowlist_job_without_an_allowlist_is_refused() {
+        let (store, dir, machine) = fixture().await;
+        let config = AgentConfig {
+            allowed_roots: vec![dir.path().to_string_lossy().into_owned()],
+            ..AgentConfig::default()
+        };
+        let error = run(
+            &config,
+            &bundle(),
+            &caps(),
+            &store,
+            &JobSpec {
+                machine_id: &machine,
+                cwd: None,
+                spill_root: dir.path(),
+                argv: &argv(&["ls"]),
+                timeout: Duration::from_secs(10),
+                egress: crate::egress::EgressMode::Netns,
+                network_policy: aerie_policy::NetworkPolicy::Allowlist,
+                allowlist: None,
+                job_id: None,
+                sink: None,
+                cancel: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, AerieError::PolicyDenied(_)), "{error}");
+        assert_eq!(job_count(&store).await, 0);
         store.close().await;
     }
 }

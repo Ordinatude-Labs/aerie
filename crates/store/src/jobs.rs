@@ -697,11 +697,11 @@ pub async fn read_tail(
     .flatten();
 
     let mut out: Vec<u8> = Vec::new();
-    if let Some(path) = spill {
-        if let Ok(bytes) = tokio::fs::read(&path).await {
-            let take = bytes.len().min(max_bytes);
-            out.extend_from_slice(&bytes[bytes.len() - take..]);
-        }
+    if let Some(path) = spill
+        && let Ok(bytes) = tokio::fs::read(&path).await
+    {
+        let take = bytes.len().min(max_bytes);
+        out.extend_from_slice(&bytes[bytes.len() - take..]);
     }
     if out.len() < max_bytes {
         let rows = sqlx::query(

@@ -22,8 +22,12 @@ use crate::plan::{Action, Plan, Stdin};
 pub struct Input {
     /// The password for the owner, or `None` when no step needs it.
     pub password: Option<String>,
+    /// The one-time enrolment token, or `None` when no step needs it.
+    pub token: Option<String>,
     /// The path to the hub binary.
     pub hub_binary: PathBuf,
+    /// The path to the agent binary.
+    pub agent_binary: PathBuf,
 }
 
 /// The number of actions that ran, and the number that a person must do.
@@ -56,6 +60,32 @@ pub fn run(plan: &Plan, input: &Input, out: &mut impl Write) -> Result<Summary> 
                     writeln!(out, "   you: {note}").map_err(write_error)?;
                     summary.manual += 1;
                 }
+                Action::WriteFile {
+                    path,
+                    mode,
+                    contents,
+                } => {
+                    write_file(path, *mode, contents)?;
+                    writeln!(out, "   wrote {path} with mode {mode:o}").map_err(write_error)?;
+                    summary.changed += 1;
+                }
+                Action::RemoveFile { path } => {
+                    if remove_file(path)? {
+                        writeln!(out, "   removed {path}").map_err(write_error)?;
+                        summary.changed += 1;
+                    } else {
+                        writeln!(out, "   {path} was already absent").map_err(write_error)?;
+                    }
+                }
+                Action::RemoveDir { path } => {
+                    if remove_dir(path)? {
+                        writeln!(out, "   removed {path} and everything under it")
+                            .map_err(write_error)?;
+                        summary.changed += 1;
+                    } else {
+                        writeln!(out, "   {path} was already absent").map_err(write_error)?;
+                    }
+                }
                 Action::Run {
                     program,
                     args,
@@ -83,6 +113,23 @@ pub fn require_password(plan: &Plan, password: Option<&str>) -> Result<Option<St
         (true, Some(password)) if !password.is_empty() => Ok(Some(password.to_owned())),
         (true, _) => Err(AerieError::Config(
             "a step reads the owner password and none was supplied; pass --password-file <path>, or pipe the password on standard input"
+                .to_owned(),
+        )),
+    }
+}
+
+/// Returns the token, or refuses when a step needs one and there is none.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Config`] when a command that reads the enrolment token
+/// is in the plan and the operator gave none.
+pub fn require_token(plan: &Plan, token: Option<&str>) -> Result<Option<String>> {
+    match (plan.needs_token(), token) {
+        (false, _) => Ok(None),
+        (true, Some(token)) if !token.is_empty() => Ok(Some(token.to_owned())),
+        (true, _) => Err(AerieError::Config(
+            "a step reads an enrolment token and none was supplied; pass --token-file <path>, or pipe the token on standard input"
                 .to_owned(),
         )),
     }
@@ -121,12 +168,35 @@ pub fn password_from_file(path: &std::path::Path) -> Result<String> {
 /// password typed at a terminal echoes and stays in the scrollback, and when
 /// the read fails.
 pub fn password_from_stdin() -> Result<String> {
+    secret_from_stdin("owner password", "--password-file")
+}
+
+/// Reads the enrolment token from a file that only the operator can read.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Config`] when the file is missing, unreadable, or
+/// readable by another user.
+pub fn token_from_file(path: &std::path::Path) -> Result<String> {
+    password_from_file(path)
+}
+
+/// Reads the enrolment token from the installer's standard input.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Config`] when standard input is a terminal, because a
+/// token typed at a terminal stays in the scrollback, and when the read fails.
+pub fn token_from_stdin() -> Result<String> {
+    secret_from_stdin("enrolment token", "--token-file")
+}
+
+fn secret_from_stdin(what: &str, file_flag: &str) -> Result<String> {
     let stdin = std::io::stdin();
     if stdin.is_terminal() {
-        return Err(AerieError::Config(
-            "the owner password is not read from a terminal; pass --password-file <path>, or pipe the password on standard input"
-                .to_owned(),
-        ));
+        return Err(AerieError::Config(format!(
+            "the {what} is not read from a terminal; pass {file_flag} <path>, or pipe it on standard input"
+        )));
     }
     let mut text = String::new();
     std::io::Read::read_to_string(&mut stdin.lock(), &mut text)
@@ -135,10 +205,10 @@ pub fn password_from_stdin() -> Result<String> {
 }
 
 fn spawn(program: &str, args: &[String], stdin: Stdin, input: &Input) -> Result<()> {
-    let binary = if program == "aerie-hub" {
-        input.hub_binary.clone()
-    } else {
-        PathBuf::from(program)
+    let binary = match program {
+        "aerie-hub" => input.hub_binary.clone(),
+        "aerie-agent" => input.agent_binary.clone(),
+        other => PathBuf::from(other),
     };
     let mut command = Command::new(&binary);
     command.args(args);
@@ -146,22 +216,27 @@ fn spawn(program: &str, args: &[String], stdin: Stdin, input: &Input) -> Result<
     command.stderr(Stdio::inherit());
     command.stdin(match stdin {
         Stdin::Empty => Stdio::null(),
-        Stdin::Password => Stdio::piped(),
+        Stdin::Password | Stdin::Token => Stdio::piped(),
     });
     let mut child = command
         .spawn()
         .map_err(|e| AerieError::Internal(format!("start {}: {e}", binary.display())))?;
-    if matches!(stdin, Stdin::Password) {
-        let password = input.password.as_deref().ok_or_else(|| {
-            AerieError::Config("a command reads the password and none was supplied".to_owned())
+    let secret = match stdin {
+        Stdin::Empty => None,
+        Stdin::Password => Some(("password", input.password.as_deref())),
+        Stdin::Token => Some(("token", input.token.as_deref())),
+    };
+    if let Some((what, value)) = secret {
+        let value = value.ok_or_else(|| {
+            AerieError::Config(format!("a command reads the {what} and none was supplied"))
         })?;
         let mut pipe = child
             .stdin
             .take()
             .ok_or_else(|| AerieError::Internal("the child holds no standard input".to_owned()))?;
-        pipe.write_all(password.as_bytes())
+        pipe.write_all(value.as_bytes())
             .and_then(|()| pipe.write_all(b"\n"))
-            .map_err(|e| AerieError::Internal(format!("write the password: {e}")))?;
+            .map_err(|e| AerieError::Internal(format!("write the {what}: {e}")))?;
         drop(pipe);
     }
     let status = child
@@ -192,6 +267,60 @@ fn make_dir(path: &str, _mode: u32) -> Result<()> {
     std::fs::create_dir_all(path).map_err(|e| AerieError::Internal(format!("create {path}: {e}")))
 }
 
+/// Writes a file and sets its mode, so a second run does not widen it.
+#[cfg(unix)]
+fn write_file(path: &str, mode: u32, contents: &str) -> Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(mode)
+        .open(path)
+        .map_err(|e| AerieError::Internal(format!("create {path}: {e}")))?;
+    file.write_all(contents.as_bytes())
+        .map_err(|e| AerieError::Internal(format!("write {path}: {e}")))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+        .map_err(|e| AerieError::Internal(format!("set the mode of {path}: {e}")))
+}
+
+#[cfg(not(unix))]
+fn write_file(path: &str, _mode: u32, contents: &str) -> Result<()> {
+    std::fs::write(path, contents).map_err(|e| AerieError::Internal(format!("write {path}: {e}")))
+}
+
+/// Removes a file. Returns true when this call removed it.
+fn remove_file(path: &str) -> Result<bool> {
+    check_removal_path(path)?;
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(AerieError::Internal(format!("remove {path}: {e}"))),
+    }
+}
+
+/// Removes a directory tree. Returns true when this call removed it.
+fn remove_dir(path: &str) -> Result<bool> {
+    check_removal_path(path)?;
+    if !std::path::Path::new(path).is_dir() {
+        return Ok(false);
+    }
+    std::fs::remove_dir_all(path)
+        .map_err(|e| AerieError::Internal(format!("remove {path}: {e}")))?;
+    Ok(true)
+}
+
+/// Refuses a removal that would take the top of the machine.
+fn check_removal_path(path: &str) -> Result<()> {
+    if path.trim().is_empty() || path.trim() == "/" {
+        return Err(AerieError::Config(
+            "refusing to remove an empty path or the root directory".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn write_error(error: std::io::Error) -> AerieError {
     AerieError::Internal(format!("write the progress: {error}"))
 }
@@ -214,8 +343,70 @@ mod tests {
     fn input() -> Input {
         Input {
             password: Some("correct horse".to_owned()),
+            token: Some("token-value".to_owned()),
             hub_binary: PathBuf::from("/bin/true"),
+            agent_binary: PathBuf::from("/bin/true"),
         }
+    }
+
+    #[test]
+    fn a_token_reaches_the_child_on_standard_input() {
+        let plan = plan_with(vec![Action::Run {
+            program: "/bin/sh".to_owned(),
+            args: vec!["-c".to_owned(), "cat > /dev/null".to_owned()],
+            stdin: Stdin::Token,
+        }]);
+        let mut out = Vec::new();
+        let summary = run(&plan, &input(), &mut out).unwrap();
+        assert_eq!(summary.changed, 1);
+        assert!(require_token(&plan, None).is_err());
+        assert!(require_token(&plan, Some("token-value")).is_ok());
+    }
+
+    #[test]
+    fn a_written_config_has_mode_0600() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.json");
+        let plan = plan_with(vec![Action::WriteFile {
+            path: path.display().to_string(),
+            mode: 0o600,
+            contents: "{}".to_owned(),
+        }]);
+        let mut out = Vec::new();
+        run(&plan, &input(), &mut out).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn a_removed_directory_is_gone_and_a_second_run_is_quiet() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("data");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("aerie.db"), b"").unwrap();
+        let plan = plan_with(vec![Action::RemoveDir {
+            path: target.display().to_string(),
+        }]);
+        let mut out = Vec::new();
+        let summary = run(&plan, &input(), &mut out).unwrap();
+        assert_eq!(summary.changed, 1);
+        assert!(!target.exists());
+        let summary = run(&plan, &input(), &mut out).unwrap();
+        assert_eq!(summary.changed, 0);
+    }
+
+    #[test]
+    fn a_removal_of_the_root_is_refused() {
+        let plan = plan_with(vec![Action::RemoveDir {
+            path: "/".to_owned(),
+        }]);
+        let mut out = Vec::new();
+        assert!(run(&plan, &input(), &mut out).is_err());
     }
 
     #[test]

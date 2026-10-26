@@ -65,7 +65,7 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 /// Returns [`crate::AerieError::Invalid`] on an odd length or a character that
 /// is not hex.
 pub fn hex_decode(text: &str) -> crate::Result<Vec<u8>> {
-    if text.len() % 2 != 0 {
+    if !text.len().is_multiple_of(2) {
         return Err(crate::AerieError::Invalid(
             "the hex string has an odd length".to_owned(),
         ));

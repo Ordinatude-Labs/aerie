@@ -164,6 +164,30 @@ tailnet for the operator.
 
 `--no-tailscale` keeps the hub on loopback and skips the check.
 
+## Install an agent
+
+```sh
+aerie-install agent --hub-url wss://hub.example.ts.net --token-file /root/enrol.token \
+  --data-dir /var/lib/aerie --allowed-root /srv/project --mode hardened
+```
+
+The plan creates the data directory at `0700`, writes `agent.json` at `0600`,
+runs the enrolment with the token on standard input, and finishes with
+`aerie-agent doctor`. The token is asked for with the echo off, read from a
+`0600` file, or piped; it never appears in an argument or in a log. An existing
+`agent.json` is refused unless `--repair` is given.
+
+## Repair and uninstall
+
+`aerie-install --repair` keeps the store and the keys and re-runs only what can
+drift: the data directory mode, `aerie-hub doctor`, and the service units. It
+refuses when the store is missing, and it issues no token.
+
+`aerie-install --uninstall` stops the units and prints every removal. The units
+and the binaries go only with `--purge`, and the data directory goes only with
+`--purge-data`, because the master key lives there and a delete is not a
+reinstall.
+
 ## Agent modes
 
 The installer sets up a hub and not an agent. When you write the agent config by

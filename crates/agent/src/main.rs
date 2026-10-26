@@ -226,6 +226,10 @@ fn run_job(
                 argv,
                 timeout: std::time::Duration::from_secs(timeout_secs),
                 egress: config.egress,
+                // A local run has no hub policy, so it keeps the loopback
+                // default.
+                network_policy: aerie_policy::NetworkPolicy::None,
+                allowlist: None,
                 job_id: None,
                 sink: None,
                 cancel: None,

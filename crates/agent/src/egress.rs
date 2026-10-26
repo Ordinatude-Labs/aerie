@@ -178,6 +178,8 @@ fn allowlist_launch(argv: &[String], ruleset: &str) -> Vec<String> {
 ///
 /// Returns [`AerieError::PolicyDenied`] when isolation is required and the probe
 /// says it is not there.
+// The runner calls `wrap_policy` directly, so only the unit tests use this form.
+#[cfg(test)]
 pub fn wrap(mode: EgressMode, argv: &[String]) -> Result<Vec<String>> {
     wrap_policy(mode, NetworkPolicy::None, None, argv)
 }

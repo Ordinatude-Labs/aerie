@@ -17,7 +17,9 @@ use std::process::ExitCode;
 
 use aerie_core::AerieError;
 use aerie_installer::apply;
-use aerie_installer::plan::{self, Answers};
+use aerie_installer::plan::{
+    self, AgentAnswers, AgentMode, Answers, RepairAnswers, UninstallAnswers,
+};
 use aerie_installer::preflight;
 use clap::{Parser, Subcommand};
 
@@ -56,6 +58,50 @@ enum Action {
         #[arg(long)]
         public_key: Option<std::path::PathBuf>,
     },
+    /// Plan the install of an agent on a machine that joins a hub.
+    Agent(AgentArgs),
+}
+
+/// The flags for the agent install.
+#[derive(Debug, clap::Args)]
+struct AgentArgs {
+    /// The hub URL. It must be `wss://` or a loopback address.
+    #[arg(long)]
+    hub_url: Option<String>,
+    /// The agent data directory.
+    #[arg(long)]
+    data_dir: Option<String>,
+    /// A root where a job may read and write. Repeat the flag for each root.
+    #[arg(long = "allowed-root", value_name = "PATH")]
+    allowed_roots: Vec<String>,
+    /// The agent mode: standard or hardened.
+    #[arg(long, value_name = "MODE")]
+    mode: Option<String>,
+    /// Read the enrolment token from this file. It must not be readable by
+    /// another user.
+    #[arg(long)]
+    token_file: Option<std::path::PathBuf>,
+    /// Replace an existing `agent.json`.
+    #[arg(long)]
+    repair: bool,
+    /// Print the plan and change nothing.
+    #[arg(long)]
+    dry_run: bool,
+    /// Run the plan. Needs --yes.
+    #[arg(long)]
+    apply: bool,
+    /// Confirm that the plan may change the host.
+    #[arg(long)]
+    yes: bool,
+    /// Ask nothing. Every answer comes from a flag or a default.
+    #[arg(long)]
+    non_interactive: bool,
+    /// Ask on the terminal even when the answers are on the command line.
+    #[arg(long)]
+    interactive: bool,
+    /// The agent binary that the enrol and doctor steps run.
+    #[arg(long, default_value = "aerie-agent")]
+    agent_binary: std::path::PathBuf,
 }
 
 #[derive(Debug, Parser)]
@@ -99,9 +145,35 @@ struct Cli {
     /// The hub binary that the store steps run.
     #[arg(long, default_value = "aerie-hub")]
     hub_binary: std::path::PathBuf,
+    /// Re-run only the steps that drift. Keeps the store and the keys.
+    #[arg(long, conflicts_with = "uninstall")]
+    repair: bool,
+    /// Print and run the plan that removes this install.
+    #[arg(long)]
+    uninstall: bool,
+    /// Remove the units and the binaries. Needs --uninstall.
+    #[arg(long, requires = "uninstall")]
+    purge: bool,
+    /// Remove the data directory, which holds the master key. Needs --uninstall.
+    #[arg(long, requires = "uninstall")]
+    purge_data: bool,
+    /// The directory that holds the installed units.
+    #[arg(long)]
+    unit_dir: Option<std::path::PathBuf>,
+    /// The directory that holds the installed binaries.
+    #[arg(long, default_value = "/usr/bin")]
+    binary_dir: std::path::PathBuf,
     /// A subcommand that changes nothing on the host.
     #[command(subcommand)]
     action: Option<Action>,
+}
+
+/// Returns true when a terminal is there and the operator did not refuse.
+fn asks(non_interactive: bool, interactive: bool) -> bool {
+    if non_interactive {
+        return false;
+    }
+    interactive || aerie_installer::prompt::Prompter::is_available()
 }
 
 impl Cli {
@@ -111,10 +183,7 @@ impl Cli {
     /// typed the command wants the walkthrough. A flag, a service, or a pipe
     /// answers nothing.
     fn asks(&self) -> bool {
-        if self.non_interactive {
-            return false;
-        }
-        self.interactive || aerie_installer::prompt::Prompter::is_available()
+        asks(self.non_interactive, self.interactive)
     }
 
     fn answers(&self) -> Answers {
@@ -245,20 +314,25 @@ fn verify_artefact(
 }
 
 fn run(cli: Cli) -> aerie_core::Result<()> {
-    if let Some(Action::Keygen { out }) = &cli.action {
-        return keygen(out);
+    match &cli.action {
+        Some(Action::Keygen { out }) => return keygen(out),
+        Some(Action::Sign { sums, key }) => return sign(sums, key),
+        Some(Action::Verify {
+            file,
+            sums,
+            signature,
+            public_key,
+        }) => {
+            return verify_artefact(file, sums, signature.as_deref(), public_key.as_deref());
+        }
+        Some(Action::Agent(args)) => return run_agent(args),
+        None => {}
     }
-    if let Some(Action::Sign { sums, key }) = &cli.action {
-        return sign(sums, key);
+    if cli.uninstall {
+        return run_uninstall(&cli);
     }
-    if let Some(Action::Verify {
-        file,
-        sums,
-        signature,
-        public_key,
-    }) = &cli.action
-    {
-        return verify_artefact(file, sums, signature.as_deref(), public_key.as_deref());
+    if cli.repair {
+        return run_repair(&cli);
     }
     let mut answers = cli.answers();
     let mut prompter = if cli.asks() {
@@ -333,7 +407,9 @@ fn run(cli: Cli) -> aerie_core::Result<()> {
     let password = apply::require_password(&plan, password.as_deref())?;
     let input = apply::Input {
         password,
+        token: None,
         hub_binary: cli.hub_binary,
+        agent_binary: std::path::PathBuf::from("aerie-agent"),
     };
 
     println!();
@@ -349,6 +425,204 @@ fn run(cli: Cli) -> aerie_core::Result<()> {
     }
     println!("Run `aerie-hub doctor` for the current state.");
     Ok(())
+}
+
+/// Returns true when the plan may run, and stops the flow when it may not.
+fn may_apply(
+    apply: bool,
+    dry_run: bool,
+    yes: bool,
+    prompter: &mut Option<aerie_installer::prompt::Prompter>,
+) -> aerie_core::Result<bool> {
+    if dry_run || !apply {
+        println!();
+        println!("Nothing was changed. Add --apply --yes to run this plan.");
+        return Ok(false);
+    }
+    if yes {
+        return Ok(true);
+    }
+    let agreed = match prompter {
+        Some(prompter) => prompter.ask_yes_no("Apply this plan to this host?", false)?,
+        None => false,
+    };
+    if agreed {
+        Ok(true)
+    } else {
+        Err(AerieError::Config(
+            "read the plan above, then add --yes to change this host".to_owned(),
+        ))
+    }
+}
+
+/// Plans and runs the agent install on this machine.
+fn run_agent(agent: &AgentArgs) -> aerie_core::Result<()> {
+    let mut prompter = if asks(agent.non_interactive, agent.interactive) {
+        Some(aerie_installer::prompt::Prompter::open()?)
+    } else {
+        None
+    };
+    let mut hub_url = agent.hub_url.clone().unwrap_or_default();
+    let mut data_dir = agent
+        .data_dir
+        .clone()
+        .unwrap_or_else(|| "/var/lib/aerie-agent".to_owned());
+    let mut roots = agent.allowed_roots.clone();
+    let mut mode = match &agent.mode {
+        Some(text) => AgentMode::parse(text)?,
+        None => AgentMode::Standard,
+    };
+    if let Some(prompter) = &mut prompter {
+        println!("Aerie agent installation. Press Enter to keep the value in brackets.");
+        hub_url = prompter.ask("Hub URL (wss://...)", &hub_url)?;
+        data_dir = prompter.ask("Data directory", &data_dir)?;
+        let roots_text = prompter.ask("Allowed roots, comma separated", &roots.join(", "))?;
+        roots = roots_text
+            .split(',')
+            .map(str::trim)
+            .filter(|root| !root.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let hardened = prompter.ask_yes_no(
+            "Harden this agent against the other users on this host?",
+            mode == AgentMode::Hardened,
+        )?;
+        mode = if hardened {
+            AgentMode::Hardened
+        } else {
+            AgentMode::Standard
+        };
+        println!();
+    }
+
+    let plan = plan::build_agent(&AgentAnswers {
+        hub_url,
+        data_dir,
+        allowed_roots: roots,
+        mode,
+        repair: agent.repair,
+    })?;
+    println!();
+    println!("{}", plan.render());
+    if !may_apply(agent.apply, agent.dry_run, agent.yes, &mut prompter)? {
+        return Ok(());
+    }
+
+    let token = match (&agent.token_file, &mut prompter) {
+        (Some(path), _) => apply::token_from_file(path)?,
+        (None, Some(prompter)) => prompter.password("Enrolment token")?,
+        (None, None) => apply::token_from_stdin()?,
+    };
+    let token = apply::require_token(&plan, Some(&token))?;
+    let input = apply::Input {
+        password: None,
+        token,
+        hub_binary: std::path::PathBuf::from("aerie-hub"),
+        agent_binary: agent.agent_binary.clone(),
+    };
+    println!();
+    println!("Applying the plan.");
+    let summary = apply::run(&plan, &input, &mut std::io::stdout())?;
+    println!();
+    println!(
+        "{} actions ran. {} are for you.",
+        summary.changed, summary.manual
+    );
+    println!("Run `aerie-agent doctor` for the current state.");
+    Ok(())
+}
+
+/// Plans and runs the repair on this machine.
+fn run_repair(cli: &Cli) -> aerie_core::Result<()> {
+    let mut prompter = if cli.asks() {
+        Some(aerie_installer::prompt::Prompter::open()?)
+    } else {
+        None
+    };
+    let unit_dir = cli.unit_dir.clone().or_else(packaged_unit_dir);
+    let plan = plan::build_repair(&RepairAnswers {
+        data_dir: cli.data_dir.clone(),
+        unit_dir: unit_dir.map(|dir| dir.display().to_string()),
+    })?;
+    println!();
+    println!("{}", plan.render());
+    if !may_apply(cli.apply, cli.dry_run, cli.yes, &mut prompter)? {
+        return Ok(());
+    }
+    let input = apply::Input {
+        password: None,
+        token: None,
+        hub_binary: cli.hub_binary.clone(),
+        agent_binary: std::path::PathBuf::from("aerie-agent"),
+    };
+    println!();
+    println!("Applying the plan.");
+    let summary = apply::run(&plan, &input, &mut std::io::stdout())?;
+    println!();
+    println!(
+        "{} actions ran. {} are for you.",
+        summary.changed, summary.manual
+    );
+    Ok(())
+}
+
+/// Plans and runs the uninstall on this machine.
+fn run_uninstall(cli: &Cli) -> aerie_core::Result<()> {
+    let mut prompter = if cli.asks() {
+        Some(aerie_installer::prompt::Prompter::open()?)
+    } else {
+        None
+    };
+    let plan = plan::build_uninstall(&UninstallAnswers {
+        data_dir: cli.data_dir.clone(),
+        purge: cli.purge,
+        purge_data: cli.purge_data,
+        unit_dir: cli
+            .unit_dir
+            .clone()
+            .unwrap_or_else(|| std::path::PathBuf::from(plan::SYSTEMD_UNIT_DIR))
+            .display()
+            .to_string(),
+        binary_dir: cli.binary_dir.display().to_string(),
+    })?;
+    println!();
+    println!("{}", plan.render());
+    if !may_apply(cli.apply, cli.dry_run, cli.yes, &mut prompter)? {
+        return Ok(());
+    }
+    let input = apply::Input {
+        password: None,
+        token: None,
+        hub_binary: cli.hub_binary.clone(),
+        agent_binary: std::path::PathBuf::from("aerie-agent"),
+    };
+    println!();
+    println!("Applying the plan.");
+    let summary = apply::run(&plan, &input, &mut std::io::stdout())?;
+    println!();
+    println!(
+        "{} actions ran. {} are for you.",
+        summary.changed, summary.manual
+    );
+    Ok(())
+}
+
+/// Finds the unit files that the package put next to the installer.
+fn packaged_unit_dir() -> Option<std::path::PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(bin) = exe.parent()
+    {
+        if let Some(prefix) = bin.parent() {
+            candidates.push(prefix.join("systemd"));
+        }
+        candidates.push(bin.join("systemd"));
+    }
+    candidates.push(std::path::PathBuf::from("systemd"));
+    candidates.push(std::path::PathBuf::from("installer/linux/systemd"));
+    candidates
+        .into_iter()
+        .find(|dir| plan::UNIT_FILES.iter().all(|unit| dir.join(unit).is_file()))
 }
 
 #[cfg(test)]

@@ -112,6 +112,18 @@ or when it is more than seven days old, and fails when the recorded file is
 missing. See
 [docs/operations/backup-and-restore.md](../operations/backup-and-restore.md).
 
+## Certificates
+
+`aerie-hub pki show` prints the private CA certificate and one line per enrolled
+machine with the certificate it holds and when that expires. `pki issue
+--machine <id> --san <name>` writes a client certificate and its key to files
+with mode `0600`, and the key is never printed. An issued certificate lives for
+30 days; `pki renew` gives 90 days and refuses a machine whose certificate is
+revoked. The CA key stays in the store, encrypted with the master key.
+
+`serve --tls-cert --tls-key --client-ca` is the listener half: TLS 1.3 with a
+required client certificate from that CA.
+
 ## Integrity of an agent
 
 The heartbeat carries the agent's own binary hash. The hub stores the first value

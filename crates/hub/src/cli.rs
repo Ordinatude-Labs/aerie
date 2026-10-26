@@ -1,7 +1,7 @@
 //! The subcommands.
 
-use std::io::Read;
-use std::path::PathBuf;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 
 use aerie_core::{AerieError, Result};
 use aerie_policy::PolicyBundle;
@@ -118,6 +118,12 @@ pub enum Command {
         #[command(subcommand)]
         action: MachineAction,
     },
+    /// Certificate authority commands.
+    Pki {
+        /// The certificate action.
+        #[command(subcommand)]
+        action: PkiAction,
+    },
 }
 
 /// Fleet actions.
@@ -191,6 +197,41 @@ pub enum MachineAction {
         /// The minimum age in seconds. The default is one day.
         #[arg(long, default_value_t = 86_400)]
         older_than: i64,
+    },
+}
+
+/// Certificate authority actions.
+#[derive(Debug, Subcommand)]
+pub enum PkiAction {
+    /// Print the authority certificate and the certificate state of each machine.
+    Show,
+    /// Issue a certificate for one machine and write it to files.
+    ///
+    /// The certificate and the key get mode 0600. The key is never printed.
+    Issue {
+        /// The machine identifier.
+        #[arg(long)]
+        machine: String,
+        /// The subject alternative name of the certificate.
+        #[arg(long)]
+        san: String,
+        /// The directory for the certificate and key files.
+        #[arg(long, default_value = ".")]
+        out: PathBuf,
+    },
+    /// Renew the certificate of one machine and write it to files.
+    ///
+    /// The machine must have a certificate, and it must not be revoked.
+    Renew {
+        /// The machine identifier.
+        #[arg(long)]
+        machine: String,
+        /// The subject alternative name of the certificate.
+        #[arg(long)]
+        san: String,
+        /// The directory for the certificate and key files.
+        #[arg(long, default_value = ".")]
+        out: PathBuf,
     },
 }
 
@@ -395,6 +436,7 @@ impl Cli {
                 argv,
             } => run_job(&data_dir, &machine, cwd, timeout, &argv).await,
             Command::Machine { action } => run_machine(store.pool(), action).await,
+            Command::Pki { action } => run_pki(store.pool(), action).await,
             Command::Fleet { action } => run_fleet(&data_dir, store.pool(), action).await,
             Command::Backup { to, json } => backup(&store, &to, json).await,
             Command::Doctor { json } => doctor(&data_dir, &store, json).await,
@@ -548,6 +590,101 @@ async fn scoped_machine(
     let machine_id = aerie_core::MachineId::parse(&machine)?.to_string();
     aerie_store::jobs::machine_status(pool, &machine_id).await?;
     Ok(Some(machine_id))
+}
+
+/// Runs a certificate authority action.
+async fn run_pki(pool: &sqlx::SqlitePool, action: PkiAction) -> Result<()> {
+    match action {
+        PkiAction::Show => pki_show(pool).await,
+        PkiAction::Issue { machine, san, out } => {
+            pki_write(pool, &machine, &san, &out, false).await
+        }
+        PkiAction::Renew { machine, san, out } => pki_write(pool, &machine, &san, &out, true).await,
+    }
+}
+
+/// Prints the authority certificate and the certificate state of each machine.
+async fn pki_show(pool: &sqlx::SqlitePool) -> Result<()> {
+    let Some((ca_cert, _)) = aerie_store::pki::load_ca(pool).await? else {
+        println!("no certificate authority yet");
+        return Ok(());
+    };
+    println!("{}", ca_cert.trim_end());
+    for machine in aerie_store::jobs::list_machines(pool).await? {
+        match aerie_store::pki::machine_cert(pool, &machine.id).await? {
+            None => println!("{}\tnone", machine.id),
+            Some(cert) if cert.revoked => {
+                println!("{}\trevoked\t{}", machine.id, expiry(cert.not_after));
+            }
+            Some(cert) => println!("{}\tvalid\t{}", machine.id, expiry(cert.not_after)),
+        }
+    }
+    Ok(())
+}
+
+/// Issues or renews a certificate and writes it and its key to files.
+async fn pki_write(
+    pool: &sqlx::SqlitePool,
+    machine: &str,
+    san: &str,
+    out: &Path,
+    renewal: bool,
+) -> Result<()> {
+    let machine = machine.trim();
+    if machine.is_empty() {
+        return Err(AerieError::Invalid(
+            "a certificate needs a machine identifier".to_owned(),
+        ));
+    }
+    let (cert_pem, key_pem) = if renewal {
+        crate::tls::renew(pool, machine, san).await?
+    } else {
+        crate::tls::issue(pool, machine, san).await?
+    };
+    std::fs::create_dir_all(out)
+        .map_err(|e| AerieError::Storage(format!("create {}: {e}", out.display())))?;
+    let cert_path = out.join(format!("{machine}.crt.pem"));
+    let key_path = out.join(format!("{machine}.key.pem"));
+    write_private(&cert_path, cert_pem.as_bytes())?;
+    write_private(&key_path, key_pem.as_bytes())?;
+    tracing::info!(
+        machine,
+        certificate = %cert_path.display(),
+        key = %key_path.display(),
+        "certificate issued"
+    );
+    Ok(())
+}
+
+/// Formats an expiry for a report.
+fn expiry(not_after: i64) -> String {
+    time::OffsetDateTime::from_unix_timestamp(not_after).map_or_else(
+        |_| not_after.to_string(),
+        |value| {
+            value
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap_or_else(|_| not_after.to_string())
+        },
+    )
+}
+
+/// Writes a file that only the service user can read.
+fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|e| AerieError::Storage(format!("create {}: {e}", path.display())))?;
+    file.write_all(bytes)
+        .map_err(|e| AerieError::Storage(format!("write {}: {e}", path.display())))?;
+    file.sync_all()
+        .map_err(|e| AerieError::Storage(format!("sync {}: {e}", path.display())))?;
+    Ok(())
 }
 
 async fn run_job(
@@ -1497,6 +1634,32 @@ mod tests {
         let report = verify_chain(store.pool()).await.unwrap();
         assert!(report.ok);
         store.close().await;
+    }
+
+    #[test]
+    fn a_certificate_file_is_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.crt.pem");
+
+        write_private(&path, b"certificate").unwrap();
+
+        assert_eq!(std::fs::read(&path).unwrap(), b"certificate");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn a_private_file_is_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.key.pem");
+        write_private(&path, b"first").unwrap();
+
+        assert!(write_private(&path, b"second").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
     }
 
     #[test]
