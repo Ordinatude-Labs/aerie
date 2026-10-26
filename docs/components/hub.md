@@ -132,8 +132,11 @@ SHA-256. `aerie-hub api` serves `POST /v1/chat/completions` for an
 OpenAI-compatible client, with `Authorization: Bearer <token>`, and `GET
 /healthz` without a key. The model name in the request is ignored and the
 configured provider model is used. The listener is loopback by default and needs
-the mutual TLS configuration to bind anywhere else. Streaming and tool calls are
-not implemented and the endpoint says so rather than half answering.
+the mutual TLS configuration to bind anywhere else. `stream: true` answers server-sent events: one chunk per 200 character piece,
+split on character boundaries so a multi-byte character is never cut, then
+`[DONE]`. The reply is complete before it is split, and the code says so: this is
+a truthful event stream over a whole answer, not a token stream pretending to be
+one. Tool calls are not implemented.
 
 `--ui-dir` serves the built UI from the same listener: static files with a
 `Content-Type` from the extension, an SPA fallback to `index.html` for the

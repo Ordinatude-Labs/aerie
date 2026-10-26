@@ -1,7 +1,6 @@
 # Backup and restore
 
-Status: implemented for a single-hub SQLite store. The backup is consistent and
-verified. It is not encrypted, not signed, and not off-host yet.
+Status: implemented for a single-hub SQLite store. The copy is consistent, verified, encrypted under a key wrapped by the master key, and signed. An off-host target is still the operator's job.
 
 A backup is a copy of the database that opens, whose migrations match, and whose
 audit chain verifies. A backup that cannot be read is not a backup, so the
@@ -42,6 +41,23 @@ no backup has succeeded, it warns when the last one is more than seven days old,
 and it fails when the recorded file is not on disk. The last one is a failure and
 not a warning, because the record says the fleet is covered and the file says
 otherwise.
+
+## Encryption and signature
+
+`backup --to <file>` writes `<file>.enc` and `<file>.sig` and removes the
+plaintext snapshot. The ciphertext is AES-256-GCM under a per-backup key that the
+master key wraps. The signature is Ed25519 over the header, with the key you pass
+with `--signing-key`; a key file that another user can read is refused.
+
+```sh
+aerie-hub backup --to /var/backups/aerie/2026-10-26.db --signing-key /root/release.key
+aerie-hub restore --from /var/backups/aerie/2026-10-26.db.enc --signing-key /root/release.pub
+```
+
+`restore` checks the ciphertext hash, then the signature, then decrypts, then
+verifies the audit chain of the restored copy. A failure at any step deletes the
+partial file and stops. The restore is recorded, and the doctor passes the
+`backup` check only when a drill succeeded within thirty days.
 
 ## What the copy does not hold
 

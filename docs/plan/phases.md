@@ -147,7 +147,8 @@ Status: started. Last update 2026-10-26.
 | Loopback by default, TLS to leave it | done | A remote bind reuses the hub mutual TLS config |
 | The hub serves the built UI | done | `aerie-hub api --ui-dir` serves `ui/dist` with a traversal refusal and an SPA fallback; CORS is limited to listed origins |
 | The UI talks to the API | done | `createHttpChatClient` with bearer auth and mapped 401 and 413 errors, mock kept for tests |
-| Streaming and tool calls | pending | |
+| Streaming | done | `stream: true` answers server-sent events with a chunk type, 200 character pieces split on character boundaries, and `[DONE]`; the reply is complete before it is split and the code says so |
+| Tool calls | pending | |
 | The full OpenAI surface (models, embeddings) | pending | |
 
 ## Phase 3 status

@@ -18,6 +18,9 @@ pub const MAX_BODY_BYTES: usize = 1024 * 1024;
 /// The value of the `object` field in a chat completion.
 pub const OBJECT: &str = "chat.completion";
 
+/// The value of the `object` field in a streamed chat completion chunk.
+pub const CHUNK_OBJECT: &str = "chat.completion.chunk";
+
 /// The error codes that the API returns.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -181,13 +184,81 @@ impl ChatCompletion {
     }
 }
 
+/// The text that one streamed chunk adds to the reply.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ChunkDelta {
+    /// The text piece. It is absent in the final chunk.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+}
+
+/// One choice in a streamed chat completion chunk.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ChunkChoice {
+    /// The position of the choice. The hub always returns one choice at zero.
+    pub index: u32,
+    /// The text that this chunk adds.
+    pub delta: ChunkDelta,
+    /// Why the provider stopped. It is `None` until the final chunk.
+    pub finish_reason: Option<String>,
+}
+
+/// One chunk of a streamed chat completion.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ChatCompletionChunk {
+    /// The reply identifier. Every chunk of one reply uses the same value.
+    pub id: String,
+    /// The object kind. It is [`CHUNK_OBJECT`].
+    pub object: String,
+    /// The Unix time when the reply started, in seconds.
+    pub created: i64,
+    /// The model that makes the reply.
+    pub model: String,
+    /// The choices. The hub returns exactly one.
+    pub choices: Vec<ChunkChoice>,
+}
+
+impl ChatCompletionChunk {
+    /// Builds one chunk that carries a piece of the reply.
+    #[must_use]
+    pub fn content(id: String, model: impl Into<String>, created: i64, content: String) -> Self {
+        Self {
+            id,
+            object: CHUNK_OBJECT.to_owned(),
+            created,
+            model: model.into(),
+            choices: vec![ChunkChoice {
+                index: 0,
+                delta: ChunkDelta {
+                    content: Some(content),
+                },
+                finish_reason: None,
+            }],
+        }
+    }
+
+    /// Builds the final chunk. It has an empty delta and the `stop` reason.
+    #[must_use]
+    pub fn finished(id: String, model: impl Into<String>, created: i64) -> Self {
+        Self {
+            id,
+            object: CHUNK_OBJECT.to_owned(),
+            created,
+            model: model.into(),
+            choices: vec![ChunkChoice {
+                index: 0,
+                delta: ChunkDelta { content: None },
+                finish_reason: Some("stop".to_owned()),
+            }],
+        }
+    }
+}
+
 /// A refused chat request.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RequestError {
     /// The body is larger than [`MAX_BODY_BYTES`].
     TooLarge,
-    /// The body asked for streaming.
-    Streaming,
     /// The body is not a valid chat request.
     Invalid(String),
 }
@@ -198,7 +269,7 @@ impl RequestError {
     pub const fn http_status(&self) -> u16 {
         match self {
             Self::TooLarge => 413,
-            Self::Streaming | Self::Invalid(_) => 400,
+            Self::Invalid(_) => 400,
         }
     }
 
@@ -207,7 +278,7 @@ impl RequestError {
     pub const fn code(&self) -> ApiErrorCode {
         match self {
             Self::TooLarge => ApiErrorCode::PayloadTooLarge,
-            Self::Streaming | Self::Invalid(_) => ApiErrorCode::InvalidRequest,
+            Self::Invalid(_) => ApiErrorCode::InvalidRequest,
         }
     }
 
@@ -218,7 +289,6 @@ impl RequestError {
             Self::TooLarge => {
                 format!("the request body is larger than {MAX_BODY_BYTES} bytes")
             }
-            Self::Streaming => "streaming is not implemented".to_owned(),
             Self::Invalid(detail) => format!("the request body is not valid: {detail}"),
         }
     }
@@ -226,26 +296,25 @@ impl RequestError {
 
 /// Parses one chat request body.
 ///
+/// A body that asks for streaming is accepted. The caller reads
+/// [`ChatRequest::stream`] and answers with events.
+///
 /// # Errors
 ///
 /// Returns [`RequestError::TooLarge`] when the body exceeds
-/// [`MAX_BODY_BYTES`], [`RequestError::Streaming`] when the body asks for
-/// streaming, and [`RequestError::Invalid`] when the body is not JSON or does
-/// not match the request shape.
+/// [`MAX_BODY_BYTES`], and [`RequestError::Invalid`] when the body is not JSON
+/// or does not match the request shape.
 pub fn parse_request(body: &[u8]) -> Result<ChatRequest, RequestError> {
     if body.len() > MAX_BODY_BYTES {
         return Err(RequestError::TooLarge);
     }
-    let request: ChatRequest =
-        serde_json::from_slice(body).map_err(|e| RequestError::Invalid(e.to_string()))?;
-    if request.stream {
-        return Err(RequestError::Streaming);
-    }
-    Ok(request)
+    serde_json::from_slice(body).map_err(|e| RequestError::Invalid(e.to_string()))
 }
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]
@@ -275,13 +344,33 @@ mod tests {
     }
 
     #[test]
-    fn a_stream_request_is_refused() {
-        let error = parse_request(
+    fn a_stream_request_is_accepted() {
+        let request = parse_request(
             br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true}"#,
         )
-        .unwrap_err();
-        assert_eq!(error.http_status(), 400);
-        assert_eq!(error.message(), "streaming is not implemented");
+        .unwrap();
+        assert!(request.stream);
+        assert_eq!(request.last_user_message(), Some("hi"));
+    }
+
+    #[test]
+    fn a_content_chunk_has_the_openai_shape() {
+        let chunk = ChatCompletionChunk::content("chatcmpl-1".to_owned(), "m", 7, "hel".to_owned());
+        let json = serde_json::to_value(&chunk).unwrap();
+        assert_eq!(json["object"], CHUNK_OBJECT);
+        assert_eq!(json["id"], "chatcmpl-1");
+        assert_eq!(json["created"], 7);
+        assert_eq!(json["choices"][0]["index"], 0);
+        assert_eq!(json["choices"][0]["delta"]["content"], "hel");
+        assert_eq!(json["choices"][0]["finish_reason"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn the_final_chunk_has_an_empty_delta() {
+        let chunk = ChatCompletionChunk::finished("chatcmpl-1".to_owned(), "m", 7);
+        let json = serde_json::to_value(&chunk).unwrap();
+        assert_eq!(json["choices"][0]["delta"], json!({}));
+        assert_eq!(json["choices"][0]["finish_reason"], "stop");
     }
 
     #[test]

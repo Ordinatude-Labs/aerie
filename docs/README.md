@@ -98,9 +98,9 @@ This folder is the design source of record. A code change that alters behaviour 
 |---|---|
 | [install.md](operations/install.md) | Guided hub and agent setup. |
 | [tailscale.md](operations/tailscale.md) | Tailscale setup and verification. |
-| [direct-lan.md](operations/direct-lan.md) | Direct LAN mode with mutual TLS, and why it is not built yet. |
+| [direct-lan.md](operations/direct-lan.md) | Direct LAN mode with mutual TLS: the listener, the private CA, issuance, renewal, and the subnet allowlist. |
 | [doctor.md](operations/doctor.md) | Pre-flight and post-change checks. |
-| [backup-and-restore.md](operations/backup-and-restore.md) | A consistent, verified copy of the database, and how to restore it. |
+| [backup-and-restore.md](operations/backup-and-restore.md) | An encrypted, signed copy of the database, the restore path, and the drill the doctor reads. |
 | [upgrade-and-rollback.md](operations/upgrade-and-rollback.md) | Upgrade and rollback. |
 | [windows-installer.md](operations/windows-installer.md) | The Windows installer: what it does, how to build it in a container, and how to sign it. |
 | [linux-packages.md](operations/linux-packages.md) | The Debian package, the RPM, and the shell installer. |

@@ -21,7 +21,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use aerie_core::{AerieError, Result};
 use aerie_llm::Config;
 use aerie_openai_api::{
-    ApiError, ApiErrorCode, ChatCompletion, MAX_BODY_BYTES, RequestError, parse_request,
+    ApiError, ApiErrorCode, ChatCompletion, ChatCompletionChunk, MAX_BODY_BYTES, RequestError,
+    parse_request,
 };
 use aerie_store::Store;
 use serde_json::json;
@@ -135,6 +136,9 @@ struct Response {
     content_type: &'static str,
     body: Vec<u8>,
     headers: Vec<(&'static str, String)>,
+    /// The server-sent event payloads in order. When it is `Some`, the reply is
+    /// written as an event stream and `body` is empty.
+    events: Option<Vec<String>>,
 }
 
 /// Starts the API listener and runs until the process stops.
@@ -426,6 +430,7 @@ async fn chat<A: Api>(
     }
 
     match state.ask(&user_id, &prompt).await {
+        Ok(reply) if request.stream => stream_response(state.model(), reply),
         Ok(reply) => json_response(200, &completion(state.model(), reply)),
         Err(error) => {
             tracing::error!(%error, "the chat turn failed");
@@ -468,6 +473,7 @@ fn preflight(origin: Option<&str>) -> Response {
         content_type: "text/plain",
         body: Vec::new(),
         headers: Vec::new(),
+        events: None,
     };
     if let Some(origin) = origin {
         response
@@ -529,6 +535,7 @@ async fn serve_static(path: &str, options: &Options) -> Response {
             content_type: content_type(&found),
             body,
             headers: Vec::new(),
+            events: None,
         },
         Err(_) => error_response(ApiErrorCode::NotFound, "no such file"),
     }
@@ -597,14 +604,89 @@ fn bearer_token(headers: &[&str]) -> Option<String> {
     })
 }
 
-/// Builds one completion with a unique identifier.
-fn completion(model: &str, reply: String) -> ChatCompletion {
+/// The largest number of characters in one streamed chunk.
+const STREAM_CHUNK_CHARS: usize = 200;
+
+/// The payload that ends a stream.
+const STREAM_END: &str = "[DONE]";
+
+/// Returns the identifier and the creation time for one reply.
+fn reply_identity() -> (String, i64) {
     let count = REPLY_COUNTER.fetch_add(1, Ordering::Relaxed);
     let created = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX))
         .unwrap_or(0);
-    ChatCompletion::new(format!("chatcmpl-{created}-{count}"), model, created, reply)
+    (format!("chatcmpl-{created}-{count}"), created)
+}
+
+/// Builds one completion with a unique identifier.
+fn completion(model: &str, reply: String) -> ChatCompletion {
+    let (id, created) = reply_identity();
+    ChatCompletion::new(id, model, created, reply)
+}
+
+/// Builds the event payloads for one complete reply.
+///
+/// The reply arrives whole from [`Api::ask`], so this is a truthful event
+/// stream over a complete reply, not a fake token stream. Token streaming
+/// lands when the provider client streams. One event holds at most
+/// [`STREAM_CHUNK_CHARS`] characters and never splits a UTF-8 sequence.
+fn stream_events(model: &str, reply: &str) -> std::result::Result<Vec<String>, serde_json::Error> {
+    let (id, created) = reply_identity();
+    let mut events = Vec::new();
+    for piece in split_chars(reply, STREAM_CHUNK_CHARS) {
+        let chunk = ChatCompletionChunk::content(id.clone(), model, created, piece.to_owned());
+        events.push(serde_json::to_string(&chunk)?);
+    }
+    events.push(serde_json::to_string(&ChatCompletionChunk::finished(
+        id, model, created,
+    ))?);
+    events.push(STREAM_END.to_owned());
+    Ok(events)
+}
+
+/// Splits text into pieces of at most `limit` characters.
+///
+/// The split points are character boundaries, so no UTF-8 sequence is cut.
+fn split_chars(text: &str, limit: usize) -> Vec<&str> {
+    let limit = limit.max(1);
+    let mut pieces = Vec::new();
+    let mut start = 0;
+    let mut count = 0;
+    for (index, _) in text.char_indices() {
+        if count == limit {
+            pieces.push(&text[start..index]);
+            start = index;
+            count = 0;
+        }
+        count += 1;
+    }
+    if start < text.len() {
+        pieces.push(&text[start..]);
+    }
+    pieces
+}
+
+/// Builds a server-sent event reply for one complete reply.
+fn stream_response(model: &str, reply: String) -> Response {
+    match stream_events(model, &reply) {
+        Ok(events) => Response {
+            status: 200,
+            content_type: "text/event-stream",
+            body: Vec::new(),
+            headers: vec![
+                ("Cache-Control", "no-cache".to_owned()),
+                ("Connection", "keep-alive".to_owned()),
+                ("X-Accel-Buffering", "no".to_owned()),
+            ],
+            events: Some(events),
+        },
+        Err(error) => {
+            tracing::error!(%error, "cannot encode a stream chunk");
+            error_response(ApiErrorCode::Internal, "the chat turn failed")
+        }
+    }
 }
 
 /// Builds a response for a refusal.
@@ -636,6 +718,7 @@ fn json_response<T: serde::Serialize>(status: u16, value: &T) -> Response {
         content_type: "application/json",
         body,
         headers: Vec::new(),
+        events: None,
     }
 }
 
@@ -644,6 +727,9 @@ async fn write_response<S: AsyncWrite + Unpin>(
     stream: &mut S,
     response: &Response,
 ) -> std::io::Result<()> {
+    if let Some(events) = &response.events {
+        return write_events(stream, response, events).await;
+    }
     let mut head = format!(
         "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n",
         response.status,
@@ -668,6 +754,44 @@ async fn write_response<S: AsyncWrite + Unpin>(
     stream.shutdown().await
 }
 
+/// Writes one event stream and closes the connection.
+///
+/// A write failure means that the client closed the connection, so it ends
+/// the response. The call then returns `Ok` and logs nothing.
+async fn write_events<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    response: &Response,
+    events: &[String],
+) -> std::io::Result<()> {
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\n",
+        response.status,
+        reason(response.status),
+        response.content_type
+    );
+    for (name, value) in &response.headers {
+        head.push_str(name);
+        head.push_str(": ");
+        head.push_str(value);
+        head.push_str("\r\n");
+    }
+    head.push_str("\r\n");
+    if stream.write_all(head.as_bytes()).await.is_err() {
+        return Ok(());
+    }
+    for event in events {
+        let line = format!("data: {event}\n\n");
+        if stream.write_all(line.as_bytes()).await.is_err() {
+            return Ok(());
+        }
+        if stream.flush().await.is_err() {
+            return Ok(());
+        }
+    }
+    let _ = stream.shutdown().await;
+    Ok(())
+}
+
 /// Returns the reason phrase for a status.
 const fn reason(status: u16) -> &'static str {
     match status {
@@ -689,16 +813,20 @@ mod tests {
 
     use tokio::net::TcpStream;
 
+    use aerie_openai_api::CHUNK_OBJECT;
+
     use super::*;
 
     struct Fake {
         prompts: Mutex<Vec<(String, String)>>,
+        reply: String,
     }
 
     impl Fake {
-        fn new() -> Self {
+        fn with_reply(reply: &str) -> Self {
             Self {
                 prompts: Mutex::new(Vec::new()),
+                reply: reply.to_owned(),
             }
         }
     }
@@ -717,7 +845,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((user_id.to_owned(), prompt.to_owned()));
-            Ok("the reply".to_owned())
+            Ok(self.reply.clone())
         }
 
         fn model(&self) -> &str {
@@ -730,9 +858,13 @@ mod tests {
     }
 
     async fn start_with(options: Options) -> (SocketAddr, Arc<Fake>) {
+        start_with_reply(options, "the reply").await
+    }
+
+    async fn start_with_reply(options: Options, reply: &str) -> (SocketAddr, Arc<Fake>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let state = Arc::new(Fake::new());
+        let state = Arc::new(Fake::with_reply(reply));
         let options = Arc::new(canonical_options(options).await.unwrap());
         tokio::spawn(serve_listener(listener, Arc::clone(&state), None, options));
         (address, state)
@@ -764,6 +896,33 @@ mod tests {
         let request = String::from_utf8(request).unwrap();
         let (status, _, body) = raw(address, &request).await;
         (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    const STREAM_BODY: &[u8] =
+        br#"{"model":"ignored","messages":[{"role":"user","content":"hi"}],"stream":true}"#;
+
+    fn chat_head(origin: Option<&str>, length: usize) -> String {
+        let origin = origin
+            .map(|value| format!("Origin: {value}\r\n"))
+            .unwrap_or_default();
+        format!(
+            "POST {CHAT_PATH} HTTP/1.1\r\nHost: test\r\n{origin}Authorization: Bearer test-token\r\nContent-Type: application/json\r\nContent-Length: {length}\r\n\r\n"
+        )
+    }
+
+    async fn stream_request(
+        address: SocketAddr,
+        body: &[u8],
+        origin: Option<&str>,
+    ) -> (u16, String, String) {
+        let mut request = chat_head(origin, body.len()).into_bytes();
+        request.extend_from_slice(body);
+        let (status, head, reply) = raw(address, std::str::from_utf8(&request).unwrap()).await;
+        (status, head, String::from_utf8(reply).unwrap())
+    }
+
+    fn chunk_of(line: &str) -> ChatCompletionChunk {
+        serde_json::from_str(line.strip_prefix("data: ").unwrap()).unwrap()
     }
 
     fn response_header(head: &str, name: &str) -> Option<String> {
@@ -839,17 +998,106 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_stream_request_is_refused() {
+    async fn a_stream_request_answers_events() {
         let (address, _) = start().await;
-        let body = br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true}"#;
-        let (status, body) = send(
-            address,
-            &head("POST", CHAT_PATH, Some("test-token"), body.len()),
-            body,
-        )
+        let (status, head, body) = stream_request(address, STREAM_BODY, None).await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            response_header(&head, "content-type").as_deref(),
+            Some("text/event-stream")
+        );
+        assert_eq!(
+            response_header(&head, "cache-control").as_deref(),
+            Some("no-cache")
+        );
+        assert_eq!(
+            response_header(&head, "connection").as_deref(),
+            Some("keep-alive")
+        );
+        assert_eq!(
+            response_header(&head, "x-accel-buffering").as_deref(),
+            Some("no")
+        );
+
+        let lines: Vec<&str> = body
+            .lines()
+            .filter(|line| line.starts_with("data: "))
+            .collect();
+        assert!(lines.len() >= 2);
+        assert_eq!(lines.last().copied(), Some("data: [DONE]"));
+
+        let mut content = String::new();
+        for line in &lines[..lines.len() - 1] {
+            let chunk = chunk_of(line);
+            assert_eq!(chunk.object, CHUNK_OBJECT);
+            assert_eq!(chunk.model, "test-model");
+            assert_eq!(chunk.choices[0].index, 0);
+            content.push_str(
+                chunk.choices[0]
+                    .delta
+                    .content
+                    .as_deref()
+                    .unwrap_or_default(),
+            );
+        }
+        assert_eq!(content, "the reply");
+
+        let last = chunk_of(lines[lines.len() - 2]);
+        assert_eq!(last.choices[0].delta.content, None);
+        assert_eq!(last.choices[0].finish_reason.as_deref(), Some("stop"));
+    }
+
+    #[tokio::test]
+    async fn a_stream_never_splits_a_character() {
+        let reply = "é".repeat(500);
+        let (address, _) = start_with_reply(Options::default(), &reply).await;
+        let (status, _, body) = stream_request(address, STREAM_BODY, None).await;
+        assert_eq!(status, 200);
+
+        let mut pieces = Vec::new();
+        for line in body.lines().filter(|line| line.starts_with("data: ")) {
+            if line == "data: [DONE]" {
+                continue;
+            }
+            let chunk = chunk_of(line);
+            if let Some(content) = &chunk.choices[0].delta.content {
+                assert!(content.chars().count() <= STREAM_CHUNK_CHARS);
+                assert!(content.chars().all(|character| character == 'é'));
+                pieces.push(content.clone());
+            }
+        }
+        assert_eq!(pieces.concat(), reply);
+        assert_eq!(pieces.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn the_stream_reply_carries_an_allowed_origin() {
+        let (address, _) = start_with(Options {
+            ui_dir: None,
+            allow_origins: vec!["http://127.0.0.1:5173".to_owned()],
+        })
         .await;
-        assert_eq!(status, 400);
-        assert_eq!(body["error"]["message"], "streaming is not implemented");
+        let (status, head, _) =
+            stream_request(address, STREAM_BODY, Some("http://127.0.0.1:5173")).await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            response_header(&head, "access-control-allow-origin").as_deref(),
+            Some("http://127.0.0.1:5173")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_closed_socket_ends_the_stream_without_a_failure() {
+        let (mut client, server) = tokio::io::duplex(64);
+        let state = Arc::new(Fake::with_reply(&"é".repeat(500)));
+        let task = tokio::spawn(exchange(server, state, Arc::new(Options::default())));
+        let mut request = chat_head(None, STREAM_BODY.len()).into_bytes();
+        request.extend_from_slice(STREAM_BODY);
+        client.write_all(&request).await.unwrap();
+        let mut buffer = [0u8; 32];
+        assert!(client.read(&mut buffer).await.unwrap() > 0);
+        drop(client);
+        assert!(task.await.is_ok());
     }
 
     #[tokio::test]
