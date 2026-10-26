@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use aerie_core::{AerieError, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::egress::EgressMode;
+
 /// The agent config file.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -18,6 +20,9 @@ pub struct AgentConfig {
     /// The roots where a job may read and write.
     #[serde(default)]
     pub allowed_roots: Vec<String>,
+    /// How a job is isolated from the network. The default is a namespace.
+    #[serde(default)]
+    pub egress: EgressMode,
 }
 
 impl AgentConfig {
@@ -74,6 +79,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_default_egress_mode_is_a_namespace() {
+        assert_eq!(AgentConfig::default().egress, EgressMode::Netns);
+        let text = r#"{"egress":"off"}"#;
+        let parsed: AgentConfig = serde_json::from_str(text).unwrap();
+        assert_eq!(parsed.egress, EgressMode::Off);
+    }
+
+    #[test]
     fn default_is_valid() {
         assert!(AgentConfig::default().validate().is_ok());
     }
@@ -116,6 +129,7 @@ mod tests {
             hub_url: Some("wss://hub.example".to_owned()),
             data_dir: Some(PathBuf::from("/var/lib/aerie")),
             allowed_roots: vec!["/srv/app".to_owned()],
+            egress: EgressMode::Netns,
         };
         std::fs::write(&path, serde_json::to_string(&config).unwrap()).unwrap();
         assert_eq!(AgentConfig::load(Some(&path)).unwrap(), config);

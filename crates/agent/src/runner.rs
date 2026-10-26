@@ -115,6 +115,8 @@ pub struct JobSpec<'a> {
     pub argv: &'a [String],
     /// The wall-clock limit.
     pub timeout: Duration,
+    /// How to isolate the job from the network.
+    pub egress: crate::egress::EgressMode,
     /// The job identifier. The hub assigns one; a local run gets a new one.
     pub job_id: Option<&'a str>,
     /// Where the events go, when a caller is watching.
@@ -143,6 +145,7 @@ pub async fn run(
         job_id,
         sink,
         cancel,
+        egress,
     } = spec;
     let (decision, risk) = authorise(bundle, capabilities, argv)?;
     if !decision.is_allowed() {
@@ -152,6 +155,9 @@ pub async fn run(
 
     jobs::ensure_local_machine(store.pool(), machine_id).await?;
 
+    // The classifier saw `argv`. The wrapper is added after the decision, so a
+    // job can never hide behind `unshare`.
+    let launch = crate::egress::wrap(*egress, argv)?;
     let job_id = job_id
         .map(str::to_owned)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
@@ -178,9 +184,9 @@ pub async fn run(
     jobs::mark_running(store.pool(), &job_id).await?;
 
     let started = Instant::now();
-    let mut command = tokio::process::Command::new(&argv[0]);
+    let mut command = tokio::process::Command::new(&launch[0]);
     command
-        .args(&argv[1..])
+        .args(&launch[1..])
         .current_dir(&cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -356,9 +362,12 @@ async fn read_stream(
             &buffer[..read],
         )
         .await?;
+        // One counter for the whole job, so the hub can detect a gap. It also
+        // counts the chunks when nobody is watching, so the outcome is honest.
+        let index = chunks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(sink) = &sink {
             let _ = sink.send(RunnerEvent::Chunk {
-                seq: chunks.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                seq: index,
                 stream,
                 data: buffer[..read].to_vec(),
             });
@@ -484,6 +493,7 @@ mod tests {
                 spill_root: dir.path(),
                 argv: &argv(&["sh", "-c", "echo hello"]),
                 timeout: Duration::from_secs(10),
+                egress: crate::egress::EgressMode::Off,
                 job_id: None,
                 sink: None,
                 cancel: None,
@@ -514,6 +524,7 @@ mod tests {
                 spill_root: dir.path(),
                 argv: &argv(&["cat", &path]),
                 timeout: Duration::from_secs(10),
+                egress: crate::egress::EgressMode::Off,
                 job_id: None,
                 sink: None,
                 cancel: None,
@@ -553,6 +564,7 @@ mod tests {
                 spill_root: dir.path(),
                 argv: &argv(&["tail", "-f", &path]),
                 timeout: Duration::from_millis(300),
+                egress: crate::egress::EgressMode::Off,
                 job_id: None,
                 sink: None,
                 cancel: None,
@@ -582,6 +594,7 @@ mod tests {
             spill_root: dir.path(),
             argv: &argv,
             timeout: Duration::from_secs(30),
+            egress: crate::egress::EgressMode::Off,
             job_id: None,
             sink: None,
             cancel: Some(&receiver),
@@ -615,6 +628,7 @@ mod tests {
                 spill_root: dir.path(),
                 argv: &argv(&["rm", "-rf", "/var/tmp/x"]),
                 timeout: Duration::from_secs(5),
+                egress: crate::egress::EgressMode::Off,
                 job_id: None,
                 sink: None,
                 cancel: None,

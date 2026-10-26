@@ -3867,6 +3867,8 @@ when a build, a test, or a review teaches something the plan did not say.
 | `uname -a` runs on an enrolled machine end to end | Manual run: hub `serve`, agent `connect`, `aerie-hub run`, output in one second |
 | A cancel kills the process tree | `runner::tests::a_cancel_kills_the_process` |
 | A cancel reaches the agent once | `transport::integration::a_cancel_request_reaches_the_agent_once`, `jobs::tests::a_cancel_is_delivered_once_and_only_to_a_live_job` |
+| The probe reports isolation, and a machine without it refuses the job | `egress::tests::the_wrapper_keeps_the_original_vector_whole` |
+| A job runs isolated and still returns output | Manual run: `uname -a` through `aerie-hub run` with `egress: netns`, probe isolated |
 
 #### 7.49.2 Corrections to this plan
 
@@ -3893,6 +3895,8 @@ when a build, a test, or a review teaches something the plan did not say.
 | A dispatch that finds the job already running is not an error. | The first version ended the session on `NotFound` from `mark_running`, so any second writer dropped the connection. A session must survive a store race. | 7.1 |
 | The job queue is the database, not a second channel. | One owner, one store, one write path. The command and the listener share the file. A job also survives a hub restart, which the manual run proved when a queued job completed after the hub was restarted. | 7.3, 7.49.7 |
 | A cancel is a row and reaches the job through the session. | The command and the listener are separate processes, so a cancel cannot be a call. The listener sends one `job.cancel` per request and clears the flag, so a repeated cancel does not repeat the message. | 7.2, 7.49.8 |
+| A job runs inside a network namespace, and the probe re-execs the agent binary. | `unshare --net -- true` proves that `unshare` runs, not that the child has no route. A probe that connects proves the opposite of what the file says. The child has to try a real connection. | 7.16, 7.49.9 |
+| A machine that cannot isolate refuses every job. | A fallback to "run without isolation and log it" turns the control into a warning. An operator who wants that sets `egress: off` and owns the decision. | 7.16, 7.49.9 |
 | A timeout and a cancel are different statuses. | The first version recorded both as `cancelled`, which hid a hung job behind a user action. A timeout is `failed`; a cancel is `cancelled`. The hub sees a signal and records `cancelled`, because it cannot tell the two apart and the agent's row is authoritative. | 7.2, 7.49.8 |
 
 #### 7.49.3 Rules a later phase must not undo
@@ -4010,6 +4014,43 @@ Two things this slice got wrong first, both now fixed:
 
 What is still missing: a Ctrl-C in `aerie-hub run` does not request a cancel, so
 the job keeps running until the timeout. The `cancel` command is the way.
+
+#### 7.49.9 The egress baseline
+
+A job now starts inside a fresh network namespace that holds only loopback. The
+wrapper is `unshare --net --map-root-user --` for a normal user and
+`unshare --net --` for root.
+
+The probe is the part that makes it a control. `unshare` returning success only
+says that the namespace was created. The probe re-execs the agent binary inside
+the namespace with a hidden `egress-probe` subcommand, which tries one TCP
+connect: a failure is isolation, a success is the opposite. The result is cached
+for the life of the process.
+
+When the mode is `netns` and the probe fails, every job is refused. `egress:
+"off"` exists for development, is logged at start, and is the operator's
+decision rather than a silent fallback.
+
+Evidence from this machine:
+
+- `aerie-agent egress-probe` outside a namespace: connects, exits non-zero.
+- `unshare --net --map-root-user -- aerie-agent egress-probe`: exit 0.
+- A Python connect inside the namespace: `Network is unreachable`; the same code
+  outside: connected.
+- `aerie-hub run --machine <id> -- uname -a` with `egress: netns`: output
+  returned, `network_policy` recorded as `none`.
+
+Two defects found while building it:
+
+- The probe passed `--egress-probe`, but the CLI declares a subcommand, so the
+  child exited with a usage error. The probe reported "exit status 2", which is
+  exactly the kind of failure that a weaker check would have read as isolation.
+- The chunk counter only advanced when a sink was attached, so a local run
+  reported zero chunks while storing the output. The counter is now the job's
+  own counter, which is also what the hub needs for gap detection.
+
+Still open: the nftables rule set inside the namespace, and an allowlist policy
+that opens one host and port for the jobs that need it. Both are Phase 2.
 
 ## 8. Data model
 

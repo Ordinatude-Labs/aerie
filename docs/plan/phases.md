@@ -123,7 +123,8 @@ proved is plan
 | Pruning an abandoned enrolment | done | `machine prune` |
 | PTY, disabled by default | pending | |
 | Orphan detection across the process tree | pending | |
-| Egress prototype: network namespace and nftables default deny | pending | |
+| Egress baseline: network namespace with loopback only | done | `crates/agent/src/egress.rs`, probe re-execs the agent |
+| nftables rules inside the namespace and an allowlist | pending | Phase 2 |
 | Kill switch, remote cancellation, fleet emergency stop | pending | |
 | Backup job scaffolding | pending | |
 | CLI test client | pending | |
@@ -133,7 +134,7 @@ proved is plan
 
 | Gate item | State |
 |---|---|
-| The agent cannot reach the network from a job by default | pending, needs the egress work |
+| The agent cannot reach the network from a job by default | pass on Linux: every job runs in a netns, and a machine where the probe reaches the network refuses the job |
 | The agent cannot run R2 or R3 without an approval grant | pass, a test proves the refusal and the empty table |
 | The agent kills the full process tree | pass, a timeout test kills `tail -f` |
 | The agent logs no secret | pass, the environment is cleared and the job never sees the agent secret |
@@ -144,5 +145,5 @@ The Phase 1 acceptance criterion passes on loopback: `aerie-hub serve`,
 `aerie-hub run --machine <id> -- uname -a`. A destructive vector is refused at
 the hub before it is queued, and the agent would refuse it again.
 
-The next work is the egress baseline (network namespace and nftables default
-deny) and the serialized provider broker.
+The next work is the serialized provider broker, which the audit moved into
+Phase 1 because fan-out starts there.

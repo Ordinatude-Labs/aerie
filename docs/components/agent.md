@@ -87,6 +87,14 @@ writable.
 The local store keeps the same job under the same identifier, so an operator can
 read the output on the machine as well as at the hub.
 
+## Egress
+
+A job starts inside a network namespace with loopback only, through `unshare`.
+The classifier sees the real vector; the wrapper is added after the decision. A
+probe at start re-execs the agent binary inside the namespace and tries a TCP
+connect, and a probe that reaches the network makes the agent refuse every job.
+`egress: "off"` is for development and is logged.
+
 ## Cancellation
 
 A `job.cancel` looks the job up in the running set and flips a watch channel. The

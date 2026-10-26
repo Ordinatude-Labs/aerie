@@ -7,6 +7,30 @@ A job has no network by default. The network policy is enforced outside the comm
 Parent: [docs/README.md](../README.md).
 Design source: [7.10 Capabilities, destructive actions, and anti-rogue controls](../plan/implementation-plan.md#710-capabilities-destructive-actions-and-anti-rogue-controls), [7.16 Configurable sandbox rules](../plan/implementation-plan.md#716-configurable-sandbox-rules).
 
+## Implemented baseline (Phase 1)
+
+Every job runs inside a fresh network namespace that holds only a loopback
+interface. The wrapper is `unshare --net --map-root-user --` for a normal user and
+`unshare --net --` for root. The user-namespace form maps root inside to the
+calling user outside, so file permissions are unchanged and no privilege is
+gained.
+
+Three rules make it a control:
+
+- The classifier sees the real argument vector. The wrapper is added after the
+  decision, so a job cannot hide behind `unshare`.
+- The agent probes once per start: it re-execs its own binary inside the
+  namespace and tries a TCP connect. A connect that fails is what isolation
+  looks like.
+- When the probe fails and the mode is `netns`, the job is refused. A machine
+  without user namespaces runs nothing rather than running with egress.
+
+`egress: "off"` exists for development and is logged at start. The code is in
+`crates/agent/src/egress.rs`.
+
+The nftables rule set inside the namespace, and the allowlist policy that opens
+one host and port, come with the sandbox work in Phase 2.
+
 ## Network policy
 
 | Value | Meaning | Approval |

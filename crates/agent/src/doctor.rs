@@ -27,11 +27,21 @@ pub fn check(config_path: Option<&Path>) -> Result<()> {
     let bundle = PolicyBundle::from_json(DEFAULT_POLICY_BUNDLE)?;
     let capabilities = aerie_policy::CapabilitySet::baseline();
     check_data_dir(config.data_dir.as_deref())?;
+    let probe = crate::egress::probe();
+    if config.egress == crate::egress::EgressMode::Netns && !probe.isolated {
+        tracing::warn!(
+            egress = config.egress.as_str(),
+            reason = %probe.reason,
+            "a job will be refused on this machine"
+        );
+    }
     tracing::info!(
         bundle = %bundle.bundle,
         version = %bundle.version,
         sha256 = %bundle.sha256_hex()?,
         capabilities = ?capabilities.names(),
+        egress = config.egress.as_str(),
+        egress_isolated = probe.isolated,
         "agent check passed"
     );
     Ok(())

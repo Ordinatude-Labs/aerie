@@ -403,6 +403,7 @@ async fn run_remote_job(job: RemoteJob) {
             spill_root: &spill_root,
             argv: &start.argv,
             timeout,
+            egress: config.egress,
             job_id: Some(&job_id),
             sink: Some(&events_ref),
             cancel: Some(&cancel),

@@ -12,6 +12,7 @@
 
 mod config;
 mod doctor;
+mod egress;
 // The file tool is the only caller of these operations and it lands with the
 // transfer work. The unit tests exercise them until then.
 #[allow(dead_code)]
@@ -64,6 +65,12 @@ enum Command {
     },
     /// Keep a session open to the hub and reconnect forever.
     Connect,
+    /// Internal: report whether this process can reach the network.
+    ///
+    /// The egress probe runs this inside a network namespace. Exit 0 means the
+    /// connect failed, which is what isolation looks like.
+    #[command(hide = true)]
+    EgressProbe,
     /// Run one job locally and record it in the store.
     ///
     /// This is the manual verification path. The hub drives the same runner.
@@ -99,6 +106,7 @@ fn main() -> ExitCode {
             token_stdin,
         } => enrol(cli.config.as_deref(), &hub, token, token_stdin),
         Command::Connect => connect(cli.config.as_deref()),
+        Command::EgressProbe => egress_probe(),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -144,6 +152,7 @@ fn run_job(
                 spill_root: &spill_root,
                 argv,
                 timeout: std::time::Duration::from_secs(timeout_secs),
+                egress: config.egress,
                 job_id: None,
                 sink: None,
                 cancel: None,
@@ -240,6 +249,24 @@ fn connect(config_path: Option<&std::path::Path>) -> Result<()> {
         let store = aerie_store::Store::open(&dir.join("aerie.db")).await?;
         transport::connect_forever(&config, &identity, &store, &dir, &bundle).await
     })
+}
+
+/// Tries one outbound connection and reports isolation.
+///
+/// A failure is success here: it means the namespace has no route.
+fn egress_probe() -> Result<()> {
+    use std::net::{TcpStream, ToSocketAddrs};
+    let address = "1.1.1.1:80"
+        .to_socket_addrs()
+        .map_err(|e| AerieError::Internal(format!("resolve: {e}")))?
+        .next()
+        .ok_or_else(|| AerieError::Internal("no address".to_owned()))?;
+    match TcpStream::connect_timeout(&address, std::time::Duration::from_secs(2)) {
+        Ok(_) => Err(AerieError::PolicyDenied(
+            "the probe reached the network, so the namespace is not isolated".to_owned(),
+        )),
+        Err(_) => std::process::exit(0),
+    }
 }
 
 #[cfg(test)]
