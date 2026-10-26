@@ -860,6 +860,8 @@ mod tests {
         const MACHINE: &str = "00000000-0000-0000-0000-000000000001";
 
         async fn context() -> (Arc<HubContext>, Store) {
+            // The queue gate runs in this process, so it needs the key.
+            aerie_store::approvals::install_signing_key([9u8; 32]);
             let store = Store::open_memory().await.unwrap();
             aerie_store::bootstrap_owner(store.pool(), "owner", "correct horse battery", "Main")
                 .await
@@ -893,7 +895,6 @@ mod tests {
                 &hash,
                 &owner.user_id.to_string(),
                 300,
-                "",
             )
             .await
             .unwrap()
@@ -938,6 +939,25 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn an_edited_approval_row_is_refused_by_the_gate() {
+            let (context, store) = context().await;
+            let id = grant(&store).await;
+            sqlx::query("UPDATE approvals SET expires_at = expires_at + 1000 WHERE id = ?")
+                .bind(&id)
+                .execute(store.pool())
+                .await
+                .unwrap();
+            let error = queue(&context, MACHINE, &r2_argv(), ".".to_owned(), 30, Some(&id))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&error, AerieError::PolicyDenied(message) if message == "the approval is not signed by this hub"),
+                "unexpected error: {error:?}"
+            );
+            assert_eq!(aerie_store::test_support::job_count(store.pool()).await, 0);
+        }
+
+        #[tokio::test]
         async fn a_grant_for_another_command_does_not_allow_the_job() {
             let (context, store) = context().await;
             let id = grant(&store).await;
@@ -965,7 +985,6 @@ mod tests {
                 &hash,
                 &owner.user_id.to_string(),
                 300,
-                "",
             )
             .await
             .unwrap()

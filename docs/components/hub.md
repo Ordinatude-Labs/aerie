@@ -98,8 +98,10 @@ its id, `run --approval <id>` spends it, and `approvals` lists the state of each
 The grant and the job row are written in one transaction, so a second attempt is
 refused. Without a grant the hub refuses before it queues and writes no row.
 
-The signature column is empty. The workspace has no HMAC primitive, and an empty
-signature is never read as valid.
+Each grant is signed with HMAC-SHA256 over its id, machine, action hash, and
+expiry under a key derived from the master key. The store verifies the signature
+when it looks up a grant, so a row that somebody edits by hand is refused with
+`the approval is not signed by this hub`.
 
 ## The fleet hold
 

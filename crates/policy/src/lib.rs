@@ -28,6 +28,7 @@ pub mod classifier;
 pub mod decision;
 pub mod engine;
 pub mod grant;
+pub mod hmac;
 pub mod mode;
 pub mod paths;
 pub mod risk;

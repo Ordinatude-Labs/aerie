@@ -149,7 +149,7 @@ Status: started. Last update 2026-10-26.
 | System prompt with fleet facts | done | `crates/hub/src/prompt.rs`, hashed into the `chat.turn` audit, with a fallback when a fact cannot be read |
 | Planner and orchestrator | done | `crates/hub/src/planner.rs`: strict JSON proposal, policy gate that refuses R2 and R3, bounded loop over the admin channel, `planner.step` audit per executed step |
 | Chat surface in the UI | done | `ui/src/views/ChatView.vue` with a mocked client, 6 view tests, route `/chat`; the hub HTTP transport is pending |
-| Approval grants for R2 | done | migration 0011, `crates/store/src/approvals.rs`, `aerie-hub approve` and `approvals`; a grant is single use and consumed in the same transaction as the job insert. The signature column is empty because the workspace has no HMAC primitive |
+| Approval grants for R2 | done | migration 0011, `crates/store/src/approvals.rs`, `aerie-hub approve` and `approvals`; a grant is single use, consumed in the same transaction as the job insert, and signed with HMAC-SHA256 under a key derived from the master key, so an edited row is refused |
 
 ## Phase 2 status
 
@@ -169,7 +169,7 @@ Status: complete, with three items carried into Phase 2 by dependency. Last upda
 | macOS `.pkg` | unverified | Scripts written; needs the `macOS package` workflow to run |
 | Direct LAN mode with mutual TLS | done | TLS 1.3 with a required client certificate, a private CA, `pki issue` and `pki renew`, renewal over the authenticated session, and a `--allowed-subnet` check before the handshake |
 | Run the verification pipeline for Tailscale and Aerie artefacts | done | `aerie-install verify` checks the hash and the Ed25519 signature; `.github/workflows/release.yml` and `scripts/release.sh` build, write `SHA256SUMS`, and sign it, with the key kept off the command line |
-| Hardened mode | partial (OS controls) | The installer creates the `aerie` user and group, chowns the data directory to `0750`, and writes the agent config owned by it. The agent refuses the settings that hardened mode forbids and the doctor reports the service user. Landlock and seccomp are still absent, and the hub store commands still run as root. |
+| Hardened mode | partial (OS controls) | The installer creates the `aerie` user and group, chowns the data directory to `0750`, writes the agent config owned by it, and runs the store steps as the service user with `sudo -u aerie -H`. The agent refuses the settings that hardened mode forbids and the doctor reports the service user. Landlock and seccomp are still absent. |
 | Sandbox rule engine | partial | `no_new_privs` through `setpriv`, validated rules, and rlimits applied at spawn, so the doctor reports `Full` where `setpriv` exists and names the reason where it does not; Landlock and seccomp are still absent |
 | Service units | done (Linux) | `installer/linux/systemd/aerie-{hub,agent}.service` |
 | Doctor | done | `aerie-hub doctor` runs 9 checks, `aerie-agent doctor` runs 7; `--json` for a script; `docs/operations/doctor.md` |

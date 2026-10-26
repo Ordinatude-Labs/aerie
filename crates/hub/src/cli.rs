@@ -533,7 +533,7 @@ impl Cli {
                 argv,
             } => run_job(&data_dir, &machine, cwd, timeout, approval, &argv).await,
             Command::Approve { machine, ttl, argv } => {
-                approve(store.pool(), &machine, ttl, &argv).await
+                approve(&data_dir, store.pool(), &machine, ttl, &argv).await
             }
             Command::Approvals { machine } => list_approvals(store.pool(), machine).await,
             Command::Machine { action } => run_machine(store.pool(), action).await,
@@ -706,6 +706,21 @@ async fn restore(
         );
     }
     Ok(())
+}
+
+/// Loads the master key bytes that this hub already has.
+///
+/// A missing key is an error, never a fresh key, because a new key would
+/// invalidate every approval that the hub already signed.
+fn open_master_key(data_dir: &Path) -> Result<MasterKey> {
+    let path = data_dir.join("master.key");
+    if !path.is_file() {
+        return Err(AerieError::NotFound(format!(
+            "no master key at {}; this hub cannot sign or verify an approval",
+            path.display()
+        )));
+    }
+    MasterKey::load_or_create(&path)
 }
 
 /// Loads the master key that this hub already has.
@@ -1082,12 +1097,18 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Issues one approval for one exact command on one machine.
+/// Issues one signed approval for one exact command on one machine.
 ///
-/// The approval is stored unsigned. This workspace has no HMAC primitive that
-/// the hub may use, so the `signature` column holds the empty string. An empty
-/// string is not a signature, and no reader may treat it as one.
-async fn approve(pool: &sqlx::SqlitePool, machine: &str, ttl: u64, argv: &[String]) -> Result<()> {
+/// The approval key is derived from the master key, so the row carries an
+/// HMAC-SHA256 over its facts. The hub refuses the row at queue time when the
+/// signature does not verify.
+async fn approve(
+    data_dir: &Path,
+    pool: &sqlx::SqlitePool,
+    machine: &str,
+    ttl: u64,
+    argv: &[String],
+) -> Result<()> {
     if argv.is_empty() {
         return Err(AerieError::Invalid("the command is empty".to_owned()));
     }
@@ -1097,13 +1118,16 @@ async fn approve(pool: &sqlx::SqlitePool, machine: &str, ttl: u64, argv: &[Strin
     aerie_store::jobs::machine_status(pool, &machine_id).await?;
     let owner = current_owner(pool).await?;
     let action_hash = aerie_policy::grant::action_hash(argv);
+    let master = open_master_key(data_dir)?;
+    aerie_store::approvals::install_signing_key(aerie_store::approvals::derive_signing_key(
+        &master,
+    ));
     let id = aerie_store::approvals::issue(
         pool,
         &machine_id,
         &action_hash,
         &owner.user_id.to_string(),
         ttl,
-        "",
     )
     .await?;
     append_audit(
@@ -1115,7 +1139,7 @@ async fn approve(pool: &sqlx::SqlitePool, machine: &str, ttl: u64, argv: &[Strin
             "approval_id": id,
             "action_hash": action_hash,
             "ttl_secs": ttl,
-            "signed": false,
+            "signed": true,
         }),
     )
     .await?;
@@ -1123,7 +1147,7 @@ async fn approve(pool: &sqlx::SqlitePool, machine: &str, ttl: u64, argv: &[Strin
         approval_id = %id,
         machine_id = %machine_id,
         action_hash = %action_hash,
-        "approval issued; the grant is unsigned in this build"
+        "approval issued and signed"
     );
     println!("{id}");
     Ok(())
@@ -1542,6 +1566,17 @@ async fn serve(
             ));
         }
     };
+    // Every approval check runs in this process, so the key is installed once
+    // here. Without a master key no row verifies, and the checks fail closed.
+    match open_master_key(data_dir) {
+        Ok(master) => aerie_store::approvals::install_signing_key(
+            aerie_store::approvals::derive_signing_key(&master),
+        ),
+        Err(error) => tracing::warn!(
+            error = %error,
+            "approvals cannot be verified until a master key exists"
+        ),
+    }
     let listener = crate::transport::bind(address, allow_remote || tls.is_some()).await?;
     let local = listener
         .local_addr()

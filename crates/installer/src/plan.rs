@@ -191,25 +191,32 @@ impl Action {
     }
 
     /// Returns a command action for the hub binary.
-    fn hub(data_dir: &str, args: &[&str], stdin: Stdin) -> Self {
+    fn hub(data_dir: &str, args: &[&str], stdin: Stdin, facts: RunFacts) -> Self {
         let mut full = vec!["--data-dir".to_owned(), data_dir.to_owned()];
         full.extend(args.iter().map(|arg| (*arg).to_owned()));
+        let mut argv = vec!["aerie-hub".to_owned()];
+        argv.extend(full);
+        Self::from_argv(as_service_user(argv, facts), stdin)
+    }
+
+    /// Returns a command action from a full argv.
+    fn from_argv(argv: Vec<String>, stdin: Stdin) -> Self {
+        let mut parts = argv.into_iter();
+        let program = parts.next().unwrap_or_default();
         Self::Run {
-            program: "aerie-hub".to_owned(),
-            args: full,
+            program,
+            args: parts.collect(),
             stdin,
         }
     }
 
     /// Returns a command action for the agent binary.
-    fn agent(config_path: &str, args: &[&str], stdin: Stdin) -> Self {
+    fn agent(config_path: &str, args: &[&str], stdin: Stdin, facts: RunFacts) -> Self {
         let mut full = vec!["--config".to_owned(), config_path.to_owned()];
         full.extend(args.iter().map(|arg| (*arg).to_owned()));
-        Self::Run {
-            program: "aerie-agent".to_owned(),
-            args: full,
-            stdin,
-        }
+        let mut argv = vec!["aerie-agent".to_owned()];
+        argv.extend(full);
+        Self::from_argv(as_service_user(argv, facts), stdin)
     }
 
     /// Returns a note action.
@@ -251,6 +258,61 @@ impl ServiceAccount {
             user: account_exists(Path::new("/etc/passwd"), SERVICE_ACCOUNT),
         }
     }
+}
+
+/// The facts that decide whether a command runs as the service user.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RunFacts {
+    /// True when the install is hardened.
+    pub hardened: bool,
+    /// True when the installer runs as root.
+    pub root: bool,
+}
+
+impl RunFacts {
+    /// Reads the mode and the effective user of this process.
+    #[must_use]
+    pub fn detect(mode: AgentMode) -> Self {
+        Self {
+            hardened: mode == AgentMode::Hardened,
+            root: is_root(),
+        }
+    }
+}
+
+/// Returns true when this process has the effective user ID of root.
+#[cfg(unix)]
+fn is_root() -> bool {
+    rustix::process::geteuid().as_raw() == 0
+}
+
+/// Returns false when the host has no Unix user IDs.
+#[cfg(not(unix))]
+fn is_root() -> bool {
+    false
+}
+
+/// Wraps an argv so it runs as the service user.
+///
+/// The argv is unchanged for a standard install and for a run that is not
+/// root, because the invoking user already owns the files that it writes.
+/// Otherwise the command runs through `sudo -u aerie`: `sudo -u` keeps the
+/// environment of the service user minimal, and `-H` avoids a home directory
+/// that does not exist.
+#[must_use]
+pub fn as_service_user(argv: Vec<String>, facts: RunFacts) -> Vec<String> {
+    if !facts.hardened || !facts.root {
+        return argv;
+    }
+    let mut wrapped = vec![
+        "sudo".to_owned(),
+        "-u".to_owned(),
+        SERVICE_ACCOUNT.to_owned(),
+        "-H".to_owned(),
+        "--".to_owned(),
+    ];
+    wrapped.extend(argv);
+    wrapped
 }
 
 /// Returns true when a colon separated account file names the account.
@@ -303,6 +365,28 @@ fn service_user_actions(account: &ServiceAccount, data_dir: &str) -> Vec<Action>
         });
     }
     actions
+}
+
+/// Returns the action that gives the store files to the service user.
+///
+/// This is the repair for a store that an older installer created as root.
+fn store_chown(data_dir: &str) -> Action {
+    Action::Run {
+        program: "chown".to_owned(),
+        args: vec![
+            "-R".to_owned(),
+            format!("{SERVICE_ACCOUNT}:{SERVICE_ACCOUNT}"),
+            data_dir.to_owned(),
+        ],
+        stdin: Stdin::Empty,
+    }
+}
+
+/// Returns a note that names the user that runs the hub commands.
+fn service_user_note() -> Action {
+    Action::note(format!(
+        "the store, key, and token commands run as {SERVICE_ACCOUNT}; sudo -u names it in each command"
+    ))
 }
 
 /// Returns the actions that give the data directory to the service user.
@@ -440,6 +524,24 @@ pub fn build_with(
     readiness: Option<&Readiness>,
     account: &ServiceAccount,
 ) -> Result<Plan> {
+    build_with_facts(answers, readiness, account, RunFacts::detect(answers.mode))
+}
+
+/// Builds the plan from the account facts and the run facts.
+///
+/// The caller passes the run facts, so a test can supply root or a mode
+/// without the host that runs it.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Config`] when the facts make the install unsafe, and
+/// [`AerieError::Invalid`] when an answer is impossible.
+pub fn build_with_facts(
+    answers: &Answers,
+    readiness: Option<&Readiness>,
+    account: &ServiceAccount,
+    facts: RunFacts,
+) -> Result<Plan> {
     if answers.port == 0 {
         return Err(AerieError::Invalid("the port must not be zero".to_owned()));
     }
@@ -501,12 +603,19 @@ pub fn build_with(
     }
 
     if store_exists(&answers.data_dir) {
+        let mut actions = vec![Action::note(format!(
+            "{} already holds a store; the owner and the master key stay as they are",
+            answers.data_dir
+        ))];
+        if answers.mode == AgentMode::Hardened {
+            actions.push(store_chown(&answers.data_dir));
+        }
+        if facts.hardened && facts.root {
+            actions.push(service_user_note());
+        }
         steps.push(PlannedStep {
             step: Step::Store,
-            actions: vec![Action::note(format!(
-                "{} already holds a store; the owner and the master key stay as they are",
-                answers.data_dir
-            ))],
+            actions,
         });
     } else {
         let mut actions = vec![Action::MakeDir {
@@ -526,7 +635,14 @@ pub fn build_with(
                 "--password-stdin",
             ],
             Stdin::Password,
+            facts,
         ));
+        if answers.mode == AgentMode::Hardened {
+            actions.push(store_chown(&answers.data_dir));
+        }
+        if facts.hardened && facts.root {
+            actions.push(service_user_note());
+        }
         steps.push(PlannedStep {
             step: Step::Store,
             actions,
@@ -536,7 +652,7 @@ pub fn build_with(
         step: Step::Keys,
         actions: vec![
             Action::note("the store step prints the recovery key once: store it offline"),
-            Action::hub(&answers.data_dir, &["key", "status"], Stdin::Empty),
+            Action::hub(&answers.data_dir, &["key", "status"], Stdin::Empty, facts),
         ],
     });
     if answers.tailscale {
@@ -559,6 +675,7 @@ pub fn build_with(
                 &answers.data_dir,
                 &["machine", "token", "--lifetime", "3600"],
                 Stdin::Empty,
+                facts,
             )
         }],
     });
@@ -750,11 +867,17 @@ pub fn build_agent_with(answers: &AgentAnswers, account: &ServiceAccount) -> Res
             &config_path,
             &["enrol", "--hub", answers.hub_url.as_str(), "--token-stdin"],
             Stdin::Token,
+            RunFacts::detect(answers.mode),
         )],
     });
     steps.push(PlannedStep {
         step: Step::AgentDoctor,
-        actions: vec![Action::agent(&config_path, &["doctor"], Stdin::Empty)],
+        actions: vec![Action::agent(
+            &config_path,
+            &["doctor"],
+            Stdin::Empty,
+            RunFacts::detect(answers.mode),
+        )],
     });
     Ok(Plan {
         steps,
@@ -790,6 +913,9 @@ pub struct RepairAnswers {
     pub data_dir: String,
     /// The directory that holds the unit files in the package, when it exists.
     pub unit_dir: Option<String>,
+    /// The install mode, which decides whether the commands run as the
+    /// service user.
+    pub mode: AgentMode,
 }
 
 /// Builds the plan that re-runs only the steps that drift.
@@ -819,7 +945,12 @@ pub fn build_repair(answers: &RepairAnswers) -> Result<Plan> {
             path: answers.data_dir.clone(),
             mode: 0o700,
         },
-        Action::hub(&answers.data_dir, &["doctor"], Stdin::Empty),
+        Action::hub(
+            &answers.data_dir,
+            &["doctor"],
+            Stdin::Empty,
+            RunFacts::detect(answers.mode),
+        ),
         Action::note("the store, the owner, and the master key stay as they are"),
     ];
 
@@ -1309,6 +1440,86 @@ mod tests {
         assert!(!plan.steps.iter().any(|step| step.step == Step::ServiceUser));
     }
 
+    fn facts(hardened: bool, root: bool) -> RunFacts {
+        RunFacts { hardened, root }
+    }
+
+    #[test]
+    fn a_hardened_root_plan_runs_the_store_as_the_service_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data").display().to_string();
+        let answers = Answers {
+            data_dir: data_dir.clone(),
+            mode: AgentMode::Hardened,
+            tailscale: false,
+            ..Answers::default()
+        };
+        let plan = build_with_facts(
+            &answers,
+            None,
+            &ServiceAccount::default(),
+            facts(true, true),
+        )
+        .unwrap();
+        let text = plan.render();
+        for command in ["store init", "key status", "machine token"] {
+            assert!(
+                text.contains(&format!(
+                    "run: sudo -u aerie -H -- aerie-hub --data-dir {data_dir} {command}"
+                )),
+                "the plan does not wrap `{command}`"
+            );
+        }
+        assert!(text.contains(&format!("run: chown -R aerie:aerie {data_dir}")));
+        assert!(text.contains("run as aerie"));
+    }
+
+    #[test]
+    fn a_standard_root_plan_runs_no_command_as_the_service_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data").display().to_string();
+        let answers = Answers {
+            data_dir: data_dir.clone(),
+            mode: AgentMode::Standard,
+            tailscale: false,
+            ..Answers::default()
+        };
+        let plan = build_with_facts(
+            &answers,
+            None,
+            &ServiceAccount::default(),
+            facts(false, true),
+        )
+        .unwrap();
+        let text = plan.render();
+        assert!(!text.contains("sudo"));
+        assert!(!text.contains(&format!("chown -R aerie:aerie {data_dir}")));
+        assert!(text.contains(&format!("run: aerie-hub --data-dir {data_dir} store init")));
+    }
+
+    #[test]
+    fn as_service_user_keeps_the_argv_when_it_does_not_wrap() {
+        let argv = vec![
+            "aerie-hub".to_owned(),
+            "--data-dir".to_owned(),
+            "/var/lib/aerie".to_owned(),
+        ];
+        assert_eq!(as_service_user(argv.clone(), facts(true, false)), argv);
+        assert_eq!(as_service_user(argv.clone(), facts(false, true)), argv);
+        let wrapped = as_service_user(argv.clone(), facts(true, true));
+        assert_eq!(
+            wrapped[..5],
+            [
+                "sudo".to_owned(),
+                "-u".to_owned(),
+                "aerie".to_owned(),
+                "-H".to_owned(),
+                "--".to_owned()
+            ]
+        );
+        assert_eq!(&wrapped[5..], argv.as_slice());
+    }
+
     #[test]
     fn a_second_run_notes_an_existing_service_user() {
         let answers = Answers {
@@ -1433,6 +1644,7 @@ mod tests {
         let plan = build_repair(&RepairAnswers {
             data_dir: dir.path().display().to_string(),
             unit_dir: None,
+            mode: AgentMode::Standard,
         })
         .unwrap();
         assert!(!plan.needs_password());
@@ -1449,6 +1661,7 @@ mod tests {
         let error = build_repair(&RepairAnswers {
             data_dir: dir.path().display().to_string(),
             unit_dir: None,
+            mode: AgentMode::Standard,
         })
         .unwrap_err();
         assert!(error.message().contains("run the install first"));
@@ -1464,6 +1677,7 @@ mod tests {
         let plan = build_repair(&RepairAnswers {
             data_dir: dir.path().display().to_string(),
             unit_dir: Some(dir.path().display().to_string()),
+            mode: AgentMode::Standard,
         })
         .unwrap();
         let text = plan.render();

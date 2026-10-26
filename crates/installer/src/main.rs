@@ -548,6 +548,7 @@ fn run_repair(cli: &Cli) -> aerie_core::Result<()> {
     let plan = plan::build_repair(&RepairAnswers {
         data_dir: cli.data_dir.clone(),
         unit_dir: unit_dir.map(|dir| dir.display().to_string()),
+        mode: AgentMode::parse(&cli.mode)?,
     })?;
     println!();
     println!("{}", plan.render());

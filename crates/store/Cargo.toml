@@ -11,6 +11,7 @@ publish.workspace = true
 
 [dependencies]
 aerie-core = { workspace = true, features = ["sqlx"] }
+aerie-policy.workspace = true
 sqlx.workspace = true
 tokio.workspace = true
 serde.workspace = true

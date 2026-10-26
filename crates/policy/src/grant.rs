@@ -31,6 +31,57 @@ pub fn action_hash(argv: &[String]) -> String {
     sha256_hex(&joined)
 }
 
+/// Signs the parts with the key and returns the hex HMAC-SHA256.
+///
+/// The parts are joined with one NUL byte, the same rule as
+/// [`action_hash`], so two different lists never sign the same input. An
+/// approval row uses the parts `(id, machine_id, action_hash, expires_at)`,
+/// so a hand edit to any of them breaks the signature.
+#[must_use]
+pub fn sign(key: &[u8], parts: &[&str]) -> String {
+    hex_encode(&crate::hmac::hmac_sha256(key, &joined(parts)))
+}
+
+/// Returns true only when `signature` is the signature of `parts` under `key`.
+///
+/// The comparison takes the same time for every well-formed signature, so a
+/// caller cannot learn the expected value byte by byte.
+#[must_use]
+pub fn verify(key: &[u8], parts: &[&str], signature: &str) -> bool {
+    let Some(provided) = decode_hex(signature) else {
+        return false;
+    };
+    let expected = crate::hmac::hmac_sha256(key, &joined(parts));
+    constant_time_eq(&expected, &provided)
+}
+
+/// Returns true when the two byte strings are equal.
+///
+/// Every byte is compared and the results are folded with `|`, so there is no
+/// early return. A length difference returns false before the loop, because
+/// there is no byte at the same index to compare.
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut difference = 0u8;
+    for (a, b) in left.iter().zip(right.iter()) {
+        difference |= a ^ b;
+    }
+    difference == 0
+}
+
+fn joined(parts: &[&str]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (index, part) in parts.iter().enumerate() {
+        if index > 0 {
+            out.push(0);
+        }
+        out.extend_from_slice(part.as_bytes());
+    }
+    out
+}
+
 /// Checks that the approval rule allows this action.
 ///
 /// An R2 or R3 action is allowed only when `grant` is present and its body
@@ -392,6 +443,35 @@ mod tests {
             approval_permits(RiskClass::R2, &arguments, Some(&grant)),
             Err(GrantError::ActionMismatch)
         );
+    }
+
+    #[test]
+    fn a_signed_row_verifies() {
+        let key = b"a test key";
+        let parts = ["id-1", "m-1", "abc", "100"];
+        let signature = sign(key, &parts);
+        assert!(verify(key, &parts, &signature));
+    }
+
+    #[test]
+    fn a_changed_part_does_not_verify() {
+        let key = b"a test key";
+        let parts = ["id-1", "m-1", "abc", "100"];
+        let signature = sign(key, &parts);
+        let edited = ["id-1", "m-1", "abc", "200"];
+        assert!(!verify(key, &edited, &signature));
+        assert!(!verify(b"another key", &parts, &signature));
+    }
+
+    #[test]
+    fn a_comparison_of_two_lengths_is_false() {
+        assert!(!constant_time_eq(b"short", b"a longer value"));
+        assert!(constant_time_eq(b"same", b"same"));
+    }
+
+    #[test]
+    fn a_nul_separated_key_set_keeps_the_parts_apart() {
+        assert_ne!(sign(b"k", &["ab", "c"]), sign(b"k", &["a", "bc"]));
     }
 
     #[test]

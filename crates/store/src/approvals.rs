@@ -7,17 +7,91 @@
 //!
 //! # Signature
 //!
-//! The schema has a `signature` column. The intended value is a hex
-//! HMAC-SHA256 over `(id, machine_id, action_hash, expires_at)` with a key
-//! derived from the master key. This workspace has no HMAC primitive and this
-//! crate may not add a dependency, so [`issue`] stores the empty string when
-//! the caller has no signature. An empty string means unsigned. No reader may
-//! treat an empty string as a valid signature.
+//! The `signature` column holds a hex HMAC-SHA256 over
+//! `(id, machine_id, action_hash, expires_at)` with a key derived from the
+//! master key. [`issue`] signs every row and [`find_unconsumed`] verifies the
+//! signature of every candidate, so a row that somebody edits by hand cannot be
+//! spent. The hub installs the key with [`install_signing_key`] at startup.
+//!
+//! The key must be installed before either function is called. Without a key
+//! an approval cannot be issued and no row verifies, so the check fails closed.
 
 use aerie_core::{AerieError, Result, now_unix};
+use hkdf::Hkdf;
+use sha2::Sha256;
 use sqlx::{Row, SqlitePool};
 
 use crate::jobs::NewJob;
+use crate::secret_store::MasterKey;
+
+/// The number of bytes in the approval signing key.
+const KEY_LEN: usize = 32;
+
+/// The key that signs and verifies approval rows in this process.
+///
+/// A process-wide value is enough because the hub derives it once from the
+/// master key at startup and every approval path runs in that process. A lock
+/// keeps the tests able to install their own key.
+static SIGNING_KEY: std::sync::RwLock<Option<[u8; KEY_LEN]>> = std::sync::RwLock::new(None);
+
+/// Derives the approval signing key from the master key.
+///
+/// The derivation is HKDF-SHA256 with a fixed info string, so every hub process
+/// that holds the same master key derives the same approval key, and no other
+/// use of the master key reveals this one.
+#[must_use]
+pub fn derive_signing_key(master: &MasterKey) -> [u8; KEY_LEN] {
+    let hkdf = Hkdf::<Sha256>::new(Some(b"aerie approval signature"), master.expose());
+    let mut key = [0u8; KEY_LEN];
+    // 32 bytes is a valid HKDF length for SHA-256, so this cannot fail.
+    if hkdf.expand(b"approval-grant-hmac-v1", &mut key).is_err() {
+        return [0u8; KEY_LEN];
+    }
+    key
+}
+
+/// Installs the key that this process uses to sign and verify approvals.
+///
+/// The hub calls this once at startup, after it derives the key from the master
+/// key. A later call replaces the key, which the tests use.
+pub fn install_signing_key(key: [u8; KEY_LEN]) {
+    match SIGNING_KEY.write() {
+        Ok(mut slot) => *slot = Some(key),
+        Err(poisoned) => *poisoned.into_inner() = Some(key),
+    }
+}
+
+fn signing_key() -> Option<[u8; KEY_LEN]> {
+    match SIGNING_KEY.read() {
+        Ok(slot) => *slot,
+        Err(poisoned) => *poisoned.into_inner(),
+    }
+}
+
+/// Returns the parts that a signature covers, in order.
+fn signed_parts(id: &str, machine_id: &str, action_hash: &str, expires_at: i64) -> [String; 4] {
+    [
+        id.to_owned(),
+        machine_id.to_owned(),
+        action_hash.to_owned(),
+        expires_at.to_string(),
+    ]
+}
+
+fn verify_row(
+    id: &str,
+    machine_id: &str,
+    action_hash: &str,
+    expires_at: i64,
+    signature: &str,
+) -> bool {
+    let Some(key) = signing_key() else {
+        return false;
+    };
+    let parts = signed_parts(id, machine_id, action_hash, expires_at);
+    let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+    aerie_policy::grant::verify(&key, &refs, signature)
+}
 
 /// The state of an approval, as a report shows it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -59,20 +133,20 @@ pub struct ApprovalRow {
     pub expires_at: i64,
     /// When it was used, in Unix seconds. Absent when it is unused.
     pub consumed_at: Option<i64>,
-    /// The signature, in hex. Empty means unsigned.
+    /// The signature, in hex. An empty value means the row is unsigned.
     pub signature: String,
     /// The state at the time of the query.
     pub state: ApprovalState,
 }
 
-/// Issues one approval and returns its identifier.
+/// Issues one signed approval and returns its identifier.
 ///
-/// `signature` is the hex HMAC-SHA256 over the grant facts. Pass the empty
-/// string when the caller has no key to sign with. See the module comment.
+/// The signature covers `(id, machine_id, action_hash, expires_at)`.
 ///
 /// # Errors
 ///
-/// Returns [`AerieError::Invalid`] when `ttl_secs` is not positive, and
+/// Returns [`AerieError::Invalid`] when `ttl_secs` is not positive,
+/// [`AerieError::Config`] when no signing key is installed, and
 /// [`AerieError::Storage`] when the insert fails.
 pub async fn issue(
     pool: &SqlitePool,
@@ -80,16 +154,23 @@ pub async fn issue(
     action_hash: &str,
     approver: &str,
     ttl_secs: i64,
-    signature: &str,
 ) -> Result<String> {
     if ttl_secs <= 0 {
         return Err(AerieError::Invalid(
             "an approval needs a positive lifetime".to_owned(),
         ));
     }
+    let Some(key) = signing_key() else {
+        return Err(AerieError::Config(
+            "the approval signing key is not installed".to_owned(),
+        ));
+    };
     let id = uuid::Uuid::new_v4().to_string();
     let issued_at = now_unix();
     let expires_at = issued_at.saturating_add(ttl_secs);
+    let parts = signed_parts(&id, machine_id, action_hash, expires_at);
+    let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+    let signature = aerie_policy::grant::sign(&key, &refs);
     sqlx::query(
         "INSERT INTO approvals (id, machine_id, action_hash, approver, issued_at, expires_at, \
          consumed_at, signature) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)",
@@ -100,7 +181,7 @@ pub async fn issue(
     .bind(approver)
     .bind(issued_at)
     .bind(expires_at)
-    .bind(signature)
+    .bind(&signature)
     .execute(pool)
     .await?;
     Ok(id)
@@ -129,25 +210,44 @@ pub async fn consume(pool: &SqlitePool, id: &str) -> Result<bool> {
 
 /// Returns the newest unused approval for one machine and one action.
 ///
+/// Every candidate must carry a signature that this hub verifies. A row that
+/// somebody edited by hand fails the check and is never returned.
+///
 /// # Errors
 ///
-/// Returns [`AerieError::Storage`] when the query fails.
+/// Returns [`AerieError::PolicyDenied`] when a row exists but no row verifies,
+/// and [`AerieError::Storage`] when the query fails.
 pub async fn find_unconsumed(
     pool: &SqlitePool,
     machine_id: &str,
     action_hash: &str,
 ) -> Result<Option<String>> {
-    let id: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM approvals \
+    let rows = sqlx::query(
+        "SELECT id, machine_id, action_hash, expires_at, signature FROM approvals \
          WHERE machine_id = ? AND action_hash = ? AND consumed_at IS NULL AND expires_at > ? \
-         ORDER BY expires_at DESC, issued_at DESC LIMIT 1",
+         ORDER BY expires_at DESC, issued_at DESC",
     )
     .bind(machine_id)
     .bind(action_hash)
     .bind(now_unix())
-    .fetch_optional(pool)
+    .fetch_all(pool)
     .await?;
-    Ok(id)
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    for row in rows {
+        let id: String = row.try_get("id")?;
+        let stored_machine: String = row.try_get("machine_id")?;
+        let stored_hash: String = row.try_get("action_hash")?;
+        let expires_at: i64 = row.try_get("expires_at")?;
+        let signature: String = row.try_get("signature")?;
+        if verify_row(&id, &stored_machine, &stored_hash, expires_at, &signature) {
+            return Ok(Some(id));
+        }
+    }
+    Err(AerieError::PolicyDenied(
+        "the approval is not signed by this hub".to_owned(),
+    ))
 }
 
 /// Deletes every expired approval and returns how many rows it removed.
@@ -270,7 +370,10 @@ mod tests {
     use super::*;
     use crate::pool::Store;
 
+    const TEST_KEY: [u8; KEY_LEN] = [7u8; KEY_LEN];
+
     async fn pool() -> SqlitePool {
+        install_signing_key(TEST_KEY);
         let store = Store::open_memory().await.unwrap();
         crate::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
             .await
@@ -297,7 +400,7 @@ mod tests {
     async fn a_grant_is_single_use() {
         let pool = pool().await;
         let owner = crate::current_owner(&pool).await.unwrap();
-        let id = issue(&pool, "m-1", "abc", &owner.user_id.to_string(), 300, "")
+        let id = issue(&pool, "m-1", "abc", &owner.user_id.to_string(), 300)
             .await
             .unwrap();
         assert!(consume(&pool, &id).await.unwrap());
@@ -308,7 +411,7 @@ mod tests {
     async fn an_expired_grant_cannot_be_consumed() {
         let pool = pool().await;
         let owner = crate::current_owner(&pool).await.unwrap();
-        let id = issue(&pool, "m-1", "abc", &owner.user_id.to_string(), 1, "")
+        let id = issue(&pool, "m-1", "abc", &owner.user_id.to_string(), 1)
             .await
             .unwrap();
         sqlx::query("UPDATE approvals SET expires_at = 1 WHERE id = ?")
@@ -324,7 +427,7 @@ mod tests {
     async fn a_grant_for_another_action_does_not_match() {
         let pool = pool().await;
         let owner = crate::current_owner(&pool).await.unwrap();
-        let id = issue(&pool, "m-1", "abc", &owner.user_id.to_string(), 300, "")
+        let id = issue(&pool, "m-1", "abc", &owner.user_id.to_string(), 300)
             .await
             .unwrap();
         assert_eq!(find_unconsumed(&pool, "m-1", "def").await.unwrap(), None);
@@ -336,10 +439,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_edited_row_is_refused() {
+        let pool = pool().await;
+        let owner = crate::current_owner(&pool).await.unwrap();
+        let id = issue(&pool, "m-1", "abc", &owner.user_id.to_string(), 300)
+            .await
+            .unwrap();
+        assert_eq!(
+            find_unconsumed(&pool, "m-1", "abc").await.unwrap(),
+            Some(id.clone())
+        );
+        sqlx::query("UPDATE approvals SET expires_at = expires_at + 1000 WHERE id = ?")
+            .bind(&id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let error = find_unconsumed(&pool, "m-1", "abc").await.unwrap_err();
+        assert_eq!(error.message(), "the approval is not signed by this hub");
+    }
+
+    #[tokio::test]
+    async fn a_row_with_a_changed_action_hash_is_refused() {
+        let pool = pool().await;
+        let owner = crate::current_owner(&pool).await.unwrap();
+        let id = issue(&pool, "m-1", "abc", &owner.user_id.to_string(), 300)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE approvals SET action_hash = 'def' WHERE id = ?")
+            .bind(&id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let error = find_unconsumed(&pool, "m-1", "def").await.unwrap_err();
+        assert_eq!(error.message(), "the approval is not signed by this hub");
+    }
+
+    #[tokio::test]
     async fn queueing_consumes_the_grant_and_writes_one_job() {
         let pool = pool().await;
         let owner = crate::current_owner(&pool).await.unwrap();
-        let id = issue(&pool, "m-1", "abc", &owner.user_id.to_string(), 300, "")
+        let id = issue(&pool, "m-1", "abc", &owner.user_id.to_string(), 300)
             .await
             .unwrap();
         let argv = vec!["touch".to_owned(), "x".to_owned()];
@@ -361,10 +500,10 @@ mod tests {
     async fn listing_reports_the_state() {
         let pool = pool().await;
         let owner = crate::current_owner(&pool).await.unwrap();
-        let pending = issue(&pool, "m-1", "abc", &owner.user_id.to_string(), 300, "")
+        let pending = issue(&pool, "m-1", "abc", &owner.user_id.to_string(), 300)
             .await
             .unwrap();
-        let expired = issue(&pool, "m-1", "def", &owner.user_id.to_string(), 300, "")
+        let expired = issue(&pool, "m-1", "def", &owner.user_id.to_string(), 300)
             .await
             .unwrap();
         sqlx::query("UPDATE approvals SET expires_at = 1 WHERE id = ?")
@@ -372,7 +511,7 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        let consumed = issue(&pool, "m-2", "ghi", &owner.user_id.to_string(), 300, "")
+        let consumed = issue(&pool, "m-2", "ghi", &owner.user_id.to_string(), 300)
             .await
             .unwrap();
         assert!(consume(&pool, &consumed).await.unwrap());
@@ -394,7 +533,7 @@ mod tests {
         let pool = pool().await;
         let owner = crate::current_owner(&pool).await.unwrap();
         assert!(
-            issue(&pool, "m-1", "abc", &owner.user_id.to_string(), 0, "")
+            issue(&pool, "m-1", "abc", &owner.user_id.to_string(), 0)
                 .await
                 .is_err()
         );

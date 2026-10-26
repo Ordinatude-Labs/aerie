@@ -154,6 +154,7 @@ dependencies = [
  "rand 0.8.8",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -173,6 +174,7 @@ name = "aerie-store"
 version = "0.0.0"
 dependencies = [
  "aerie-core",
+ "aerie-policy",
  "aes-gcm",
  "argon2",
  "ciborium",
