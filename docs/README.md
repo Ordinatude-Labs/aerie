@@ -100,7 +100,7 @@ This folder is the design source of record. A code change that alters behaviour 
 | [tailscale.md](operations/tailscale.md) | Tailscale setup and verification. |
 | [direct-lan.md](operations/direct-lan.md) | Direct LAN mode with mutual TLS. |
 | [doctor.md](operations/doctor.md) | Pre-flight and post-change checks. |
-| [backup-and-restore.md](operations/backup-and-restore.md) | Encrypted, signed, restore-tested backups. |
+| [backup-and-restore.md](operations/backup-and-restore.md) | A consistent, verified copy of the database, and how to restore it. |
 | [upgrade-and-rollback.md](operations/upgrade-and-rollback.md) | Upgrade and rollback. |
 | [windows-installer.md](operations/windows-installer.md) | The Windows installer: what it does, how to build it in a container, and how to sign it. |
 | [linux-packages.md](operations/linux-packages.md) | The Debian package, the RPM, and the shell installer. |

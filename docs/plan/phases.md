@@ -1,6 +1,6 @@
 # Phase plan
 
-Status: draft.
+Status: draft, with the state of each phase as the build finds it.
 
 Each phase has a goal, work packages, deliverables, tests, a security gate, and an acceptance check. The order is a dependency chain, not a calendar. A phase starts only when its dependencies pass their security gates.
 
