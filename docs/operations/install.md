@@ -1,7 +1,6 @@
 # Install
 
-Status: implemented for the hub on Linux. The interactive walkthrough is a
-plan and a confirmation; the questions come from flags.
+Status: implemented for the hub on Linux, with a terminal walkthrough.
 
 The installer inspects the host, turns the answers into a plan, prints the plan,
 and then runs it. It creates the data directory, the owner, the master key, the
@@ -14,6 +13,31 @@ Parent: [docs/README.md](../README.md).
 
 - [7.9 Guided installer and Tailscale onboarding](../plan/implementation-plan.md#79-guided-installer-and-tailscale-onboarding)
 - [10. Desktop and deployment](../plan/implementation-plan.md#10-desktop-and-deployment)
+
+## The walkthrough
+
+Typed at a terminal, the installer asks four questions and takes the value in
+brackets when the operator presses Enter:
+
+```text
+Aerie hub installation. Press Enter to keep the value in brackets.
+Data directory [/var/lib/aerie]:
+Loopback port [8787]:
+Publish over Tailscale on this host? Answer no to stay on loopback [Y/n]:
+Owner name [owner]:
+```
+
+Then it prints the plan, asks `Apply this plan to this host?`, and asks for the
+owner password with the echo off. The password is written to the standard input
+of `aerie-hub store init`, so it never appears in the terminal, in the
+scrollback, or in `argv`.
+
+A host with no controlling terminal never prompts. The questions read
+`/dev/tty`, not the standard input, so a script that pipes a file into the
+installer cannot answer a question by accident.
+
+`--interactive` asks even when the answers are on the command line.
+`--non-interactive` asks nothing: every answer comes from a flag or a default.
 
 ## Read the plan first
 
@@ -52,11 +76,14 @@ run is not a state to continue from.
 | `--password-file <path>` | Read the owner password from a file. The file must not be readable by another user. |
 | `--hub-binary <path>` | The hub binary that the store steps run. Default `aerie-hub`. |
 | `--data-dir`, `--port`, `--owner`, `--no-tailscale` | The answers. |
+| `--interactive` | Ask, even when a flag set the answer. |
+| `--non-interactive` | Ask nothing. A service and a test use this. |
 
 The password never travels on a command line. It arrives on the standard input
-of `aerie-hub store init` through a pipe, either from `--password-file` or from
-the standard input of the installer. The installer refuses to read the password
-from a terminal, because a typed password echoes and stays in the scrollback.
+of `aerie-hub store init` through a pipe, from `--password-file`, from the
+installer's own standard input, or from a walkthrough prompt that turns the echo
+off. A password file that another user can read is refused with its mode in the
+message.
 
 ## A second run
 
@@ -88,5 +115,4 @@ tailnet for the operator.
   `aerie-hub serve`.
 - The agent. `aerie-install` installs a hub; the agent enrols with
   `aerie-agent enrol --hub <url> --token-stdin`.
-- The questions. Every answer is a flag. The guided walkthrough that reads a
-  terminal lands with the terminal prompts, and the plan shape is ready for it.
+- The agent. There is no agent walkthrough, and no repair or uninstall path.

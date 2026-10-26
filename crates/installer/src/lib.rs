@@ -16,6 +16,7 @@ pub mod apply;
 pub mod doctor;
 pub mod plan;
 pub mod preflight;
+pub mod prompt;
 pub mod tailscale;
 
 /// A bind address with its transport facts.

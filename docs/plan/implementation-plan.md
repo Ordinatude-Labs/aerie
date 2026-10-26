@@ -876,9 +876,14 @@ owner and store, the master key and recovery key, the first enrolment token, and
 `aerie.db` and issues no token. The password arrives on standard input from a
 `0600` file or a pipe, never from `argv` and never from a terminal.
 
-Not yet in the build: the terminal prompts (every answer is a flag), repair and
-uninstall, the signature and checksum verification, the redacted log, and the
-service unit installation. The agent has no installer step.
+The walkthrough reads `/dev/tty`, not the standard input, so a pipe cannot answer
+a question. It asks for the data directory, the port, Tailscale, and the owner,
+shows the plan, asks for confirmation, and reads the password with the echo off.
+`--non-interactive` takes every answer from a flag.
+
+Not yet in the build: repair and uninstall, the signature and checksum
+verification, the redacted log, and the service unit installation. The agent has
+no installer step.
 
 #### Hardened mode
 

@@ -143,7 +143,7 @@ Status: partial. Last update 2026-10-26.
 |---|---|---|
 | Installer: preflight checks | done | `crates/installer/src/preflight.rs` |
 | Installer: the plan and `--dry-run` | done | `crates/installer/src/plan.rs`, `aerie-install` |
-| Installer: the walkthrough and `--apply` | done (flags) | `crates/installer/src/apply.rs`, `docs/operations/install.md`; prompts from a terminal are pending |
+| Installer: the walkthrough and `--apply` | done | `crates/installer/src/{prompt,apply}.rs`, `docs/operations/install.md` |
 | Tailscale detection, MagicDNS, certificate, Funnel refusal | done | `crates/installer/src/tailscale.rs` |
 | `tailscale serve` and the HTTPS check | partial | The command is planned; applying it is pending |
 | Windows installer built in a container | done | `installer/windows/`, `docs/operations/windows-installer.md` |

@@ -1,7 +1,8 @@
 //! The Aerie installer command line.
 //!
-//! The installer inspects the host, turns the answers into a plan, and prints
-//! the plan. `--dry-run` stops there. `--apply --yes` runs the same list.
+//! The installer asks the questions when a terminal is present, turns the
+//! answers into a plan, and prints the plan. `--dry-run` stops there.
+//! `--apply --yes` runs the same list.
 //!
 //! The installer never takes a secret on the command line. A password is read
 //! from standard input, and a Tailscale auth key is read by `tailscale` from a
@@ -46,6 +47,9 @@ struct Cli {
     /// Ask nothing. Every answer comes from a flag or a default.
     #[arg(long)]
     non_interactive: bool,
+    /// Ask on the terminal even when the answers are on the command line.
+    #[arg(long)]
+    interactive: bool,
     /// Run the plan. Needs --yes.
     #[arg(long)]
     apply: bool,
@@ -62,6 +66,18 @@ struct Cli {
 }
 
 impl Cli {
+    /// Returns true when the installer asks questions.
+    ///
+    /// The default is a question when a terminal exists, because a person who
+    /// typed the command wants the walkthrough. A flag, a service, or a pipe
+    /// answers nothing.
+    fn asks(&self) -> bool {
+        if self.non_interactive {
+            return false;
+        }
+        self.interactive || aerie_installer::prompt::Prompter::is_available()
+    }
+
     fn answers(&self) -> Answers {
         Answers {
             data_dir: self.data_dir.clone(),
@@ -92,7 +108,25 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> aerie_core::Result<()> {
-    let answers = cli.answers();
+    let mut answers = cli.answers();
+    let mut prompter = if cli.asks() {
+        Some(aerie_installer::prompt::Prompter::open()?)
+    } else {
+        None
+    };
+
+    if let Some(prompter) = &mut prompter {
+        println!("Aerie hub installation. Press Enter to keep the value in brackets.");
+        answers.data_dir = prompter.ask("Data directory", &answers.data_dir)?;
+        answers.port = prompter.ask_port("Loopback port", answers.port)?;
+        answers.tailscale = prompter.ask_yes_no(
+            "Publish over Tailscale on this host? Answer no to stay on loopback",
+            answers.tailscale,
+        )?;
+        answers.owner = prompter.ask("Owner name", &answers.owner)?;
+        answers.non_interactive = false;
+        println!();
+    }
 
     let checks = preflight::run_with(
         std::path::Path::new(&answers.data_dir),
@@ -125,15 +159,22 @@ fn run(cli: Cli) -> aerie_core::Result<()> {
         return Ok(());
     }
     if !cli.yes {
-        return Err(AerieError::Config(
-            "read the plan above, then add --yes to change this host".to_owned(),
-        ));
+        let agreed = match &mut prompter {
+            Some(prompter) => prompter.ask_yes_no("Apply this plan to this host?", false)?,
+            None => false,
+        };
+        if !agreed {
+            return Err(AerieError::Config(
+                "read the plan above, then add --yes to change this host".to_owned(),
+            ));
+        }
     }
 
     let password = match plan.needs_password() {
-        true => Some(match &cli.password_file {
-            Some(path) => apply::password_from_file(path)?,
-            None => apply::password_from_stdin()?,
+        true => Some(match (&cli.password_file, &mut prompter) {
+            (Some(path), _) => apply::password_from_file(path)?,
+            (None, Some(prompter)) => prompter.password("Owner password")?,
+            (None, None) => apply::password_from_stdin()?,
         }),
         false => None,
     };
