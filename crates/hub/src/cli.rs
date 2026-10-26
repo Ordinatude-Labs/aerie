@@ -142,6 +142,21 @@ pub enum Command {
         #[arg(required = true, trailing_var_arg = true)]
         prompt: Vec<String>,
     },
+    /// Propose commands that reach a goal, and run them only with `--execute`.
+    Plan {
+        /// The machine to plan for.
+        #[arg(long)]
+        machine: String,
+        /// The most steps that the loop may take.
+        #[arg(long, default_value_t = 4)]
+        max_steps: u8,
+        /// Run the proposed commands. Without it, the plan prints and stops.
+        #[arg(long)]
+        execute: bool,
+        /// The goal. The words are joined with spaces.
+        #[arg(required = true, trailing_var_arg = true)]
+        goal: Vec<String>,
+    },
 }
 
 /// Provider actions.
@@ -485,6 +500,12 @@ impl Cli {
                 conversation,
                 prompt,
             } => run_ask(&store, conversation, prompt).await,
+            Command::Plan {
+                machine,
+                max_steps,
+                execute,
+                goal,
+            } => run_plan(&data_dir, &store, machine, max_steps, execute, goal).await,
             Command::Serve {
                 bind,
                 allow_remote,
@@ -703,6 +724,61 @@ async fn run_ask(store: &Store, conversation: Option<String>, prompt: Vec<String
     let reply = crate::ask::ask(&context, Some(conversation_id), prompt).await?;
     println!("{reply}");
     Ok(())
+}
+
+/// Proposes commands with the model and prints each decision.
+///
+/// The provider settings come from the same reader that `ask` uses. Without
+/// `--execute`, one step is taken, printed, and nothing runs.
+async fn run_plan(
+    data_dir: &Path,
+    store: &Store,
+    machine: String,
+    max_steps: u8,
+    execute: bool,
+    goal: Vec<String>,
+) -> Result<()> {
+    let goal = goal.join(" ");
+    if goal.trim().is_empty() {
+        return Err(AerieError::Invalid("the goal is empty".to_owned()));
+    }
+    let machine = aerie_core::MachineId::parse(&machine)?.to_string();
+    let config = provider_config()?;
+    let broker = crate::broker::Broker::new();
+    let provider = crate::provider::Context {
+        broker: &broker,
+        key: crate::broker::InstanceKey::new("cli", "configured"),
+        pace: crate::broker::Pace::default(),
+        config,
+    };
+    let context = crate::planner::Context {
+        provider: &provider,
+        pool: store.pool(),
+        data_dir,
+    };
+    if execute {
+        for step in crate::planner::run(&context, &goal, &machine, max_steps).await? {
+            print_step(&step);
+        }
+    } else {
+        let step = crate::planner::step(&context, &goal, &machine).await?;
+        print_step(&step);
+    }
+    Ok(())
+}
+
+/// Prints one proposed command and its decision.
+fn print_step(step: &crate::planner::Step) {
+    if step.is_stop() {
+        println!("stop: the planner has no further step");
+    } else {
+        println!(
+            "{}: {} ({})",
+            step.risk.label(),
+            step.proposal.argv.join(" "),
+            step.proposal.reason
+        );
+    }
 }
 
 /// Reads the provider settings for one chat turn.

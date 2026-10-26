@@ -147,7 +147,7 @@ Status: started. Last update 2026-10-26.
 | Provider test command | done | `aerie-hub provider test --base-url --model`, key on standard input only, plaintext remote URL refused |
 | Conversations and the first chat turn | done | migration 0010, `crates/store/src/conversations.rs`, `aerie-hub ask`, `chat.turn` audit with lengths only |
 | System prompt with fleet facts | done | `crates/hub/src/prompt.rs`, hashed into the `chat.turn` audit, with a fallback when a fact cannot be read |
-| Planner and orchestrator | pending | |
+| Planner and orchestrator | done | `crates/hub/src/planner.rs`: strict JSON proposal, policy gate that refuses R2 and R3, bounded loop over the admin channel, `planner.step` audit per executed step |
 | Chat surface in the UI | pending | |
 
 ## Phase 2 status
