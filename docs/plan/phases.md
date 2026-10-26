@@ -75,7 +75,7 @@ Status: draft. Last update 2026-10-25.
 | TPM PCR policy | done | PCR 7 policy; `scripts/tpm-dev.sh pcr-check` proves a changed PCR refuses the unseal |
 | OS credential store unlock | done | `crates/store/src/keystore.rs`, feature `keystore`, kernel keyring or Secret Service, Keychain, Credential Manager |
 | Offline recovery key | done | printed once at `store init`, `key recover` restores the same key |
-| Test fixtures | partial | mock agent, approval fixtures, a local provider server the client is proven against, and the test PKI scripts. A malicious sample set is still missing. |
+| Test fixtures | done | mock agent, approval fixtures, a local provider server the client is proven against, the test PKI scripts, and `crates/policy/tests/malicious.rs` with 17 samples |
 | Supply-chain baseline | partial | lockfiles, `deny.toml`, `audit.toml`, and `scripts/sbom.py` writing CycloneDX 1.5 from `Cargo.lock`. The SBOM is generated on demand and is not yet an artefact of the release workflow. |
 
 ### Phase 0 gate

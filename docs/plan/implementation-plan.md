@@ -4010,6 +4010,7 @@ that only lives in a commit message is lost on the next clone.
 | 35 | A `wss://` hub URL passed validation and could not connect. | The config refused a plaintext remote URL and accepted `wss://`, and the agent binary had no TLS stack compiled in, so the only URL that passed validation for a remote hub could never work. The feature is on, and the process installs the rustls provider at start: without one, a `wss://` dial aborts the process instead of returning an error. | 7.2, 7.49.19 |
 | 36 | A remote job ignored the working directory that the hub asked for. | `aerie-hub run --cwd /etc` stored `/etc` in the row and the agent ran the process in the first allowed root, so a caller read one directory and the work happened in another. The directory now travels in `JobSpec`, the guard approves it, and the runner uses it. The guard itself was also missing: the config had `allowed_roots` and nothing enforced them. | 7.2, 7.49.20 |
 | 37 | A new dependency pulled a crate with a known denial-of-service advisory. | `rcgen` for the private CA resolved `time` 0.3.45, which RUSTSEC-2026-0009 rates medium: a stack exhaustion on a crafted value. The gate runs `cargo audit`, so the build stopped before the commit rather than after a release. `time` is at 0.3.47, and the workspace minimum Rust version moved from 1.85 to 1.88 because that fix needs it. | 4.1, 7.49.21 |
+| 38 | The classifier rates six attacks below what they deserve, and two of them pass. | `crates/policy/tests/malicious.rs` pins 17 samples. Six gaps are recorded there as `TODO(security)` with the argv: download and execute and base64 into a shell are R2 rather than R3, `chmod 4755`, `nsenter`, `cat /etc/shadow`, and `cat ~/.ssh/id_ed25519` are R0 or R2 where they should be R3. The last two are allowed with the baseline capability set, so the first fix is a credential path rule. | 7.5, 7.49.22 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -6824,3 +6825,22 @@ modulo checks, and one nested `if let` became a single `if let` chain.
 
 See row 37.
 
+
+
+#### 7.49.22 The malicious sample set says where the classifier is weak
+
+Seventeen samples now run as a test, in one file, grouped by intent: reverse
+shell, download and execute, encoding into a shell, credential reads, history
+wipes, setuid changes, persistence, and a container escape. The point was not to
+prove the classifier right. It was to make a change that starts allowing an
+attack fail in the open, and to write down what is wrong today in one list.
+
+Six rows are wrong and are marked `TODO(security)` in the test rather than left
+as a failing test that would hide the other eleven. Two are allowed with the
+baseline capability set: `cat /etc/shadow` and `cat ~/.ssh/id_ed25519` are R0, so
+a read of a credential file passes. That is the first thing to fix, by adding a
+credential path rule to the bundle. The other four are an under-rating: a
+download that pipes into a shell, a base64 decode into a shell, a setuid change,
+and `nsenter` are R2 where they should be R3.
+
+See row 38.
