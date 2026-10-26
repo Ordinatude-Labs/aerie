@@ -322,6 +322,16 @@ fn connect(config_path: Option<&std::path::Path>) -> Result<()> {
     let spill_root = dir.join("job-output");
     std::fs::create_dir_all(&spill_root)
         .map_err(|e| AerieError::Config(format!("create the output directory: {e}")))?;
+    // A terminal that runs an R2 command verifies and spends a signed
+    // approval. The agent can verify one only when it shares the key that the
+    // hub uses, which is the case when both use one data directory.
+    let master_path = dir.join("master.key");
+    if master_path.is_file() {
+        let master = aerie_store::secret_store::MasterKey::load_or_create(&master_path)?;
+        aerie_store::approvals::install_signing_key(aerie_store::approvals::derive_signing_key(
+            &master,
+        ));
+    }
     runtime()?.block_on(async {
         let store = aerie_store::Store::open(&dir.join("aerie.db")).await?;
         transport::connect_forever(&config, &identity, &store, &dir, &bundle).await

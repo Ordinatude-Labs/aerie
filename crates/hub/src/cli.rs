@@ -156,6 +156,30 @@ pub enum Command {
         #[command(subcommand)]
         action: FileAction,
     },
+    /// Open an interactive terminal on a machine, or close one.
+    ///
+    /// The local terminal stays in cooked mode. The command line cannot set raw
+    /// mode without unsafe code, so local echo stays on and your typing appears
+    /// twice. A full-screen program does not draw correctly. Ctrl+C interrupts
+    /// the remote command instead of this command. Ctrl+] closes the terminal,
+    /// and the end of standard input closes it too.
+    Pty {
+        /// The terminal action. With no action, the command opens a terminal.
+        #[command(subcommand)]
+        action: Option<PtyAction>,
+        /// The machine identifier. Required to open a terminal.
+        #[arg(long)]
+        machine: Option<String>,
+        /// The working directory on the machine.
+        #[arg(long, default_value = ".")]
+        cwd: String,
+        /// The approval identifier for a command that needs one.
+        #[arg(long)]
+        approval: Option<String>,
+        /// The program. The transport carries one program and no arguments.
+        #[arg(trailing_var_arg = true)]
+        argv: Vec<String>,
+    },
     /// Ask a running job to stop.
     Cancel {
         /// The job identifier.
@@ -254,6 +278,17 @@ pub enum ProviderAction {
         /// The model identifier.
         #[arg(long)]
         model: String,
+    },
+}
+
+/// The terminal actions that are not an open.
+#[derive(Debug, Subcommand)]
+pub enum PtyAction {
+    /// Close one terminal.
+    Close {
+        /// The terminal identifier.
+        #[arg(long)]
+        id: String,
     },
 }
 
@@ -657,6 +692,25 @@ impl Cli {
             Command::Pki { action } => run_pki(store.pool(), action).await,
             Command::Fleet { action } => run_fleet(&data_dir, store.pool(), action).await,
             Command::File { action } => run_file(&data_dir, action).await,
+            Command::Pty {
+                action,
+                machine,
+                cwd,
+                approval,
+                argv,
+            } => match action {
+                Some(PtyAction::Close { id }) => close_pty(&data_dir, &id).await,
+                None => {
+                    let Some(machine) = machine else {
+                        return Err(AerieError::Invalid(
+                            "an open terminal needs `--machine <id>`; to end one, use `aerie-hub \
+                             pty close --id <id>`"
+                                .to_owned(),
+                        ));
+                    };
+                    run_pty(&data_dir, &machine, &cwd, approval, &argv).await
+                }
+            },
             Command::Backup {
                 to,
                 signing_key,
@@ -1419,6 +1473,193 @@ async fn run_job(
 ///
 /// The hub sends the request on the authenticated session of the machine and
 /// waits up to 30 seconds for the result.
+/// Returns the window size of the local terminal, or a default.
+///
+/// The terminal command needs a Unix host.
+///
+/// The command line has no terminal library, so it asks `stty` for the size.
+/// A standard input that is not a terminal, or a host without `stty`, gives 80
+/// by 24.
+#[cfg(unix)]
+fn terminal_size() -> (u16, u16) {
+    let output = std::process::Command::new("stty")
+        .arg("size")
+        .stdin(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::null())
+        .output();
+    if let Ok(output) = output {
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut parts = text.split_whitespace();
+        if let (Some(rows), Some(cols)) = (parts.next(), parts.next())
+            && let (Ok(rows), Ok(cols)) = (rows.parse::<u16>(), cols.parse::<u16>())
+        {
+            return (cols, rows);
+        }
+    }
+    (80, 24)
+}
+
+/// Copies the local standard input to a terminal connection.
+///
+/// The thread stops at the end of standard input, or after Ctrl+]. The last
+/// bytes before Ctrl+] are sent first, so a paste that ends with the close
+/// character still arrives.
+#[cfg(unix)]
+fn feed_terminal(control: &tokio::sync::mpsc::UnboundedSender<crate::admin::PtyRequest>) {
+    use std::io::Read as _;
+    let control = control.clone();
+    std::thread::spawn(move || {
+        let mut buffer = [0u8; 4096];
+        let mut stdin = std::io::stdin();
+        loop {
+            let read = match stdin.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => read,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            let chunk = &buffer[..read];
+            let (data, close) = match chunk.iter().position(|byte| *byte == 0x1d) {
+                Some(index) => (&chunk[..index], true),
+                None => (chunk, false),
+            };
+            if !data.is_empty()
+                && control
+                    .send(crate::admin::PtyRequest::Input {
+                        data_hex: aerie_core::hash::hex_encode(data),
+                    })
+                    .is_err()
+            {
+                return;
+            }
+            if close {
+                let _ = control.send(crate::admin::PtyRequest::Close);
+                return;
+            }
+        }
+        let _ = control.send(crate::admin::PtyRequest::Close);
+    });
+}
+
+/// Opens one terminal and copies the local input and output to it.
+///
+/// The local terminal stays in cooked mode. Ctrl+C is caught and sent as the
+/// interrupt byte, so it reaches the remote command. Ctrl+] and the end of
+/// standard input close the terminal.
+#[cfg(unix)]
+async fn run_pty(
+    data_dir: &Path,
+    machine: &str,
+    cwd: &str,
+    approval: Option<String>,
+    argv: &[String],
+) -> Result<()> {
+    let (cols, rows) = terminal_size();
+    let request = crate::admin::Request::PtyOpen {
+        machine: machine.to_owned(),
+        argv: argv.to_vec(),
+        cwd: cwd.to_owned(),
+        cols,
+        rows,
+        read_only: false,
+        approval,
+    };
+    let mut session = crate::admin::pty_session(data_dir, &request).await?;
+    feed_terminal(&session.control);
+
+    #[cfg(unix)]
+    let mut window_change =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())
+            .map_err(|e| AerieError::Config(format!("listen for a window change: {e}")))?;
+    #[cfg(unix)]
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        .map_err(|e| AerieError::Config(format!("listen for an interrupt: {e}")))?;
+
+    let mut stdout = std::io::stdout();
+    loop {
+        tokio::select! {
+            event = session.events.recv() => {
+                match event {
+                    Some(crate::admin::PtyEvent::Opened { terminal_id }) => {
+                        use std::io::IsTerminal as _;
+                        if std::io::stderr().is_terminal() {
+                            eprintln!("terminal {terminal_id} open; Ctrl+] closes it");
+                        }
+                    }
+                    Some(crate::admin::PtyEvent::Output { data_hex }) => {
+                        let bytes = aerie_core::hash::hex_decode(&data_hex).map_err(|e| {
+                            AerieError::Protocol(format!("the terminal output is not hex: {e}"))
+                        })?;
+                        stdout
+                            .write_all(&bytes)
+                            .and_then(|()| stdout.flush())
+                            .map_err(|e| AerieError::Storage(format!("write standard output: {e}")))?;
+                    }
+                    Some(crate::admin::PtyEvent::Closed { exit_code }) => {
+                        tracing::info!(exit_code = ?exit_code, "terminal closed");
+                        return Ok(());
+                    }
+                    Some(crate::admin::PtyEvent::Error { message }) => {
+                        return Err(AerieError::Internal(message));
+                    }
+                    Some(crate::admin::PtyEvent::Rejected { code, message }) => {
+                        return Err(rejection(&code, &message));
+                    }
+                    None => return Ok(()),
+                }
+            }
+            _ = window_change.recv() => {
+                let (cols, rows) = terminal_size();
+                let _ = session.control.send(crate::admin::PtyRequest::Resize { cols, rows });
+            }
+            _ = interrupt.recv() => {
+                let _ = session.control.send(crate::admin::PtyRequest::Input {
+                    data_hex: aerie_core::hash::hex_encode(&[0x03]),
+                });
+            }
+        }
+    }
+}
+
+/// Reports that a terminal needs a Unix host.
+///
+/// # Errors
+///
+/// Always returns [`AerieError::Config`].
+#[cfg(not(unix))]
+async fn run_pty(
+    _data_dir: &Path,
+    _machine: &str,
+    _cwd: &str,
+    _approval: Option<String>,
+    _argv: &[String],
+) -> Result<()> {
+    Err(AerieError::Config(
+        "a terminal needs a Unix host".to_owned(),
+    ))
+}
+
+/// Closes one terminal that the listener opened.
+async fn close_pty(data_dir: &Path, id: &str) -> Result<()> {
+    match crate::admin::call(
+        data_dir,
+        &crate::admin::Request::PtyClose {
+            terminal: id.to_owned(),
+        },
+    )
+    .await?
+    {
+        crate::admin::Response::Closed { terminal_id } => {
+            println!("closed terminal {terminal_id}");
+            Ok(())
+        }
+        crate::admin::Response::Rejected { code, message } => Err(rejection(&code, &message)),
+        other => Err(AerieError::Protocol(format!(
+            "the listener sent an unexpected answer: {other:?}"
+        ))),
+    }
+}
+
 async fn run_file(data_dir: &Path, action: FileAction) -> Result<()> {
     match action {
         FileAction::Get { machine, path, out } => {

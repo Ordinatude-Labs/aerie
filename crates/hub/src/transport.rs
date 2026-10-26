@@ -28,8 +28,8 @@ use std::time::Duration;
 use aerie_core::{AerieError, MachineId, RequestId, Result};
 use aerie_protocol::enrolment::EnrolmentReceipt;
 use aerie_protocol::messages::{
-    CertIssued, CertRenew, FileResult, Heartbeat, JobCancel, JobStart, Payload, RejectReason,
-    Rejected, Welcome,
+    CertIssued, CertRenew, FileResult, Heartbeat, JobCancel, JobStart, Payload, PtyClose, PtyError,
+    PtyInput, PtyOpen, PtyOpened, PtyOutput, PtyResize, RejectReason, Rejected, Welcome,
 };
 use aerie_protocol::{Envelope, PROTOCOL_VERSION};
 use aerie_store::Store;
@@ -82,6 +82,235 @@ fn file_channels() -> &'static Mutex<HashMap<String, tokio::sync::mpsc::Unbounde
 
 fn file_results() -> &'static Mutex<HashMap<RequestId, tokio::sync::oneshot::Sender<FileResult>>> {
     FILE_RESULTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// One event from a live terminal.
+// The hub command line and the admin channel carry a terminal in a later row.
+// The transport plumbing is here, and its tests prove the whole path.
+#[allow(dead_code)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PtyEvent {
+    /// The agent opened the terminal.
+    Opened,
+    /// Terminal output. The bytes are in order within the terminal.
+    Output(Vec<u8>),
+    /// The terminal ended. Exactly one of the two fields is set.
+    Ended {
+        /// The exit code, when the process exited on its own.
+        exit_code: Option<i32>,
+        /// The refusal or failure text. Absent on a normal end.
+        message: Option<String>,
+    },
+}
+
+/// A live terminal on one machine.
+///
+/// The caller reads [`PtyEvent`] values in order. The stream closes when the
+/// session closes, so a caller that waits for an event gets `None` instead of a
+/// silent stop.
+#[allow(dead_code)]
+#[derive(Debug)]
+pub struct PtyStream {
+    /// The terminal identifier.
+    pub terminal_id: String,
+    /// The events of the terminal, in order.
+    pub events: tokio::sync::mpsc::UnboundedReceiver<PtyEvent>,
+}
+
+/// One live terminal stream: the machine that owns it and its sender.
+type PtyStreams = Mutex<HashMap<String, (String, tokio::sync::mpsc::UnboundedSender<PtyEvent>)>>;
+
+/// The live terminal streams, by terminal identifier.
+static PTY_STREAMS: OnceLock<PtyStreams> = OnceLock::new();
+
+fn pty_streams() -> &'static PtyStreams {
+    PTY_STREAMS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Removes one terminal stream and returns its sender.
+fn take_stream(terminal_id: &str) -> Option<tokio::sync::mpsc::UnboundedSender<PtyEvent>> {
+    pty_streams()
+        .lock()
+        .ok()
+        .and_then(|mut streams| streams.remove(terminal_id))
+        .map(|(_, sender)| sender)
+}
+
+/// Removes every terminal stream of one machine when its session ends.
+///
+/// A terminal lives inside a session. When the session closes, the agent kills
+/// the terminal, so the caller must see the end of the stream instead of a
+/// wait that never returns.
+struct PtyStreamGuard {
+    machine_id: String,
+}
+
+impl PtyStreamGuard {
+    fn register(machine_id: &str) -> Self {
+        Self {
+            machine_id: machine_id.to_owned(),
+        }
+    }
+}
+
+impl Drop for PtyStreamGuard {
+    fn drop(&mut self) {
+        if let Ok(mut streams) = pty_streams().lock() {
+            streams.retain(|_, (machine_id, _)| machine_id != &self.machine_id);
+        }
+    }
+}
+
+/// Opens a terminal on a live machine.
+///
+/// The request travels on the authenticated session of the machine. The agent
+/// answers with `pty.opened`, `pty.error`, or both an output stream and
+/// `pty.closed`.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when the machine has no open session,
+/// [`AerieError::Busy`] when a terminal with this identifier is already open,
+/// and a protocol error when the frame cannot be sent.
+#[allow(dead_code)]
+pub async fn pty_open(machine: &str, open: PtyOpen) -> Result<PtyStream> {
+    let terminal_id = open.terminal_id.clone();
+    let (sender, events) = tokio::sync::mpsc::unbounded_channel();
+    {
+        let mut streams = pty_streams()
+            .lock()
+            .map_err(|_| AerieError::Internal("the terminal stream map lock".to_owned()))?;
+        if streams.contains_key(&terminal_id) {
+            return Err(AerieError::Busy(format!(
+                "the terminal {terminal_id} is already open"
+            )));
+        }
+        streams.insert(terminal_id.clone(), (machine.to_owned(), sender));
+    }
+    if let Err(error) = send_to_machine(machine, Payload::PtyOpen(open), RequestId::new()).await {
+        let _ = take_stream(&terminal_id);
+        return Err(error);
+    }
+    Ok(PtyStream {
+        terminal_id,
+        events,
+    })
+}
+
+/// Sends input to one terminal.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when the machine has no open session, and a
+/// protocol error when the frame cannot be sent.
+#[allow(dead_code)]
+pub async fn pty_input(machine: &str, terminal_id: &str, data: &[u8]) -> Result<()> {
+    let payload = Payload::PtyInput(PtyInput {
+        terminal_id: terminal_id.to_owned(),
+        data_hex: aerie_core::hash::hex_encode(data),
+    });
+    send_to_machine(machine, payload, RequestId::new()).await
+}
+
+/// Resizes one terminal.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when the machine has no open session, and a
+/// protocol error when the frame cannot be sent.
+#[allow(dead_code)]
+pub async fn pty_resize(machine: &str, terminal_id: &str, cols: u16, rows: u16) -> Result<()> {
+    let payload = Payload::PtyResize(PtyResize {
+        terminal_id: terminal_id.to_owned(),
+        cols,
+        rows,
+    });
+    send_to_machine(machine, payload, RequestId::new()).await
+}
+
+/// Closes one terminal.
+///
+/// The agent sends `pty.closed` after the process ends, so the caller keeps
+/// reading [`PtyEvent`] values until the end event arrives.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when the machine has no open session, and a
+/// protocol error when the frame cannot be sent.
+#[allow(dead_code)]
+pub async fn pty_close(machine: &str, terminal_id: &str) -> Result<()> {
+    let payload = Payload::PtyClose(PtyClose {
+        terminal_id: terminal_id.to_owned(),
+    });
+    send_to_machine(machine, payload, RequestId::new()).await
+}
+
+/// Hands `pty.opened` to the caller.
+fn on_pty_opened(opened: &PtyOpened) {
+    let sender = pty_streams().lock().ok().and_then(|streams| {
+        streams
+            .get(&opened.terminal_id)
+            .map(|(_, sender)| sender.clone())
+    });
+    match sender {
+        Some(sender) => {
+            let _ = sender.send(PtyEvent::Opened);
+        }
+        None => {
+            tracing::warn!(terminal_id = %opened.terminal_id, "unexpected terminal open; dropped");
+        }
+    }
+}
+
+/// Hands `pty.output` to the caller.
+fn on_pty_output(output: &PtyOutput) {
+    let bytes = match aerie_core::hash::hex_decode(&output.data_hex) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            on_pty_error(&PtyError {
+                terminal_id: output.terminal_id.clone(),
+                message: format!("the terminal output is not hex: {error}"),
+            });
+            return;
+        }
+    };
+    let sender = pty_streams().lock().ok().and_then(|streams| {
+        streams
+            .get(&output.terminal_id)
+            .map(|(_, sender)| sender.clone())
+    });
+    match sender {
+        Some(sender) => {
+            let _ = sender.send(PtyEvent::Output(bytes));
+        }
+        None => {
+            tracing::warn!(terminal_id = %output.terminal_id, "unexpected terminal output; dropped");
+        }
+    }
+}
+
+/// Hands `pty.error` to the caller and removes the stream.
+fn on_pty_error(error: &PtyError) {
+    if let Some(sender) = take_stream(&error.terminal_id) {
+        let _ = sender.send(PtyEvent::Ended {
+            exit_code: None,
+            message: Some(error.message.clone()),
+        });
+    } else {
+        tracing::warn!(terminal_id = %error.terminal_id, message = %error.message, "unexpected terminal error; dropped");
+    }
+}
+
+/// Hands `pty.closed` to the caller and removes the stream.
+fn on_pty_closed(closed: &aerie_protocol::messages::PtyClosed) {
+    if let Some(sender) = take_stream(&closed.terminal_id) {
+        let _ = sender.send(PtyEvent::Ended {
+            exit_code: closed.exit_code,
+            message: None,
+        });
+    } else {
+        tracing::warn!(terminal_id = %closed.terminal_id, "unexpected terminal close; dropped");
+    }
 }
 
 /// Removes the frame channel of a session when the session ends.
@@ -140,7 +369,7 @@ pub async fn file_request(
         .map_err(|_| AerieError::Internal("the file result map lock".to_owned()))?
         .insert(request, sender);
 
-    let outcome = send_file_request(machine, payload, request).await;
+    let outcome = send_to_machine(machine, payload, request).await;
     let answer = match outcome {
         Ok(()) => tokio::time::timeout(FILE_TIMEOUT, receiver).await,
         Err(error) => {
@@ -165,7 +394,8 @@ pub async fn file_request(
     }
 }
 
-async fn send_file_request(machine: &str, payload: Payload, request: RequestId) -> Result<()> {
+/// Sends one request on the session of a machine.
+async fn send_to_machine(machine: &str, payload: Payload, request: RequestId) -> Result<()> {
     let frame = Envelope {
         protocol: PROTOCOL_VERSION,
         request_id: request,
@@ -521,6 +751,7 @@ where
     let (mut sink, mut incoming) = socket.split();
     let (file_sender, mut file_requests) = tokio::sync::mpsc::unbounded_channel::<String>();
     let _file_channel = FileChannelGuard::register(&handle.machine_id, file_sender);
+    let _terminals = PtyStreamGuard::register(&handle.machine_id);
     let mut ticker = tokio::time::interval(DISPATCH_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_frame = std::time::Instant::now();
@@ -565,6 +796,18 @@ where
                             }
                             Payload::FileResult(result) => {
                                 on_file_result(&result);
+                            }
+                            Payload::PtyOpened(opened) => {
+                                on_pty_opened(&opened);
+                            }
+                            Payload::PtyOutput(output) => {
+                                on_pty_output(&output);
+                            }
+                            Payload::PtyError(error) => {
+                                on_pty_error(&error);
+                            }
+                            Payload::PtyClosed(closed) => {
+                                on_pty_closed(&closed);
                             }
                             Payload::Hello(_) => {
                                 tracing::warn!("a second hello in one session; dropped");
@@ -1318,6 +1561,111 @@ mod integration {
 
         server.abort();
         store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_terminal_request_travels_and_streams_output() {
+        let (context, store, owner) = context().await;
+        let listener = bind("127.0.0.1:0", false).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve(listener, Arc::clone(&context), None));
+
+        let token = aerie_store::enrolment::issue_token(store.pool(), &owner, 600)
+            .await
+            .unwrap();
+        let (machine_id, secret) = enrolled(address, &token.token).await;
+
+        let mut socket = connect(address, &format!("Aerie {machine_id}:{secret}")).await;
+        socket.send(text(&hello())).await.unwrap();
+        let _ = next_text(&mut socket).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let terminal_id = RequestId::new().to_string();
+        let open = PtyOpen {
+            terminal_id: terminal_id.clone(),
+            shell: "/bin/cat".to_owned(),
+            cwd: "/srv".to_owned(),
+            cols: 80,
+            rows: 24,
+            read_only: false,
+        };
+        let machine = machine_id.to_string();
+        let worker = tokio::spawn(async move { pty_open(&machine, open).await });
+
+        let frame = Envelope::from_bytes(next_text(&mut socket).await.as_bytes()).unwrap();
+        let Payload::PtyOpen(request) = frame.message else {
+            panic!("expected a terminal open, got {:?}", frame.message);
+        };
+        assert_eq!(request.terminal_id, terminal_id);
+        let opened = Envelope::new(Payload::PtyOpened(PtyOpened {
+            terminal_id: terminal_id.clone(),
+        }));
+        socket.send(text(&opened)).await.unwrap();
+
+        let mut stream = worker.await.unwrap().unwrap();
+        assert_eq!(stream.events.recv().await, Some(PtyEvent::Opened));
+
+        let chunk = Envelope::new(Payload::PtyOutput(PtyOutput {
+            terminal_id: terminal_id.clone(),
+            seq: 0,
+            data_hex: aerie_core::hash::hex_encode(b"hi"),
+        }));
+        socket.send(text(&chunk)).await.unwrap();
+        assert_eq!(
+            stream.events.recv().await,
+            Some(PtyEvent::Output(b"hi".to_vec()))
+        );
+
+        pty_input(&machine_id.to_string(), &terminal_id, b"x")
+            .await
+            .unwrap();
+        let frame = Envelope::from_bytes(next_text(&mut socket).await.as_bytes()).unwrap();
+        let Payload::PtyInput(input) = frame.message else {
+            panic!("expected terminal input, got {:?}", frame.message);
+        };
+        assert_eq!(input.data_hex, "78");
+
+        pty_close(&machine_id.to_string(), &terminal_id)
+            .await
+            .unwrap();
+        let frame = Envelope::from_bytes(next_text(&mut socket).await.as_bytes()).unwrap();
+        assert!(matches!(frame.message, Payload::PtyClose(_)));
+
+        let closed = Envelope::new(Payload::PtyClosed(aerie_protocol::messages::PtyClosed {
+            terminal_id: terminal_id.clone(),
+            exit_code: Some(0),
+            signal: None,
+            duration_ms: 5,
+        }));
+        socket.send(text(&closed)).await.unwrap();
+        assert_eq!(
+            stream.events.recv().await,
+            Some(PtyEvent::Ended {
+                exit_code: Some(0),
+                message: None,
+            })
+        );
+
+        server.abort();
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_terminal_request_without_a_session_is_refused() {
+        let error = pty_open(
+            "00000000-0000-0000-0000-000000000000",
+            PtyOpen {
+                terminal_id: "t1".to_owned(),
+                shell: "/bin/cat".to_owned(),
+                cwd: "/srv".to_owned(),
+                cols: 80,
+                rows: 24,
+                read_only: true,
+            },
+        )
+        .await
+        .expect_err("a machine without a session has no terminal");
+        assert_eq!(error.code(), "not_found");
     }
 
     #[tokio::test]

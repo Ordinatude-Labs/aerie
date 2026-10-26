@@ -126,7 +126,7 @@ The running record of what the build proved is plan
 | Cancellation over the session | done | `aerie-hub cancel`, `RunningJobs`, `runner::wait_for_cancel` |
 | A machine starts `pending` and becomes `active` on first use | done | `enrolment::tests::a_new_machine_is_pending_until_it_connects` |
 | Pruning an abandoned enrolment | done | `machine prune` |
-| PTY, disabled by default | partial | `crates/agent/src/clients.rs` and `clients` in the config and the doctor; the terminal transport is not built |
+| PTY, disabled by default | partial | `clients.pty` gates it, the roots guard and the policy run as for a job, an R2 command needs a signed approval and R3 is refused, and `pty.open` and `pty.close` are audited. The local terminal stays cooked, one program runs with no arguments, and the agent needs the hub key in its own data directory to verify a grant. |
 | Orphan detection across the process tree | done | `runner.rs` scans the group through `/proc`, kills survivors, and writes `job.orphans_killed`; a Linux test covers it |
 | Egress baseline: network namespace with loopback only | done | `crates/agent/src/egress.rs`, probe re-execs the agent |
 | nftables rules inside the namespace and an allowlist | done | `network_allowlist` in the agent config supplies addresses and ports; the runner applies a drop-by-default ruleset before the job, and an empty list still refuses |
@@ -162,7 +162,7 @@ Status: started. Last update 2026-10-26.
 | The UI talks to the API | done | `createHttpChatClient` with bearer auth and mapped 401 and 413 errors, mock kept for tests |
 | Streaming | done | `stream: true` answers server-sent events with a chunk type, 200 character pieces split on character boundaries, and `[DONE]`; the reply is complete before it is split and the code says so |
 | Tool calls | done | a request with `tools` answers `aerie_run` with `finish_reason: tool_calls` when the planner gate allows it, and with one sentence of content when it refuses; execution stays on `aerie-hub plan --execute` |
-| The OpenAI surface: models | done | `GET /v1/models` and `/v1/models/aerie` behind the bearer check, `404` in the OpenAI error shape for an unknown model. Embeddings are not built. |
+| The OpenAI surface: models and embeddings | done | `GET /v1/models` and `/v1/models/aerie`; `POST /v1/embeddings` through the broker, with the input as a string or an array and one `api.request` row holding the count and never the text |
 
 ## Phase 3 status
 

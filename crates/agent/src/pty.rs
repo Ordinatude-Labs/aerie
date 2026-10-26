@@ -1,0 +1,1212 @@
+//! The terminal transport.
+//!
+//! A terminal is one pseudo-terminal that runs one program. The program is the
+//! command of the request, and the hub sends the keystrokes on the same
+//! authenticated session as the jobs.
+//!
+//! The gate is the same gate as a job:
+//!
+//! 1. `clients.pty` must be true, and [`crate::clients::decide`] must allow the
+//!    terminal. Both are off by default.
+//! 2. The working directory must resolve inside an allowed root.
+//! 3. The policy classifies the command exactly as a job. An R2 action opens a
+//!    terminal only when the store holds an unconsumed, signed approval for the
+//!    exact command on this machine, and the open consumes that approval. An R3
+//!    action is always refused, and no approval changes that.
+//!
+//! A terminal runs in the job namespace, with `no_new_privs`. It writes the
+//! audit rows `pty.open`, with the length of the vector and the working
+//! directory, and `pty.close`, with the duration. It never writes the
+//! keystrokes and never writes the output.
+//!
+//! The build does not use `unsafe` code. A session with a controlling terminal
+//! needs `setsid(2)` after the fork, and `std` has no safe hook for that. The
+//! transport therefore starts `setsid --ctty` from util-linux, which calls
+//! `setsid` and `TIOCSCTTY` before it replaces itself with the command. The
+//! spawned process is not a group leader, so `setsid` does not fork and its
+//! identifier stays the identifier of the terminal process. A machine without
+//! `setsid` refuses a terminal rather than run one with no controlling
+//! terminal.
+
+use std::ffi::OsStr;
+use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt as _;
+use std::path::Path;
+use std::sync::OnceLock;
+use std::time::Instant;
+
+use aerie_core::{AerieError, Result};
+use aerie_policy::{CapabilitySet, PolicyBundle, RiskClass};
+use rustix::fs::{Mode, OFlags, open as open_file};
+use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+use rustix::termios::{Winsize, tcsetwinsize};
+use serde_json::json;
+use tokio::io::AsyncWriteExt as _;
+use tokio::sync::mpsc;
+
+use crate::clients::{Client, ClientDecision};
+use crate::config::AgentConfig;
+
+/// The most bytes that one output chunk carries.
+///
+/// The limit script is not used here, so the chunk size is the only bound on
+/// one frame. A pty returns what is available, which is smaller in practice.
+const CHUNK_BYTES: usize = 16 * 1024;
+
+/// The longest terminal identifier, in bytes.
+const MAX_ID_BYTES: usize = 128;
+
+/// How long the reader gets to deliver output after a close, in milliseconds.
+const CLOSE_GRACE_MS: u64 = 500;
+
+/// The sender of the frames of a terminal.
+pub type PtySink = tokio::sync::mpsc::UnboundedSender<String>;
+
+/// One request to open a terminal.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PtySpec {
+    /// The terminal identifier.
+    pub terminal_id: String,
+    /// The program to run, as an absolute path.
+    pub shell: String,
+    /// The working directory.
+    pub cwd: String,
+    /// Columns.
+    pub cols: u16,
+    /// Rows.
+    pub rows: u16,
+    /// True when the caller may not send input.
+    pub read_only: bool,
+}
+
+/// One step of the terminal loop.
+enum Step {
+    /// One chunk from the reader thread, an error, or the end of the channel.
+    Chunk(Option<std::result::Result<Vec<u8>, String>>),
+    /// A command from the session, or the end of the command channel.
+    Command(Option<PtyCommand>),
+}
+
+/// One command for a running terminal.
+#[derive(Debug)]
+enum PtyCommand {
+    /// Bytes for the terminal.
+    Input(Vec<u8>),
+    /// A new window size.
+    Resize { cols: u16, rows: u16 },
+    /// Stop the terminal.
+    Close,
+}
+
+/// The handle that the session holds for one terminal.
+#[derive(Clone, Debug)]
+pub struct PtyHandle {
+    terminal_id: String,
+    read_only: bool,
+    commands: mpsc::UnboundedSender<PtyCommand>,
+}
+
+impl PtyHandle {
+    /// Returns the terminal identifier.
+    #[must_use]
+    pub fn terminal_id(&self) -> &str {
+        &self.terminal_id
+    }
+
+    /// Returns true when the terminal refuses input.
+    #[must_use]
+    pub const fn read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// Sends user input to the terminal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AerieError::PolicyDenied`] when the terminal is read only, and
+    /// [`AerieError::NotFound`] when the terminal has already closed.
+    pub fn input(&self, data: Vec<u8>) -> Result<()> {
+        if self.read_only {
+            return Err(AerieError::PolicyDenied(
+                "this terminal is read only, so input is refused".to_owned(),
+            ));
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        self.send(PtyCommand::Input(data))
+    }
+
+    /// Sends a new window size.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AerieError::NotFound`] when the terminal has already closed.
+    pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {
+        self.send(PtyCommand::Resize { cols, rows })
+    }
+
+    /// Asks the terminal to stop.
+    ///
+    /// The task records `pty.close` and sends `pty.closed` after the process
+    /// ends.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AerieError::NotFound`] when the terminal has already closed.
+    pub fn close(&self) -> Result<()> {
+        self.send(PtyCommand::Close)
+    }
+
+    fn send(&self, command: PtyCommand) -> Result<()> {
+        self.commands.send(command).map_err(|_| {
+            AerieError::NotFound(format!("the terminal {} is closed", self.terminal_id))
+        })
+    }
+}
+
+/// What the gate allows.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GateAllowance {
+    risk: RiskClass,
+    approval_id: Option<String>,
+}
+
+impl GateAllowance {
+    /// Returns the risk class of the command.
+    #[must_use]
+    pub const fn risk(&self) -> RiskClass {
+        self.risk
+    }
+
+    /// Returns the approval that the open must consume.
+    ///
+    /// The value is present only for an R2 command.
+    #[must_use]
+    pub fn approval_id(&self) -> Option<&str> {
+        self.approval_id.as_deref()
+    }
+}
+
+/// Checks the gate for one terminal without opening it.
+///
+/// An R2 command passes only when the store holds an unused, signed approval
+/// for the exact command on this machine. This call does not consume the
+/// approval, so a caller that only asks for a decision spends nothing.
+///
+/// # Errors
+///
+/// Returns [`AerieError::PolicyDenied`] when the client is off, when the
+/// directory is outside the roots, when the policy refuses the command, or when
+/// an R2 command has no approval, and [`AerieError::Invalid`] when the request
+/// names no usable terminal or command.
+pub async fn gate(
+    config: &AgentConfig,
+    bundle: &PolicyBundle,
+    capabilities: &CapabilitySet,
+    store: &aerie_store::Store,
+    machine_id: &str,
+    spec: &PtySpec,
+) -> Result<GateAllowance> {
+    if spec.terminal_id.trim().is_empty() || spec.terminal_id.len() > MAX_ID_BYTES {
+        return Err(AerieError::Invalid(
+            "a terminal needs an identifier of at most 128 bytes".to_owned(),
+        ));
+    }
+    if !config.clients.pty
+        || crate::clients::decide(Client::Pty, config.clients.pty, config.clients.files)
+            != ClientDecision::Allowed
+    {
+        return Err(AerieError::PolicyDenied(
+            "the terminal client is off on this machine; set `clients.pty` to true to allow it"
+                .to_owned(),
+        ));
+    }
+    let command = Path::new(&spec.shell);
+    if !command.is_absolute() {
+        return Err(AerieError::Invalid(
+            "the terminal command must be an absolute path".to_owned(),
+        ));
+    }
+    if !command.exists() {
+        return Err(AerieError::Invalid(format!(
+            "the terminal command {} does not exist",
+            spec.shell
+        )));
+    }
+    crate::guard::check_cwd(&spec.cwd, &config.allowed_roots)?;
+    let argv = [spec.shell.clone()];
+    // The job runner refuses an action that needs an approval before the
+    // caller can supply one. A terminal supplies one here, so the terminal
+    // reads the class and the policy decision directly.
+    let engine = aerie_policy::PolicyEngine::new(bundle, capabilities);
+    let risk = match engine.classify(&argv)? {
+        aerie_policy::Classified::HardDeny(reason) => {
+            return Err(AerieError::PolicyDenied(format!(
+                "the terminal command is refused: {reason}"
+            )));
+        }
+        aerie_policy::Classified::Class(risk) => risk,
+    };
+    let decision = engine.decide(&aerie_policy::Request {
+        argv: &argv,
+        capability: aerie_policy::exec_capability(risk),
+    })?;
+    if decision.is_denied() {
+        return Err(AerieError::PolicyDenied(format!(
+            "the terminal command is refused: {}",
+            decision.reason()
+        )));
+    }
+    if risk == RiskClass::R3 {
+        return Err(AerieError::PolicyDenied(format!(
+            "the terminal command is {}, and a terminal never runs a critical action; an \
+             approval does not change that",
+            risk.label()
+        )));
+    }
+    if risk != RiskClass::R2 {
+        if !decision.is_allowed() {
+            return Err(AerieError::PolicyDenied(format!(
+                "the terminal command is refused: {}",
+                decision.reason()
+            )));
+        }
+        return Ok(GateAllowance {
+            risk,
+            approval_id: None,
+        });
+    }
+    let action_hash = aerie_policy::grant::action_hash(&argv);
+    match aerie_store::approvals::find_unconsumed(store.pool(), machine_id, &action_hash).await? {
+        Some(approval_id) => Ok(GateAllowance {
+            risk,
+            approval_id: Some(approval_id),
+        }),
+        None => Err(AerieError::PolicyDenied(format!(
+            "the terminal command is {}, and it needs a per-action approval for this exact \
+             command; run `aerie-hub approve --machine {machine_id} -- {}` first",
+            risk.label(),
+            spec.shell
+        ))),
+    }
+}
+
+/// Opens one terminal and starts its task.
+///
+/// The audit row `pty.open` is written before the process starts. A terminal
+/// does not start when the row cannot be written, because the row is part of
+/// the guarantee.
+///
+/// # Errors
+///
+/// Returns [`AerieError::PolicyDenied`] when the gate refuses the terminal,
+/// [`AerieError::Config`] when `setsid` is absent or the pty cannot be opened,
+/// and [`AerieError::Storage`] when the audit row cannot be written.
+pub async fn open(
+    config: &AgentConfig,
+    bundle: &PolicyBundle,
+    capabilities: &CapabilitySet,
+    store: &aerie_store::Store,
+    machine_id: &str,
+    spec: PtySpec,
+    sink: PtySink,
+) -> Result<(PtyHandle, tokio::task::JoinHandle<()>)> {
+    let allowance = match gate(config, bundle, capabilities, store, machine_id, &spec).await {
+        Ok(allowance) => allowance,
+        Err(error) => {
+            audit_refused(store, machine_id, &spec.terminal_id, &error).await;
+            return Err(error);
+        }
+    };
+    let risk = allowance.risk();
+    let approval_id = allowance.approval_id().map(str::to_owned);
+    if !setsid_available() {
+        let error = AerieError::Config(
+            "a terminal needs `setsid` from util-linux, and it is not on this host".to_owned(),
+        );
+        audit_refused(store, machine_id, &spec.terminal_id, &error).await;
+        return Err(error);
+    }
+    // The grant opens this terminal and no other open. It is spent before the
+    // process starts, so a failure to start does not leave a reusable grant.
+    if let Some(approval_id) = &approval_id
+        && !aerie_store::approvals::consume(store.pool(), approval_id).await?
+    {
+        let error = AerieError::PolicyDenied(format!(
+            "the approval was already used or has expired; issue a new one with `aerie-hub \
+             approve --machine {machine_id} -- {}`",
+            spec.shell
+        ));
+        audit_refused(store, machine_id, &spec.terminal_id, &error).await;
+        return Err(error);
+    }
+    // Fail closed: the row is part of the guarantee. The detail holds the
+    // length of the vector and the working directory, never the vector itself.
+    audit(
+        store,
+        machine_id,
+        "pty.open",
+        &json!({
+            "terminal_id": spec.terminal_id,
+            "argv_len": 1,
+            "cwd": spec.cwd,
+            "risk_class": risk.as_str(),
+            "approval_id": approval_id,
+        }),
+    )
+    .await?;
+
+    let (master, slave) = pair(&spec)?;
+    let launch = launch_vector(config, &spec)?;
+    let mut command = tokio::process::Command::new(&launch[0]);
+    command
+        .args(&launch[1..])
+        .current_dir(&spec.cwd)
+        .stdin(std::process::Stdio::from(clone_fd(&slave)?))
+        .stdout(std::process::Stdio::from(clone_fd(&slave)?))
+        .stderr(std::process::Stdio::from(slave))
+        .kill_on_drop(true);
+    // The same clean environment as a job. `TERM` is added because a terminal
+    // without it shows a program a plain pipe.
+    command.env_clear();
+    if let Ok(path) = std::env::var("PATH") {
+        command.env("PATH", path);
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        command.env("HOME", home);
+    }
+    command.env("TERM", "xterm-256color");
+    // No process group is set here. `setsid` must not be a group leader, or it
+    // forks and the identifier of the child is lost. It becomes a session
+    // leader through `setsid(2)` instead, so its group identifier equals its
+    // own identifier and one group kill reaches the whole terminal tree.
+    let mut child = command
+        .spawn()
+        .map_err(|e| AerieError::Config(format!("start the terminal: {e}")))?;
+    let pid = child
+        .id()
+        .ok_or_else(|| AerieError::Internal("the terminal process has no identifier".to_owned()))?;
+
+    let started = Instant::now();
+    if !wait_for_session(pid).await {
+        let _ = kill_group(pid);
+        let _ = child.wait().await;
+        audit_close(store, machine_id, &spec.terminal_id, started).await;
+        return Err(AerieError::Config(
+            "the terminal did not start in its own session, so it does not open".to_owned(),
+        ));
+    }
+
+    // The master goes to the blocking pool, so a terminal costs no busy loop.
+    // The size descriptor is a copy, because the files own their descriptors.
+    let size_fd = clone_fd(&master)?;
+    // The read runs on its own thread. A cancelled read on the blocking pool
+    // can consume bytes and drop them, and a terminal must not lose output.
+    // The write needs a separate descriptor, because the read owns this one.
+    let (chunks, receiver_chunks) = mpsc::unbounded_channel();
+    let reader = std::fs::File::from(clone_fd(&master)?);
+    std::thread::spawn(move || read_loop(reader, chunks));
+    let writer = tokio::fs::File::from_std(std::fs::File::from(master));
+    let (commands, receiver) = mpsc::unbounded_channel();
+    let terminal = PtyTerminal {
+        terminal_id: spec.terminal_id.clone(),
+        chunks: receiver_chunks,
+        writer,
+        size_fd,
+        child,
+        pid,
+        commands: receiver,
+        started,
+        seq: 0,
+    };
+    let handle = PtyHandle {
+        terminal_id: spec.terminal_id.clone(),
+        read_only: spec.read_only,
+        commands,
+    };
+    let _ = emit(
+        &sink,
+        aerie_protocol::messages::Payload::PtyOpened(aerie_protocol::messages::PtyOpened {
+            terminal_id: spec.terminal_id,
+        }),
+    );
+    let task = tokio::spawn(terminal.run(store.clone(), machine_id.to_owned(), sink));
+    Ok((handle, task))
+}
+
+/// A terminal that has a process and a master descriptor.
+struct PtyTerminal {
+    terminal_id: String,
+    chunks: mpsc::UnboundedReceiver<std::result::Result<Vec<u8>, String>>,
+    writer: tokio::fs::File,
+    size_fd: OwnedFd,
+    child: tokio::process::Child,
+    pid: u32,
+    commands: mpsc::UnboundedReceiver<PtyCommand>,
+    started: Instant,
+    seq: u64,
+}
+
+impl PtyTerminal {
+    /// Drives the terminal until the process ends or the session closes it.
+    async fn run(mut self, store: aerie_store::Store, machine_id: String, sink: PtySink) {
+        let mut failure: Option<String> = None;
+        loop {
+            let step = tokio::select! {
+                chunk = self.chunks.recv() => Step::Chunk(chunk),
+                command = self.commands.recv() => Step::Command(command),
+            };
+            match step {
+                Step::Chunk(None) => break,
+                Step::Chunk(Some(Ok(data))) if data.is_empty() => break,
+                Step::Chunk(Some(Ok(data))) => self.emit_output(&sink, &data),
+                Step::Chunk(Some(Err(message))) => {
+                    failure = Some(format!("cannot read the terminal: {message}"));
+                    break;
+                }
+                Step::Command(Some(PtyCommand::Input(data))) => {
+                    if let Err(error) = self.writer.write_all(&data).await {
+                        failure = Some(format!("cannot write to the terminal: {error}"));
+                        break;
+                    }
+                }
+                Step::Command(Some(PtyCommand::Resize { cols, rows })) => {
+                    if let Err(error) = tcsetwinsize(&self.size_fd, size(cols, rows)) {
+                        tracing::warn!(%error, "cannot resize the terminal");
+                    }
+                }
+                Step::Command(Some(PtyCommand::Close) | None) => {
+                    // The close is the end of input for a shell. The program
+                    // gets an end-of-file byte, then the reader has a short
+                    // moment to deliver what the program wrote. A hard kill
+                    // here would drop the last output of the terminal.
+                    let _ = self.writer.write_all(&[0x04]).await;
+                    self.drain(
+                        std::time::Duration::from_millis(CLOSE_GRACE_MS),
+                        &sink,
+                        &mut failure,
+                    )
+                    .await;
+                    break;
+                }
+            }
+        }
+
+        // The leader may have left a child in its group, so the whole group
+        // dies before the wait. The group identifier equals the leader
+        // identifier, because `setsid` made the leader a session leader.
+        let _ = kill_group(self.pid);
+        let status = self.child.wait().await;
+        audit_close(&store, &machine_id, &self.terminal_id, self.started).await;
+        match failure {
+            Some(message) => {
+                let _ = emit(
+                    &sink,
+                    aerie_protocol::messages::Payload::PtyError(
+                        aerie_protocol::messages::PtyError {
+                            terminal_id: self.terminal_id,
+                            message,
+                        },
+                    ),
+                );
+            }
+            None => {
+                let signal = status
+                    .as_ref()
+                    .ok()
+                    .and_then(std::os::unix::process::ExitStatusExt::signal);
+                let _ = emit(
+                    &sink,
+                    aerie_protocol::messages::Payload::PtyClosed(
+                        aerie_protocol::messages::PtyClosed {
+                            terminal_id: self.terminal_id,
+                            exit_code: status.ok().and_then(|status| status.code()),
+                            signal,
+                            duration_ms: millis(self.started),
+                        },
+                    ),
+                );
+            }
+        }
+    }
+
+    /// Reads the output that the program wrote before it ends.
+    ///
+    /// The grace period bounds the wait, so a program that ignores the end of
+    /// input cannot hold the terminal open.
+    async fn drain(
+        &mut self,
+        grace: std::time::Duration,
+        sink: &PtySink,
+        failure: &mut Option<String>,
+    ) {
+        let deadline = tokio::time::Instant::now() + grace;
+        loop {
+            tokio::select! {
+                chunk = self.chunks.recv() => match chunk {
+                    Some(Ok(data)) if data.is_empty() => return,
+                    Some(Ok(data)) => self.emit_output(sink, &data),
+                    Some(Err(message)) => {
+                        *failure = Some(format!("cannot read the terminal: {message}"));
+                        return;
+                    }
+                    None => return,
+                },
+                () = tokio::time::sleep_until(deadline) => return,
+            }
+        }
+    }
+
+    fn emit_output(&mut self, sink: &PtySink, data: &[u8]) {
+        let payload =
+            aerie_protocol::messages::Payload::PtyOutput(aerie_protocol::messages::PtyOutput {
+                terminal_id: self.terminal_id.clone(),
+                seq: self.seq,
+                data_hex: aerie_core::hash::hex_encode(data),
+            });
+        self.seq = self.seq.saturating_add(1);
+        let _ = emit(sink, payload);
+    }
+}
+
+/// Sends one payload as an envelope.
+fn emit(sink: &PtySink, payload: aerie_protocol::messages::Payload) -> Result<()> {
+    let envelope = aerie_protocol::Envelope::new(payload);
+    let bytes = envelope.to_bytes()?;
+    sink.send(String::from_utf8_lossy(&bytes).into_owned())
+        .map_err(|_| AerieError::NotFound("the session is closed".to_owned()))
+}
+
+/// Opens the master and the slave of one pty.
+fn pair(spec: &PtySpec) -> Result<(OwnedFd, OwnedFd)> {
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)
+        .map_err(|e| AerieError::Config(format!("open a pty: {e}")))?;
+    grantpt(&master).map_err(|e| AerieError::Config(format!("grant the pty: {e}")))?;
+    unlockpt(&master).map_err(|e| AerieError::Config(format!("unlock the pty: {e}")))?;
+    let name = ptsname(&master, Vec::new())
+        .map_err(|e| AerieError::Config(format!("name the pty: {e}")))?;
+    // `NOCTTY` keeps the agent from taking the slave as its own controlling
+    // terminal. The terminal process does that, after `setsid`.
+    let slave = open_file(
+        Path::new(OsStr::from_bytes(name.as_bytes())),
+        OFlags::RDWR | OFlags::NOCTTY,
+        Mode::empty(),
+    )
+    .map_err(|e| AerieError::Config(format!("open the pty slave: {e}")))?;
+    tcsetwinsize(&slave, size(spec.cols, spec.rows))
+        .map_err(|e| AerieError::Config(format!("set the terminal size: {e}")))?;
+    Ok((master, slave))
+}
+
+/// Returns the window size, with a default for an empty value.
+const fn size(cols: u16, rows: u16) -> Winsize {
+    Winsize {
+        ws_row: if rows == 0 { 24 } else { rows },
+        ws_col: if cols == 0 { 80 } else { cols },
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    }
+}
+
+/// Returns the launch vector for a terminal.
+///
+/// The order matches a job: the namespace wrapper, then the program. `setsid`
+/// sits inside the namespace, because it must run in the namespace that the
+/// terminal gets. `setpriv` sits outside, so `no_new_privs` covers the tree.
+fn launch_vector(config: &AgentConfig, spec: &PtySpec) -> Result<Vec<String>> {
+    let mut argv = vec!["setsid".to_owned(), "--ctty".to_owned(), spec.shell.clone()];
+    argv = crate::egress::wrap_policy(
+        config.egress,
+        aerie_policy::NetworkPolicy::None,
+        None,
+        &argv,
+    )?;
+    with_no_new_privs(&config.sandbox, crate::sandbox::setpriv_available(), &argv)
+}
+
+/// Wraps a vector so that the terminal cannot gain privilege.
+///
+/// The runner has the same helper. It is private, and the terminal must apply
+/// the same rule, so the vector is wrapped here too. A missing tool refuses the
+/// terminal rather than drop the control.
+fn with_no_new_privs(
+    rules: &crate::sandbox::Rules,
+    available: bool,
+    argv: &[String],
+) -> Result<Vec<String>> {
+    if !rules.no_new_privs {
+        return Ok(argv.to_vec());
+    }
+    if !available {
+        return Err(AerieError::Config(
+            "the sandbox needs `setpriv --no-new-privs` and util-linux is not installed, so the terminal does not open"
+                .to_owned(),
+        ));
+    }
+    let mut wrapped = Vec::with_capacity(argv.len() + 3);
+    wrapped.push("setpriv".to_owned());
+    wrapped.push("--no-new-privs".to_owned());
+    wrapped.push("--".to_owned());
+    wrapped.extend_from_slice(argv);
+    Ok(wrapped)
+}
+
+/// Returns true when `setsid` from util-linux is on this host.
+fn setsid_available() -> bool {
+    static SETSID: OnceLock<bool> = OnceLock::new();
+    *SETSID.get_or_init(|| {
+        std::process::Command::new("setsid")
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    })
+}
+
+/// Copies one descriptor for a child or for the size call.
+fn clone_fd(fd: &OwnedFd) -> Result<OwnedFd> {
+    fd.try_clone()
+        .map_err(|e| AerieError::Config(format!("copy the terminal descriptor: {e}")))
+}
+
+/// Reads the master until the terminal closes.
+///
+/// The thread ends when the channel closes or when the pty reports `EIO`, which
+/// is the normal end of a terminal. It sends one empty chunk for a normal end.
+fn read_loop(
+    mut reader: std::fs::File,
+    sink: mpsc::UnboundedSender<std::result::Result<Vec<u8>, String>>,
+) {
+    use std::io::Read as _;
+    let mut buffer = vec![0u8; CHUNK_BYTES];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => {
+                let _ = sink.send(Ok(Vec::new()));
+                return;
+            }
+            Ok(read) => {
+                if sink.send(Ok(buffer[..read].to_vec())).is_err() {
+                    return;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) if closed_by_peer(&error) => {
+                let _ = sink.send(Ok(Vec::new()));
+                return;
+            }
+            Err(error) => {
+                let _ = sink.send(Err(error.to_string()));
+                return;
+            }
+        }
+    }
+}
+
+/// Returns true when the error means that the other side of the pty closed.
+///
+/// Linux reports `EIO` on a master read after the last slave closes. It is the
+/// normal end of a terminal, not a failure.
+fn closed_by_peer(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error())
+}
+
+/// Waits until the terminal process is the leader of its own session.
+///
+/// `setsid` calls `setsid(2)` in the child. The call is asynchronous with
+/// respect to the agent, so a kill or a close that arrives first would name a
+/// group that does not exist yet. The wait makes the guarantee true before the
+/// terminal is announced: the group identifier equals the process identifier,
+/// so one group kill reaches the whole terminal tree.
+async fn wait_for_session(pid: u32) -> bool {
+    use rustix::process::{Pid, getpgid};
+    let Some(pid) = Pid::from_raw(i32::try_from(pid).unwrap_or_default()) else {
+        return false;
+    };
+    for _ in 0..100 {
+        if getpgid(Some(pid)).is_ok_and(|group| group == pid) {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+    false
+}
+
+/// Kills the process group of a terminal.
+///
+/// The group kill covers the tree. The process kill is insurance: it reaches
+/// the leader even when the group is not there yet.
+fn kill_group(pid: u32) -> std::io::Result<()> {
+    use rustix::process::{Pid, Signal, kill_process, kill_process_group};
+    let Some(pid) = Pid::from_raw(i32::try_from(pid).unwrap_or_default()) else {
+        return Ok(());
+    };
+    let group = kill_process_group(pid, Signal::KILL);
+    let single = kill_process(pid, Signal::KILL);
+    group.or(single).map_err(std::io::Error::from)
+}
+
+/// Appends one audit row.
+async fn audit(
+    store: &aerie_store::Store,
+    machine_id: &str,
+    action: &str,
+    detail: &serde_json::Value,
+) -> Result<String> {
+    aerie_store::append_audit(store.pool(), None, Some(machine_id), action, detail).await
+}
+
+/// Records a refusal. A failed row does not replace the refusal.
+async fn audit_refused(
+    store: &aerie_store::Store,
+    machine_id: &str,
+    terminal_id: &str,
+    error: &AerieError,
+) {
+    if let Err(write) = audit(
+        store,
+        machine_id,
+        "pty.refused",
+        &json!({"terminal_id": terminal_id, "reason": error.message()}),
+    )
+    .await
+    {
+        tracing::warn!(error = %write, "audit row for pty.refused failed");
+    }
+}
+
+/// Records the close of a terminal with its duration.
+async fn audit_close(
+    store: &aerie_store::Store,
+    machine_id: &str,
+    terminal_id: &str,
+    started: Instant,
+) {
+    if let Err(error) = audit(
+        store,
+        machine_id,
+        "pty.close",
+        &json!({"terminal_id": terminal_id, "duration_ms": millis(started)}),
+    )
+    .await
+    {
+        tracing::warn!(error = %error, "audit row for pty.close failed");
+    }
+}
+
+/// Returns the elapsed milliseconds, saturated.
+fn millis(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aerie_policy::Capability;
+    use aerie_protocol::Envelope;
+    use aerie_protocol::messages::Payload;
+    use std::time::Duration;
+
+    const BUNDLE: &str = r#"{
+      "bundle": "test",
+      "version": "1.0.0",
+      "mode": "allow_all",
+      "path_roots": ["/tmp"]
+    }"#;
+
+    fn bundle() -> PolicyBundle {
+        PolicyBundle::from_json(BUNDLE).unwrap()
+    }
+
+    fn caps() -> CapabilitySet {
+        let mut set = CapabilitySet::baseline();
+        set.insert(Capability::ProcExecWrite);
+        set.insert(Capability::ProcExecRead);
+        set
+    }
+
+    async fn fixture() -> (aerie_store::Store, tempfile::TempDir, AgentConfig, String) {
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::approvals::install_signing_key([9u8; 32]);
+        aerie_store::bootstrap_owner(store.pool(), "owner", "correct horse battery", "Main")
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let machine = "machine-1".to_owned();
+        aerie_store::test_support::insert_machine(store.pool(), &machine).await;
+        let config = AgentConfig {
+            allowed_roots: vec![dir.path().to_string_lossy().into_owned()],
+            egress: crate::egress::EgressMode::Off,
+            clients: crate::config::ClientsConfig {
+                pty: true,
+                files: false,
+            },
+            ..AgentConfig::default()
+        };
+        (store, dir, config, machine)
+    }
+
+    fn spec(dir: &std::path::Path, shell: &str, read_only: bool) -> PtySpec {
+        PtySpec {
+            terminal_id: "t1".to_owned(),
+            shell: shell.to_owned(),
+            cwd: dir.to_string_lossy().into_owned(),
+            cols: 80,
+            rows: 24,
+            read_only,
+        }
+    }
+
+    async fn audit_rows(store: &aerie_store::Store) -> Vec<(String, serde_json::Value)> {
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT action, detail_json FROM audit_events ORDER BY id")
+                .fetch_all(store.pool())
+                .await
+                .unwrap();
+        rows.into_iter()
+            .map(|(action, detail)| (action, serde_json::from_str(&detail).unwrap()))
+            .collect()
+    }
+
+    /// Issues one signed approval for an exact command on the machine.
+    async fn grant(store: &aerie_store::Store, machine: &str, shell: &str) -> String {
+        let owner = aerie_store::current_owner(store.pool()).await.unwrap();
+        let hash = aerie_policy::grant::action_hash(&[shell.to_owned()]);
+        aerie_store::approvals::issue(
+            store.pool(),
+            machine,
+            &hash,
+            &owner.user_id.to_string(),
+            300,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_terminal_is_refused_while_the_client_is_off() {
+        let (store, dir, mut config, machine) = fixture().await;
+        config.clients.pty = false;
+        let error = gate(
+            &config,
+            &bundle(),
+            &caps(),
+            &store,
+            &machine,
+            &spec(dir.path(), "/bin/cat", true),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), "policy_denied");
+        assert!(error.message().contains("clients.pty"));
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_destructive_command_is_refused() {
+        let (store, dir, config, machine) = fixture().await;
+        let error = gate(
+            &config,
+            &bundle(),
+            &caps(),
+            &store,
+            &machine,
+            &spec(dir.path(), "/usr/bin/rm", true),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), "policy_denied");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_r2_terminal_without_an_approval_is_refused() {
+        let (store, dir, config, machine) = fixture().await;
+        let error = gate(
+            &config,
+            &bundle(),
+            &caps(),
+            &store,
+            &machine,
+            &spec(dir.path(), "/bin/sh", true),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), "policy_denied");
+        assert!(error.message().contains("needs a per-action approval"));
+        assert!(
+            error.message().contains("aerie-hub approve"),
+            "the refusal says how to issue an approval"
+        );
+        assert!(
+            aerie_store::approvals::find_unconsumed(
+                store.pool(),
+                &machine,
+                &aerie_policy::grant::action_hash(&["/bin/sh".to_owned()]),
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_r2_terminal_with_an_approval_is_allowed() {
+        let (store, dir, config, machine) = fixture().await;
+        let approval = grant(&store, &machine, "/bin/sh").await;
+        let allowance = gate(
+            &config,
+            &bundle(),
+            &caps(),
+            &store,
+            &machine,
+            &spec(dir.path(), "/bin/sh", true),
+        )
+        .await
+        .unwrap();
+        assert_eq!(allowance.risk(), RiskClass::R2);
+        assert!(allowance.approval_id().is_some());
+        assert!(
+            aerie_store::approvals::find_unconsumed(
+                store.pool(),
+                &machine,
+                &aerie_policy::grant::action_hash(&["/bin/sh".to_owned()]),
+            )
+            .await
+            .unwrap()
+            .is_some(),
+            "the gate does not spend the approval"
+        );
+        assert!(
+            aerie_store::approvals::consume(store.pool(), &approval)
+                .await
+                .unwrap()
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_r3_terminal_is_refused_even_with_an_approval() {
+        let (store, dir, config, machine) = fixture().await;
+        // `sudo` is R3 and an unknown command is also R2, so the link gives a
+        // real file with an R3 name.
+        let privileged = dir.path().join("sudo");
+        std::os::unix::fs::symlink("/bin/true", &privileged).unwrap();
+        let shell = privileged.to_string_lossy().into_owned();
+        let _approval = grant(&store, &machine, &shell).await;
+        let error = gate(
+            &config,
+            &bundle(),
+            &caps(),
+            &store,
+            &machine,
+            &spec(dir.path(), &shell, true),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), "policy_denied");
+        assert!(
+            error.message().contains("critical"),
+            "the refusal names the class: {}",
+            error.message()
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn opening_an_r2_terminal_consumes_the_approval() {
+        let (store, dir, config, machine) = fixture().await;
+        let approval = grant(&store, &machine, "/bin/sh").await;
+        let (sink, _frames) = tokio::sync::mpsc::unbounded_channel();
+        let (handle, task) = open(
+            &config,
+            &bundle(),
+            &caps(),
+            &store,
+            &machine,
+            spec(dir.path(), "/bin/sh", true),
+            sink,
+        )
+        .await
+        .unwrap();
+        handle.close().unwrap();
+        task.await.unwrap();
+        assert!(
+            !aerie_store::approvals::consume(store.pool(), &approval)
+                .await
+                .unwrap(),
+            "the open used the approval"
+        );
+        let (sink, _frames) = tokio::sync::mpsc::unbounded_channel();
+        let error = open(
+            &config,
+            &bundle(),
+            &caps(),
+            &store,
+            &machine,
+            spec(dir.path(), "/bin/sh", true),
+            sink,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), "policy_denied");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_directory_outside_the_roots_is_refused() {
+        let (store, dir, config, machine) = fixture().await;
+        let mut request = spec(dir.path(), "/bin/cat", true);
+        request.cwd = "/".to_owned();
+        let error = gate(&config, &bundle(), &caps(), &store, &machine, &request)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "policy_denied");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_relative_command_is_refused() {
+        let (store, dir, config, machine) = fixture().await;
+        let error = gate(
+            &config,
+            &bundle(),
+            &caps(),
+            &store,
+            &machine,
+            &spec(dir.path(), "cat", true),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), "invalid");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_read_only_terminal_opens_echoes_and_closes() {
+        let (store, dir, config, machine) = fixture().await;
+        let (sink, mut frames) = tokio::sync::mpsc::unbounded_channel();
+        let (handle, task) = open(
+            &config,
+            &bundle(),
+            &caps(),
+            &store,
+            &machine,
+            spec(dir.path(), "/bin/cat", true),
+            sink,
+        )
+        .await
+        .unwrap();
+        assert_eq!(handle.terminal_id(), "t1");
+        assert!(handle.read_only());
+
+        let opened = drain(&mut frames);
+        assert!(matches!(opened[0], Payload::PtyOpened(_)));
+        assert!(
+            handle.input(b"hello\n".to_vec()).is_err(),
+            "a read-only terminal refuses input"
+        );
+        handle.close().unwrap();
+        task.await.unwrap();
+
+        let rows = audit_rows(&store).await;
+        let actions: Vec<&str> = rows.iter().map(|(action, _)| action.as_str()).collect();
+        assert_eq!(actions, ["pty.open", "pty.close"]);
+        let (_, opened) = &rows[0];
+        assert_eq!(opened["argv_len"], 1);
+        assert_eq!(opened["cwd"], dir.path().to_string_lossy().as_ref());
+        assert!(
+            opened.get("argv").is_none(),
+            "the vector must not be logged"
+        );
+        assert!(rows[1].1["duration_ms"].is_u64());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_writable_terminal_echoes_input() {
+        let (store, dir, config, machine) = fixture().await;
+        let (sink, mut frames) = tokio::sync::mpsc::unbounded_channel();
+        let (handle, task) = open(
+            &config,
+            &bundle(),
+            &caps(),
+            &store,
+            &machine,
+            spec(dir.path(), "/bin/cat", false),
+            sink,
+        )
+        .await
+        .unwrap();
+        handle.input(b"hello from aerie\n".to_vec()).unwrap();
+        let mut output = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let frame = tokio::time::timeout_at(deadline, frames.recv())
+                .await
+                .expect("the terminal answers")
+                .expect("the terminal keeps its sink");
+            let envelope = Envelope::from_bytes(frame.as_bytes()).unwrap();
+            match envelope.message {
+                Payload::PtyOutput(chunk) => {
+                    output.extend(aerie_core::hash::hex_decode(&chunk.data_hex).unwrap());
+                }
+                Payload::PtyOpened(_) => {}
+                _ => break,
+            }
+            if String::from_utf8_lossy(&output).contains("hello from aerie") {
+                break;
+            }
+        }
+        handle.close().unwrap();
+        task.await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&output).contains("hello from aerie"),
+            "the terminal echoed the input"
+        );
+        let rows = audit_rows(&store).await;
+        for (_, detail) in rows {
+            let text = detail.to_string();
+            assert!(
+                !text.contains("hello from aerie"),
+                "the audit must not hold the keystrokes or the output"
+            );
+        }
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_closed_client_is_refused_and_recorded() {
+        let (store, dir, mut config, machine) = fixture().await;
+        config.clients.pty = false;
+        let (sink, _frames) = tokio::sync::mpsc::unbounded_channel();
+        let error = open(
+            &config,
+            &bundle(),
+            &caps(),
+            &store,
+            &machine,
+            spec(dir.path(), "/bin/cat", true),
+            sink,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), "policy_denied");
+        let rows = audit_rows(&store).await;
+        assert_eq!(rows[0].0, "pty.refused");
+        store.close().await;
+    }
+
+    fn drain(frames: &mut tokio::sync::mpsc::UnboundedReceiver<String>) -> Vec<Payload> {
+        let mut payloads = Vec::new();
+        while let Ok(frame) = frames.try_recv() {
+            let envelope = Envelope::from_bytes(frame.as_bytes()).unwrap();
+            payloads.push(envelope.message);
+        }
+        payloads
+    }
+}

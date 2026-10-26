@@ -63,6 +63,12 @@ pub enum Payload {
     /// Close the terminal.
     #[serde(rename = "pty.close")]
     PtyClose(PtyClose),
+    /// The terminal ended.
+    #[serde(rename = "pty.closed")]
+    PtyClosed(PtyClosed),
+    /// The terminal was refused, or it failed.
+    #[serde(rename = "pty.error")]
+    PtyError(PtyError),
     /// Read one file on the machine.
     #[serde(rename = "file.read")]
     FileRead(FileRead),
@@ -390,6 +396,33 @@ pub struct PtyResize {
 pub struct PtyClose {
     /// The terminal identifier.
     pub terminal_id: String,
+}
+
+/// The terminal ended.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PtyClosed {
+    /// The terminal identifier.
+    pub terminal_id: String,
+    /// The exit code when the process exited on its own.
+    pub exit_code: Option<i32>,
+    /// The signal number when the process was killed.
+    pub signal: Option<i32>,
+    /// The duration in milliseconds.
+    pub duration_ms: u64,
+}
+
+/// The terminal was refused, or it failed.
+///
+/// A refusal is a message, not a silent close, so the caller knows why the
+/// terminal did not open. The message never holds terminal output.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PtyError {
+    /// The terminal identifier.
+    pub terminal_id: String,
+    /// The reason, in text for the user.
+    pub message: String,
 }
 
 /// Read one file on the machine.
@@ -820,6 +853,16 @@ mod tests {
         }));
         round_trip(Payload::PtyClose(PtyClose {
             terminal_id: "t1".to_owned(),
+        }));
+        round_trip(Payload::PtyClosed(PtyClosed {
+            terminal_id: "t1".to_owned(),
+            exit_code: Some(0),
+            signal: None,
+            duration_ms: 12,
+        }));
+        round_trip(Payload::PtyError(PtyError {
+            terminal_id: "t1".to_owned(),
+            message: "the terminal client is off on this machine".to_owned(),
         }));
         round_trip(Payload::FileRead(FileRead {
             request: RequestId::new(),

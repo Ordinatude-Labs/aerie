@@ -94,6 +94,21 @@ active machine, so a revoked machine cannot renew. The agent writes
 `client.crt.pem`, `client.key.pem`, and `client.not_after` at `0600` and updates
 its identity. The first certificate comes from `aerie-hub pki issue`.
 
+## Terminals
+
+A terminal is off unless `clients.pty` is set. When it is on, the command goes
+through the same gate as a job: the roots guard, the policy classification, and
+then `no_new_privs` with the job namespace and a clean environment. An R2 command
+needs an unconsumed signed approval for the exact command on that machine, and R3
+is refused with no approval path. `pty.open` and `pty.close` are audited with the
+argv length, the working directory, the risk class, and the duration. Keystrokes
+and output never reach the log.
+
+Three limits are real: the local terminal stays in cooked mode, so full-screen
+programs do not draw and local echo is on; a terminal runs one program with no
+arguments; and the agent verifies a grant only when it can read the hub key, which
+means a separate data directory needs the grant carried in the open request.
+
 ## Files
 
 `FileRead` and `FileWrite` travel over the authenticated session. The guard runs

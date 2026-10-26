@@ -19,7 +19,8 @@ use aerie_protocol::Envelope;
 use aerie_protocol::enrolment::EnrolmentReceipt;
 use aerie_protocol::messages::{
     CertIssued, CertRenew, FileRead, FileResult, FileWrite, Heartbeat, Hello, JobExit, JobOutput,
-    JobStart, JobStarted, Payload, Rejected, Welcome,
+    JobStart, JobStarted, Payload, PtyClose, PtyError, PtyInput, PtyOpen, PtyResize, Rejected,
+    Welcome,
 };
 use futures_util::{FutureExt as _, SinkExt, StreamExt};
 use rustls::{ClientConfig, RootCertStore};
@@ -31,6 +32,13 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 
 use crate::config::AgentConfig;
 use crate::runner::{self, JobSpec, RunnerEvent};
+
+// The terminal is a Unix feature. The module lives beside the transport so the
+// transport owns every frame that it opens. Another platform answers a
+// `pty.open` with a clear refusal.
+#[cfg(unix)]
+#[path = "pty.rs"]
+mod pty;
 
 type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -832,6 +840,173 @@ async fn answer_write(
     })
 }
 
+/// Sends one payload as an envelope on the session.
+fn send_payload(sink: &tokio::sync::mpsc::UnboundedSender<String>, payload: Payload) {
+    let Ok(bytes) = Envelope::new(payload).to_bytes() else {
+        return;
+    };
+    let _ = sink.send(String::from_utf8_lossy(&bytes).into_owned());
+}
+
+/// Sends a refusal for one terminal.
+fn refuse_terminal(
+    sink: &tokio::sync::mpsc::UnboundedSender<String>,
+    terminal_id: String,
+    message: &str,
+) {
+    send_payload(
+        sink,
+        Payload::PtyError(PtyError {
+            terminal_id,
+            message: message.to_owned(),
+        }),
+    );
+}
+
+/// Opens one terminal and keeps its handle in the map.
+///
+/// The gate and the audit rows live in the terminal module. A refusal travels
+/// back as `pty.error`, so the caller knows why the terminal did not open.
+#[cfg(unix)]
+async fn on_pty_open(
+    config: AgentConfig,
+    store: aerie_store::Store,
+    bundle: aerie_policy::PolicyBundle,
+    machine_id: String,
+    terminals: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, pty::PtyHandle>>>,
+    sink: tokio::sync::mpsc::UnboundedSender<String>,
+    request: PtyOpen,
+) {
+    let terminal_id = request.terminal_id.clone();
+    let spec = pty::PtySpec {
+        terminal_id: request.terminal_id,
+        shell: request.shell,
+        cwd: request.cwd,
+        cols: request.cols,
+        rows: request.rows,
+        read_only: request.read_only,
+    };
+    let capabilities = CapabilitySet::baseline();
+    match pty::open(
+        &config,
+        &bundle,
+        &capabilities,
+        &store,
+        &machine_id,
+        spec,
+        sink.clone(),
+    )
+    .await
+    {
+        Ok((handle, _task)) => {
+            tracing::info!(
+                terminal_id = %handle.terminal_id(),
+                read_only = handle.read_only(),
+                "terminal opened"
+            );
+            // The task runs to the end of the terminal, and the handle is the
+            // only way to reach it. A handle that replaces another closes the
+            // older terminal, because the older command channel then closes.
+            let replaced = terminals
+                .lock()
+                .map(|mut map| map.insert(terminal_id.clone(), handle).is_some())
+                .unwrap_or(false);
+            if replaced {
+                tracing::warn!(terminal_id = %terminal_id, "a terminal replaced an open one");
+            }
+        }
+        Err(error) => {
+            tracing::warn!(terminal_id = %terminal_id, error = %error, "terminal refused");
+            refuse_terminal(&sink, terminal_id, error.message());
+        }
+    }
+}
+
+/// Sends input to one terminal.
+#[cfg(unix)]
+fn on_terminal_input(
+    terminals: &std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, pty::PtyHandle>>>,
+    sink: &tokio::sync::mpsc::UnboundedSender<String>,
+    input: PtyInput,
+) {
+    let handle = terminals
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&input.terminal_id).cloned());
+    let Some(handle) = handle else {
+        refuse_terminal(
+            sink,
+            input.terminal_id,
+            "no terminal with this identifier is open",
+        );
+        return;
+    };
+    let data = match hex_decode(&input.data_hex) {
+        Ok(data) => data,
+        Err(error) => {
+            refuse_terminal(
+                sink,
+                input.terminal_id,
+                &format!("the input is not hex: {error}"),
+            );
+            return;
+        }
+    };
+    if let Err(error) = handle.input(data) {
+        refuse_terminal(sink, input.terminal_id, error.message());
+    }
+}
+
+/// Resizes one terminal.
+#[cfg(unix)]
+fn on_terminal_resize(
+    terminals: &std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, pty::PtyHandle>>>,
+    sink: &tokio::sync::mpsc::UnboundedSender<String>,
+    request: PtyResize,
+) {
+    let handle = terminals
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&request.terminal_id).cloned());
+    match handle {
+        Some(handle) => {
+            if let Err(error) = handle.resize(request.cols, request.rows) {
+                refuse_terminal(sink, request.terminal_id, error.message());
+            }
+        }
+        None => refuse_terminal(
+            sink,
+            request.terminal_id,
+            "no terminal with this identifier is open",
+        ),
+    }
+}
+
+/// Closes one terminal. The task sends `pty.closed` after the process ends.
+#[cfg(unix)]
+fn on_terminal_close(
+    terminals: &std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, pty::PtyHandle>>>,
+    sink: &tokio::sync::mpsc::UnboundedSender<String>,
+    request: PtyClose,
+) {
+    let handle = terminals
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(&request.terminal_id));
+    match handle {
+        Some(handle) => {
+            if let Err(error) = handle.close() {
+                refuse_terminal(sink, request.terminal_id, error.message());
+            }
+        }
+        None => refuse_terminal(
+            sink,
+            request.terminal_id,
+            "no terminal with this identifier is open",
+        ),
+    }
+}
+
 /// Runs one session: hello, welcome, then heartbeat until the hub closes.
 ///
 /// A job runs in its own task, so a long job does not stop the heartbeat and a
@@ -893,6 +1068,13 @@ pub async fn session(
     };
 
     let running = RunningJobs::new();
+    // A terminal runs in its own task. The map holds the handle, so a frame
+    // from the hub can reach the terminal that it names. The map is dropped
+    // with the session, and every terminal then kills its process tree.
+    #[cfg(unix)]
+    let terminals: std::sync::Arc<
+        std::sync::Mutex<std::collections::HashMap<String, pty::PtyHandle>>,
+    > = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let integrity_hash = match crate::integrity::self_hash() {
         Ok(hash) => hash,
         Err(error) => {
@@ -998,6 +1180,69 @@ pub async fn session(
                                 };
                                 let _ = outgoing
                                     .send(String::from_utf8_lossy(&reply.to_bytes()?).into_owned());
+                            }
+                            Payload::PtyOpen(request) => {
+                                #[cfg(unix)]
+                                {
+                                    on_pty_open(
+                                        config.clone(),
+                                        store.clone(),
+                                        bundle.clone(),
+                                        identity.machine_id.to_string(),
+                                        std::sync::Arc::clone(&terminals),
+                                        outgoing.clone(),
+                                        request,
+                                    )
+                                    .await;
+                                }
+                                #[cfg(not(unix))]
+                                {
+                                    let _ = config;
+                                    refuse_terminal(
+                                        &outgoing,
+                                        request.terminal_id,
+                                        "terminals are not available on this platform",
+                                    );
+                                }
+                            }
+                            Payload::PtyInput(input) => {
+                                #[cfg(unix)]
+                                on_terminal_input(&terminals, &outgoing, input);
+                                #[cfg(not(unix))]
+                                {
+                                    let _ = input;
+                                    refuse_terminal(
+                                        &outgoing,
+                                        input.terminal_id,
+                                        "terminals are not available on this platform",
+                                    );
+                                }
+                            }
+                            Payload::PtyResize(request) => {
+                                #[cfg(unix)]
+                                on_terminal_resize(&terminals, &outgoing, request);
+                                #[cfg(not(unix))]
+                                {
+                                    let _ = request;
+                                    refuse_terminal(
+                                        &outgoing,
+                                        request.terminal_id,
+                                        "terminals are not available on this platform",
+                                    );
+                                }
+                            }
+                            Payload::PtyClose(request) => {
+                                #[cfg(unix)]
+                                on_terminal_close(&terminals, &outgoing, request);
+                                #[cfg(not(unix))]
+                                {
+                                    let _ = request;
+                                    refuse_terminal(
+                                        &outgoing,
+                                        request.terminal_id,
+                                        "terminals are not available on this platform",
+                                    );
+                                }
                             }
                             Payload::CertIssued(issued) => {
                                 if pending_renewal == Some(issued.reply_to) {

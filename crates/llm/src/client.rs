@@ -140,6 +140,27 @@ pub fn prepare(config: &Config, messages: &[Message]) -> Result<PreparedRequest>
     })
 }
 
+/// Builds the URL and the JSON body for one embedding call, without a network.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Config`] when the configuration fails validation or
+/// the base URL does not parse. Returns [`AerieError::Internal`] when the body
+/// cannot be encoded.
+pub fn prepare_embeddings(config: &Config, input: &[String]) -> Result<PreparedRequest> {
+    config.validate()?;
+    let endpoint = Endpoint::parse(&config.base_url)?;
+    let body = serde_json::to_string(&json!({
+        "model": config.model,
+        "input": input,
+    }))
+    .map_err(|e| AerieError::Internal(format!("cannot encode the embedding request: {e}")))?;
+    Ok(PreparedRequest {
+        url: endpoint.url_with("embeddings"),
+        body,
+    })
+}
+
 /// Sends one chat request and returns the reply text.
 ///
 /// # Errors
@@ -150,16 +171,41 @@ pub fn prepare(config: &Config, messages: &[Message]) -> Result<PreparedRequest>
 pub async fn complete(config: &Config, messages: &[Message]) -> Result<String> {
     let prepared = prepare(config, messages)?;
     let endpoint = Endpoint::parse(&config.base_url)?;
-    let exchange = exchange(&endpoint, &prepared, config.api_key.expose());
-    let raw = tokio::time::timeout(REQUEST_TIMEOUT, exchange)
+    let path = endpoint.request_path();
+    let exchange = exchange(&endpoint, &prepared, config.api_key.expose(), &path);
+    let raw = timed(exchange).await?;
+    decode_response(&raw, config.api_key.expose())
+}
+
+/// Sends one embedding request and returns one vector per input.
+///
+/// The transport follows the same rules as [`complete`]: TLS for a remote
+/// host, plaintext only on loopback, and the key never in an error.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Config`] when the configuration is invalid, the
+/// connection or the TLS handshake fails, the provider answers with a non-2xx
+/// status, or the response holds no embedding. The message never holds the key.
+pub async fn embed(config: &Config, input: &[String]) -> Result<Vec<Vec<f32>>> {
+    let prepared = prepare_embeddings(config, input)?;
+    let endpoint = Endpoint::parse(&config.base_url)?;
+    let path = endpoint.path_with("embeddings");
+    let exchange = exchange(&endpoint, &prepared, config.api_key.expose(), &path);
+    let raw = timed(exchange).await?;
+    decode_embeddings(&raw, config.api_key.expose())
+}
+
+/// Runs one exchange with the request timeout.
+async fn timed(exchange: impl std::future::Future<Output = Result<Vec<u8>>>) -> Result<Vec<u8>> {
+    tokio::time::timeout(REQUEST_TIMEOUT, exchange)
         .await
         .map_err(|_| {
             AerieError::Config(format!(
                 "the provider did not answer within {} s",
                 REQUEST_TIMEOUT.as_secs()
             ))
-        })??;
-    decode_response(&raw, config.api_key.expose())
+        })?
 }
 
 /// One parsed base URL.
@@ -201,6 +247,10 @@ impl Endpoint {
     }
 
     fn url(&self) -> String {
+        self.url_with("chat/completions")
+    }
+
+    fn url_with(&self, endpoint: &str) -> String {
         let scheme = if self.tls { "https" } else { "http" };
         let default = if self.tls { 443 } else { 80 };
         let host = if self.host.contains(':') {
@@ -209,14 +259,22 @@ impl Endpoint {
             self.host.clone()
         };
         if self.port == default {
-            format!("{scheme}://{host}{}", self.request_path())
+            format!("{scheme}://{host}{}", self.path_with(endpoint))
         } else {
-            format!("{scheme}://{host}:{}{}", self.port, self.request_path())
+            format!(
+                "{scheme}://{host}:{}{}",
+                self.port,
+                self.path_with(endpoint)
+            )
         }
     }
 
     fn request_path(&self) -> String {
-        format!("{}/chat/completions", self.path)
+        self.path_with("chat/completions")
+    }
+
+    fn path_with(&self, endpoint: &str) -> String {
+        format!("{}/{}", self.path, endpoint)
     }
 
     fn host_header(&self) -> String {
@@ -309,11 +367,16 @@ fn client_config() -> Result<ClientConfig> {
 }
 
 /// Sends one prepared request and returns the raw response.
-async fn exchange(endpoint: &Endpoint, request: &PreparedRequest, key: &str) -> Result<Vec<u8>> {
+async fn exchange(
+    endpoint: &Endpoint,
+    request: &PreparedRequest,
+    key: &str,
+    path: &str,
+) -> Result<Vec<u8>> {
     let mut stream = connect(endpoint).await?;
     let head = format!(
         "POST {} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        endpoint.request_path(),
+        path,
         endpoint.host_header(),
         request.body.len()
     );
@@ -354,6 +417,44 @@ fn split_response(raw: &[u8]) -> Result<(&[u8], &[u8])> {
 
 /// Reads the status and the body of a response and returns the reply text.
 fn decode_response(raw: &[u8], key: &str) -> Result<String> {
+    let body = decode_body(raw, key)?;
+    reply_content(&body)
+}
+
+/// Reads the status and the body of a response and returns the embeddings.
+fn decode_embeddings(raw: &[u8], key: &str) -> Result<Vec<Vec<f32>>> {
+    let body = decode_body(raw, key)?;
+    let value: serde_json::Value = serde_json::from_slice(&body)
+        .map_err(|e| AerieError::Config(format!("the provider response is not JSON: {e}")))?;
+    let data = value
+        .get("data")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| AerieError::Config("the provider response has no data array".to_owned()))?;
+    data.iter()
+        .enumerate()
+        .map(|(index, item)| {
+            item.get("embedding")
+                .and_then(serde_json::Value::as_array)
+                .ok_or_else(|| {
+                    AerieError::Config(format!(
+                        "the provider response has no data[{index}].embedding"
+                    ))
+                })?
+                .iter()
+                .map(|value| {
+                    value.as_f64().map(|number| number as f32).ok_or_else(|| {
+                        AerieError::Config(format!(
+                            "the provider response has a non-numeric value in data[{index}]"
+                        ))
+                    })
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Returns the body of a successful response.
+fn decode_body(raw: &[u8], key: &str) -> Result<Vec<u8>> {
     let (head, body) = split_response(raw)?;
     let head = std::str::from_utf8(head).map_err(|_| {
         AerieError::Config("the provider sent response headers that are not UTF-8".to_owned())
@@ -407,7 +508,7 @@ fn decode_response(raw: &[u8], key: &str) -> Result<String> {
             redact(&provider_message(&body), key)
         )));
     }
-    reply_content(&body)
+    Ok(body)
 }
 
 /// Replaces the key in a provider text, because a provider may echo it.
@@ -658,6 +759,38 @@ mod tests {
         let config = config(&format!("http://{address}"));
         let reply = complete(&config, &[user("hi")]).await.unwrap();
         assert_eq!(reply, "hello from the server");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn embed_reaches_a_local_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_http_request(&mut stream).await;
+            let text = String::from_utf8(request).unwrap();
+            let (head, body) = text.split_once("\r\n\r\n").unwrap();
+            assert!(
+                head.starts_with("POST /v1/embeddings HTTP/1.1\r\n"),
+                "the request line is wrong: {head}"
+            );
+            let body: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert_eq!(body["model"].as_str(), Some("gpt-4o-mini"));
+            assert_eq!(body["input"], json!(["one", "two"]));
+            write_response(
+                &mut stream,
+                "200 OK",
+                r#"{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.5,0.25]},{"object":"embedding","index":1,"embedding":[1.0]}],"model":"gpt-4o-mini","usage":{"prompt_tokens":0,"total_tokens":0}}"#,
+            )
+            .await;
+        });
+
+        let config = config(&format!("http://{address}/v1"));
+        let vectors = embed(&config, &["one".to_owned(), "two".to_owned()])
+            .await
+            .unwrap();
+        assert_eq!(vectors, vec![vec![0.5, 0.25], vec![1.0]]);
         server.await.unwrap();
     }
 

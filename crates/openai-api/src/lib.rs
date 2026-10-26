@@ -421,6 +421,112 @@ impl ChatCompletionChunk {
     }
 }
 
+/// The value of the `object` field in one embedding.
+pub const EMBEDDING_OBJECT: &str = "embedding";
+
+/// One request to `POST /v1/embeddings`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct EmbeddingRequest {
+    /// The model name. The hub ignores it and uses the configured model.
+    pub model: String,
+    /// One text or a list of texts.
+    pub input: EmbeddingInput,
+}
+
+/// The input of one embedding request.
+///
+/// A client may send one string or an array of strings, so the variant is
+/// untagged and serde picks the shape from the JSON.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum EmbeddingInput {
+    /// One text.
+    Text(String),
+    /// A list of texts.
+    Texts(Vec<String>),
+}
+
+impl EmbeddingInput {
+    /// Returns the number of texts.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Text(_) => 1,
+            Self::Texts(texts) => texts.len(),
+        }
+    }
+
+    /// Returns true when the input holds no text.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns the texts as one list.
+    #[must_use]
+    pub fn into_texts(self) -> Vec<String> {
+        match self {
+            Self::Text(text) => vec![text],
+            Self::Texts(texts) => texts,
+        }
+    }
+}
+
+/// One embedding vector.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct Embedding {
+    /// The object kind. It is [`EMBEDDING_OBJECT`].
+    pub object: String,
+    /// The position of the vector in the request input.
+    pub index: u32,
+    /// The vector values.
+    pub embedding: Vec<f32>,
+}
+
+/// The usage of one embedding request.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct EmbeddingUsage {
+    /// The prompt tokens. It is zero because the hub does not count them.
+    pub prompt_tokens: u64,
+    /// The total tokens. It is zero because the hub does not count them.
+    pub total_tokens: u64,
+}
+
+/// The reply to one embedding request.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct EmbeddingResponse {
+    /// The object kind. It is [`MODEL_LIST_OBJECT`].
+    pub object: String,
+    /// The vectors, in input order.
+    pub data: Vec<Embedding>,
+    /// The model that made the vectors.
+    pub model: String,
+    /// The usage. The hub reports zero tokens.
+    pub usage: EmbeddingUsage,
+}
+
+impl EmbeddingResponse {
+    /// Builds one reply from the vectors in input order.
+    #[must_use]
+    pub fn new(model: impl Into<String>, vectors: Vec<Vec<f32>>) -> Self {
+        let data = vectors
+            .into_iter()
+            .enumerate()
+            .map(|(index, embedding)| Embedding {
+                object: EMBEDDING_OBJECT.to_owned(),
+                index: u32::try_from(index).unwrap_or(u32::MAX),
+                embedding,
+            })
+            .collect();
+        Self {
+            object: MODEL_LIST_OBJECT.to_owned(),
+            data,
+            model: model.into(),
+            usage: EmbeddingUsage::default(),
+        }
+    }
+}
+
 /// A refused chat request.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RequestError {
@@ -616,5 +722,38 @@ mod tests {
             json["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
             r#"{"argv":["uname"]}"#
         );
+    }
+
+    #[test]
+    fn an_embedding_input_parses_one_string() {
+        let request: EmbeddingRequest =
+            serde_json::from_str(r#"{"model":"m","input":"one text"}"#).unwrap();
+        assert_eq!(request.input.len(), 1);
+        assert_eq!(request.input.into_texts(), vec!["one text".to_owned()]);
+    }
+
+    #[test]
+    fn an_embedding_input_parses_an_array() {
+        let request: EmbeddingRequest =
+            serde_json::from_str(r#"{"model":"m","input":["a","b","c"]}"#).unwrap();
+        assert_eq!(request.input.len(), 3);
+        assert!(!request.input.is_empty());
+        assert_eq!(
+            request.input.into_texts(),
+            vec!["a".to_owned(), "b".to_owned(), "c".to_owned()]
+        );
+    }
+
+    #[test]
+    fn an_embedding_reply_has_the_openai_shape() {
+        let reply = EmbeddingResponse::new("m", vec![vec![0.5, 0.25], vec![0.0, 1.0]]);
+        let json = serde_json::to_value(&reply).unwrap();
+        assert_eq!(json["object"], "list");
+        assert_eq!(json["model"], "m");
+        assert_eq!(json["data"][0]["object"], "embedding");
+        assert_eq!(json["data"][0]["index"], 0);
+        assert_eq!(json["data"][1]["index"], 1);
+        assert_eq!(json["usage"]["prompt_tokens"], 0);
+        assert_eq!(json["usage"]["total_tokens"], 0);
     }
 }

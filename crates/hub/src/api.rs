@@ -22,8 +22,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use aerie_core::{AerieError, Result};
 use aerie_llm::Config;
 use aerie_openai_api::{
-    ApiError, ApiErrorCode, ChatCompletion, ChatCompletionChunk, MAX_BODY_BYTES, MODEL_NAME, Model,
-    ModelList, RequestError, ToolCall, parse_request,
+    ApiError, ApiErrorCode, ChatCompletion, ChatCompletionChunk, EmbeddingRequest,
+    EmbeddingResponse, MAX_BODY_BYTES, MODEL_NAME, Model, ModelList, RequestError, ToolCall,
+    parse_request,
 };
 use aerie_policy::{CapabilitySet, PolicyBundle};
 use aerie_store::Store;
@@ -35,6 +36,9 @@ use tokio_rustls::TlsAcceptor;
 
 /// The chat path. A request to another path is not found.
 const CHAT_PATH: &str = "/v1/chat/completions";
+
+/// The embedding path.
+const EMBEDDINGS_PATH: &str = "/v1/embeddings";
 
 /// The model list path.
 const MODELS_PATH: &str = "/v1/models";
@@ -89,6 +93,9 @@ pub trait Api: Send + Sync {
 
     /// Asks one question for an authenticated user and returns the reply.
     fn ask(&self, user_id: &str, prompt: &str) -> impl Future<Output = Result<String>> + Send;
+
+    /// Returns one embedding vector per input.
+    fn embed(&self, input: &[String]) -> impl Future<Output = Result<Vec<Vec<f32>>>> + Send;
 
     /// Returns the configured model name that a reply reports.
     fn model(&self) -> &str;
@@ -150,6 +157,21 @@ impl Api for Hub {
 
     fn model(&self) -> &str {
         &self.config.model
+    }
+
+    async fn embed(&self, input: &[String]) -> Result<Vec<Vec<f32>>> {
+        let config = Config {
+            base_url: self.config.base_url.clone(),
+            api_key: aerie_llm::SecretKey::new(self.config.api_key.expose()),
+            model: self.config.model.clone(),
+        };
+        let provider = crate::provider::Context {
+            broker: &self.broker,
+            key: crate::broker::InstanceKey::new("api", "configured"),
+            pace: crate::broker::Pace::default(),
+            config,
+        };
+        crate::provider::embed(&provider, input).await
     }
 
     fn pool(&self) -> Option<&SqlitePool> {
@@ -406,6 +428,18 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAd
         }
         return response;
     }
+    if path == EMBEDDINGS_PATH {
+        if method == "OPTIONS" {
+            return preflight(origin);
+        }
+        let mut response = embeddings(state, method, &headers, raw, end, peer).await;
+        if let Some(origin) = origin {
+            response
+                .headers
+                .push(("Access-Control-Allow-Origin", origin.to_owned()));
+        }
+        return response;
+    }
     if path == MODELS_PATH || path.starts_with(MODEL_PATH_PREFIX) {
         if method == "OPTIONS" {
             return preflight(origin);
@@ -464,6 +498,65 @@ async fn chat<A: Api>(
             "user_id": user_id,
             "status": response.status,
             "bytes_in": body.len(),
+        }),
+    )
+    .await;
+    response
+}
+
+/// Handles one embedding request after the CORS decision.
+///
+/// The row holds the route and the number of inputs. It never holds the text.
+async fn embeddings<A: Api>(
+    state: &A,
+    method: &str,
+    headers: &[&str],
+    raw: &[u8],
+    end: usize,
+    peer: SocketAddr,
+) -> Response {
+    if method != "POST" {
+        return method_not_allowed("use POST for /v1/embeddings");
+    }
+    let (_token, user_id) = match authenticate(state, headers, peer, EMBEDDINGS_PATH).await {
+        Ok(pair) => pair,
+        Err(response) => return response,
+    };
+
+    let body = &raw[end..];
+    if body.len() > MAX_BODY_BYTES {
+        return too_large_response();
+    }
+    let (input, count) = match serde_json::from_slice::<EmbeddingRequest>(body) {
+        Ok(request) => {
+            let input = request.input.into_texts();
+            let count = input.len();
+            (Some(input), count)
+        }
+        Err(_) => (None, 0),
+    };
+    let response = match input {
+        None => error_response(
+            ApiErrorCode::InvalidRequest,
+            "the request body is not a valid embedding request",
+        ),
+        Some(input) => match state.embed(&input).await {
+            Ok(vectors) => json_response(200, &EmbeddingResponse::new(state.model(), vectors)),
+            Err(error) => {
+                tracing::error!(%error, "the embedding request failed");
+                error_response(ApiErrorCode::Internal, "the embedding request failed")
+            }
+        },
+    };
+    record(
+        state,
+        Some(&user_id),
+        "api.request",
+        &json!({
+            "route": EMBEDDINGS_PATH,
+            "user_id": user_id,
+            "input_count": count,
+            "status": response.status,
         }),
     )
     .await;
@@ -1115,6 +1208,14 @@ mod tests {
             "test-model"
         }
 
+        async fn embed(&self, input: &[String]) -> Result<Vec<Vec<f32>>> {
+            Ok(input
+                .iter()
+                .enumerate()
+                .map(|(index, text)| vec![index as f32, text.len() as f32])
+                .collect())
+        }
+
         fn pool(&self) -> Option<&SqlitePool> {
             self.pool.as_ref()
         }
@@ -1322,6 +1423,82 @@ mod tests {
         let (status, body) = send(address, &head, b"").await;
         assert_eq!(status, 413);
         assert_eq!(body["error"]["code"], "payloadtoolarge");
+    }
+
+    #[tokio::test]
+    async fn an_embedding_request_without_a_key_is_refused() {
+        let (address, _) = start().await;
+        let body = br#"{"model":"ignored","input":"hello"}"#;
+        let (status, body) = send(
+            address,
+            &head("POST", EMBEDDINGS_PATH, None, body.len()),
+            body,
+        )
+        .await;
+        assert_eq!(status, 401);
+        assert_eq!(body["error"]["type"], "aerie_error");
+        assert_eq!(body["error"]["code"], "invalidapikey");
+    }
+
+    #[tokio::test]
+    async fn a_good_embedding_request_returns_one_vector_per_input() {
+        let (address, _) = start().await;
+        let body = br#"{"model":"ignored","input":["alpha","beta","gamma"]}"#;
+        let (status, body) = send(
+            address,
+            &head("POST", EMBEDDINGS_PATH, Some("test-token"), body.len()),
+            body,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["object"], "list");
+        assert_eq!(body["model"], "test-model");
+        let data = body["data"].as_array().unwrap();
+        assert_eq!(data.len(), 3);
+        for (index, item) in data.iter().enumerate() {
+            assert_eq!(item["object"], "embedding");
+            assert_eq!(item["index"], index);
+            assert!(item["embedding"].is_array());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_embedding_request_writes_one_api_row_without_the_text() {
+        let store = Store::open_memory().await.unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let state = Arc::new(Fake {
+            prompts: Mutex::new(Vec::new()),
+            reply: "the reply".to_owned(),
+            pool: Some(store.pool().clone()),
+            endpoint: None,
+        });
+        tokio::spawn(serve_listener(
+            listener,
+            Arc::clone(&state),
+            None,
+            Arc::new(Options::default()),
+        ));
+
+        let body = br#"{"model":"ignored","input":["alpha","beta"]}"#;
+        let (status, _) = send(
+            address,
+            &head("POST", EMBEDDINGS_PATH, Some(GOOD_TOKEN), body.len()),
+            body,
+        )
+        .await;
+        assert_eq!(status, 200);
+
+        let rows = audit_rows(store.pool()).await;
+        assert_eq!(rows.len(), 1);
+        let (action, detail) = &rows[0];
+        assert_eq!(action, "api.request");
+        assert!(!detail.contains("alpha"), "{detail}");
+        let detail: Value = serde_json::from_str(detail).unwrap();
+        assert_eq!(detail["route"], EMBEDDINGS_PATH);
+        assert_eq!(detail["input_count"], 2);
+        assert_eq!(detail["status"], 200);
+        store.close().await;
     }
 
     #[tokio::test]

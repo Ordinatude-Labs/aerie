@@ -43,7 +43,9 @@ sqlx.workspace = true
 tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs", "process"] }
+# The terminal opens a pty pair and sets its window size. Both need the `pty`
+# and `termios` features of the crate that the runner already uses for signals.
+rustix = { version = "1", features = ["fs", "process", "pty", "termios"] }
 
 [lints]
 workspace = true

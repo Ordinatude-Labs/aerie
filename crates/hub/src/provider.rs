@@ -70,6 +70,28 @@ pub async fn call(context: &Context<'_>, messages: &[Message]) -> Result<String>
     result
 }
 
+/// Returns one embedding vector per input through one provider instance.
+///
+/// The call takes the same broker slot as [`call`], so the instance paces it
+/// and one audit row records it.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError::Busy`] when the broker queue is full or
+/// the instance is quarantined. Returns the client error when the provider
+/// call fails.
+pub async fn embed(context: &Context<'_>, input: &[String]) -> Result<Vec<Vec<f32>>> {
+    let started = Instant::now();
+    let result = async {
+        let _permit = context.broker.admit(&context.key, context.pace).await?;
+        aerie_llm::embed(&context.config, input).await
+    }
+    .await;
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    audit(&context.config.model, duration_ms, result.is_ok()).await;
+    result
+}
+
 /// Appends one `provider.call` audit row.
 ///
 /// A call with no installed pool writes no row. A failed row write is a

@@ -7,14 +7,16 @@
 //!
 //! The admin channel is a Unix socket in the data directory, mode `0600`, so the
 //! operating system decides who may use it. It carries one JSON request and one
-//! JSON response per connection. It never carries a secret: a job identifier is
-//! all a caller gets back.
+//! JSON response per connection, with one exception: a terminal request keeps
+//! the connection open and exchanges [`PtyRequest`] and [`PtyEvent`] lines. It
+//! never carries a secret: a job identifier is all a caller gets back.
 //!
 //! This is a local channel, not a remote one. A remote command line needs the
 //! authenticated API, which is a later phase.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use aerie_core::{AerieError, MachineId, RequestId, Result};
 use aerie_protocol::messages::Payload;
@@ -86,6 +88,34 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         machine: Option<String>,
     },
+    /// Open an interactive terminal on a machine.
+    ///
+    /// The answer to this request is a stream of [`PtyEvent`] lines, not one
+    /// [`Response`]. The caller sends [`PtyRequest`] lines on the same
+    /// connection after the request.
+    PtyOpen {
+        /// The machine identifier.
+        machine: String,
+        /// The program and its arguments. The transport carries one program.
+        argv: Vec<String>,
+        /// The working directory on the machine.
+        cwd: String,
+        /// Columns.
+        cols: u16,
+        /// Rows.
+        rows: u16,
+        /// True when the terminal takes no input.
+        #[serde(default)]
+        read_only: bool,
+        /// The approval identifier for a command that needs one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval: Option<String>,
+    },
+    /// Close a terminal that this hub opened.
+    PtyClose {
+        /// The terminal identifier.
+        terminal: String,
+    },
     /// Read one file on a machine.
     FileRead {
         /// The machine identifier.
@@ -150,6 +180,11 @@ pub enum Response {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+    /// The terminal is closed.
+    Closed {
+        /// The terminal identifier.
+        terminal_id: String,
+    },
     /// The request was refused.
     Rejected {
         /// A stable code, the same one that an error carries.
@@ -157,6 +192,59 @@ pub enum Response {
         /// A short explanation.
         message: String,
     },
+}
+
+/// One line that the hub sends on a terminal connection.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PtyEvent {
+    /// The terminal is ready.
+    Opened {
+        /// The terminal identifier.
+        terminal_id: String,
+    },
+    /// One chunk of terminal output.
+    Output {
+        /// The output in hex.
+        data_hex: String,
+    },
+    /// The terminal ended.
+    Closed {
+        /// The exit code when the process exited on its own.
+        exit_code: Option<i32>,
+    },
+    /// The terminal failed.
+    Error {
+        /// The reason, in text for the user.
+        message: String,
+    },
+    /// The terminal did not open.
+    Rejected {
+        /// A stable code, the same one that an error carries.
+        code: String,
+        /// A short explanation.
+        message: String,
+    },
+}
+
+/// One line that the caller sends on a terminal connection.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "control", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PtyRequest {
+    /// Bytes for the terminal.
+    Input {
+        /// The bytes in hex.
+        data_hex: String,
+    },
+    /// A new window size.
+    Resize {
+        /// Columns.
+        cols: u16,
+        /// Rows.
+        rows: u16,
+    },
+    /// Close the terminal.
+    Close,
 }
 
 /// Returns the socket path for a data directory.
@@ -223,11 +311,44 @@ async fn handle(stream: tokio::net::UnixStream, context: Arc<HubContext>) -> Res
     if line.len() > MAX_REQUEST {
         return reply(&mut write, refused("invalid", "the request is too large")).await;
     }
-    let response = match serde_json::from_str::<Request>(&line) {
-        Ok(request) => answer(&context, request).await,
-        Err(error) => refused("invalid", &format!("the request is not valid: {error}")),
+    let request = match serde_json::from_str::<Request>(&line) {
+        Ok(request) => request,
+        Err(error) => {
+            return reply(
+                &mut write,
+                refused("invalid", &format!("the request is not valid: {error}")),
+            )
+            .await;
+        }
     };
-    reply(&mut write, response).await
+    match request {
+        Request::PtyOpen {
+            machine,
+            argv,
+            cwd,
+            cols,
+            rows,
+            read_only,
+            approval,
+        } => {
+            terminal_stream(
+                reader,
+                write,
+                &context,
+                TerminalOpen {
+                    machine,
+                    argv,
+                    cwd,
+                    cols,
+                    rows,
+                    read_only,
+                    approval,
+                },
+            )
+            .await
+        }
+        other => reply(&mut write, answer(&context, other).await).await,
+    }
 }
 
 #[cfg(unix)]
@@ -258,6 +379,246 @@ fn refused(code: &str, message: &str) -> Response {
 #[cfg(unix)]
 fn from_error(error: &AerieError) -> Response {
     refused(error.code(), error.message())
+}
+
+/// The machine that owns each terminal that this channel opened.
+static TERMINAL_MACHINES: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+fn terminal_machines() -> &'static Mutex<HashMap<String, String>> {
+    TERMINAL_MACHINES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Sends one terminal event as a JSON line.
+#[cfg(unix)]
+async fn send_event(write: &mut tokio::net::unix::OwnedWriteHalf, event: &PtyEvent) -> Result<()> {
+    let mut text = serde_json::to_string(event)
+        .map_err(|e| AerieError::Internal(format!("encode the terminal event: {e}")))?;
+    text.push('\n');
+    write
+        .write_all(text.as_bytes())
+        .await
+        .map_err(|e| AerieError::Storage(format!("write the terminal event: {e}")))
+}
+
+/// One terminal that the caller asked to open.
+#[cfg(unix)]
+struct TerminalOpen {
+    machine: String,
+    argv: Vec<String>,
+    cwd: String,
+    cols: u16,
+    rows: u16,
+    read_only: bool,
+    approval: Option<String>,
+}
+
+/// Checks the approval that the caller named, without spending it.
+///
+/// The agent checks the same grant and consumes it when the terminal opens, so
+/// this check only fails early for the common case.
+#[cfg(unix)]
+async fn check_terminal_approval(
+    context: &Arc<HubContext>,
+    machine_id: &str,
+    program: &str,
+    approval: Option<&str>,
+) -> Result<()> {
+    let action_hash = aerie_policy::grant::action_hash(&[program.to_owned()]);
+    let found =
+        aerie_store::approvals::find_unconsumed(context.store.pool(), machine_id, &action_hash)
+            .await?;
+    match found {
+        Some(found) if approval.is_none_or(|requested| requested == found) => Ok(()),
+        Some(_) => Err(AerieError::PolicyDenied(
+            "the approval is not the unused grant for this machine and command".to_owned(),
+        )),
+        None => Err(AerieError::PolicyDenied(format!(
+            "this command needs a per-action approval; run `aerie-hub approve --machine \
+             {machine_id} -- {program}` first"
+        ))),
+    }
+}
+
+/// Opens one terminal on a machine.
+#[cfg(unix)]
+async fn open_terminal(
+    context: &Arc<HubContext>,
+    request: &TerminalOpen,
+) -> Result<crate::transport::PtyStream> {
+    let machine_id = known_machine(context, &request.machine).await?.to_string();
+    let program = match request.argv.as_slice() {
+        [] => {
+            return Err(AerieError::Invalid(
+                "the terminal command is empty".to_owned(),
+            ));
+        }
+        [program] => program,
+        _ => {
+            return Err(AerieError::Invalid(
+                "the terminal transport carries one program and no arguments".to_owned(),
+            ));
+        }
+    };
+    let bundle = aerie_policy::PolicyBundle::from_json(crate::cli::DEFAULT_POLICY_BUNDLE)?;
+    let capabilities = aerie_policy::CapabilitySet::baseline();
+    let engine = aerie_policy::PolicyEngine::new(&bundle, &capabilities);
+    let classified = engine.classify(std::slice::from_ref(program))?;
+    if let aerie_policy::Classified::HardDeny(reason) = classified {
+        return Err(AerieError::PolicyDenied(reason));
+    }
+    match classified.risk() {
+        aerie_policy::RiskClass::R3 => {
+            return Err(AerieError::PolicyDenied(
+                "a terminal never runs a critical action; an approval does not change that"
+                    .to_owned(),
+            ));
+        }
+        aerie_policy::RiskClass::R2 => {
+            check_terminal_approval(context, &machine_id, program, request.approval.as_deref())
+                .await?;
+        }
+        _ => {}
+    }
+    let open = aerie_protocol::messages::PtyOpen {
+        terminal_id: RequestId::new().to_string(),
+        shell: program.clone(),
+        cwd: request.cwd.clone(),
+        cols: request.cols,
+        rows: request.rows,
+        read_only: request.read_only,
+    };
+    crate::transport::pty_open(&machine_id, open).await
+}
+
+/// Opens one terminal and copies its output to the caller until it ends.
+#[cfg(unix)]
+async fn terminal_stream(
+    mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+    mut write: tokio::net::unix::OwnedWriteHalf,
+    context: &Arc<HubContext>,
+    request: TerminalOpen,
+) -> Result<()> {
+    let machine = request.machine.clone();
+    let terminal = open_terminal(context, &request).await;
+    let mut stream = match terminal {
+        Ok(stream) => stream,
+        Err(error) => {
+            send_event(
+                &mut write,
+                &PtyEvent::Rejected {
+                    code: error.code().to_owned(),
+                    message: error.message().to_owned(),
+                },
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+    let terminal_id = stream.terminal_id.clone();
+    if let Ok(mut machines) = terminal_machines().lock() {
+        machines.insert(terminal_id.clone(), machine.clone());
+    }
+    let mut line = String::new();
+    loop {
+        let event = tokio::select! {
+            event = stream.events.recv() => {
+                match event {
+                    Some(crate::transport::PtyEvent::Opened) => {
+                        send_event(&mut write, &PtyEvent::Opened { terminal_id: terminal_id.clone() }).await?;
+                        continue;
+                    }
+                    Some(crate::transport::PtyEvent::Output(bytes)) => {
+                        send_event(&mut write, &PtyEvent::Output { data_hex: aerie_core::hash::hex_encode(&bytes) }).await?;
+                        continue;
+                    }
+                    Some(crate::transport::PtyEvent::Ended { exit_code, message }) => {
+                        let answer = match message {
+                            Some(message) => PtyEvent::Error { message },
+                            None => PtyEvent::Closed { exit_code },
+                        };
+                        send_event(&mut write, &answer).await?;
+                    }
+                    None => {}
+                }
+                break;
+            }
+            read = reader.read_line(&mut line) => read,
+        };
+        let read = match event {
+            Ok(read) => read,
+            Err(error) => {
+                tracing::warn!(error = %error, "cannot read a terminal control line");
+                let _ = crate::transport::pty_close(&machine, &terminal_id).await;
+                break;
+            }
+        };
+        if read == 0 {
+            // The caller closed its side, so the terminal has no reader.
+            let _ = crate::transport::pty_close(&machine, &terminal_id).await;
+            break;
+        }
+        let control = serde_json::from_str::<PtyRequest>(&line);
+        line.clear();
+        let control = match control {
+            Ok(control) => control,
+            Err(error) => {
+                send_event(
+                    &mut write,
+                    &PtyEvent::Error {
+                        message: format!("the control line is not valid: {error}"),
+                    },
+                )
+                .await?;
+                let _ = crate::transport::pty_close(&machine, &terminal_id).await;
+                break;
+            }
+        };
+        let result = match control {
+            PtyRequest::Input { data_hex } => match aerie_core::hash::hex_decode(&data_hex) {
+                Ok(bytes) => crate::transport::pty_input(&machine, &terminal_id, &bytes).await,
+                Err(error) => Err(AerieError::Invalid(format!(
+                    "the terminal input is not hex: {error}"
+                ))),
+            },
+            PtyRequest::Resize { cols, rows } => {
+                crate::transport::pty_resize(&machine, &terminal_id, cols, rows).await
+            }
+            PtyRequest::Close => crate::transport::pty_close(&machine, &terminal_id).await,
+        };
+        if let Err(error) = result {
+            send_event(
+                &mut write,
+                &PtyEvent::Error {
+                    message: error.message().to_owned(),
+                },
+            )
+            .await?;
+            break;
+        }
+    }
+    if let Ok(mut machines) = terminal_machines().lock() {
+        machines.remove(&terminal_id);
+    }
+    Ok(())
+}
+
+/// Closes one terminal that this channel opened.
+#[cfg(unix)]
+async fn close_terminal(terminal: &str) -> Result<()> {
+    let machine = terminal_machines()
+        .lock()
+        .ok()
+        .and_then(|machines| machines.get(terminal).cloned())
+        .ok_or_else(|| {
+            AerieError::NotFound(format!(
+                "no terminal {terminal} is open through this hub; start one with `aerie-hub pty`"
+            ))
+        })?;
+    crate::transport::pty_close(&machine, terminal).await?;
+    if let Ok(mut machines) = terminal_machines().lock() {
+        machines.remove(terminal);
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -305,6 +666,16 @@ async fn answer(context: &Arc<HubContext>, request: Request) -> Response {
         }
         Request::FleetStatus { machine } => match fleet_status(context, machine.as_deref()).await {
             Ok(response) => response,
+            Err(error) => from_error(&error),
+        },
+        Request::PtyOpen { .. } => refused(
+            "invalid",
+            "the terminal needs a stream connection, and this channel answers once",
+        ),
+        Request::PtyClose { terminal } => match close_terminal(&terminal).await {
+            Ok(()) => Response::Closed {
+                terminal_id: terminal,
+            },
             Err(error) => from_error(&error),
         },
         Request::FileRead { machine, path } => file_read(context, &machine, &path).await,
@@ -786,6 +1157,103 @@ pub async fn call(data_dir: &Path, request: &Request) -> Result<Response> {
     }
 }
 
+/// One terminal connection to the listener.
+///
+/// The caller reads events and sends control lines. The listener closes the
+/// terminal when the control sender is dropped and the socket closes.
+pub struct PtyConnection {
+    /// The events that the listener sends, in order.
+    pub events: tokio::sync::mpsc::UnboundedReceiver<PtyEvent>,
+    /// The control lines. The connection ends when this sender is dropped.
+    pub control: tokio::sync::mpsc::UnboundedSender<PtyRequest>,
+}
+
+/// Opens one terminal connection to the listener.
+///
+/// The request must be [`Request::PtyOpen`]. The first event is
+/// [`PtyEvent::Opened`] or [`PtyEvent::Rejected`].
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when no listener owns the socket, and
+/// [`AerieError::Protocol`] when the request or the connection fails.
+pub async fn pty_session(data_dir: &Path, request: &Request) -> Result<PtyConnection> {
+    #[cfg(not(unix))]
+    {
+        let _ = (data_dir, request);
+        return Err(AerieError::Config(
+            "the admin channel needs a Unix socket, which this host does not have".to_owned(),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        let path = socket_path(data_dir);
+        let stream = tokio::net::UnixStream::connect(&path).await.map_err(|_| {
+            AerieError::NotFound(format!(
+                "no listener on {}; start the listener with `aerie-hub serve`",
+                path.display()
+            ))
+        })?;
+        let (read, mut write) = stream.into_split();
+        let mut text = serde_json::to_string(request)
+            .map_err(|e| AerieError::Protocol(format!("encode the request: {e}")))?;
+        text.push('\n');
+        write
+            .write_all(text.as_bytes())
+            .await
+            .map_err(|e| AerieError::Protocol(format!("send the request: {e}")))?;
+        let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (control, mut controls) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(read);
+            let mut line = String::new();
+            loop {
+                tokio::select! {
+                    read = reader.read_line(&mut line) => {
+                        let read = match read {
+                            Ok(read) => read,
+                            Err(_) => return,
+                        };
+                        if read == 0 {
+                            return;
+                        }
+                        match serde_json::from_str::<PtyEvent>(&line) {
+                            Ok(event) => {
+                                if events.send(event).is_err() {
+                                    return;
+                                }
+                            }
+                            Err(error) => {
+                                let _ = events.send(PtyEvent::Error {
+                                    message: format!("the terminal event is not valid: {error}"),
+                                });
+                                return;
+                            }
+                        }
+                        line.clear();
+                    }
+                    control = controls.recv() => {
+                        let Some(control) = control else {
+                            return;
+                        };
+                        let Ok(mut text) = serde_json::to_string(&control) else {
+                            return;
+                        };
+                        text.push('\n');
+                        if write.write_all(text.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        Ok(PtyConnection {
+            events: receiver,
+            control,
+        })
+    }
+}
+
 /// Returns true when a listener owns the socket.
 #[must_use]
 pub fn is_listening(data_dir: &Path) -> bool {
@@ -844,6 +1312,89 @@ mod tests {
         })
         .unwrap();
         assert!(!text.contains("approval"));
+    }
+
+    #[test]
+    fn a_pty_request_round_trips() {
+        request_round_trips(Request::PtyOpen {
+            machine: "m-1".to_owned(),
+            argv: vec!["/bin/bash".to_owned()],
+            cwd: "/tmp".to_owned(),
+            cols: 120,
+            rows: 40,
+            read_only: false,
+            approval: None,
+        });
+        request_round_trips(Request::PtyOpen {
+            machine: "m-1".to_owned(),
+            argv: vec!["/bin/sh".to_owned()],
+            cwd: "/tmp".to_owned(),
+            cols: 80,
+            rows: 24,
+            read_only: true,
+            approval: Some("a-1".to_owned()),
+        });
+        request_round_trips(Request::PtyClose {
+            terminal: "t-1".to_owned(),
+        });
+    }
+
+    #[test]
+    fn a_pty_control_round_trips() {
+        for control in [
+            PtyRequest::Input {
+                data_hex: "6869".to_owned(),
+            },
+            PtyRequest::Resize {
+                cols: 100,
+                rows: 30,
+            },
+            PtyRequest::Close,
+        ] {
+            let text = serde_json::to_string(&control).unwrap();
+            assert_eq!(serde_json::from_str::<PtyRequest>(&text).unwrap(), control);
+        }
+    }
+
+    #[test]
+    fn a_pty_event_round_trips() {
+        for event in [
+            PtyEvent::Opened {
+                terminal_id: "t-1".to_owned(),
+            },
+            PtyEvent::Output {
+                data_hex: "6869".to_owned(),
+            },
+            PtyEvent::Closed { exit_code: Some(0) },
+            PtyEvent::Closed { exit_code: None },
+            PtyEvent::Error {
+                message: "the terminal did not start".to_owned(),
+            },
+            PtyEvent::Rejected {
+                code: "policy_denied".to_owned(),
+                message: "needs an approval".to_owned(),
+            },
+        ] {
+            let text = serde_json::to_string(&event).unwrap();
+            assert_eq!(serde_json::from_str::<PtyEvent>(&text).unwrap(), event);
+        }
+    }
+
+    #[test]
+    fn a_pty_response_round_trips() {
+        let response = Response::Closed {
+            terminal_id: "t-1".to_owned(),
+        };
+        let text = serde_json::to_string(&response).unwrap();
+        assert_eq!(serde_json::from_str::<Response>(&text).unwrap(), response);
+    }
+
+    #[test]
+    fn a_pty_event_rejects_an_unknown_field() {
+        assert!(
+            serde_json::from_str::<PtyEvent>(r#"{"event":"opened","terminal_id":"t","x":1}"#)
+                .is_err()
+        );
     }
 
     #[test]
@@ -1162,6 +1713,69 @@ mod tests {
                     .await
                     .unwrap()
             );
+        }
+
+        #[tokio::test]
+        async fn an_empty_terminal_command_is_refused() {
+            let (context, _store) = context().await;
+            let request = TerminalOpen {
+                machine: MACHINE.to_owned(),
+                argv: Vec::new(),
+                cwd: ".".to_owned(),
+                cols: 80,
+                rows: 24,
+                read_only: false,
+                approval: None,
+            };
+            let error = open_terminal(&context, &request).await.unwrap_err();
+            assert_eq!(error.code(), "invalid");
+        }
+
+        #[tokio::test]
+        async fn a_terminal_with_arguments_is_refused() {
+            let (context, _store) = context().await;
+            let request = TerminalOpen {
+                machine: MACHINE.to_owned(),
+                argv: vec!["/bin/bash".to_owned(), "-l".to_owned()],
+                cwd: ".".to_owned(),
+                cols: 80,
+                rows: 24,
+                read_only: false,
+                approval: None,
+            };
+            let error = open_terminal(&context, &request).await.unwrap_err();
+            assert_eq!(error.code(), "invalid");
+        }
+
+        #[tokio::test]
+        async fn a_close_for_an_unknown_terminal_is_refused() {
+            let (context, _store) = context().await;
+            let dir = tempfile::tempdir().unwrap();
+            let server = tokio::spawn({
+                let dir = dir.path().to_path_buf();
+                let context = Arc::clone(&context);
+                async move { serve(&dir, context).await }
+            });
+            let path = socket_path(dir.path());
+            for _ in 0..200 {
+                if path.exists() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let response = call(
+                dir.path(),
+                &Request::PtyClose {
+                    terminal: "t-1".to_owned(),
+                },
+            )
+            .await
+            .unwrap();
+            match response {
+                Response::Rejected { code, .. } => assert_eq!(code, "not_found"),
+                other => panic!("unexpected answer: {other:?}"),
+            }
+            server.abort();
         }
 
         fn installer_argv(file: &Path) -> Vec<String> {
