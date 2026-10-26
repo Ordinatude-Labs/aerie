@@ -9,6 +9,7 @@
 )]
 
 mod admin;
+mod api;
 mod ask;
 mod broker;
 mod cli;

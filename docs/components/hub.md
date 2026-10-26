@@ -125,6 +125,16 @@ or when it is more than seven days old, and fails when the recorded file is
 missing. See
 [docs/operations/backup-and-restore.md](../operations/backup-and-restore.md).
 
+## The API
+
+`aerie-hub apikey new --label <text>` prints a token once and stores only its
+SHA-256. `aerie-hub api` serves `POST /v1/chat/completions` for an
+OpenAI-compatible client, with `Authorization: Bearer <token>`, and `GET
+/healthz` without a key. The model name in the request is ignored and the
+configured provider model is used. The listener is loopback by default and needs
+the mutual TLS configuration to bind anywhere else. Streaming and tool calls are
+not implemented and the endpoint says so rather than half answering.
+
 ## Certificates
 
 `aerie-hub pki show` prints the private CA certificate and one line per enrolled

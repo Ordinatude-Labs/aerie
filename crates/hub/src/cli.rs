@@ -50,6 +50,13 @@ pub enum Command {
         #[command(subcommand)]
         action: KeyAction,
     },
+    /// API key commands for the OpenAI-compatible endpoint.
+    #[command(name = "apikey")]
+    ApiKey {
+        /// The API key action.
+        #[command(subcommand)]
+        action: ApiKeyAction,
+    },
     /// Report what is wrong right now, without changing anything.
     Doctor {
         /// Print the report as JSON, for a script.
@@ -79,6 +86,24 @@ pub enum Command {
         /// The heartbeat interval that the hub asks for, in seconds.
         #[arg(long, default_value_t = 5)]
         heartbeat: u32,
+    },
+    /// Serve the OpenAI-compatible API for the fleet.
+    ///
+    /// The model name in a request is ignored; the configured provider model
+    /// is used.
+    Api {
+        /// The listen address. Defaults to loopback.
+        #[arg(long, default_value = "127.0.0.1:8790")]
+        bind: String,
+        /// The listener certificate chain, in PEM form. Required for a non-loopback bind.
+        #[arg(long, value_name = "PEM", requires_all = ["tls_key", "client_ca"])]
+        tls_cert: Option<PathBuf>,
+        /// The private key for the listener certificate, in PEM form.
+        #[arg(long, value_name = "PEM", requires = "tls_cert")]
+        tls_key: Option<PathBuf>,
+        /// The certificate authority that signs client certificates, in PEM form.
+        #[arg(long = "client-ca", value_name = "PEM", requires = "tls_cert")]
+        client_ca: Option<PathBuf>,
     },
     /// Write an encrypted, signed copy of the database and verify it.
     Backup {
@@ -387,6 +412,24 @@ pub enum KeyAction {
     },
 }
 
+/// API key actions.
+#[derive(Debug, Subcommand)]
+pub enum ApiKeyAction {
+    /// Issue a key for the owner and print the token once.
+    New {
+        /// A label, so a user can tell two keys apart.
+        #[arg(long)]
+        label: String,
+    },
+    /// List the keys. The list never holds a token.
+    List,
+    /// Revoke one key.
+    Revoke {
+        /// The key identifier from `apikey list`.
+        id: String,
+    },
+}
+
 /// Storage actions.
 #[derive(Debug, Subcommand)]
 pub enum StoreAction {
@@ -506,6 +549,7 @@ impl Cli {
                 Ok(())
             }
             Command::Key { action } => run_key(&data_dir, action, &store).await,
+            Command::ApiKey { action } => run_api_key(store.pool(), action).await,
             Command::Cancel { job } => {
                 match crate::admin::call(
                     &data_dir,
@@ -584,6 +628,28 @@ impl Cli {
                     client_ca,
                 )
                 .await
+            }
+            Command::Api {
+                bind,
+                tls_cert,
+                tls_key,
+                client_ca,
+            } => {
+                let tls = match (tls_cert, tls_key, client_ca) {
+                    (None, None, None) => None,
+                    (Some(cert), Some(key), Some(client_ca)) => Some(crate::tls::Config {
+                        cert,
+                        key,
+                        client_ca,
+                    }),
+                    _ => {
+                        return Err(AerieError::Config(
+                            "give --tls-cert, --tls-key, and --client-ca together, or none"
+                                .to_owned(),
+                        ));
+                    }
+                };
+                crate::api::serve(&store, &bind, provider_config()?, tls).await
             }
             Command::Audit {
                 action: AuditAction::Verify,
@@ -1751,6 +1817,36 @@ async fn run_machine(pool: &sqlx::SqlitePool, action: MachineAction) -> Result<(
             // The new secret prints once, for the agent to write to its file.
             println!("{secret}");
             tracing::info!(machine_id = %id, "machine secret rotated; it prints once");
+            Ok(())
+        }
+    }
+}
+
+/// Runs an API key action.
+async fn run_api_key(pool: &sqlx::SqlitePool, action: ApiKeyAction) -> Result<()> {
+    match action {
+        ApiKeyAction::New { label } => {
+            let owner = current_owner(pool).await?;
+            let issued =
+                aerie_store::api_keys::issue(pool, &owner.user_id.to_string(), &label).await?;
+            eprintln!("This token prints once. The hub keeps no copy of it.");
+            println!("{}", issued.token);
+            tracing::info!(key_id = %issued.id, hint = %issued.hint, "API key issued");
+            Ok(())
+        }
+        ApiKeyAction::List => {
+            for (id, label, hint, revoked_at) in aerie_store::api_keys::list(pool).await? {
+                let state = match revoked_at {
+                    Some(_) => "revoked",
+                    None => "active",
+                };
+                println!("{id}\t{label}\t{hint}\t{state}");
+            }
+            Ok(())
+        }
+        ApiKeyAction::Revoke { id } => {
+            aerie_store::api_keys::revoke(pool, &id).await?;
+            tracing::info!(key_id = %id, "API key revoked");
             Ok(())
         }
     }

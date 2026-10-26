@@ -135,7 +135,20 @@ The running record of what the build proved is plan
 | An admin channel, so the command line does not open the store | done | `crates/hub/src/admin.rs`, `admin.sock` at `0600` |
 | Two fake agents against one listener, with a restart | done | `transport::integration::two_machines_run_their_own_jobs_and_the_queue_survives_a_restart` |
 
-### Phase 3 status
+### Phase 5 status
+
+Status: started. Last update 2026-10-26.
+
+| Work package | State | Evidence |
+|---|---|---|
+| API keys hashed at rest | done | migration 0012, `crates/store/src/api_keys.rs`, `apikey new`, `list`, `revoke`; the token prints once and only the hash is stored |
+| `POST /v1/chat/completions` | done | `crates/openai-api` types and `crates/hub/src/api.rs`; bearer auth, `401` in the OpenAI error shape, `405`, `413`, and `400` for `stream: true` |
+| `GET /healthz` without a key | done | The only unauthenticated route |
+| Loopback by default, TLS to leave it | done | A remote bind reuses the hub mutual TLS config |
+| Streaming and tool calls | pending | |
+| The full OpenAI surface (models, embeddings) | pending | |
+
+## Phase 3 status
 
 Status: started. Last update 2026-10-26.
 

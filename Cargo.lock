@@ -59,6 +59,7 @@ dependencies = [
  "aerie-core",
  "aerie-installer",
  "aerie-llm",
+ "aerie-openai-api",
  "aerie-policy",
  "aerie-protocol",
  "aerie-store",

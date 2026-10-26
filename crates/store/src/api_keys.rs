@@ -1,0 +1,329 @@
+//! API keys for the OpenAI-compatible endpoint.
+//!
+//! A key is 32 random bytes, so a single SHA-256 is enough and Argon2id would
+//! only slow down the hub on every request. This follows the same rule as
+//! [`crate::enrolment`]: the plaintext leaves the hub exactly once, and the
+//! row keeps a hash.
+//!
+//! A key is not a one-time token. It stays valid until a user revokes it, and
+//! each successful check records `last_used_at`.
+
+use aerie_core::hash::{hex_encode, sha256};
+use aerie_core::{AerieError, Result, now_unix};
+use rand::RngCore;
+use sqlx::{Row, SqlitePool};
+
+/// The number of random bytes in a key.
+pub const KEY_BYTES: usize = 32;
+
+/// The prefix on every key, so a leaked key is recognisable.
+pub const KEY_PREFIX: &str = "aerie-";
+
+/// The number of characters of the token that the hint shows.
+const HINT_CHARS: usize = 12;
+
+/// A key that the hub issues once and stores only as a hash.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Issued {
+    /// The row identifier.
+    pub id: String,
+    /// The plaintext token. The hub shows it once and keeps no copy.
+    pub token: String,
+    /// A short prefix of the token for the UI, so a user can tell two keys apart.
+    pub hint: String,
+}
+
+/// Returns a fresh random value as unpadded base64url.
+///
+/// The workspace has no base64 crate and this module needs one encoding only,
+/// so the encoder lives here. The alphabet is the URL-safe one from RFC 4648:
+/// `-` and `_` replace `+` and `/`, and there is no `=` padding.
+#[must_use]
+pub fn random_token() -> String {
+    let mut bytes = [0u8; KEY_BYTES];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    format!("{KEY_PREFIX}{}", base64url_encode(&bytes))
+}
+
+/// Returns the unpadded base64url form of `bytes`.
+fn base64url_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let mut group = 0u32;
+        for (index, byte) in chunk.iter().enumerate() {
+            group |= u32::from(*byte) << (16 - 8 * index);
+        }
+        out.push(char::from(ALPHABET[((group >> 18) & 0x3f) as usize]));
+        out.push(char::from(ALPHABET[((group >> 12) & 0x3f) as usize]));
+        if chunk.len() > 1 {
+            out.push(char::from(ALPHABET[((group >> 6) & 0x3f) as usize]));
+        }
+        if chunk.len() > 2 {
+            out.push(char::from(ALPHABET[(group & 0x3f) as usize]));
+        }
+    }
+    out
+}
+
+/// Returns the stored hash of a token.
+#[must_use]
+pub fn hash_token(token: &str) -> String {
+    hex_encode(&sha256(token.as_bytes()))
+}
+
+/// Issues one API key for a user.
+///
+/// The token is returned to the caller and never stored. Only its hash and a
+/// short hint reach the database.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the label is empty, and
+/// [`AerieError::Storage`] when the insert fails.
+pub async fn issue(pool: &SqlitePool, user_id: &str, label: &str) -> Result<Issued> {
+    let label = label.trim();
+    if label.is_empty() {
+        return Err(AerieError::Invalid("an API key needs a label".to_owned()));
+    }
+    let token = random_token();
+    let id = uuid::Uuid::new_v4().to_string();
+    let hint = token.chars().take(HINT_CHARS).collect::<String>();
+    sqlx::query(
+        "INSERT INTO api_keys (id, user_id, label, hint, secret_hash, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(user_id)
+    .bind(label)
+    .bind(&hint)
+    .bind(hash_token(&token))
+    .bind(now_unix())
+    .execute(pool)
+    .await?;
+    Ok(Issued { id, token, hint })
+}
+
+/// Returns the user identifier when the token matches a live key.
+///
+/// A wrong, unknown, or revoked token returns `Ok(None)`, never an error, so a
+/// caller cannot tell the cases apart. A match records `last_used_at`.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query or the update fails.
+pub async fn verify(pool: &SqlitePool, token: &str) -> Result<Option<String>> {
+    let computed = hash_token(token);
+    let row = sqlx::query(
+        "SELECT id, user_id, secret_hash FROM api_keys \
+         WHERE secret_hash = ? AND revoked_at IS NULL",
+    )
+    .bind(&computed)
+    .fetch_optional(pool)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let id: String = row.try_get("id")?;
+    let user_id: String = row.try_get("user_id")?;
+    let stored: String = row.try_get("secret_hash")?;
+    if !constant_time_eq(stored.as_bytes(), computed.as_bytes()) {
+        return Ok(None);
+    }
+    sqlx::query("UPDATE api_keys SET last_used_at = ? WHERE id = ?")
+        .bind(now_unix())
+        .bind(&id)
+        .execute(pool)
+        .await?;
+    Ok(Some(user_id))
+}
+
+/// Revokes one key.
+///
+/// A key that is already revoked keeps its first revocation time, so this call
+/// is safe to repeat.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] for an unknown key, and
+/// [`AerieError::Storage`] when the update fails.
+pub async fn revoke(pool: &SqlitePool, id: &str) -> Result<()> {
+    let result =
+        sqlx::query("UPDATE api_keys SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?")
+            .bind(now_unix())
+            .bind(id)
+            .execute(pool)
+            .await?;
+    if result.rows_affected() != 1 {
+        return Err(AerieError::NotFound(format!("API key {id}")));
+    }
+    Ok(())
+}
+
+/// Lists every key as its identifier, label, hint, and revocation time.
+///
+/// The order is oldest first, so the list is stable between calls.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn list(pool: &SqlitePool) -> Result<Vec<(String, String, String, Option<i64>)>> {
+    let rows = sqlx::query(
+        "SELECT id, label, hint, revoked_at FROM api_keys ORDER BY created_at ASC, id ASC",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut keys = Vec::with_capacity(rows.len());
+    for row in rows {
+        keys.push((
+            row.try_get("id")?,
+            row.try_get("label")?,
+            row.try_get("hint")?,
+            row.try_get("revoked_at")?,
+        ));
+    }
+    Ok(keys)
+}
+
+/// Compares two byte slices without an early exit on the first difference.
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut difference = 0u8;
+    for (a, b) in left.iter().zip(right.iter()) {
+        difference |= a ^ b;
+    }
+    difference == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn store_with_owner() -> (crate::Store, String) {
+        let store = crate::Store::open_memory().await.unwrap();
+        let owner = crate::bootstrap_owner(store.pool(), "owner", "correct horse battery", "Main")
+            .await
+            .unwrap();
+        (store, owner.user_id.to_string())
+    }
+
+    #[test]
+    fn a_base64url_encoder_has_no_padding() {
+        // The vectors are from RFC 4648 section 10, in the URL-safe alphabet.
+        assert_eq!(base64url_encode(b""), "");
+        assert_eq!(base64url_encode(b"f"), "Zg");
+        assert_eq!(base64url_encode(b"fo"), "Zm8");
+        assert_eq!(base64url_encode(b"foo"), "Zm9v");
+        assert_eq!(base64url_encode(b"foob"), "Zm9vYg");
+        assert_eq!(base64url_encode(b"fooba"), "Zm9vYmE");
+        assert_eq!(base64url_encode(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64url_encode(&[0xfb, 0xff]), "-_8");
+    }
+
+    #[test]
+    fn a_token_has_the_prefix_and_the_full_length() {
+        let token = random_token();
+        // 32 bytes need 43 characters without padding, plus the prefix.
+        assert!(token.starts_with(KEY_PREFIX));
+        assert_eq!(token.len(), KEY_PREFIX.len() + 43);
+        assert_ne!(token, random_token());
+    }
+
+    #[tokio::test]
+    async fn an_issued_key_verifies_and_records_the_use() {
+        let (store, user_id) = store_with_owner().await;
+        let issued = issue(store.pool(), &user_id, "CI").await.unwrap();
+        assert!(issued.token.starts_with(KEY_PREFIX));
+        assert_eq!(
+            issued.hint,
+            issued.token.chars().take(12).collect::<String>()
+        );
+
+        assert_eq!(
+            verify(store.pool(), &issued.token).await.unwrap(),
+            Some(user_id.clone())
+        );
+        let used: Option<i64> =
+            sqlx::query_scalar("SELECT last_used_at FROM api_keys WHERE id = ?")
+                .bind(&issued.id)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert!(used.is_some());
+
+        assert_eq!(
+            verify(store.pool(), &issued.token).await.unwrap(),
+            Some(user_id)
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_revoked_key_does_not_verify() {
+        let (store, user_id) = store_with_owner().await;
+        let issued = issue(store.pool(), &user_id, "CI").await.unwrap();
+        revoke(store.pool(), &issued.id).await.unwrap();
+        assert_eq!(verify(store.pool(), &issued.token).await.unwrap(), None);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_wrong_key_is_none_and_not_an_error() {
+        let (store, user_id) = store_with_owner().await;
+        let _issued = issue(store.pool(), &user_id, "CI").await.unwrap();
+        assert_eq!(verify(store.pool(), &random_token()).await.unwrap(), None);
+        assert_eq!(verify(store.pool(), "aerie-unknown").await.unwrap(), None);
+        assert_eq!(verify(store.pool(), "").await.unwrap(), None);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_stored_value_is_a_hash_not_the_token() {
+        let (store, user_id) = store_with_owner().await;
+        let issued = issue(store.pool(), &user_id, "CI").await.unwrap();
+        let stored: String = sqlx::query_scalar("SELECT secret_hash FROM api_keys WHERE id = ?")
+            .bind(&issued.id)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_ne!(stored, issued.token);
+        assert_eq!(stored, hash_token(&issued.token));
+        assert_eq!(stored.len(), 64);
+        assert!(stored.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_empty_label_is_refused() {
+        let (store, user_id) = store_with_owner().await;
+        assert!(issue(store.pool(), &user_id, "  ").await.is_err());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_list_shows_the_key_and_its_revocation() {
+        let (store, user_id) = store_with_owner().await;
+        let issued = issue(store.pool(), &user_id, "CI").await.unwrap();
+        let keys = list(store.pool()).await.unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].0, issued.id);
+        assert_eq!(keys[0].1, "CI");
+        assert_eq!(keys[0].2, issued.hint);
+        assert_eq!(keys[0].3, None);
+
+        revoke(store.pool(), &issued.id).await.unwrap();
+        revoke(store.pool(), &issued.id).await.unwrap();
+        let keys = list(store.pool()).await.unwrap();
+        assert!(keys[0].3.is_some());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn revoking_an_unknown_key_is_not_found() {
+        let (store, _user_id) = store_with_owner().await;
+        assert!(revoke(store.pool(), "missing").await.is_err());
+        store.close().await;
+    }
+}
