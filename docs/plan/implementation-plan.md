@@ -108,7 +108,16 @@ The plan keeps a small seam for that future: objects carry a `workspace_id`, but
 - `tailscale status --json` reports `BackendState`, `DNSName`, `MagicDNSSuffix`, and `CertDomains`.
 - Rust 1.96 and Cargo 1.96 are installed. The `x86_64-unknown-freebsd` target is installed.
 - `cargo-audit` is installed. ClamAV, YARA, Syft, Grype, OSV-Scanner, cosign, minisign, and `cargo-deny` are not installed on this host. Phase 2 installs or documents them through verified package sources.
-- Node 22, npm 12, and pnpm 11 are installed. Tauri CLI is not installed.
+- Node 24.22.1 (LTS, installed through nvm and set as the default alias), npm 11.19.1, and pnpm 12.15.0 are installed. The UI toolchain was upgraded to match: Vite 8, Vitest 5, ESLint 10, Vuetify 4, and TypeScript 6. TypeScript 7 is available but `typescript-eslint` refuses it, so lint would not run. Tauri CLI is not installed.
+
+### 4.1 Toolchain baseline
+
+| Tool | Version | Why |
+|---|---|---|
+| Rust | 1.96 on the host, 1.99 in CI and the container | The newer compiler catches lints the older one does not, so the container is the reference. See 7.49. |
+| Node | 24 or later | Pinned in `.nvmrc` and `ui/.nvmrc`. The UI toolchain (Vite 8, Vitest 5, ESLint 10) requires it. |
+| pnpm | 12 | Declared in `ui/package.json` as `packageManager`. |
+| TypeScript | 6.0 | TypeScript 7 is newer, but `typescript-eslint` does not support it yet, so lint would not run. Revisit when the plugin catches up. |
 
 Design input, not verified facts:
 

@@ -33,6 +33,33 @@ Use the imperative mood. Describe the change, not the activity. Add the co-autho
 
 A commit that reports a defect also carries `Defect:` and `Plan: 7.49.2 #<row>`. See the rule above.
 
+## Continuous integration
+
+The hosted workflows run **on demand only**. `scripts/check.sh` is the
+authoritative gate: it runs the same steps on this machine, and it is the result
+to trust while the project is in a build phase. A hosted runner per push buys
+nothing when the same commit is pushed several times an hour and the developer
+already has the answer locally.
+
+- `scripts/check.sh` runs format, clippy, the workspace tests, `cargo deny`,
+  `cargo audit`, the keystore tests, the identity check, the findings check, and
+  the UI lint, test, and build.
+- `scripts/check.sh --full` also runs the TPM backend in its container. It takes
+  minutes, so run it when a change touches the TPM path.
+- `.github/workflows/ci.yml`, `keystore.yml`, and `tpm.yml` stay in the
+  repository, correct and working, and can be dispatched by hand from the
+  Actions page.
+
+The triggers come back at the release phase, when a pull request needs a gate
+that does not depend on the author's machine.
+
+## Node
+
+The UI needs Node 24 or later. `ui/.nvmrc` and the root `.nvmrc` pin it, and
+`ui/package.json` declares `engines.node` and the pnpm version. `scripts/check.sh`
+activates nvm, then refuses to continue on an older runtime, so a local result
+cannot differ from the pinned one.
+
 ## Checks
 
 The exact commands land with Phase 0. The intended set is: `cargo fmt --check`, `cargo clippy --all-targets --all-features`, `cargo test`, `cargo deny check`, `cargo audit`, `pnpm lint`, `pnpm test`.

@@ -39,14 +39,14 @@ export interface PasskeyEnrolOptions {
   readonly rpId: string
   readonly rpName?: string
   readonly challenge: PasskeyChallenge
-  readonly prfSalt: Uint8Array
+  readonly prfSalt: Uint8Array<ArrayBuffer>
 }
 
 /** The input that the unlock ceremony needs. */
 export interface PasskeyUnlockOptions {
   readonly credentialIdHex: string
   readonly challenge: PasskeyChallenge
-  readonly prfSalt: Uint8Array
+  readonly prfSalt: Uint8Array<ArrayBuffer>
 }
 
 /** The machine-readable error codes. */

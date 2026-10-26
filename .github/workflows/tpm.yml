@@ -6,26 +6,16 @@ name: TPM backend
 # This job runs only when a file that affects the TPM path changes, because a
 # container build costs several minutes.
 
+# Runs on demand only.
+#
+# The authoritative checks are local: `scripts/check.sh` runs the same steps on
+# this machine. The repository is in a build phase where the same commit is
+# often pushed several times an hour, and a hosted runner per push costs minutes
+# for a result a developer already has. The triggers come back at the release
+# phase, when a pull request needs a gate that does not depend on the author's
+# machine. See CONTRIBUTING.md.
+
 on:
-  pull_request:
-    paths:
-      - "crates/store/src/tpm.rs"
-      - "crates/store/src/master_key.rs"
-      - "crates/store/Cargo.toml"
-      - "devcontainer/tpm/**"
-      - "scripts/tpm-dev.sh"
-      - "devcontainer/tpm/pcr-check.sh"
-      - ".github/workflows/tpm.yml"
-  push:
-    branches: [main]
-    paths:
-      - "crates/store/src/tpm.rs"
-      - "crates/store/src/master_key.rs"
-      - "crates/store/Cargo.toml"
-      - "devcontainer/tpm/**"
-      - "scripts/tpm-dev.sh"
-      - "devcontainer/tpm/pcr-check.sh"
-      - ".github/workflows/tpm.yml"
   workflow_dispatch:
 
 permissions:

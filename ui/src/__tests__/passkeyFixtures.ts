@@ -1,5 +1,5 @@
 import { PasskeyFailure } from '../passkey/types'
-import { fromHex } from '../passkey/encoding'
+import { fromHex, toBase64Url } from '../passkey/encoding'
 
 /** A real P-256 COSE key, in canonical label order. */
 export const P256_COSE_HEX
@@ -127,8 +127,29 @@ export class TestPublicKeyCredential implements PublicKeyCredential {
     return this.extensions
   }
 
-  toJSON(): string {
-    return JSON.stringify({ id: this.id, type: this.type })
+  /**
+   * Returns the JSON form that the DOM interface requires.
+   *
+   * The tests never serialize a credential, so the body is a shape that
+   * satisfies the type rather than a value that anything reads.
+   *
+   * @returns The registration response JSON.
+   */
+  toJSON(): RegistrationResponseJSON {
+    return {
+      id: this.id,
+      rawId: toBase64Url(new Uint8Array(this.rawId)),
+      type: 'public-key',
+      clientExtensionResults: {},
+      response: {
+        clientDataJSON: '',
+        attestationObject: '',
+        transports: [],
+        publicKeyAlgorithm: -7,
+        publicKey: '',
+        authenticatorData: '',
+      },
+    }
   }
 }
 

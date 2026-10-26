@@ -25,7 +25,7 @@ const PRF_OUTPUT_BYTES = 32
  *
  * @returns 32 random bytes.
  */
-export function prfSalt(): Uint8Array {
+export function prfSalt(): Uint8Array<ArrayBuffer> {
   return randomBytes(PRF_OUTPUT_BYTES)
 }
 

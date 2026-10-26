@@ -93,8 +93,13 @@ Status: draft. Last update 2026-10-25.
 
 ## Phase 1 status
 
-Status: partial. Last update 2026-10-25. The running record of what the build
-proved is plan
+Status: partial. Last update 2026-10-25.
+
+The hosted CI workflows run on demand only. `scripts/check.sh` is the
+authoritative gate on this machine until the release phase; see
+[CONTRIBUTING.md](../../CONTRIBUTING.md#continuous-integration).
+
+The running record of what the build proved is plan
 [7.49](../plan/implementation-plan.md#749-findings-from-the-phase-1-build).
 
 | Work package | State | Evidence |

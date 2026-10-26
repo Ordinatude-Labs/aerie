@@ -1,12 +1,40 @@
 #!/usr/bin/env bash
-# Runs the same checks as .github/workflows/ci.yml.
-# Usage: scripts/check.sh [--fix]
+# The authoritative check. It runs the same steps as the workflows in
+# .github/workflows, on this machine, which is where the work happens.
+#
+# Usage: scripts/check.sh [--fix] [--full]
+#   --fix   format instead of checking the format
+#   --full  also run the TPM backend in its container, which takes minutes
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 fix=0
-if [[ "${1:-}" == "--fix" ]]; then
-  fix=1
+full=0
+for argument in "$@"; do
+  case "$argument" in
+    --fix) fix=1 ;;
+    --full) full=1 ;;
+    *) echo "unknown argument: $argument" >&2; exit 2 ;;
+  esac
+done
+
+echo "== node =="
+# The UI needs Node 24. Use nvm when it is there, then refuse to continue on an
+# older runtime rather than producing a result that CI would not reproduce.
+if [[ -s "${NVM_DIR:-$HOME/.nvm}/nvm.sh" ]]; then
+  NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
+  # shellcheck disable=SC1090
+  . "$NVM_DIR/nvm.sh"
+  nvm use --silent >/dev/null 2>&1 || true
+fi
+if command -v node >/dev/null 2>&1; then
+  node_major="$(node -p 'process.versions.node.split(".")[0]')"
+  if (( node_major < 24 )); then
+    echo "check: Node $(node --version) is too old; this project needs 24 or later" >&2
+    echo "  run: nvm use 24" >&2
+    exit 1
+  fi
+  echo "node $(node --version), pnpm $(pnpm --version 2>/dev/null || echo 'not installed')"
 fi
 
 echo "== format =="
@@ -59,6 +87,14 @@ fi
 
 echo "== identity =="
 ./scripts/check-identity.sh
+
+if [[ $full -eq 1 ]]; then
+  echo "== tpm =="
+  # The TPM backend needs the TSS 2.0 libraries and a TPM, so it runs in the
+  # container. This is the slow part; leave it out unless the TPM path changed.
+  scripts/tpm-dev.sh cargo test -p aerie-store --features tpm --quiet
+  scripts/tpm-dev.sh pcr-check
+fi
 
 echo "== findings =="
 # A defect must have a row in plan 7.49.2. The range is the commits on this branch

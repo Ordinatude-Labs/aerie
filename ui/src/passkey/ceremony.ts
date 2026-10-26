@@ -18,7 +18,7 @@ const CHALLENGE_HEX_LENGTH = 64
 export function challengeToBytes(
   challenge: PasskeyChallenge,
   expected: PasskeyPurpose,
-): Uint8Array {
+): Uint8Array<ArrayBuffer> {
   if (challenge.purpose !== expected) {
     throw new PasskeyFailure(
       PASSKEY_ERROR_CODE.CHALLENGE_PURPOSE_MISMATCH,

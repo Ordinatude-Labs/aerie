@@ -31,7 +31,7 @@ export function toHex(bytes: ArrayBuffer | Uint8Array): string {
  * @returns The bytes.
  * @throws {PasskeyFailure} With `odd_hex_length` or `invalid_hex`.
  */
-export function fromHex(hex: string): Uint8Array {
+export function fromHex(hex: string): Uint8Array<ArrayBuffer> {
   if (hex.length % 2 !== 0) {
     throw new PasskeyFailure(
       PASSKEY_ERROR_CODE.ODD_HEX_LENGTH,
@@ -74,7 +74,7 @@ export function toBase64Url(bytes: Uint8Array): string {
  * @returns The random bytes.
  * @throws {PasskeyFailure} With `unsupported_browser` when crypto is absent.
  */
-export function randomBytes(length: number): Uint8Array {
+export function randomBytes(length: number): Uint8Array<ArrayBuffer> {
   const source = globalThis.crypto
   if (source == null) {
     throw new PasskeyFailure(
