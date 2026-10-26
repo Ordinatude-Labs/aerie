@@ -357,6 +357,24 @@ async fn run_remote_job(job: RemoteJob) {
         running,
     } = job;
     let job_id = start.job_id.to_string();
+    // The local kill switch outranks the hub. It is checked here, before the
+    // process starts, and every half second while the job runs, because the
+    // operator who engaged it is not in this process.
+    if crate::switch::engaged(&data_dir) {
+        tracing::warn!(job_id = %job_id, "the local kill switch refused a job");
+        let exit = JobExit {
+            job_id: aerie_core::JobId::parse(&job_id).unwrap_or_else(|_| aerie_core::JobId::new()),
+            exit_code: None,
+            signal: None,
+            duration_ms: 0,
+            truncated: false,
+        };
+        if let Ok(bytes) = Envelope::new(Payload::JobExit(exit)).to_bytes() {
+            let _ = sink.send(String::from_utf8_lossy(&bytes).into_owned());
+        }
+        running.finished(&job_id);
+        return;
+    }
     let timeout = Duration::from_secs(u64::from(start.timeout_secs.max(1)));
     let spill_root = data_dir.join("job-output");
     let capabilities = CapabilitySet::baseline();
@@ -392,6 +410,22 @@ async fn run_remote_job(job: RemoteJob) {
         }
     });
 
+    // A job that is already running must stop when the switch goes in.
+    let watch_dir = data_dir.clone();
+    let watch_id = job_id.clone();
+    let watch_running = running.clone();
+    let watcher = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            if crate::switch::engaged(&watch_dir) {
+                if watch_running.cancel(&watch_id) {
+                    tracing::warn!(job_id = %watch_id, "the local kill switch cancelled a job");
+                }
+                return;
+            }
+        }
+    });
+
     let outcome = runner::run(
         &config,
         &bundle,
@@ -409,6 +443,7 @@ async fn run_remote_job(job: RemoteJob) {
         },
     )
     .await;
+    watcher.abort();
     drop(events_ref);
     drop(events);
     let _ = forward.await;

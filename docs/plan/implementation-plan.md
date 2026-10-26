@@ -1219,6 +1219,11 @@ writes one row, asks every running job to stop, and dispatches no new job until
 row and not a process flag, and the command line refuses to queue a job while it
 is set. The doctor reports a hold as a warning, and the audit log records both
 the hold and the release. See §7.49.18.
+
+The agent has the matching local switch: `aerie-agent panic --reason <text>`
+writes a `0600` file in the data directory, refuses every job while it is there,
+and cancels the jobs that are already running. It needs no hub, no session, and
+no store, so it works when the network does not. `aerie-agent resume` removes it.
 - A remote panic action is `R3` and needs two-person approval when configured.
 - The agent rate-limits actions per user and per machine. Repeated denials trigger a cooldown.
 - The agent monitors its own process tree, listening sockets, and integrity. It reports anomalies to the hub.

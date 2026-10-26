@@ -161,6 +161,21 @@ pub fn doctor(config_path: Option<&Path>) -> Result<Report> {
         }
     }
 
+    match config.data_dir.as_deref().map(crate::switch::state) {
+        Some(Ok(Some(held))) => report.push(Finding::warn(
+            "kill-switch",
+            &format!("the local kill switch is engaged: {}", held.reason),
+            "run `aerie-agent resume` when the machine is safe to use again",
+        )),
+        Some(Ok(None)) => report.push(Finding::pass("kill-switch", "the machine takes jobs")),
+        Some(Err(error)) => report.push(Finding::fail(
+            "kill-switch",
+            error.message(),
+            "the switch file exists and cannot be read; every job will be refused until it is readable or removed",
+        )),
+        None => {}
+    }
+
     let probe = crate::egress::probe();
     match config.egress {
         crate::egress::EgressMode::Off => report.push(Finding::warn(

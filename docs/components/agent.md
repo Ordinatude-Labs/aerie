@@ -24,8 +24,26 @@ Parent: [docs/README.md](../README.md).
 | `aerie-agent run -- <argv>` | Classifies, authorises, runs, and records the job. |
 | `aerie-agent enrol --hub <url> --token-stdin` | Spends a one-time token and writes the identity file. |
 | `aerie-agent connect` | Keeps a session open to the hub and reconnects forever. |
+| `aerie-agent panic --reason <text>` | Engages the local kill switch. No hub and no network. |
+| `aerie-agent resume` | Releases the local kill switch. |
 
 `run` also takes `--timeout` in seconds, default 300.
+
+## The local kill switch
+
+`aerie-agent panic` writes one file in the data directory, mode `0600`. While the
+file is there, the agent refuses every job and cancels the ones it is running,
+whatever the hub asks for. The switch needs no hub, no session, and no store, so
+it still works when the network does and the database do not.
+
+The reason is required and is stored with the time it went in, because the next
+person to look at the machine is often not the one who stopped it. `resume`
+removes the file; the doctor reports an engaged switch as a warning.
+
+A job that the switch refuses is recorded by the hub as `failed` with no exit
+code, and a job that it cancels is recorded as `cancelled`. The first is
+indistinguishable from a crash in the job row, and the agent log carries the
+reason. A distinct status lands with the UI work that has to draw it.
 
 ## The doctor
 

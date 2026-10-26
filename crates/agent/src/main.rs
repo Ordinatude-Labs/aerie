@@ -18,6 +18,7 @@ mod egress;
 #[allow(dead_code)]
 mod fsops;
 mod runner;
+mod switch;
 mod transport;
 
 use std::process::ExitCode;
@@ -45,6 +46,15 @@ struct Cli {
 enum Command {
     /// Check the config, the file modes, and the local policy.
     Check,
+    /// Stop this machine: refuse every job, whatever the hub asks. It needs no
+    /// hub and no network.
+    Panic {
+        /// Why the machine is stopping. It is stored and printed by `status`.
+        #[arg(long)]
+        reason: String,
+    },
+    /// Undo a `panic`, so the machine takes jobs again.
+    Resume,
     /// Report what is wrong right now, without changing anything.
     Doctor {
         /// Print the report as JSON, for a script.
@@ -105,6 +115,8 @@ fn main() -> ExitCode {
     let result = match cli.command {
         Command::Check => doctor::check(cli.config.as_deref()),
         Command::Doctor { json } => agent_doctor(cli.config.as_deref(), json),
+        Command::Panic { reason } => agent_panic(cli.config.as_deref(), &reason),
+        Command::Resume => agent_resume(cli.config.as_deref()),
         Command::Explain { argv } => doctor::explain(cli.config.as_deref(), &argv),
         Command::Run { timeout, argv } => run_job(cli.config.as_deref(), &argv, timeout),
         Command::Enrol {
@@ -122,6 +134,26 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Stops the machine, and cancels what it is running when it can reach a hub.
+fn agent_panic(config_path: Option<&std::path::Path>, reason: &str) -> Result<()> {
+    let config = AgentConfig::load(config_path)?;
+    let data_dir = data_dir(&config)?;
+    switch::engage(&data_dir, reason)?;
+    tracing::warn!(path = %switch::path(&data_dir).display(), "the local kill switch is engaged");
+    Ok(())
+}
+
+fn agent_resume(config_path: Option<&std::path::Path>) -> Result<()> {
+    let config = AgentConfig::load(config_path)?;
+    let data_dir = data_dir(&config)?;
+    if switch::release(&data_dir)? {
+        tracing::warn!("the local kill switch is released");
+    } else {
+        tracing::info!("the local kill switch was not engaged");
+    }
+    Ok(())
 }
 
 /// Prints the doctor report and sets the exit code from it.
