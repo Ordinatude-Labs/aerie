@@ -4033,6 +4033,7 @@ that only lives in a commit message is lost on the next clone.
 | 41 | The eval harness tested a copy of the hub planner. | The hub crate was a binary with no library target, so the harness agent copied `parse`, `gate`, and `Proposal` into `crates/eval/src/planner.rs` with a note to keep the copy in step. A check that runs against a copy proves the copy, not the hub: a later change to the hub gate would leave the harness green. The reply parser and the gate moved to `crates/protocol/src/proposal.rs`, and both the hub and the harness import them, so one definition serves both. | 7.41, 7.49.25 |
 | 42 | A derived signing key had a zero fallback. | `approvals::derive_signing_key` returned `[0u8; 32]` when the HKDF expand step failed, with a comment that the failure cannot happen. The failure cannot happen, and the fallback was a fixed key that anyone who reads the source knows: an impossible branch had a catastrophic answer, and the criteria module copied it. `crates/store/src/kdf.rs` now holds a one-block HKDF-Expand built on the RFC 4231-tested HMAC in the policy crate, so the derivation has no error path at all. A test proves the output is byte-identical to the `hkdf` crate, so keys derived before the change stay valid. | 7.46, 7.49.26 |
 | 43 | The workflow loader picked the initial state by name order. | JSON objects carry no order after parsing, so the loader took the first state name in canonical byte order as the initial state, which made `AwaitingChecks` start before `Implementing` by accident of the alphabet. Renaming a state would have moved where every new instance starts, and nothing in the definition said so. The definition now names `initial`, and the loader refuses a name that no state uses. | 7.39, 7.49.27 |
+| 44 | Entering the unknown-failure lane stopped every machine. | The lane's entry path called `fleet::set_hold`, the global hold, so one bot that reported confusion stopped dispatch on the whole fleet. The plan says the freeze stops the job, unassigns the bot, and leaves unrelated work running, and a global hold breaks the third part. Entry now holds only the machine that the case names, through `fleet::hold_machine`; a case without a machine holds nothing, and a test asserts that the global hold stays clear. | 7.40, 7.49.28 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -6988,3 +6989,23 @@ state, and one proves that a missing or unknown `initial` is a load error rather
 than a default.
 
 See row 43.
+
+#### 7.49.28 One confusion froze the fleet
+
+The lane's `enter` had two jobs: record the case and stop what was running. For
+the second one it called the only hold function it found, which is the global
+one. Every case therefore stopped dispatch on every machine, and a bot that
+reported confusion could stop unrelated work by saying so.
+
+The plan is explicit that the freeze is about the stopped work: stop the job,
+unassign the bot, and "unrelated work continues". A case names one subject, so
+the hold has to name the machine that runs it. `enter` now takes the machine and
+calls `fleet::hold_machine`; a case with no machine holds nothing, because the
+process is either already stopped or runs nowhere.
+
+The test that proved the old behaviour asserted the global hold was set. It now
+registers a machine, enters a case for it, and asserts both that the machine
+holds and that the global hold is clear, so the over-broad version cannot come
+back by accident.
+
+See row 44.

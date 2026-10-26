@@ -184,7 +184,14 @@ Status: started. Last update 2026-10-26.
 | A quarantined bundle cannot be used | done | a quarantine stores a reason and no metric, and `facts` returns `None` for it, so a guard cannot read one number from a bundle that failed a check |
 | `evidence receive`, `show`, `list` | done | `aerie-hub evidence`, audited with the bundle id, the commit, and the status, never a metric value; a quarantine exits 0 because it is a recorded state |
 | Fetch the expected hash from the commit status instead of the prompt | pending | the CI integration; the v1 path takes the hash from the owner |
-| Unknown-failure lane without a silent path | pending | plan §7.40 |
+| Unknown-failure lane: a closed reason set | done | migration 0018, `crates/store/src/unclassified.rs`; a reason outside the eight that the schema lists cannot be stored, and a stored value the code does not know is an integrity error |
+| Lane stages move forward only | done | `frozen`, `snapshotted`, `triaged`, `promoted`; each step refuses the wrong current stage and names it, and a trigger rejects DELETE |
+| A case holds the machine that runs it | done | entry calls `fleet::hold_machine` for the named machine and sets no global hold, so unrelated work continues; a test asserts the global hold stays clear |
+| A new failure type is data | done | `failure_catalog` holds the code, the postmortem, the recovery path, and the detector; `promote` writes it in the same transaction as the stage |
+| `unclassified enter`, `show`, `list`, `snapshot`, `triage`, `promote` | done | `aerie-hub unclassified`, audited with the case id and the stage, never the detail text |
+| Freeze mechanics: egress revoke, SIGSTOP, cgroup freeze, container pause, verified stop | pending | plan §7.40; the kill switch and the fleet hold exist, the stop verification does not |
+| A triage bot whose family is not in the bundle | pending | plan §7.40 |
+| Timer escalation, and dependent tasks waiting | pending | plan §7.40; no case leaves the lane on a timer, and no timer exists yet |
 | Learning loop: retrospective to guardrail | pending | plan §7.41 |
 
 ## Phase 5 status

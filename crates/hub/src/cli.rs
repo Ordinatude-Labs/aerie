@@ -11,7 +11,7 @@ use aerie_store::{
     BundleStatus, Store, append_audit, bootstrap_owner, current_owner, record_policy_bundle,
     record_prompt_bundle, verify_chain,
 };
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
 
 /// The policy bundle that ships with this build.
@@ -246,6 +246,12 @@ pub enum Command {
         /// The evidence action.
         #[command(subcommand)]
         action: EvidenceAction,
+    },
+    /// Unknown-failure lane commands.
+    Unclassified {
+        /// The lane action.
+        #[command(subcommand)]
+        action: UnclassifiedAction,
     },
     /// Machine commands.
     Machine {
@@ -783,6 +789,126 @@ pub enum EvidenceAction {
     },
 }
 
+/// Unknown-failure lane actions.
+#[derive(Debug, Subcommand)]
+pub enum UnclassifiedAction {
+    /// Record a case at the `frozen` stage and hold the machine it names.
+    Enter {
+        /// The project that owns the case.
+        #[arg(long)]
+        project: String,
+        /// What stopped: a task identifier, a workflow identifier, or a note.
+        #[arg(long)]
+        subject: String,
+        /// The machine that runs the stopped work. A case without a machine
+        /// holds nothing, so unrelated machines keep working.
+        #[arg(long)]
+        machine: Option<String>,
+        /// Why the case entered the lane.
+        #[arg(long, value_enum)]
+        reason: UnclassifiedReason,
+        /// A short note of what stopped. It never goes into an audit row.
+        #[arg(long)]
+        detail: String,
+    },
+    /// Show one case.
+    Show {
+        /// The case identifier.
+        #[arg(long)]
+        id: String,
+    },
+    /// List every case, oldest first.
+    List,
+    /// Record the bundle hash and move the case to `snapshotted`.
+    Snapshot {
+        /// The case identifier.
+        #[arg(long)]
+        id: String,
+        /// The hash of the snapshot bundle, in hex.
+        #[arg(long)]
+        bundle_hash: String,
+    },
+    /// Record the triage proposal and move the case to `triaged`.
+    Triage {
+        /// The case identifier.
+        #[arg(long)]
+        id: String,
+        /// The cause that triage proposes.
+        #[arg(long)]
+        cause: String,
+        /// The remedy that triage proposes.
+        #[arg(long)]
+        remedy: String,
+        /// The model family that triage used.
+        #[arg(long)]
+        family: String,
+    },
+    /// Add the failure type to the catalog and move the case to `promoted`.
+    Promote {
+        /// The case identifier.
+        #[arg(long)]
+        id: String,
+        /// The catalog code of the new failure type.
+        #[arg(long)]
+        code: String,
+        /// The short postmortem.
+        #[arg(long)]
+        postmortem: String,
+        /// The recovery path.
+        #[arg(long)]
+        recovery: String,
+        /// The detector that catches the failure next time.
+        #[arg(long)]
+        detector: String,
+    },
+}
+
+/// The closed set of reasons that the lane accepts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum UnclassifiedReason {
+    /// A check found that a stated invariant does not hold.
+    #[value(name = "invariant_violation")]
+    InvariantViolation,
+    /// An event arrived that no state accepts.
+    #[value(name = "unmodeled_event")]
+    UnmodeledEvent,
+    /// A stored value or a message failed its schema.
+    #[value(name = "schema_failure")]
+    SchemaFailure,
+    /// A claim does not match the evidence for it.
+    #[value(name = "claim_evidence_mismatch")]
+    ClaimEvidenceMismatch,
+    /// An anomaly score passed its threshold.
+    #[value(name = "anomaly_score")]
+    AnomalyScore,
+    /// An event that the state expects did not arrive.
+    #[value(name = "missing_event")]
+    MissingEvent,
+    /// The hub and the user interface show different states.
+    #[value(name = "hub_ui_divergence")]
+    HubUiDivergence,
+    /// A bot reported that it is confused.
+    #[value(name = "bot_confusion")]
+    BotConfusion,
+}
+
+impl UnclassifiedReason {
+    /// Returns the store reason for this value.
+    #[must_use]
+    pub fn to_store(self) -> aerie_store::unclassified::Reason {
+        match self {
+            Self::InvariantViolation => aerie_store::unclassified::Reason::InvariantViolation,
+            Self::UnmodeledEvent => aerie_store::unclassified::Reason::UnmodeledEvent,
+            Self::SchemaFailure => aerie_store::unclassified::Reason::SchemaFailure,
+            Self::ClaimEvidenceMismatch => aerie_store::unclassified::Reason::ClaimEvidenceMismatch,
+            Self::AnomalyScore => aerie_store::unclassified::Reason::AnomalyScore,
+            Self::MissingEvent => aerie_store::unclassified::Reason::MissingEvent,
+            Self::HubUiDivergence => aerie_store::unclassified::Reason::HubUiDivergence,
+            Self::BotConfusion => aerie_store::unclassified::Reason::BotConfusion,
+        }
+    }
+}
+
 /// Storage actions.
 #[derive(Debug, Subcommand)]
 pub enum StoreAction {
@@ -938,6 +1064,7 @@ impl Cli {
             Command::Criteria { action } => run_criteria(&data_dir, store.pool(), action).await,
             Command::Workflow { action } => run_workflow(store.pool(), action).await,
             Command::Evidence { action } => run_evidence(store.pool(), action).await,
+            Command::Unclassified { action } => run_unclassified(store.pool(), action).await,
             Command::Machine { action } => run_machine(store.pool(), action).await,
             Command::Pki { action } => run_pki(store.pool(), action).await,
             Command::Fleet { action } => run_fleet(&data_dir, store.pool(), action).await,
@@ -2078,6 +2205,133 @@ async fn run_evidence(pool: &sqlx::SqlitePool, action: EvidenceAction) -> Result
             Ok(())
         }
     }
+}
+
+/// Runs one unknown-failure lane command.
+///
+/// The data goes to standard output and the messages go to standard error.
+/// Each stage change writes one audit row inside the store, so this function
+/// adds no audit row of its own and never prints the detail text.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when a value is empty or the case is in the
+/// wrong stage, [`AerieError::NotFound`] when an identifier names no case, and
+/// [`AerieError::Storage`] when the store fails.
+async fn run_unclassified(pool: &sqlx::SqlitePool, action: UnclassifiedAction) -> Result<()> {
+    match action {
+        UnclassifiedAction::Enter {
+            project,
+            subject,
+            machine,
+            reason,
+            detail,
+        } => {
+            let case = aerie_store::unclassified::enter(
+                pool,
+                &project,
+                &subject,
+                machine.as_deref(),
+                reason.to_store(),
+                &detail,
+            )
+            .await?;
+            print_case(&case);
+            tracing::info!(case_id = %case.id, project = %case.project, "unclassified case entered");
+            Ok(())
+        }
+        UnclassifiedAction::Show { id } => {
+            let case = aerie_store::unclassified::get(pool, &id)
+                .await?
+                .ok_or_else(|| AerieError::NotFound(format!("unclassified case {id}")))?;
+            print_case(&case);
+            Ok(())
+        }
+        UnclassifiedAction::List => {
+            for case in aerie_store::unclassified::list(pool).await? {
+                println!(
+                    "{}\t{}\t{}\t{}\t{}\t{}",
+                    case.id,
+                    case.project,
+                    case.subject,
+                    case.reason.as_str(),
+                    case.stage.as_str(),
+                    case.created_at
+                );
+            }
+            Ok(())
+        }
+        UnclassifiedAction::Snapshot { id, bundle_hash } => {
+            let case = aerie_store::unclassified::snapshot(pool, &id, &bundle_hash).await?;
+            print_case(&case);
+            tracing::info!(case_id = %case.id, stage = case.stage.as_str(), "case snapshotted");
+            Ok(())
+        }
+        UnclassifiedAction::Triage {
+            id,
+            cause,
+            remedy,
+            family,
+        } => {
+            let case =
+                aerie_store::unclassified::triage(pool, &id, &cause, &remedy, &family).await?;
+            print_case(&case);
+            tracing::info!(case_id = %case.id, stage = case.stage.as_str(), "case triaged");
+            Ok(())
+        }
+        UnclassifiedAction::Promote {
+            id,
+            code,
+            postmortem,
+            recovery,
+            detector,
+        } => {
+            let case = aerie_store::unclassified::promote(
+                pool,
+                &id,
+                &code,
+                &postmortem,
+                &recovery,
+                &detector,
+            )
+            .await?;
+            print_case(&case);
+            tracing::info!(
+                case_id = %case.id,
+                stage = case.stage.as_str(),
+                code = %code,
+                "case promoted"
+            );
+            Ok(())
+        }
+    }
+}
+
+/// Prints one case as tab-separated fields.
+fn print_case(case: &aerie_store::unclassified::Case) {
+    println!("id\t{}", case.id);
+    println!("project\t{}", case.project);
+    println!("subject\t{}", case.subject);
+    println!("reason\t{}", case.reason.as_str());
+    println!("stage\t{}", case.stage.as_str());
+    println!(
+        "bundle_hash\t{}",
+        case.bundle_hash.as_deref().unwrap_or("-")
+    );
+    println!(
+        "triage_cause\t{}",
+        case.triage_cause.as_deref().unwrap_or("-")
+    );
+    println!(
+        "triage_remedy\t{}",
+        case.triage_remedy.as_deref().unwrap_or("-")
+    );
+    println!(
+        "triage_family\t{}",
+        case.triage_family.as_deref().unwrap_or("-")
+    );
+    println!("created_at\t{}", case.created_at);
+    println!("updated_at\t{}", case.updated_at);
 }
 
 /// Loads one workflow definition file.
@@ -3887,6 +4141,101 @@ mod tests {
             } => assert_eq!(commit, "0123456789abcdef0123456789abcdef01234567"),
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn the_unclassified_commands_parse() {
+        let cli = Cli::try_parse_from([
+            "aerie-hub",
+            "unclassified",
+            "enter",
+            "--project",
+            "lobby",
+            "--subject",
+            "task-1",
+            "--reason",
+            "unmodeled_event",
+            "--detail",
+            "an event arrived",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Unclassified {
+                action:
+                    UnclassifiedAction::Enter {
+                        project,
+                        subject,
+                        machine,
+                        reason,
+                        detail,
+                    },
+            } => {
+                assert_eq!(project, "lobby");
+                assert_eq!(subject, "task-1");
+                assert_eq!(machine, None);
+                assert_eq!(reason, UnclassifiedReason::UnmodeledEvent);
+                assert_eq!(
+                    reason.to_store(),
+                    aerie_store::unclassified::Reason::UnmodeledEvent
+                );
+                assert_eq!(detail, "an event arrived");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "aerie-hub",
+            "unclassified",
+            "promote",
+            "--id",
+            "case-1",
+            "--code",
+            "F-001",
+            "--postmortem",
+            "a short postmortem",
+            "--recovery",
+            "retry",
+            "--detector",
+            "a check",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Unclassified {
+                action:
+                    UnclassifiedAction::Promote {
+                        id,
+                        code,
+                        postmortem,
+                        recovery,
+                        detector,
+                    },
+            } => {
+                assert_eq!(id, "case-1");
+                assert_eq!(code, "F-001");
+                assert_eq!(postmortem, "a short postmortem");
+                assert_eq!(recovery, "retry");
+                assert_eq!(detector, "a check");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_unknown_unclassified_reason_is_a_usage_error() {
+        let result = Cli::try_parse_from([
+            "aerie-hub",
+            "unclassified",
+            "enter",
+            "--project",
+            "lobby",
+            "--subject",
+            "task-1",
+            "--reason",
+            "vibes",
+            "--detail",
+            "an event arrived",
+        ]);
+        assert!(result.is_err());
     }
 
     #[test]
