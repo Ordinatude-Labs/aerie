@@ -1,0 +1,14 @@
+#!/bin/sh
+# Reloads systemd. The data directory stays, on purpose: it holds the database
+# and the sealed keys, and a purge that removes it destroys the only copy.
+set -e
+
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+fi
+
+if [ "$1" = "purge" ]; then
+    echo "The data directory /var/lib/aerie was kept. Remove it by hand if you mean it."
+fi
+
+exit 0

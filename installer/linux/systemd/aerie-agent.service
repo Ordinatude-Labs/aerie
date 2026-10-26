@@ -1,0 +1,42 @@
+[Unit]
+Description=Aerie agent
+Documentation=https://github.com/Ordinatude-Labs/aerie
+After=network-online.target
+Wants=network-online.target
+# The agent needs an identity before it can connect. Enrol first:
+#   aerie-agent --config /etc/aerie/agent.json enrol --hub wss://hub.tailnet.ts.net/agent --token-stdin
+ConditionPathExists=/etc/aerie/agent.json
+
+[Service]
+Type=simple
+User=aerie
+Group=aerie
+ExecStart=/usr/bin/aerie-agent --config /etc/aerie/agent.json connect
+Restart=on-failure
+RestartSec=5s
+StateDirectory=aerie-agent
+StateDirectoryMode=0700
+UMask=0077
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+# AF_NETLINK is needed for the interface list, `unshare` needs the namespace
+# calls, and a job has no network of its own.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+# A job runs in its own network namespace, which needs user namespaces on a
+# kernel that allows them for unprivileged users. The agent refuses a job when
+# the probe fails, so a host that forbids them runs nothing rather than running
+# without isolation.
+RestrictNamespaces=user net
+
+[Install]
+WantedBy=multi-user.target

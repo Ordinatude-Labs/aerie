@@ -1,0 +1,10 @@
+#!/bin/sh
+# Stops the units before the files go away. It does not touch the data.
+set -e
+
+if [ -d /run/systemd/system ]; then
+    systemctl --no-reload disable --now aerie-agent.service >/dev/null 2>&1 || true
+    systemctl --no-reload disable --now aerie-hub.service >/dev/null 2>&1 || true
+fi
+
+exit 0

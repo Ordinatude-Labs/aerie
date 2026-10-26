@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.ordinatude.aerie.agent</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/aerie-agent</string>
+        <string>--config</string>
+        <string>/usr/local/etc/aerie/agent.json</string>
+        <string>connect</string>
+    </array>
+    <key>UserName</key>
+    <string>_aerie</string>
+    <key>GroupName</key>
+    <string>_aerie</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>Umask</key>
+    <integer>63</integer>
+    <key>StandardOutPath</key>
+    <string>/usr/local/var/aerie-agent/agent.log</string>
+    <key>StandardErrorPath</key>
+    <string>/usr/local/var/aerie-agent/agent.log</string>
+    <key>ProcessType</key>
+    <string>Background</string>
+    <!-- The agent needs an identity before it can connect. Enrol first:
+         sudo -u _aerie aerie-agent --config /usr/local/etc/aerie/agent.json enrol \
+           --hub wss://<hub>.<tailnet>.ts.net/agent --token-stdin -->
+</dict>
+</plist>

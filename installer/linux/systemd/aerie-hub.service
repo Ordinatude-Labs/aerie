@@ -1,0 +1,36 @@
+[Unit]
+Description=Aerie hub
+Documentation=https://github.com/Ordinatude-Labs/aerie
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=aerie
+Group=aerie
+ExecStart=/usr/bin/aerie-hub --data-dir /var/lib/aerie serve --bind 127.0.0.1:8787
+Restart=on-failure
+RestartSec=5s
+StateDirectory=aerie
+StateDirectoryMode=0700
+UMask=0077
+
+# The hub needs no privilege and no writable path outside its state directory.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

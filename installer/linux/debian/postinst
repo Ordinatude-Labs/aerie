@@ -1,0 +1,45 @@
+#!/bin/sh
+# Creates the service user and the state directories, then registers the units.
+set -e
+
+if ! getent group aerie >/dev/null 2>&1; then
+    addgroup --system aerie >/dev/null
+fi
+if ! getent passwd aerie >/dev/null 2>&1; then
+    adduser --system --ingroup aerie --home /var/lib/aerie --no-create-home \
+        --shell /usr/sbin/nologin --gecos "Aerie" aerie >/dev/null
+fi
+
+install -d -m 0700 -o aerie -g aerie /var/lib/aerie
+install -d -m 0700 -o aerie -g aerie /var/lib/aerie-agent
+install -d -m 0750 -o root -g aerie /etc/aerie
+
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    # Enable, do not start. The hub needs `store init` first and the agent needs
+    # enrolment, so starting them here would only produce two failed units.
+    systemctl enable aerie-hub.service >/dev/null 2>&1 || true
+fi
+
+cat <<'TXT'
+Aerie is installed and the units are enabled, not started.
+
+  1. Create the store, the master key, and the recovery key:
+       sudo -u aerie aerie-hub --data-dir /var/lib/aerie store init --password-stdin
+  2. Read the recovery key that step prints and store it offline. It is the only
+     way back if the master key file is lost.
+  3. Start the hub:
+       sudo systemctl start aerie-hub
+  4. Publish it over the tailnet:
+       sudo tailscale serve --bg http://127.0.0.1:8787
+  5. Issue an enrolment token and enrol this or another machine:
+       sudo -u aerie aerie-hub --data-dir /var/lib/aerie machine token
+       sudo -u aerie aerie-agent --config /etc/aerie/agent.json enrol \
+         --hub wss://<hub>.<tailnet>.ts.net/agent --token-stdin
+  6. Start the agent:
+       sudo systemctl start aerie-agent
+
+The data directory /var/lib/aerie is never removed by this package.
+TXT
+
+exit 0

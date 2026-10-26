@@ -1,0 +1,7 @@
+#!/bin/sh
+# Stops the daemons before their files are replaced.
+set -e
+for label in com.ordinatude.aerie.hub com.ordinatude.aerie.agent; do
+    launchctl bootout "system/${label}" >/dev/null 2>&1 || true
+done
+exit 0

@@ -130,8 +130,10 @@ Design input, not verified facts:
 | Target | State | How it is built |
 |---|---|---|
 | Linux x86_64 | works, checked on every commit | `scripts/check.sh` |
+| Linux packages | `.deb`, `.rpm`, and a tar with `install.sh` build and were inspected | `installer/linux/build.sh` in a container |
 | Windows x86_64 | builds, hub installs, agent refuses jobs | `installer/windows/build.sh` in a container |
-| macOS, FreeBSD | not built yet | Phase 10 |
+| macOS | scripts written, never run | `.github/workflows/macos.yml`, dispatched by hand |
+| FreeBSD | not built yet | Phase 10 |
 
 A target is only "works" when a build runs, not when the code is claimed to be
 portable. Finding 30 is what that costs.
@@ -3936,6 +3938,7 @@ that only lives in a commit message is lost on the next clone.
 | 27 | The command line talks to the listener over a Unix socket, not the database. | The first version wrote a job row straight into the shared store. That works on one host and fails the moment the command line is not on the hub, and it needs the store, which is the hub's private state. A socket at `0600` lets the operating system decide who may use it. | 7.3, 7.49.12 |
 | 28 | A refusal carries its code across the channel, and the message without the prefix. | The first version rebuilt `policy_denied` from `error.to_string()`, which already starts with the prefix, so a caller saw the phrase twice. `AerieError::message` exists for this. | 7.3, 7.49.12 |
 | 29 | The host name comes from the kernel, not from `HOSTNAME`. | The agent and the store read the environment variable, which a service does not set, so the fleet view showed `unknown`. An operator cannot tell two machines apart, and the enrolment attempt identifier no longer depends on it. | 7.2, 7.49.13 |
+| 31 | An RPM `%files` list must match what `%install` creates. | The first RPM build failed on three directories that the file list named and the install step never made. A package that fails to build is a package nobody tested, and the failure was two lines from the spec's own `%files`. | 4.2, 7.49.15 |
 | 30 | The agent has a Windows process-tree kill, and the admin helpers are gated to Unix. | The runner called `kill_group`, which existed only under `cfg(unix)`, so the agent did not compile for Windows at all. A Linux-only build and a Linux-only check hid it until the first cross-compile. The Windows path uses `taskkill /T` after a new process group; the admin channel's request handlers are `cfg(unix)` because the socket is. | 7.2, 7.49.14 |
 
 #### 7.49.3 Rules a later phase must not undo
@@ -4196,6 +4199,54 @@ What the installer is not: the Windows agent refuses every job, because egress
 isolation is a Linux namespace; it has no service wrapper; the artefact is
 unsigned. The installer is honest about the first two in the documentation and
 the third in the release gate.
+
+#### 7.49.15 Linux packages
+
+Three artefacts, built in one container from one release build, so the `.deb` and
+the RPM cannot drift:
+
+- `aerie_<version>_amd64.deb`, assembled with `dpkg-deb --root-owner-group`,
+  because the build user is not the `aerie` user the package creates;
+- `aerie-<version>-1.<dist>.x86_64.rpm`, from `rpmbuild` on a Fedora base,
+  because the `%systemd_*` macros live there;
+- `aerie-<version>-linux-x86_64.tar.gz`, with the units, `install.sh`, and
+  `SHA256SUMS`.
+
+Both packages create the `aerie` user, the state directories at `0700`, and
+`/etc/aerie` at `0750 root:aerie`, then register the units and start neither. The
+hub needs `store init` and the agent needs enrolment; a unit that starts and fails
+hides the real first step.
+
+The data directory is never removed, not even by `dpkg --purge`. It holds the
+database and the sealed keys, and a package has no way to know whether a copy
+exists elsewhere.
+
+The systemd units are hardened: `NoNewPrivileges`, `ProtectSystem=strict`,
+`ProtectHome`, `PrivateTmp`, a `RestrictAddressFamilies` list that is as short as
+the work allows, an empty `CapabilityBoundingSet`, and `MemoryDenyWriteExecute`
+on the hub. The agent keeps `RestrictNamespaces=user net`, because a job runs in
+its own network namespace; when a host forbids user namespaces the probe fails
+and the agent refuses every job rather than running without isolation.
+
+Verified: the `.deb` control and file tree, the maintainer scripts, the RPM file
+list and scriptlets, and the archive's checksums and `install.sh --dry-run`, which
+printed every command and changed nothing.
+
+#### 7.49.16 macOS is a package, not a disk image
+
+A `.dmg` carries no install logic: it is a disk image for dragging an application
+into `/Applications`. Aerie on macOS is two daemons, a service user, two launch
+daemons, and a state directory with a fixed mode. That needs a `.pkg`, which runs
+scripts and installs outside the application bundle.
+
+The scripts exist and have never run, because `pkgbuild` is an Apple tool and
+there is no honest way to produce a `.pkg` on Linux. `.github/workflows/macos.yml`
+is the test, and it is dispatched by hand for the same cost reason as the other
+workflows. Until it runs, this section describes intent, not a result, and the
+operations document says so at the top.
+
+The `.dmg` becomes right when the desktop app exists: an `.app` bundle is
+something a person expects to drag.
 
 ## 8. Data model
 

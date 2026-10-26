@@ -1,0 +1,31 @@
+name: macOS package
+
+# Runs on demand only, for the same cost reason as the other workflows: the
+# authoritative checks are local, and this one needs a macOS runner, which no
+# Linux host can replace.
+#
+# A .pkg needs `pkgbuild`, which exists only on macOS. Until this runs, the
+# scripts in installer/macos are unverified.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pkg:
+    name: Build the package
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Build
+        run: ./installer/macos/build-pkg.sh
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: aerie-macos-pkg
+          path: dist/macos/
+          if-no-files-found: error

@@ -1,0 +1,48 @@
+#!/bin/sh
+# Creates the service user, the state directories, and registers the daemons.
+set -e
+
+if ! dscl . -read /Users/_aerie >/dev/null 2>&1; then
+    # A hidden system user with no shell and no home directory it can write to.
+    last_id=$(dscl . -list /Users UniqueID | awk '{print $2}' | sort -n | tail -1)
+    next_id=$((last_id + 1))
+    dscl . -create /Users/_aerie
+    dscl . -create /Users/_aerie UniqueID "$next_id"
+    dscl . -create /Users/_aerie PrimaryGroupID 20
+    dscl . -create /Users/_aerie NFSHomeDirectory /usr/local/var/aerie
+    dscl . -create /Users/_aerie UserShell /usr/bin/false
+    dscl . -create /Users/_aerie RealName "Aerie"
+    dscl . -create /Users/_aerie IsHidden 1
+fi
+
+install -d -m 0700 -o _aerie -g staff /usr/local/var/aerie /usr/local/var/aerie/logs
+install -d -m 0700 -o _aerie -g staff /usr/local/var/aerie-agent
+install -d -m 0750 -o root -g _aerie /usr/local/etc/aerie
+
+for label in com.ordinatude.aerie.hub com.ordinatude.aerie.agent; do
+    plist="/Library/LaunchDaemons/${label}.plist"
+    chown root:wheel "$plist"
+    chmod 0644 "$plist"
+    # Disabled until the operator has created the store and enrolled the machine,
+    # because a daemon that fails on start hides the real first step.
+    launchctl enable "system/${label}" >/dev/null 2>&1 || true
+done
+
+cat <<'TXT'
+Aerie is installed and the daemons are registered, not started.
+
+  1. sudo -u _aerie /usr/local/bin/aerie-hub --data-dir /usr/local/var/aerie \
+       store init --password-stdin
+  2. Store the recovery key that step prints, offline.
+  3. sudo launchctl bootstrap system /Library/LaunchDaemons/com.ordinatude.aerie.hub.plist
+  4. tailscale serve --bg http://127.0.0.1:8787
+  5. Issue an enrolment token, then enrol:
+       sudo -u _aerie /usr/local/bin/aerie-hub --data-dir /usr/local/var/aerie machine token
+       sudo -u _aerie /usr/local/bin/aerie-agent \
+         --config /usr/local/etc/aerie/agent.json enrol \
+         --hub wss://<hub>.<tailnet>.ts.net/agent --token-stdin
+  6. sudo launchctl bootstrap system /Library/LaunchDaemons/com.ordinatude.aerie.agent.plist
+
+The data directory /usr/local/var/aerie is never removed by this package.
+TXT
+exit 0

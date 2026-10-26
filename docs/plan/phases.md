@@ -147,6 +147,8 @@ Status: partial. Last update 2026-10-25.
 | Tailscale detection, MagicDNS, certificate, Funnel refusal | done | `crates/installer/src/tailscale.rs` |
 | `tailscale serve` and the HTTPS check | partial | The command is planned; applying it is pending |
 | Windows installer built in a container | done | `installer/windows/`, `docs/operations/windows-installer.md` |
+| Linux packages: `.deb`, `.rpm`, shell installer | done (unsigned) | `installer/linux/`, `docs/operations/linux-packages.md` |
+| macOS `.pkg` | unverified | Scripts written; needs the `macOS package` workflow to run |
 | Direct LAN mode with mutual TLS | pending | |
 | Run the verification pipeline for Tailscale and Aerie artefacts | pending | |
 | Hardened mode | pending | |
