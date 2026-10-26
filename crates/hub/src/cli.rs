@@ -138,6 +138,19 @@ pub enum MachineAction {
         /// The machine identifier.
         id: String,
     },
+    /// Quarantine a machine: it takes no new job until it is released.
+    Quarantine {
+        /// The machine identifier.
+        id: String,
+        /// Why the machine is quarantined.
+        #[arg(long)]
+        reason: String,
+    },
+    /// Release a quarantined machine, so it takes jobs again.
+    Unquarantine {
+        /// The machine identifier.
+        id: String,
+    },
     /// Revoke machines that enrolled and never connected.
     Prune {
         /// The minimum age in seconds. The default is one day.
@@ -768,6 +781,46 @@ async fn run_machine(pool: &sqlx::SqlitePool, action: MachineAction) -> Result<(
                     machine.id, machine.status, machine.hostname, machine.os, machine.arch
                 );
             }
+            Ok(())
+        }
+        MachineAction::Quarantine { id, reason } => {
+            let machine_id = aerie_core::MachineId::parse(&id)?;
+            if reason.trim().is_empty() {
+                return Err(AerieError::Invalid(
+                    "a quarantine needs a reason".to_owned(),
+                ));
+            }
+            let previous =
+                aerie_store::jobs::set_machine_status(pool, &machine_id.to_string(), "quarantined")
+                    .await?;
+            append_audit(
+                pool,
+                Some(&actor),
+                None,
+                "machine.quarantined",
+                &json!({"machine_id": machine_id.to_string(), "reason": reason, "previous": previous}),
+            )
+            .await?;
+            tracing::warn!(machine_id = %machine_id, previous = %previous, "machine quarantined");
+            Ok(())
+        }
+        MachineAction::Unquarantine { id } => {
+            let machine_id = aerie_core::MachineId::parse(&id)?;
+            let previous =
+                aerie_store::jobs::set_machine_status(pool, &machine_id.to_string(), "active")
+                    .await?;
+            if previous != "quarantined" {
+                tracing::warn!(machine_id = %machine_id, previous = %previous, "the machine was not quarantined; it is active now");
+            }
+            append_audit(
+                pool,
+                Some(&actor),
+                None,
+                "machine.released",
+                &json!({"machine_id": machine_id.to_string(), "previous": previous}),
+            )
+            .await?;
+            tracing::info!(machine_id = %machine_id, "machine released");
             Ok(())
         }
         MachineAction::Revoke { id } => {

@@ -97,6 +97,17 @@ a caller learns at once instead of watching a job sit in the queue.
 running. The doctor reports a hold as a warning, because a hold is a decision and
 not a fault.
 
+## Quarantine
+
+`aerie-hub machine quarantine <id> --reason <text>` moves a machine out of
+service. The listener keeps the session open, so a cancel and a heartbeat still
+travel, and it dispatches no new job. `aerie-hub run` refuses with
+`policy_denied` before it queues, so a caller learns at once. `machine
+unquarantine <id>` puts it back at `active`. Both actions reach the audit log.
+
+Quarantine is the response to a machine whose integrity hash does not match, and
+to any machine that an operator does not want to use until it is understood.
+
 ## The job queue
 
 `aerie-hub run` writes a `queued` row and polls it. The listener asks the store

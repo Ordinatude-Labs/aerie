@@ -349,8 +349,14 @@ async fn queue(
     }
     let machine_id = MachineId::parse(machine)?;
     let known = aerie_store::jobs::list_machines(context.store.pool()).await?;
-    if !known.iter().any(|row| row.id == machine_id.to_string()) {
+    let Some(row) = known.iter().find(|row| row.id == machine_id.to_string()) else {
         return Err(AerieError::NotFound(format!("machine {machine}")));
+    };
+    if row.status != "active" {
+        return Err(AerieError::PolicyDenied(format!(
+            "machine {machine} is {}; it takes no job until it is active",
+            row.status
+        )));
     }
     let bundle = aerie_policy::PolicyBundle::from_json(crate::cli::DEFAULT_POLICY_BUNDLE)?;
     let capabilities = aerie_policy::CapabilitySet::baseline();

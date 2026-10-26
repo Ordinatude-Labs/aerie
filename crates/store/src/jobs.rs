@@ -336,6 +336,47 @@ pub async fn list_machines(pool: &SqlitePool) -> Result<Vec<MachineRow>> {
     Ok(machines)
 }
 
+/// Returns the status of a machine.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when the machine is not enrolled.
+pub async fn machine_status(pool: &SqlitePool, machine_id: &str) -> Result<String> {
+    let row = sqlx::query("SELECT status FROM machines WHERE id = ?")
+        .bind(machine_id)
+        .fetch_optional(pool)
+        .await?;
+    match row {
+        Some(row) => Ok(row.try_get("status")?),
+        None => Err(AerieError::NotFound(format!("machine {machine_id}"))),
+    }
+}
+
+/// Sets the status of a machine, and returns the status it had.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when the machine is not enrolled, and
+/// [`AerieError::Invalid`] for a status that the schema does not allow.
+pub async fn set_machine_status(
+    pool: &SqlitePool,
+    machine_id: &str,
+    status: &str,
+) -> Result<String> {
+    if !matches!(status, "pending" | "active" | "quarantined" | "revoked") {
+        return Err(AerieError::Invalid(format!(
+            "`{status}` is not a machine status"
+        )));
+    }
+    let previous = machine_status(pool, machine_id).await?;
+    sqlx::query("UPDATE machines SET status = ? WHERE id = ?")
+        .bind(status)
+        .bind(machine_id)
+        .execute(pool)
+        .await?;
+    Ok(previous)
+}
+
 /// Records the local machine, when it is not known yet.
 ///
 /// The hub enrols a machine and writes the row. The agent calls this before its
@@ -790,6 +831,33 @@ mod tests {
         .await
         .unwrap();
         id
+    }
+
+    #[tokio::test]
+    async fn a_machine_status_can_be_set_and_read() {
+        let (store, _dir, machine) = store_with_machine().await;
+        assert_eq!(
+            machine_status(store.pool(), &machine).await.unwrap(),
+            "active"
+        );
+        let previous = set_machine_status(store.pool(), &machine, "quarantined")
+            .await
+            .unwrap();
+        assert_eq!(previous, "active");
+        assert_eq!(
+            machine_status(store.pool(), &machine).await.unwrap(),
+            "quarantined"
+        );
+        assert!(
+            set_machine_status(store.pool(), &machine, "asleep")
+                .await
+                .is_err()
+        );
+        assert!(
+            machine_status(store.pool(), "no-such-machine")
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

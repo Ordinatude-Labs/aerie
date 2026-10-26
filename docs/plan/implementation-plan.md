@@ -1214,6 +1214,10 @@ Break-glass:
 - The hub records the expected hash. A mismatch moves the machine to `quarantined` and stops new jobs.
 - The agent cannot change its own policy, secret, or approval keys.
 - The hub can revoke a machine. The agent stops all jobs, closes terminals, and disconnects.
+  Quarantine is in the build as the step before revocation:
+  `aerie-hub machine quarantine <id> --reason <text>` stops dispatch to that
+  machine and keeps the session, so a cancel still arrives, and
+  `unquarantine` returns it to service. Both actions reach the audit log.
 - A local kill switch stops all jobs and disables remote execution. It does not need the hub.
 
 Implemented in Phase 2 as the fleet hold. `aerie-hub fleet stop --reason <text>`
