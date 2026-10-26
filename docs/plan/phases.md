@@ -150,7 +150,7 @@ Status: partial. Last update 2026-10-26.
 | Linux packages: `.deb`, `.rpm`, shell installer | done (unsigned) | `installer/linux/`, `docs/operations/linux-packages.md` |
 | macOS `.pkg` | unverified | Scripts written; needs the `macOS package` workflow to run |
 | Direct LAN mode with mutual TLS | pending | |
-| Run the verification pipeline for Tailscale and Aerie artefacts | pending | |
+| Run the verification pipeline for Tailscale and Aerie artefacts | partial | `aerie-install verify` checks an artefact against `SHA256SUMS`; the signing key, the pipeline, and the Tailscale artefact are pending |
 | Hardened mode | pending | |
 | Sandbox rule engine | pending | |
 | Service units | done (Linux) | `installer/linux/systemd/aerie-{hub,agent}.service` |

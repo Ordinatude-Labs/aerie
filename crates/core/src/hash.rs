@@ -19,6 +19,33 @@ pub fn sha256_hex(input: &[u8]) -> String {
     hex_encode(&sha256(input))
 }
 
+/// Returns the lowercase hex form of the SHA-256 digest of a whole file.
+///
+/// The file is read in blocks, so a large installer does not need its size in
+/// memory to be verified.
+///
+/// # Errors
+///
+/// Returns [`crate::AerieError::Storage`] when the file cannot be read.
+pub fn sha256_file_hex(path: &std::path::Path) -> crate::Result<String> {
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| crate::AerieError::Storage(format!("open {}: {e}", path.display())))?;
+    let mut hasher = Sha256::new();
+    let mut block = vec![0u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut block)
+            .map_err(|e| crate::AerieError::Storage(format!("read {}: {e}", path.display())))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&block[..read]);
+    }
+    Ok(hex_encode(&hasher.finalize()))
+}
+
 /// Encodes bytes as lowercase hex.
 #[must_use]
 pub fn hex_encode(bytes: &[u8]) -> String {

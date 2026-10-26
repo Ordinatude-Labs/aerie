@@ -14,6 +14,23 @@ Parent: [docs/README.md](../README.md).
 - [7.9 Guided installer and Tailscale onboarding](../plan/implementation-plan.md#79-guided-installer-and-tailscale-onboarding)
 - [10. Desktop and deployment](../plan/implementation-plan.md#10-desktop-and-deployment)
 
+## Verify a download first
+
+```sh
+curl -fsSLO https://example.invalid/aerie/aerie_0.0.0_amd64.deb
+curl -fsSLO https://example.invalid/aerie/SHA256SUMS
+aerie-install verify aerie_0.0.0_amd64.deb
+```
+
+The command prints the digest on a match and exits 0. On a mismatch it prints
+both digests and exits 1, and it exits 1 when the file is not named in the
+checksum file at all, because a file without an entry cannot be verified.
+
+A hash from the same host as the artefact proves that the download is not
+corrupt, and nothing more. Signature verification with a pinned key lands with
+the release pipeline; until then, treat a checksum from a page you did not
+expect as untrusted.
+
 ## The walkthrough
 
 Typed at a terminal, the installer asks four questions and takes the value in

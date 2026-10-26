@@ -48,6 +48,10 @@ pub enum AerieError {
     #[error("busy: {0}")]
     Busy(String),
 
+    /// A hash or a signature did not match the value that was published.
+    #[error("integrity check failed: {0}")]
+    Integrity(String),
+
     /// An internal invariant was violated.
     #[error("internal error: {0}")]
     Internal(String),
@@ -70,6 +74,7 @@ impl AerieError {
             Self::Invalid(_) => "invalid",
             Self::Cancelled(_) => "cancelled",
             Self::Busy(_) => "busy",
+            Self::Integrity(_) => "integrity",
             Self::Internal(_) => "internal",
         }
     }
@@ -92,6 +97,7 @@ impl AerieError {
             | Self::Invalid(text)
             | Self::Cancelled(text)
             | Self::Busy(text)
+            | Self::Integrity(text)
             | Self::Internal(text) => text,
         }
     }

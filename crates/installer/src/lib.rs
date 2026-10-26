@@ -18,6 +18,7 @@ pub mod plan;
 pub mod preflight;
 pub mod prompt;
 pub mod tailscale;
+pub mod verify;
 
 /// A bind address with its transport facts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

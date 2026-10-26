@@ -864,6 +864,9 @@ Shared rules:
 - Never pass a token or key in `argv`. Read it from a prompt, stdin, or a `0600` file. Zeroize after use.
 - Never pipe a remote script to a shell. Use the OS package manager. If the user chooses the vendor script, show the URL, verify a published checksum, and ask for consent.
 - Verify every downloaded binary with SHA-256 and a release signature (minisign or cosign).
+  The hash half is in the build: `aerie-install verify <file> --sums SHA256SUMS`
+  streams the file, compares the digest, and refuses a file that the checksum
+  file does not name. The signature half is not.
 - Refuse to continue when a security check fails. Offer a clear fix and an explicit override for development only.
 - Run the verification pipeline in §7.11 before installing Tailscale, an Aerie artifact, or any other package. A failed check stops the install.
 - Write a log to the data directory with secrets redacted.

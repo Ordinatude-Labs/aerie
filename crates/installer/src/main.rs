@@ -19,9 +19,21 @@ use aerie_core::AerieError;
 use aerie_installer::apply;
 use aerie_installer::plan::{self, Answers};
 use aerie_installer::preflight;
-use clap::Parser;
+use clap::{Parser, Subcommand};
 
 /// The installer command line.
+#[derive(Debug, Subcommand)]
+enum Action {
+    /// Check a downloaded artefact against a checksum file.
+    Verify {
+        /// The file to check.
+        file: std::path::PathBuf,
+        /// The checksum file, in the `sha256sum` form.
+        #[arg(long, default_value = "SHA256SUMS")]
+        sums: std::path::PathBuf,
+    },
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "aerie-install",
@@ -63,6 +75,9 @@ struct Cli {
     /// The hub binary that the store steps run.
     #[arg(long, default_value = "aerie-hub")]
     hub_binary: std::path::PathBuf,
+    /// A subcommand that changes nothing on the host.
+    #[command(subcommand)]
+    action: Option<Action>,
 }
 
 impl Cli {
@@ -108,6 +123,11 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> aerie_core::Result<()> {
+    if let Some(Action::Verify { file, sums }) = &cli.action {
+        let verified = aerie_installer::verify::verify(file, sums)?;
+        println!("{} matches {}", verified.path.display(), verified.expected);
+        return Ok(());
+    }
     let mut answers = cli.answers();
     let mut prompter = if cli.asks() {
         Some(aerie_installer::prompt::Prompter::open()?)
