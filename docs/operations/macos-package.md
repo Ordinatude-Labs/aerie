@@ -1,6 +1,6 @@
 # macOS package
 
-Status: deferred. There is no Mac to test on. The scripts in `installer/macos/` are written and have never run, so nothing in this build claims they work. The `macOS package` workflow is the first test, and it needs a machine with `pkgbuild` to mean anything.
+Status: deferred to the next version. There is no Mac to test on, so the scripts in `installer/macos/` are written and have never run, and nothing in this version claims they work. The `macOS package` workflow is the first test, and it needs a machine with `pkgbuild` to mean anything. Until then this directory is source that has never been compiled into a package.
 
 Parent: [docs/README.md](../README.md).
 Design source: [Phase 2](../plan/implementation-plan.md#phase-2-guided-installer-tailscale-onboarding-and-hardened-mode).

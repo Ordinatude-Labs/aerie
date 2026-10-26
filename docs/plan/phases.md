@@ -195,7 +195,6 @@ Status: complete, with three items carried into Phase 2 by dependency. Last upda
 | `tailscale serve` and the HTTPS check | done | `installer/src/tailscale.rs` runs `serve` and `serve status`, `installer/src/https.rs` verifies the chain against the public roots and the status line |
 | Windows installer built in a container | done | `installer/windows/`, `docs/operations/windows-installer.md` |
 | Linux packages: `.deb`, `.rpm`, shell installer | done (unsigned) | `installer/linux/`, `docs/operations/linux-packages.md` |
-| macOS `.pkg` | deferred | The owner has no Mac to test on. The scripts in `installer/macos/` are written and have never run. Nothing in this build claims they work. |
 | Direct LAN mode with mutual TLS | done | TLS 1.3 with a required client certificate, a private CA, `pki issue` and `pki renew`, renewal over the authenticated session, and a `--allowed-subnet` check before the handshake |
 | Run the verification pipeline for Tailscale and Aerie artefacts | done | `aerie-install verify` checks the hash and the Ed25519 signature; `.github/workflows/release.yml` and `scripts/release.sh` build, write `SHA256SUMS`, and sign it, with the key kept off the command line |
 | Hardened mode | partial (OS controls) | The installer creates the `aerie` user and group, chowns the data directory to `0750`, writes the agent config owned by it, and runs the store steps as the service user with `sudo -u aerie -H`. The agent refuses the settings that hardened mode forbids and the doctor reports the service user. Landlock and seccomp are still absent. |
@@ -206,6 +205,16 @@ Status: complete, with three items carried into Phase 2 by dependency. Last upda
 | Backup job scaffolding | done | `aerie-hub backup --to <file>` writes a verified copy, encrypts it under a key wrapped by the master key, signs the header, and `restore` checks the signature and the audit chain and records the drill; an off-host target is still the operator's job |
 | CLI test client | done | `aerie-hub run`, `cancel`, and `job_status` over the admin channel; `run` waits for the exit code and reports the status |
 | Integration tests with two fake agents | done | `transport::integration::two_machines_run_their_own_jobs_and_the_queue_survives_a_restart` |
+
+## Deferred to a later version
+
+| Item | Why it is not in this version |
+|---|---|
+| macOS `.pkg` | The owner has no Mac to test on. The scripts in `installer/macos/` are written and have never run, and an installer nobody has executed is not an installer. It moves to the next version, where it can be built and run on a Mac before it is offered. |
+
+Nothing else is deferred. Every other row in Phases 0 to 5 is `done`, or names the
+control it cannot have in this build: Landlock and seccomp need `unsafe` or a
+crate the workspace forbids.
 
 ### Phase 1 gate
 

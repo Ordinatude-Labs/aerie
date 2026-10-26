@@ -104,7 +104,7 @@ This folder is the design source of record. A code change that alters behaviour 
 | [upgrade-and-rollback.md](operations/upgrade-and-rollback.md) | Upgrade and rollback. |
 | [windows-installer.md](operations/windows-installer.md) | The Windows installer: what it does, how to build it in a container, and how to sign it. |
 | [linux-packages.md](operations/linux-packages.md) | The Debian package, the RPM, and the shell installer. |
-| [macos-package.md](operations/macos-package.md) | The macOS `.pkg`, and why it is not a `.dmg` yet. |
+| [macos-package.md](operations/macos-package.md) | The macOS `.pkg`: written, never run, and deferred to the next version. |
 
 ## Decisions
 
