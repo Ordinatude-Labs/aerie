@@ -672,6 +672,32 @@ async fn doctor(data_dir: &std::path::Path, store: &Store, as_json: bool) -> Res
     }
 
     if crate::admin::is_listening(data_dir) {
+        let socket = crate::admin::socket_path(data_dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            match std::fs::metadata(&socket) {
+                Ok(meta) if meta.permissions().mode() & 0o077 == 0 => report.push(Finding::pass(
+                    "admin-channel",
+                    "the listener owns the socket at mode 0600",
+                )),
+                Ok(meta) => report.push(Finding::fail(
+                    "admin-channel",
+                    &format!(
+                        "{} has mode {:o}",
+                        socket.display(),
+                        meta.permissions().mode() & 0o777
+                    ),
+                    "any other user can queue a job on this hub; stop the listener and check the data directory",
+                )),
+                Err(error) => report.push(Finding::fail(
+                    "admin-channel",
+                    &format!("cannot read {}: {error}", socket.display()),
+                    "check the data directory permissions",
+                )),
+            }
+        }
+        #[cfg(not(unix))]
         report.push(Finding::pass(
             "admin-channel",
             "the listener owns the socket",

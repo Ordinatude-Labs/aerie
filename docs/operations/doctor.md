@@ -60,7 +60,7 @@ egress               pass  a job in the namespace cannot reach the network
 | `recovery-key` | The recovery envelope exists. |
 | `audit-chain` | The hash chain verifies from the first row. |
 | `policy-bundle` | The embedded bundle parses, and it prints the version and the hash. |
-| `admin-channel` | The listener owns `admin.sock` at mode `0600`. A missing listener warns. |
+| `admin-channel` | The listener owns `admin.sock` at mode `0600`. A missing listener warns, and a socket that another user can open fails. |
 | `machines` | It prints how many machines are enrolled and how many are revoked. |
 | `tailscale` | The daemon runs, MagicDNS resolves, no Funnel mapping is active, and the HTTPS certificate is enabled. |
 

@@ -73,15 +73,20 @@ carries a code and a message, so the caller rebuilds the same error.
 
 `store status` reports whether the channel is listening.
 
+The socket mode is the whole authentication. A user who can open it can queue a
+job on this hub, so `0600` is not a detail: the doctor fails when the mode is
+wider and warns when no listener owns the socket.
+
 This is a local channel. A command line on another host needs the authenticated
 API, which is Phase 5.
 
 ## The doctor
 
 `aerie-hub doctor [--json]` opens the store read-only and reports every check
-with a fix. It changes nothing. It runs 9 checks: the schema version, the owner
+with a fix. It changes nothing. It runs 10 checks: the schema version, the owner
 account, the master key, the recovery key, the audit hash chain, the policy
-bundle, the admin channel, the enrolled machines, and Tailscale. A missing
+bundle, the admin channel, the backup record, the fleet hold, the enrolled
+machines, and Tailscale. A missing
 database is refused, not created, so a mistyped path cannot make an empty
 store. See [docs/operations/doctor.md](../operations/doctor.md).
 
