@@ -28,6 +28,7 @@ pub mod criteria;
 pub mod criteria_gap;
 pub mod enrolment;
 pub mod evidence;
+pub mod families;
 pub mod fleet;
 pub mod jobs;
 pub mod kdf;

@@ -265,6 +265,12 @@ pub enum Command {
         #[command(subcommand)]
         action: MachineAction,
     },
+    /// Model family commands.
+    Model {
+        /// The model action.
+        #[command(subcommand)]
+        action: ModelAction,
+    },
     /// Certificate authority commands.
     Pki {
         /// The certificate action.
@@ -464,6 +470,39 @@ pub enum MachineCapabilityAction {
         /// The machine identifier.
         id: String,
     },
+}
+
+/// Model actions.
+#[derive(Debug, Subcommand)]
+pub enum ModelAction {
+    /// Model family actions.
+    Family {
+        /// The family action.
+        #[command(subcommand)]
+        action: ModelFamilyAction,
+    },
+}
+
+/// Model family actions.
+#[derive(Debug, Subcommand)]
+pub enum ModelFamilyAction {
+    /// Record the family of one model as an owner override.
+    Set {
+        /// The model name.
+        #[arg(long)]
+        model: String,
+        /// The family name, for example `alpha`.
+        #[arg(long)]
+        family: String,
+    },
+    /// Show the family of one model. A model with no row shows `unknown`.
+    Show {
+        /// The model name.
+        #[arg(long)]
+        model: String,
+    },
+    /// List every model family row.
+    List,
 }
 
 /// Certificate authority actions.
@@ -903,6 +942,12 @@ pub enum UnclassifiedAction {
         /// The model family that triage used.
         #[arg(long)]
         family: String,
+        /// The model that runs the triage.
+        #[arg(long)]
+        model: String,
+        /// The model that produced the bundle under triage.
+        #[arg(long)]
+        worker_model: String,
     },
     /// Add the failure type to the catalog and move the case to `promoted`.
     Promote {
@@ -1243,6 +1288,7 @@ impl Cli {
             Command::Unclassified { action } => run_unclassified(store.pool(), action).await,
             Command::Retrospective { action } => run_retrospective(store.pool(), action).await,
             Command::Machine { action } => run_machine(store.pool(), action).await,
+            Command::Model { action } => run_model(store.pool(), action).await,
             Command::Pki { action } => run_pki(store.pool(), action).await,
             Command::Fleet { action } => run_fleet(&data_dir, store.pool(), action).await,
             Command::File { action } => run_file(&data_dir, action).await,
@@ -2553,7 +2599,17 @@ async fn run_unclassified(pool: &sqlx::SqlitePool, action: UnclassifiedAction) -
             cause,
             remedy,
             family,
+            model,
+            worker_model,
         } => {
+            aerie_store::families::record(
+                pool,
+                &model,
+                Some(&family),
+                aerie_store::families::Source::ProviderMetadata,
+            )
+            .await?;
+            aerie_store::families::independent(pool, &model, &worker_model).await?;
             let case =
                 aerie_store::unclassified::triage(pool, &id, &cause, &remedy, &family).await?;
             print_case(&case);
@@ -3711,6 +3767,74 @@ async fn approval_public_key(pool: &sqlx::SqlitePool) -> Result<String> {
     Ok(row.unwrap_or_else(|| "00".repeat(32)))
 }
 
+/// Runs a model command and writes an audit row for each change.
+///
+/// Data goes to standard output. A message goes to standard error through the
+/// log, and an error returns an exit code of one.
+async fn run_model(pool: &sqlx::SqlitePool, action: ModelAction) -> Result<()> {
+    use aerie_store::families::{Source, list, record};
+    let owner = current_owner(pool).await?;
+    let actor = owner.user_id.to_string();
+    match action {
+        ModelAction::Family { action } => match action {
+            ModelFamilyAction::Set { model, family } => {
+                record(pool, &model, Some(&family), Source::OwnerOverride).await?;
+                let stored = list(pool)
+                    .await?
+                    .into_iter()
+                    .find(|row| row.model == model.trim())
+                    .ok_or_else(|| {
+                        AerieError::Integrity(format!(
+                            "model {} has no family row after the write",
+                            model.trim()
+                        ))
+                    })?;
+                append_audit(
+                    pool,
+                    Some(&actor),
+                    None,
+                    "model.family_recorded",
+                    &json!({
+                        "model": stored.model,
+                        "family": stored.family,
+                        "source": stored.source.as_str(),
+                    }),
+                )
+                .await?;
+                println!(
+                    "{}\t{}\t{}",
+                    stored.model,
+                    stored.family,
+                    stored.source.as_str()
+                );
+                Ok(())
+            }
+            ModelFamilyAction::Show { model } => {
+                match list(pool)
+                    .await?
+                    .into_iter()
+                    .find(|row| row.model == model.trim())
+                {
+                    Some(row) => println!("{}\t{}\t{}", row.model, row.family, row.source.as_str()),
+                    None => println!(
+                        "{}\t{}\t{}",
+                        model.trim(),
+                        aerie_store::families::UNKNOWN,
+                        Source::Unknown.as_str()
+                    ),
+                }
+                Ok(())
+            }
+            ModelFamilyAction::List => {
+                for row in list(pool).await? {
+                    println!("{}\t{}\t{}", row.model, row.family, row.source.as_str());
+                }
+                Ok(())
+            }
+        },
+    }
+}
+
 /// Runs a machine command and writes an audit row for each change.
 async fn run_machine(pool: &sqlx::SqlitePool, action: MachineAction) -> Result<()> {
     use aerie_store::enrolment;
@@ -4382,6 +4506,39 @@ mod tests {
         .unwrap();
         let report = verify_chain(store.pool()).await.unwrap();
         assert!(report.ok);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_model_family_set_is_recorded_and_audited() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("aerie.db")).await.unwrap();
+        bootstrap_owner(store.pool(), "owner", "a long password 1", "Default")
+            .await
+            .unwrap();
+        run_model(
+            store.pool(),
+            ModelAction::Family {
+                action: ModelFamilyAction::Set {
+                    model: "model-one".to_owned(),
+                    family: "alpha".to_owned(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            aerie_store::families::family_of(store.pool(), "model-one")
+                .await
+                .unwrap(),
+            "alpha"
+        );
+        let audited: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_events WHERE action = ?")
+            .bind("model.family_recorded")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(audited, 1);
         store.close().await;
     }
 
