@@ -27,6 +27,7 @@ mod fsops;
 // transfer work. The unit tests exercise the guard until then.
 #[allow(dead_code)]
 mod guard;
+mod hold;
 mod integrity;
 mod landlock_sandbox;
 mod nft;
@@ -70,6 +71,12 @@ enum Command {
     },
     /// Undo a `panic`, so the machine takes jobs again.
     Resume,
+    /// List the jobs a freeze is holding, or release one of them.
+    Hold {
+        /// The held-jobs action.
+        #[command(subcommand)]
+        action: HoldAction,
+    },
     /// Report what is wrong right now, without changing anything.
     Doctor {
         /// Print the report as JSON, for a script.
@@ -162,6 +169,7 @@ fn main() -> ExitCode {
         Command::Doctor { json } => agent_doctor(cli.config.as_deref(), json),
         Command::Panic { reason } => agent_panic(cli.config.as_deref(), &reason),
         Command::Resume => agent_resume(cli.config.as_deref()),
+        Command::Hold { action } => agent_hold(cli.config.as_deref(), action),
         Command::Explain { argv } => doctor::explain(cli.config.as_deref(), &argv),
         Command::Run { timeout, argv } => run_job(cli.config.as_deref(), &argv, timeout),
         Command::Enrol {
@@ -237,6 +245,52 @@ fn agent_resume(config_path: Option<&std::path::Path>) -> Result<()> {
 }
 
 /// Prints the doctor report and sets the exit code from it.
+/// Lists the held jobs, or releases one so the runner kills its group.
+///
+/// A hold keeps a frozen process group alive after an unknown-failure stop, so
+/// triage can read its state. Nothing releases a hold on a deadline: the owner
+/// does, which is why this command exists.
+fn agent_hold(config_path: Option<&std::path::Path>, action: HoldAction) -> Result<()> {
+    let config = AgentConfig::load(config_path)?;
+    let data_dir = data_dir(&config)?;
+    match action {
+        HoldAction::List => {
+            let held = hold::list(&data_dir)?;
+            if held.is_empty() {
+                tracing::info!("no job is held");
+                return Ok(());
+            }
+            for job in &held {
+                println!(
+                    "{}\t{}\t{}",
+                    job.job_id,
+                    if job.released { "released" } else { "held" },
+                    job.summary
+                );
+            }
+            Ok(())
+        }
+        HoldAction::Release { job_id } => {
+            hold::release(&data_dir, &job_id)?;
+            tracing::warn!(job_id = %job_id, "the held job is released; the runner kills its group");
+            Ok(())
+        }
+    }
+}
+
+/// The actions of `aerie-agent hold`.
+#[derive(Debug, Subcommand)]
+enum HoldAction {
+    /// List the jobs that a freeze is holding.
+    List,
+    /// Release one held job, so the runner kills its group.
+    Release {
+        /// The job identifier, as `hold list` prints it.
+        #[arg(long)]
+        job_id: String,
+    },
+}
+
 fn agent_doctor(config_path: Option<&std::path::Path>, as_json: bool) -> Result<()> {
     let report = doctor::doctor(config_path)?;
     if as_json {
@@ -291,6 +345,7 @@ fn run_job(
                 machine_id: &machine_id,
                 cwd: None,
                 spill_root: &spill_root,
+                data_dir: &spill_root,
                 argv,
                 timeout: std::time::Duration::from_secs(timeout_secs),
                 egress: config.egress,

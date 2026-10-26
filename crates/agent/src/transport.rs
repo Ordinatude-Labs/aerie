@@ -636,6 +636,7 @@ async fn run_remote_job(job: RemoteJob) {
             machine_id: &config.machine_id.clone().unwrap_or_default(),
             cwd: Some(&start.cwd),
             spill_root: &spill_root,
+            data_dir: &spill_root,
             argv: &start.argv,
             timeout,
             egress: config.egress,

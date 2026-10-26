@@ -116,6 +116,8 @@ pub struct JobSpec<'a> {
     pub cwd: Option<&'a str>,
     /// The directory that holds spilled output.
     pub spill_root: &'a std::path::Path,
+    /// The agent data directory, which holds the held jobs.
+    pub data_dir: &'a std::path::Path,
     /// The command and its arguments. No shell is involved.
     pub argv: &'a [String],
     /// The wall-clock limit.
@@ -260,6 +262,7 @@ pub async fn run(
     let JobSpec {
         machine_id,
         spill_root,
+        data_dir,
         argv,
         timeout,
         job_id,
@@ -432,10 +435,16 @@ pub async fn run(
         // group is frozen before the kill. The other reasons kill only.
         #[cfg(unix)]
         if matches!(stopped, Some(Stop::Cancel(Cancel::Unclassified))) {
-            freeze_before_kill(store, machine_id, &job_id, leader, |pgid| {
+            let report = freeze_before_kill(store, machine_id, &job_id, leader, |pgid| {
                 freeze_job_group(pgid, None, "unclassified")
             })
             .await;
+            // The group stays stopped until the owner releases it. The wait has
+            // no deadline: a hold that expired would put an unknown failure back
+            // on a timer, which the lane forbids.
+            if let Some(summary) = report {
+                hold_frozen_job(store, data_dir, machine_id, &job_id, &summary).await;
+            }
         }
         let _ = kill_group(&child);
     }
@@ -793,10 +802,10 @@ async fn freeze_before_kill(
     job_id: &str,
     leader: Option<u32>,
     freeze: impl FnOnce(u32) -> Result<crate::freeze::Report>,
-) {
+) -> Option<String> {
     let Some(pgid) = leader else {
         tracing::warn!(job_id = %job_id, "the frozen job has no process group");
-        return;
+        return None;
     };
     match freeze(pgid) {
         Ok(report) => {
@@ -817,6 +826,7 @@ async fn freeze_before_kill(
             {
                 tracing::warn!(%error, job_id = %job_id, "audit row for job.frozen failed");
             }
+            Some(report.summary())
         }
         Err(error) => {
             tracing::warn!(%error, job_id = %job_id, "the freeze failed");
@@ -837,7 +847,52 @@ async fn freeze_before_kill(
             {
                 tracing::warn!(%audit_error, job_id = %job_id, "audit row for job.frozen failed");
             }
+            None
         }
+    }
+}
+
+/// Records a frozen job and waits for the owner to release it.
+///
+/// The hold is a file, so it survives a restart of the agent and works when the
+/// store will not open. It never resumes the job: the output pipes belong to the
+/// stream task, which ended at the freeze, so a resumed process would write into
+/// pipes that nobody drains. The wait has no deadline, and the release ends it.
+#[cfg(unix)]
+async fn hold_frozen_job(
+    store: &aerie_store::Store,
+    data_dir: &std::path::Path,
+    machine_id: &str,
+    job_id: &str,
+    summary: &str,
+) {
+    if let Err(error) = crate::hold::set(data_dir, job_id, summary) {
+        tracing::warn!(%error, job_id = %job_id, "the job could not be held");
+        return;
+    }
+    if let Err(error) = audit(
+        store,
+        machine_id,
+        "job.held",
+        &json!({"job_id": job_id, "summary": summary}),
+    )
+    .await
+    {
+        tracing::warn!(%error, job_id = %job_id, "audit row for job.held failed");
+    }
+    crate::hold::wait_for_release(data_dir, job_id).await;
+    if let Err(error) = audit(
+        store,
+        machine_id,
+        "job.released",
+        &json!({"job_id": job_id}),
+    )
+    .await
+    {
+        tracing::warn!(%error, job_id = %job_id, "audit row for job.released failed");
+    }
+    if let Err(error) = crate::hold::clear(data_dir, job_id) {
+        tracing::warn!(%error, job_id = %job_id, "the hold files could not be cleared");
     }
 }
 
@@ -1018,6 +1073,7 @@ mod tests {
                 machine_id: &machine,
                 cwd: None,
                 spill_root: dir.path(),
+                data_dir: dir.path(),
                 argv: &argv(&["sh", "-c", "echo hello"]),
                 timeout: Duration::from_secs(10),
                 egress: crate::egress::EgressMode::Off,
@@ -1052,6 +1108,7 @@ mod tests {
                 machine_id: &machine,
                 cwd: None,
                 spill_root: dir.path(),
+                data_dir: dir.path(),
                 argv: &argv(&["cat", &path]),
                 timeout: Duration::from_secs(10),
                 egress: crate::egress::EgressMode::Off,
@@ -1106,6 +1163,7 @@ mod tests {
                 machine_id: &machine,
                 cwd: None,
                 spill_root: dir.path(),
+                data_dir: dir.path(),
                 argv: &argv(&["cat", target]),
                 timeout: Duration::from_secs(10),
                 egress: crate::egress::EgressMode::Off,
@@ -1150,6 +1208,7 @@ mod tests {
                 machine_id: &machine,
                 cwd: None,
                 spill_root: dir.path(),
+                data_dir: dir.path(),
                 argv: &argv(&["tail", "-f", &path]),
                 timeout: Duration::from_millis(300),
                 egress: crate::egress::EgressMode::Off,
@@ -1183,6 +1242,7 @@ mod tests {
             cwd: None,
             machine_id: &machine,
             spill_root: dir.path(),
+            data_dir: dir.path(),
             argv: &argv,
             timeout: Duration::from_secs(30),
             egress: crate::egress::EgressMode::Off,
@@ -1258,6 +1318,59 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn a_frozen_job_is_held_until_the_owner_releases_it() {
+        let (store, dir, machine) = fixture().await;
+        let data_dir = dir.path().to_path_buf();
+        let root = data_dir.clone();
+        let held_store = store.clone();
+        let held = tokio::spawn(async move {
+            hold_frozen_job(&held_store, &root, &machine, "job-7", "freeze complete").await;
+        });
+        // The hold writes the file and then waits, so the wait has no deadline
+        // and the file is there for an operator to read.
+        for _ in 0..40 {
+            if crate::hold::is_held(&data_dir, "job-7") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(
+            crate::hold::is_held(&data_dir, "job-7"),
+            "no hold was written"
+        );
+        assert!(!held.is_finished(), "the hold has no deadline");
+        let actions: Vec<String> = audit_rows(&store)
+            .await
+            .iter()
+            .map(|(action, _)| action.clone())
+            .collect();
+        assert!(
+            actions.iter().any(|action| action == "job.held"),
+            "{actions:?}"
+        );
+
+        crate::hold::release(&data_dir, "job-7").unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), held)
+            .await
+            .expect("the release ends the hold")
+            .unwrap();
+        assert!(
+            !crate::hold::is_held(&data_dir, "job-7"),
+            "the hold files are cleared after the release"
+        );
+        let actions: Vec<String> = audit_rows(&store)
+            .await
+            .iter()
+            .map(|(action, _)| action.clone())
+            .collect();
+        assert!(
+            actions.iter().any(|action| action == "job.released"),
+            "{actions:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn an_unclassified_cancel_writes_the_freeze_row() {
         let (store, dir, machine) = fixture().await;
         let config = AgentConfig {
@@ -1273,6 +1386,7 @@ mod tests {
             cwd: None,
             machine_id: &machine,
             spill_root: dir.path(),
+            data_dir: dir.path(),
             argv: &argv,
             timeout: Duration::from_secs(30),
             egress: crate::egress::EgressMode::Off,
@@ -1322,6 +1436,7 @@ mod tests {
                 machine_id: &machine,
                 cwd: None,
                 spill_root: dir.path(),
+                data_dir: dir.path(),
                 argv: &argv(&["rm", "-rf", "/var/tmp/x"]),
                 timeout: Duration::from_secs(5),
                 egress: crate::egress::EgressMode::Off,
@@ -1358,6 +1473,7 @@ mod tests {
                 machine_id: &machine,
                 cwd: None,
                 spill_root: dir.path(),
+                data_dir: dir.path(),
                 argv: &argv(&["cat", &path]),
                 timeout: Duration::from_secs(10),
                 egress: crate::egress::EgressMode::Off,
@@ -1404,6 +1520,7 @@ mod tests {
                 machine_id: &machine,
                 cwd: None,
                 spill_root: dir.path(),
+                data_dir: dir.path(),
                 argv: &argv(&["rm", "-rf", "/var/tmp/x"]),
                 timeout: Duration::from_secs(5),
                 egress: crate::egress::EgressMode::Off,
@@ -1464,6 +1581,7 @@ mod tests {
             cwd: Some(&cwd),
             machine_id: &machine,
             spill_root: &dir.path().join("spill"),
+            data_dir: dir.path(),
             argv: &argv(&["pwd"]),
             timeout: std::time::Duration::from_secs(10),
             egress: crate::egress::EgressMode::Off,
@@ -1507,6 +1625,7 @@ mod tests {
                 machine_id: &machine,
                 cwd: None,
                 spill_root: dir.path(),
+                data_dir: dir.path(),
                 argv: &argv(&[
                     "find",
                     ".",
@@ -1587,6 +1706,7 @@ mod tests {
                 machine_id: &machine,
                 cwd: None,
                 spill_root: dir.path(),
+                data_dir: dir.path(),
                 argv: &argv(&["ls"]),
                 timeout: Duration::from_secs(10),
                 egress: crate::egress::EgressMode::Off,
@@ -1619,6 +1739,7 @@ mod tests {
                 machine_id: &machine,
                 cwd: None,
                 spill_root: dir.path(),
+                data_dir: dir.path(),
                 argv: &argv(&["ls"]),
                 timeout: Duration::from_secs(10),
                 egress: crate::egress::EgressMode::Netns,

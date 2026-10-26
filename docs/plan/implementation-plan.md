@@ -3380,7 +3380,9 @@ stateDiagram-v2
      - A container in the workflow gets `podman pause` or the Docker equivalent, which freezes every process inside it at once.
      - The freeze is verified, not assumed: the agent reports the live process count and the listening sockets after the stop, and the hub refuses to call the freeze complete while either is non-zero.
   2. **Snapshot.** Bundle the branch or work tree, the notes, the run IDs, the trace IDs, the evidence, and the event history. Hash the bundle and write it to the archive.
-  3. **Triage.** A triage bot proposes a cause and a remedy. Its model family is not in the bundle. The owner accepts or rejects.
+  3. **Triage.** A triage bot proposes a cause and a remedy. Its model family is not in the bundle. The check runs before the triage is recorded, and an unknown family on either side is refused, so the lane cannot record a triage that shares the blind spots of the work it examines. The owner accepts or rejects.
+     - The proposal is a recorded state and not a decision. Triage moves a case to `triaged` and nothing further, and only the owner's promotion adds a failure type to the catalogue.
+     - A frozen job waits for the owner with no deadline, and the agent reports what the freeze found: the live process count, the running process count, and the listening sockets. The release kills the group, because a resumed process would write into pipes that the freeze stopped draining.
   4. **Promote.** A new failure type gets a short postmortem, a named entry in the failure catalog, a recovery path, and a detector.
 - A task never leaves the lane on a timer. A timer escalates to the owner. Dependent tasks wait. Unrelated work continues.
 - The lane works outside software projects. When there is no branch, the freeze step stops the job, revokes leases, and marks the target read-only.
@@ -3469,7 +3471,8 @@ Rules:
 
 Cheapest-capable routing (§7.13) can move a verifier onto the same model family as the worker. Review independence then collapses while no visible policy is broken. The hub prevents this.
 
-- The model registry stores `family` for every model, from provider metadata or an owner override. An unknown family is stored as `unknown`.
+- The model registry stores `family` for every model, from provider metadata or an owner override. An unknown family is stored as `unknown`. A model with no row reads as `unknown`, and an owner override is not replaced by a later record from provider metadata, because the owner's word outranks a guess from a metadata field.
+- `unknown` is not a wildcard. It counts as the same family as anything, so a triage model whose family is not known is refused rather than allowed, and the refusal names both models and both families.
 - A task that uses the quality gate sets `review_family_distinct = true`.
 - The router treats the family as a hard constraint for the verifier role. `unknown` counts as the same family, so it fails closed.
 - If no capable model outside the worker family fits the budget, the gate moves to `blocked` and tells the owner. It never downgrades the review silently.
