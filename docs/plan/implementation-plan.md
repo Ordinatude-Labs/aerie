@@ -3877,6 +3877,7 @@ when a build, a test, or a review teaches something the plan did not say.
 | A lost chunk fails the job and keeps the session | `transport::integration::a_lost_chunk_fails_the_job_without_dropping_the_session` |
 | A chunk that skips a number is refused on arrival | `jobs::tests::a_gap_is_refused_on_arrival_and_reported` |
 | The command line asks the listener and never touches the store | Manual run: `aerie-hub run` with the socket at `0600`, job output returned, cancel delivered |
+| Two machines run their own jobs, and a queued job survives a listener restart | `transport::integration::two_machines_run_their_own_jobs_and_the_queue_survives_a_restart` |
 
 #### 7.49.2 Corrections to this plan
 

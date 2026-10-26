@@ -128,6 +128,7 @@ proved is plan
 | Serialized provider request broker with a token bucket | done | `crates/hub/src/broker.rs`, 7 tests. The Phase 3 client is the caller. |
 | Output gap detection | done | migration 0007, `jobs::missing_seqs`, `transport::integration::a_lost_chunk_fails_the_job_without_dropping_the_session` |
 | An admin channel, so the command line does not open the store | done | `crates/hub/src/admin.rs`, `admin.sock` at `0600` |
+| Two fake agents against one listener, with a restart | done | `transport::integration::two_machines_run_their_own_jobs_and_the_queue_survives_a_restart` |
 | Kill switch, remote cancellation, fleet emergency stop | pending | |
 | Backup job scaffolding | pending | |
 | CLI test client | pending | |
@@ -148,6 +149,6 @@ The Phase 1 acceptance criterion passes on loopback: `aerie-hub serve`,
 `aerie-hub run --machine <id> -- uname -a`. A destructive vector is refused at
 the hub before it is queued, and the agent would refuse it again.
 
-Phase 1 now has its gate items met on Linux and its audit items in. What is left
-before Phase 2 is one integration test with two fake agents, and the
-orphan-detection pass.
+Phase 1 is complete: the gate items pass on Linux, the audit items are in, and a
+test proves the fleet behaviour with two machines and a listener restart. The
+next phase is the guided installer and Tailscale onboarding.

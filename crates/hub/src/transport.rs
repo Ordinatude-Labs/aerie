@@ -1091,6 +1091,147 @@ mod integration {
         store.close().await;
     }
 
+    /// Reads frames until one of the wanted family arrives, or the budget runs
+    /// out. The dispatch tick interleaves with heartbeats, so a test cannot
+    /// assume the next frame is the one it wants.
+    async fn read_until<F>(
+        socket: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        mut matches: F,
+    ) -> Option<Envelope>
+    where
+        F: FnMut(&Payload) -> bool,
+    {
+        for _ in 0..40 {
+            let frame = socket.next().await?.ok()?;
+            let text = frame.into_text().ok()?;
+            let Ok(envelope) = Envelope::from_bytes(text.as_bytes()) else {
+                continue;
+            };
+            if matches(&envelope.message) {
+                return Some(envelope);
+            }
+        }
+        None
+    }
+
+    async fn queue_job(store: &Store, machine_id: &MachineId) -> String {
+        let job_id = aerie_core::JobId::new().to_string();
+        let argv = vec!["uname".to_owned()];
+        aerie_store::jobs::create_job(
+            store.pool(),
+            &aerie_store::jobs::NewJob {
+                machine_id: &machine_id.to_string(),
+                conversation_id: None,
+                argv: &argv,
+                cwd: "/tmp",
+                env_json: "{}",
+                risk_class: "R0",
+                network_policy: "none",
+                requested_by: None,
+            },
+            &job_id,
+        )
+        .await
+        .unwrap();
+        job_id
+    }
+
+    #[tokio::test]
+    async fn two_machines_run_their_own_jobs_and_the_queue_survives_a_restart() {
+        let (context, store, owner) = context().await;
+        let listener = bind("127.0.0.1:0", false).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve(listener, Arc::clone(&context)));
+
+        // Two machines, each with its own token, secret, and session.
+        let mut machines = Vec::new();
+        for _ in 0..2 {
+            let token = aerie_store::enrolment::issue_token(store.pool(), &owner, 600)
+                .await
+                .unwrap();
+            let (machine_id, secret) = enrolled(address, &token.token).await;
+            let mut socket = connect(address, &format!("Aerie {machine_id}:{secret}")).await;
+            socket.send(text(&hello())).await.unwrap();
+            let _ = next_text(&mut socket).await;
+            machines.push((machine_id, socket));
+        }
+        assert_eq!(context.registry.len().unwrap(), 2);
+
+        // One job for each, and each machine sees only its own.
+        let first_job = queue_job(&store, &machines[0].0).await;
+        let second_job = queue_job(&store, &machines[1].0).await;
+        for (index, (_, socket)) in machines.iter_mut().enumerate() {
+            let expected = if index == 0 { &first_job } else { &second_job };
+            let other = if index == 0 { &second_job } else { &first_job };
+            let envelope = read_until(socket, |payload| matches!(payload, Payload::JobStart(_)))
+                .await
+                .expect("no job.start arrived");
+            let Payload::JobStart(start) = envelope.message else {
+                panic!("expected job.start");
+            };
+            assert_eq!(start.job_id.to_string(), *expected);
+            assert_ne!(start.job_id.to_string(), *other);
+        }
+
+        // A cancel reaches the second machine only.
+        aerie_store::jobs::request_cancel(store.pool(), &second_job)
+            .await
+            .unwrap();
+        let envelope = read_until(&mut machines[1].1, |payload| {
+            matches!(payload, Payload::JobCancel(_))
+        })
+        .await
+        .expect("no job.cancel arrived");
+        let Payload::JobCancel(cancel) = envelope.message else {
+            panic!("expected job.cancel");
+        };
+        assert_eq!(cancel.job_id.to_string(), second_job);
+
+        // Both jobs finish.
+        for (index, job) in [&first_job, &second_job].iter().enumerate() {
+            aerie_store::jobs::finish_job(
+                store.pool(),
+                job,
+                aerie_store::jobs::JobStatus::Exited,
+                Some(index as i32),
+                None,
+            )
+            .await
+            .unwrap();
+        }
+
+        // A restart: the listener stops, the store stays, and a new listener
+        // picks up work that was queued while nothing was listening.
+        server.abort();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let queued_while_down = queue_job(&store, &machines[0].0).await;
+
+        let listener = bind("127.0.0.1:0", false).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve(listener, Arc::clone(&context)));
+        let (machine_id, _) = machines.remove(0);
+        let token_secret = aerie_store::enrolment::rotate_secret(store.pool(), &machine_id)
+            .await
+            .unwrap();
+        let mut socket = connect(address, &format!("Aerie {machine_id}:{token_secret}")).await;
+        socket.send(text(&hello())).await.unwrap();
+        let _ = next_text(&mut socket).await;
+        let envelope = read_until(&mut socket, |payload| {
+            matches!(payload, Payload::JobStart(_))
+        })
+        .await
+        .expect("the queued job did not survive the restart");
+        let Payload::JobStart(start) = envelope.message else {
+            panic!("expected job.start");
+        };
+        assert_eq!(start.job_id.to_string(), queued_while_down);
+
+        server.abort();
+        store.close().await;
+    }
+
     #[tokio::test]
     async fn a_retry_reclaims_the_enrolment_instead_of_orphaning_it() {
         let (context, store, owner) = context().await;
