@@ -195,7 +195,9 @@ Status: started. Last update 2026-10-26.
 | Hold a frozen job until the owner decides, instead of killing it after the snapshot | pending | plan §7.40 |
 | A triage bot whose family is not in the bundle | pending | plan §7.40 |
 | Timer escalation, and dependent tasks waiting | pending | plan §7.40; no case leaves the lane on a timer, and no timer exists yet |
-| Learning loop: retrospective to guardrail | pending | plan §7.41 |
+| Guardrails with a sabotage and a clean fixture | done | `crates/eval/guardrails.json` and `crates/eval/src/guardrails.rs`; four checks over the real classifier, a closed check registry, and a run in the gate |
+| A guardrail that stops firing raises an alarm | done | `SabotageDidNotFire` and `CleanFired` are failures with a non-zero exit; the shipped file must name every check in the registry, so a deleted guardrail fails instead of passing by being absent |
+| Retrospective from a finished or resolved case to a guardrail candidate | pending | plan §7.41; the fixture suite exists, the retrospective that proposes a new pair does not |
 
 ## Phase 5 status
 

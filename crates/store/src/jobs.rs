@@ -1063,10 +1063,19 @@ mod tests {
         assert_eq!(rows, 1, "a chunk past the limit must land in a spill file");
         // A chunk never splits, so the whole chunk is in the file and the row
         // holds no inline bytes.
-        let spilled: Vec<u8> = tokio::fs::read(dir.path().join(&job).join("stdout.log"))
-            .await
-            .unwrap();
-        assert_eq!(spilled.len(), INLINE_LIMIT + 10);
+        let path = dir.path().join(&job).join("stdout.log");
+        // The length the file system reports is checked before the read. A
+        // read that comes back short while the length is right names
+        // `tokio::fs::read`; a length of zero names the write. Without this
+        // step a short read is one number and no evidence.
+        let length = tokio::fs::metadata(&path).await.unwrap().len();
+        let spilled: Vec<u8> = tokio::fs::read(&path).await.unwrap();
+        assert_eq!(
+            (length, spilled.len()),
+            (u64::try_from(INLINE_LIMIT + 10).unwrap(), INLINE_LIMIT + 10),
+            "a spilled chunk must be complete on disk and readable at once; \
+             a zero length with a full chunk means the write did not land"
+        );
         let inline: i64 = sqlx::query_scalar(
             "SELECT data_len FROM job_outputs WHERE job_id = ? AND spill_path IS NOT NULL",
         )

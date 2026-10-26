@@ -5,10 +5,11 @@
     allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, missing_docs)
 )]
 
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use aerie_eval::{EvalError, Harness, fixture_cases};
+use aerie_eval::{EvalError, Harness, fixture_cases, guardrails};
 use clap::Parser;
 
 /// Runs eval cases against a fake provider.
@@ -20,11 +21,14 @@ use clap::Parser;
 )]
 struct Cli {
     /// The JSON file of cases.
-    #[arg(long, conflicts_with = "emit_fixture")]
+    #[arg(long, conflicts_with_all = ["emit_fixture", "guardrails"])]
     cases: Option<PathBuf>,
     /// Print a starter cases file to standard output.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["cases", "guardrails"])]
     emit_fixture: bool,
+    /// The JSON file of guardrails.
+    #[arg(long, conflicts_with_all = ["cases", "emit_fixture"])]
+    guardrails: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -43,8 +47,13 @@ fn run(cli: &Cli) -> Result<ExitCode, EvalError> {
         print!("{}", fixture_cases());
         return Ok(ExitCode::SUCCESS);
     }
+    if let Some(path) = &cli.guardrails {
+        return Ok(run_guardrails(path));
+    }
     let Some(path) = &cli.cases else {
-        eprintln!("usage: aerie-eval --cases <path>, or aerie-eval --emit-fixture");
+        eprintln!(
+            "usage: aerie-eval --cases <path>, aerie-eval --guardrails <path>, or aerie-eval --emit-fixture"
+        );
         return Ok(ExitCode::FAILURE);
     };
     let harness = Harness::new()?;
@@ -58,4 +67,32 @@ fn run(cli: &Cli) -> Result<ExitCode, EvalError> {
     } else {
         ExitCode::FAILURE
     })
+}
+
+/// Runs the guardrail suite and returns its exit code.
+fn run_guardrails(path: &Path) -> ExitCode {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) => {
+            eprintln!("aerie-eval: cannot read the guardrail file: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let suite = match guardrails::load(&text) {
+        Ok(suite) => suite,
+        Err(error) => {
+            eprintln!("aerie-eval: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let report = guardrails::run(&suite);
+    for outcome in &report.outcomes {
+        println!("{}", outcome.line());
+    }
+    println!("{}", report.summary());
+    if report.is_success() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }

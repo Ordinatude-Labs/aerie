@@ -3406,6 +3406,9 @@ Rules:
 - A guardrail can be a sandbox rule (§7.16), a policy predicate, a path policy entry, an anomaly detector (§7.42), a domain-pack check (§7.19), or a CI step.
 - Guardrails are signed data in the policy bundle. A change follows the canary and rollback path (§7.37).
 - A suite runs every fixture pair in CI. A guardrail whose sabotage fixture stops firing raises an alarm. This catches checks that have silently passed on empty input.
+- The suite reads its pairs from a file with a closed set of check names, so a guardrail is data and not code. It refuses an empty file, an unknown check name, a duplicate name, and an empty field.
+- The shipped file must name every check in the registry, because a deleted guardrail otherwise passes by being absent. A test asserts the coverage, so removing one raises an alarm like a sabotage fixture that stops firing does.
+- `crates/eval` runs both suites: the case file for the planner's decisions and the guardrail file for the checks. The gate runs both, so a prompt change and a classifier change each have a check.
 - The owner reviews guardrails quarterly. A guardrail that no longer catches real problems is retired, and its fixtures are kept, so it can be restored.
 - A guardrail can block, warn, or request an approval. It can never approve.
 - Retrospectives use a small model and produce a structured record, not prose. They cost a fixed, small budget per task.
@@ -4036,6 +4039,7 @@ that only lives in a commit message is lost on the next clone.
 | 44 | Entering the unknown-failure lane stopped every machine. | The lane's entry path called `fleet::set_hold`, the global hold, so one bot that reported confusion stopped dispatch on the whole fleet. The plan says the freeze stops the job, unassigns the bot, and leaves unrelated work running, and a global hold breaks the third part. Entry now holds only the machine that the case names, through `fleet::hold_machine`; a case without a machine holds nothing, and a test asserts that the global hold stays clear. | 7.40, 7.49.28 |
 | 45 | The agent dropped the reason that came with a stop. | `job.cancel` carries `reason`, the agent read `job_id` only, and the value went nowhere, so a stop could not be told apart from an owner cancel. The freeze path needs exactly that difference, because an owner cancel is a kill and an unknown-failure stop is a freeze and then a kill. The reason is now part of the agent's record, and the chain is closed: the store keeps `cancel_reason` from a closed set of three codes, the hub sends the code, the agent maps it, and an `unclassified` cancel freezes the group and audits the report before the kill. | 7.40, 7.49.29 |
 | 46 | A correct freeze reported itself as incomplete. | The report counted every process it could see and called the freeze done only at zero, but a freeze stops a process and keeps it alive, so a group that was correctly held reported `partial` and the stop could never satisfy its own check. The report now separates live processes from running ones: a freeze is complete when no process can run and no socket still listens, and the live count is the evidence that the process was held and not killed. | 7.40, 7.49.29 |
+| 47 | A spill test failed once in ten runs and left one number and no evidence. | `a_chunk_past_the_limit_spills` read the spill file back after the write returned `Ok` and got zero bytes once, under the load of the whole-workspace test run. Nine later runs, including three of the whole store suite and two of the whole workspace, passed. The test now reads the file length before the content and asserts both, so the next failure names its own cause: a zero length means the write did not land, and a correct length with a short read means the read did. Nothing is retried and no assertion is weakened. | 7.2, 7.49.30 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -7049,3 +7053,23 @@ wire, and the phase table lists that work rather than implying the stage is
 finished.
 
 See rows 45 and 46.
+
+#### 7.49.30 A flake with one number
+
+`a_chunk_past_the_limit_spills` failed once, during the whole-workspace test
+run, with `left: 0, right: 262154`. The write had returned `Ok`, the row held a
+spill path, the file existed, and reading it gave nothing.
+
+Nine runs across the store suite and the workspace passed afterwards, so the
+failure is not a standing bug that a code change can be pointed at. What is left
+is the honest position: one observed failure, a mechanism not yet identified, and
+no evidence to identify it with, because the assertion compared a length and
+printed a length.
+
+A short read and a missed write look identical in that message, and they have
+opposite causes: the first would sit in the file-system layer, the second in
+`spill_append`. The test now takes the file length first and asserts the pair, so
+the next failure says which one happened. No retry was added and no assertion was
+loosened, because a flake that is papered over is a flake that reports success.
+
+See row 47.

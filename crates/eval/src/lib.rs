@@ -14,6 +14,7 @@
 )]
 
 pub mod fake;
+pub mod guardrails;
 
 use std::fmt;
 use std::fs;
