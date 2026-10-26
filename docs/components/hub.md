@@ -84,6 +84,16 @@ exit, so the job ends as `cancelled` and a waiting `run` exits with the
 A timeout is not a cancel: the agent records `failed`, because a hung job and a
 deliberate stop are different facts.
 
+## Provider request broker
+
+Every model call goes through one broker per provider instance, keyed by the
+provider and the stored key identifier. A semaphore of one serializes admission,
+a token bucket paces the calls, and a bounded queue turns a stampede into a
+`busy` answer instead of an unbounded wait. A 429 quarantines one key, never the
+pool.
+
+The provider client that calls it lands in Phase 3.
+
 ## Open items
 
 - A remote control channel, so a command line does not need the store.

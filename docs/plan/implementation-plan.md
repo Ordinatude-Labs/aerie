@@ -3869,6 +3869,11 @@ when a build, a test, or a review teaches something the plan did not say.
 | A cancel reaches the agent once | `transport::integration::a_cancel_request_reaches_the_agent_once`, `jobs::tests::a_cancel_is_delivered_once_and_only_to_a_live_job` |
 | The probe reports isolation, and a machine without it refuses the job | `egress::tests::the_wrapper_keeps_the_original_vector_whole` |
 | A job runs isolated and still returns output | Manual run: `uname -a` through `aerie-hub run` with `egress: netns`, probe isolated |
+| Two calls to one provider instance never overlap | `broker::tests::two_calls_to_one_instance_never_overlap` |
+| The token bucket paces the calls | `broker::tests::the_token_bucket_paces_the_calls` |
+| One slow instance does not delay another | `broker::tests::two_instances_do_not_delay_each_other` |
+| A queue longer than the bound reports busy rather than waiting | `broker::tests::a_long_queue_reports_busy` |
+| A quarantine refuses one instance, not the pool | `broker::tests::a_quarantined_instance_refuses_immediately` |
 
 #### 7.49.2 Corrections to this plan
 
@@ -4051,6 +4056,34 @@ Two defects found while building it:
 
 Still open: the nftables rule set inside the namespace, and an allowlist policy
 that opens one host and port for the jobs that need it. Both are Phase 2.
+
+#### 7.49.10 The provider request broker
+
+The audit item that could not wait for Phase 3: fan-out starts in Phase 1, so the
+stampede was already possible.
+
+`crates/hub/src/broker.rs` holds one slot per provider instance, keyed by the
+provider name and the stored key identifier, never by the key. Each slot has a
+semaphore of one and a token bucket.
+
+- The semaphore serializes admission. Without it, several workers each see spare
+  capacity and fire at once, the provider answers with synchronized 429
+  responses, and the whole key pool enters quarantine together.
+- The token bucket paces the calls to the rate the instance claims. The bucket is
+  the local authority. A 429 adjusts it and quarantines one key.
+- A queue bound turns a stampede into a fast failure. A caller that would wait
+  longer than the bound gets `AerieError::Busy`, a new code, and can choose
+  another instance or another model. An unbounded queue is how a slow provider
+  becomes a hung conversation.
+- A quarantined instance refuses immediately. Waiting for a quarantine to decay
+  is worse than telling the caller to route elsewhere.
+
+The token wait runs while the gate is held, so the interval between two calls is
+the pace whether or not the provider allows concurrency.
+
+No caller yet: the provider client is Phase 3. The module allows dead code as a
+whole, with that reason written at the top of the file, and seven tests exercise
+it until the client lands.
 
 ## 8. Data model
 

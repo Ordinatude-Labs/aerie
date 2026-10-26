@@ -44,6 +44,10 @@ pub enum AerieError {
     #[error("cancelled: {0}")]
     Cancelled(String),
 
+    /// The resource is at its limit, and waiting would not help enough.
+    #[error("busy: {0}")]
+    Busy(String),
+
     /// An internal invariant was violated.
     #[error("internal error: {0}")]
     Internal(String),
@@ -65,6 +69,7 @@ impl AerieError {
             Self::NotFound(_) => "not_found",
             Self::Invalid(_) => "invalid",
             Self::Cancelled(_) => "cancelled",
+            Self::Busy(_) => "busy",
             Self::Internal(_) => "internal",
         }
     }
