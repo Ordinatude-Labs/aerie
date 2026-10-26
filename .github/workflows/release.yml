@@ -105,9 +105,14 @@ jobs:
             exit 1
           fi
           cd dist/linux
+          # The bill of materials describes the versions that the build used,
+          # because the build ran with --locked. It is written here, before the
+          # checksums, so it is covered by the signature like every other file.
+          python3 "$GITHUB_WORKSPACE/scripts/sbom.py" \
+            --out "aerie-${{ inputs.version }}.sbom.cdx.json"
           # The file names the artefacts by base name, which is what
           # `aerie-install verify` looks up.
-          sha256sum ./*.deb ./*.rpm ./*.tar.gz > SHA256SUMS
+          sha256sum ./*.deb ./*.rpm ./*.tar.gz ./*.sbom.cdx.json > SHA256SUMS
           key_file="$RUNNER_TEMP/aerie-release.key"
           trap 'rm -f "$key_file"' EXIT
           # umask 077 makes the file 0600 before the first byte is written.
@@ -127,6 +132,7 @@ jobs:
             dist/linux/*.deb
             dist/linux/*.rpm
             dist/linux/*.tar.gz
+            dist/linux/*.sbom.cdx.json
             dist/linux/SHA256SUMS
             dist/linux/SHA256SUMS.sig
           if-no-files-found: error

@@ -157,10 +157,17 @@ echo "== packages =="
 # unset. `aerie-install` comes from the build step above.
 run "$root/installer/linux/build.sh"
 
+echo "== sbom =="
+# The bill of materials is written from Cargo.lock, which the build used with
+# --locked, so the document describes the versions that are in the artefacts and
+# not the versions that a later resolve would pick. It goes into dist/linux, so
+# the checksum step covers it and a consumer can verify it like any other file.
+run python3 "$root/scripts/sbom.py" --out dist/linux/aerie-$version.sbom.cdx.json
+
 echo "== checksums =="
 # The checksum file is written inside dist/linux so that it names the artefacts
 # by base name, which is what `aerie-install verify` looks up.
-run sh -c 'cd dist/linux && sha256sum ./*.deb ./*.rpm ./*.tar.gz > SHA256SUMS'
+run sh -c 'cd dist/linux && sha256sum ./*.deb ./*.rpm ./*.tar.gz ./*.sbom.cdx.json > SHA256SUMS'
 
 echo "== signature =="
 run "$root/target/release/aerie-install" sign --sums dist/linux/SHA256SUMS \

@@ -17,7 +17,7 @@ Design source: [7.11 Software install and supply-chain verification](../plan/imp
 | Known advisories | `.cargo/audit.toml` | In place, `cargo audit` passes |
 | UI audit | `pnpm audit` in CI (planned) | Tracked for Phase 4 |
 | Format, lint, test gate | `.github/workflows/ci.yml` | In place |
-| SBOM | `cargo metadata` export (planned) | Tracked for Phase 10 |
+| SBOM | `scripts/sbom.py`, CycloneDX 1.5 from `Cargo.lock` | In place, `scripts/check.sh` validates it and both the local release script and the release workflow write it before the checksums, so the signature covers it |
 
 ## Bans
 
@@ -38,7 +38,7 @@ The ignore is in `.cargo/audit.toml` with the reason. Remove it when `sqlx` drop
 The release plan:
 
 1. The build runs on a clean runner from a signed tag.
-2. The build writes an SBOM and a checksum file.
+2. The build writes an SBOM and a checksum file, in that order, so the checksum file covers the SBOM and the signature covers both.
 3. A release key signs the manifest of artifacts.
 4. The hub verifies the manifest against the pinned key.
 5. The agent verifies the artifact hash before it replaces a binary.

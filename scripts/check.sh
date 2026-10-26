@@ -91,6 +91,30 @@ else
   echo "pnpm is not installed; skipping the UI checks"
 fi
 
+echo "== sbom =="
+# The bill of materials is checked here and written by the release script, so a
+# change that breaks the generator fails the gate and not the release.
+if command -v python3 >/dev/null 2>&1; then
+  sbom_out="$(mktemp)"
+  python3 scripts/sbom.py --out "$sbom_out"
+  python3 - "$sbom_out" <<'PY_SBOM'
+import json
+import sys
+
+document = json.load(open(sys.argv[1]))
+assert document["bomFormat"] == "CycloneDX", document["bomFormat"]
+assert document["specVersion"] == "1.5", document["specVersion"]
+components = document["components"]
+assert components, "the bill of materials holds no component"
+for component in components:
+    assert component["purl"].startswith("pkg:cargo/"), component
+print(f"sbom: {len(components)} components")
+PY_SBOM
+  rm -f "$sbom_out"
+else
+  echo "python3 is not installed; skipping the SBOM check"
+fi
+
 echo "== identity =="
 ./scripts/check-identity.sh
 

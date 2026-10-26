@@ -76,7 +76,7 @@ Status: draft. Last update 2026-10-25.
 | OS credential store unlock | done | `crates/store/src/keystore.rs`, feature `keystore`, kernel keyring or Secret Service, Keychain, Credential Manager |
 | Offline recovery key | done | printed once at `store init`, `key recover` restores the same key |
 | Test fixtures | done | mock agent, approval fixtures, a local provider server the client is proven against, the test PKI scripts, and `crates/policy/tests/malicious.rs` with 17 samples |
-| Supply-chain baseline | partial | lockfiles, `deny.toml`, `audit.toml`, and `scripts/sbom.py` writing CycloneDX 1.5 from `Cargo.lock`. The SBOM is generated on demand and is not yet an artefact of the release workflow. |
+| Supply-chain baseline | done | lockfiles, `deny.toml`, `audit.toml`, and `scripts/sbom.py` writing CycloneDX 1.5 from `Cargo.lock`; the SBOM is now a release artefact, written before the checksums so the signature covers it, in both `scripts/release.sh` and `.github/workflows/release.yml` |
 
 ### Phase 0 gate
 
