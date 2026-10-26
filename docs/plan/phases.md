@@ -145,6 +145,7 @@ Status: started. Last update 2026-10-26.
 | The provider key never prints | done | `SecretKey` with a redacting `Debug`, a test that formats the config and looks for the key |
 | The call goes through the broker | done | `crates/hub/src/provider.rs` takes a broker slot and returns `Busy` unchanged |
 | Provider test command | done | `aerie-hub provider test --base-url --model`, key on standard input only, plaintext remote URL refused |
+| Conversations and the first chat turn | done | migration 0010, `crates/store/src/conversations.rs`, `aerie-hub ask`, `chat.turn` audit with lengths only |
 | Planner and orchestrator | pending | |
 | Chat surface in the UI | pending | |
 

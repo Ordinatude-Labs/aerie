@@ -133,6 +133,15 @@ pub enum Command {
         #[command(subcommand)]
         action: ProviderAction,
     },
+    /// Ask one question and print the reply.
+    Ask {
+        /// Continue a conversation. Without it, a new conversation starts.
+        #[arg(long)]
+        conversation: Option<String>,
+        /// The question. The words are joined with spaces.
+        #[arg(required = true, trailing_var_arg = true)]
+        prompt: Vec<String>,
+    },
 }
 
 /// Provider actions.
@@ -472,6 +481,10 @@ impl Cli {
             Command::Doctor { json } => doctor(&data_dir, &store, json).await,
             // The provider command returned before the store opened.
             Command::Provider { action } => run_provider(action).await,
+            Command::Ask {
+                conversation,
+                prompt,
+            } => run_ask(&store, conversation, prompt).await,
             Command::Serve {
                 bind,
                 allow_remote,
@@ -655,6 +668,97 @@ async fn run_provider(action: ProviderAction) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// Asks one question, prints the reply on standard output, and prints the
+/// conversation identifier on standard error.
+async fn run_ask(store: &Store, conversation: Option<String>, prompt: Vec<String>) -> Result<()> {
+    let prompt = prompt.join(" ");
+    if prompt.trim().is_empty() {
+        return Err(AerieError::Invalid("the question is empty".to_owned()));
+    }
+    let owner = current_owner(store.pool()).await?;
+    let owner_user_id = owner.user_id.to_string();
+    let config = provider_config()?;
+    let broker = crate::broker::Broker::new();
+    let provider = crate::provider::Context {
+        broker: &broker,
+        key: crate::broker::InstanceKey::new("cli", "configured"),
+        pace: crate::broker::Pace::default(),
+        config,
+    };
+    let context = crate::ask::Context {
+        provider: &provider,
+        pool: store.pool(),
+        owner_user_id: &owner_user_id,
+    };
+    let conversation_id = crate::ask::resolve(
+        store.pool(),
+        &owner_user_id,
+        conversation.as_deref(),
+        &prompt,
+    )
+    .await?;
+    eprintln!("{conversation_id}");
+    let reply = crate::ask::ask(&context, Some(conversation_id), prompt).await?;
+    println!("{reply}");
+    Ok(())
+}
+
+/// Reads the provider settings for one chat turn.
+///
+/// An environment key is a convenience for a shell and not the recommended
+/// path: every child process can read the environment, while a key on standard
+/// input stays with this command.
+fn provider_config() -> Result<aerie_llm::Config> {
+    let base_url = std::env::var("AERIE_BASE_URL")
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let model = std::env::var("AERIE_MODEL")
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let mut missing = Vec::new();
+    if base_url.is_empty() {
+        missing.push("AERIE_BASE_URL");
+    }
+    if model.is_empty() {
+        missing.push("AERIE_MODEL");
+    }
+    if !missing.is_empty() {
+        return Err(AerieError::Config(format!(
+            "missing provider settings: {}",
+            missing.join(", ")
+        )));
+    }
+    let key = match std::env::var("AERIE_API_KEY") {
+        Ok(value) if !value.trim().is_empty() => value.trim().to_owned(),
+        _ => read_provider_key()?,
+    };
+    if key.is_empty() {
+        return Err(AerieError::Config(
+            "missing provider settings: a key on standard input, or AERIE_API_KEY".to_owned(),
+        ));
+    }
+    let config = aerie_llm::Config {
+        base_url,
+        api_key: aerie_llm::SecretKey::new(key),
+        model,
+    };
+    config.validate()?;
+    Ok(config)
+}
+
+/// Reads the provider key from standard input.
+fn read_provider_key() -> Result<String> {
+    let mut key = String::new();
+    std::io::stdin()
+        .read_to_string(&mut key)
+        .map_err(|e| AerieError::Invalid(format!("read the provider key: {e}")))?;
+    let end = key.trim_end_matches(['\n', '\r']).len();
+    key.truncate(end);
+    Ok(key)
 }
 
 /// Runs a certificate authority action.
