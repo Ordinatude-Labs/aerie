@@ -107,6 +107,13 @@ or when it is more than seven days old, and fails when the recorded file is
 missing. See
 [docs/operations/backup-and-restore.md](../operations/backup-and-restore.md).
 
+## Machines
+
+`aerie-hub machine list` prints one machine per line, tab-separated: identifier,
+status, host name, operating system, and architecture. `--json` prints one object
+per line with the same fields, so a script and the UI read the same facts without
+parsing a table.
+
 ## Quarantine
 
 `aerie-hub machine quarantine <id> --reason <text>` moves a machine out of

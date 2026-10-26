@@ -136,7 +136,11 @@ pub enum MachineAction {
         lifetime: i64,
     },
     /// List the enrolled machines.
-    List,
+    List {
+        /// Print one JSON object per machine, for a script.
+        #[arg(long)]
+        json: bool,
+    },
     /// Revoke a machine and remove its secret.
     Revoke {
         /// The machine identifier.
@@ -862,13 +866,24 @@ async fn run_machine(pool: &sqlx::SqlitePool, action: MachineAction) -> Result<(
             );
             Ok(())
         }
-        MachineAction::List => {
+        MachineAction::List { json } => {
             let rows = aerie_store::jobs::list_machines(pool).await?;
             for machine in rows {
-                println!(
-                    "{}\t{}\t{}\t{}\t{}",
-                    machine.id, machine.status, machine.hostname, machine.os, machine.arch
-                );
+                if json {
+                    let body = json!({
+                        "id": machine.id,
+                        "status": machine.status,
+                        "hostname": machine.hostname,
+                        "os": machine.os,
+                        "arch": machine.arch,
+                    });
+                    println!("{body}");
+                } else {
+                    println!(
+                        "{}\t{}\t{}\t{}\t{}",
+                        machine.id, machine.status, machine.hostname, machine.os, machine.arch
+                    );
+                }
             }
             Ok(())
         }
