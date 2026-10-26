@@ -6,7 +6,7 @@
 
 use aerie_core::{AerieError, Result};
 use aerie_llm::Message;
-use aerie_store::{append_audit, conversations};
+use aerie_store::{append_audit, bundles, conversations, fleet, jobs};
 use serde_json::json;
 use sqlx::SqlitePool;
 
@@ -58,9 +58,10 @@ pub async fn resolve(
 
 /// Runs one chat turn and returns the reply.
 ///
-/// The user message is stored before the provider call. A provider failure
-/// therefore leaves the question in the conversation and returns the error, so
-/// a retry does not lose the question.
+/// The turn sends a system message with the fleet facts before the stored
+/// history. The user message is stored before the provider call. A provider
+/// failure therefore leaves the question in the conversation and returns the
+/// error, so a retry does not lose the question.
 ///
 /// # Errors
 ///
@@ -82,7 +83,12 @@ pub async fn ask(
     // The token count is zero because the client does not report usage yet.
     conversations::append(context.pool, &conversation_id, "user", &prompt, 0).await?;
 
-    let mut messages = Vec::with_capacity(history.len() + 1);
+    let facts = facts(context.pool).await;
+    // A smaller set of facts is better than a failed turn.
+    let text = crate::prompt::system(&facts);
+
+    let mut messages = Vec::with_capacity(history.len() + 2);
+    messages.push(Message::System { content: text });
     for (role, content) in history {
         messages.push(message(&role, content)?);
     }
@@ -103,10 +109,48 @@ pub async fn ask(
             "conversation_id": conversation_id,
             "prompt_len": prompt.chars().count(),
             "reply_len": reply.chars().count(),
+            "system_hash": crate::prompt::bundle_hash()?,
         }),
     )
     .await?;
     Ok(reply)
+}
+
+/// Collects the facts for the system prompt.
+///
+/// A failed read yields the default value for that fact and a warning, so the
+/// turn continues with the facts that the hub can read.
+async fn facts(pool: &SqlitePool) -> crate::prompt::Facts {
+    let machines = match jobs::list_machines(pool).await {
+        Ok(rows) => {
+            let active = rows.iter().filter(|row| row.status == "active").count();
+            (rows.len(), active)
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "cannot read the machines for the prompt");
+            (0, 0)
+        }
+    };
+    let fleet_held = match fleet::hold(pool).await {
+        Ok(hold) => hold.map(|hold| hold.reason),
+        Err(error) => {
+            tracing::warn!(error = %error, "cannot read the fleet hold for the prompt");
+            None
+        }
+    };
+    let policy_version = match bundles::applied_policy_bundle(pool, "default").await {
+        Ok(bundle) => bundle.version,
+        Err(error) => {
+            tracing::warn!(error = %error, "cannot read the policy bundle for the prompt");
+            "unknown".to_owned()
+        }
+    };
+    crate::prompt::Facts {
+        machines: machines.0,
+        active: machines.1,
+        fleet_held,
+        policy_version,
+    }
 }
 
 /// Returns the title of a conversation that starts with this prompt.

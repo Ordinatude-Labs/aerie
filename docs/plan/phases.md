@@ -146,6 +146,7 @@ Status: started. Last update 2026-10-26.
 | The call goes through the broker | done | `crates/hub/src/provider.rs` takes a broker slot and returns `Busy` unchanged |
 | Provider test command | done | `aerie-hub provider test --base-url --model`, key on standard input only, plaintext remote URL refused |
 | Conversations and the first chat turn | done | migration 0010, `crates/store/src/conversations.rs`, `aerie-hub ask`, `chat.turn` audit with lengths only |
+| System prompt with fleet facts | done | `crates/hub/src/prompt.rs`, hashed into the `chat.turn` audit, with a fallback when a fact cannot be read |
 | Planner and orchestrator | pending | |
 | Chat surface in the UI | pending | |
 

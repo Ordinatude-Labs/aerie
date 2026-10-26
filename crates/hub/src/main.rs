@@ -12,6 +12,7 @@ mod admin;
 mod ask;
 mod broker;
 mod cli;
+mod prompt;
 mod provider;
 mod session;
 mod tls;
