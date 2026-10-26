@@ -169,12 +169,12 @@ Status: complete, with three items carried into Phase 2 by dependency. Last upda
 | macOS `.pkg` | unverified | Scripts written; needs the `macOS package` workflow to run |
 | Direct LAN mode with mutual TLS | done | TLS 1.3 with a required client certificate, a private CA, `pki issue` and `pki renew`, renewal over the authenticated session, and a `--allowed-subnet` check before the handshake |
 | Run the verification pipeline for Tailscale and Aerie artefacts | done | `aerie-install verify` checks the hash and the Ed25519 signature; `.github/workflows/release.yml` and `scripts/release.sh` build, write `SHA256SUMS`, and sign it, with the key kept off the command line |
-| Hardened mode | partial | The agent refuses the settings that hardened mode forbids (`mode: hardened`) and the doctor reports them; the dedicated user, rlimits, Landlock, and seccomp are pending |
+| Hardened mode | partial (OS controls) | The installer creates the `aerie` user and group, chowns the data directory to `0750`, and writes the agent config owned by it. The agent refuses the settings that hardened mode forbids and the doctor reports the service user. Landlock and seccomp are still absent, and the hub store commands still run as root. |
 | Sandbox rule engine | partial | `no_new_privs` through `setpriv`, validated rules, and rlimits applied at spawn, so the doctor reports `Full` where `setpriv` exists and names the reason where it does not; Landlock and seccomp are still absent |
 | Service units | done (Linux) | `installer/linux/systemd/aerie-{hub,agent}.service` |
 | Doctor | done | `aerie-hub doctor` runs 9 checks, `aerie-agent doctor` runs 7; `--json` for a script; `docs/operations/doctor.md` |
-| Kill switch, remote cancellation, fleet emergency stop | partial | Remote cancel, the fleet hold (global and per machine), and the local switch are done; step-up approval for a resume is pending |
-| Backup job scaffolding | partial | `aerie-hub backup --to <file>` writes and verifies a consistent copy, mode 0600, recorded for the doctor; encryption, signing, off-host, and a drill are pending |
+| Kill switch, remote cancellation, fleet emergency stop | done | Remote cancel, the fleet hold (global and per machine), the local switch, and a resume that needs a step-up approval for the exact action |
+| Backup job scaffolding | done | `aerie-hub backup --to <file>` writes a verified copy, encrypts it under a key wrapped by the master key, signs the header, and `restore` checks the signature and the audit chain and records the drill; an off-host target is still the operator's job |
 | CLI test client | done | `aerie-hub run`, `cancel`, and `job_status` over the admin channel; `run` waits for the exit code and reports the status |
 | Integration tests with two fake agents | done | `transport::integration::two_machines_run_their_own_jobs_and_the_queue_survives_a_restart` |
 

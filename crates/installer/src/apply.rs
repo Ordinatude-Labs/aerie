@@ -64,9 +64,17 @@ pub fn run(plan: &Plan, input: &Input, out: &mut impl Write) -> Result<Summary> 
                     path,
                     mode,
                     contents,
+                    owner,
                 } => {
                     write_file(path, *mode, contents)?;
-                    writeln!(out, "   wrote {path} with mode {mode:o}").map_err(write_error)?;
+                    set_owner(path, owner.as_deref())?;
+                    match owner {
+                        Some(owner) => {
+                            writeln!(out, "   wrote {path} with mode {mode:o} and owner {owner}")
+                        }
+                        None => writeln!(out, "   wrote {path} with mode {mode:o}"),
+                    }
+                    .map_err(write_error)?;
                     summary.changed += 1;
                 }
                 Action::RemoveFile { path } => {
@@ -290,6 +298,34 @@ fn write_file(path: &str, _mode: u32, contents: &str) -> Result<()> {
     std::fs::write(path, contents).map_err(|e| AerieError::Internal(format!("write {path}: {e}")))
 }
 
+/// Gives a file to the service user and its group.
+#[cfg(unix)]
+fn set_owner(path: &str, owner: Option<&str>) -> Result<()> {
+    let Some(owner) = owner else {
+        return Ok(());
+    };
+    let status = Command::new("chown")
+        .arg(format!("{owner}:{owner}"))
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .map_err(|e| AerieError::Internal(format!("start chown: {e}")))?;
+    if !status.success() {
+        let code = status.code().unwrap_or(1);
+        return Err(AerieError::Internal(format!(
+            "`chown {owner}:{owner} {path}` exited {code}"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_owner(_path: &str, _owner: Option<&str>) -> Result<()> {
+    Ok(())
+}
+
 /// Removes a file. Returns true when this call removed it.
 fn remove_file(path: &str) -> Result<bool> {
     check_removal_path(path)?;
@@ -371,6 +407,7 @@ mod tests {
             path: path.display().to_string(),
             mode: 0o600,
             contents: "{}".to_owned(),
+            owner: None,
         }]);
         let mut out = Vec::new();
         run(&plan, &input(), &mut out).unwrap();

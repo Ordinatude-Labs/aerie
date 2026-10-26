@@ -123,6 +123,10 @@ struct Cli {
     /// The owner name for the first account.
     #[arg(long, default_value = "owner")]
     owner: String,
+    /// The install mode: standard or hardened. Hardened creates the service
+    /// user, gives it the data directory, and writes the config for it.
+    #[arg(long, value_name = "MODE", default_value = "standard")]
+    mode: String,
     /// Print the plan and change nothing.
     #[arg(long)]
     dry_run: bool,
@@ -186,14 +190,15 @@ impl Cli {
         asks(self.non_interactive, self.interactive)
     }
 
-    fn answers(&self) -> Answers {
-        Answers {
+    fn answers(&self) -> aerie_core::Result<Answers> {
+        Ok(Answers {
             data_dir: self.data_dir.clone(),
             port: self.port,
             tailscale: !self.no_tailscale,
             owner: self.owner.clone(),
             non_interactive: self.non_interactive,
-        }
+            mode: AgentMode::parse(&self.mode)?,
+        })
     }
 }
 
@@ -334,7 +339,7 @@ fn run(cli: Cli) -> aerie_core::Result<()> {
     if cli.repair {
         return run_repair(&cli);
     }
-    let mut answers = cli.answers();
+    let mut answers = cli.answers()?;
     let mut prompter = if cli.asks() {
         Some(aerie_installer::prompt::Prompter::open()?)
     } else {

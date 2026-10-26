@@ -23,6 +23,8 @@ pub enum Step {
     Preflight,
     /// Install, log in, or verify Tailscale.
     Tailscale,
+    /// Create the group and the user that run the service.
+    ServiceUser,
     /// Create the store, the owner, and the data directory.
     Store,
     /// Create the master key and print the recovery key.
@@ -56,6 +58,7 @@ impl Step {
         match self {
             Self::Preflight => "Checks that change nothing",
             Self::Tailscale => "Tailscale",
+            Self::ServiceUser => "Service user",
             Self::Store => "Store and owner",
             Self::Keys => "Master key and recovery key",
             Self::Serve => "Publish over the tailnet",
@@ -123,6 +126,8 @@ pub enum Action {
         mode: u32,
         /// The contents.
         contents: String,
+        /// The user that owns the file, when the service user is present.
+        owner: Option<String>,
     },
     /// Remove one file. A missing file is not an error.
     RemoveFile {
@@ -142,6 +147,12 @@ impl Action {
     pub fn render(&self) -> String {
         match self {
             Self::MakeDir { path, mode } => format!("create {path} with mode {mode:o}"),
+            Self::WriteFile {
+                path,
+                mode,
+                owner: Some(owner),
+                ..
+            } => format!("write {path} with mode {mode:o} and owner {owner}"),
             Self::WriteFile { path, mode, .. } => format!("write {path} with mode {mode:o}"),
             Self::RemoveFile { path } | Self::RemoveDir { path } => format!("remove {path}"),
             Self::Run { program, args, .. } => {
@@ -207,6 +218,114 @@ impl Action {
     }
 }
 
+/// The name of the group and the user that run the service.
+pub const SERVICE_ACCOUNT: &str = "aerie";
+
+/// The mode of a data directory that the service user owns.
+pub const SERVICE_DATA_MODE: u32 = 0o750;
+
+/// The mode of a config file that the service user owns.
+pub const SERVICE_CONFIG_MODE: u32 = 0o640;
+
+/// The mode of a file that holds a key.
+///
+/// The installer writes no key file. The hub writes the master key with this
+/// mode, and the value is here so a later step uses the same number.
+pub const SERVICE_KEY_MODE: u32 = 0o600;
+
+/// The facts about the service account that a plan needs.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ServiceAccount {
+    /// True when the group exists on the host.
+    pub group: bool,
+    /// True when the user exists on the host.
+    pub user: bool,
+}
+
+impl ServiceAccount {
+    /// Reads the account files of the host.
+    #[must_use]
+    pub fn detect() -> Self {
+        Self {
+            group: account_exists(Path::new("/etc/group"), SERVICE_ACCOUNT),
+            user: account_exists(Path::new("/etc/passwd"), SERVICE_ACCOUNT),
+        }
+    }
+}
+
+/// Returns true when a colon separated account file names the account.
+///
+/// The installer reads the file and does not run `getent`, so a test can point
+/// it at a fake file.
+#[must_use]
+pub fn account_exists(file: &Path, name: &str) -> bool {
+    let Ok(text) = std::fs::read_to_string(file) else {
+        return false;
+    };
+    text.lines()
+        .any(|line| line.split(':').next().is_some_and(|field| field == name))
+}
+
+/// Returns the actions that create the group and the user.
+///
+/// A second run finds the account and reports a note, so it changes nothing.
+fn service_user_actions(account: &ServiceAccount, data_dir: &str) -> Vec<Action> {
+    let mut actions = Vec::new();
+    if account.group {
+        actions.push(Action::note(format!(
+            "the group {SERVICE_ACCOUNT} exists; it stays as it is"
+        )));
+    } else {
+        actions.push(Action::Run {
+            program: "groupadd".to_owned(),
+            args: vec!["--system".to_owned(), SERVICE_ACCOUNT.to_owned()],
+            stdin: Stdin::Empty,
+        });
+    }
+    if account.user {
+        actions.push(Action::note(format!(
+            "the user {SERVICE_ACCOUNT} exists; it stays as it is"
+        )));
+    } else {
+        actions.push(Action::Run {
+            program: "useradd".to_owned(),
+            args: vec![
+                "--system".to_owned(),
+                "--gid".to_owned(),
+                SERVICE_ACCOUNT.to_owned(),
+                "--home-dir".to_owned(),
+                data_dir.to_owned(),
+                "--shell".to_owned(),
+                "/usr/sbin/nologin".to_owned(),
+                SERVICE_ACCOUNT.to_owned(),
+            ],
+            stdin: Stdin::Empty,
+        });
+    }
+    actions
+}
+
+/// Returns the actions that give the data directory to the service user.
+fn service_data_actions(data_dir: &str) -> Vec<Action> {
+    vec![
+        Action::Run {
+            program: "chown".to_owned(),
+            args: vec![
+                format!("{SERVICE_ACCOUNT}:{SERVICE_ACCOUNT}"),
+                data_dir.to_owned(),
+            ],
+            stdin: Stdin::Empty,
+        },
+        // 0750 lets a member of the group read a device without giving the
+        // world anything.
+        Action::Run {
+            program: "chmod".to_owned(),
+            args: vec![format!("{SERVICE_DATA_MODE:o}"), data_dir.to_owned()],
+            stdin: Stdin::Empty,
+        },
+    ]
+}
+
 /// The answers that the operator gives, or that the defaults fill in.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Answers {
@@ -220,6 +339,8 @@ pub struct Answers {
     pub owner: String,
     /// True when the installer must not ask anything.
     pub non_interactive: bool,
+    /// How much the installation trusts the other users of the host.
+    pub mode: AgentMode,
 }
 
 impl Default for Answers {
@@ -230,6 +351,7 @@ impl Default for Answers {
             tailscale: true,
             owner: "owner".to_owned(),
             non_interactive: false,
+            mode: AgentMode::Standard,
         }
     }
 }
@@ -301,6 +423,23 @@ impl Plan {
 /// Returns [`AerieError::Config`] when the facts make the install unsafe, and
 /// [`AerieError::Invalid`] when an answer is impossible.
 pub fn build(answers: &Answers, readiness: Option<&Readiness>) -> Result<Plan> {
+    build_with(answers, readiness, &ServiceAccount::detect())
+}
+
+/// Builds the plan from the facts that the caller supplies.
+///
+/// The caller passes the service account facts, so a test can supply them
+/// without a host that has the account.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Config`] when the facts make the install unsafe, and
+/// [`AerieError::Invalid`] when an answer is impossible.
+pub fn build_with(
+    answers: &Answers,
+    readiness: Option<&Readiness>,
+    account: &ServiceAccount,
+) -> Result<Plan> {
     if answers.port == 0 {
         return Err(AerieError::Invalid("the port must not be zero".to_owned()));
     }
@@ -354,6 +493,13 @@ pub fn build(answers: &Answers, readiness: Option<&Readiness>) -> Result<Plan> {
         });
     }
 
+    if answers.mode == AgentMode::Hardened {
+        steps.push(PlannedStep {
+            step: Step::ServiceUser,
+            actions: service_user_actions(account, &answers.data_dir),
+        });
+    }
+
     if store_exists(&answers.data_dir) {
         steps.push(PlannedStep {
             step: Step::Store,
@@ -363,25 +509,27 @@ pub fn build(answers: &Answers, readiness: Option<&Readiness>) -> Result<Plan> {
             ))],
         });
     } else {
+        let mut actions = vec![Action::MakeDir {
+            path: answers.data_dir.clone(),
+            mode: 0o700,
+        }];
+        if answers.mode == AgentMode::Hardened {
+            actions.extend(service_data_actions(&answers.data_dir));
+        }
+        actions.push(Action::hub(
+            &answers.data_dir,
+            &[
+                "store",
+                "init",
+                "--owner",
+                answers.owner.as_str(),
+                "--password-stdin",
+            ],
+            Stdin::Password,
+        ));
         steps.push(PlannedStep {
             step: Step::Store,
-            actions: vec![
-                Action::MakeDir {
-                    path: answers.data_dir.clone(),
-                    mode: 0o700,
-                },
-                Action::hub(
-                    &answers.data_dir,
-                    &[
-                        "store",
-                        "init",
-                        "--owner",
-                        answers.owner.as_str(),
-                        "--password-stdin",
-                    ],
-                    Stdin::Password,
-                ),
-            ],
+            actions,
         });
     }
     steps.push(PlannedStep {
@@ -492,6 +640,20 @@ pub struct AgentAnswers {
 /// root that hardened mode refuses, and [`AerieError::Config`] when the config
 /// exists and `repair` is false.
 pub fn build_agent(answers: &AgentAnswers) -> Result<Plan> {
+    build_agent_with(answers, &ServiceAccount::detect())
+}
+
+/// Builds the agent plan from the facts that the caller supplies.
+///
+/// The caller passes the service account facts, so a test can supply them
+/// without a host that has the account.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for an empty value, an unsafe hub URL, or a
+/// root that hardened mode refuses, and [`AerieError::Config`] when the config
+/// exists and `repair` is false.
+pub fn build_agent_with(answers: &AgentAnswers, account: &ServiceAccount) -> Result<Plan> {
     if answers.hub_url.trim().is_empty() {
         return Err(AerieError::Invalid(
             "the hub URL must not be empty".to_owned(),
@@ -554,30 +716,46 @@ pub fn build_agent(answers: &AgentAnswers) -> Result<Plan> {
         path: answers.data_dir.clone(),
         mode: 0o700,
     });
+    let (mode, owner) = if answers.mode == AgentMode::Hardened {
+        config_actions.extend(service_data_actions(&answers.data_dir));
+        // The config holds no key, so the group may read it. A file that
+        // holds a key keeps 0600.
+        (SERVICE_CONFIG_MODE, Some(SERVICE_ACCOUNT.to_owned()))
+    } else {
+        // Standard mode keeps the current behaviour: the config stays private
+        // to the invoking user.
+        (0o600, None)
+    };
     config_actions.push(Action::WriteFile {
         path: config_path.clone(),
-        mode: 0o600,
+        mode,
         contents: agent_config_json(answers, &roots)?,
+        owner,
     });
 
-    let steps = vec![
-        PlannedStep {
-            step: Step::AgentConfig,
-            actions: config_actions,
-        },
-        PlannedStep {
-            step: Step::AgentEnrol,
-            actions: vec![Action::agent(
-                &config_path,
-                &["enrol", "--hub", answers.hub_url.as_str(), "--token-stdin"],
-                Stdin::Token,
-            )],
-        },
-        PlannedStep {
-            step: Step::AgentDoctor,
-            actions: vec![Action::agent(&config_path, &["doctor"], Stdin::Empty)],
-        },
-    ];
+    let mut steps = Vec::new();
+    if answers.mode == AgentMode::Hardened {
+        steps.push(PlannedStep {
+            step: Step::ServiceUser,
+            actions: service_user_actions(account, &answers.data_dir),
+        });
+    }
+    steps.push(PlannedStep {
+        step: Step::AgentConfig,
+        actions: config_actions,
+    });
+    steps.push(PlannedStep {
+        step: Step::AgentEnrol,
+        actions: vec![Action::agent(
+            &config_path,
+            &["enrol", "--hub", answers.hub_url.as_str(), "--token-stdin"],
+            Stdin::Token,
+        )],
+    });
+    steps.push(PlannedStep {
+        step: Step::AgentDoctor,
+        actions: vec![Action::agent(&config_path, &["doctor"], Stdin::Empty)],
+    });
     Ok(Plan {
         steps,
         base_url: None,
@@ -1039,7 +1217,7 @@ mod tests {
     }
 
     #[test]
-    fn the_agent_plan_writes_a_private_config() {
+    fn the_hardened_agent_plan_writes_a_group_readable_config() {
         let dir = tempfile::tempdir().unwrap();
         let plan = build_agent(&agent_answers(dir.path())).unwrap();
         let write = plan
@@ -1051,11 +1229,13 @@ mod tests {
                     path,
                     mode,
                     contents,
-                } => Some((path, mode, contents)),
+                    owner,
+                } => Some((path, mode, contents, owner)),
                 _ => None,
             })
             .unwrap();
-        assert_eq!(*write.1, 0o600);
+        assert_eq!(*write.1, 0o640);
+        assert_eq!(write.3.as_deref(), Some("aerie"));
         assert!(write.0.ends_with(AGENT_CONFIG_FILE));
         let value: serde_json::Value = serde_json::from_str(write.2).unwrap();
         assert_eq!(value["hub_url"], "wss://hub.example.ts.net/agent");
@@ -1065,6 +1245,101 @@ mod tests {
         assert!(plan.needs_token());
         assert!(!plan.needs_password());
         assert!(plan.render().contains("--token-stdin"));
+    }
+
+    #[test]
+    fn the_standard_agent_plan_keeps_the_config_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let answers = AgentAnswers {
+            mode: AgentMode::Standard,
+            ..agent_answers(dir.path())
+        };
+        let plan = build_agent(&answers).unwrap();
+        let write = plan
+            .steps
+            .iter()
+            .flat_map(|step| &step.actions)
+            .find_map(|action| match action {
+                Action::WriteFile { mode, owner, .. } => Some((mode, owner)),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(*write.0, 0o600);
+        assert!(write.1.is_none());
+        assert!(!plan.steps.iter().any(|step| step.step == Step::ServiceUser));
+        assert!(!plan.render().contains("useradd"));
+    }
+
+    #[test]
+    fn the_hardened_hub_plan_creates_the_service_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data").display().to_string();
+        let answers = Answers {
+            data_dir: data_dir.clone(),
+            mode: AgentMode::Hardened,
+            tailscale: false,
+            ..Answers::default()
+        };
+        let plan = build_with(&answers, None, &ServiceAccount::default()).unwrap();
+        let text = plan.render();
+        assert!(text.contains("groupadd --system aerie"));
+        assert!(text.contains("useradd --system --gid aerie"));
+        assert!(text.contains(&format!("--home-dir {data_dir}")));
+        assert!(text.contains(&format!("chown aerie:aerie {data_dir}")));
+        assert!(text.contains(&format!("chmod 750 {data_dir}")));
+        let steps: Vec<Step> = plan.steps.iter().map(|step| step.step).collect();
+        let user = steps.iter().position(|step| *step == Step::ServiceUser);
+        let store = steps.iter().position(|step| *step == Step::Store);
+        assert!(user < store, "the service user comes before the store");
+    }
+
+    #[test]
+    fn the_standard_hub_plan_creates_no_service_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let answers = Answers {
+            data_dir: dir.path().join("data").display().to_string(),
+            tailscale: false,
+            ..Answers::default()
+        };
+        let plan = build_with(&answers, None, &ServiceAccount::default()).unwrap();
+        let text = plan.render();
+        assert!(!text.contains("useradd"));
+        assert!(!text.contains("groupadd"));
+        assert!(!text.contains("chown"));
+        assert!(!plan.steps.iter().any(|step| step.step == Step::ServiceUser));
+    }
+
+    #[test]
+    fn a_second_run_notes_an_existing_service_user() {
+        let answers = Answers {
+            mode: AgentMode::Hardened,
+            tailscale: false,
+            ..Answers::default()
+        };
+        let account = ServiceAccount {
+            group: true,
+            user: true,
+        };
+        let plan = build_with(&answers, None, &account).unwrap();
+        let text = plan.render();
+        assert!(!text.contains("useradd"));
+        assert!(!text.contains("groupadd"));
+        assert!(text.contains("the group aerie exists"));
+        assert!(text.contains("the user aerie exists"));
+    }
+
+    #[test]
+    fn the_account_check_reads_a_fake_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("passwd");
+        std::fs::write(
+            &file,
+            "root:x:0:0:root:/root:/bin/sh\naerie:x:999:999::/var/lib/aerie:/sbin/nologin\n",
+        )
+        .unwrap();
+        assert!(account_exists(&file, "aerie"));
+        assert!(!account_exists(&file, "other"));
+        assert!(!account_exists(&dir.path().join("absent"), "aerie"));
     }
 
     #[test]

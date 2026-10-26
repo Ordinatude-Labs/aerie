@@ -57,6 +57,9 @@ pub enum Request {
         job: String,
     },
     /// Cancel every running job and dispatch no new one.
+    ///
+    /// A stop carries no approval. Stopping is the safe direction, so it needs
+    /// no step-up.
     FleetStop {
         /// Why the fleet is stopping.
         reason: String,
@@ -65,10 +68,16 @@ pub enum Request {
         machine: Option<String>,
     },
     /// Dispatch jobs again.
+    ///
+    /// A release needs a step-up approval for the exact action, so a person
+    /// cannot undo an emergency stop with one command.
     FleetRelease {
         /// The machine to release. When absent, the global hold is released.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         machine: Option<String>,
+        /// The approval identifier for this release.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval: Option<String>,
     },
     /// Report the hold and the running jobs.
     FleetStatus {
@@ -261,10 +270,12 @@ async fn answer(context: &Arc<HubContext>, request: Request) -> Response {
                 Err(error) => from_error(&error),
             }
         }
-        Request::FleetRelease { machine } => match release(context, machine.as_deref()).await {
-            Ok(response) => response,
-            Err(error) => from_error(&error),
-        },
+        Request::FleetRelease { machine, approval } => {
+            match release(context, machine.as_deref(), approval.as_deref()).await {
+                Ok(response) => response,
+                Err(error) => from_error(&error),
+            }
+        }
         Request::FleetStatus { machine } => match fleet_status(context, machine.as_deref()).await {
             Ok(response) => response,
             Err(error) => from_error(&error),
@@ -280,18 +291,96 @@ async fn known_machine(context: &Arc<HubContext>, machine: &str) -> Result<Machi
     Ok(machine_id)
 }
 
+/// Returns the argument vector that names one release action.
+///
+/// A global release is `["fleet", "release"]`. A scoped release appends the
+/// machine identifier, so a grant for one machine never releases another.
+#[must_use]
+pub(crate) fn release_action(machine: Option<&str>) -> Vec<String> {
+    let mut argv = vec!["fleet".to_owned(), "release".to_owned()];
+    if let Some(machine) = machine {
+        argv.push(machine.to_owned());
+    }
+    argv
+}
+
+/// Returns the machine row of the hub host, when one exists.
+///
+/// The hub has no machine identity of its own. A hub host that also runs the
+/// agent has one, and the local machine row carries the host name. A global
+/// release uses that row, because an approval always belongs to a machine.
+pub(crate) async fn hub_machine_id(pool: &sqlx::SqlitePool) -> Result<Option<String>> {
+    let hostname = aerie_core::host::host_name_or_unknown();
+    let id: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM machines WHERE hostname = ? AND status = 'active' \
+         ORDER BY created_at ASC, id ASC LIMIT 1",
+    )
+    .bind(hostname)
+    .fetch_optional(pool)
+    .await?;
+    Ok(id)
+}
+
 /// Clears a hold and records that it did.
 ///
 /// The hold is global when `machine` is absent, and scoped to one machine
-/// otherwise.
+/// otherwise. A release needs an unconsumed approval for the exact action. The
+/// approval is consumed before the hold is cleared, so a failure never clears a
+/// hold without spending the grant.
 #[cfg(unix)]
-async fn release(context: &Arc<HubContext>, machine: Option<&str>) -> Result<Response> {
+async fn release(
+    context: &Arc<HubContext>,
+    machine: Option<&str>,
+    approval: Option<&str>,
+) -> Result<Response> {
     let pool = context.store.pool();
-    let Some(machine) = machine else {
+    let target = match machine {
+        Some(machine) => Some(known_machine(context, machine).await?.to_string()),
+        None => None,
+    };
+    let argv = release_action(target.as_deref());
+    let action_hash = aerie_policy::grant::action_hash(&argv);
+    let approval_machine = match &target {
+        Some(machine_id) => machine_id.clone(),
+        None => hub_machine_id(pool).await?.ok_or_else(|| {
+            AerieError::Invalid(
+                "a global release needs an approval issued for the hub machine, and this hub has \
+                 no machine row"
+                    .to_owned(),
+            )
+        })?,
+    };
+    let Some(approval_id) =
+        aerie_store::approvals::find_unconsumed(pool, &approval_machine, &action_hash).await?
+    else {
+        return Err(AerieError::Invalid(format!(
+            "a release needs a step-up approval; run `aerie-hub approve --machine \
+             {approval_machine} {}`",
+            argv.join(" ")
+        )));
+    };
+    if approval.is_some_and(|requested| requested != approval_id) {
+        return Err(AerieError::Invalid(
+            "the approval is not the unused grant for this release".to_owned(),
+        ));
+    }
+    if !aerie_store::approvals::consume(pool, &approval_id).await? {
+        return Err(AerieError::Invalid(
+            "the approval was already used or has expired".to_owned(),
+        ));
+    }
+
+    let Some(machine_id) = target else {
         let was_held = aerie_store::fleet::clear_hold(pool).await?;
         if was_held {
-            aerie_store::append_audit(pool, None, None, "fleet.release", &serde_json::json!({}))
-                .await?;
+            aerie_store::append_audit(
+                pool,
+                None,
+                None,
+                "fleet.release",
+                &serde_json::json!({"approval_id": approval_id}),
+            )
+            .await?;
             tracing::warn!("the fleet hold is released");
         }
         return Ok(Response::Fleet {
@@ -306,15 +395,14 @@ async fn release(context: &Arc<HubContext>, machine: Option<&str>) -> Result<Res
             machine: None,
         });
     };
-    let machine_id = known_machine(context, machine).await?;
-    let was_held = aerie_store::fleet::clear_machine_hold(pool, &machine_id.to_string()).await?;
+    let was_held = aerie_store::fleet::clear_machine_hold(pool, &machine_id).await?;
     if was_held {
         aerie_store::append_audit(
             pool,
             None,
             None,
             "fleet.release",
-            &serde_json::json!({"machine_id": machine_id.to_string()}),
+            &serde_json::json!({"machine_id": machine_id, "approval_id": approval_id}),
         )
         .await?;
         tracing::warn!(machine_id = %machine_id, "the machine hold is released");
@@ -327,10 +415,8 @@ async fn release(context: &Arc<HubContext>, machine: Option<&str>) -> Result<Res
             "the machine was not held".to_owned()
         },
         since: 0,
-        running: running_machine(context, &machine_id.to_string())
-            .await
-            .unwrap_or(0),
-        machine: Some(machine_id.to_string()),
+        running: running_machine(context, &machine_id).await.unwrap_or(0),
+        machine: Some(machine_id),
     })
 }
 
@@ -686,6 +772,11 @@ mod tests {
     fn a_scoped_fleet_request_round_trips() {
         request_round_trips(Request::FleetRelease {
             machine: Some("m-1".to_owned()),
+            approval: None,
+        });
+        request_round_trips(Request::FleetRelease {
+            machine: Some("m-1".to_owned()),
+            approval: Some("a-1".to_owned()),
         });
         request_round_trips(Request::FleetStatus {
             machine: Some("m-1".to_owned()),
@@ -697,7 +788,11 @@ mod tests {
     fn an_unscoped_fleet_request_round_trips_without_a_machine() {
         let text = serde_json::to_string(&Request::FleetStatus { machine: None }).unwrap();
         assert_eq!(text, r#"{"request":"fleet_status"}"#);
-        let text = serde_json::to_string(&Request::FleetRelease { machine: None }).unwrap();
+        let text = serde_json::to_string(&Request::FleetRelease {
+            machine: None,
+            approval: None,
+        })
+        .unwrap();
         assert_eq!(text, r#"{"request":"fleet_release"}"#);
         assert_eq!(
             serde_json::from_str::<Request>(r#"{"request":"fleet_stop","reason":"drill"}"#)
@@ -859,6 +954,101 @@ mod tests {
                 "unexpected error: {error:?}"
             );
             assert_eq!(aerie_store::test_support::job_count(store.pool()).await, 0);
+        }
+
+        async fn release_grant(store: &Store) -> String {
+            let owner = aerie_store::current_owner(store.pool()).await.unwrap();
+            let hash = aerie_policy::grant::action_hash(&release_action(Some(MACHINE)));
+            aerie_store::approvals::issue(
+                store.pool(),
+                MACHINE,
+                &hash,
+                &owner.user_id.to_string(),
+                300,
+                "",
+            )
+            .await
+            .unwrap()
+        }
+
+        async fn hold(store: &Store) {
+            aerie_store::fleet::hold_machine(store.pool(), MACHINE, "drill")
+                .await
+                .unwrap();
+        }
+
+        #[tokio::test]
+        async fn a_release_without_an_approval_is_refused_and_the_hold_stays() {
+            let (context, store) = context().await;
+            hold(&store).await;
+            let error = release(&context, Some(MACHINE), None).await.unwrap_err();
+            assert!(
+                matches!(error, AerieError::Invalid(_)),
+                "unexpected error: {error:?}"
+            );
+            assert!(
+                aerie_store::fleet::machine_hold(store.pool(), MACHINE)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+        }
+
+        #[tokio::test]
+        async fn a_release_with_a_consumed_approval_is_refused() {
+            let (context, store) = context().await;
+            let id = release_grant(&store).await;
+            assert!(
+                aerie_store::approvals::consume(store.pool(), &id)
+                    .await
+                    .unwrap()
+            );
+            hold(&store).await;
+            let error = release(&context, Some(MACHINE), Some(&id))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, AerieError::Invalid(_)),
+                "unexpected error: {error:?}"
+            );
+            assert!(
+                aerie_store::fleet::machine_hold(store.pool(), MACHINE)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+        }
+
+        #[tokio::test]
+        async fn a_release_with_a_fresh_approval_clears_the_hold_and_consumes_it() {
+            let (context, store) = context().await;
+            let id = release_grant(&store).await;
+            hold(&store).await;
+            let response = release(&context, Some(MACHINE), Some(&id)).await.unwrap();
+            match response {
+                Response::Fleet {
+                    held,
+                    reason,
+                    machine,
+                    ..
+                } => {
+                    assert!(!held);
+                    assert!(reason.is_empty());
+                    assert_eq!(machine.as_deref(), Some(MACHINE));
+                }
+                other => panic!("unexpected answer: {other:?}"),
+            }
+            assert!(
+                aerie_store::fleet::machine_hold(store.pool(), MACHINE)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                !aerie_store::approvals::consume(store.pool(), &id)
+                    .await
+                    .unwrap()
+            );
         }
     }
 }

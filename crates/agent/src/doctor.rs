@@ -29,7 +29,7 @@ pub fn check(config_path: Option<&Path>) -> Result<()> {
     config.validate()?;
     let bundle = PolicyBundle::from_json(DEFAULT_POLICY_BUNDLE)?;
     let capabilities = aerie_policy::CapabilitySet::baseline();
-    check_data_dir(config.data_dir.as_deref())?;
+    check_data_dir(config.data_dir.as_deref(), config.mode)?;
     let probe = crate::egress::probe();
     if config.egress == crate::egress::EgressMode::Netns && !probe.isolated {
         tracing::warn!(
@@ -173,14 +173,14 @@ pub fn doctor(config_path: Option<&Path>) -> Result<Report> {
             "create it with mode 0700 and hand it to the service user",
         )),
         Some(dir) => match mode_of(dir) {
-            Some(mode) if mode & 0o077 == 0 => report.push(Finding::pass(
+            Some(mode) if private_enough(mode, config.mode) => report.push(Finding::pass(
                 "data-directory",
                 &format!("{} with mode {mode:o}", dir.display()),
             )),
             Some(mode) => report.push(Finding::fail(
                 "data-directory",
                 &format!("{} has mode {mode:o}", dir.display()),
-                "chmod 700 the data directory",
+                "remove the group and world access from the data directory",
             )),
             None => report.push(Finding::warn(
                 "data-directory",
@@ -189,6 +189,8 @@ pub fn doctor(config_path: Option<&Path>) -> Result<Report> {
             )),
         },
     }
+
+    report.push(service_user(&config));
 
     if let Some(dir) = config.data_dir.as_deref() {
         let identity = dir.join(crate::transport::IDENTITY_FILE);
@@ -304,7 +306,74 @@ fn mode_of(_path: &Path) -> Option<u32> {
     None
 }
 
-fn check_data_dir(path: Option<&Path>) -> Result<()> {
+/// Returns true when the mode keeps the directory from the other users.
+///
+/// Hardened mode gives the directory to the service group with mode 0750, so
+/// the group may read and traverse it. The world gets nothing in either mode.
+fn private_enough(mode: u32, agent_mode: AgentMode) -> bool {
+    match agent_mode {
+        AgentMode::Hardened => mode & 0o027 == 0,
+        AgentMode::Standard => mode & 0o077 == 0,
+    }
+}
+
+/// Returns the finding for the user that runs the agent and owns the data.
+fn service_user(config: &AgentConfig) -> Finding {
+    let uid = effective_uid();
+    if config.mode == AgentMode::Hardened && uid == 0 {
+        return Finding::fail(
+            "service-user",
+            "the agent runs as root in hardened mode",
+            "run the agent as the aerie service user",
+        );
+    }
+    let Some(dir) = config.data_dir.as_deref() else {
+        return Finding::warn(
+            "service-user",
+            "no data directory is configured",
+            "set data_dir, or the owner cannot be checked",
+        );
+    };
+    match owner_of(dir) {
+        Some(owner) if uid != 0 && owner == uid => Finding::pass(
+            "service-user",
+            &format!("the data directory belongs to uid {uid}"),
+        ),
+        Some(owner) => Finding::warn(
+            "service-user",
+            &format!("{} belongs to uid {owner}, not uid {uid}", dir.display()),
+            "chown the data directory to the service user",
+        ),
+        None => Finding::warn(
+            "service-user",
+            "the data directory owner cannot be read on this host",
+            "",
+        ),
+    }
+}
+
+#[cfg(unix)]
+fn effective_uid() -> u32 {
+    rustix::process::geteuid().as_raw()
+}
+
+#[cfg(not(unix))]
+fn effective_uid() -> u32 {
+    0
+}
+
+#[cfg(unix)]
+fn owner_of(path: &Path) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|meta| meta.uid())
+}
+
+#[cfg(not(unix))]
+fn owner_of(_path: &Path) -> Option<u32> {
+    None
+}
+
+fn check_data_dir(path: Option<&Path>, agent_mode: AgentMode) -> Result<()> {
     let Some(path) = path else {
         return Ok(());
     };
@@ -322,9 +391,9 @@ fn check_data_dir(path: Option<&Path>) -> Result<()> {
             .permissions()
             .mode()
             & 0o777;
-        if mode & 0o077 != 0 {
+        if !private_enough(mode, agent_mode) {
             return Err(AerieError::Config(format!(
-                "the data directory mode is {mode:o}; it must be 0700"
+                "the data directory mode is {mode:o}; it must be 0700, or 0750 in hardened mode"
             )));
         }
     }
@@ -340,6 +409,21 @@ mod tests {
         let report = doctor(Some(Path::new("/nonexistent/agent.json"))).expect("a report");
         assert_eq!(report.findings.len(), 1);
         assert_eq!(report.failures(), 1);
+    }
+
+    #[test]
+    fn the_service_user_finding_follows_the_data_directory_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = AgentConfig {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..AgentConfig::default()
+        };
+        let finding = service_user(&config);
+        assert_eq!(finding.check.name, "service-user");
+        #[cfg(unix)]
+        if effective_uid() != 0 {
+            assert_eq!(finding.check.state, aerie_installer::preflight::State::Pass);
+        }
     }
 
     #[test]

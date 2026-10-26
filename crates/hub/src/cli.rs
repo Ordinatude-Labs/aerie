@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use aerie_core::{AerieError, Result};
 use aerie_policy::PolicyBundle;
 use aerie_store::RecoveryKey;
-use aerie_store::secret_store::MasterKey;
+use aerie_store::secret_store::{MasterKey, SecretStore};
 use aerie_store::{
     BundleStatus, Store, append_audit, bootstrap_owner, current_owner, record_policy_bundle,
     record_prompt_bundle, verify_chain,
@@ -80,11 +80,29 @@ pub enum Command {
         #[arg(long, default_value_t = 5)]
         heartbeat: u32,
     },
-    /// Write a consistent copy of the database and verify it.
+    /// Write an encrypted, signed copy of the database and verify it.
     Backup {
-        /// The file to write. It must not exist.
+        /// The file to write. The plaintext copy is removed after encryption.
         #[arg(long)]
         to: std::path::PathBuf,
+        /// The Ed25519 secret key in a hex file. The file must be mode 0600.
+        #[arg(long, value_name = "HEX FILE")]
+        signing_key: std::path::PathBuf,
+        /// Print the summary as JSON, for a script.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify and restore an encrypted backup into a new file.
+    Restore {
+        /// The encrypted backup, `<name>.enc`. Its `.sig` file sits beside it.
+        #[arg(long, value_name = "FILE")]
+        from: std::path::PathBuf,
+        /// The new database file. It must not exist.
+        #[arg(long, value_name = "FILE")]
+        to: std::path::PathBuf,
+        /// The Ed25519 public key in a hex file.
+        #[arg(long, value_name = "HEX FILE")]
+        signing_key: std::path::PathBuf,
         /// Print the summary as JSON, for a script.
         #[arg(long)]
         json: bool,
@@ -210,11 +228,14 @@ pub enum FleetAction {
         #[arg(long)]
         machine: Option<String>,
     },
-    /// Dispatch jobs again.
+    /// Dispatch jobs again. A release needs a step-up approval.
     Release {
         /// Release only this machine.
         #[arg(long)]
         machine: Option<String>,
+        /// The approval identifier for this release.
+        #[arg(long)]
+        approval: Option<String>,
     },
     /// Report the hold and the running jobs.
     Status {
@@ -518,7 +539,17 @@ impl Cli {
             Command::Machine { action } => run_machine(store.pool(), action).await,
             Command::Pki { action } => run_pki(store.pool(), action).await,
             Command::Fleet { action } => run_fleet(&data_dir, store.pool(), action).await,
-            Command::Backup { to, json } => backup(&store, &to, json).await,
+            Command::Backup {
+                to,
+                signing_key,
+                json,
+            } => backup(&data_dir, &store, &to, &signing_key, json).await,
+            Command::Restore {
+                from,
+                to,
+                signing_key,
+                json,
+            } => restore(&data_dir, &store, &from, &to, &signing_key, json).await,
             Command::Doctor { json } => doctor(&data_dir, &store, json).await,
             // The provider command returned before the store opened.
             Command::Provider { action } => run_provider(action).await,
@@ -577,17 +608,20 @@ impl Cli {
     }
 }
 
-/// Queues a job over the admin channel and waits for it.
-///
-/// The command never touches the database: it asks the listener, which owns it.
-/// That is what lets a command line live somewhere other than the hub once the
-/// remote API exists.
 /// Writes a backup and reports it.
-async fn backup(store: &Store, to: &std::path::Path, json: bool) -> Result<()> {
-    let backup = aerie_store::backup::snapshot(store.pool(), to).await?;
+async fn backup(
+    data_dir: &Path,
+    store: &Store,
+    to: &Path,
+    signing_key: &Path,
+    json: bool,
+) -> Result<()> {
+    let master = open_master(data_dir)?;
+    let backup = aerie_store::backup::create(store.pool(), &master, to, signing_key).await?;
     if json {
         let body = json!({
             "path": backup.path,
+            "signature": backup.signature,
             "schema_version": backup.schema_version,
             "audit_rows": backup.audit_rows,
             "audit_head": backup.audit_head,
@@ -608,8 +642,9 @@ async fn backup(store: &Store, to: &std::path::Path, json: bool) -> Result<()> {
         );
         tracing::info!(
             path = %backup.path,
+            signature = %backup.signature,
             audit_head = %backup.audit_head,
-            "backup written and verified"
+            "backup encrypted, signed, and verified"
         );
     }
     append_audit(
@@ -617,10 +652,73 @@ async fn backup(store: &Store, to: &std::path::Path, json: bool) -> Result<()> {
         None,
         None,
         "backup.written",
-        &json!({"path": backup.path, "audit_head": backup.audit_head, "bytes": backup.bytes}),
+        &json!({
+            "path": backup.path,
+            "signature": backup.signature,
+            "audit_head": backup.audit_head,
+            "bytes": backup.bytes,
+        }),
     )
     .await?;
     Ok(())
+}
+
+/// Verifies and restores a backup, then records the drill on this hub.
+async fn restore(
+    data_dir: &Path,
+    store: &Store,
+    from: &Path,
+    to: &Path,
+    signing_key: &Path,
+    json: bool,
+) -> Result<()> {
+    let master = open_master(data_dir)?;
+    let restored = aerie_store::backup::restore(&master, from, to, signing_key).await?;
+    aerie_store::backup::record_restore(store.pool(), to).await?;
+    append_audit(
+        store.pool(),
+        None,
+        None,
+        "backup.restore_drill",
+        &json!({"source": from.display().to_string(), "target": restored.path}),
+    )
+    .await?;
+    if json {
+        println!(
+            "{}",
+            json!({
+                "path": restored.path,
+                "schema_version": restored.schema_version,
+                "audit_rows": restored.audit_rows,
+                "audit_head": restored.audit_head,
+            })
+        );
+    } else {
+        println!(
+            "{}: {} migrations, {} audit rows restored",
+            restored.path, restored.schema_version, restored.audit_rows
+        );
+        tracing::info!(
+            path = %restored.path,
+            source = %from.display(),
+            audit_head = %restored.audit_head,
+            "backup restored and its chain verified"
+        );
+    }
+    Ok(())
+}
+
+/// Loads the master key that this hub already has.
+fn open_master(data_dir: &Path) -> Result<SecretStore> {
+    let path = data_dir.join("master.key");
+    if !path.is_file() {
+        return Err(AerieError::NotFound(format!(
+            "no master key at {}; this hub cannot wrap or open a backup",
+            path.display()
+        )));
+    }
+    let master = MasterKey::load_or_create(&path)?;
+    SecretStore::new(&master)
 }
 
 /// Runs a fleet action over the admin channel.
@@ -634,9 +732,34 @@ async fn run_fleet(
             reason,
             machine: scoped_machine(pool, machine).await?,
         },
-        FleetAction::Release { machine } => crate::admin::Request::FleetRelease {
-            machine: scoped_machine(pool, machine).await?,
-        },
+        FleetAction::Release { machine, approval } => {
+            let machine = scoped_machine(pool, machine).await?;
+            let approval = match approval {
+                Some(approval) => Some(approval),
+                None => {
+                    let argv = crate::admin::release_action(machine.as_deref());
+                    let approver_machine = match &machine {
+                        Some(machine_id) => machine_id.clone(),
+                        None => crate::admin::hub_machine_id(pool).await?.ok_or_else(|| {
+                            AerieError::Invalid(
+                                "a global release needs an approval issued for the hub machine, \
+                                 and this hub has no machine row"
+                                    .to_owned(),
+                            )
+                        })?,
+                    };
+                    println!(
+                        "aerie-hub approve --machine {approver_machine} {}",
+                        argv.join(" ")
+                    );
+                    return Err(AerieError::Invalid(
+                        "a release needs a step-up approval; the approve command above issues it"
+                            .to_owned(),
+                    ));
+                }
+            };
+            crate::admin::Request::FleetRelease { machine, approval }
+        }
         FleetAction::Status { machine } => crate::admin::Request::FleetStatus {
             machine: scoped_machine(pool, machine).await?,
         },
@@ -1262,14 +1385,21 @@ async fn doctor(data_dir: &std::path::Path, store: &Store, as_json: bool) -> Res
         ));
     }
 
+    let now = aerie_core::now_unix();
+    let drill = aerie_store::backup::last_restore(pool)
+        .await
+        .unwrap_or(None);
+    let drill_ok = drill
+        .as_ref()
+        .is_some_and(|(when, _)| now.saturating_sub(*when) <= 30 * 86_400);
     match aerie_store::backup::last(pool).await {
         Ok(None) => report.push(Finding::warn(
             "backup",
             "no backup has succeeded on this hub",
-            "run `aerie-hub backup --to /var/backups/aerie/<name>.db`",
+            "run `aerie-hub backup --to /var/backups/aerie/<name>.db --signing-key <key file>`",
         )),
         Ok(Some((when, path))) => {
-            let age = aerie_core::now_unix().saturating_sub(when);
+            let age = now.saturating_sub(when);
             let days = age / 86_400;
             if !std::path::Path::new(&path).is_file() {
                 // The record says a backup exists and the file does not. A
@@ -1286,10 +1416,23 @@ async fn doctor(data_dir: &std::path::Path, store: &Store, as_json: bool) -> Res
                     &format!("the last backup was {days} days ago: {path}"),
                     "run `aerie-hub backup` again, and keep the copy off this machine",
                 ));
-            } else {
+            } else if drill_ok {
                 report.push(Finding::pass(
                     "backup",
-                    &format!("the last backup is {age}s old"),
+                    &format!("the last backup is {age}s old and a restore drill succeeded"),
+                ));
+            } else {
+                let note = match &drill {
+                    Some((when, where_)) => format!(
+                        "the last restore drill was {} days ago and wrote {where_}",
+                        now.saturating_sub(*when) / 86_400
+                    ),
+                    None => "no restore drill has succeeded".to_owned(),
+                };
+                report.push(Finding::warn(
+                    "backup",
+                    &format!("{note}; the last backup is {age}s old: {path}"),
+                    "run `aerie-hub restore --from <name>.enc --to <new file> --signing-key <public key file>`",
                 ));
             }
         }
