@@ -750,6 +750,28 @@ fn group_members(leader: Option<u32>) -> Vec<u32> {
     members
 }
 
+/// Freezes a job group for the unknown-failure lane, before a kill.
+///
+/// The lane calls this when the reason is an unknown failure, because the
+/// process state is evidence and a kill destroys it. An owner cancel does not
+/// call it: that path kills the group, and a kill is the design there.
+///
+/// The hub names the reason in `JobCancel`, but the runner receives the cancel
+/// as a plain boolean. No caller in this crate can pass the reason yet, so this
+/// entry point stays `pub(crate)` and unused until the cancel channel carries
+/// the reason. The freeze order and the report are proven by the tests in
+/// [`crate::freeze`].
+#[cfg(unix)]
+#[allow(dead_code)] // No caller can name the reason yet; see the doc comment.
+pub(crate) fn freeze_job_group(
+    pgid: u32,
+    cgroup: Option<&std::path::Path>,
+    reason: &str,
+) -> Result<crate::freeze::Report> {
+    let freeze = crate::freeze::Freeze::new(pgid, cgroup, reason);
+    freeze.freeze(&mut crate::freeze::NftRevoke::for_group(pgid))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

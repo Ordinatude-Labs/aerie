@@ -1184,10 +1184,15 @@ pub async fn session(
                             }
                             Payload::JobCancel(cancel) => {
                                 let landed = running.cancel(&cancel.job_id.to_string());
+                                // The reason is part of the record. A stop that
+                                // does not say why cannot be told apart from an
+                                // owner cancel, and the freeze path needs that
+                                // difference.
                                 tracing::info!(
                                     job_id = %cancel.job_id,
                                     landed,
                                     running = running.len(),
+                                    reason = %cancel.reason,
                                     "cancel requested"
                                 );
                             }
