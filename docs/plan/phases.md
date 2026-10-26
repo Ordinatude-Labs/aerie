@@ -187,17 +187,20 @@ Status: started. Last update 2026-10-26.
 | Unknown-failure lane: a closed reason set | done | migration 0018, `crates/store/src/unclassified.rs`; a reason outside the eight that the schema lists cannot be stored, and a stored value the code does not know is an integrity error |
 | Lane stages move forward only | done | `frozen`, `snapshotted`, `triaged`, `promoted`; each step refuses the wrong current stage and names it, and a trigger rejects DELETE |
 | A case holds the machine that runs it | done | entry calls `fleet::hold_machine` for the named machine and sets no global hold, so unrelated work continues; a test asserts the global hold stays clear |
+| A case stops the work that is already running | done | entry asks the machine's running jobs to stop with the `unclassified` reason, so the agent freezes before it kills; two tests cover a case with a machine and a case without one |
 | A new failure type is data | done | `failure_catalog` holds the code, the postmortem, the recovery path, and the detector; `promote` writes it in the same transaction as the stage |
 | `unclassified enter`, `show`, `list`, `snapshot`, `triage`, `promote` | done | `aerie-hub unclassified`, audited with the case id and the stage, never the detail text |
 | Freeze mechanics: egress revoke, then SIGSTOP, then cgroup freeze, then a verified report | done | `crates/agent/src/freeze.rs`; the order is fixed and testable without root, a missing `cgroup.freeze` is not an error, and the report separates live processes from running ones |
 | Stop verification | done | `verify` reads the process group from `/proc`, counts listening sockets through `/proc/net/tcp` and the socket inodes, and errors rather than guessing when a table cannot be read |
 | A live caller for the freeze | done | migration 0019, `jobs.cancel_reason` from the closed set `owner`, `fleet`, `unclassified`; the hub sends the code, the agent maps it, an unknown code maps to `owner`, and an `unclassified` cancel freezes and then kills, with a `job.frozen` row that holds the counts and the summary |
-| Hold a frozen job until the owner decides, instead of killing it after the snapshot | pending | plan §7.40 |
+| Hold a frozen job until the owner decides, instead of killing it after the snapshot | pending | plan §7.40. The blocker is not the stop, which works, but ownership: a held job's pipes belong to the runner task, so the state has to survive the task, and that needs a `held` job status, a resume command over the wire, and a session that keeps the pipes. A hold with a timeout would leave the lane on a timer, which the plan forbids |
 | A triage bot whose family is not in the bundle | pending | plan §7.40 |
 | Timer escalation, and dependent tasks waiting | pending | plan §7.40; no case leaves the lane on a timer, and no timer exists yet |
 | Guardrails with a sabotage and a clean fixture | done | `crates/eval/guardrails.json` and `crates/eval/src/guardrails.rs`; four checks over the real classifier, a closed check registry, and a run in the gate |
 | A guardrail that stops firing raises an alarm | done | `SabotageDidNotFire` and `CleanFired` are failures with a non-zero exit; the shipped file must name every check in the registry, so a deleted guardrail fails instead of passing by being absent |
-| Retrospective from a finished or resolved case to a guardrail candidate | pending | plan §7.41; the fixture suite exists, the retrospective that proposes a new pair does not |
+| Retrospective from a finished or resolved case to a guardrail candidate | done | migration 0020, `crates/store/src/retrospective.rs`; a finding is classified by mechanism, the class sets the threshold (1 for security, data integrity, destructive action, and fabricated evidence, 2 for high, 3 for other), and one candidate row per mechanism rises in place across projects |
+| A retrospective costs a fixed budget | done | the budget is recorded at open time and a spend that would pass it is refused with both numbers in the message |
+| A retrospective opens only on a promoted case | done | `retrospective open-case` reads the case, refuses any other stage with the stage named, and takes the project and subject from the case |
 
 ## Phase 5 status
 

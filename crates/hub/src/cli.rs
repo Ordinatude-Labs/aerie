@@ -253,6 +253,12 @@ pub enum Command {
         #[command(subcommand)]
         action: UnclassifiedAction,
     },
+    /// Retrospective commands for the learning loop.
+    Retrospective {
+        /// The retrospective action.
+        #[command(subcommand)]
+        action: RetrospectiveAction,
+    },
     /// Machine commands.
     Machine {
         /// The machine action.
@@ -863,6 +869,61 @@ pub enum UnclassifiedAction {
     },
 }
 
+/// Retrospective actions.
+#[derive(Debug, Subcommand)]
+pub enum RetrospectiveAction {
+    /// Open a retrospective with the fixed budget.
+    Open {
+        /// The project that owns the retrospective.
+        #[arg(long)]
+        project: String,
+        /// What the retrospective covers.
+        #[arg(long)]
+        subject: String,
+        /// Why the retrospective started.
+        #[arg(long, value_enum)]
+        trigger: RetrospectiveTrigger,
+        /// The unclassified case that the trigger resolved.
+        #[arg(long = "case")]
+        case_id: Option<String>,
+    },
+    /// Open the retrospective for a promoted unknown-failure case.
+    ///
+    /// The project and the subject come from the case, so a caller cannot
+    /// record a retrospective against the wrong work.
+    OpenCase {
+        /// The case identifier, which must be `promoted`.
+        #[arg(long = "case")]
+        case_id: String,
+    },
+    /// Record one finding, classified by mechanism.
+    Finding {
+        /// The retrospective identifier.
+        #[arg(long)]
+        id: String,
+        /// The cause, not the file.
+        #[arg(long)]
+        mechanism: String,
+        /// The class of the finding.
+        #[arg(long, value_enum)]
+        class: FindingClass,
+        /// A short note. It never goes into an audit row.
+        #[arg(long)]
+        note: String,
+        /// The tokens that this finding spent.
+        #[arg(long, default_value_t = 0)]
+        spent: i64,
+    },
+    /// Show one retrospective and its findings.
+    Show {
+        /// The retrospective identifier.
+        #[arg(long)]
+        id: String,
+    },
+    /// List every guardrail candidate.
+    Candidates,
+}
+
 /// The closed set of reasons that the lane accepts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 pub enum UnclassifiedReason {
@@ -905,6 +966,66 @@ impl UnclassifiedReason {
             Self::MissingEvent => aerie_store::unclassified::Reason::MissingEvent,
             Self::HubUiDivergence => aerie_store::unclassified::Reason::HubUiDivergence,
             Self::BotConfusion => aerie_store::unclassified::Reason::BotConfusion,
+        }
+    }
+}
+
+/// The closed set of triggers that a retrospective accepts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum RetrospectiveTrigger {
+    /// A case in the unknown-failure lane reached `promoted`.
+    #[value(name = "unclassified_resolved")]
+    UnclassifiedResolved,
+    /// A task finished.
+    #[value(name = "task_finished")]
+    TaskFinished,
+}
+
+impl RetrospectiveTrigger {
+    /// Returns the store trigger for this value.
+    #[must_use]
+    pub fn to_store(self) -> aerie_store::retrospective::Trigger {
+        match self {
+            Self::UnclassifiedResolved => aerie_store::retrospective::Trigger::UnclassifiedResolved,
+            Self::TaskFinished => aerie_store::retrospective::Trigger::TaskFinished,
+        }
+    }
+}
+
+/// The closed set of finding classes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum FindingClass {
+    /// A security defect.
+    #[value(name = "security")]
+    Security,
+    /// A defect that can corrupt or lose stored data.
+    #[value(name = "data_integrity")]
+    DataIntegrity,
+    /// A defect that can destroy work or a machine.
+    #[value(name = "destructive_action")]
+    DestructiveAction,
+    /// A claim or a citation that the evidence does not support.
+    #[value(name = "fabricated_evidence")]
+    FabricatedEvidence,
+    /// A defect with high severity that is not in a severe class.
+    #[value(name = "high")]
+    High,
+    /// Any other defect.
+    #[value(name = "other")]
+    Other,
+}
+
+impl FindingClass {
+    /// Returns the store class for this value.
+    #[must_use]
+    pub fn to_store(self) -> aerie_store::retrospective::Class {
+        match self {
+            Self::Security => aerie_store::retrospective::Class::Security,
+            Self::DataIntegrity => aerie_store::retrospective::Class::DataIntegrity,
+            Self::DestructiveAction => aerie_store::retrospective::Class::DestructiveAction,
+            Self::FabricatedEvidence => aerie_store::retrospective::Class::FabricatedEvidence,
+            Self::High => aerie_store::retrospective::Class::High,
+            Self::Other => aerie_store::retrospective::Class::Other,
         }
     }
 }
@@ -1065,6 +1186,7 @@ impl Cli {
             Command::Workflow { action } => run_workflow(store.pool(), action).await,
             Command::Evidence { action } => run_evidence(store.pool(), action).await,
             Command::Unclassified { action } => run_unclassified(store.pool(), action).await,
+            Command::Retrospective { action } => run_retrospective(store.pool(), action).await,
             Command::Machine { action } => run_machine(store.pool(), action).await,
             Command::Pki { action } => run_pki(store.pool(), action).await,
             Command::Fleet { action } => run_fleet(&data_dir, store.pool(), action).await,
@@ -2302,6 +2424,113 @@ async fn run_unclassified(pool: &sqlx::SqlitePool, action: UnclassifiedAction) -
                 code = %code,
                 "case promoted"
             );
+            Ok(())
+        }
+    }
+}
+
+/// Runs one retrospective command.
+///
+/// The data goes to standard output and the messages go to standard error.
+/// The store writes one audit row for an open and for each raised candidate,
+/// so this function adds no audit row of its own and never prints a note.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when a value is empty or the spend passes
+/// the budget, [`AerieError::NotFound`] when an identifier names no
+/// retrospective, and [`AerieError::Storage`] when the store fails.
+async fn run_retrospective(pool: &sqlx::SqlitePool, action: RetrospectiveAction) -> Result<()> {
+    match action {
+        RetrospectiveAction::Open {
+            project,
+            subject,
+            trigger,
+            case_id,
+        } => {
+            let id = aerie_store::retrospective::open(
+                pool,
+                &project,
+                &subject,
+                trigger.to_store(),
+                case_id.as_deref(),
+            )
+            .await?;
+            println!("{id}");
+            tracing::info!(retrospective_id = %id, project = %project, "retrospective opened");
+            Ok(())
+        }
+        RetrospectiveAction::OpenCase { case_id } => {
+            let id =
+                aerie_store::retrospective::open_retrospective_for_case(pool, &case_id).await?;
+            println!("{id}");
+            tracing::info!(retrospective_id = %id, case_id = %case_id, "retrospective opened");
+            Ok(())
+        }
+        RetrospectiveAction::Finding {
+            id,
+            mechanism,
+            class,
+            note,
+            spent,
+        } => {
+            let raised = aerie_store::retrospective::record_finding(
+                pool,
+                &id,
+                &mechanism,
+                class.to_store(),
+                &note,
+                spent,
+            )
+            .await?;
+            if let Some(candidate) = raised {
+                println!(
+                    "guardrail_candidate\t{}\t{}",
+                    candidate.mechanism, candidate.occurrences
+                );
+                tracing::info!(
+                    mechanism = %candidate.mechanism,
+                    occurrences = candidate.occurrences,
+                    "guardrail candidate raised"
+                );
+            }
+            Ok(())
+        }
+        RetrospectiveAction::Show { id } => {
+            let (record, findings) = aerie_store::retrospective::retrospective(pool, &id)
+                .await?
+                .ok_or_else(|| AerieError::NotFound(format!("retrospective {id}")))?;
+            println!("id\t{}", record.id);
+            println!("project\t{}", record.project);
+            println!("subject\t{}", record.subject);
+            println!("trigger\t{}", record.trigger.as_str());
+            println!("case_id\t{}", record.case_id.as_deref().unwrap_or("-"));
+            println!("budget_tokens\t{}", record.budget_tokens);
+            println!("spent_tokens\t{}", record.spent_tokens);
+            println!("created_at\t{}", record.created_at);
+            for finding in findings {
+                println!(
+                    "finding\t{}\t{}\t{}\t{}",
+                    finding.mechanism,
+                    finding.class.as_str(),
+                    finding.created_at,
+                    finding.note
+                );
+            }
+            Ok(())
+        }
+        RetrospectiveAction::Candidates => {
+            for candidate in aerie_store::retrospective::candidates(pool).await? {
+                println!(
+                    "{}\t{}\t{}\t{}\t{}\t{}",
+                    candidate.mechanism,
+                    candidate.class.as_str(),
+                    candidate.occurrences,
+                    candidate.threshold,
+                    candidate.raised_at,
+                    candidate.retrospective_id
+                );
+            }
             Ok(())
         }
     }
@@ -4218,6 +4447,139 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn the_retrospective_commands_parse() {
+        let cli = Cli::try_parse_from([
+            "aerie-hub",
+            "retrospective",
+            "open",
+            "--project",
+            "lobby",
+            "--subject",
+            "task-1",
+            "--trigger",
+            "task_finished",
+            "--case",
+            "case-1",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Retrospective {
+                action:
+                    RetrospectiveAction::Open {
+                        project,
+                        subject,
+                        trigger,
+                        case_id,
+                    },
+            } => {
+                assert_eq!(project, "lobby");
+                assert_eq!(subject, "task-1");
+                assert_eq!(trigger, RetrospectiveTrigger::TaskFinished);
+                assert_eq!(
+                    trigger.to_store(),
+                    aerie_store::retrospective::Trigger::TaskFinished
+                );
+                assert_eq!(case_id.as_deref(), Some("case-1"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "aerie-hub",
+            "retrospective",
+            "open-case",
+            "--case",
+            "case-1",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Retrospective {
+                action: RetrospectiveAction::OpenCase { case_id },
+            } => assert_eq!(case_id, "case-1"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "aerie-hub",
+            "retrospective",
+            "finding",
+            "--id",
+            "retro-1",
+            "--mechanism",
+            "stale lock",
+            "--class",
+            "data_integrity",
+            "--note",
+            "a short note",
+            "--spent",
+            "7",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Retrospective {
+                action:
+                    RetrospectiveAction::Finding {
+                        id,
+                        mechanism,
+                        class,
+                        note,
+                        spent,
+                    },
+            } => {
+                assert_eq!(id, "retro-1");
+                assert_eq!(mechanism, "stale lock");
+                assert_eq!(class, FindingClass::DataIntegrity);
+                assert_eq!(
+                    class.to_store(),
+                    aerie_store::retrospective::Class::DataIntegrity
+                );
+                assert_eq!(note, "a short note");
+                assert_eq!(spent, 7);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["aerie-hub", "retrospective", "candidates"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Retrospective {
+                action: RetrospectiveAction::Candidates
+            }
+        ));
+    }
+
+    #[test]
+    fn an_unknown_finding_class_is_a_usage_error() {
+        let result = Cli::try_parse_from([
+            "aerie-hub",
+            "retrospective",
+            "finding",
+            "--id",
+            "retro-1",
+            "--mechanism",
+            "stale lock",
+            "--class",
+            "vibes",
+            "--note",
+            "a short note",
+        ]);
+        assert!(result.is_err());
+
+        let result = Cli::try_parse_from([
+            "aerie-hub",
+            "retrospective",
+            "open",
+            "--project",
+            "lobby",
+            "--subject",
+            "task-1",
+            "--trigger",
+            "vibes",
+        ]);
+        assert!(result.is_err());
     }
 
     #[test]

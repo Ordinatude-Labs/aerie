@@ -3412,6 +3412,9 @@ Rules:
 - The owner reviews guardrails quarterly. A guardrail that no longer catches real problems is retired, and its fixtures are kept, so it can be restored.
 - A guardrail can block, warn, or request an approval. It can never approve.
 - Retrospectives use a small model and produce a structured record, not prose. They cost a fixed, small budget per task.
+- The budget is recorded when the record opens and every finding records its spend. A spend that would pass the budget is refused with both numbers in the message, so a runaway appears in the row and not only in a log.
+- A retrospective for a resolved case opens only when the case is `promoted`, and it takes the project and the subject from the case, so a record cannot be filed against the wrong work.
+- The threshold that a mechanism needs is the lowest threshold among its findings. One security finding and two "other" findings of the same mechanism raise a candidate on the security threshold, because the severe reading of a cause is the one that counts.
 
 #### The eval harness
 
@@ -4040,6 +4043,7 @@ that only lives in a commit message is lost on the next clone.
 | 45 | The agent dropped the reason that came with a stop. | `job.cancel` carries `reason`, the agent read `job_id` only, and the value went nowhere, so a stop could not be told apart from an owner cancel. The freeze path needs exactly that difference, because an owner cancel is a kill and an unknown-failure stop is a freeze and then a kill. The reason is now part of the agent's record, and the chain is closed: the store keeps `cancel_reason` from a closed set of three codes, the hub sends the code, the agent maps it, and an `unclassified` cancel freezes the group and audits the report before the kill. | 7.40, 7.49.29 |
 | 46 | A correct freeze reported itself as incomplete. | The report counted every process it could see and called the freeze done only at zero, but a freeze stops a process and keeps it alive, so a group that was correctly held reported `partial` and the stop could never satisfy its own check. The report now separates live processes from running ones: a freeze is complete when no process can run and no socket still listens, and the live count is the evidence that the process was held and not killed. | 7.40, 7.49.29 |
 | 47 | A spill test failed once in ten runs and left one number and no evidence. | `a_chunk_past_the_limit_spills` read the spill file back after the write returned `Ok` and got zero bytes once, under the load of the whole-workspace test run. Nine later runs, including three of the whole store suite and two of the whole workspace, passed. The test now reads the file length before the content and asserts both, so the next failure names its own cause: a zero length means the write did not land, and a correct length with a short read means the read did. Nothing is retried and no assertion is weakened. | 7.2, 7.49.30 |
+| 48 | Entering a case held the machine and left its running work running. | The lane's entry held the machine, which stops new dispatch, and did nothing about the jobs already running, so the case was frozen on paper and the bot kept working. The freeze path existed and had no reachable caller: a cancel is the only thing that reaches the agent, and no code asked for an unclassified cancel. Entry now asks the machine's running jobs to stop with the `unclassified` reason, so the agent revokes egress, stops the group, verifies the stop, and records the report before the kill. A test proves the job row carries that reason, and a second proves that a case without a machine stops nothing. | 7.40, 7.49.31 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -7073,3 +7077,28 @@ the next failure says which one happened. No retry was added and no assertion wa
 loosened, because a flake that is papered over is a flake that reports success.
 
 See row 47.
+
+#### 7.49.31 Frozen on paper
+
+The lane's freeze had two halves. The agent half worked: revoke egress, stop the
+group, verify the stop, report the counts. The hub half set a machine hold, which
+stops new work from being dispatched to that machine, and then stopped. Nothing
+cancelled the jobs that were already running.
+
+The two halves never met because nothing in the repository asked for a cancel
+with the `unclassified` reason. `request_cancel_with_reason` had exactly two
+callers: a test, and the fleet stop, which passes `fleet`. So the freeze branch in
+the runner was dead in practice, and a case could be opened, held, snapshotted,
+and triaged while the process it was opened for kept writing.
+
+Entry now asks the machine's running jobs to stop with the `unclassified` reason,
+through `fleet::cancel_running_machine_with_reason`, which the fleet stop also
+uses with its own reason. The machine hold comes first, so a job cannot start
+between the hold and the cancel and slip past both.
+
+Two tests pin it: entering a case with a machine leaves the running job with
+`cancel_reason = unclassified`, and entering one without a machine leaves the job
+alone, because a case that names no machine is not evidence that any machine did
+something wrong.
+
+See row 48.

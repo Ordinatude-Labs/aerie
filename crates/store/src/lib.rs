@@ -38,6 +38,7 @@ pub mod passkey;
 pub mod pki;
 pub mod pool;
 pub mod recovery;
+pub mod retrospective;
 pub mod secret_store;
 pub mod tasks;
 #[cfg(feature = "tpm")]
