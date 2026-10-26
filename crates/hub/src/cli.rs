@@ -235,6 +235,12 @@ pub enum Command {
         #[command(subcommand)]
         action: CriteriaAction,
     },
+    /// Deterministic workflow state machine commands.
+    Workflow {
+        /// The workflow action.
+        #[command(subcommand)]
+        action: WorkflowAction,
+    },
     /// Machine commands.
     Machine {
         /// The machine action.
@@ -677,6 +683,71 @@ pub enum CriteriaAction {
     },
 }
 
+/// Deterministic workflow actions.
+#[derive(Debug, Subcommand)]
+pub enum WorkflowAction {
+    /// Load a definition and print its states and default target.
+    Check {
+        /// The definition file, in JSON form.
+        #[arg(long)]
+        definition: PathBuf,
+    },
+    /// Create an instance in the initial state of its definition.
+    Create {
+        /// The project that owns the instance.
+        #[arg(long)]
+        project: String,
+        /// The definition file, in JSON form.
+        #[arg(long)]
+        definition: PathBuf,
+    },
+    /// Apply one event to one instance.
+    Advance {
+        /// The workflow instance identifier.
+        #[arg(long)]
+        id: String,
+        /// The activity number. A repeat of a number returns the recorded outcome.
+        #[arg(long)]
+        transition: i64,
+        /// The event name.
+        #[arg(long)]
+        event: String,
+        /// The role that acts.
+        #[arg(long)]
+        actor: String,
+        /// Read the facts from this JSON file instead of the fact flags.
+        #[arg(long)]
+        facts: Option<PathBuf>,
+        /// The CI result, for example `success` or `failure`.
+        #[arg(long)]
+        ci_state: Option<String>,
+        /// The commit that the CI run tested.
+        #[arg(long)]
+        ci_commit: Option<String>,
+        /// The commit that the branch head points to.
+        #[arg(long)]
+        head_commit: Option<String>,
+        /// The author of the checks signed the run.
+        #[arg(long)]
+        checks_signed_by_author: bool,
+        /// A verified evidence bundle hash is present.
+        #[arg(long)]
+        evidence_hash_present: bool,
+        /// The time in the current state, in minutes.
+        #[arg(long, default_value_t = 0)]
+        dwell_minutes: u64,
+        /// The dwell limit that counts as a breach, in minutes.
+        #[arg(long, default_value_t = 0)]
+        dwell_limit_minutes: u64,
+    },
+    /// Print the journal of one instance, oldest first.
+    Events {
+        /// The workflow instance identifier.
+        #[arg(long)]
+        id: String,
+    },
+}
+
 /// Storage actions.
 #[derive(Debug, Subcommand)]
 pub enum StoreAction {
@@ -830,6 +901,7 @@ impl Cli {
             Command::Approvals { machine } => list_approvals(store.pool(), machine).await,
             Command::Task { action } => run_task(&data_dir, store.pool(), action).await,
             Command::Criteria { action } => run_criteria(&data_dir, store.pool(), action).await,
+            Command::Workflow { action } => run_workflow(store.pool(), action).await,
             Command::Machine { action } => run_machine(store.pool(), action).await,
             Command::Pki { action } => run_pki(store.pool(), action).await,
             Command::Fleet { action } => run_fleet(&data_dir, store.pool(), action).await,
@@ -1767,6 +1839,150 @@ async fn run_criteria(
             Ok(())
         }
     }
+}
+
+/// Runs one deterministic workflow command.
+///
+/// Every create and every advance writes an audit row with the workflow
+/// identifier, the transition number, and the event. A fact value never goes
+/// into the audit log.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Config`] when a definition or facts file cannot be
+/// read, [`AerieError::Invalid`] when a definition or facts file does not
+/// load, [`AerieError::NotFound`] when an identifier names no instance, and
+/// [`AerieError::Storage`] when the store fails.
+async fn run_workflow(pool: &sqlx::SqlitePool, action: WorkflowAction) -> Result<()> {
+    match action {
+        WorkflowAction::Check { definition } => {
+            let definition = read_definition(&definition)?;
+            println!("initial\t{}", definition.initial_state());
+            for name in definition.states().keys() {
+                println!("state\t{name}");
+            }
+            println!("default\t{}", definition.default_target());
+            println!("hash\t{}", definition.definition_hash());
+            Ok(())
+        }
+        WorkflowAction::Create {
+            project,
+            definition,
+        } => {
+            let definition = read_definition(&definition)?;
+            let id = aerie_store::workflow::create(pool, &project, &definition).await?;
+            append_audit(
+                pool,
+                None,
+                None,
+                "workflow.created",
+                &json!({"workflow_id": &id, "project": &project}),
+            )
+            .await?;
+            println!("{id}");
+            tracing::info!(workflow_id = %id, project = %project, "workflow created");
+            Ok(())
+        }
+        WorkflowAction::Advance {
+            id,
+            transition,
+            event,
+            actor,
+            facts,
+            ci_state,
+            ci_commit,
+            head_commit,
+            checks_signed_by_author,
+            evidence_hash_present,
+            dwell_minutes,
+            dwell_limit_minutes,
+        } => {
+            let facts = read_facts(
+                facts.as_deref(),
+                ci_state,
+                ci_commit,
+                head_commit,
+                checks_signed_by_author,
+                evidence_hash_present,
+                dwell_minutes,
+                dwell_limit_minutes,
+            )?;
+            let outcome =
+                aerie_store::workflow::advance(pool, &id, transition, &event, &actor, &facts)
+                    .await?;
+            append_audit(
+                pool,
+                None,
+                None,
+                "workflow.advanced",
+                &json!({
+                    "workflow_id": &id,
+                    "transition_number": transition,
+                    "event": &event,
+                }),
+            )
+            .await?;
+            println!("{}\t{}\t{}", outcome.state, outcome.event, outcome.reason);
+            tracing::info!(
+                workflow_id = %id,
+                transition_number = transition,
+                event = %event,
+                "workflow advanced"
+            );
+            Ok(())
+        }
+        WorkflowAction::Events { id } => {
+            for row in aerie_store::workflow::events(pool, &id).await? {
+                println!(
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    row.transition_number,
+                    row.from_state,
+                    row.to_state,
+                    row.event,
+                    row.actor,
+                    row.reason,
+                    row.created_at
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Loads one workflow definition file.
+fn read_definition(path: &Path) -> Result<aerie_store::workflow::Definition> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| AerieError::Config(format!("read {}: {e}", path.display())))?;
+    aerie_store::workflow::Definition::from_json(&text)
+}
+
+/// Builds the guard facts from a file or from the command line flags.
+#[allow(clippy::too_many_arguments)]
+fn read_facts(
+    path: Option<&Path>,
+    ci_state: Option<String>,
+    ci_commit: Option<String>,
+    head_commit: Option<String>,
+    checks_signed_by_author: bool,
+    evidence_hash_present: bool,
+    dwell_minutes: u64,
+    dwell_limit_minutes: u64,
+) -> Result<aerie_store::workflow::Facts> {
+    if let Some(path) = path {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| AerieError::Config(format!("read {}: {e}", path.display())))?;
+        return serde_json::from_str(&text)
+            .map_err(|e| AerieError::Invalid(format!("workflow facts: {e}")));
+    }
+    Ok(aerie_store::workflow::Facts {
+        ci_state,
+        ci_commit,
+        head_commit,
+        checks_signed_by_author,
+        evidence_hash_present,
+        dwell_minutes,
+        dwell_limit_minutes,
+    })
 }
 
 fn print_tasks(tasks: &[aerie_store::tasks::Task], json_rows: bool) -> Result<()> {
@@ -3454,6 +3670,45 @@ mod tests {
                 assert_eq!(project, "lobby");
                 assert!(!positive_case.is_empty());
                 assert!(!negative_case.is_empty());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_workflow_commands_parse() {
+        let cli = Cli::try_parse_from([
+            "aerie-hub",
+            "workflow",
+            "advance",
+            "--id",
+            "wf-1",
+            "--transition",
+            "3",
+            "--event",
+            "SubmitArtifact.RedChecks",
+            "--actor",
+            "check_author",
+            "--checks-signed-by-author",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Workflow {
+                action:
+                    WorkflowAction::Advance {
+                        id,
+                        transition,
+                        event,
+                        actor,
+                        checks_signed_by_author,
+                        ..
+                    },
+            } => {
+                assert_eq!(id, "wf-1");
+                assert_eq!(transition, 3);
+                assert_eq!(event, "SubmitArtifact.RedChecks");
+                assert_eq!(actor, "check_author");
+                assert!(checks_signed_by_author);
             }
             other => panic!("unexpected command: {other:?}"),
         }

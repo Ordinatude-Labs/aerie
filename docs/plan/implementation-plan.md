@@ -3258,6 +3258,7 @@ The rule is **agents propose, code decides**. No bot marks work as verified.
 - The coordinator is ordinary code. It contains no model.
 - A state declares `actor`, `capabilities`, `budget` (tokens, wall clock, tool calls), `sla` (dwell time and the event on breach), and the transitions it accepts with a named guard.
 - A guard is a pure function over facts that the hub collected itself: a CI result for an exact commit, a signature check, an evidence hash. A guard never reads bot prose.
+- The definition names its `initial` state, and an instance starts there. The loader refuses a name that no state uses. A state is never inferred from a file order, an alphabetical order, or a list position, so a rename cannot move where a new instance starts.
 - `decisions.default` sends an unhandled event to `unclassified` (§7.40). No path is silent.
 - The hub is the only writer of `task_status` and `ticket_status`. The UI shows hub state. A reconciler reverts an out-of-band change, logs it, and raises an alert.
 - v1 runs the machines on an append-only workflow journal in the hub: `workflow_event` rows plus idempotent activities keyed by `(workflow_id, transition_number)`. A retry never repeats an external side effect. Temporal is not a v1 dependency. The format stays compatible with an XState or Temporal driver, so a heavier engine is a later option.
@@ -4029,6 +4030,7 @@ that only lives in a commit message is lost on the next clone.
 | 40 | An approval lives in the hub store and the agent checks its own store, so an approved R2 terminal cannot open on a separate machine. | The live attempt with a real pseudo-terminal reached the agent and was refused for a per-action approval that exists in the hub database. The stores are separate by design. The grant has to travel in the open request as a signed value that the agent verifies with the key it holds, and the check that reads a local approvals table has to stop being the only path. | 7.10, 7.49.24 |
 | 41 | The eval harness tested a copy of the hub planner. | The hub crate was a binary with no library target, so the harness agent copied `parse`, `gate`, and `Proposal` into `crates/eval/src/planner.rs` with a note to keep the copy in step. A check that runs against a copy proves the copy, not the hub: a later change to the hub gate would leave the harness green. The reply parser and the gate moved to `crates/protocol/src/proposal.rs`, and both the hub and the harness import them, so one definition serves both. | 7.41, 7.49.25 |
 | 42 | A derived signing key had a zero fallback. | `approvals::derive_signing_key` returned `[0u8; 32]` when the HKDF expand step failed, with a comment that the failure cannot happen. The failure cannot happen, and the fallback was a fixed key that anyone who reads the source knows: an impossible branch had a catastrophic answer, and the criteria module copied it. `crates/store/src/kdf.rs` now holds a one-block HKDF-Expand built on the RFC 4231-tested HMAC in the policy crate, so the derivation has no error path at all. A test proves the output is byte-identical to the `hkdf` crate, so keys derived before the change stay valid. | 7.46, 7.49.26 |
+| 43 | The workflow loader picked the initial state by name order. | JSON objects carry no order after parsing, so the loader took the first state name in canonical byte order as the initial state, which made `AwaitingChecks` start before `Implementing` by accident of the alphabet. Renaming a state would have moved where every new instance starts, and nothing in the definition said so. The definition now names `initial`, and the loader refuses a name that no state uses. | 7.39, 7.49.27 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -6962,3 +6964,25 @@ including the two labels the store uses, so the change cannot silently invalidat
 an approval or a criteria signature that was made before it.
 
 See row 42.
+
+#### 7.49.27 The start state by alphabetical accident
+
+The workflow loader validated a definition and then answered "where does an
+instance start" with the first key of a `BTreeMap`. The reasoning was that a
+JSON object has no order after parsing, so some rule had to pick, and the first
+name in canonical order is at least deterministic.
+
+It is deterministic and it is wrong. The start of a state machine is a fact
+about the process, not about the spelling of its states. `AwaitingChecks` came
+before `Implementing` because `A` comes before `I`; rename the first state to
+`ChecksPending` and every new instance starts implementing. The definition in
+the plan also reads as if the start is declared, with `decisions.default` right
+next to it, so the loader was the only place that disagreed.
+
+The definition now carries `initial`. The loader refuses a name that no state
+uses, with the name in the message, and `initial_state` returns the declared
+value. Two tests cover it: one proves that changing `initial` changes the start
+state, and one proves that a missing or unknown `initial` is a load error rather
+than a default.
+
+See row 43.

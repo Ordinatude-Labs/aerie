@@ -174,8 +174,12 @@ Status: started. Last update 2026-10-26.
 | Owner-signed acceptance criteria | done | migration 0015, `crates/store/src/criteria.rs`; a criterion states the positive case and the negative case, `criteria_hash` is a canonical SHA-256 over the id-ordered set, `sign_criteria` signs it with a key derived under its own label, and `verify_criteria` fails closed on a bad signature |
 | A stale criterion set is visible | done | `aerie-hub criteria show` prints the signed hash and the current hash and reports `criteria_stale` on standard error when they differ; an edit to any statement, case, or the id set changes the hash |
 | Gap proposals from a bot | pending | plan §7.39 |
-| State machines as data, with guards over collected facts | pending | plan §7.39 |
-| Task status written only by the hub | pending | plan §7.39 |
+| State machines as data, with guards over collected facts | done | migration 0016, `crates/store/src/workflow.rs`; a definition names its initial state, the states, the events each state accepts, and `decisions.default`; the loader refuses an empty set, an unknown initial state, an unknown target, an unknown guard, a state with no transitions, and a missing default |
+| A closed guard registry over collected facts | done | four named guards over `Facts` (`redChecksFailOnHeadAndSignedByAuthor`, `ciRunExistsForHead`, `evidenceHashPresent`, and a dwell breach); an unknown guard name is a load error, and `Facts` holds no free text |
+| A retry cannot apply a transition twice | done | the journal is keyed by `(workflow_id, transition_number)` and rejects UPDATE and DELETE; a repeat returns the recorded outcome and writes nothing |
+| No silent path | done | an event the current state does not accept goes to `decisions.default` and records the configured reason; a guard that returns false leaves the state unchanged and names the guard |
+| `workflow check`, `create`, `advance`, `events` | done | `aerie-hub workflow`, audited with the workflow id, the transition number, and the event, never a fact value |
+| Task status written only by the hub, and a reconciler that reverts an out-of-band change | pending | plan §7.39 |
 | Evidence bundle with a manifest hash | pending | plan §7.39 |
 | Unknown-failure lane without a silent path | pending | plan §7.40 |
 | Learning loop: retrospective to guardrail | pending | plan §7.41 |

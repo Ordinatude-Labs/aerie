@@ -41,6 +41,7 @@ pub mod secret_store;
 pub mod tasks;
 #[cfg(feature = "tpm")]
 pub mod tpm;
+pub mod workflow;
 
 pub use audit::{AuditVerification, append_audit, verify_chain};
 pub use bootstrap::{Bootstrap, bootstrap_owner, current_owner};
