@@ -163,7 +163,13 @@ Status: complete. Last update 2026-10-26.
 
 ## Phase 9 status
 
-Status: started. Last update 2026-10-26.
+Status: complete for the 1.0 scope, with two items carried. Last update 2026-10-26.
+
+The two carried items are blocked on something other than effort and both are
+named in the table below: the expected evidence hash still arrives from the owner
+instead of from a commit status, which is the CI integration in Phase 10, and a
+frozen job releases to a kill instead of resuming, which needs a stream task that
+can be attached twice.
 
 | Work package | State | Evidence |
 |---|---|---|
@@ -199,7 +205,8 @@ Status: started. Last update 2026-10-26.
 | Resume a frozen job from the hold | pending | a resumed process would write into pipes that the stream task stopped draining when the freeze began, so this needs a stream task that can be attached twice; a hold therefore releases to a kill |
 | A triage bot whose family is not in the bundle | done | migration 0022, `crates/store/src/families.rs`; the registry stores a family per model with its source, and `independent` refuses a triage whose family matches the worker's, with both models and both families in the message |
 | An unknown family fails closed | done | `unknown` counts as the same family as anything, so a triage model with no recorded family is refused rather than allowed |
-| Timer escalation, and dependent tasks waiting | pending | plan §7.40; no case leaves the lane on a timer, and no timer exists yet |
+| Dependent tasks wait for a done parent | done | `dispatch_children` refuses a parent that is not `done` with its state named, releases nothing for a `failed` or `cancelled` parent, and dispatches only `pending` children |
+| Timer escalation to the owner | not implemented, by decision | the lane holds no deadline and no timer exists, so a case cannot leave it on a clock. Escalation needs a channel the owner reads when they are away, which is the alerting work in §7.42 |
 | Guardrails with a sabotage and a clean fixture | done | `crates/eval/guardrails.json` and `crates/eval/src/guardrails.rs`; four checks over the real classifier, a closed check registry, and a run in the gate |
 | A guardrail that stops firing raises an alarm | done | `SabotageDidNotFire` and `CleanFired` are failures with a non-zero exit; the shipped file must name every check in the registry, so a deleted guardrail fails instead of passing by being absent |
 | Retrospective from a finished or resolved case to a guardrail candidate | done | migration 0020, `crates/store/src/retrospective.rs`; a finding is classified by mechanism, the class sets the threshold (1 for security, data integrity, destructive action, and fabricated evidence, 2 for high, 3 for other), and one candidate row per mechanism rises in place across projects |
