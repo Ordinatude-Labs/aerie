@@ -42,6 +42,9 @@ pub enum Request {
         cwd: String,
         /// The wall-clock limit in seconds.
         timeout_secs: u64,
+        /// The approval identifier for an action that needs one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval: Option<String>,
     },
     /// Ask a job to stop.
     Cancel {
@@ -229,7 +232,17 @@ async fn answer(context: &Arc<HubContext>, request: Request) -> Response {
             argv,
             cwd,
             timeout_secs,
-        } => match queue(context, &machine, &argv, cwd, timeout_secs).await {
+            approval,
+        } => match queue(
+            context,
+            &machine,
+            &argv,
+            cwd,
+            timeout_secs,
+            approval.as_deref(),
+        )
+        .await
+        {
             Ok(job_id) => Response::Accepted { job_id },
             Err(error) => from_error(&error),
         },
@@ -447,6 +460,7 @@ async fn queue(
     argv: &[String],
     cwd: String,
     timeout_secs: u64,
+    approval: Option<&str>,
 ) -> Result<String> {
     if argv.is_empty() {
         return Err(AerieError::Invalid("the command is empty".to_owned()));
@@ -484,40 +498,69 @@ async fn queue(
         return Err(AerieError::PolicyDenied(reason));
     }
     let risk = classified.risk();
-    if risk.always_needs_approval() {
+    let pool = context.store.pool();
+    let machine_text = machine_id.to_string();
+    let approval_id = if risk.always_needs_approval() {
         // The agent refuses this as well. Refusing here means the job never
         // reaches the queue, so a refusal is not recorded as a failed run.
-        return Err(AerieError::PolicyDenied(format!(
-            "{} needs a per-action approval, and this build has no approval flow",
-            risk.label()
-        )));
-    }
+        let action_hash = aerie_policy::grant::action_hash(argv);
+        let Some(found) =
+            aerie_store::approvals::find_unconsumed(pool, &machine_text, &action_hash).await?
+        else {
+            return Err(AerieError::PolicyDenied(format!(
+                "{} needs a per-action approval for this exact command; run \
+                 `aerie-hub approve --machine {machine} -- <command>` first",
+                risk.label()
+            )));
+        };
+        if let Some(requested) = approval
+            && requested != found
+        {
+            return Err(AerieError::PolicyDenied(
+                "the approval is not the unused grant for this machine and command".to_owned(),
+            ));
+        }
+        Some(found)
+    } else {
+        if approval.is_some() {
+            return Err(AerieError::Invalid(
+                "this action needs no approval; do not pass one".to_owned(),
+            ));
+        }
+        None
+    };
     let job_id = aerie_core::JobId::new().to_string();
-    aerie_store::jobs::create_job(
-        context.store.pool(),
-        &aerie_store::jobs::NewJob {
-            machine_id: &machine_id.to_string(),
-            conversation_id: None,
-            argv,
-            cwd: &cwd,
-            env_json: "{}",
-            risk_class: risk.as_str(),
-            network_policy: "none",
-            requested_by: None,
-        },
-        &job_id,
-    )
-    .await?;
+    let new_job = aerie_store::jobs::NewJob {
+        machine_id: &machine_text,
+        conversation_id: None,
+        argv,
+        cwd: &cwd,
+        env_json: "{}",
+        risk_class: risk.as_str(),
+        network_policy: "none",
+        requested_by: None,
+    };
+    match &approval_id {
+        Some(id) => {
+            if !aerie_store::approvals::consume_and_queue(pool, id, &new_job, &job_id).await? {
+                return Err(AerieError::PolicyDenied(
+                    "the approval was already used or has expired".to_owned(),
+                ));
+            }
+        }
+        None => aerie_store::jobs::create_job(pool, &new_job, &job_id).await?,
+    }
     aerie_store::append_audit(
-        context.store.pool(),
+        pool,
         None,
         None,
         "job.queued",
         &serde_json::json!({
             "job_id": job_id,
-            "machine_id": machine_id.to_string(),
+            "machine_id": machine_text,
             "risk_class": risk.as_str(),
             "timeout_secs": timeout_secs,
+            "approval_id": approval_id,
         }),
     )
     .await?;
@@ -603,7 +646,28 @@ mod tests {
             argv: vec!["uname".to_owned(), "-a".to_owned()],
             cwd: "/tmp".to_owned(),
             timeout_secs: 30,
+            approval: None,
         });
+        request_round_trips(Request::Run {
+            machine: "m-1".to_owned(),
+            argv: vec!["rm".to_owned(), "-rf".to_owned(), "/srv/app".to_owned()],
+            cwd: "/tmp".to_owned(),
+            timeout_secs: 30,
+            approval: Some("a-1".to_owned()),
+        });
+    }
+
+    #[test]
+    fn an_unapproved_run_request_omits_the_field() {
+        let text = serde_json::to_string(&Request::Run {
+            machine: "m-1".to_owned(),
+            argv: vec!["uname".to_owned()],
+            cwd: "/tmp".to_owned(),
+            timeout_secs: 30,
+            approval: None,
+        })
+        .unwrap();
+        assert!(!text.contains("approval"));
     }
 
     #[test]
@@ -690,5 +754,111 @@ mod tests {
         };
         let text = serde_json::to_string(&response).unwrap();
         assert_eq!(serde_json::from_str::<Response>(&text).unwrap(), response);
+    }
+
+    #[cfg(unix)]
+    mod approvals {
+        use super::*;
+        use crate::session::SessionRegistry;
+        use aerie_store::Store;
+
+        const MACHINE: &str = "00000000-0000-0000-0000-000000000001";
+
+        async fn context() -> (Arc<HubContext>, Store) {
+            let store = Store::open_memory().await.unwrap();
+            aerie_store::bootstrap_owner(store.pool(), "owner", "correct horse battery", "Main")
+                .await
+                .unwrap();
+            aerie_store::test_support::insert_machine(store.pool(), MACHINE).await;
+            let context = Arc::new(HubContext {
+                store: store.clone(),
+                registry: SessionRegistry::new(),
+                approval_public_key: "00".repeat(32),
+                heartbeat_interval_secs: 5,
+                spill_root: std::env::temp_dir(),
+                allowed_subnets: Vec::new(),
+            });
+            (context, store)
+        }
+
+        fn r2_argv() -> Vec<String> {
+            vec![
+                "rm".to_owned(),
+                "-rf".to_owned(),
+                "/opt/data/build".to_owned(),
+            ]
+        }
+
+        async fn grant(store: &Store) -> String {
+            let owner = aerie_store::current_owner(store.pool()).await.unwrap();
+            let hash = aerie_policy::grant::action_hash(&r2_argv());
+            aerie_store::approvals::issue(
+                store.pool(),
+                MACHINE,
+                &hash,
+                &owner.user_id.to_string(),
+                300,
+                "",
+            )
+            .await
+            .unwrap()
+        }
+
+        #[tokio::test]
+        async fn an_r2_job_without_a_grant_is_refused_and_writes_no_row() {
+            let (context, store) = context().await;
+            let error = queue(&context, MACHINE, &r2_argv(), ".".to_owned(), 30, None)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, AerieError::PolicyDenied(_)),
+                "unexpected error: {error:?}"
+            );
+            assert_eq!(aerie_store::test_support::job_count(store.pool()).await, 0);
+        }
+
+        #[tokio::test]
+        async fn an_r2_job_with_a_grant_runs_once() {
+            let (context, store) = context().await;
+            let id = grant(&store).await;
+            let job_id = queue(&context, MACHINE, &r2_argv(), ".".to_owned(), 30, Some(&id))
+                .await
+                .unwrap();
+            assert!(!job_id.is_empty());
+            assert_eq!(aerie_store::test_support::job_count(store.pool()).await, 1);
+            assert!(
+                !aerie_store::approvals::consume(store.pool(), &id)
+                    .await
+                    .unwrap()
+            );
+
+            let error = queue(&context, MACHINE, &r2_argv(), ".".to_owned(), 30, Some(&id))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, AerieError::PolicyDenied(_)),
+                "unexpected error: {error:?}"
+            );
+            assert_eq!(aerie_store::test_support::job_count(store.pool()).await, 1);
+        }
+
+        #[tokio::test]
+        async fn a_grant_for_another_command_does_not_allow_the_job() {
+            let (context, store) = context().await;
+            let id = grant(&store).await;
+            let other = vec![
+                "rm".to_owned(),
+                "-rf".to_owned(),
+                "/opt/data/other".to_owned(),
+            ];
+            let error = queue(&context, MACHINE, &other, ".".to_owned(), 30, Some(&id))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, AerieError::PolicyDenied(_)),
+                "unexpected error: {error:?}"
+            );
+            assert_eq!(aerie_store::test_support::job_count(store.pool()).await, 0);
+        }
     }
 }

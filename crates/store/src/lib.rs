@@ -14,6 +14,7 @@
     allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, missing_docs)
 )]
 
+pub mod approvals;
 pub mod audit;
 pub mod auth;
 pub mod backup;

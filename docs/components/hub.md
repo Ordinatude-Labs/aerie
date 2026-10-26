@@ -90,6 +90,17 @@ machines, and Tailscale. A missing
 database is refused, not created, so a mistyped path cannot make an empty
 store. See [docs/operations/doctor.md](../operations/doctor.md).
 
+## Approvals
+
+An R2 job needs a grant for its exact argument vector. `aerie-hub approve
+--machine <id> -- <argv>...` issues one with a 300 second default life and prints
+its id, `run --approval <id>` spends it, and `approvals` lists the state of each.
+The grant and the job row are written in one transaction, so a second attempt is
+refused. Without a grant the hub refuses before it queues and writes no row.
+
+The signature column is empty. The workspace has no HMAC primitive, and an empty
+signature is never read as valid.
+
 ## The fleet hold
 
 `aerie-hub fleet stop --reason <text>` is the emergency stop. It writes a row,

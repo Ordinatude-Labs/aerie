@@ -256,6 +256,7 @@ async fn queue(context: &Context<'_>, machine: &str, argv: &[String]) -> Result<
         argv: argv.to_vec(),
         cwd: ".".to_owned(),
         timeout_secs: JOB_TIMEOUT_SECS,
+        approval: None,
     };
     match crate::admin::call(context.data_dir, &request).await? {
         crate::admin::Response::Accepted { job_id } => Ok(job_id),

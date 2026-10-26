@@ -12,6 +12,55 @@ use aerie_core::{Nonce, Result, UserId};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
+use crate::risk::RiskClass;
+
+/// Returns the SHA-256 of an argument vector, in hex.
+///
+/// The parts are joined with one NUL byte. A NUL cannot appear inside an
+/// argument, so two different vectors never hash the same input. The hub and
+/// the agent both use this function, so a grant names one exact command.
+#[must_use]
+pub fn action_hash(argv: &[String]) -> String {
+    let mut joined = Vec::new();
+    for (index, part) in argv.iter().enumerate() {
+        if index > 0 {
+            joined.push(0);
+        }
+        joined.extend_from_slice(part.as_bytes());
+    }
+    sha256_hex(&joined)
+}
+
+/// Checks that the approval rule allows this action.
+///
+/// An R2 or R3 action is allowed only when `grant` is present and its body
+/// names the same action hash as `argv`. An R0 or R1 action needs no grant.
+///
+/// This function does not verify the signature. Call
+/// [`ApprovalGrant::verify`] for that.
+///
+/// # Errors
+///
+/// Returns [`GrantError::Missing`] when the risk class needs a grant and none
+/// is supplied, and [`GrantError::ActionMismatch`] when the grant is for
+/// another argument vector.
+pub fn approval_permits(
+    risk: RiskClass,
+    argv: &[String],
+    grant: Option<&ApprovalGrant>,
+) -> std::result::Result<(), GrantError> {
+    if !risk.always_needs_approval() {
+        return Ok(());
+    }
+    let Some(grant) = grant else {
+        return Err(GrantError::Missing);
+    };
+    if grant.body.action_hash != action_hash(argv) {
+        return Err(GrantError::ActionMismatch);
+    }
+    Ok(())
+}
+
 /// What is signed. The signature covers the canonical JSON of this struct.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -45,6 +94,8 @@ pub struct ApprovalGrant {
 /// Why a grant was refused.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GrantError {
+    /// The risk class needs a grant and the caller supplied none.
+    Missing,
     /// The grant is past its expiry.
     Expired,
     /// The grant belongs to another action.
@@ -60,6 +111,7 @@ pub enum GrantError {
 impl std::fmt::Display for GrantError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let text = match self {
+            Self::Missing => "the action needs an approval, and none was supplied",
             Self::Expired => "the grant expired",
             Self::ActionMismatch => "the grant is for another action",
             Self::BadSignature => "the grant signature is not valid",
@@ -287,5 +339,70 @@ mod tests {
         let json = serde_json::to_string(&grant).unwrap();
         let back: ApprovalGrant = serde_json::from_str(&json).unwrap();
         assert_eq!(back, grant);
+    }
+
+    fn argv(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|part| (*part).to_owned()).collect()
+    }
+
+    #[test]
+    fn the_action_hash_covers_every_argument() {
+        let base = action_hash(&argv(&["rm", "-rf", "/srv/app"]));
+        assert_eq!(base.len(), 64);
+        assert_eq!(base, action_hash(&argv(&["rm", "-rf", "/srv/app"])));
+        assert_ne!(base, action_hash(&argv(&["rm", "-rf", "/srv/app2"])));
+        assert_ne!(base, action_hash(&argv(&["rm", "-rf"])));
+    }
+
+    #[test]
+    fn a_nul_join_keeps_the_parts_apart() {
+        assert_ne!(
+            action_hash(&argv(&["ab", "c"])),
+            action_hash(&argv(&["a", "bc"]))
+        );
+    }
+
+    #[test]
+    fn an_r2_action_without_a_grant_is_refused() {
+        let argv = argv(&["rm", "-rf", "/srv/app"]);
+        assert_eq!(
+            approval_permits(RiskClass::R2, &argv, None),
+            Err(GrantError::Missing)
+        );
+        assert_eq!(
+            approval_permits(RiskClass::R3, &argv, None),
+            Err(GrantError::Missing)
+        );
+    }
+
+    #[test]
+    fn an_r2_action_with_a_matching_grant_is_allowed() {
+        let argv = argv(&["rm", "-rf", "/srv/app"]);
+        let hash = action_hash(&argv);
+        let grant = ApprovalGrant::unsigned_for_test(&hash, 100);
+        assert_eq!(approval_permits(RiskClass::R2, &argv, Some(&grant)), Ok(()));
+    }
+
+    #[test]
+    fn a_grant_for_another_argv_is_refused() {
+        let arguments = argv(&["rm", "-rf", "/srv/app"]);
+        let other = action_hash(&argv(&["rm", "-rf", "/srv/other"]));
+        let grant = ApprovalGrant::unsigned_for_test(&other, 100);
+        assert_eq!(
+            approval_permits(RiskClass::R2, &arguments, Some(&grant)),
+            Err(GrantError::ActionMismatch)
+        );
+    }
+
+    #[test]
+    fn an_r0_action_needs_no_grant() {
+        assert_eq!(
+            approval_permits(RiskClass::R0, &argv(&["ls"]), None),
+            Ok(())
+        );
+        assert_eq!(
+            approval_permits(RiskClass::R1, &argv(&["touch", "x"]), None),
+            Ok(())
+        );
     }
 }

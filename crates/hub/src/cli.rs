@@ -111,9 +111,30 @@ pub enum Command {
         /// The wall-clock limit in seconds.
         #[arg(long, default_value_t = 300)]
         timeout: u64,
+        /// The approval identifier for an action that needs one.
+        #[arg(long)]
+        approval: Option<String>,
         /// The command and its arguments. No shell is involved.
         #[arg(required = true, trailing_var_arg = true)]
         argv: Vec<String>,
+    },
+    /// Approve one exact command on one machine.
+    Approve {
+        /// The machine identifier.
+        #[arg(long)]
+        machine: String,
+        /// How long the approval stays valid, in seconds.
+        #[arg(long, default_value_t = 300)]
+        ttl: u64,
+        /// The command and its arguments. No shell is involved.
+        #[arg(required = true, trailing_var_arg = true)]
+        argv: Vec<String>,
+    },
+    /// List approvals and their state.
+    Approvals {
+        /// Show only the approvals of this machine.
+        #[arg(long)]
+        machine: Option<String>,
     },
     /// Machine commands.
     Machine {
@@ -487,8 +508,13 @@ impl Cli {
                 machine,
                 cwd,
                 timeout,
+                approval,
                 argv,
-            } => run_job(&data_dir, &machine, cwd, timeout, &argv).await,
+            } => run_job(&data_dir, &machine, cwd, timeout, approval, &argv).await,
+            Command::Approve { machine, ttl, argv } => {
+                approve(store.pool(), &machine, ttl, &argv).await
+            }
+            Command::Approvals { machine } => list_approvals(store.pool(), machine).await,
             Command::Machine { action } => run_machine(store.pool(), action).await,
             Command::Pki { action } => run_pki(store.pool(), action).await,
             Command::Fleet { action } => run_fleet(&data_dir, store.pool(), action).await,
@@ -933,11 +959,87 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Issues one approval for one exact command on one machine.
+///
+/// The approval is stored unsigned. This workspace has no HMAC primitive that
+/// the hub may use, so the `signature` column holds the empty string. An empty
+/// string is not a signature, and no reader may treat it as one.
+async fn approve(pool: &sqlx::SqlitePool, machine: &str, ttl: u64, argv: &[String]) -> Result<()> {
+    if argv.is_empty() {
+        return Err(AerieError::Invalid("the command is empty".to_owned()));
+    }
+    let ttl = i64::try_from(ttl)
+        .map_err(|_| AerieError::Invalid("the lifetime is too large".to_owned()))?;
+    let machine_id = aerie_core::MachineId::parse(machine)?.to_string();
+    aerie_store::jobs::machine_status(pool, &machine_id).await?;
+    let owner = current_owner(pool).await?;
+    let action_hash = aerie_policy::grant::action_hash(argv);
+    let id = aerie_store::approvals::issue(
+        pool,
+        &machine_id,
+        &action_hash,
+        &owner.user_id.to_string(),
+        ttl,
+        "",
+    )
+    .await?;
+    append_audit(
+        pool,
+        Some(&owner.user_id.to_string()),
+        Some(&machine_id),
+        "approval.issued",
+        &json!({
+            "approval_id": id,
+            "action_hash": action_hash,
+            "ttl_secs": ttl,
+            "signed": false,
+        }),
+    )
+    .await?;
+    tracing::info!(
+        approval_id = %id,
+        machine_id = %machine_id,
+        action_hash = %action_hash,
+        "approval issued; the grant is unsigned in this build"
+    );
+    println!("{id}");
+    Ok(())
+}
+
+/// Prints every approval, newest first, with its state.
+async fn list_approvals(pool: &sqlx::SqlitePool, machine: Option<String>) -> Result<()> {
+    let machine = scoped_machine(pool, machine).await?;
+    let rows = aerie_store::approvals::list(pool, machine.as_deref()).await?;
+    if rows.is_empty() {
+        tracing::info!("no approvals");
+        return Ok(());
+    }
+    for row in rows {
+        println!(
+            "{} {} {} {} expires={} consumed={} signature={}",
+            row.id,
+            row.machine_id,
+            row.state.as_str(),
+            row.action_hash,
+            row.expires_at,
+            row.consumed_at
+                .map_or_else(|| "-".to_owned(), |value| value.to_string()),
+            if row.signature.is_empty() {
+                "unsigned"
+            } else {
+                "signed"
+            }
+        );
+    }
+    Ok(())
+}
+
 async fn run_job(
     data_dir: &std::path::Path,
     machine: &str,
     cwd: Option<String>,
     timeout_secs: u64,
+    approval: Option<String>,
     argv: &[String],
 ) -> Result<()> {
     let job_id = match crate::admin::call(
@@ -947,6 +1049,7 @@ async fn run_job(
             argv: argv.to_vec(),
             cwd: cwd.unwrap_or_else(|| ".".to_owned()),
             timeout_secs,
+            approval,
         },
     )
     .await?

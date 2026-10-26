@@ -148,7 +148,8 @@ Status: started. Last update 2026-10-26.
 | Conversations and the first chat turn | done | migration 0010, `crates/store/src/conversations.rs`, `aerie-hub ask`, `chat.turn` audit with lengths only |
 | System prompt with fleet facts | done | `crates/hub/src/prompt.rs`, hashed into the `chat.turn` audit, with a fallback when a fact cannot be read |
 | Planner and orchestrator | done | `crates/hub/src/planner.rs`: strict JSON proposal, policy gate that refuses R2 and R3, bounded loop over the admin channel, `planner.step` audit per executed step |
-| Chat surface in the UI | pending | |
+| Chat surface in the UI | done | `ui/src/views/ChatView.vue` with a mocked client, 6 view tests, route `/chat`; the hub HTTP transport is pending |
+| Approval grants for R2 | done | migration 0011, `crates/store/src/approvals.rs`, `aerie-hub approve` and `approvals`; a grant is single use and consumed in the same transaction as the job insert. The signature column is empty because the workspace has no HMAC primitive |
 
 ## Phase 2 status
 

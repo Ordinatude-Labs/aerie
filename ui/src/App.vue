@@ -1,23 +1,35 @@
 <script setup lang="ts">
-import { VApp, VContainer, VMain } from 'vuetify/components'
-import StatusCard from './components/StatusCard.vue'
-import PasskeyPanel from './components/PasskeyPanel.vue'
-import { phaseStatus } from './status'
+import {
+  VApp,
+  VAppBar,
+  VAppBarTitle,
+  VBtn,
+  VMain,
+} from 'vuetify/components'
+import { RouterView } from 'vue-router'
 </script>
 
 <template>
   <VApp>
+    <VAppBar density="compact">
+      <VAppBarTitle>Aerie</VAppBarTitle>
+      <div class="ms-auto d-flex ga-2">
+        <VBtn
+          to="/"
+          variant="text"
+        >
+          Status
+        </VBtn>
+        <VBtn
+          to="/chat"
+          variant="text"
+        >
+          Chat
+        </VBtn>
+      </div>
+    </VAppBar>
     <VMain>
-      <VContainer>
-        <h1 class="text-h4 mb-4">
-          Aerie
-        </h1>
-        <p class="text-body-1 mb-6">
-          Remote execution and multi-machine coordination for one owner.
-        </p>
-        <StatusCard :lines="phaseStatus" />
-        <PasskeyPanel />
-      </VContainer>
+      <RouterView />
     </VMain>
   </VApp>
 </template>
