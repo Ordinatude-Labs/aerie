@@ -21,7 +21,7 @@ A bundle is versioned data with a content hash. The hub records the name, the ve
 Compute the hash with `sha256sum`:
 
 ```bash
-sha256sum bundles/policy/default-1.0.0.json
+sha256sum bundles/policy/default-1.1.0.json
 ```
 
 Register the bundle in the database with the same hash. A mismatch between the file and the stored hash stops the run.

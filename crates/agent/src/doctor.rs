@@ -17,7 +17,7 @@ use crate::sandbox::{self, Enforcement};
 /// The policy bundle that ships with this build.
 ///
 /// The bundle carries a version and a hash, so a run can record it.
-pub const DEFAULT_POLICY_BUNDLE: &str = include_str!("../../../bundles/policy/default-1.0.0.json");
+pub const DEFAULT_POLICY_BUNDLE: &str = include_str!("../../../bundles/policy/default-1.1.0.json");
 
 /// Runs the self-check.
 ///

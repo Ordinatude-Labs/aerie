@@ -15,7 +15,7 @@ use clap::{Parser, Subcommand};
 use serde_json::json;
 
 /// The policy bundle that ships with this build.
-pub const DEFAULT_POLICY_BUNDLE: &str = include_str!("../../../bundles/policy/default-1.0.0.json");
+pub const DEFAULT_POLICY_BUNDLE: &str = include_str!("../../../bundles/policy/default-1.1.0.json");
 
 /// The hub command line.
 #[derive(Debug, Parser)]
@@ -2446,7 +2446,7 @@ async fn passkey_unlock(
 ///
 /// The hash comes from the file, so a run can prove which bundle it used.
 async fn register_bundles(pool: &sqlx::SqlitePool) -> Result<(String, String)> {
-    let policy_text = include_str!("../../../bundles/policy/default-1.0.0.json");
+    let policy_text = include_str!("../../../bundles/policy/default-1.1.0.json");
     let bundle = PolicyBundle::from_json(policy_text)?;
     let policy_hash = bundle.sha256_hex()?;
     record_policy_bundle(

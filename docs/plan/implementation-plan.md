@@ -6860,10 +6860,8 @@ is R3, a `chmod` with a setuid or setgid bit is R3 whether the mode is octal or
 symbolic, and `nsenter`, `unshare` against another process, and a privileged
 container are R3.
 
-One thing is out of step: the bundle content says version 1.1.0 and the file is
-still `default-1.0.0.json`, because renaming it means editing the `include_str!`
-sites in the hub and the bundle readme. The name is a label and the version is
-the fact, but the two should agree, and the next change to the bundle should
-rename the file.
+The bundle file is `default-1.1.0.json`, matching the version inside it. The
+name and the version drifted for one commit, and the rename is the fix rather
+than a note.
 
 See row 39.
