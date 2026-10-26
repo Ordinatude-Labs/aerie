@@ -87,6 +87,9 @@ writable.
 The local store keeps the same job under the same identifier, so an operator can
 read the output on the machine as well as at the hub.
 
+Chunks are numbered per stream, because the store refuses a chunk that skips a
+number and two interleaved streams cannot promise contiguity on one counter.
+
 ## Egress
 
 A job starts inside a network namespace with loopback only, through `unshare`.

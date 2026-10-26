@@ -209,6 +209,70 @@ pub async fn clear_cancel(pool: &SqlitePool, job_id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Returns the sequence numbers that are missing from a job's output.
+///
+/// The check runs at the end of a job, not on arrival: the two streams of a job
+/// number their chunks separately and reach the hub in whichever order their
+/// reads finish. The set per stream is what matters, not the arrival order.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn missing_seqs(pool: &SqlitePool, job_id: &str, stream: Stream) -> Result<Vec<i64>> {
+    let rows =
+        sqlx::query("SELECT seq FROM job_outputs WHERE job_id = ? AND stream = ? ORDER BY seq")
+            .bind(job_id)
+            .bind(stream.as_str())
+            .fetch_all(pool)
+            .await?;
+    let mut seen = Vec::with_capacity(rows.len());
+    for row in rows {
+        seen.push(row.try_get::<i64, _>("seq")?);
+    }
+    let Some(highest) = seen.last().copied() else {
+        return Ok(Vec::new());
+    };
+    if highest < 0 {
+        return Ok(Vec::new());
+    }
+    let mut missing = Vec::new();
+    let mut expected = 0i64;
+    for seq in seen {
+        while expected < seq {
+            missing.push(expected);
+            expected += 1;
+        }
+        expected = seq + 1;
+    }
+    Ok(missing)
+}
+
+/// Returns true when a job is already marked incomplete.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn output_gap(pool: &SqlitePool, job_id: &str) -> Result<bool> {
+    let gap: Option<i64> = sqlx::query_scalar("SELECT output_gap FROM jobs WHERE id = ?")
+        .bind(job_id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(gap.unwrap_or(0) != 0)
+}
+
+/// Records that a job's output is incomplete.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the update fails.
+pub async fn mark_output_gap(pool: &SqlitePool, job_id: &str) -> Result<()> {
+    sqlx::query("UPDATE jobs SET output_gap = 1 WHERE id = ?")
+        .bind(job_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Returns the status and the exit code of a job.
 ///
 /// # Errors
@@ -959,6 +1023,58 @@ mod tests {
         let error = request_cancel(store.pool(), &job).await;
         assert!(error.is_err(), "a finished job cannot be cancelled");
         let _ = dir;
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_gap_is_refused_on_arrival_and_reported() {
+        let (store, dir, machine) = store_with_machine().await;
+        let job = new_job(store.pool(), &machine).await;
+        assert!(
+            missing_seqs(store.pool(), &job, Stream::Stdout)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        append_output(store.pool(), dir.path(), &job, 0, Stream::Stdout, b"a")
+            .await
+            .unwrap();
+        append_output(store.pool(), dir.path(), &job, 1, Stream::Stdout, b"b")
+            .await
+            .unwrap();
+        // A chunk that skips a number is refused, so the store cannot hold a gap
+        // that arrived in order. This is the first line of defence.
+        let skipped = append_output(store.pool(), dir.path(), &job, 3, Stream::Stdout, b"d").await;
+        assert!(skipped.is_err());
+
+        // The audit query still finds a gap that reached the table another way.
+        sqlx::query(
+            "INSERT INTO job_outputs (job_id, seq, stream, data, data_len, chunk_sha256, created_at) \
+             VALUES (?, 3, 'stdout', 'd', 1, 'x', 0)",
+        )
+        .bind(&job)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            missing_seqs(store.pool(), &job, Stream::Stdout)
+                .await
+                .unwrap(),
+            vec![2]
+        );
+        assert!(
+            missing_seqs(store.pool(), &job, Stream::Stderr)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        mark_output_gap(store.pool(), &job).await.unwrap();
+        let gap: i64 = sqlx::query_scalar("SELECT output_gap FROM jobs WHERE id = ?")
+            .bind(&job)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(gap, 1);
         store.close().await;
     }
 

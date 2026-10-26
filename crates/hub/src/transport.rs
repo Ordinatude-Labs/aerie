@@ -507,7 +507,7 @@ async fn on_output(
     };
     let job_id = chunk.job_id.to_string();
     let spill_root = context.spill_root.clone();
-    aerie_store::jobs::append_output(
+    let appended = aerie_store::jobs::append_output(
         context.store.pool(),
         &spill_root,
         &job_id,
@@ -515,7 +515,21 @@ async fn on_output(
         stream,
         &bytes,
     )
-    .await?;
+    .await;
+    if let Err(error) = appended {
+        // A refused chunk is a gap: the agent numbered the stream and this half
+        // did not receive the number before it. Mark the job and keep the
+        // session, because one lost chunk must not take the fleet link down.
+        aerie_store::jobs::mark_output_gap(context.store.pool(), &job_id).await?;
+        tracing::error!(
+            job_id = %job_id,
+            machine_id = %handle.machine_id,
+            seq = chunk.seq,
+            error = %error,
+            "output gap; the job is marked incomplete"
+        );
+        return Ok(());
+    }
     tracing::debug!(job_id = %job_id, machine_id = %handle.machine_id, "output chunk stored");
     Ok(())
 }
@@ -527,16 +541,41 @@ async fn on_exit(
 ) -> Result<()> {
     // A signal means the process was stopped. The agent distinguishes a cancel
     // from a timeout on its own row; the hub records the visible fact.
+    let job_id = exit.job_id.to_string();
+    // A chunk that arrived out of order was already refused and marked, so the
+    // stored rows can look contiguous while the stream is not.
+    let mut complete = !aerie_store::jobs::output_gap(context.store.pool(), &job_id).await?;
+    for stream in [
+        aerie_store::jobs::Stream::Stdout,
+        aerie_store::jobs::Stream::Stderr,
+    ] {
+        let missing =
+            aerie_store::jobs::missing_seqs(context.store.pool(), &job_id, stream).await?;
+        if !missing.is_empty() {
+            complete = false;
+            tracing::error!(
+                job_id = %job_id,
+                stream = stream.as_str(),
+                first = missing.first().copied().unwrap_or_default(),
+                count = missing.len(),
+                "the job output is incomplete"
+            );
+        }
+    }
+    if !complete {
+        aerie_store::jobs::mark_output_gap(context.store.pool(), &job_id).await?;
+    }
+
     let status = if exit.signal.is_some() {
         aerie_store::jobs::JobStatus::Cancelled
-    } else if exit.exit_code == Some(0) {
+    } else if exit.exit_code == Some(0) && complete {
         aerie_store::jobs::JobStatus::Exited
     } else {
         aerie_store::jobs::JobStatus::Failed
     };
     aerie_store::jobs::finish_job(
         context.store.pool(),
-        &exit.job_id.to_string(),
+        &job_id,
         status,
         exit.exit_code,
         exit.signal,
@@ -968,6 +1007,85 @@ mod integration {
                 .unwrap()
                 .is_empty()
         );
+
+        server.abort();
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_lost_chunk_fails_the_job_without_dropping_the_session() {
+        let (context, store, owner) = context().await;
+        let listener = bind("127.0.0.1:0", false).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve(listener, Arc::clone(&context)));
+
+        let token = aerie_store::enrolment::issue_token(store.pool(), &owner, 600)
+            .await
+            .unwrap();
+        let (machine_id, secret) = enrolled(address, &token.token).await;
+        let mut socket = connect(address, &format!("Aerie {machine_id}:{secret}")).await;
+        socket.send(text(&hello())).await.unwrap();
+        let _ = next_text(&mut socket).await;
+
+        let job_id = aerie_core::JobId::new();
+        let argv = vec!["uname".to_owned()];
+        aerie_store::jobs::create_job(
+            store.pool(),
+            &aerie_store::jobs::NewJob {
+                machine_id: &machine_id.to_string(),
+                conversation_id: None,
+                argv: &argv,
+                cwd: "/tmp",
+                env_json: "{}",
+                risk_class: "R0",
+                network_policy: "none",
+                requested_by: None,
+            },
+            &job_id.to_string(),
+        )
+        .await
+        .unwrap();
+        aerie_store::jobs::mark_running(store.pool(), &job_id.to_string())
+            .await
+            .unwrap();
+
+        // Sequence 0 arrives, sequence 1 is lost, sequence 2 arrives.
+        for seq in [0u64, 2] {
+            let chunk = Envelope::new(Payload::JobOutput(aerie_protocol::messages::JobOutput {
+                job_id,
+                seq,
+                stream: aerie_protocol::messages::Stream::Stdout,
+                data_hex: aerie_core::hash::hex_encode(b"x"),
+                redacted: false,
+            }));
+            socket.send(text(&chunk)).await.unwrap();
+        }
+        let exit = Envelope::new(Payload::JobExit(aerie_protocol::messages::JobExit {
+            job_id,
+            exit_code: Some(0),
+            signal: None,
+            duration_ms: 5,
+            truncated: false,
+        }));
+        socket.send(text(&exit)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let (status, code) = aerie_store::jobs::job_status(store.pool(), &job_id.to_string())
+            .await
+            .unwrap();
+        assert_eq!(
+            status, "failed",
+            "a clean exit with lost output is a failure"
+        );
+        assert_eq!(code, Some(0));
+        let gap: i64 = sqlx::query_scalar("SELECT output_gap FROM jobs WHERE id = ?")
+            .bind(job_id.to_string())
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(gap, 1);
+        // The session survived, so the next job can still reach the machine.
+        assert_eq!(context.registry.len().unwrap(), 1);
 
         server.abort();
         store.close().await;

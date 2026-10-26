@@ -3874,6 +3874,8 @@ when a build, a test, or a review teaches something the plan did not say.
 | One slow instance does not delay another | `broker::tests::two_instances_do_not_delay_each_other` |
 | A queue longer than the bound reports busy rather than waiting | `broker::tests::a_long_queue_reports_busy` |
 | A quarantine refuses one instance, not the pool | `broker::tests::a_quarantined_instance_refuses_immediately` |
+| A lost chunk fails the job and keeps the session | `transport::integration::a_lost_chunk_fails_the_job_without_dropping_the_session` |
+| A chunk that skips a number is refused on arrival | `jobs::tests::a_gap_is_refused_on_arrival_and_reported` |
 
 #### 7.49.2 Corrections to this plan
 
@@ -4084,6 +4086,26 @@ the pace whether or not the provider allows concurrency.
 No caller yet: the provider client is Phase 3. The module allows dead code as a
 whole, with that reason written at the top of the file, and seven tests exercise
 it until the client lands.
+
+#### 7.49.11 Output numbering is per stream, and a gap fails the job
+
+The first version numbered chunks on one counter across both streams. That is
+wrong: the store refuses a chunk that skips a number, and two interleaved
+streams cannot promise contiguity on a shared counter. A job that wrote to stdout
+and stderr would have had its second chunk refused and would have failed for no
+reason. Numbering is per stream now, which also matches the primary key of
+`job_outputs`.
+
+Gap handling has three layers:
+
+1. The store refuses a chunk that is not the next number for its stream.
+2. The hub turns that refusal into a mark on the job and a log line, and keeps
+   the session. One lost chunk must not take the fleet link down.
+3. At exit the hub checks both streams for missing numbers and treats a marked
+   job as incomplete. A clean exit code with lost output is recorded as
+   `failed`, because the record must not claim a complete run.
+
+Migration 0007 adds `jobs.output_gap`.
 
 ## 8. Data model
 

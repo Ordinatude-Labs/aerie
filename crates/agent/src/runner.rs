@@ -88,9 +88,9 @@ pub enum RunnerEvent {
         /// The leader process identifier.
         pid: u32,
     },
-    /// One output chunk, in order.
+    /// One output chunk, in order within its stream.
     Chunk {
-        /// The sequence number for the whole job.
+        /// The sequence number within the stream.
         seq: u64,
         /// The stream.
         stream: Stream,
@@ -342,8 +342,9 @@ async fn read_stream(
     sink: Option<EventSink>,
 ) -> Result<()> {
     let mut buffer = vec![0u8; 32 * 1024];
-    // The sequence number is per job, shared by both streams, so the hub can
-    // detect a gap on one counter.
+    // The sequence number is per stream. A single counter across both streams
+    // would break the rule that the store enforces: a stream must arrive in
+    // order, and two interleaved streams cannot promise that on one counter.
     let mut seq = 0i64;
     loop {
         let read = reader
@@ -362,12 +363,12 @@ async fn read_stream(
             &buffer[..read],
         )
         .await?;
-        // One counter for the whole job, so the hub can detect a gap. It also
-        // counts the chunks when nobody is watching, so the outcome is honest.
-        let index = chunks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // The chunk counter is per job and only feeds the outcome. The sequence
+        // number in the event is per stream.
+        let _ = chunks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(sink) = &sink {
             let _ = sink.send(RunnerEvent::Chunk {
-                seq: index,
+                seq: u64::try_from(seq).unwrap_or(0),
                 stream,
                 data: buffer[..read].to_vec(),
             });

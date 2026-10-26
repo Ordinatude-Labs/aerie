@@ -126,6 +126,7 @@ proved is plan
 | Egress baseline: network namespace with loopback only | done | `crates/agent/src/egress.rs`, probe re-execs the agent |
 | nftables rules inside the namespace and an allowlist | pending | Phase 2 |
 | Serialized provider request broker with a token bucket | done | `crates/hub/src/broker.rs`, 7 tests. The Phase 3 client is the caller. |
+| Output gap detection | done | migration 0007, `jobs::missing_seqs`, `transport::integration::a_lost_chunk_fails_the_job_without_dropping_the_session` |
 | Kill switch, remote cancellation, fleet emergency stop | pending | |
 | Backup job scaffolding | pending | |
 | CLI test client | pending | |
@@ -147,5 +148,5 @@ The Phase 1 acceptance criterion passes on loopback: `aerie-hub serve`,
 the hub before it is queued, and the agent would refuse it again.
 
 Phase 1 now has its gate items met on Linux. What is left before Phase 2 is
-integration work rather than a gate: a CLI test client that does not need the
-store, two fake agents in one test, and the orphan-detection pass.
+integration work rather than a gate: a CLI client that does not need the store,
+two fake agents in one test, and the orphan-detection pass.

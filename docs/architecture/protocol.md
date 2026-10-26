@@ -71,6 +71,14 @@ unless the operator passes `--allow-remote`, so a plaintext port is never expose
 by accident. The guided installer issues certificates in Phase 2, and TLS 1.3 with
 a private CA replaces this.
 
+## Output numbering
+
+`job.output.seq` is per stream, not per job. Both streams start at zero and
+increase by one. A chunk that is not the next number for its stream is refused,
+so a gap is detected at the moment it would be stored rather than at the end. A
+job with a gap is marked incomplete and is not reported as a clean run, even when
+its exit code is zero.
+
 ## Limits
 
 | Limit | Value |
