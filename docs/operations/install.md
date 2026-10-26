@@ -26,10 +26,30 @@ The command prints the digest on a match and exits 0. On a mismatch it prints
 both digests and exits 1, and it exits 1 when the file is not named in the
 checksum file at all, because a file without an entry cannot be verified.
 
-A hash from the same host as the artefact proves that the download is not
-corrupt, and nothing more. Signature verification with a pinned key lands with
-the release pipeline; until then, treat a checksum from a page you did not
-expect as untrusted.
+Add the signature and the key when the release publishes them:
+
+```sh
+aerie-install verify aerie_0.0.0_amd64.deb \
+  --signature SHA256SUMS.sig \
+  --public-key aerie-release.pub
+```
+
+The signature is checked **before** the hash. A checksum file that nobody signed
+can be replaced together with the artefact it describes, so the hash it carries
+means nothing until the signature over the file verifies.
+
+| File | Format |
+| --- | --- |
+| `SHA256SUMS` | The `sha256sum` form, one `<hex>  <name>` per line. |
+| `SHA256SUMS.sig` | Ed25519 over the exact bytes of `SHA256SUMS`, lowercase hex, 128 characters. |
+| `aerie-release.pub` | The 32-byte Ed25519 public key in lowercase hex. `#` comments are allowed. |
+
+This is the Aerie release signature and not minisign or cosign. A key that
+arrives over the same connection as the artefact proves nothing, so the key must
+reach the operator by a channel they already trust, such as the release notes of
+a version they installed before.
+
+Without `--signature` the command checks the download only, and it says so.
 
 ## The walkthrough
 

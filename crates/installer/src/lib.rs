@@ -17,6 +17,7 @@ pub mod doctor;
 pub mod plan;
 pub mod preflight;
 pub mod prompt;
+pub mod signature;
 pub mod tailscale;
 pub mod verify;
 

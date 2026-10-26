@@ -866,7 +866,11 @@ Shared rules:
 - Verify every downloaded binary with SHA-256 and a release signature (minisign or cosign).
   The hash half is in the build: `aerie-install verify <file> --sums SHA256SUMS`
   streams the file, compares the digest, and refuses a file that the checksum
-  file does not name. The signature half is not.
+  file does not name. The signature half is also in the build, as Ed25519 over
+  the exact bytes of the checksum file, checked before the hash it carries, with
+  the key supplied by the operator. It is not minisign and not cosign, and it is
+  not Cosign's transparency log. What is missing is the release key itself and
+  the pipeline that signs, so no artefact is signed yet.
 - Refuse to continue when a security check fails. Offer a clear fix and an explicit override for development only.
 - Run the verification pipeline in §7.11 before installing Tailscale, an Aerie artifact, or any other package. A failed check stops the install.
 - Write a log to the data directory with secrets redacted.

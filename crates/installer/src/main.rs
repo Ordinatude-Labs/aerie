@@ -31,6 +31,14 @@ enum Action {
         /// The checksum file, in the `sha256sum` form.
         #[arg(long, default_value = "SHA256SUMS")]
         sums: std::path::PathBuf,
+        /// The detached signature over the checksum file. Without it the hash
+        /// proves only that the download is not corrupt.
+        #[arg(long)]
+        signature: Option<std::path::PathBuf>,
+        /// The release public key, in hex, or a file that holds it. Required
+        /// with --signature.
+        #[arg(long)]
+        public_key: Option<std::path::PathBuf>,
     },
 }
 
@@ -122,11 +130,53 @@ fn main() -> ExitCode {
     }
 }
 
+/// Checks a signature, then the hash.
+///
+/// The order matters: a checksum file that nobody signed can be replaced with
+/// the artefact it describes, so the signature is checked before the hash it
+/// carries is trusted.
+fn verify_artefact(
+    file: &std::path::Path,
+    sums: &std::path::Path,
+    signature: Option<&std::path::Path>,
+    public_key: Option<&std::path::Path>,
+) -> aerie_core::Result<()> {
+    match (signature, public_key) {
+        (None, None) => {
+            println!("No signature was given, so this checks the download only.");
+        }
+        (Some(signature), Some(key)) => {
+            let text = std::fs::read_to_string(key)
+                .map_err(|e| AerieError::Config(format!("read {}: {e}", key.display())))?;
+            aerie_installer::signature::verify_file(sums, signature, &text)?;
+            println!("{} is signed by the key", sums.display());
+        }
+        (Some(_), None) => {
+            return Err(AerieError::Config(
+                "a signature needs the key that signed it; pass --public-key <hex|file>".to_owned(),
+            ));
+        }
+        (None, Some(_)) => {
+            return Err(AerieError::Config(
+                "a key without a signature checks nothing; pass --signature <file>, or neither"
+                    .to_owned(),
+            ));
+        }
+    }
+    let verified = aerie_installer::verify::verify(file, sums)?;
+    println!("{} matches {}", verified.path.display(), verified.expected);
+    Ok(())
+}
+
 fn run(cli: Cli) -> aerie_core::Result<()> {
-    if let Some(Action::Verify { file, sums }) = &cli.action {
-        let verified = aerie_installer::verify::verify(file, sums)?;
-        println!("{} matches {}", verified.path.display(), verified.expected);
-        return Ok(());
+    if let Some(Action::Verify {
+        file,
+        sums,
+        signature,
+        public_key,
+    }) = &cli.action
+    {
+        return verify_artefact(file, sums, signature.as_deref(), public_key.as_deref());
     }
     let mut answers = cli.answers();
     let mut prompter = if cli.asks() {
@@ -217,4 +267,64 @@ fn run(cli: Cli) -> aerie_core::Result<()> {
     }
     println!("Run `aerie-hub doctor` for the current state.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    /// Writes an artefact, a checksum file, and a signature over it.
+    fn signed(
+        dir: &std::path::Path,
+    ) -> (
+        std::path::PathBuf,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        std::path::PathBuf,
+    ) {
+        let key = SigningKey::from_bytes(&[3u8; 32]);
+        let art = dir.join("aerie.deb");
+        std::fs::write(&art, b"the artefact").unwrap();
+        let digest = aerie_core::hash::sha256_file_hex(&art).unwrap();
+        let sums = dir.join("SHA256SUMS");
+        std::fs::write(&sums, format!("{digest}  aerie.deb\n")).unwrap();
+        let signature = key.sign(&std::fs::read(&sums).unwrap());
+        let sig = dir.join("SHA256SUMS.sig");
+        std::fs::write(&sig, aerie_core::hash::hex_encode(&signature.to_bytes())).unwrap();
+        let pubkey = dir.join("aerie.pub");
+        std::fs::write(
+            &pubkey,
+            aerie_core::hash::hex_encode(key.verifying_key().as_bytes()),
+        )
+        .unwrap();
+        (art, sums, sig, pubkey)
+    }
+
+    #[test]
+    fn a_signed_artefact_passes_and_a_changed_checksum_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let (art, sums, sig, pubkey) = signed(dir.path());
+        verify_artefact(&art, &sums, Some(&sig), Some(&pubkey)).unwrap();
+
+        std::fs::write(&sums, "00  aerie.deb\n").unwrap();
+        let error = verify_artefact(&art, &sums, Some(&sig), Some(&pubkey)).unwrap_err();
+        assert_eq!(error.code(), "integrity");
+    }
+
+    #[test]
+    fn a_signature_without_a_key_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (art, sums, sig, _) = signed(dir.path());
+        let error = verify_artefact(&art, &sums, Some(&sig), None).unwrap_err();
+        assert_eq!(error.code(), "config");
+    }
+
+    #[test]
+    fn a_key_without_a_signature_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (art, sums, _, pubkey) = signed(dir.path());
+        let error = verify_artefact(&art, &sums, None, Some(&pubkey)).unwrap_err();
+        assert_eq!(error.code(), "config");
+    }
 }
