@@ -119,7 +119,12 @@ because a plaintext connection on a real interface exposes the machine secret.
 `wss://` uses TLS with the public root store, which is what `tailscale serve`
 presents: a `*.ts.net` certificate from a public authority.
 
-The hub itself has no TLS listener. Behind `tailscale serve` the tailnet
+With `hub_ca` set, the agent trusts only the certificates in that file and never
+the public roots, which is what a direct LAN hub with its own CA needs. The two
+sources never mix: a private CA that fails to load stops the agent rather than
+falling back to the public roots.
+
+The hub listener is loopback by default. Behind `tailscale serve` the tailnet
 terminates TLS and forwards to loopback. A private CA, a client certificate, and
 mutual TLS are not built yet; see
 [docs/operations/direct-lan.md](../operations/direct-lan.md).

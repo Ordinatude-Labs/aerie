@@ -1,9 +1,10 @@
 //! The hub-side OpenAI-compatible API.
 //!
-//! The types in this crate cover one `POST /v1/chat/completions` call. The
-//! request parser accepts the fields that the endpoint uses and ignores the
-//! extra fields that a real client sends. The error body follows the OpenAI
-//! shape so that a client library parses it without a special case.
+//! The types in this crate cover one `POST /v1/chat/completions` call and the
+//! `GET /v1/models` discovery calls. The request parser accepts the fields that
+//! the endpoint uses and ignores the extra fields that a real client sends. The
+//! error body follows the OpenAI shape so that a client library parses it
+//! without a special case.
 
 #![cfg_attr(
     test,
@@ -20,6 +21,64 @@ pub const OBJECT: &str = "chat.completion";
 
 /// The value of the `object` field in a streamed chat completion chunk.
 pub const CHUNK_OBJECT: &str = "chat.completion.chunk";
+
+/// The value of the `object` field in one model.
+pub const MODEL_OBJECT: &str = "model";
+
+/// The value of the `object` field in a model list.
+pub const MODEL_LIST_OBJECT: &str = "list";
+
+/// The model name that the hub serves.
+pub const MODEL_NAME: &str = "aerie";
+
+/// The owner name that the model reports.
+pub const MODEL_OWNER: &str = "aerie";
+
+/// One model that a client can use.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Model {
+    /// The model identifier.
+    pub id: String,
+    /// The object kind. It is [`MODEL_OBJECT`].
+    pub object: String,
+    /// The Unix time when the entry was made, in seconds.
+    pub created: i64,
+    /// The owner of the model. It is [`MODEL_OWNER`].
+    pub owned_by: String,
+}
+
+impl Model {
+    /// Builds the entry for the Aerie model.
+    #[must_use]
+    pub fn aerie(created: i64) -> Self {
+        Self {
+            id: MODEL_NAME.to_owned(),
+            object: MODEL_OBJECT.to_owned(),
+            created,
+            owned_by: MODEL_OWNER.to_owned(),
+        }
+    }
+}
+
+/// The reply to a model list request.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ModelList {
+    /// The object kind. It is [`MODEL_LIST_OBJECT`].
+    pub object: String,
+    /// The models. The hub returns one.
+    pub data: Vec<Model>,
+}
+
+impl ModelList {
+    /// Builds one list that holds the Aerie model.
+    #[must_use]
+    pub fn new(created: i64) -> Self {
+        Self {
+            object: MODEL_LIST_OBJECT.to_owned(),
+            data: vec![Model::aerie(created)],
+        }
+    }
+}
 
 /// The error codes that the API returns.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -439,6 +498,19 @@ mod tests {
         let json = serde_json::to_string(&error).unwrap();
         assert!(json.contains(r#""type":"aerie_error""#));
         assert!(json.contains(r#""code":"modelnotfound""#));
+    }
+
+    #[test]
+    fn the_model_list_has_the_openai_shape() {
+        let json = serde_json::to_value(ModelList::new(7)).unwrap();
+        assert_eq!(json["object"], MODEL_LIST_OBJECT);
+        assert_eq!(json["data"][0]["id"], MODEL_NAME);
+        assert_eq!(json["data"][0]["object"], MODEL_OBJECT);
+        assert_eq!(json["data"][0]["created"], 7);
+        assert_eq!(json["data"][0]["owned_by"], MODEL_OWNER);
+
+        let model = serde_json::to_value(Model::aerie(7)).unwrap();
+        assert_eq!(model, json["data"][0]);
     }
 
     #[test]

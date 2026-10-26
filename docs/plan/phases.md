@@ -118,7 +118,7 @@ The running record of what the build proved is plan
 | Binary integrity hash | done | `crates/agent/src/integrity.rs`, heartbeat carries the hash, the hub quarantines a mismatch |
 | Outbound connection with machine authentication | done | `crates/hub/src/transport.rs`, `crates/agent/src/transport.rs` |
 | Heartbeat and reconnect with backoff and jitter | done | `transport::session`, `connect_forever` |
-| TLS on the agent connection | partial | The agent speaks TLS to a `wss://` hub with the public root store; the hub listener is still loopback and a private CA is not built |
+| TLS on the agent connection | done | The agent speaks TLS to a `wss://` hub with the public roots, or with only the hub's private CA when `hub_ca` is set; the two never mix |
 | One session per machine and a replay window | done | `crates/hub/src/session.rs` |
 | A failed enrolment is reclaimed, not orphaned | done | `enrolment::reclaim`, ADR 0011 |
 | A job crosses the session with output and exit code | done | `transport::integration::a_queued_job_is_dispatched_to_the_agent` |
@@ -162,7 +162,7 @@ Status: started. Last update 2026-10-26.
 | The UI talks to the API | done | `createHttpChatClient` with bearer auth and mapped 401 and 413 errors, mock kept for tests |
 | Streaming | done | `stream: true` answers server-sent events with a chunk type, 200 character pieces split on character boundaries, and `[DONE]`; the reply is complete before it is split and the code says so |
 | Tool calls | done | a request with `tools` answers `aerie_run` with `finish_reason: tool_calls` when the planner gate allows it, and with one sentence of content when it refuses; execution stays on `aerie-hub plan --execute` |
-| The full OpenAI surface (models, embeddings) | pending | |
+| The OpenAI surface: models | done | `GET /v1/models` and `/v1/models/aerie` behind the bearer check, `404` in the OpenAI error shape for an unknown model. Embeddings are not built. |
 
 ## Phase 3 status
 
@@ -195,7 +195,7 @@ Status: complete, with three items carried into Phase 2 by dependency. Last upda
 | `tailscale serve` and the HTTPS check | done | `installer/src/tailscale.rs` runs `serve` and `serve status`, `installer/src/https.rs` verifies the chain against the public roots and the status line |
 | Windows installer built in a container | done | `installer/windows/`, `docs/operations/windows-installer.md` |
 | Linux packages: `.deb`, `.rpm`, shell installer | done (unsigned) | `installer/linux/`, `docs/operations/linux-packages.md` |
-| macOS `.pkg` | unverified | Scripts written; needs the `macOS package` workflow to run |
+| macOS `.pkg` | deferred | The owner has no Mac to test on. The scripts in `installer/macos/` are written and have never run. Nothing in this build claims they work. |
 | Direct LAN mode with mutual TLS | done | TLS 1.3 with a required client certificate, a private CA, `pki issue` and `pki renew`, renewal over the authenticated session, and a `--allowed-subnet` check before the handshake |
 | Run the verification pipeline for Tailscale and Aerie artefacts | done | `aerie-install verify` checks the hash and the Ed25519 signature; `.github/workflows/release.yml` and `scripts/release.sh` build, write `SHA256SUMS`, and sign it, with the key kept off the command line |
 | Hardened mode | partial (OS controls) | The installer creates the `aerie` user and group, chowns the data directory to `0750`, writes the agent config owned by it, and runs the store steps as the service user with `sudo -u aerie -H`. The agent refuses the settings that hardened mode forbids and the doctor reports the service user. Landlock and seccomp are still absent. |

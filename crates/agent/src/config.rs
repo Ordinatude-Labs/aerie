@@ -62,6 +62,11 @@ pub struct AgentConfig {
     pub hub_url: Option<String>,
     /// The data directory.
     pub data_dir: Option<PathBuf>,
+    /// The PEM file that holds the certificate authority for the hub.
+    ///
+    /// When set, the agent trusts only the certificates in this file for this
+    /// hub. It does not use the public roots and never adds to them.
+    pub hub_ca: Option<PathBuf>,
     /// The roots where a job may read and write.
     #[serde(default)]
     pub allowed_roots: Vec<String>,
@@ -303,6 +308,7 @@ mod tests {
             machine_id: Some("m1".to_owned()),
             hub_url: Some("wss://hub.example".to_owned()),
             data_dir: Some(PathBuf::from("/var/lib/aerie")),
+            hub_ca: Some(PathBuf::from("/etc/aerie/hub-ca.pem")),
             allowed_roots: vec!["/srv/app".to_owned()],
             egress: EgressMode::Netns,
             mode: AgentMode::Hardened,

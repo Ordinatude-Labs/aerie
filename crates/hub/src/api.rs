@@ -1,11 +1,12 @@
 //! The OpenAI-compatible API for the fleet.
 //!
 //! One listener serves `POST /v1/chat/completions` behind an API key and
-//! `GET /healthz` without one. It also serves the built user interface when
-//! `--ui-dir` is set, and it falls back to `index.html` so that the Vue router
-//! owns the client routes. A browser origin can call the API only when
-//! `--allow-origin` lists it. The HTTP parsing is hand written over
-//! [`tokio::net::TcpStream`], in the same style as the provider client.
+//! `GET /v1/models` behind the same key. `GET /healthz` takes no key. It also
+//! serves the built user interface when `--ui-dir` is set, and it falls back to
+//! `index.html` so that the Vue router owns the client routes. A browser origin
+//! can call the API only when `--allow-origin` lists it. The HTTP parsing is
+//! hand written over [`tokio::net::TcpStream`], in the same style as the
+//! provider client.
 //!
 //! The listener stays on loopback by default. A non-loopback address needs
 //! TLS, because a plaintext API key crosses the network where any hop can read
@@ -21,8 +22,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use aerie_core::{AerieError, Result};
 use aerie_llm::Config;
 use aerie_openai_api::{
-    ApiError, ApiErrorCode, ChatCompletion, ChatCompletionChunk, MAX_BODY_BYTES, RequestError,
-    ToolCall, parse_request,
+    ApiError, ApiErrorCode, ChatCompletion, ChatCompletionChunk, MAX_BODY_BYTES, MODEL_NAME, Model,
+    ModelList, RequestError, ToolCall, parse_request,
 };
 use aerie_policy::{CapabilitySet, PolicyBundle};
 use aerie_store::Store;
@@ -34,6 +35,12 @@ use tokio_rustls::TlsAcceptor;
 
 /// The chat path. A request to another path is not found.
 const CHAT_PATH: &str = "/v1/chat/completions";
+
+/// The model list path.
+const MODELS_PATH: &str = "/v1/models";
+
+/// The prefix of one model path.
+const MODEL_PATH_PREFIX: &str = "/v1/models/";
 
 /// The health path. It takes no key.
 pub const HEALTH_PATH: &str = "/healthz";
@@ -47,11 +54,11 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// The reply identifiers are unique within one process.
 static REPLY_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// The headers that a browser may send to the chat endpoint.
+/// The headers that a browser may send to the API.
 const CORS_ALLOW_HEADERS: &str = "authorization, content-type";
 
-/// The methods that a browser may use on the chat endpoint.
-const CORS_ALLOW_METHODS: &str = "POST, OPTIONS";
+/// The methods that a browser may use on the API.
+const CORS_ALLOW_METHODS: &str = "GET, POST, OPTIONS";
 
 /// The time that a browser may cache the preflight reply, in seconds.
 const CORS_MAX_AGE: &str = "600";
@@ -399,6 +406,18 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAd
         }
         return response;
     }
+    if path == MODELS_PATH || path.starts_with(MODEL_PATH_PREFIX) {
+        if method == "OPTIONS" {
+            return preflight(origin);
+        }
+        let mut response = models(state, method, path, &headers, peer).await;
+        if let Some(origin) = origin {
+            response
+                .headers
+                .push(("Access-Control-Allow-Origin", origin.to_owned()));
+        }
+        return response;
+    }
     if path.starts_with("/v1/") {
         return error_response(ApiErrorCode::NotFound, "no such path");
     }
@@ -424,21 +443,9 @@ async fn chat<A: Api>(
     if method != "POST" {
         return method_not_allowed("use POST for /v1/chat/completions");
     }
-    let Some(token) = bearer_token(headers) else {
-        refuse(state, peer).await;
-        return error_response(ApiErrorCode::InvalidApiKey, "the API key is missing");
-    };
-    let user_id = match state.user_for_token(&token).await {
-        Ok(Some(user_id)) => user_id,
-        Ok(None) => {
-            refuse(state, peer).await;
-            return error_response(ApiErrorCode::InvalidApiKey, "the API key is not valid");
-        }
-        Err(error) => {
-            tracing::error!(%error, "cannot check the API key");
-            refuse(state, peer).await;
-            return error_response(ApiErrorCode::Internal, "the API key check failed");
-        }
+    let (token, user_id) = match authenticate(state, headers, peer, CHAT_PATH).await {
+        Ok(pair) => pair,
+        Err(response) => return response,
     };
 
     let body = &raw[end..];
@@ -457,6 +464,82 @@ async fn chat<A: Api>(
             "user_id": user_id,
             "status": response.status,
             "bytes_in": body.len(),
+        }),
+    )
+    .await;
+    response
+}
+
+/// Checks the API key on one request and returns the token and the user id.
+///
+/// A request without a valid key gets one refusal row and the reply for the
+/// caller.
+async fn authenticate<A: Api>(
+    state: &A,
+    headers: &[&str],
+    peer: SocketAddr,
+    route: &str,
+) -> std::result::Result<(String, String), Response> {
+    let Some(token) = bearer_token(headers) else {
+        refuse(state, route, peer).await;
+        return Err(error_response(
+            ApiErrorCode::InvalidApiKey,
+            "the API key is missing",
+        ));
+    };
+    match state.user_for_token(&token).await {
+        Ok(Some(user_id)) => Ok((token, user_id)),
+        Ok(None) => {
+            refuse(state, route, peer).await;
+            Err(error_response(
+                ApiErrorCode::InvalidApiKey,
+                "the API key is not valid",
+            ))
+        }
+        Err(error) => {
+            tracing::error!(%error, "cannot check the API key");
+            refuse(state, route, peer).await;
+            Err(error_response(
+                ApiErrorCode::Internal,
+                "the API key check failed",
+            ))
+        }
+    }
+}
+
+/// Handles one model discovery request after the CORS decision.
+///
+/// The list holds one model. A path with another model name is not found.
+async fn models<A: Api>(
+    state: &A,
+    method: &str,
+    path: &str,
+    headers: &[&str],
+    peer: SocketAddr,
+) -> Response {
+    if method != "GET" {
+        return method_not_allowed("use GET for the model list");
+    }
+    let user_id = match authenticate(state, headers, peer, path).await {
+        Ok((_token, user_id)) => user_id,
+        Err(response) => return response,
+    };
+    let created = now_seconds();
+    let response = if path == MODELS_PATH {
+        json_response(200, &ModelList::new(created))
+    } else if path.strip_prefix(MODEL_PATH_PREFIX) == Some(MODEL_NAME) {
+        json_response(200, &Model::aerie(created))
+    } else {
+        error_response(ApiErrorCode::ModelNotFound, "no such model")
+    };
+    record(
+        state,
+        Some(&user_id),
+        "api.request",
+        &json!({
+            "route": path,
+            "user_id": user_id,
+            "status": response.status,
         }),
     )
     .await;
@@ -514,13 +597,13 @@ fn token_hint(token: &str) -> String {
 /// Appends one `api.refused` audit row for a caller that fails authentication.
 ///
 /// The row holds the route and the peer address. It holds no key material.
-async fn refuse<A: Api>(state: &A, peer: SocketAddr) {
+async fn refuse<A: Api>(state: &A, route: &str, peer: SocketAddr) {
     record(
         state,
         None,
         "api.refused",
         &json!({
-            "route": CHAT_PATH,
+            "route": route,
             "peer": peer.to_string(),
         }),
     )
@@ -710,13 +793,18 @@ const STREAM_CHUNK_CHARS: usize = 200;
 /// The payload that ends a stream.
 const STREAM_END: &str = "[DONE]";
 
+/// Returns the current Unix time in seconds.
+fn now_seconds() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
 /// Returns the identifier and the creation time for one reply.
 fn reply_identity() -> (String, i64) {
     let count = REPLY_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let created = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX))
-        .unwrap_or(0);
+    let created = now_seconds();
     (format!("chatcmpl-{created}-{count}"), created)
 }
 
@@ -951,7 +1039,7 @@ mod tests {
 
     use tokio::net::TcpStream;
 
-    use aerie_openai_api::CHUNK_OBJECT;
+    use aerie_openai_api::{CHUNK_OBJECT, MODEL_LIST_OBJECT, MODEL_OBJECT, MODEL_OWNER};
 
     use super::*;
 
@@ -1154,6 +1242,16 @@ mod tests {
 
     fn get(path: &str) -> String {
         format!("GET {path} HTTP/1.1\r\nHost: test\r\n\r\n")
+    }
+
+    fn get_head(path: &str, token: Option<&str>, origin: Option<&str>) -> String {
+        let auth = token
+            .map(|token| format!("Authorization: Bearer {token}\r\n"))
+            .unwrap_or_default();
+        let origin = origin
+            .map(|origin| format!("Origin: {origin}\r\n"))
+            .unwrap_or_default();
+        format!("GET {path} HTTP/1.1\r\nHost: test\r\n{origin}{auth}\r\n")
     }
 
     /// Starts a loopback provider that answers one call with `reply`.
@@ -1664,5 +1762,73 @@ mod tests {
         let (status, _, body) = raw(address, request).await;
         assert_eq!(status, 204);
         assert!(body.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_model_list_needs_a_key() {
+        let (address, _) = start().await;
+        let (status, _, body) = raw(address, &get_head(MODELS_PATH, None, None)).await;
+        assert_eq!(status, 401);
+        let error: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["error"]["code"], "invalidapikey");
+    }
+
+    #[tokio::test]
+    async fn the_model_list_holds_one_entry() {
+        let (address, _) = start().await;
+        let (status, _, body) = raw(address, &get_head(MODELS_PATH, Some(GOOD_TOKEN), None)).await;
+        assert_eq!(status, 200);
+        let list: ModelList = serde_json::from_slice(&body).unwrap();
+        assert_eq!(list.object, MODEL_LIST_OBJECT);
+        assert_eq!(list.data.len(), 1);
+        assert_eq!(list.data[0].id, MODEL_NAME);
+        assert_eq!(list.data[0].object, MODEL_OBJECT);
+        assert_eq!(list.data[0].owned_by, MODEL_OWNER);
+    }
+
+    #[tokio::test]
+    async fn one_model_is_served() {
+        let (address, _) = start().await;
+        let path = format!("{MODELS_PATH}/{MODEL_NAME}");
+        let (status, _, body) = raw(address, &get_head(&path, Some(GOOD_TOKEN), None)).await;
+        assert_eq!(status, 200);
+        let model: Model = serde_json::from_slice(&body).unwrap();
+        assert_eq!(model.id, MODEL_NAME);
+        assert_eq!(model.object, MODEL_OBJECT);
+        assert_eq!(model.owned_by, MODEL_OWNER);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_model_is_not_found() {
+        let (address, _) = start().await;
+        let (status, _, body) = raw(
+            address,
+            &get_head("/v1/models/other", Some(GOOD_TOKEN), None),
+        )
+        .await;
+        assert_eq!(status, 404);
+        let error: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["error"]["message"], "no such model");
+        assert_eq!(error["error"]["type"], "aerie_error");
+        assert_eq!(error["error"]["code"], "modelnotfound");
+    }
+
+    #[tokio::test]
+    async fn the_model_list_carries_an_allowed_origin() {
+        let (address, _) = start_with(Options {
+            ui_dir: None,
+            allow_origins: vec!["http://127.0.0.1:5173".to_owned()],
+        })
+        .await;
+        let (status, head, _) = raw(
+            address,
+            &get_head(MODELS_PATH, Some(GOOD_TOKEN), Some("http://127.0.0.1:5173")),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            response_header(&head, "access-control-allow-origin").as_deref(),
+            Some("http://127.0.0.1:5173")
+        );
     }
 }

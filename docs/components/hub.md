@@ -171,6 +171,10 @@ split on character boundaries so a multi-byte character is never cut, then
 a truthful event stream over a whole answer, not a token stream pretending to be
 one. Tool calls are not implemented.
 
+`GET /v1/models` and `GET /v1/models/aerie` answer behind the same bearer check,
+because several OpenAI clients ask for the model list before their first request.
+An unknown model is a `404` in the OpenAI error shape. Embeddings are not built.
+
 `--ui-dir` serves the built UI from the same listener: static files with a
 `Content-Type` from the extension, an SPA fallback to `index.html` for the
 router, and a refusal for any path that canonicalises outside the directory.

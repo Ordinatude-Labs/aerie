@@ -9,6 +9,7 @@
 //! with mode `0600` and read with a mode check, so a copied file is noticed.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use aerie_core::hash::{hex_decode, hex_encode};
@@ -20,8 +21,10 @@ use aerie_protocol::messages::{
     CertIssued, CertRenew, FileRead, FileResult, FileWrite, Heartbeat, Hello, JobExit, JobOutput,
     JobStart, JobStarted, Payload, Rejected, Welcome,
 };
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt as _, SinkExt, StreamExt};
+use rustls::{ClientConfig, RootCertStore};
 use serde::{Deserialize, Serialize};
+use tokio_tungstenite::Connector;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
@@ -267,7 +270,56 @@ fn store_renewed_certificate(
     Ok(())
 }
 
-async fn dial(hub_url: &str, credential: &str) -> Result<Socket> {
+/// The TLS setup for one hub connection.
+enum HubTls {
+    /// The public roots that the TLS stack bundles.
+    PublicRoots,
+    /// A root store that holds only the hub CA certificates.
+    PrivateCa(Arc<ClientConfig>),
+}
+
+/// Loads the hub CA file and builds a client config that trusts only it.
+///
+/// Returns the config and the number of certificates in its root store.
+/// The file must hold at least one certificate.
+fn private_ca_config(path: &Path) -> Result<(Arc<ClientConfig>, usize)> {
+    let pem = std::fs::read(path)
+        .map_err(|e| AerieError::Config(format!("read the hub CA {}: {e}", path.display())))?;
+    let mut roots = RootCertStore::empty();
+    let mut count = 0;
+    for cert in rustls_pemfile::certs(&mut pem.as_slice()) {
+        let cert = cert
+            .map_err(|e| AerieError::Config(format!("parse the hub CA {}: {e}", path.display())))?;
+        roots
+            .add(cert)
+            .map_err(|e| AerieError::Config(format!("parse the hub CA {}: {e}", path.display())))?;
+        count += 1;
+    }
+    if count == 0 {
+        return Err(AerieError::Config(format!(
+            "the hub CA file {} holds no certificate",
+            path.display()
+        )));
+    }
+    let config = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok((Arc::new(config), count))
+}
+
+/// Chooses the root source for the hub connection.
+///
+/// A `wss://` URL with `hub_ca` set must never fall back to the public roots.
+/// This function has no fallback: a private CA either builds a config or
+/// returns an error, and a missing CA selects [`HubTls::PublicRoots`] directly.
+fn hub_tls(hub_ca: Option<&Path>) -> Result<HubTls> {
+    match hub_ca {
+        None => Ok(HubTls::PublicRoots),
+        Some(path) => Ok(HubTls::PrivateCa(private_ca_config(path)?.0)),
+    }
+}
+
+async fn dial(hub_url: &str, credential: &str, hub_ca: Option<&Path>) -> Result<Socket> {
     let mut request = hub_url
         .into_client_request()
         .map_err(|e| AerieError::Config(format!("bad hub URL: {e}")))?;
@@ -276,7 +328,19 @@ async fn dial(hub_url: &str, credential: &str) -> Result<Socket> {
         HeaderValue::from_str(credential)
             .map_err(|_| AerieError::Config("the credential is not a valid header".to_owned()))?,
     );
-    let connect = tokio_tungstenite::connect_async(request);
+    // A `wss://` URL with `hub_ca` set must never fall back to the public
+    // roots. The connector is selected before the connect call, and the
+    // public-root branch exists only when `hub_ca` is absent.
+    let connect = match hub_tls(hub_ca)? {
+        HubTls::PublicRoots => tokio_tungstenite::connect_async(request).boxed(),
+        HubTls::PrivateCa(config) => tokio_tungstenite::connect_async_tls_with_config(
+            request,
+            None,
+            false,
+            Some(Connector::Rustls(config)),
+        )
+        .boxed(),
+    };
     let (socket, _) = tokio::time::timeout(CONNECT_TIMEOUT, connect)
         .await
         .map_err(|_| AerieError::Config("the hub did not answer".to_owned()))?
@@ -366,7 +430,12 @@ pub async fn enrol(
     data_dir: &Path,
 ) -> Result<Identity> {
     let attempt = enrolment_attempt(data_dir)?;
-    let mut socket = dial(hub_url, &format!("{ENROL_SCHEME} {token}:{attempt}")).await?;
+    let mut socket = dial(
+        hub_url,
+        &format!("{ENROL_SCHEME} {token}:{attempt}"),
+        config.hub_ca.as_deref(),
+    )
+    .await?;
     socket
         .send(text(&hello(config))?)
         .await
@@ -785,7 +854,7 @@ pub async fn session(
         "{MACHINE_SCHEME} {}:{}",
         identity.machine_id, identity.secret
     );
-    let socket = dial(&identity.hub_url, &credential).await?;
+    let socket = dial(&identity.hub_url, &credential, config.hub_ca.as_deref()).await?;
     let (mut sink, mut incoming) = socket.split();
     sink.send(text(&hello(config))?)
         .await
@@ -1028,6 +1097,69 @@ mod tests {
     }
 
     use super::*;
+
+    /// Writes a CA PEM file and returns its path.
+    fn ca_file(name: &str, pems: &[String]) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        std::fs::write(&path, pems.concat()).unwrap();
+        (dir, path)
+    }
+
+    /// Builds a self-signed certificate for `name` and returns its PEM.
+    fn certificate_pem(name: &str) -> String {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let params = rcgen::CertificateParams::new(vec![name.to_owned()]).unwrap();
+        params.self_signed(&key).unwrap().pem()
+    }
+
+    #[test]
+    fn a_missing_hub_ca_is_a_config_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing-ca.pem");
+        let error = private_ca_config(&path).unwrap_err();
+        assert!(matches!(error, AerieError::Config(_)));
+        assert!(
+            error.message().contains("missing-ca.pem"),
+            "{}",
+            error.message()
+        );
+    }
+
+    #[test]
+    fn an_empty_hub_ca_is_a_config_error() {
+        let (_dir, path) = ca_file("empty-ca.pem", &[]);
+        let error = private_ca_config(&path).unwrap_err();
+        assert!(matches!(error, AerieError::Config(_)));
+        assert!(
+            error.message().contains("empty-ca.pem"),
+            "{}",
+            error.message()
+        );
+    }
+
+    #[test]
+    fn the_private_root_store_holds_only_the_file_certificates() {
+        let (_dir, path) = ca_file(
+            "hub-ca.pem",
+            &[
+                certificate_pem("hub-a.local"),
+                certificate_pem("hub-b.local"),
+            ],
+        );
+        let (_config, count) = private_ca_config(&path).unwrap();
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn no_ca_file_uses_the_public_roots() {
+        assert!(matches!(hub_tls(None).unwrap(), HubTls::PublicRoots));
+        let (_dir, path) = ca_file("hub-ca.pem", &[certificate_pem("hub.local")]);
+        assert!(matches!(
+            hub_tls(Some(&path)).unwrap(),
+            HubTls::PrivateCa(_)
+        ));
+    }
 
     #[test]
     fn the_debug_form_hides_the_secret() {
