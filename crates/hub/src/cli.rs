@@ -68,6 +68,12 @@ pub enum Command {
         #[arg(long, default_value_t = 5)]
         heartbeat: u32,
     },
+    /// Stop the whole fleet: cancel every running job and dispatch no new one.
+    Fleet {
+        /// The action.
+        #[command(subcommand)]
+        action: FleetAction,
+    },
     /// Ask a running job to stop.
     Cancel {
         /// The job identifier.
@@ -94,6 +100,21 @@ pub enum Command {
         #[command(subcommand)]
         action: MachineAction,
     },
+}
+
+/// Fleet actions.
+#[derive(Debug, Subcommand)]
+pub enum FleetAction {
+    /// Cancel every running job and dispatch no new one until released.
+    Stop {
+        /// Why the fleet is stopping. It is stored and shown to the next person.
+        #[arg(long)]
+        reason: String,
+    },
+    /// Dispatch jobs again.
+    Release,
+    /// Report the hold and the running jobs.
+    Status,
 }
 
 /// Machine actions.
@@ -326,6 +347,7 @@ impl Cli {
                 argv,
             } => run_job(&data_dir, &machine, cwd, timeout, &argv).await,
             Command::Machine { action } => run_machine(store.pool(), action).await,
+            Command::Fleet { action } => run_fleet(&data_dir, action).await,
             Command::Doctor { json } => doctor(&data_dir, &store, json).await,
             Command::Serve {
                 bind,
@@ -360,6 +382,40 @@ impl Cli {
 /// The command never touches the database: it asks the listener, which owns it.
 /// That is what lets a command line live somewhere other than the hub once the
 /// remote API exists.
+/// Runs a fleet action over the admin channel.
+async fn run_fleet(data_dir: &std::path::Path, action: FleetAction) -> Result<()> {
+    let request = match action {
+        FleetAction::Stop { reason } => crate::admin::Request::FleetStop { reason },
+        FleetAction::Release => crate::admin::Request::FleetRelease,
+        FleetAction::Status => crate::admin::Request::FleetStatus,
+    };
+    match crate::admin::call(data_dir, &request).await? {
+        crate::admin::Response::Fleet {
+            held,
+            reason,
+            since,
+            running,
+        } => {
+            if held {
+                tracing::info!(held, reason = %reason, since, running, "the fleet is on hold");
+            } else if reason.is_empty() {
+                tracing::info!(held, running, "the fleet is running");
+            } else {
+                tracing::info!(held, note = %reason, running, "the fleet is not on hold");
+            }
+            Ok(())
+        }
+        crate::admin::Response::Accepted { job_id } => {
+            tracing::info!(result = %job_id, "the fleet is on hold");
+            Ok(())
+        }
+        crate::admin::Response::Rejected { code, message } => Err(rejection(&code, &message)),
+        other => Err(AerieError::Protocol(format!(
+            "the listener sent an unexpected answer: {other:?}"
+        ))),
+    }
+}
+
 async fn run_job(
     data_dir: &std::path::Path,
     machine: &str,
@@ -558,6 +614,20 @@ async fn doctor(data_dir: &std::path::Path, store: &Store, as_json: bool) -> Res
             "no listener is running",
             "start `aerie-hub serve`; `run` and `cancel` need it",
         ));
+    }
+
+    match aerie_store::fleet::hold(pool).await {
+        Ok(None) => report.push(Finding::pass("fleet", "the fleet is running")),
+        Ok(Some(hold)) => report.push(Finding::warn(
+            "fleet",
+            &format!("the fleet is on hold: {}", hold.reason),
+            "release it with `aerie-hub fleet release` when the reason is resolved",
+        )),
+        Err(error) => report.push(Finding::fail(
+            "fleet",
+            error.message(),
+            "the settings table is unreadable; check the database",
+        )),
     }
 
     let machines = aerie_store::jobs::list_machines(pool)

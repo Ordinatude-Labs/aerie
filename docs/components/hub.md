@@ -85,6 +85,18 @@ bundle, the admin channel, the enrolled machines, and Tailscale. A missing
 database is refused, not created, so a mistyped path cannot make an empty
 store. See [docs/operations/doctor.md](../operations/doctor.md).
 
+## The fleet hold
+
+`aerie-hub fleet stop --reason <text>` is the emergency stop. It writes a row,
+asks every running job to cancel, and stops the dispatcher from sending a new
+start until `aerie-hub fleet release`. The row survives a restart of the
+listener, and the command line refuses to queue a job while the fleet is held, so
+a caller learns at once instead of watching a job sit in the queue.
+
+`fleet status` prints the hold, its reason, when it was set, and how many jobs are
+running. The doctor reports a hold as a warning, because a hold is a decision and
+not a fault.
+
 ## The job queue
 
 `aerie-hub run` writes a `queued` row and polls it. The listener asks the store

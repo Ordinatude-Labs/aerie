@@ -155,7 +155,7 @@ Status: partial. Last update 2026-10-26.
 | Sandbox rule engine | pending | |
 | Service units | done (Linux) | `installer/linux/systemd/aerie-{hub,agent}.service` |
 | Doctor | done | `aerie-hub doctor` runs 9 checks, `aerie-agent doctor` runs 7; `--json` for a script; `docs/operations/doctor.md` |
-| Kill switch, remote cancellation, fleet emergency stop | pending | |
+| Kill switch, remote cancellation, fleet emergency stop | partial | Remote cancel and the fleet hold are done (`aerie-hub fleet stop`); the agent's local kill switch and a scoped stop are pending |
 | Backup job scaffolding | pending | |
 | CLI test client | pending | |
 | Integration tests with two fake agents | done | `transport::integration::two_machines_run_their_own_jobs_and_the_queue_survives_a_restart` |

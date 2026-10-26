@@ -442,6 +442,14 @@ async fn dispatch(
     >,
     handle: &crate::session::SessionHandle,
 ) -> Result<()> {
+    // A hold stops the whole fleet. Cancels still travel, because a hold is a
+    // stop and not a pause that leaves a running job alive.
+    if aerie_store::fleet::hold(context.store.pool())
+        .await?
+        .is_some()
+    {
+        return Ok(());
+    }
     let Some(job) =
         aerie_store::jobs::next_queued(context.store.pool(), &handle.machine_id).await?
     else {
@@ -857,6 +865,85 @@ mod integration {
             .await
             .unwrap();
         assert_eq!(status, "running");
+
+        server.abort();
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_fleet_hold_stops_dispatch_and_a_release_resumes_it() {
+        let (context, store, owner) = context().await;
+        let listener = bind("127.0.0.1:0", false).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve(listener, Arc::clone(&context)));
+
+        let token = aerie_store::enrolment::issue_token(store.pool(), &owner, 600)
+            .await
+            .unwrap();
+        let (machine_id, secret) = enrolled(address, &token.token).await;
+        let mut socket = connect(address, &format!("Aerie {machine_id}:{secret}")).await;
+        socket.send(text(&hello())).await.unwrap();
+        let _ = next_text(&mut socket).await;
+
+        aerie_store::fleet::set_hold(store.pool(), "drill")
+            .await
+            .unwrap();
+        let argv = vec!["uname".to_owned()];
+        let job_id = aerie_core::JobId::new().to_string();
+        aerie_store::jobs::create_job(
+            store.pool(),
+            &aerie_store::jobs::NewJob {
+                machine_id: &machine_id.to_string(),
+                conversation_id: None,
+                argv: &argv,
+                cwd: "/tmp",
+                env_json: "{}",
+                risk_class: "R0",
+                network_policy: "none",
+                requested_by: None,
+            },
+            &job_id,
+        )
+        .await
+        .unwrap();
+
+        // Five ticks is a second of dispatch that must not happen.
+        let mut dispatched = false;
+        for _ in 0..10 {
+            let Ok(Some(Ok(frame))) =
+                tokio::time::timeout(std::time::Duration::from_millis(100), socket.next()).await
+            else {
+                continue;
+            };
+            let text = frame.into_text().unwrap();
+            let Ok(envelope) = Envelope::from_bytes(text.as_bytes()) else {
+                continue;
+            };
+            if matches!(envelope.message, Payload::JobStart(_)) {
+                dispatched = true;
+            }
+        }
+        assert!(!dispatched, "a held fleet dispatched a job");
+        let (status, _) = aerie_store::jobs::job_status(store.pool(), &job_id)
+            .await
+            .unwrap();
+        assert_eq!(status, "queued");
+
+        aerie_store::fleet::clear_hold(store.pool()).await.unwrap();
+        let mut dispatched = false;
+        for _ in 0..20 {
+            let frame = socket.next().await.unwrap().unwrap();
+            let text = frame.into_text().unwrap();
+            let Ok(envelope) = Envelope::from_bytes(text.as_bytes()) else {
+                continue;
+            };
+            if let Payload::JobStart(start) = envelope.message {
+                assert_eq!(start.job_id.to_string(), job_id);
+                dispatched = true;
+                break;
+            }
+        }
+        assert!(dispatched, "the release did not resume dispatch");
 
         server.abort();
         store.close().await;

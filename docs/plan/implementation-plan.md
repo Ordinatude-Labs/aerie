@@ -1212,6 +1212,13 @@ Break-glass:
 - The agent cannot change its own policy, secret, or approval keys.
 - The hub can revoke a machine. The agent stops all jobs, closes terminals, and disconnects.
 - A local kill switch stops all jobs and disables remote execution. It does not need the hub.
+
+Implemented in Phase 2 as the fleet hold. `aerie-hub fleet stop --reason <text>`
+writes one row, asks every running job to stop, and dispatches no new job until
+`aerie-hub fleet release`. The hold survives a listener restart, because it is a
+row and not a process flag, and the command line refuses to queue a job while it
+is set. The doctor reports a hold as a warning, and the audit log records both
+the hold and the release. See §7.49.18.
 - A remote panic action is `R3` and needs two-person approval when configured.
 - The agent rate-limits actions per user and per machine. Repeated denials trigger a cooldown.
 - The agent monitors its own process tree, listening sockets, and integrity. It reports anomalies to the hub.
@@ -3974,6 +3981,7 @@ that only lives in a commit message is lost on the next clone.
 | 30 | The agent has a Windows process-tree kill, and the admin helpers are gated to Unix. | The runner called `kill_group`, which existed only under `cfg(unix)`, so the agent did not compile for Windows at all. A Linux-only build and a Linux-only check hid it until the first cross-compile. The Windows path uses `taskkill /T` after a new process group; the admin channel's request handlers are `cfg(unix)` because the socket is. | 7.2, 7.49.14 |
 | 32 | A second `--apply` must not create a second owner. | The first run created the store and the second run ran `store init` again, which failed with "this installation already has its owner" and stopped the install. A re-run is the normal way to add Tailscale to an existing hub. When the data directory holds `aerie.db`, the store step becomes a note and the run issues no enrolment token. | 7.9, 7.49.17 |
 | 33 | `--no-tailscale` must skip the Tailscale check. | The preflight ran the check whatever the answer was, so a host with no tailnet read a warning about a certificate that the operator had already decided not to use. A warning on a path that cannot apply teaches the operator to ignore warnings. | 7.9, 7.49.17 |
+| 34 | A clear that clears nothing must not report success. | `clear_hold` counted the row it updated, and the seeded hold row is always there, so a release on a running fleet said it had released a hold. A caller cannot tell a no-op from a change, which is how a script reports a stop that never happened. The update now matches only a set row. | 7.10, 7.49.18 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -6713,4 +6721,25 @@ a terminal, because a terminal echoes and keeps scrollback, and the plan forbids
 a secret in `argv`. It reads a `0600` file, or a pipe to its own standard input,
 and writes the value to the child's standard input. A file that another user can
 read is refused with its mode in the message.
+
+#### 7.49.18 The fleet hold
+
+An operator needs one command that stops everything. The first shape of the hold
+was a filter on the dispatcher, which stops new work and leaves every running job
+alive; that is a pause, not a stop. The hold now writes a row, asks every running
+job to cancel, and the dispatcher refuses to send a start while the row is set.
+The order matters: set first, cancel second, so a job that finishes between the
+two cannot be replaced by a fresh one.
+
+Two decisions came with it. The hold is stored and not held in memory, because
+the listener restarts and an emergency stop that a restart undoes is not one. And
+the reason is required, because the next person to read `fleet status` is often
+not the person who stopped the fleet.
+
+The defect: `clear_hold` reported a change whenever the seeded row existed, so
+`fleet release` on a running fleet claimed to have released a hold. It now matches
+only a row with a value, and the answer says the fleet was not held. See row 34.
+
+Not yet in the build: a scoped stop for one machine, step-up approval for the
+resume, and the agent's local kill switch.
 

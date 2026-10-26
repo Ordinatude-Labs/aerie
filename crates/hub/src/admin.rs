@@ -53,6 +53,15 @@ pub enum Request {
         /// The job identifier.
         job: String,
     },
+    /// Cancel every running job and dispatch no new one.
+    FleetStop {
+        /// Why the fleet is stopping.
+        reason: String,
+    },
+    /// Dispatch jobs again.
+    FleetRelease,
+    /// Report the hold and the running jobs.
+    FleetStatus,
 }
 
 /// One response to the command line.
@@ -76,6 +85,17 @@ pub enum Response {
         stderr: String,
         /// True when the output is known to be incomplete.
         output_gap: bool,
+    },
+    /// The state of the fleet.
+    Fleet {
+        /// True when the fleet is held.
+        held: bool,
+        /// Why the fleet is held. Empty when it is not.
+        reason: String,
+        /// When the hold was set, in Unix seconds. Zero when it is not held.
+        since: i64,
+        /// The jobs that are running now.
+        running: u64,
     },
     /// The request was refused.
     Rejected {
@@ -206,7 +226,81 @@ async fn answer(context: &Arc<HubContext>, request: Request) -> Response {
             }
         }
         Request::JobStatus { job } => status(context, &job).await,
+        Request::FleetStop { reason } => match fleet_stop(context, &reason).await {
+            Ok(stopped) => Response::Accepted {
+                job_id: format!("{stopped} cancelled"),
+            },
+            Err(error) => from_error(&error),
+        },
+        Request::FleetRelease => match release(context).await {
+            Ok(response) => response,
+            Err(error) => from_error(&error),
+        },
+        Request::FleetStatus => match fleet_status(context).await {
+            Ok(response) => response,
+            Err(error) => from_error(&error),
+        },
     }
+}
+
+/// Clears the hold and records that it did.
+#[cfg(unix)]
+async fn release(context: &Arc<HubContext>) -> Result<Response> {
+    let pool = context.store.pool();
+    let was_held = aerie_store::fleet::clear_hold(pool).await?;
+    if was_held {
+        aerie_store::append_audit(pool, None, None, "fleet.release", &serde_json::json!({}))
+            .await?;
+        tracing::warn!("the fleet hold is released");
+    }
+    Ok(Response::Fleet {
+        held: false,
+        reason: if was_held {
+            String::new()
+        } else {
+            "the fleet was not held".to_owned()
+        },
+        since: 0,
+        running: running(context).await.unwrap_or(0),
+    })
+}
+
+/// Sets the hold, then asks every running job to stop.
+#[cfg(unix)]
+async fn fleet_stop(context: &Arc<HubContext>, reason: &str) -> Result<u64> {
+    let pool = context.store.pool();
+    aerie_store::fleet::set_hold(pool, reason).await?;
+    let cancelled = aerie_store::fleet::cancel_running(pool).await?;
+    aerie_store::append_audit(
+        pool,
+        None,
+        None,
+        "fleet.hold",
+        &serde_json::json!({"reason": reason, "cancelled": cancelled}),
+    )
+    .await?;
+    tracing::warn!(cancelled, "the fleet is on hold");
+    Ok(cancelled)
+}
+
+#[cfg(unix)]
+async fn running(context: &Arc<HubContext>) -> Result<u64> {
+    let row: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM jobs WHERE status = 'running'")
+        .fetch_one(context.store.pool())
+        .await?;
+    Ok(u64::try_from(row.0).unwrap_or(0))
+}
+
+#[cfg(unix)]
+async fn fleet_status(context: &Arc<HubContext>) -> Result<Response> {
+    let pool = context.store.pool();
+    let hold = aerie_store::fleet::hold(pool).await?;
+    Ok(Response::Fleet {
+        held: hold.is_some(),
+        reason: hold.as_ref().map(|h| h.reason.clone()).unwrap_or_default(),
+        since: hold.as_ref().map(|h| h.since).unwrap_or(0),
+        running: running(context).await?,
+    })
 }
 
 #[cfg(unix)]
@@ -246,6 +340,12 @@ async fn queue(
 ) -> Result<String> {
     if argv.is_empty() {
         return Err(AerieError::Invalid("the command is empty".to_owned()));
+    }
+    if let Some(hold) = aerie_store::fleet::hold(context.store.pool()).await? {
+        return Err(AerieError::Busy(format!(
+            "the fleet is on hold: {}; release it before you queue a job",
+            hold.reason
+        )));
     }
     let machine_id = MachineId::parse(machine)?;
     let known = aerie_store::jobs::list_machines(context.store.pool()).await?;
@@ -380,6 +480,25 @@ mod tests {
             cwd: "/tmp".to_owned(),
             timeout_secs: 30,
         });
+    }
+
+    #[test]
+    fn a_fleet_stop_round_trips() {
+        request_round_trips(Request::FleetStop {
+            reason: "drill".to_owned(),
+        });
+    }
+
+    #[test]
+    fn a_fleet_answer_round_trips() {
+        let response = Response::Fleet {
+            held: true,
+            reason: "drill".to_owned(),
+            since: 1_700_000_000,
+            running: 2,
+        };
+        let text = serde_json::to_string(&response).unwrap();
+        assert_eq!(serde_json::from_str::<Response>(&text).unwrap(), response);
     }
 
     #[test]
