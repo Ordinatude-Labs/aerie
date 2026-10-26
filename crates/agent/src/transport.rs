@@ -702,6 +702,28 @@ pub async fn connect_forever(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn a_wss_url_is_a_tls_client_and_not_a_plain_socket() {
+        // A plaintext listener answers a TLS handshake with bytes that are not
+        // TLS. The error proves that the agent dials TLS for a `wss://` URL
+        // rather than a plain socket: a plain connect would have succeeded.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            use tokio::io::AsyncWriteExt;
+            let _ = socket.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+        });
+        let error = tokio_tungstenite::connect_async(format!("wss://{address}/agent"))
+            .await
+            .expect_err("a plaintext answer must not satisfy a TLS client");
+        let text = error.to_string().to_lowercase();
+        assert!(
+            text.contains("tls") || text.contains("corrupt") || text.contains("handshake"),
+            "{text}"
+        );
+    }
+
     use super::*;
 
     #[test]

@@ -29,6 +29,18 @@ Parent: [docs/README.md](../README.md).
 
 `run` also takes `--timeout` in seconds, default 300.
 
+## Transport
+
+The agent dials its hub over a WebSocket. `ws://` is accepted only for loopback,
+because a plaintext connection on a real interface exposes the machine secret.
+`wss://` uses TLS with the public root store, which is what `tailscale serve`
+presents: a `*.ts.net` certificate from a public authority.
+
+The hub itself has no TLS listener. Behind `tailscale serve` the tailnet
+terminates TLS and forwards to loopback. A private CA, a client certificate, and
+mutual TLS are not built yet; see
+[docs/operations/direct-lan.md](../operations/direct-lan.md).
+
 ## Modes
 
 `mode` is `standard` or `hardened`. Standard is the default and keeps the rules

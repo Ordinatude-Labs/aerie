@@ -145,6 +145,7 @@ Status: partial. Last update 2026-10-26.
 | Installer: the plan and `--dry-run` | done | `crates/installer/src/plan.rs`, `aerie-install` |
 | Installer: the walkthrough and `--apply` | done | `crates/installer/src/{prompt,apply}.rs`, `docs/operations/install.md` |
 | Tailscale detection, MagicDNS, certificate, Funnel refusal | done | `crates/installer/src/tailscale.rs` |
+| The agent speaks TLS to a `wss://` hub | done | `rustls` provider installed at start, test dials TLS at a plaintext listener |
 | `tailscale serve` and the HTTPS check | partial | The command is planned; applying it is pending |
 | Windows installer built in a container | done | `installer/windows/`, `docs/operations/windows-installer.md` |
 | Linux packages: `.deb`, `.rpm`, shell installer | done (unsigned) | `installer/linux/`, `docs/operations/linux-packages.md` |

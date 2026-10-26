@@ -101,6 +101,10 @@ enum Command {
 }
 
 fn main() -> ExitCode {
+    // rustls has no default provider until one is installed, and a `wss://`
+    // hub URL without one aborts the process. Install it once, before anything
+    // can dial. A provider that is already installed is not an error.
+    let _ = rustls::crypto::ring::default_provider().install_default();
     // Logs go to standard error, so standard output holds data only: a token,
     // a secret, or a challenge that a caller pipes into another command.
     tracing_subscriber::fmt()

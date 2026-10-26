@@ -4007,6 +4007,7 @@ that only lives in a commit message is lost on the next clone.
 | 32 | A second `--apply` must not create a second owner. | The first run created the store and the second run ran `store init` again, which failed with "this installation already has its owner" and stopped the install. A re-run is the normal way to add Tailscale to an existing hub. When the data directory holds `aerie.db`, the store step becomes a note and the run issues no enrolment token. | 7.9, 7.49.17 |
 | 33 | `--no-tailscale` must skip the Tailscale check. | The preflight ran the check whatever the answer was, so a host with no tailnet read a warning about a certificate that the operator had already decided not to use. A warning on a path that cannot apply teaches the operator to ignore warnings. | 7.9, 7.49.17 |
 | 34 | A clear that clears nothing must not report success. | `clear_hold` counted the row it updated, and the seeded hold row is always there, so a release on a running fleet said it had released a hold. A caller cannot tell a no-op from a change, which is how a script reports a stop that never happened. The update now matches only a set row. | 7.10, 7.49.18 |
+| 35 | A `wss://` hub URL passed validation and could not connect. | The config refused a plaintext remote URL and accepted `wss://`, and the agent binary had no TLS stack compiled in, so the only URL that passed validation for a remote hub could never work. The feature is on, and the process installs the rustls provider at start: without one, a `wss://` dial aborts the process instead of returning an error. | 7.2, 7.49.19 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -6767,4 +6768,23 @@ only a row with a value, and the answer says the fleet was not held. See row 34.
 
 Not yet in the build: a scoped stop for one machine, step-up approval for the
 resume, and the agent's local kill switch.
+
+#### 7.49.19 The agent speaks TLS
+
+`is_safe_hub_url` has always refused a plaintext remote hub and accepted
+`wss://`. Nothing implemented the second half: `tokio-tungstenite` was built
+without a TLS feature, so a `wss://` hub was the only URL that passed validation
+and the one URL that could never connect. The feature is now on, and the agent
+trusts the public root store, which covers the certificate that `tailscale serve`
+presents for a `*.ts.net` name.
+
+Turning it on exposed a second defect. rustls 0.23 has no default cryptography
+provider, and a client config without one panics instead of returning an error.
+The process installs the ring provider in `main`, before anything can dial, and
+ignores the result when a provider is already installed. The test drives a
+`wss://` dial at a plaintext listener and asserts a TLS error, so the code path
+cannot fall back to a plain socket without failing the test.
+
+A private CA and mutual TLS are still absent; docs/operations/direct-lan.md says
+so and lists what the mode must do.
 
