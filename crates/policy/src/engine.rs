@@ -64,6 +64,7 @@ impl<'a> PolicyEngine<'a> {
 
         let ctx = ClassifyContext {
             allowed_roots: &self.bundle.path_roots,
+            protected_paths: &self.bundle.protected_paths,
         };
         let risk = match classify_argv(request.argv, &ctx) {
             Classified::Class(risk) => risk,
@@ -102,6 +103,7 @@ impl<'a> PolicyEngine<'a> {
     pub fn classify(&self, argv: &[String]) -> Result<Classified> {
         let ctx = ClassifyContext {
             allowed_roots: &self.bundle.path_roots,
+            protected_paths: &self.bundle.protected_paths,
         };
         Ok(classify_argv(argv, &ctx))
     }

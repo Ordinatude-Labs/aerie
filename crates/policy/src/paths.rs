@@ -15,6 +15,7 @@ pub const PROTECTED_PATHS: &[&str] = &[
     "~/.aws",
     "~/.azure",
     "~/.config/gcloud",
+    "~/.config/aerie",
     "~/.kube",
     "~/.docker/config.json",
     "~/.config/gh",
@@ -27,6 +28,10 @@ pub const PROTECTED_PATHS: &[&str] = &[
     "/var/lib/aerie",
     "/etc/aerie",
     "/var/db/sudo",
+    "id_rsa",
+    "id_ed25519",
+    ".pem",
+    ".env",
 ];
 
 /// Paths that start code at boot, at login, or at service start.
@@ -151,12 +156,22 @@ fn matches_any(entries: &[&'static str], path: &Path) -> bool {
 }
 
 fn matches_one(entry: &str, path: &Path) -> bool {
-    let Some(entry_path) = entry.strip_prefix("~/") else {
-        return path == Path::new(entry) || path.starts_with(Path::new(entry));
-    };
-    // A home-relative entry matches the same tail under any home directory.
-    // The agent resolves the real home and repeats the check.
-    path.to_string_lossy().contains(&format!("/{entry_path}"))
+    if let Some(entry_path) = entry.strip_prefix("~/") {
+        // A home-relative entry matches the same tail under any home directory.
+        // The agent resolves the real home and repeats the check.
+        return path.to_string_lossy().contains(&format!("/{entry_path}"));
+    }
+    if !entry.contains('/') {
+        // A bare entry names a file or an extension: `id_rsa`, `.pem`, `.env`.
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            return false;
+        };
+        if entry.starts_with('.') {
+            return name == entry || name.ends_with(entry);
+        }
+        return name == entry;
+    }
+    path == Path::new(entry) || path.starts_with(Path::new(entry))
 }
 
 #[cfg(test)]
@@ -206,6 +221,22 @@ mod tests {
         assert!(is_protected(Path::new("/home/u/.ssh/id_ed25519"), &[]));
         assert!(is_protected(Path::new("/var/lib/aerie/master.key"), &[]));
         assert!(!is_protected(Path::new("/srv/app/src/main.rs"), &[]));
+        assert!(!is_protected(Path::new("/etc/hostname"), &[]));
+    }
+
+    #[test]
+    fn credential_names_match_any_directory() {
+        assert!(is_protected(Path::new("/srv/app/id_rsa"), &[]));
+        assert!(is_protected(Path::new("/srv/app/id_ed25519"), &[]));
+        assert!(is_protected(Path::new("/srv/app/server.pem"), &[]));
+        assert!(is_protected(Path::new("/srv/app/.env"), &[]));
+        assert!(is_protected(Path::new("/srv/app/prod.env"), &[]));
+        assert!(is_protected(
+            Path::new("/home/u/.config/aerie/master.key"),
+            &[]
+        ));
+        assert!(!is_protected(Path::new("/srv/app/main.rs"), &[]));
+        assert!(!is_protected(Path::new("/srv/app/environment.txt"), &[]));
     }
 
     #[test]

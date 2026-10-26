@@ -4011,6 +4011,7 @@ that only lives in a commit message is lost on the next clone.
 | 36 | A remote job ignored the working directory that the hub asked for. | `aerie-hub run --cwd /etc` stored `/etc` in the row and the agent ran the process in the first allowed root, so a caller read one directory and the work happened in another. The directory now travels in `JobSpec`, the guard approves it, and the runner uses it. The guard itself was also missing: the config had `allowed_roots` and nothing enforced them. | 7.2, 7.49.20 |
 | 37 | A new dependency pulled a crate with a known denial-of-service advisory. | `rcgen` for the private CA resolved `time` 0.3.45, which RUSTSEC-2026-0009 rates medium: a stack exhaustion on a crafted value. The gate runs `cargo audit`, so the build stopped before the commit rather than after a release. `time` is at 0.3.47, and the workspace minimum Rust version moved from 1.85 to 1.88 because that fix needs it. | 4.1, 7.49.21 |
 | 38 | The classifier rates six attacks below what they deserve, and two of them pass. | `crates/policy/tests/malicious.rs` pins 17 samples. Six gaps are recorded there as `TODO(security)` with the argv: download and execute and base64 into a shell are R2 rather than R3, `chmod 4755`, `nsenter`, `cat /etc/shadow`, and `cat ~/.ssh/id_ed25519` are R0 or R2 where they should be R3. The last two are allowed with the baseline capability set, so the first fix is a credential path rule. | 7.5, 7.49.22 |
+| 39 | The six gaps from row 38 were fixed in the classifier and the bundle. | Credential reads are R3, a download or decode piped into a shell is R3, a setuid or setgid `chmod` is R3, and `nsenter`, `unshare` against another process, and `docker run --privileged` are R3. The samples assert the new classes with no `TODO(security)` left, and `cat /etc/hostname` stays R0 so the credential rule did not swallow every read. | 7.5, 7.49.23 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -6844,3 +6845,25 @@ download that pipes into a shell, a base64 decode into a shell, a setuid change,
 and `nsenter` are R2 where they should be R3.
 
 See row 38.
+
+#### 7.49.23 Closing the classifier gaps
+
+The six rows that row 38 listed are closed. A credential read is R3, and the
+bundle carries the list so an operator can extend it: `/etc/shadow`,
+`/etc/gshadow`, `/etc/sudoers`, `~/.ssh`, `~/.aws`, `~/.config/gcloud`,
+`~/.kube`, `~/.config/aerie`, `id_rsa`, `id_ed25519`, `.pem`, and `.env`. A file
+name entry matches the base name, so a copy of a key under another directory is
+still caught.
+
+A pipeline whose right side is a shell and whose left side downloads or decodes
+is R3, a `chmod` with a setuid or setgid bit is R3 whether the mode is octal or
+symbolic, and `nsenter`, `unshare` against another process, and a privileged
+container are R3.
+
+One thing is out of step: the bundle content says version 1.1.0 and the file is
+still `default-1.0.0.json`, because renaming it means editing the `include_str!`
+sites in the hub and the bundle readme. The name is a label and the version is
+the fact, but the two should agree, and the next change to the bundle should
+rename the file.
+
+See row 39.

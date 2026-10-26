@@ -1,9 +1,22 @@
 {
   "bundle": "default",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "mode": "ask_writes",
   "path_roots": [],
-  "protected_paths": [],
+  "protected_paths": [
+    "/etc/shadow",
+    "/etc/gshadow",
+    "/etc/sudoers",
+    "~/.ssh",
+    "~/.aws",
+    "~/.config/gcloud",
+    "~/.kube",
+    "~/.config/aerie",
+    "id_rsa",
+    "id_ed25519",
+    ".pem",
+    ".env"
+  ],
   "rules": [
     {
       "id": "allow-git-read",
