@@ -68,6 +68,17 @@ pub fn failed(checks: &[Check]) -> bool {
 /// Returns [`aerie_core::AerieError::Storage`] only when a check cannot be run at
 /// all; a failed check is a result, not an error.
 pub fn run(data_dir: &Path, port: u16) -> aerie_core::Result<Vec<Check>> {
+    run_with(data_dir, port, true)
+}
+
+/// Runs the checks, and skips the Tailscale check when the operator chose not
+/// to use it.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError::Storage`] when the data directory cannot
+/// be inspected.
+pub fn run_with(data_dir: &Path, port: u16, tailscale: bool) -> aerie_core::Result<Vec<Check>> {
     let mut checks = Vec::new();
 
     #[cfg(unix)]
@@ -144,17 +155,25 @@ pub fn run(data_dir: &Path, port: u16) -> aerie_core::Result<Vec<Check>> {
         )),
     }
 
-    checks.push(match crate::tailscale::detect() {
-        Ok(ready) => match ready.blocker() {
-            Ok(()) => Check::new("tailscale", State::Pass, "the node is ready"),
-            Err(error) => Check::new("tailscale", State::Warn, &error.to_string()),
-        },
-        Err(error) => Check::new(
+    if tailscale {
+        checks.push(match crate::tailscale::detect() {
+            Ok(ready) => match ready.blocker() {
+                Ok(()) => Check::new("tailscale", State::Pass, "the node is ready"),
+                Err(error) => Check::new("tailscale", State::Warn, &error.to_string()),
+            },
+            Err(error) => Check::new(
+                "tailscale",
+                State::Warn,
+                &format!("{error}; the hub can still serve on loopback"),
+            ),
+        });
+    } else {
+        checks.push(Check::new(
             "tailscale",
-            State::Warn,
-            &format!("{error}; the hub can still serve on loopback"),
-        ),
-    });
+            State::Pass,
+            "not used: the hub stays on loopback",
+        ));
+    }
 
     Ok(checks)
 }

@@ -868,6 +868,18 @@ Shared rules:
 - Run the verification pipeline in §7.11 before installing Tailscale, an Aerie artifact, or any other package. A failed check stops the install.
 - Write a log to the data directory with secrets redacted.
 
+Implemented in Phase 2 as one binary, `aerie-install`, and not as `aerie-hub
+install` plus `aerie-agent install`. It prints a plan of structured actions and
+runs the same list with `--apply --yes`; the steps are the data directory, the
+owner and store, the master key and recovery key, the first enrolment token, and
+`tailscale serve`. It is idempotent for the store: a second run detects
+`aerie.db` and issues no token. The password arrives on standard input from a
+`0600` file or a pipe, never from `argv` and never from a terminal.
+
+Not yet in the build: the terminal prompts (every answer is a flag), repair and
+uninstall, the signature and checksum verification, the redacted log, and the
+service unit installation. The agent has no installer step.
+
 #### Hardened mode
 
 The installer offers two agent modes:
@@ -3955,6 +3967,8 @@ that only lives in a commit message is lost on the next clone.
 | 29 | The host name comes from the kernel, not from `HOSTNAME`. | The agent and the store read the environment variable, which a service does not set, so the fleet view showed `unknown`. An operator cannot tell two machines apart, and the enrolment attempt identifier no longer depends on it. | 7.2, 7.49.13 |
 | 31 | An RPM `%files` list must match what `%install` creates. | The first RPM build failed on three directories that the file list named and the install step never made. A package that fails to build is a package nobody tested, and the failure was two lines from the spec's own `%files`. | 4.3, 7.49.15 |
 | 30 | The agent has a Windows process-tree kill, and the admin helpers are gated to Unix. | The runner called `kill_group`, which existed only under `cfg(unix)`, so the agent did not compile for Windows at all. A Linux-only build and a Linux-only check hid it until the first cross-compile. The Windows path uses `taskkill /T` after a new process group; the admin channel's request handlers are `cfg(unix)` because the socket is. | 7.2, 7.49.14 |
+| 32 | A second `--apply` must not create a second owner. | The first run created the store and the second run ran `store init` again, which failed with "this installation already has its owner" and stopped the install. A re-run is the normal way to add Tailscale to an existing hub. When the data directory holds `aerie.db`, the store step becomes a note and the run issues no enrolment token. | 7.9, 7.49.17 |
+| 33 | `--no-tailscale` must skip the Tailscale check. | The preflight ran the check whatever the answer was, so a host with no tailnet read a warning about a certificate that the operator had already decided not to use. A warning on a path that cannot apply teaches the operator to ignore warnings. | 7.9, 7.49.17 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -6674,3 +6688,24 @@ The two findings that changed a design rather than a detail:
 - Family separation is impossible for a solo owner with one key, so the gate would have been switched off in practice rather than satisfied.
 
 Both were defects in this plan, not risks in the world. They are worth recording as such: a control that cannot be satisfied is not a strict control, it is a control that gets disabled.
+
+#### 7.49.17 The installer applies the plan
+
+The plan held sentences. `--dry-run` printed them and `--apply` refused, so the
+list that a reader approved was not a list that a program could run. The actions
+are now structured: `MakeDir`, `Run`, and `Manual`, each with a renderer for the
+printed plan and an executor for the applied plan. There is one list.
+
+Two defects came out of the first real apply. A second run tried to create a
+second owner, which the store refused, so an operator who wanted to add
+Tailscale to an existing hub could not; the store step now detects `aerie.db`
+and turns into a note. And the preflight ran the Tailscale check even when the
+answer said no, which taught the operator to ignore the warning line. See rows
+32 and 33.
+
+The password is the other decision. The installer does not read a password from
+a terminal, because a terminal echoes and keeps scrollback, and the plan forbids
+a secret in `argv`. It reads a `0600` file, or a pipe to its own standard input,
+and writes the value to the child's standard input. A file that another user can
+read is refused with its mode in the message.
+

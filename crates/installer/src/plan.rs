@@ -48,6 +48,91 @@ impl Step {
     }
 }
 
+/// Where the standard input of a command comes from.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Stdin {
+    /// Nothing. The child sees an empty pipe, so it cannot block on a terminal.
+    Empty,
+    /// The password that the operator supplied. The installer never prints it.
+    Password,
+}
+
+/// One action of a step.
+///
+/// The plan holds actions and not sentences, because `--apply` runs the same
+/// list that `--dry-run` prints. A sentence cannot be run, and a second list
+/// would drift from the first.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Action {
+    /// Create a directory, with a mode that no other user can read.
+    MakeDir {
+        /// The path.
+        path: String,
+        /// The mode, in octal.
+        mode: u32,
+    },
+    /// Run a program. A failure stops the install.
+    Run {
+        /// The program.
+        program: String,
+        /// The arguments.
+        args: Vec<String>,
+        /// Where the standard input comes from.
+        stdin: Stdin,
+    },
+    /// A step for a person. The installer prints it and carries on.
+    Manual {
+        /// What to do.
+        note: String,
+    },
+}
+
+impl Action {
+    /// Renders the action for `--dry-run`.
+    #[must_use]
+    pub fn render(&self) -> String {
+        match self {
+            Self::MakeDir { path, mode } => format!("create {path} with mode {mode:o}"),
+            Self::Run { program, args, .. } => {
+                if args.is_empty() {
+                    program.clone()
+                } else {
+                    format!("{program} {}", args.join(" "))
+                }
+            }
+            Self::Manual { note } => note.clone(),
+        }
+    }
+
+    /// Returns true when the action reads the password.
+    #[must_use]
+    pub const fn reads_password(&self) -> bool {
+        matches!(
+            self,
+            Self::Run {
+                stdin: Stdin::Password,
+                ..
+            }
+        )
+    }
+
+    /// Returns a command action for the hub binary.
+    fn hub(data_dir: &str, args: &[&str], stdin: Stdin) -> Self {
+        let mut full = vec!["--data-dir".to_owned(), data_dir.to_owned()];
+        full.extend(args.iter().map(|arg| (*arg).to_owned()));
+        Self::Run {
+            program: "aerie-hub".to_owned(),
+            args: full,
+            stdin,
+        }
+    }
+
+    /// Returns a note action.
+    fn note(text: impl Into<String>) -> Self {
+        Self::Manual { note: text.into() }
+    }
+}
+
 /// The answers that the operator gives, or that the defaults fill in.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Answers {
@@ -80,8 +165,8 @@ impl Default for Answers {
 pub struct PlannedStep {
     /// The step.
     pub step: Step,
-    /// The exact actions, in order. Each one is a command line or a file change.
-    pub actions: Vec<String>,
+    /// The actions, in order.
+    pub actions: Vec<Action>,
 }
 
 /// The whole plan.
@@ -94,6 +179,14 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// Returns true when a step reads the owner password.
+    #[must_use]
+    pub fn needs_password(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|step| step.actions.iter().any(Action::reads_password))
+    }
+
     /// Renders the plan for `--dry-run`.
     #[must_use]
     pub fn render(&self) -> String {
@@ -101,7 +194,11 @@ impl Plan {
         for (index, step) in self.steps.iter().enumerate() {
             out.push_str(&format!("{}. {}\n", index + 1, step.step.title()));
             for action in &step.actions {
-                out.push_str(&format!("   - {action}\n"));
+                let label = match action {
+                    Action::Manual { .. } => "you: ",
+                    Action::MakeDir { .. } | Action::Run { .. } => "run: ",
+                };
+                out.push_str(&format!("   - {label}{}\n", action.render()));
             }
         }
         if let Some(url) = &self.base_url {
@@ -136,9 +233,11 @@ pub fn build(answers: &Answers, readiness: Option<&Readiness>) -> Result<Plan> {
     steps.push(PlannedStep {
         step: Step::Preflight,
         actions: vec![
-            format!("verify the data directory {} is 0700", answers.data_dir),
-            format!("verify port {} is free on loopback", answers.port),
-            "verify the master key method before any secret is written".to_owned(),
+            Action::note(format!(
+                "the checks ran before the plan was built: port {} is free on loopback and {} is safe",
+                answers.port, answers.data_dir
+            )),
+            Action::note("the master key method is verified before any secret is written"),
         ],
     });
 
@@ -151,54 +250,83 @@ pub fn build(answers: &Answers, readiness: Option<&Readiness>) -> Result<Plan> {
         base_url = Some(ready.base_url()?);
         let mut actions = Vec::new();
         if ready.tailnet.backend != tailscale::Backend::Running {
-            actions.push("run `tailscale up` and complete the login".to_owned());
+            actions.push(Action::note(
+                "run `tailscale up --shields-up` and complete the login",
+            ));
         }
-        actions.push(format!(
-            "tailscale {}",
-            tailscale::serve_args(answers.port).join(" ")
+        actions.push(Action::Run {
+            program: "tailscale".to_owned(),
+            args: tailscale::serve_args(answers.port),
+            stdin: Stdin::Empty,
+        });
+        actions.push(Action::note(
+            "verify the HTTPS endpoint answers with the node certificate",
         ));
-        actions.push("verify the HTTPS endpoint answers with the node certificate".to_owned());
-        actions.push("refuse to continue if Funnel is enabled".to_owned());
         steps.push(PlannedStep {
             step: Step::Tailscale,
             actions,
         });
     }
 
-    steps.push(PlannedStep {
-        step: Step::Store,
-        actions: vec![
-            format!("create {} with mode 0700", answers.data_dir),
-            format!(
-                "aerie-hub --data-dir {} store init --password-stdin",
+    if store_exists(&answers.data_dir) {
+        steps.push(PlannedStep {
+            step: Step::Store,
+            actions: vec![Action::note(format!(
+                "{} already holds a store; the owner and the master key stay as they are",
                 answers.data_dir
-            ),
-            format!("register the owner {}", answers.owner),
-        ],
-    });
+            ))],
+        });
+    } else {
+        steps.push(PlannedStep {
+            step: Step::Store,
+            actions: vec![
+                Action::MakeDir {
+                    path: answers.data_dir.clone(),
+                    mode: 0o700,
+                },
+                Action::hub(
+                    &answers.data_dir,
+                    &[
+                        "store",
+                        "init",
+                        "--owner",
+                        answers.owner.as_str(),
+                        "--password-stdin",
+                    ],
+                    Stdin::Password,
+                ),
+            ],
+        });
+    }
     steps.push(PlannedStep {
         step: Step::Keys,
         actions: vec![
-            "create the master key with the chosen method".to_owned(),
-            "print the recovery key once, for the operator to store offline".to_owned(),
-            format!("aerie-hub --data-dir {} key status", answers.data_dir),
+            Action::note("the store step prints the recovery key once: store it offline"),
+            Action::hub(&answers.data_dir, &["key", "status"], Stdin::Empty),
         ],
     });
     if answers.tailscale {
         steps.push(PlannedStep {
             step: Step::Serve,
-            actions: vec![
-                format!("bind the hub to 127.0.0.1:{}", answers.port),
-                "leave the tailnet to terminate TLS".to_owned(),
-            ],
+            actions: vec![Action::note(format!(
+                "the hub binds 127.0.0.1:{} and the tailnet terminates TLS; start it with `aerie-hub serve`",
+                answers.port
+            ))],
         });
     }
     steps.push(PlannedStep {
         step: Step::Enrolment,
-        actions: vec![format!(
-            "aerie-hub --data-dir {} machine token --lifetime 3600",
-            answers.data_dir
-        )],
+        actions: vec![if store_exists(&answers.data_dir) {
+            Action::note(
+                "run `aerie-hub machine token --lifetime 3600` when a machine joins; this run issues none",
+            )
+        } else {
+            Action::hub(
+                &answers.data_dir,
+                &["machine", "token", "--lifetime", "3600"],
+                Stdin::Empty,
+            )
+        }],
     });
 
     Ok(Plan { steps, base_url })
@@ -222,6 +350,15 @@ pub fn require_pass(checks: &[crate::preflight::Check]) -> Result<()> {
         "these checks failed: {}",
         names.join(", ")
     )))
+}
+
+/// Returns true when the data directory already holds a store.
+///
+/// A second run of the installer must not try to create a second owner. It
+/// reports the store as it is and continues with the remaining steps.
+#[must_use]
+pub fn store_exists(data_dir: &str) -> bool {
+    Path::new(data_dir).join("aerie.db").is_file()
 }
 
 /// Returns true when the data directory is on a filesystem that a service can
@@ -267,6 +404,41 @@ mod tests {
         let text = plan.render();
         assert!(text.contains("tailscale serve --bg http://127.0.0.1:8787"));
         assert!(text.contains("https://hub.example.ts.net"));
+    }
+
+    #[test]
+    fn a_second_run_keeps_the_store_and_issues_no_token() {
+        let dir = std::env::temp_dir().join(format!("aerie-rerun-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("aerie.db"), b"").unwrap();
+        let answers = Answers {
+            data_dir: dir.display().to_string(),
+            tailscale: false,
+            ..Answers::default()
+        };
+        let plan = build(&answers, None).unwrap();
+        assert!(!plan.needs_password());
+        let text = plan.render();
+        assert!(text.contains("already holds a store"));
+        assert!(!text.contains("store init"));
+        assert_eq!(text.matches("run: aerie-hub").count(), 1);
+        assert!(text.contains("this run issues none"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_first_run_creates_the_store_and_issues_a_token() {
+        let dir = std::env::temp_dir().join(format!("aerie-first-{}", std::process::id()));
+        let answers = Answers {
+            data_dir: dir.display().to_string(),
+            tailscale: false,
+            ..Answers::default()
+        };
+        let plan = build(&answers, None).unwrap();
+        assert!(plan.needs_password());
+        let text = plan.render();
+        assert!(text.contains("store init"));
+        assert_eq!(text.matches("run: aerie-hub").count(), 3);
     }
 
     #[test]
