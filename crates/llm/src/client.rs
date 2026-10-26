@@ -492,6 +492,8 @@ fn reply_content(body: &[u8]) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use tokio::net::TcpListener;
+
     use super::*;
 
     fn config(base_url: &str) -> Config {
@@ -506,6 +508,43 @@ mod tests {
         Message::User {
             content: content.to_owned(),
         }
+    }
+
+    fn content_length(head: &str) -> usize {
+        head.lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())?
+            })
+            .unwrap_or(0)
+    }
+
+    /// Reads one request head and its body from a test server connection.
+    async fn read_http_request(stream: &mut TcpStream) -> Vec<u8> {
+        let mut buffer = Vec::new();
+        let mut chunk = [0_u8; 1024];
+        loop {
+            let read = stream.read(&mut chunk).await.unwrap();
+            assert!(read > 0, "the client closed the request before the body");
+            buffer.extend_from_slice(&chunk[..read]);
+            if let Some(end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+                let head = std::str::from_utf8(&buffer[..end]).unwrap();
+                if buffer.len() >= end + 4 + content_length(head) {
+                    return buffer;
+                }
+            }
+        }
+    }
+
+    async fn write_response(stream: &mut TcpStream, status: &str, body: &str) {
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+        stream.shutdown().await.unwrap();
     }
 
     #[test]
@@ -586,5 +625,70 @@ mod tests {
         let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
                     5\r\n{\"cho\r\n25\r\nices\":[{\"message\":{\"content\":\"hi\"}}]}\r\n0\r\n\r\n";
         assert_eq!(decode_response(raw, "sk-test-secret").unwrap(), "hi");
+    }
+
+    #[tokio::test]
+    async fn complete_reaches_a_local_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_http_request(&mut stream).await;
+            let text = String::from_utf8(request).unwrap();
+            let (head, body) = text.split_once("\r\n\r\n").unwrap();
+            assert!(
+                head.starts_with("POST /chat/completions HTTP/1.1\r\n"),
+                "the request line is wrong: {head}"
+            );
+            assert!(
+                head.contains("Authorization: Bearer sk-test-secret"),
+                "the request has no bearer header: {head}"
+            );
+            let body: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert_eq!(body["model"].as_str(), Some("gpt-4o-mini"));
+            assert_eq!(body["messages"], json!([{"role": "user", "content": "hi"}]));
+            write_response(
+                &mut stream,
+                "200 OK",
+                r#"{"choices":[{"message":{"role":"assistant","content":"hello from the server"}}]}"#,
+            )
+            .await;
+        });
+
+        let config = config(&format!("http://{address}"));
+        let reply = complete(&config, &[user("hi")]).await.unwrap();
+        assert_eq!(reply, "hello from the server");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_500_response_is_a_config_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_http_request(&mut stream).await;
+            assert!(!request.is_empty());
+            write_response(
+                &mut stream,
+                "500 Internal Server Error",
+                r#"{"error":{"message":"the upstream failed with sk-test-secret"}}"#,
+            )
+            .await;
+        });
+
+        let config = config(&format!("http://{address}"));
+        let error = complete(&config, &[user("hi")]).await.unwrap_err();
+        assert!(matches!(error, AerieError::Config(_)));
+        let text = error.to_string();
+        assert!(
+            text.contains("500"),
+            "the error does not name the status: {text}"
+        );
+        assert!(
+            !text.contains("sk-test-secret"),
+            "the error leaks the key: {text}"
+        );
+        server.await.unwrap();
     }
 }
