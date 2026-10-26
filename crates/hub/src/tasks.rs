@@ -9,9 +9,6 @@
 //! two machines cannot run the same task. The job identifier goes into the task
 //! result, so [`collect`] can follow the job to its end.
 
-// The command line wires these calls in a later row, so they have no caller yet.
-#![allow(dead_code)]
-
 use std::sync::Arc;
 
 use aerie_core::{AerieError, JobId, MachineId, Result, now_unix};
@@ -64,7 +61,15 @@ pub async fn dispatch(context: &Arc<HubContext>, task_id: &str) -> Result<String
         return Err(AerieError::Invalid(format!("task {task_id} names no argv")));
     }
     let machine = match payload.machine {
-        Some(machine) => MachineId::parse(&machine)?.to_string(),
+        Some(machine) => MachineId::parse(&machine)
+            .map_err(|error| {
+                AerieError::Invalid(format!(
+                    "task {task_id} payload: {}: {}",
+                    machine,
+                    error.message()
+                ))
+            })?
+            .to_string(),
         None => first_active(pool).await?.ok_or_else(|| {
             AerieError::Busy(format!("task {task_id} has no active machine to run on"))
         })?,
@@ -224,7 +229,9 @@ async fn queue_job(
     let engine = PolicyEngine::new(&bundle, &capabilities);
     let classified = engine.classify(argv)?;
     if let Classified::HardDeny(reason) = classified {
-        return Err(AerieError::PolicyDenied(reason));
+        return Err(AerieError::PolicyDenied(format!(
+            "task {task_id} cannot run on machine {machine}: {reason}"
+        )));
     }
     let risk = classified.risk();
     if risk == RiskClass::R3 && aerie_store::artefacts::is_installer(argv) {

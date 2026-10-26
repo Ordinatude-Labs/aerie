@@ -88,6 +88,16 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         machine: Option<String>,
     },
+    /// Dispatch one pending task to a machine.
+    TaskDispatch {
+        /// The task identifier.
+        task: String,
+    },
+    /// Collect the result of one dispatched task.
+    TaskCollect {
+        /// The task identifier.
+        task: String,
+    },
     /// Open an interactive terminal on a machine.
     ///
     /// The answer to this request is a stream of [`PtyEvent`] lines, not one
@@ -155,6 +165,15 @@ pub enum Response {
         stderr: String,
         /// True when the output is known to be incomplete.
         output_gap: bool,
+    },
+    /// The state of a task.
+    Task {
+        /// The state name.
+        state: String,
+        /// The exit code, when the task ended with one.
+        exit_code: Option<i32>,
+        /// Standard output, tail only.
+        stdout_tail: String,
     },
     /// The state of the fleet.
     Fleet {
@@ -739,6 +758,11 @@ async fn answer(context: &Arc<HubContext>, request: Request) -> Response {
             Ok(response) => response,
             Err(error) => from_error(&error),
         },
+        Request::TaskDispatch { task } => match crate::tasks::dispatch(context, &task).await {
+            Ok(job_id) => Response::Accepted { job_id },
+            Err(error) => from_error(&error),
+        },
+        Request::TaskCollect { task } => collect_task(context, &task).await,
         Request::PtyOpen { .. } => refused(
             "invalid",
             "the terminal needs a stream connection, and this channel answers once",
@@ -1035,6 +1059,39 @@ async fn fleet_status(context: &Arc<HubContext>, machine: Option<&str>) -> Resul
         running: running_machine(context, &machine_id).await?,
         machine: Some(machine_id),
     })
+}
+
+/// Answers one task collect from the task store.
+#[cfg(unix)]
+async fn collect_task(context: &Arc<HubContext>, task: &str) -> Response {
+    let result = match crate::tasks::collect(context, task).await {
+        Ok(result) => result,
+        Err(error) => return from_error(&error),
+    };
+    let stored = match aerie_store::tasks::get(context.store.pool(), task).await {
+        Ok(stored) => stored,
+        Err(error) => return from_error(&error),
+    };
+    let (exit_code, stdout_tail) = result
+        .as_deref()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+        .map_or((None, String::new()), |value| {
+            let exit_code = value
+                .get("exit_code")
+                .and_then(serde_json::Value::as_i64)
+                .and_then(|code| i32::try_from(code).ok());
+            let stdout_tail = value
+                .get("stdout_tail")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            (exit_code, stdout_tail)
+        });
+    Response::Task {
+        state: stored.state,
+        exit_code,
+        stdout_tail,
+    }
 }
 
 #[cfg(unix)]
@@ -1540,6 +1597,39 @@ mod tests {
     }
 
     #[test]
+    fn a_task_request_round_trips() {
+        request_round_trips(Request::TaskDispatch {
+            task: "t-1".to_owned(),
+        });
+        request_round_trips(Request::TaskCollect {
+            task: "t-1".to_owned(),
+        });
+        let text = serde_json::to_string(&Request::TaskDispatch {
+            task: "t-1".to_owned(),
+        })
+        .unwrap();
+        assert_eq!(text, r#"{"request":"task_dispatch","task":"t-1"}"#);
+    }
+
+    #[test]
+    fn a_task_answer_round_trips() {
+        let response = Response::Task {
+            state: "done".to_owned(),
+            exit_code: Some(0),
+            stdout_tail: "ok\n".to_owned(),
+        };
+        let text = serde_json::to_string(&response).unwrap();
+        assert_eq!(serde_json::from_str::<Response>(&text).unwrap(), response);
+        let response = Response::Task {
+            state: "running".to_owned(),
+            exit_code: None,
+            stdout_tail: String::new(),
+        };
+        let text = serde_json::to_string(&response).unwrap();
+        assert_eq!(serde_json::from_str::<Response>(&text).unwrap(), response);
+    }
+
+    #[test]
     fn an_unknown_field_is_refused() {
         let text = r#"{"request":"job_status","job":"j","extra":1}"#;
         assert!(serde_json::from_str::<Request>(text).is_err());
@@ -1945,6 +2035,93 @@ mod tests {
                 "unexpected error: {error:?}"
             );
             assert_eq!(aerie_store::test_support::job_count(store.pool()).await, 0);
+        }
+    }
+
+    #[cfg(unix)]
+    mod task_requests {
+        use super::*;
+        use crate::session::SessionRegistry;
+        use aerie_store::Store;
+
+        const MACHINE: &str = "00000000-0000-0000-0000-000000000001";
+
+        async fn context() -> (Arc<HubContext>, Store) {
+            let store = Store::open_memory().await.unwrap();
+            aerie_store::bootstrap_owner(store.pool(), "owner", "correct horse battery", "Main")
+                .await
+                .unwrap();
+            let context = Arc::new(HubContext {
+                store: store.clone(),
+                registry: SessionRegistry::new(),
+                approval_public_key: "00".repeat(32),
+                heartbeat_interval_secs: 5,
+                spill_root: std::env::temp_dir(),
+                allowed_subnets: Vec::new(),
+            });
+            (context, store)
+        }
+
+        async fn task(store: &Store) -> String {
+            let owner = aerie_store::current_owner(store.pool())
+                .await
+                .unwrap()
+                .user_id
+                .to_string();
+            let payload = serde_json::json!({
+                "machine": MACHINE,
+                "argv": ["uname", "-a"],
+            });
+            aerie_store::tasks::create(store.pool(), "a task", None, &owner, &payload.to_string())
+                .await
+                .unwrap()
+        }
+
+        #[tokio::test]
+        async fn a_dispatch_of_a_non_pending_task_names_the_state() {
+            let (context, store) = context().await;
+            aerie_store::test_support::insert_machine(store.pool(), MACHINE).await;
+            let id = task(&store).await;
+            aerie_store::tasks::claim(store.pool(), &id, MACHINE)
+                .await
+                .unwrap();
+
+            let response = answer(&context, Request::TaskDispatch { task: id.clone() }).await;
+
+            let Response::Rejected { code, message } = response else {
+                panic!("expected a refusal, got {response:?}");
+            };
+            assert_eq!(code, "policy_denied");
+            assert!(message.contains(&id), "{message}");
+            assert!(message.contains("claimed"), "{message}");
+        }
+
+        #[tokio::test]
+        async fn a_collect_of_a_finished_task_reports_done_and_the_exit_code() {
+            let (context, store) = context().await;
+            aerie_store::test_support::insert_machine(store.pool(), MACHINE).await;
+            let id = task(&store).await;
+            let job_id = crate::tasks::dispatch(&context, &id).await.unwrap();
+            aerie_store::jobs::finish_job(
+                store.pool(),
+                &job_id,
+                aerie_store::jobs::JobStatus::Exited,
+                Some(0),
+                None,
+            )
+            .await
+            .unwrap();
+
+            let response = answer(&context, Request::TaskCollect { task: id }).await;
+
+            assert_eq!(
+                response,
+                Response::Task {
+                    state: "done".to_owned(),
+                    exit_code: Some(0),
+                    stdout_tail: String::new(),
+                }
+            );
         }
     }
 }

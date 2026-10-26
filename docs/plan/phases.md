@@ -157,7 +157,7 @@ Status: started. Last update 2026-10-26.
 | Task graph in the store | done | migration 0014, `crates/store/src/tasks.rs`: create, claim, start, finish, get, list, children, and a recursive `cascade_cancel` that leaves terminal tasks alone |
 | A task is claimed once, by an active machine | done | one `UPDATE` with `rows_affected` as success; a quarantined or pending machine is refused with the state in the message |
 | `task add`, `list`, `show`, `cancel` | done | audited with the task id and the parent, never the payload |
-| Dispatch a task to a machine as a job | partial | `crates/hub/src/tasks.rs` `dispatch` and `collect` queue through the admin path, so policy, approvals, the artefact gate, and the fleet hold all apply. No command reaches them yet: the CLI talks over the admin socket and needs a request type |
+| Dispatch a task to a machine as a job | done | `task dispatch <id>` and `task collect <id>` over the admin socket; the job goes through the same path as any other, so policy, approvals, the artefact gate, and the fleet hold apply unchanged |
 | Lead and worker protocol | pending | |
 | A test with two machines passing a task between them | pending | |
 

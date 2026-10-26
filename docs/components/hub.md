@@ -129,9 +129,11 @@ refused with its state in the message. `dispatch` and `collect` in
 the same admin path as any other, so policy, approvals, the artefact gate, and the
 fleet hold apply unchanged and a worker gains nothing it did not have.
 
-No command reaches dispatch yet. The CLI speaks to the listener over the admin
-socket, and the dispatch functions need the listener context, so a request type
-has to come first.
+`task dispatch <id>` claims the task for a machine and queues the job; it prints
+the job id and the new state, and a task that is not pending prints its state and
+exits 1 rather than doing nothing. `task collect <id>` reports the state, the exit
+code, and the tail of the output. Both go through the admin socket, and a refusal
+names the task and the reason.
 
 ## Approvals
 

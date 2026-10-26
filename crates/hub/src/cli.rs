@@ -611,6 +611,16 @@ pub enum TaskAction {
         /// The task identifier.
         id: String,
     },
+    /// Dispatch one pending task to a machine.
+    Dispatch {
+        /// The task identifier.
+        id: String,
+    },
+    /// Collect the result of one dispatched task.
+    Collect {
+        /// The task identifier.
+        id: String,
+    },
 }
 
 /// Storage actions.
@@ -764,7 +774,7 @@ impl Cli {
                 approve(&data_dir, store.pool(), &machine, ttl, &argv).await
             }
             Command::Approvals { machine } => list_approvals(store.pool(), machine).await,
-            Command::Task { action } => run_task(store.pool(), action).await,
+            Command::Task { action } => run_task(&data_dir, store.pool(), action).await,
             Command::Machine { action } => run_machine(store.pool(), action).await,
             Command::Pki { action } => run_pki(store.pool(), action).await,
             Command::Fleet { action } => run_fleet(&data_dir, store.pool(), action).await,
@@ -1464,7 +1474,7 @@ async fn list_approvals(pool: &sqlx::SqlitePool, machine: Option<String>) -> Res
     Ok(())
 }
 
-async fn run_task(pool: &sqlx::SqlitePool, action: TaskAction) -> Result<()> {
+async fn run_task(data_dir: &Path, pool: &sqlx::SqlitePool, action: TaskAction) -> Result<()> {
     match action {
         TaskAction::Add { title, parent } => {
             let owner = current_owner(pool).await?;
@@ -1509,6 +1519,60 @@ async fn run_task(pool: &sqlx::SqlitePool, action: TaskAction) -> Result<()> {
             .await?;
             tracing::info!(task_id = %id, count, "task cancelled");
             Ok(())
+        }
+        TaskAction::Dispatch { id } => {
+            let task = aerie_store::tasks::get(pool, &id).await?;
+            if task.state != "pending" {
+                println!("{}", task.state);
+                return Err(AerieError::PolicyDenied(format!(
+                    "task {id} is {}; only a pending task can be dispatched",
+                    task.state
+                )));
+            }
+            let response = crate::admin::call(
+                data_dir,
+                &crate::admin::Request::TaskDispatch { task: id.clone() },
+            )
+            .await?;
+            match response {
+                crate::admin::Response::Accepted { job_id } => {
+                    println!("{job_id}");
+                    let task = aerie_store::tasks::get(pool, &id).await?;
+                    println!("{}", task.state);
+                    Ok(())
+                }
+                crate::admin::Response::Rejected { code, message } => {
+                    Err(rejection(&code, &message))
+                }
+                other => Err(AerieError::Protocol(format!(
+                    "the listener sent an unexpected answer: {other:?}"
+                ))),
+            }
+        }
+        TaskAction::Collect { id } => {
+            let response =
+                crate::admin::call(data_dir, &crate::admin::Request::TaskCollect { task: id })
+                    .await?;
+            match response {
+                crate::admin::Response::Task {
+                    state,
+                    exit_code,
+                    stdout_tail,
+                } => {
+                    println!("{state}");
+                    if let Some(code) = exit_code {
+                        println!("exit={code}");
+                    }
+                    print!("{stdout_tail}");
+                    Ok(())
+                }
+                crate::admin::Response::Rejected { code, message } => {
+                    Err(rejection(&code, &message))
+                }
+                other => Err(AerieError::Protocol(format!(
+                    "the listener sent an unexpected answer: {other:?}"
+                ))),
+            }
         }
     }
 }
