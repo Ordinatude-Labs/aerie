@@ -158,7 +158,7 @@ Status: complete, with three items carried into Phase 2 by dependency. Last upda
 | Doctor | done | `aerie-hub doctor` runs 9 checks, `aerie-agent doctor` runs 7; `--json` for a script; `docs/operations/doctor.md` |
 | Kill switch, remote cancellation, fleet emergency stop | partial | Remote cancel, the fleet hold (`aerie-hub fleet stop`), and the local switch (`aerie-agent panic`) are done; a scoped stop and step-up resume are pending |
 | Backup job scaffolding | partial | `aerie-hub backup --to <file>` writes and verifies a consistent copy, mode 0600, recorded for the doctor; encryption, signing, off-host, and a drill are pending |
-| CLI test client | pending | |
+| CLI test client | done | `aerie-hub run`, `cancel`, and `job_status` over the admin channel; `run` waits for the exit code and reports the status |
 | Integration tests with two fake agents | done | `transport::integration::two_machines_run_their_own_jobs_and_the_queue_survives_a_restart` |
 
 ### Phase 1 gate
