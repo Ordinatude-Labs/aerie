@@ -38,6 +38,10 @@ futures-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
+# The terminal command reads and writes the local terminal attributes.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["termios"] }
+
 [features]
 # The TPM 2.0 unlock backend. Build inside devcontainer/tpm.
 tpm = ["aerie-store/tpm"]

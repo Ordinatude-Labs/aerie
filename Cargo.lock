@@ -68,6 +68,7 @@ dependencies = [
  "clap",
  "futures-util",
  "rcgen",
+ "rustix",
  "rustls",
  "rustls-pemfile",
  "serde",

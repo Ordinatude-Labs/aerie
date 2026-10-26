@@ -108,10 +108,15 @@ An R2 command needs `proc.exec.write`, which a machine receives only through
 `aerie-hub machine capability grant`. A shell is the normal case: grant it, issue
 an approval for the exact command line, and the terminal opens.
 
-Two limits are real. The local terminal stays in cooked mode, so full-screen
-programs do not draw and local echo is on. And the agent verifies a grant only
-when it can read the hub key, so a separate data directory needs the grant
-carried in the open request.
+Raw mode is on for the local terminal, so full-screen programs draw and typed
+characters do not echo twice. The guard restores the saved attributes in `Drop`,
+so an error or a panic leaves the terminal usable, and a pipe skips raw mode so a
+script still works.
+
+One limit is real and is recorded as plan row 40: the approval is checked in the
+agent's own approvals table, so an approved R2 terminal opens only where the agent
+shares the hub database. On a separate machine the grant has to travel in the open
+request as a signed value the agent verifies with the key it holds.
 
 ## Files
 

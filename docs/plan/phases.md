@@ -126,7 +126,7 @@ The running record of what the build proved is plan
 | Cancellation over the session | done | `aerie-hub cancel`, `RunningJobs`, `runner::wait_for_cancel` |
 | A machine starts `pending` and becomes `active` on first use | done | `enrolment::tests::a_new_machine_is_pending_until_it_connects` |
 | Pruning an abandoned enrolment | done | `machine prune` |
-| PTY, disabled by default | done | `clients.pty` gates it, the job gate runs, an R2 command needs a signed approval that covers the whole argument vector and spends it, and a machine gets `proc.exec.write` only through `machine capability grant`, audited. The local terminal stays cooked. |
+| PTY, disabled by default | partial | The gate, the audit, the argument-vector approval hash, and raw mode on the local terminal are in. An approval is checked in the agent's own store, so an approved R2 terminal opens only where the agent shares the hub database; the signed grant has to travel in the open request |
 | Orphan detection across the process tree | done | `runner.rs` scans the group through `/proc`, kills survivors, and writes `job.orphans_killed`; a Linux test covers it |
 | Egress baseline: network namespace with loopback only | done | `crates/agent/src/egress.rs`, probe re-execs the agent |
 | nftables rules inside the namespace and an allowlist | done | `network_allowlist` in the agent config supplies addresses and ports; the runner applies a drop-by-default ruleset before the job, and an empty list still refuses |

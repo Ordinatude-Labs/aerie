@@ -4012,6 +4012,7 @@ that only lives in a commit message is lost on the next clone.
 | 37 | A new dependency pulled a crate with a known denial-of-service advisory. | `rcgen` for the private CA resolved `time` 0.3.45, which RUSTSEC-2026-0009 rates medium: a stack exhaustion on a crafted value. The gate runs `cargo audit`, so the build stopped before the commit rather than after a release. `time` is at 0.3.47, and the workspace minimum Rust version moved from 1.85 to 1.88 because that fix needs it. | 4.1, 7.49.21 |
 | 38 | The classifier rates six attacks below what they deserve, and two of them pass. | `crates/policy/tests/malicious.rs` pins 17 samples. Six gaps are recorded there as `TODO(security)` with the argv: download and execute and base64 into a shell are R2 rather than R3, `chmod 4755`, `nsenter`, `cat /etc/shadow`, and `cat ~/.ssh/id_ed25519` are R0 or R2 where they should be R3. The last two are allowed with the baseline capability set, so the first fix is a credential path rule. | 7.5, 7.49.22 |
 | 39 | The six gaps from row 38 were fixed in the classifier and the bundle. | Credential reads are R3, a download or decode piped into a shell is R3, a setuid or setgid `chmod` is R3, and `nsenter`, `unshare` against another process, and `docker run --privileged` are R3. The samples assert the new classes with no `TODO(security)` left, and `cat /etc/hostname` stays R0 so the credential rule did not swallow every read. | 7.5, 7.49.23 |
+| 40 | An approval lives in the hub store and the agent checks its own store, so an approved R2 terminal cannot open on a separate machine. | The live attempt with a real pseudo-terminal reached the agent and was refused for a per-action approval that exists in the hub database. The stores are separate by design. The grant has to travel in the open request as a signed value that the agent verifies with the key it holds, and the check that reads a local approvals table has to stop being the only path. | 7.10, 7.49.24 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -6865,3 +6866,17 @@ name and the version drifted for one commit, and the rename is the fix rather
 than a note.
 
 See row 39.
+
+#### 7.49.24 The approval does not travel
+
+The terminal was built, the gate was right, and the first live attempt with a
+real pseudo-terminal failed for a reason that no unit test could show: the
+approval row is in the hub store and the agent checks its own store. The two
+databases are separate by design, so the lookup was asking the wrong machine.
+
+The fix is to carry the grant in the open request as a signed value and let the
+agent verify the signature with the key it already has. Until then the terminal
+opens only where the agent shares the hub's store, which is the single host
+development case and not the product.
+
+See row 40.

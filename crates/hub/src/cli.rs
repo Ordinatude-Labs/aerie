@@ -158,11 +158,13 @@ pub enum Command {
     },
     /// Open an interactive terminal on a machine, or close one.
     ///
-    /// The local terminal stays in cooked mode. The command line cannot set raw
-    /// mode without unsafe code, so local echo stays on and your typing appears
-    /// twice. A full-screen program does not draw correctly. Ctrl+C interrupts
-    /// the remote command instead of this command. Ctrl+] closes the terminal,
-    /// and the end of standard input closes it too.
+    /// The local terminal is in raw mode while the session runs, so a
+    /// full-screen program draws correctly and your typing appears once. The
+    /// command restores the terminal when the session ends, also after an
+    /// error. Ctrl+C reaches the remote command as the byte `0x03` instead of
+    /// stopping this command. Ctrl+] closes the terminal, and the end of
+    /// standard input closes it too. A standard input that is not a terminal
+    /// keeps its current mode.
     Pty {
         /// The terminal action. With no action, the command opens a terminal.
         #[command(subcommand)]
@@ -1529,11 +1531,193 @@ fn terminal_size() -> (u16, u16) {
     (80, 24)
 }
 
+/// The terminal attributes that raw mode changes.
+///
+/// A test can implement this trait with a plain value, so no real terminal is
+/// needed to check the raw attributes.
+#[cfg(unix)]
+trait RawAttributes {
+    /// Returns the input modes.
+    fn input_modes(&mut self) -> &mut rustix::termios::InputModes;
+    /// Returns the output modes.
+    fn output_modes(&mut self) -> &mut rustix::termios::OutputModes;
+    /// Returns the local modes.
+    fn local_modes(&mut self) -> &mut rustix::termios::LocalModes;
+    /// Sets the minimum number of bytes for one read.
+    fn set_min(&mut self, value: u8);
+    /// Sets the read timeout in tenths of a second.
+    fn set_time(&mut self, value: u8);
+}
+
+#[cfg(unix)]
+impl RawAttributes for rustix::termios::Termios {
+    fn input_modes(&mut self) -> &mut rustix::termios::InputModes {
+        &mut self.input_modes
+    }
+
+    fn output_modes(&mut self) -> &mut rustix::termios::OutputModes {
+        &mut self.output_modes
+    }
+
+    fn local_modes(&mut self) -> &mut rustix::termios::LocalModes {
+        &mut self.local_modes
+    }
+
+    fn set_min(&mut self, value: u8) {
+        self.special_codes[rustix::termios::SpecialCodeIndex::VMIN] = value;
+    }
+
+    fn set_time(&mut self, value: u8) {
+        self.special_codes[rustix::termios::SpecialCodeIndex::VTIME] = value;
+    }
+}
+
+/// Computes the raw attributes from the given attributes.
+///
+/// Raw mode disables canonical input, local echo, signal keys, flow control,
+/// and carriage return translation on input, and output processing. A read
+/// then returns at least one byte, and there is no read timeout.
+#[cfg(unix)]
+fn raw_attributes<A: RawAttributes + Clone>(saved: &A) -> A {
+    use rustix::termios::{InputModes, LocalModes, OutputModes};
+
+    let mut raw = saved.clone();
+    raw.local_modes().remove(
+        LocalModes::ICANON
+            | LocalModes::ECHO
+            | LocalModes::ECHONL
+            | LocalModes::IEXTEN
+            | LocalModes::ISIG,
+    );
+    raw.input_modes()
+        .remove(InputModes::IXON | InputModes::ICRNL);
+    raw.output_modes().remove(OutputModes::OPOST);
+    raw.set_min(1);
+    raw.set_time(0);
+    raw
+}
+
+/// The terminal operations that the raw mode guard needs.
+///
+/// A test can implement this trait with a substitute, so the guard can be
+/// checked without a real terminal.
+#[cfg(unix)]
+trait TerminalControl {
+    /// The saved attributes of the terminal.
+    type State: RawAttributes + Clone;
+
+    /// Reads the current attributes.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the system call.
+    fn attributes(&self) -> std::result::Result<Self::State, rustix::io::Errno>;
+
+    /// Applies attributes to the terminal.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the system call.
+    fn apply(&self, attributes: &Self::State) -> std::result::Result<(), rustix::io::Errno>;
+}
+
+/// Standard input as the terminal of a terminal session.
+#[cfg(unix)]
+struct StandardInput;
+
+#[cfg(unix)]
+impl TerminalControl for StandardInput {
+    type State = rustix::termios::Termios;
+
+    fn attributes(&self) -> std::result::Result<Self::State, rustix::io::Errno> {
+        rustix::termios::tcgetattr(std::io::stdin())
+    }
+
+    fn apply(&self, attributes: &Self::State) -> std::result::Result<(), rustix::io::Errno> {
+        rustix::termios::tcsetattr(
+            std::io::stdin(),
+            rustix::termios::OptionalActions::Now,
+            attributes,
+        )
+    }
+}
+
+/// The number of live raw mode guards.
+#[cfg(unix)]
+static RAW_MODE_DEPTH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A terminal in raw mode.
+///
+/// The first guard saves the attributes of the terminal and switches it to
+/// raw mode. A later guard does not save or change the attributes again, so it
+/// cannot clobber the first save. The guard that saved the attributes restores
+/// them when it is the last guard to drop, so an error, a panic, and a normal
+/// return all restore the terminal. Guards must drop in the reverse order of
+/// creation, which nested scopes and the current caller give.
+#[cfg(unix)]
+struct RawMode<C: TerminalControl> {
+    control: C,
+    saved: Option<C::State>,
+}
+
+#[cfg(unix)]
+impl<C: TerminalControl> RawMode<C> {
+    /// Saves the terminal attributes and switches the terminal to raw mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the system call that reads or applies the
+    /// attributes.
+    fn new(control: C) -> std::result::Result<Self, rustix::io::Errno> {
+        use std::sync::atomic::Ordering;
+
+        if RAW_MODE_DEPTH.fetch_add(1, Ordering::SeqCst) > 0 {
+            return Ok(Self {
+                control,
+                saved: None,
+            });
+        }
+        let saved = match control.attributes() {
+            Ok(saved) => saved,
+            Err(error) => {
+                RAW_MODE_DEPTH.fetch_sub(1, Ordering::SeqCst);
+                return Err(error);
+            }
+        };
+        if let Err(error) = control.apply(&raw_attributes(&saved)) {
+            RAW_MODE_DEPTH.fetch_sub(1, Ordering::SeqCst);
+            return Err(error);
+        }
+        Ok(Self {
+            control,
+            saved: Some(saved),
+        })
+    }
+}
+
+#[cfg(unix)]
+impl<C: TerminalControl> Drop for RawMode<C> {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+
+        let remaining = RAW_MODE_DEPTH
+            .fetch_sub(1, Ordering::SeqCst)
+            .saturating_sub(1);
+        if remaining == 0
+            && let Some(saved) = self.saved.take()
+            && let Err(error) = self.control.apply(&saved)
+        {
+            tracing::warn!(%error, "restore the terminal mode");
+        }
+    }
+}
+
 /// Copies the local standard input to a terminal connection.
 ///
 /// The thread stops at the end of standard input, or after Ctrl+]. The last
 /// bytes before Ctrl+] are sent first, so a paste that ends with the close
-/// character still arrives.
+/// character still arrives. A read of zero bytes means the end of standard
+/// input, so the thread sends a close in that case.
 #[cfg(unix)]
 fn feed_terminal(control: &tokio::sync::mpsc::UnboundedSender<crate::admin::PtyRequest>) {
     use std::io::Read as _;
@@ -1543,6 +1727,7 @@ fn feed_terminal(control: &tokio::sync::mpsc::UnboundedSender<crate::admin::PtyR
         let mut stdin = std::io::stdin();
         loop {
             let read = match stdin.read(&mut buffer) {
+                // Zero bytes is the end of the input.
                 Ok(0) => break,
                 Ok(read) => read,
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -1573,9 +1758,13 @@ fn feed_terminal(control: &tokio::sync::mpsc::UnboundedSender<crate::admin::PtyR
 
 /// Opens one terminal and copies the local input and output to it.
 ///
-/// The local terminal stays in cooked mode. Ctrl+C is caught and sent as the
-/// interrupt byte, so it reaches the remote command. Ctrl+] and the end of
-/// standard input close the terminal.
+/// The local terminal is in raw mode for the life of the session, so a
+/// full-screen program can draw and the remote program owns the echo. The
+/// guard restores the terminal before this function returns, so the caller
+/// prints any message to a cooked terminal. Because raw mode turns off the
+/// signal keys, Ctrl+C arrives as the byte `0x03` and is sent to the remote
+/// command. Ctrl+] and the end of standard input close the terminal. A
+/// standard input that is not a terminal stays in its current mode.
 #[cfg(unix)]
 async fn run_pty(
     data_dir: &Path,
@@ -1584,6 +1773,8 @@ async fn run_pty(
     approval: Option<String>,
     argv: &[String],
 ) -> Result<()> {
+    use std::io::IsTerminal as _;
+
     let (cols, rows) = terminal_size();
     let request = crate::admin::Request::PtyOpen {
         machine: machine.to_owned(),
@@ -1595,6 +1786,16 @@ async fn run_pty(
         approval,
     };
     let mut session = crate::admin::pty_session(data_dir, &request).await?;
+    // The guard lives to the end of this function. A pipe or a test keeps its
+    // current mode, so the command still works in a script.
+    let _raw =
+        if std::io::stdin().is_terminal() {
+            Some(RawMode::new(StandardInput).map_err(|e| {
+                AerieError::Config(format!("set the local terminal to raw mode: {e}"))
+            })?)
+        } else {
+            None
+        };
     feed_terminal(&session.control);
 
     #[cfg(unix)]
@@ -1611,7 +1812,6 @@ async fn run_pty(
             event = session.events.recv() => {
                 match event {
                     Some(crate::admin::PtyEvent::Opened { terminal_id }) => {
-                        use std::io::IsTerminal as _;
                         if std::io::stderr().is_terminal() {
                             eprintln!("terminal {terminal_id} open; Ctrl+] closes it");
                         }
@@ -2853,5 +3053,107 @@ mod tests {
             },
         };
         assert!(cli.run().is_err());
+    }
+
+    /// The attributes of a test terminal.
+    #[cfg(unix)]
+    #[derive(Clone, Debug, PartialEq)]
+    struct TestAttributes {
+        input: rustix::termios::InputModes,
+        output: rustix::termios::OutputModes,
+        local: rustix::termios::LocalModes,
+        min: u8,
+        time: u8,
+    }
+
+    #[cfg(unix)]
+    impl RawAttributes for TestAttributes {
+        fn input_modes(&mut self) -> &mut rustix::termios::InputModes {
+            &mut self.input
+        }
+
+        fn output_modes(&mut self) -> &mut rustix::termios::OutputModes {
+            &mut self.output
+        }
+
+        fn local_modes(&mut self) -> &mut rustix::termios::LocalModes {
+            &mut self.local
+        }
+
+        fn set_min(&mut self, value: u8) {
+            self.min = value;
+        }
+
+        fn set_time(&mut self, value: u8) {
+            self.time = value;
+        }
+    }
+
+    /// A test terminal that keeps its attributes in memory.
+    #[cfg(unix)]
+    struct TestTerminal(std::rc::Rc<std::cell::RefCell<TestAttributes>>);
+
+    #[cfg(unix)]
+    impl TerminalControl for TestTerminal {
+        type State = TestAttributes;
+
+        fn attributes(&self) -> std::result::Result<Self::State, rustix::io::Errno> {
+            Ok(self.0.borrow().clone())
+        }
+
+        fn apply(&self, attributes: &Self::State) -> std::result::Result<(), rustix::io::Errno> {
+            *self.0.borrow_mut() = attributes.clone();
+            Ok(())
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn raw_attributes_clear_the_cooked_flags() {
+        use rustix::termios::{InputModes, LocalModes, OutputModes};
+
+        let cooked = TestAttributes {
+            input: InputModes::ICRNL | InputModes::IXON,
+            output: OutputModes::OPOST,
+            local: LocalModes::ICANON
+                | LocalModes::ECHO
+                | LocalModes::ECHONL
+                | LocalModes::IEXTEN
+                | LocalModes::ISIG,
+            min: 4,
+            time: 5,
+        };
+
+        let raw = raw_attributes(&cooked);
+
+        assert!(!raw.local.contains(LocalModes::ICANON));
+        assert!(!raw.local.contains(LocalModes::ECHO));
+        assert!(!raw.local.contains(LocalModes::ECHONL));
+        assert!(!raw.local.contains(LocalModes::IEXTEN));
+        assert!(!raw.local.contains(LocalModes::ISIG));
+        assert!(!raw.input.contains(InputModes::IXON));
+        assert!(!raw.input.contains(InputModes::ICRNL));
+        assert!(!raw.output.contains(OutputModes::OPOST));
+        assert_eq!(raw.min, 1);
+        assert_eq!(raw.time, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_guard_restores_the_attributes_it_saved() {
+        let cooked = TestAttributes {
+            input: rustix::termios::InputModes::ICRNL | rustix::termios::InputModes::IXON,
+            output: rustix::termios::OutputModes::OPOST,
+            local: rustix::termios::LocalModes::ICANON | rustix::termios::LocalModes::ECHO,
+            min: 4,
+            time: 5,
+        };
+        let current = std::rc::Rc::new(std::cell::RefCell::new(cooked.clone()));
+
+        let guard = RawMode::new(TestTerminal(std::rc::Rc::clone(&current))).unwrap();
+        assert_eq!(*current.borrow(), raw_attributes(&cooked));
+        drop(guard);
+
+        assert_eq!(*current.borrow(), cooked);
     }
 }
