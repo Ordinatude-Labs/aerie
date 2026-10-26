@@ -24,6 +24,22 @@ use clap::{Parser, Subcommand};
 /// The installer command line.
 #[derive(Debug, Subcommand)]
 enum Action {
+    /// Write a release key pair. The secret key goes to the path you give, and
+    /// it must not exist.
+    Keygen {
+        /// The directory for `aerie-release.key` and `aerie-release.pub`.
+        #[arg(long, default_value = ".")]
+        out: std::path::PathBuf,
+    },
+    /// Sign a checksum file, so an operator can check where it came from.
+    Sign {
+        /// The checksum file.
+        #[arg(long, default_value = "SHA256SUMS")]
+        sums: std::path::PathBuf,
+        /// The secret key file.
+        #[arg(long)]
+        key: std::path::PathBuf,
+    },
     /// Check a downloaded artefact against a checksum file.
     Verify {
         /// The file to check.
@@ -130,6 +146,66 @@ fn main() -> ExitCode {
     }
 }
 
+/// Writes a release key pair, and never over a file that exists.
+fn keygen(out: &std::path::Path) -> aerie_core::Result<()> {
+    let secret_path = out.join("aerie-release.key");
+    let public_path = out.join("aerie-release.pub");
+    for path in [&secret_path, &public_path] {
+        if path.exists() {
+            return Err(AerieError::Invalid(format!(
+                "{} already exists; a release key is never replaced by accident",
+                path.display()
+            )));
+        }
+    }
+    let pair = aerie_installer::signature::keygen()?;
+    write_private(&secret_path, &format!("{}\n", pair.secret))?;
+    std::fs::write(&public_path, format!("{}\n", pair.public))
+        .map_err(|e| AerieError::Config(format!("write {}: {e}", public_path.display())))?;
+    println!("{}", public_path.display());
+    println!(
+        "Keep {} offline. Anyone who has it can sign a release.",
+        secret_path.display()
+    );
+    Ok(())
+}
+
+/// Signs a checksum file and writes `<sums>.sig`.
+fn sign(sums: &std::path::Path, key: &std::path::Path) -> aerie_core::Result<()> {
+    let secret = std::fs::read_to_string(key)
+        .map_err(|e| AerieError::Config(format!("read {}: {e}", key.display())))?;
+    let message = std::fs::read(sums)
+        .map_err(|e| AerieError::Config(format!("read {}: {e}", sums.display())))?;
+    let signature = aerie_installer::signature::sign_bytes(&message, &secret)?;
+    let mut target = sums.as_os_str().to_owned();
+    target.push(".sig");
+    let target = std::path::PathBuf::from(target);
+    std::fs::write(&target, format!("{signature}\n"))
+        .map_err(|e| AerieError::Config(format!("write {}: {e}", target.display())))?;
+    println!("{}", target.display());
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_private(path: &std::path::Path, text: &str) -> aerie_core::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| AerieError::Config(format!("create {}: {e}", path.display())))?;
+    file.write_all(text.as_bytes())
+        .map_err(|e| AerieError::Config(format!("write {}: {e}", path.display())))
+}
+
+#[cfg(not(unix))]
+fn write_private(path: &std::path::Path, text: &str) -> aerie_core::Result<()> {
+    std::fs::write(path, text)
+        .map_err(|e| AerieError::Config(format!("write {}: {e}", path.display())))
+}
+
 /// Checks a signature, then the hash.
 ///
 /// The order matters: a checksum file that nobody signed can be replaced with
@@ -169,6 +245,12 @@ fn verify_artefact(
 }
 
 fn run(cli: Cli) -> aerie_core::Result<()> {
+    if let Some(Action::Keygen { out }) = &cli.action {
+        return keygen(out);
+    }
+    if let Some(Action::Sign { sums, key }) = &cli.action {
+        return sign(sums, key);
+    }
     if let Some(Action::Verify {
         file,
         sums,

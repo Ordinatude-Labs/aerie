@@ -17,8 +17,8 @@
 
 use std::path::Path;
 
-use aerie_core::{AerieError, Result, hash::hex_decode};
-use ed25519_dalek::{Signature, VerifyingKey};
+use aerie_core::{AerieError, Result, hash::hex_decode, hash::hex_encode};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
 /// The default name of a signature file, next to `SHA256SUMS`.
 pub const SIGNATURE_FILE: &str = "SHA256SUMS.sig";
@@ -66,6 +66,46 @@ pub fn parse_signature(text: &str) -> Result<Signature> {
         ))
     })?;
     Ok(Signature::from_bytes(&array))
+}
+
+/// A key pair, in hex.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KeyPair {
+    /// The secret key, 32 bytes of hex. It never leaves the release host.
+    pub secret: String,
+    /// The public key, 32 bytes of hex. It ships with the release.
+    pub public: String,
+}
+
+/// Returns a new key pair, from the operating system's random source.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Crypto`] when the key cannot be formed.
+pub fn keygen() -> Result<KeyPair> {
+    use rand::RngCore;
+    let mut seed = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut seed);
+    let key = SigningKey::from_bytes(&seed);
+    Ok(KeyPair {
+        secret: hex_encode(&seed),
+        public: hex_encode(key.verifying_key().as_bytes()),
+    })
+}
+
+/// Signs the exact bytes of a file.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the secret key is not 32 bytes of hex.
+pub fn sign_bytes(message: &[u8], secret_hex: &str) -> Result<String> {
+    let bytes = hex_decode(secret_hex.trim())
+        .map_err(|e| AerieError::Invalid(format!("the secret key is not hex: {e}")))?;
+    let array: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| AerieError::Invalid("an Ed25519 secret key is 32 bytes".to_owned()))?;
+    let key = SigningKey::from_bytes(&array);
+    Ok(hex_encode(&key.sign(message).to_bytes()))
 }
 
 /// Verifies a detached signature over a message.
@@ -168,6 +208,21 @@ mod tests {
         std::fs::write(&sums, SUMS.replace("aerie.deb", "evil.deb")).unwrap();
         let error = verify_file(&sums, &sig, &key_hex()).unwrap_err();
         assert_eq!(error.code(), "integrity");
+    }
+
+    #[test]
+    fn a_generated_key_signs_what_it_verifies() {
+        let pair = keygen().unwrap();
+        let signature = sign_bytes(SUMS.as_bytes(), &pair.secret).unwrap();
+        verify_detached(SUMS.as_bytes(), &signature, &pair.public).unwrap();
+        assert_ne!(pair.secret, pair.public);
+        assert_eq!(pair.secret.len(), 64);
+    }
+
+    #[test]
+    fn a_malformed_secret_key_is_refused() {
+        assert!(sign_bytes(b"x", "not hex").is_err());
+        assert!(sign_bytes(b"x", "aabb").is_err());
     }
 
     #[test]

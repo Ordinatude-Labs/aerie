@@ -78,6 +78,7 @@ dependencies = [
  "aerie-core",
  "clap",
  "ed25519-dalek",
+ "rand 0.8.8",
  "rustix",
  "serde",
  "serde_json",

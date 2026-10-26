@@ -51,6 +51,26 @@ a version they installed before.
 
 Without `--signature` the command checks the download only, and it says so.
 
+## Sign a release
+
+The maintainer, on the release host, not on a hub:
+
+```sh
+aerie-install keygen --out ~/aerie-release
+sha256sum dist/linux/*.deb dist/linux/*.rpm > dist/SHA256SUMS
+aerie-install sign --sums dist/SHA256SUMS --key ~/aerie-release/aerie-release.key
+```
+
+`keygen` writes `aerie-release.key` with mode `0600` and `aerie-release.pub`,
+and it refuses to replace either file. `sign` writes `SHA256SUMS.sig` next to the
+checksum file. Move the secret key offline after the first use: anyone who has it
+can sign a release, and a key held only in a memory of a build host is a key that
+is one compromise away from being someone else's.
+
+The public key ships in the release notes. It is the one file that must reach the
+operator by a channel they trust, and it is the reason the signature means more
+than the hash.
+
 ## The walkthrough
 
 Typed at a terminal, the installer asks four questions and takes the value in
