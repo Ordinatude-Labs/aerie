@@ -125,7 +125,17 @@ Design input, not verified facts:
 - The pipeline post cites four studies. Aerie does not depend on their numbers. Before Aerie quotes a figure in its own docs or UI, the study must be read and the figure checked: Zhong et al. (test gaming, 54% to 9%), Wataoka et al. (self-preference bias), Cemri et al. (multi-agent failure modes), and Wu (silent-failure taxonomy).
 - The design keeps the mechanism and drops the number. For example, the quality gate keeps planted defects and hidden examples, and does not hardcode a recall target from a paper.
 
-## 4.2 Supported build targets
+## 4.2 Hosted build environment
+
+The Ordinatude-Labs Dokploy instance is at <https://dokploy-admin.ordinatude.dev/>.
+It runs Docker Compose services, so it builds the packaging images and produces
+artefacts, but it is not an artefact store and it is not a CI system. A release
+artefact that must be traceable to a commit belongs in the signed release path in
+Phase 10, not in a volume on a build host.
+
+No credential for that host belongs in this repository.
+
+## 4.3 Supported build targets
 
 | Target | State | How it is built |
 |---|---|---|
@@ -1004,6 +1014,11 @@ aerie-agent install \
 - The service user can start a process and open a PTY.
 - The configured file roots exist and are readable.
 - The local policy matches the hub policy version.
+
+Implemented in Phase 2: `aerie-hub doctor` runs 9 checks and `aerie-agent
+doctor` runs 7, both with `--json` and with the exit code as the contract. The
+detail and the remaining checks are in
+[docs/operations/doctor.md](../operations/doctor.md).
 
 #### Tailscale hardening
 
@@ -3938,7 +3953,7 @@ that only lives in a commit message is lost on the next clone.
 | 27 | The command line talks to the listener over a Unix socket, not the database. | The first version wrote a job row straight into the shared store. That works on one host and fails the moment the command line is not on the hub, and it needs the store, which is the hub's private state. A socket at `0600` lets the operating system decide who may use it. | 7.3, 7.49.12 |
 | 28 | A refusal carries its code across the channel, and the message without the prefix. | The first version rebuilt `policy_denied` from `error.to_string()`, which already starts with the prefix, so a caller saw the phrase twice. `AerieError::message` exists for this. | 7.3, 7.49.12 |
 | 29 | The host name comes from the kernel, not from `HOSTNAME`. | The agent and the store read the environment variable, which a service does not set, so the fleet view showed `unknown`. An operator cannot tell two machines apart, and the enrolment attempt identifier no longer depends on it. | 7.2, 7.49.13 |
-| 31 | An RPM `%files` list must match what `%install` creates. | The first RPM build failed on three directories that the file list named and the install step never made. A package that fails to build is a package nobody tested, and the failure was two lines from the spec's own `%files`. | 4.2, 7.49.15 |
+| 31 | An RPM `%files` list must match what `%install` creates. | The first RPM build failed on three directories that the file list named and the install step never made. A package that fails to build is a package nobody tested, and the failure was two lines from the spec's own `%files`. | 4.3, 7.49.15 |
 | 30 | The agent has a Windows process-tree kill, and the admin helpers are gated to Unix. | The runner called `kill_group`, which existed only under `cfg(unix)`, so the agent did not compile for Windows at all. A Linux-only build and a Linux-only check hid it until the first cross-compile. The Windows path uses `taskkill /T` after a new process group; the admin channel's request handlers are `cfg(unix)` because the socket is. | 7.2, 7.49.14 |
 
 #### 7.49.3 Rules a later phase must not undo

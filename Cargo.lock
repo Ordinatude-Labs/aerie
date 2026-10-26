@@ -17,6 +17,7 @@ name = "aerie-agent"
 version = "0.0.0"
 dependencies = [
  "aerie-core",
+ "aerie-installer",
  "aerie-policy",
  "aerie-protocol",
  "aerie-store",

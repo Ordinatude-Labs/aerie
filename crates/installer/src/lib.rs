@@ -12,6 +12,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use aerie_core::{AerieError, Result};
 
+pub mod doctor;
 pub mod plan;
 pub mod preflight;
 pub mod tailscale;

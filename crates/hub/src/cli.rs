@@ -50,6 +50,12 @@ pub enum Command {
         #[command(subcommand)]
         action: KeyAction,
     },
+    /// Report what is wrong right now, without changing anything.
+    Doctor {
+        /// Print the report as JSON, for a script.
+        #[arg(long)]
+        json: bool,
+    },
     /// Serve agent connections.
     Serve {
         /// The listen address. Defaults to loopback.
@@ -223,6 +229,16 @@ impl Cli {
         std::fs::create_dir_all(&data_dir)
             .map_err(|e| AerieError::Storage(format!("data directory: {e}")))?;
         let path = data_dir.join("aerie.db");
+        if let Command::Doctor { .. } = command
+            && !path.exists()
+        {
+            // Opening the store creates it. A doctor run must not leave a new
+            // database behind, so it reports the absence instead.
+            return Err(AerieError::NotFound(format!(
+                "no store at {}; run `aerie-hub store init --password-stdin`",
+                path.display()
+            )));
+        }
         let store = Store::open(&path).await?;
         match command {
             Command::Store {
@@ -310,6 +326,7 @@ impl Cli {
                 argv,
             } => run_job(&data_dir, &machine, cwd, timeout, &argv).await,
             Command::Machine { action } => run_machine(store.pool(), action).await,
+            Command::Doctor { json } => doctor(&data_dir, &store, json).await,
             Command::Serve {
                 bind,
                 allow_remote,
@@ -434,6 +451,164 @@ fn rejection(code: &str, message: &str) -> AerieError {
         "storage" => AerieError::Storage(message.to_owned()),
         _ => AerieError::Internal(message.to_owned()),
     }
+}
+
+/// Runs the checks that need no secret and change nothing.
+async fn doctor(data_dir: &std::path::Path, store: &Store, as_json: bool) -> Result<()> {
+    use aerie_installer::doctor::{Finding, Report};
+
+    let mut report = Report::new();
+    let pool = store.pool();
+
+    match store.schema_version().await {
+        Ok(version) => report.push(Finding::pass(
+            "schema",
+            &format!("{version} migrations applied"),
+        )),
+        Err(error) => report.push(Finding::fail(
+            "schema",
+            &error.to_string(),
+            "check that the data directory is writable",
+        )),
+    }
+
+    match current_owner(pool).await {
+        Ok(owner) => report.push(Finding::pass(
+            "owner",
+            &format!("{} with workspace {}", owner.user_id, owner.workspace_id),
+        )),
+        Err(_) => report.push(Finding::fail(
+            "owner",
+            "no owner account",
+            "run `aerie-hub store init --password-stdin`",
+        )),
+    }
+
+    let method = aerie_store::master_key::select_from_env(data_dir);
+    match &method {
+        Ok(method) => match method.availability() {
+            aerie_store::Availability::Ready { detail } => {
+                report.push(Finding::pass("master-key", &detail));
+            }
+            aerie_store::Availability::Missing { reason, fix } => {
+                report.push(Finding::fail("master-key", &reason, &fix));
+            }
+        },
+        Err(error) => report.push(Finding::fail(
+            "master-key",
+            &error.to_string(),
+            "set the unlock method, or restore the key from the recovery key",
+        )),
+    }
+
+    let recovery = aerie_store::recovery::has_recovery(pool)
+        .await
+        .unwrap_or(false);
+    if recovery {
+        report.push(Finding::pass(
+            "recovery-key",
+            "the recovery key is enrolled",
+        ));
+    } else {
+        report.push(Finding::warn(
+            "recovery-key",
+            "no recovery key",
+            "without one, a lost master key file cannot be recovered",
+        ));
+    }
+
+    match verify_chain(pool).await {
+        Ok(chain) if chain.ok => report.push(Finding::pass(
+            "audit-chain",
+            &format!("{} events, head {}", chain.count, &chain.head_hash[..12]),
+        )),
+        Ok(chain) => report.push(Finding::fail(
+            "audit-chain",
+            &format!("broken at row {:?}", chain.first_bad_id),
+            "do not trust this database; restore from a backup",
+        )),
+        Err(error) => report.push(Finding::fail(
+            "audit-chain",
+            &error.to_string(),
+            "check that the data directory is readable",
+        )),
+    }
+
+    let bundle = aerie_store::bundles::applied_policy_bundle(pool, "default").await;
+    match bundle {
+        Ok(bundle) => report.push(Finding::pass(
+            "policy-bundle",
+            &format!("{} {}", bundle.name, bundle.version),
+        )),
+        Err(_) => report.push(Finding::warn(
+            "policy-bundle",
+            "no policy bundle is recorded in the store",
+            "a job is classified by the bundle built into the binary until one is applied",
+        )),
+    }
+
+    if crate::admin::is_listening(data_dir) {
+        report.push(Finding::pass(
+            "admin-channel",
+            "the listener owns the socket",
+        ));
+    } else {
+        report.push(Finding::warn(
+            "admin-channel",
+            "no listener is running",
+            "start `aerie-hub serve`; `run` and `cancel` need it",
+        ));
+    }
+
+    let machines = aerie_store::jobs::list_machines(pool)
+        .await
+        .unwrap_or_default();
+    let active = machines.iter().filter(|row| row.status == "active").count();
+    let pending = machines
+        .iter()
+        .filter(|row| row.status == "pending")
+        .count();
+    let detail = format!(
+        "{} machines, {active} active, {pending} pending",
+        machines.len()
+    );
+    if pending > 0 {
+        report.push(Finding::warn(
+            "machines",
+            &detail,
+            "a pending machine enrolled and never connected; `aerie-hub machine prune` revokes it",
+        ));
+    } else {
+        report.push(Finding::pass("machines", &detail));
+    }
+
+    match aerie_installer::tailscale::detect() {
+        Ok(ready) => match ready.blocker() {
+            Ok(()) => report.push(Finding::pass(
+                "tailscale",
+                &format!("ready at {}", ready.base_url().unwrap_or_default()),
+            )),
+            Err(error) => report.push(Finding::warn(
+                "tailscale",
+                error.message(),
+                "the hub can still serve on loopback",
+            )),
+        },
+        Err(error) => report.push(Finding::warn("tailscale", error.message(), "")),
+    }
+
+    if as_json {
+        println!("{}", report.to_json()?);
+    } else {
+        print!("{}", report.render());
+    }
+    if report.failed() {
+        return Err(AerieError::Internal(format!(
+            "{} checks failed",
+            report.failures()
+        )));
+    }
+    Ok(())
 }
 
 /// Serves agent connections until the process stops.

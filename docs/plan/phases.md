@@ -93,7 +93,7 @@ Status: draft. Last update 2026-10-25.
 
 ## Phase 1 status
 
-Status: partial. Last update 2026-10-25.
+Status: partial. Last update 2026-10-26.
 
 The hosted CI workflows run on demand only. `scripts/check.sh` is the
 authoritative gate on this machine until the release phase; see
@@ -137,7 +137,7 @@ The running record of what the build proved is plan
 
 ### Phase 2 status
 
-Status: partial. Last update 2026-10-25.
+Status: partial. Last update 2026-10-26.
 
 | Work package | State | Evidence |
 |---|---|---|
@@ -153,12 +153,12 @@ Status: partial. Last update 2026-10-25.
 | Run the verification pipeline for Tailscale and Aerie artefacts | pending | |
 | Hardened mode | pending | |
 | Sandbox rule engine | pending | |
-| Service units | pending | |
-| Doctor | partial | `aerie-agent check` and `aerie-hub store status` exist |
+| Service units | done (Linux) | `installer/linux/systemd/aerie-{hub,agent}.service` |
+| Doctor | done | `aerie-hub doctor` runs 9 checks, `aerie-agent doctor` runs 7; `--json` for a script; `docs/operations/doctor.md` |
 | Kill switch, remote cancellation, fleet emergency stop | pending | |
 | Backup job scaffolding | pending | |
 | CLI test client | pending | |
-| Integration tests with two fake agents | pending | |
+| Integration tests with two fake agents | done | `transport::integration::two_machines_run_their_own_jobs_and_the_queue_survives_a_restart` |
 
 ### Phase 1 gate
 

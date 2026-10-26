@@ -18,13 +18,34 @@ Parent: [docs/README.md](../README.md).
 
 | Command | Effect |
 | --- | --- |
-| `aerie-agent check` | Checks the config, the data directory mode, and the policy bundle. |
+| `aerie-agent check` | Checks the config, the data directory mode, and the policy bundle. Stops at the first fault with a code. |
+| `aerie-agent doctor [--json]` | Runs all 7 checks and prints every finding with a fix. Exits 1 when one failed. |
 | `aerie-agent explain -- <argv>` | Prints the classification and the decision. Runs nothing. |
 | `aerie-agent run -- <argv>` | Classifies, authorises, runs, and records the job. |
 | `aerie-agent enrol --hub <url> --token-stdin` | Spends a one-time token and writes the identity file. |
 | `aerie-agent connect` | Keeps a session open to the hub and reconnects forever. |
 
 `run` also takes `--timeout` in seconds, default 300.
+
+## The doctor
+
+`doctor` is the report that `check` cannot give. `check` stops at the first
+fault, because a start must not continue on a broken config. `doctor` keeps
+going and reports every check, its state, and a fix. The checks are:
+
+| Check | Passes when |
+| --- | --- |
+| `config` | The config file parses. |
+| `config-values` | The hub URL uses `wss://` or loopback, and no root is empty. |
+| `data-directory` | The directory exists with mode `0700`. |
+| `identity` | The identity file is present, mode `0600`, and it loads. |
+| `egress` | The probe cannot open a socket inside the job namespace. |
+| `roots` | Every allowed root exists. |
+| `policy-bundle` | The embedded bundle parses, and it prints the version and the hash. |
+
+A warning does not fail the run: an unenrolled machine and a missing root list
+are decisions the operator may have made. See
+[docs/operations/doctor.md](../operations/doctor.md).
 
 ## The job runner
 

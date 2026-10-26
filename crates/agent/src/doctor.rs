@@ -9,6 +9,8 @@ use std::path::Path;
 use aerie_core::{AerieError, Result};
 use aerie_policy::{PolicyBundle, PolicyEngine, Request};
 
+use aerie_installer::doctor::{Finding, Report};
+
 use crate::config::AgentConfig;
 
 /// The policy bundle that ships with this build.
@@ -75,6 +77,166 @@ pub fn explain(config_path: Option<&Path>, argv: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Runs the checks and returns the report.
+///
+/// It changes nothing and it needs no secret. The exit code is the contract:
+/// zero when no check failed, one when one did.
+pub fn doctor(config_path: Option<&Path>) -> Result<Report> {
+    let mut report = Report::new();
+
+    let config = match AgentConfig::load(config_path) {
+        Ok(config) => {
+            report.push(Finding::pass("config", "the config file is valid"));
+            config
+        }
+        Err(error) => {
+            report.push(Finding::fail(
+                "config",
+                error.message(),
+                "fix the config file; `aerie-agent check` prints the same error",
+            ));
+            return Ok(report);
+        }
+    };
+
+    if let Err(error) = config.validate() {
+        report.push(Finding::fail(
+            "config-values",
+            error.message(),
+            "a hub URL must use wss:// or loopback",
+        ));
+    } else {
+        report.push(Finding::pass("config-values", "the values pass validation"));
+    }
+
+    match config.data_dir.as_deref() {
+        None => report.push(Finding::warn(
+            "data-directory",
+            "no data directory is configured",
+            "set data_dir, or the agent cannot keep an identity",
+        )),
+        Some(dir) if !dir.exists() => report.push(Finding::fail(
+            "data-directory",
+            &format!("{} does not exist", dir.display()),
+            "create it with mode 0700 and hand it to the service user",
+        )),
+        Some(dir) => match mode_of(dir) {
+            Some(mode) if mode & 0o077 == 0 => report.push(Finding::pass(
+                "data-directory",
+                &format!("{} with mode {mode:o}", dir.display()),
+            )),
+            Some(mode) => report.push(Finding::fail(
+                "data-directory",
+                &format!("{} has mode {mode:o}", dir.display()),
+                "chmod 700 the data directory",
+            )),
+            None => report.push(Finding::warn(
+                "data-directory",
+                "the mode cannot be read on this host",
+                "",
+            )),
+        },
+    }
+
+    if let Some(dir) = config.data_dir.as_deref() {
+        let identity = dir.join(crate::transport::IDENTITY_FILE);
+        if !identity.exists() {
+            report.push(Finding::warn(
+                "identity",
+                "this machine is not enrolled",
+                "run `aerie-agent enrol --hub <url> --token-stdin` with a token from the hub",
+            ));
+        } else {
+            match crate::transport::Identity::load(dir) {
+                Ok(identity) => report.push(Finding::pass(
+                    "identity",
+                    &format!("machine {}", identity.machine_id),
+                )),
+                Err(error) => report.push(Finding::fail(
+                    "identity",
+                    error.message(),
+                    "an identity file readable by another user must be replaced, not repaired",
+                )),
+            }
+        }
+    }
+
+    let probe = crate::egress::probe();
+    match config.egress {
+        crate::egress::EgressMode::Off => report.push(Finding::warn(
+            "egress",
+            "isolation is off, so a job has the machine's network",
+            "set egress to netns; off is for development",
+        )),
+        crate::egress::EgressMode::Netns if probe.isolated => {
+            report.push(Finding::pass("egress", &probe.reason));
+        }
+        crate::egress::EgressMode::Netns => report.push(Finding::fail(
+            "egress",
+            &probe.reason,
+            "enable unprivileged user namespaces, or every job will be refused",
+        )),
+    }
+
+    if config.allowed_roots.is_empty() {
+        report.push(Finding::warn(
+            "roots",
+            "no allowed roots are configured",
+            "a job may read and write anywhere the service user can",
+        ));
+    } else {
+        let missing: Vec<&str> = config
+            .allowed_roots
+            .iter()
+            .filter(|root| !Path::new(root).exists())
+            .map(String::as_str)
+            .collect();
+        if missing.is_empty() {
+            report.push(Finding::pass(
+                "roots",
+                &format!("{} roots exist", config.allowed_roots.len()),
+            ));
+        } else {
+            report.push(Finding::fail(
+                "roots",
+                &format!(
+                    "{} roots are missing: {}",
+                    missing.len(),
+                    missing.join(", ")
+                ),
+                "create the roots, or remove them from the config",
+            ));
+        }
+    }
+
+    match PolicyBundle::from_json(DEFAULT_POLICY_BUNDLE) {
+        Ok(bundle) => report.push(Finding::pass(
+            "policy-bundle",
+            &format!("{} {}", bundle.version, bundle.sha256_hex()?),
+        )),
+        Err(error) => report.push(Finding::fail(
+            "policy-bundle",
+            error.message(),
+            "the binary is damaged; reinstall it",
+        )),
+    }
+
+    Ok(report)
+}
+
+#[cfg(unix)]
+fn mode_of(path: &Path) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .ok()
+        .map(|meta| meta.permissions().mode() & 0o777)
+}
+
+#[cfg(not(unix))]
+fn mode_of(_path: &Path) -> Option<u32> {
+    None
+}
+
 fn check_data_dir(path: Option<&Path>) -> Result<()> {
     let Some(path) = path else {
         return Ok(());
@@ -105,6 +267,22 @@ fn check_data_dir(path: Option<&Path>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_config_is_one_failed_check() {
+        let report = doctor(Some(Path::new("/nonexistent/agent.json"))).expect("a report");
+        assert_eq!(report.findings.len(), 1);
+        assert_eq!(report.failures(), 1);
+    }
+
+    #[test]
+    fn a_plaintext_hub_url_fails_validation() {
+        let config = AgentConfig {
+            hub_url: Some("ws://hub.example.dev".to_owned()),
+            ..AgentConfig::default()
+        };
+        assert!(config.validate().is_err());
+    }
 
     #[test]
     fn the_default_bundle_is_valid_and_versioned() {

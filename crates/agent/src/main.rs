@@ -45,6 +45,12 @@ struct Cli {
 enum Command {
     /// Check the config, the file modes, and the local policy.
     Check,
+    /// Report what is wrong right now, without changing anything.
+    Doctor {
+        /// Print the report as JSON, for a script.
+        #[arg(long)]
+        json: bool,
+    },
     /// Explain the decision for one command without running it.
     Explain {
         /// The command and its arguments.
@@ -98,6 +104,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
         Command::Check => doctor::check(cli.config.as_deref()),
+        Command::Doctor { json } => agent_doctor(cli.config.as_deref(), json),
         Command::Explain { argv } => doctor::explain(cli.config.as_deref(), &argv),
         Command::Run { timeout, argv } => run_job(cli.config.as_deref(), &argv, timeout),
         Command::Enrol {
@@ -115,6 +122,27 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Prints the doctor report and sets the exit code from it.
+fn agent_doctor(config_path: Option<&std::path::Path>, as_json: bool) -> Result<()> {
+    let report = doctor::doctor(config_path)?;
+    if as_json {
+        println!("{}", report.to_json()?);
+    } else {
+        print!("{}", report.render());
+    }
+    if report.failed() {
+        return Err(AerieError::Internal(format!(
+            "the doctor found {} failed; the report is above",
+            if report.failures() == 1 {
+                "1 check".to_owned()
+            } else {
+                format!("{} checks", report.failures())
+            }
+        )));
+    }
+    Ok(())
 }
 
 /// Runs one job locally.

@@ -54,6 +54,9 @@ a wrong pin fails the build with no useful message.
 
 Dokploy runs services. A build job is not a service, so treat it as a one-shot:
 
+The hosted instance is <https://dokploy-admin.ordinatude.dev/>. No credential
+lives in this repository, and none should.
+
 1. Create a Compose service in the Ordinatude-Labs project from
    [`installer/windows/compose.dokploy.yml`](../../installer/windows/compose.dokploy.yml).
 2. Deploy it once. The build writes the setup executable into the `aerie-dist`

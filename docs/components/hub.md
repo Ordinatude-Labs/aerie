@@ -76,6 +76,15 @@ carries a code and a message, so the caller rebuilds the same error.
 This is a local channel. A command line on another host needs the authenticated
 API, which is Phase 5.
 
+## The doctor
+
+`aerie-hub doctor [--json]` opens the store read-only and reports every check
+with a fix. It changes nothing. It runs 9 checks: the schema version, the owner
+account, the master key, the recovery key, the audit hash chain, the policy
+bundle, the admin channel, the enrolled machines, and Tailscale. A missing
+database is refused, not created, so a mistyped path cannot make an empty
+store. See [docs/operations/doctor.md](../operations/doctor.md).
+
 ## The job queue
 
 `aerie-hub run` writes a `queued` row and polls it. The listener asks the store
