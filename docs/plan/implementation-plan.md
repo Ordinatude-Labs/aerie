@@ -4044,6 +4044,7 @@ that only lives in a commit message is lost on the next clone.
 | 46 | A correct freeze reported itself as incomplete. | The report counted every process it could see and called the freeze done only at zero, but a freeze stops a process and keeps it alive, so a group that was correctly held reported `partial` and the stop could never satisfy its own check. The report now separates live processes from running ones: a freeze is complete when no process can run and no socket still listens, and the live count is the evidence that the process was held and not killed. | 7.40, 7.49.29 |
 | 47 | A spill test failed once in ten runs and left one number and no evidence. | `a_chunk_past_the_limit_spills` read the spill file back after the write returned `Ok` and got zero bytes once, under the load of the whole-workspace test run. Nine later runs, including three of the whole store suite and two of the whole workspace, passed. The test now reads the file length before the content and asserts both, so the next failure names its own cause: a zero length means the write did not land, and a correct length with a short read means the read did. Nothing is retried and no assertion is weakened. | 7.2, 7.49.30 |
 | 48 | Entering a case held the machine and left its running work running. | The lane's entry held the machine, which stops new dispatch, and did nothing about the jobs already running, so the case was frozen on paper and the bot kept working. The freeze path existed and had no reachable caller: a cancel is the only thing that reaches the agent, and no code asked for an unclassified cancel. Entry now asks the machine's running jobs to stop with the `unclassified` reason, so the agent revokes egress, stops the group, verifies the stop, and records the report before the kill. A test proves the job row carries that reason, and a second proves that a case without a machine stops nothing. | 7.40, 7.49.31 |
+| 49 | The task reconciler reverted a finished task to itself. | A terminal state has no successors, so a pass that asked only "can a transition reach this state from the audited one" found `done` unreachable and rewrote `done` to `done`, which counted as a revert and wrote an audit row on every pass. The check now treats the audited state as explained, and tests cover `done`, `failed`, and `cancelled`. | 7.39, 7.49.32 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -7102,3 +7103,23 @@ alone, because a case that names no machine is not evidence that any machine did
 something wrong.
 
 See row 48.
+
+#### 7.49.32 A revert that changed nothing
+
+The reconciler compares the stored state of a task with the audit chain and puts
+the row back when no transition explains what it found. The first version asked
+one question: is the stored state in the set that a transition reaches from the
+audited state? For `pending`, `claimed`, and `running` that works. For `done`,
+`failed`, and `cancelled` the successor set is empty, because a terminal task
+never changes again, so every finished task looked impossible. The pass then
+wrote the audited state over an identical state, counted a revert, and appended
+an audit row. Two mistakes in one: a report of work that did not happen, and a
+growing audit chain that said so.
+
+The fix is one clause: a state is explained when it is the audited state or one
+that a transition reaches. The equality is not a shortcut around the table, it is
+the case the table cannot express, and the tests now name it: `done`, `failed`,
+and `cancelled` survive a pass untouched, and a task moved from `running` back to
+`pending` by hand is put back with one row that says `reconciler`.
+
+See row 49.

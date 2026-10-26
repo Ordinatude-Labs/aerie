@@ -656,6 +656,8 @@ pub enum TaskAction {
         /// The parent task identifier.
         parent: String,
     },
+    /// Compare every task state with the audit chain and revert an impossible one.
+    Reconcile,
 }
 
 /// Acceptance criteria actions.
@@ -698,6 +700,59 @@ pub enum CriteriaAction {
         /// The project that owns the criteria.
         #[arg(long)]
         project: String,
+    },
+    /// Report a missing criterion, and decide the reports of a bot.
+    Gap {
+        /// The gap action.
+        #[command(subcommand)]
+        action: CriteriaGapAction,
+    },
+}
+
+/// Criteria gap actions.
+#[derive(Debug, Subcommand)]
+pub enum CriteriaGapAction {
+    /// File a proposal for a missing criterion and print the proposal identifier.
+    Propose {
+        /// The project that the criterion belongs to.
+        #[arg(long)]
+        project: String,
+        /// The identifier that the proposed criterion would have.
+        #[arg(long)]
+        id: String,
+        /// The proposed statement.
+        #[arg(long)]
+        text: String,
+        /// The case that must pass.
+        #[arg(long)]
+        positive_case: String,
+        /// The case that must fail.
+        #[arg(long)]
+        negative_case: String,
+        /// Why the criterion is missing.
+        #[arg(long)]
+        reason: String,
+        /// The bot or tool that files the proposal.
+        #[arg(long)]
+        reporter: String,
+    },
+    /// List the open proposals of a project.
+    List {
+        /// The project that owns the proposals.
+        #[arg(long)]
+        project: String,
+    },
+    /// Accept one open proposal and copy it into the criteria set.
+    Accept {
+        /// The proposal identifier.
+        #[arg(long)]
+        id: String,
+    },
+    /// Reject one open proposal. No criterion is written.
+    Reject {
+        /// The proposal identifier.
+        #[arg(long)]
+        id: String,
     },
 }
 
@@ -1986,6 +2041,21 @@ async fn run_task(data_dir: &Path, pool: &sqlx::SqlitePool, action: TaskAction) 
                 ))),
             }
         }
+        TaskAction::Reconcile => {
+            let report = aerie_store::tasks::reconcile(pool).await?;
+            for reverted in &report.reverted {
+                println!("{}\t{}\t{}", reverted.id, reverted.found, reverted.restored);
+            }
+            for id in &report.unattributed {
+                eprintln!("{id} has a state with no audit row; it was left alone");
+            }
+            tracing::info!(
+                reverted = report.reverted.len(),
+                unattributed = report.unattributed.len(),
+                "task reconcile finished"
+            );
+            Ok(())
+        }
         TaskAction::Release { parent } => {
             let response = crate::admin::call(
                 data_dir,
@@ -2121,6 +2191,95 @@ async fn run_criteria(
                     set.criteria_hash
                 );
             }
+            Ok(())
+        }
+        CriteriaAction::Gap { action } => run_criteria_gap(pool, action).await,
+    }
+}
+
+/// Runs one criteria gap command.
+///
+/// A bot files a proposal. Only the owner accepts or rejects one, and the
+/// owner is the current user of the hub.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when the hub has no owner or the proposal
+/// does not exist, [`AerieError::Invalid`] for a refused proposal or decision,
+/// and [`AerieError::Storage`] when the store fails.
+async fn run_criteria_gap(pool: &sqlx::SqlitePool, action: CriteriaGapAction) -> Result<()> {
+    match action {
+        CriteriaGapAction::Propose {
+            project,
+            id,
+            text,
+            positive_case,
+            negative_case,
+            reason,
+            reporter,
+        } => {
+            let proposal = aerie_store::criteria_gap::propose(
+                pool,
+                &project,
+                &id,
+                &text,
+                &positive_case,
+                &negative_case,
+                &reason,
+                &reporter,
+            )
+            .await?;
+            println!("{}", proposal.id);
+            tracing::info!(
+                project = %proposal.project,
+                proposal = %proposal.id,
+                proposed_id = %proposal.proposed_id,
+                "criteria gap proposed"
+            );
+            Ok(())
+        }
+        CriteriaGapAction::List { project } => {
+            let proposals = aerie_store::criteria_gap::open_proposals(pool, &project).await?;
+            for proposal in proposals {
+                println!(
+                    "{}\t{}\t{}\t{}\t{}",
+                    proposal.id,
+                    proposal.proposed_id,
+                    proposal.state.as_str(),
+                    proposal.reporter,
+                    proposal.text
+                );
+            }
+            Ok(())
+        }
+        CriteriaGapAction::Accept { id } => {
+            let owner = current_owner(pool).await?;
+            let proposal =
+                aerie_store::criteria_gap::accept(pool, &id, &owner.user_id.to_string()).await?;
+            println!("{}", proposal.proposed_id);
+            eprintln!(
+                "criteria_stale: criterion {} is now in project {} and the signed criteria set \
+                 is stale; the owner must sign the set again",
+                proposal.proposed_id, proposal.project
+            );
+            tracing::info!(
+                project = %proposal.project,
+                proposal = %proposal.id,
+                criterion = %proposal.proposed_id,
+                "criteria gap accepted"
+            );
+            Ok(())
+        }
+        CriteriaGapAction::Reject { id } => {
+            let owner = current_owner(pool).await?;
+            let proposal =
+                aerie_store::criteria_gap::reject(pool, &id, &owner.user_id.to_string()).await?;
+            println!("{}\t{}", proposal.id, proposal.state.as_str());
+            tracing::info!(
+                project = %proposal.project,
+                proposal = %proposal.id,
+                "criteria gap rejected"
+            );
             Ok(())
         }
     }
@@ -4287,6 +4446,130 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn the_criteria_gap_commands_parse() {
+        let propose = Cli::try_parse_from([
+            "aerie-hub",
+            "criteria",
+            "gap",
+            "propose",
+            "--project",
+            "lobby",
+            "--id",
+            "AC-LOBBY-007",
+            "--text",
+            "The lobby door opens after a valid badge.",
+            "--positive-case",
+            "A valid badge opens the door.",
+            "--negative-case",
+            "No badge keeps the door closed.",
+            "--reason",
+            "No criterion covers the badge rule.",
+            "--reporter",
+            "bot-1",
+        ])
+        .unwrap();
+        match propose.command {
+            Command::Criteria {
+                action:
+                    CriteriaAction::Gap {
+                        action:
+                            CriteriaGapAction::Propose {
+                                project,
+                                id,
+                                reason,
+                                reporter,
+                                ..
+                            },
+                    },
+            } => {
+                assert_eq!(project, "lobby");
+                assert_eq!(id, "AC-LOBBY-007");
+                assert!(!reason.is_empty());
+                assert_eq!(reporter, "bot-1");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        for (arguments, is_accept) in [
+            (vec!["criteria", "gap", "accept", "--id", "p-1"], true),
+            (vec!["criteria", "gap", "reject", "--id", "p-1"], false),
+        ] {
+            let cli =
+                Cli::try_parse_from(std::iter::once("aerie-hub").chain(arguments.iter().copied()))
+                    .unwrap();
+            match cli.command {
+                Command::Criteria {
+                    action: CriteriaAction::Gap { action },
+                } => match action {
+                    CriteriaGapAction::Accept { id } => {
+                        assert!(is_accept);
+                        assert_eq!(id, "p-1");
+                    }
+                    CriteriaGapAction::Reject { id } => {
+                        assert!(!is_accept);
+                        assert_eq!(id, "p-1");
+                    }
+                    other => panic!("unexpected action: {other:?}"),
+                },
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+
+        let list =
+            Cli::try_parse_from(["aerie-hub", "criteria", "gap", "list", "--project", "lobby"])
+                .unwrap();
+        match list.command {
+            Command::Criteria {
+                action:
+                    CriteriaAction::Gap {
+                        action: CriteriaGapAction::List { project },
+                    },
+            } => assert_eq!(project, "lobby"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_criteria_gap_round_trips_through_the_cli() {
+        let store = Store::open_memory().await.unwrap();
+        bootstrap_owner(store.pool(), "owner", "a long password 1", "Default")
+            .await
+            .unwrap();
+        let proposal = aerie_store::criteria_gap::propose(
+            store.pool(),
+            "lobby",
+            "AC-LOBBY-007",
+            "The lobby door opens after a valid badge.",
+            "A valid badge opens the door.",
+            "No badge keeps the door closed.",
+            "No criterion covers the badge rule.",
+            "bot-1",
+        )
+        .await
+        .unwrap();
+
+        run_criteria_gap(
+            store.pool(),
+            CriteriaGapAction::Accept {
+                id: proposal.id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let stored = aerie_store::criteria_gap::get(store.pool(), &proposal.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.state, aerie_store::criteria_gap::State::Accepted);
+        let criteria = aerie_store::criteria::list_criteria(store.pool(), "lobby")
+            .await
+            .unwrap();
+        assert_eq!(criteria.len(), 1);
+        assert_eq!(criteria[0].id, "AC-LOBBY-007");
     }
 
     #[test]

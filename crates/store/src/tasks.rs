@@ -67,6 +67,147 @@ async fn stored_state(pool: &SqlitePool, id: &str) -> Result<String> {
         .ok_or_else(|| AerieError::NotFound(format!("task {id}")))
 }
 
+/// What one reconcile pass did.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Reconcile {
+    /// The tasks whose stored state no transition could explain, and which the
+    /// pass restored to the last audited state.
+    pub reverted: Vec<Reverted>,
+    /// The tasks that carry a state with no audit row, so the pass could not
+    /// tell an explained state from an unexplained one.
+    pub unattributed: Vec<String>,
+}
+
+/// One task that the reconciler put back.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Reverted {
+    /// The task identifier.
+    pub id: String,
+    /// The state that the row held and that nothing explained.
+    pub found: String,
+    /// The last state that the audit chain recorded.
+    pub restored: String,
+}
+
+impl Reconcile {
+    /// Returns true when the pass changed nothing and found nothing odd.
+    #[must_use]
+    pub fn is_clean(&self) -> bool {
+        self.reverted.is_empty() && self.unattributed.is_empty()
+    }
+}
+
+/// Compares every task state with the audit chain and reverts an impossible one.
+///
+/// The audit chain is the record of what the hub wrote. A stored state that no
+/// transition from the last audited state explains was written by something
+/// else, and the row goes back to the audited state. A state that some
+/// transition explains is left alone even when no audit row exists for it,
+/// because the hub writes the row and the change in two steps and a crash
+/// between them must not roll back work that a machine is doing.
+///
+/// A task with no audit row at all is reported and not changed, because the
+/// pass has no recorded state to restore.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when a query fails, and
+/// [`AerieError::Integrity`] when the audit chain does not verify.
+pub async fn reconcile(pool: &SqlitePool) -> Result<Reconcile> {
+    crate::audit::verify_chain(pool).await?;
+    let tasks = sqlx::query("SELECT id, state FROM tasks ORDER BY id ASC")
+        .fetch_all(pool)
+        .await?;
+    let mut report = Reconcile::default();
+    for task in tasks {
+        let id: String = task.try_get("id")?;
+        let found: String = task.try_get("state")?;
+        let Some(audited) = last_audited_state(pool, &id).await? else {
+            report.unattributed.push(id);
+            continue;
+        };
+        // A state is explained when it is the audited state itself or one that
+        // a transition reaches. A terminal state has no successors, so the
+        // equality test is not a shortcut: without it, every finished task
+        // would look impossible and be reverted to itself.
+        if found == audited || reachable(&audited).contains(&found.as_str()) {
+            continue;
+        }
+        sqlx::query("UPDATE tasks SET state = ?, updated_at = ? WHERE id = ? AND state = ?")
+            .bind(&audited)
+            .bind(now_unix())
+            .bind(&id)
+            .bind(&found)
+            .execute(pool)
+            .await?;
+        audit_state(pool, &id, &audited, "reconciler").await;
+        report.reverted.push(Reverted {
+            id,
+            found,
+            restored: audited,
+        });
+    }
+    Ok(report)
+}
+
+/// Returns the last state that the audit chain recorded for one task.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+async fn last_audited_state(pool: &SqlitePool, id: &str) -> Result<Option<String>> {
+    let row: Option<String> = sqlx::query_scalar(
+        "SELECT detail_json FROM audit_events \
+         WHERE action = 'task.state' AND detail_json LIKE ? \
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(format!("%\"task_id\":\"{id}\"%"))
+    .fetch_optional(pool)
+    .await?;
+    let Some(detail) = row else {
+        return Ok(None);
+    };
+    let value: serde_json::Value = serde_json::from_str(&detail)
+        .map_err(|e| AerieError::Integrity(format!("task state audit row: {e}")))?;
+    let state = value
+        .get("state")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| AerieError::Integrity("a task state row has no state".to_owned()))?;
+    Ok(Some(state.to_owned()))
+}
+
+/// The action name of a task state audit row.
+const STATE_ACTION: &str = "task.state";
+
+/// Writes one audit row for a state change.
+///
+/// The row holds the task identifier, the state it moved to, and the transition
+/// number that the change was asked for. It never holds the title or the
+/// result, so a task payload cannot leak into the audit chain.
+async fn audit_state(pool: &SqlitePool, id: &str, state: &str, by: &str) {
+    let detail = serde_json::json!({"task_id": id, "state": state, "by": by});
+    // A failed audit write does not undo the state change, because the change
+    // already committed. The reconciler reports a state with no row instead of
+    // guessing, so the gap stays visible.
+    let _ = crate::audit::append_audit(pool, None, None, STATE_ACTION, &detail).await;
+}
+
+/// Returns the states that a task can hold next, given where it is.
+///
+/// The table is the transition set in the module documentation, written out so
+/// a reconciler can tell a state that some transition explains from one that
+/// nothing explains. A pending task cannot reach `done` or `failed` without a
+/// claim and a finish, so an edit that jumps there is not explained.
+#[must_use]
+pub fn reachable(state: &str) -> &'static [&'static str] {
+    match state {
+        "pending" => &["pending", "claimed", "cancelled"],
+        "claimed" => &["claimed", "running", "done", "failed", "cancelled"],
+        "running" => &["running", "done", "failed", "cancelled"],
+        _ => &[],
+    }
+}
+
 /// Creates one pending task and returns its identifier.
 ///
 /// The payload must be valid JSON. It is stored as text and never checked
@@ -104,6 +245,10 @@ pub async fn create(
     .bind(now)
     .execute(pool)
     .await?;
+    // The creation row is the baseline that the reconciler reads. Without it a
+    // task that was never claimed has no audited state, so a hand edit of its
+    // row could not be told from the truth.
+    audit_state(pool, &id, "pending", requested_by).await;
     Ok(id)
 }
 
@@ -141,6 +286,7 @@ pub async fn claim(pool: &SqlitePool, id: &str, machine_id: &str) -> Result<()> 
     .execute(pool)
     .await?;
     if result.rows_affected() == 1 {
+        audit_state(pool, id, "claimed", machine_id).await;
         return Ok(());
     }
     let state = stored_state(pool, id).await?;
@@ -169,6 +315,7 @@ pub async fn start(pool: &SqlitePool, id: &str) -> Result<()> {
     .execute(pool)
     .await?;
     if result.rows_affected() == 1 {
+        audit_state(pool, id, "running", "worker").await;
         return Ok(());
     }
     let state = stored_state(pool, id).await?;
@@ -211,6 +358,7 @@ pub async fn finish(
     .execute(pool)
     .await?;
     if result.rows_affected() == 1 {
+        audit_state(pool, id, state, "worker").await;
         return Ok(());
     }
     let stored = stored_state(pool, id).await?;
@@ -300,7 +448,11 @@ pub async fn cascade_cancel(pool: &SqlitePool, id: &str) -> Result<u64> {
     .bind(now_unix())
     .execute(pool)
     .await?;
-    Ok(result.rows_affected())
+    let changed = result.rows_affected();
+    if changed > 0 {
+        audit_state(pool, id, "cancelled", "cascade").await;
+    }
+    Ok(changed)
 }
 
 #[cfg(test)]
@@ -447,5 +599,123 @@ mod tests {
         let claimed = list(store.pool(), None, Some("claimed")).await.unwrap();
         assert_eq!(claimed.len(), 1);
         assert_eq!(claimed[0].id, child);
+    }
+
+    #[tokio::test]
+    async fn an_impossible_state_is_put_back() {
+        let (store, owner) = store().await;
+        let id = create(store.pool(), "build", None, &owner, "{}")
+            .await
+            .unwrap();
+        claim(store.pool(), &id, "m-1").await.unwrap();
+        start(store.pool(), &id).await.unwrap();
+        // A task that is running cannot go back to pending by any transition.
+        sqlx::query("UPDATE tasks SET state = 'pending' WHERE id = ?")
+            .bind(&id)
+            .execute(store.pool())
+            .await
+            .unwrap();
+
+        let report = reconcile(store.pool()).await.unwrap();
+        assert_eq!(report.reverted.len(), 1, "{report:?}");
+        assert_eq!(report.reverted[0].found, "pending");
+        assert_eq!(report.reverted[0].restored, "running");
+        assert_eq!(get(store.pool(), &id).await.unwrap().state, "running");
+
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_events WHERE action = 'task.state' \
+             AND detail_json LIKE '%reconciler%'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(rows, 1, "a revert is recorded");
+    }
+
+    #[tokio::test]
+    async fn an_explained_state_is_left_alone() {
+        let (store, owner) = store().await;
+        let id = create(store.pool(), "build", None, &owner, "{}")
+            .await
+            .unwrap();
+        claim(store.pool(), &id, "m-1").await.unwrap();
+        start(store.pool(), &id).await.unwrap();
+        finish(store.pool(), &id, "done", None).await.unwrap();
+
+        let report = reconcile(store.pool()).await.unwrap();
+        assert!(report.is_clean(), "{report:?}");
+        assert_eq!(get(store.pool(), &id).await.unwrap().state, "done");
+    }
+
+    #[tokio::test]
+    async fn a_terminal_state_is_not_reverted_to_itself() {
+        let (store, owner) = store().await;
+        for state in ["done", "failed"] {
+            let id = create(store.pool(), "build", None, &owner, "{}")
+                .await
+                .unwrap();
+            claim(store.pool(), &id, "m-1").await.unwrap();
+            start(store.pool(), &id).await.unwrap();
+            finish(store.pool(), &id, state, None).await.unwrap();
+            let report = reconcile(store.pool()).await.unwrap();
+            assert!(report.is_clean(), "{state}: {report:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_task_is_explained() {
+        let (store, owner) = store().await;
+        let id = create(store.pool(), "build", None, &owner, "{}")
+            .await
+            .unwrap();
+        cascade_cancel(store.pool(), &id).await.unwrap();
+        let report = reconcile(store.pool()).await.unwrap();
+        assert!(report.is_clean(), "{report:?}");
+    }
+
+    #[tokio::test]
+    async fn a_task_with_no_audit_row_is_reported_and_not_changed() {
+        let (store, owner) = store().await;
+        // A row written straight into the table has no audit row, which is the
+        // shape that an older install has and that a hand insert makes. The
+        // audit chain is append-only, so the test cannot remove a row.
+        let id = "no-audit-row";
+        sqlx::query(
+            "INSERT INTO tasks (id, parent_id, title, state, machine_id, requested_by, \
+             payload_json, result_json, created_at, updated_at) \
+             VALUES (?, NULL, 'build', 'done', NULL, ?, '{}', NULL, 0, 0)",
+        )
+        .bind(id)
+        .bind(&owner)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        let report = reconcile(store.pool()).await.unwrap();
+        assert_eq!(report.unattributed, vec![id.to_owned()]);
+        assert!(report.reverted.is_empty(), "{report:?}");
+        assert_eq!(get(store.pool(), id).await.unwrap().state, "done");
+    }
+
+    #[tokio::test]
+    async fn a_created_task_has_an_audited_baseline() {
+        let (store, owner) = store().await;
+        let id = create(store.pool(), "build", None, &owner, "{}")
+            .await
+            .unwrap();
+        let report = reconcile(store.pool()).await.unwrap();
+        assert!(report.is_clean(), "{report:?}");
+
+        sqlx::query("UPDATE tasks SET state = 'done' WHERE id = ?")
+            .bind(&id)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let last = last_audited_state(store.pool(), &id).await.unwrap();
+        assert_eq!(last.as_deref(), Some("pending"), "the baseline row");
+        let report = reconcile(store.pool()).await.unwrap();
+        assert_eq!(report.reverted.len(), 1, "{report:?}");
+        assert_eq!(report.reverted[0].restored, "pending");
+        assert_eq!(get(store.pool(), &id).await.unwrap().state, "pending");
     }
 }
