@@ -22,6 +22,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The identity check reads the history, so a shallow clone would only
+          # prove the last commit.
+          fetch-depth: 0
+      - name: Identity
+        run: |
+          # The checkout has no git user, so set the expected one before the
+          # check reads the repository config.
+          git config user.name "Ryan Marrs"
+          git config user.email "rmarrs@gmail.com"
+          ./scripts/check-identity.sh
       - name: Install the toolchain
         run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
       - uses: Swatinem/rust-cache@v2

@@ -17,6 +17,7 @@ Aerie is a single-owner project. Contributions are welcome when they match the d
 - A security control needs a test. A control without a test is not done.
 - Do not add a secret, a real token, a private hostname, or a personal email address to the repository or to a test fixture.
 - Write prose in Simplified Technical English: short sentences, active voice, one idea per sentence.
+- Commit as the project owner: `Ryan Marrs <rmarrs@gmail.com>`. Every author and committer in the history must be that identity, and `scripts/check-identity.sh` fails on anything else. A work identity does not belong in this repository, and an allow list is the only check that catches a name nobody thought to deny.
 - A defect the build finds gets a numbered row in plan section 7.49.2, and the commit that fixes it names the row. Use two lines in the commit body:
 
   ```

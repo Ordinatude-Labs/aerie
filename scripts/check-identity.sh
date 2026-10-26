@@ -1,0 +1,46 @@
+#!/bin/sh
+# Check that every commit carries the project identity.
+#
+# The rule is an allow list, not a deny list: this repository belongs to one
+# person, and every author and committer must be that person. A deny list only
+# catches a name that somebody remembered to add.
+#
+# Set AERIE_IDENTITY_EMAIL to change the expected address.
+set -eu
+
+expected_email="${AERIE_IDENTITY_EMAIL:-rmarrs@gmail.com}"
+expected_name="${AERIE_IDENTITY_NAME:-Ryan Marrs}"
+
+cd "$(dirname "$0")/.."
+
+if ! command -v git >/dev/null 2>&1; then
+  echo "check-identity: git is not installed"
+  exit 1
+fi
+
+config_email="$(git config --local --get user.email || true)"
+config_name="$(git config --local --get user.name || true)"
+if [ "$config_email" != "$expected_email" ] || [ "$config_name" != "$expected_name" ]; then
+  echo "check-identity: the repository identity is not the project identity"
+  echo "  expected: $expected_name <$expected_email>"
+  echo "  found:    ${config_name:-<unset>} <${config_email:-<unset>}>"
+  echo "  fix: git config user.name '$expected_name'; git config user.email '$expected_email'"
+  exit 1
+fi
+
+if [ "$(git rev-parse --is-shallow-repository 2>/dev/null || echo false)" = "true" ]; then
+  echo "check-identity: shallow clone, only the available history is checked"
+fi
+
+bad="$(
+  git log --branches --remotes --format='%ae%n%ce' \
+    | grep -v -x -F "$expected_email" \
+    | sort -u || true
+)"
+if [ -n "$bad" ]; then
+  echo "check-identity: a commit carries an email that is not the project identity"
+  echo "$bad" | sed 's/^/  /'
+  exit 1
+fi
+
+echo "check-identity: every commit is $expected_name <$expected_email>"
