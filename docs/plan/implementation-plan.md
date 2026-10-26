@@ -3876,6 +3876,7 @@ when a build, a test, or a review teaches something the plan did not say.
 | A quarantine refuses one instance, not the pool | `broker::tests::a_quarantined_instance_refuses_immediately` |
 | A lost chunk fails the job and keeps the session | `transport::integration::a_lost_chunk_fails_the_job_without_dropping_the_session` |
 | A chunk that skips a number is refused on arrival | `jobs::tests::a_gap_is_refused_on_arrival_and_reported` |
+| The command line asks the listener and never touches the store | Manual run: `aerie-hub run` with the socket at `0600`, job output returned, cancel delivered |
 
 #### 7.49.2 Corrections to this plan
 
@@ -3902,6 +3903,8 @@ when a build, a test, or a review teaches something the plan did not say.
 | A dispatch that finds the job already running is not an error. | The first version ended the session on `NotFound` from `mark_running`, so any second writer dropped the connection. A session must survive a store race. | 7.1 |
 | The job queue is the database, not a second channel. | One owner, one store, one write path. The command and the listener share the file. A job also survives a hub restart, which the manual run proved when a queued job completed after the hub was restarted. | 7.3, 7.49.7 |
 | A cancel is a row and reaches the job through the session. | The command and the listener are separate processes, so a cancel cannot be a call. The listener sends one `job.cancel` per request and clears the flag, so a repeated cancel does not repeat the message. | 7.2, 7.49.8 |
+| The command line talks to the listener over a Unix socket, not the database. | The first version wrote a job row straight into the shared store. That works on one host and fails the moment the command line is not on the hub, and it needs the store, which is the hub's private state. A socket in the data directory, mode `0600`, lets the operating system decide who may use it. | 7.3, 7.49.12 |
+| A refusal carries its code across the channel, and the message without the prefix. | The first version rebuilt `policy_denied` from `error.to_string()`, which already starts with the prefix, so a caller saw the phrase twice. `AerieError::message` exists for this. | 7.3 |
 | A job runs inside a network namespace, and the probe re-execs the agent binary. | `unshare --net -- true` proves that `unshare` runs, not that the child has no route. A probe that connects proves the opposite of what the file says. The child has to try a real connection. | 7.16, 7.49.9 |
 | A machine that cannot isolate refuses every job. | A fallback to "run without isolation and log it" turns the control into a warning. An operator who wants that sets `egress: off` and owns the decision. | 7.16, 7.49.9 |
 | A timeout and a cancel are different statuses. | The first version recorded both as `cancelled`, which hid a hung job behind a user action. A timeout is `failed`; a cancel is `cancelled`. The hub sees a signal and records `cancelled`, because it cannot tell the two apart and the agent's row is authoritative. | 7.2, 7.49.8 |
@@ -4106,6 +4109,28 @@ Gap handling has three layers:
    `failed`, because the record must not claim a complete run.
 
 Migration 0007 adds `jobs.output_gap`.
+
+#### 7.49.12 The admin channel
+
+`aerie-hub run` and `aerie-hub cancel` no longer open the database. They send one
+JSON request to a Unix socket in the data directory, mode `0600`, and read one
+JSON response.
+
+- The socket is the listener's, so the store stays private to the process that
+  owns it.
+- One request and one response per connection. The only thing a caller receives
+  is a job identifier or a status: no secret, no path from the host.
+- `run` polls `job_status` over the channel every 100 ms, prints the tail, and
+  exits with the job status. `cancel` sends one request.
+- A refusal crosses as a code and a message. The caller rebuilds the same error,
+  so the exit code and the log line are the same whichever side refuses.
+
+Verified by hand against a live listener and agent: `uname -a` returned its
+output, a destructive vector was refused at queue time with one prefix, and a
+`tail -f` job was cancelled through the channel and landed as `cancelled`.
+
+Still local. A command line on another host needs the authenticated API, which is
+the OpenAI-compatible surface in Phase 5 plus its admin routes.
 
 ## 8. Data model
 

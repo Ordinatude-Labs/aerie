@@ -278,30 +278,37 @@ impl Cli {
                     user_id = %owner.user_id,
                     workspace_id = %owner.workspace_id,
                     schema_version,
+                    admin_channel = crate::admin::is_listening(&data_dir),
                     "store is ready"
                 );
                 Ok(())
             }
             Command::Key { action } => run_key(&data_dir, action, &store).await,
             Command::Cancel { job } => {
-                aerie_store::jobs::request_cancel(store.pool(), &job).await?;
-                append_audit(
-                    store.pool(),
-                    None,
-                    None,
-                    "job.cancel_requested",
-                    &json!({"job_id": job}),
+                match crate::admin::call(
+                    &data_dir,
+                    &crate::admin::Request::Cancel { job: job.clone() },
                 )
-                .await?;
-                tracing::info!(job_id = %job, "cancel requested");
-                Ok(())
+                .await?
+                {
+                    crate::admin::Response::Accepted { .. } => {
+                        tracing::info!(job_id = %job, "cancel requested");
+                        Ok(())
+                    }
+                    crate::admin::Response::Rejected { code, message } => {
+                        Err(rejection(&code, &message))
+                    }
+                    other => Err(AerieError::Protocol(format!(
+                        "the listener sent an unexpected answer: {other:?}"
+                    ))),
+                }
             }
             Command::Run {
                 machine,
                 cwd,
                 timeout,
                 argv,
-            } => run_job_on_machine(&store, &machine, cwd, timeout, &argv).await,
+            } => run_job(&data_dir, &machine, cwd, timeout, &argv).await,
             Command::Machine { action } => run_machine(store.pool(), action).await,
             Command::Serve {
                 bind,
@@ -331,81 +338,73 @@ impl Cli {
     }
 }
 
-/// Queues a job and waits for the agent to finish it.
+/// Queues a job over the admin channel and waits for it.
 ///
-/// The hub and this command share one store, so the queue is the database. A
-/// running `serve` picks the job up on its next tick. This is the Phase 1 shape:
-/// one owner, one database, no extra control channel to secure.
-async fn run_job_on_machine(
-    store: &Store,
+/// The command never touches the database: it asks the listener, which owns it.
+/// That is what lets a command line live somewhere other than the hub once the
+/// remote API exists.
+async fn run_job(
+    data_dir: &std::path::Path,
     machine: &str,
     cwd: Option<String>,
     timeout_secs: u64,
     argv: &[String],
 ) -> Result<()> {
-    let machine_id = aerie_core::MachineId::parse(machine)?;
-    let rows = store.pool();
-    let known = aerie_store::jobs::list_machines(rows).await?;
-    if !known.iter().any(|row| row.id == machine_id.to_string()) {
-        return Err(AerieError::NotFound(format!("machine {machine}")));
-    }
-    let bundle = PolicyBundle::from_json(DEFAULT_POLICY_BUNDLE)?;
-    let capabilities = aerie_policy::CapabilitySet::baseline();
-    let engine = aerie_policy::PolicyEngine::new(&bundle, &capabilities);
-    let classified = engine.classify(argv)?;
-    if let aerie_policy::Classified::HardDeny(reason) = classified {
-        return Err(AerieError::PolicyDenied(reason));
-    }
-    let risk = classified.risk();
-    if risk.always_needs_approval() {
-        // The agent refuses this as well. Refusing here means the job never
-        // reaches the queue, so a refusal is not recorded as a failed run.
-        return Err(AerieError::PolicyDenied(format!(
-            "{} needs a per-action approval, and this build has no approval flow",
-            risk.label()
-        )));
-    }
-    let job_id = aerie_core::JobId::new().to_string();
-    let cwd = cwd.unwrap_or_else(|| ".".to_owned());
-    aerie_store::jobs::create_job(
-        rows,
-        &aerie_store::jobs::NewJob {
-            machine_id: &machine_id.to_string(),
-            conversation_id: None,
-            argv,
-            cwd: &cwd,
-            env_json: "{}",
-            risk_class: risk.as_str(),
-            network_policy: "none",
-            requested_by: None,
+    let job_id = match crate::admin::call(
+        data_dir,
+        &crate::admin::Request::Run {
+            machine: machine.to_owned(),
+            argv: argv.to_vec(),
+            cwd: cwd.unwrap_or_else(|| ".".to_owned()),
+            timeout_secs,
         },
-        &job_id,
     )
-    .await?;
-    tracing::info!(job_id = %job_id, machine_id = %machine_id, "job queued");
+    .await?
+    {
+        crate::admin::Response::Accepted { job_id } => job_id,
+        crate::admin::Response::Rejected { code, message } => {
+            return Err(rejection(&code, &message));
+        }
+        other => {
+            return Err(AerieError::Protocol(format!(
+                "the listener sent an unexpected answer: {other:?}"
+            )));
+        }
+    };
+    tracing::info!(job_id = %job_id, machine_id = %machine, "job queued");
 
     let deadline = std::time::Duration::from_secs(timeout_secs.saturating_add(30));
     let started = std::time::Instant::now();
     loop {
-        let (status, exit_code) = aerie_store::jobs::job_status(rows, &job_id).await?;
+        let answer = crate::admin::call(
+            data_dir,
+            &crate::admin::Request::JobStatus {
+                job: job_id.clone(),
+            },
+        )
+        .await?;
+        let crate::admin::Response::Status {
+            status,
+            exit_code,
+            stdout,
+            stderr,
+            output_gap,
+        } = answer
+        else {
+            return Err(AerieError::Protocol(
+                "the listener sent an unexpected answer".to_owned(),
+            ));
+        };
         if aerie_store::jobs::is_terminal(&status) {
-            let tail = aerie_store::jobs::read_tail(
-                rows,
-                &job_id,
-                aerie_store::jobs::Stream::Stdout,
-                64 * 1024,
-            )
-            .await?;
-            print!("{tail}");
-            let errors = aerie_store::jobs::read_tail(
-                rows,
-                &job_id,
-                aerie_store::jobs::Stream::Stderr,
-                64 * 1024,
-            )
-            .await?;
-            eprint!("{errors}");
-            tracing::info!(job_id = %job_id, status = %status, exit_code = ?exit_code, "job finished");
+            print!("{stdout}");
+            eprint!("{stderr}");
+            tracing::info!(
+                job_id = %job_id,
+                status = %status,
+                exit_code = ?exit_code,
+                output_gap,
+                "job finished"
+            );
             return match status.as_str() {
                 "exited" => Ok(()),
                 "cancelled" => Err(AerieError::Cancelled(format!("job {job_id}"))),
@@ -420,6 +419,20 @@ async fn run_job_on_machine(
             )));
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// Rebuilds an error from a refusal, so a caller sees the same code.
+fn rejection(code: &str, message: &str) -> AerieError {
+    match code {
+        "not_found" => AerieError::NotFound(message.to_owned()),
+        "policy_denied" => AerieError::PolicyDenied(message.to_owned()),
+        "invalid" => AerieError::Invalid(message.to_owned()),
+        "busy" => AerieError::Busy(message.to_owned()),
+        "cancelled" => AerieError::Cancelled(message.to_owned()),
+        "config" => AerieError::Config(message.to_owned()),
+        "storage" => AerieError::Storage(message.to_owned()),
+        _ => AerieError::Internal(message.to_owned()),
     }
 }
 
@@ -443,7 +456,19 @@ async fn serve(
         spill_root: data_dir.join("job-output"),
     });
     tracing::info!(address = %local, allow_remote, "agent listener started");
-    crate::transport::serve(listener, context).await
+    let admin = {
+        let context = std::sync::Arc::clone(&context);
+        let data_dir = data_dir.to_path_buf();
+        tokio::spawn(async move {
+            if let Err(error) = crate::admin::serve(&data_dir, context).await {
+                tracing::error!(error = %error, "the admin channel stopped");
+            }
+        })
+    };
+    let result = crate::transport::serve(listener, context).await;
+    admin.abort();
+    let _ = crate::admin::remove_socket(data_dir);
+    result
 }
 
 /// Returns the pinned approval public key, or a zero key when none is set.

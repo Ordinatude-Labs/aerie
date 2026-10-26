@@ -61,15 +61,29 @@ answer, so a caller cannot learn which case applies.
 
 Every machine change writes an audit row.
 
+## The admin channel
+
+`run` and `cancel` do not open the database. They send one JSON request to
+`admin.sock` in the data directory, mode `0600`, and read one JSON response. The
+store belongs to the listener, and a command line asks it rather than reaching
+into it.
+
+The channel carries three requests: `run`, `cancel`, and `job_status`. A refusal
+carries a code and a message, so the caller rebuilds the same error.
+
+`store status` reports whether the channel is listening.
+
+This is a local channel. A command line on another host needs the authenticated
+API, which is Phase 5.
+
 ## The job queue
 
 `aerie-hub run` writes a `queued` row and polls it. The listener asks the store
 for the oldest queued job for each connected machine on a 200 ms tick, sends
 `job.start`, and stores the output and the exit that come back.
 
-The queue is the database, so the command and the listener must share one store.
-That holds for a single-owner install on one host. A remote command line needs
-an authenticated control channel, which is a later phase.
+The queue is the database and it belongs to the listener. The command line asks
+over the admin channel; it never opens the store.
 
 An approval class is refused before the job is queued. The agent refuses it too,
 as a second check.
@@ -96,7 +110,7 @@ The provider client that calls it lands in Phase 3.
 
 ## Open items
 
-- A remote control channel, so a command line does not need the store.
+- A remote control channel, for a command line that is not on the hub.
 - A Ctrl-C in `run` does not request a cancel yet.
 - The orchestrator loop.
 - The OpenAI-compatible API.

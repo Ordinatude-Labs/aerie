@@ -127,6 +127,7 @@ proved is plan
 | nftables rules inside the namespace and an allowlist | pending | Phase 2 |
 | Serialized provider request broker with a token bucket | done | `crates/hub/src/broker.rs`, 7 tests. The Phase 3 client is the caller. |
 | Output gap detection | done | migration 0007, `jobs::missing_seqs`, `transport::integration::a_lost_chunk_fails_the_job_without_dropping_the_session` |
+| An admin channel, so the command line does not open the store | done | `crates/hub/src/admin.rs`, `admin.sock` at `0600` |
 | Kill switch, remote cancellation, fleet emergency stop | pending | |
 | Backup job scaffolding | pending | |
 | CLI test client | pending | |
@@ -147,6 +148,6 @@ The Phase 1 acceptance criterion passes on loopback: `aerie-hub serve`,
 `aerie-hub run --machine <id> -- uname -a`. A destructive vector is refused at
 the hub before it is queued, and the agent would refuse it again.
 
-Phase 1 now has its gate items met on Linux. What is left before Phase 2 is
-integration work rather than a gate: a CLI client that does not need the store,
-two fake agents in one test, and the orphan-detection pass.
+Phase 1 now has its gate items met on Linux and its audit items in. What is left
+before Phase 2 is one integration test with two fake agents, and the
+orphan-detection pass.

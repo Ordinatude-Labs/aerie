@@ -75,6 +75,28 @@ impl AerieError {
     }
 }
 
+impl AerieError {
+    /// Returns the message without the type prefix.
+    ///
+    /// A refusal crosses a channel that carries its own code, so the message must
+    /// not repeat the prefix when the caller rebuilds the error on the other side.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Config(text)
+            | Self::Storage(text)
+            | Self::Crypto(text)
+            | Self::PolicyDenied(text)
+            | Self::Protocol(text)
+            | Self::NotFound(text)
+            | Self::Invalid(text)
+            | Self::Cancelled(text)
+            | Self::Busy(text)
+            | Self::Internal(text) => text,
+        }
+    }
+}
+
 #[cfg(feature = "sqlx")]
 impl From<sqlx::Error> for AerieError {
     fn from(value: sqlx::Error) -> Self {

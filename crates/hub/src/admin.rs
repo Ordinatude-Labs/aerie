@@ -1,0 +1,404 @@
+//! The local admin channel.
+//!
+//! The command line and the listener are separate processes. The first version
+//! of `run` wrote a job row straight into the shared database, which works when
+//! both processes are on one host and is wrong the moment a command line is not:
+//! it needs the store, and the store is the hub's private state.
+//!
+//! The admin channel is a Unix socket in the data directory, mode `0600`, so the
+//! operating system decides who may use it. It carries one JSON request and one
+//! JSON response per connection. It never carries a secret: a job identifier is
+//! all a caller gets back.
+//!
+//! This is a local channel, not a remote one. A remote command line needs the
+//! authenticated API, which is a later phase.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use aerie_core::{AerieError, MachineId, Result};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+use crate::transport::HubContext;
+
+/// The socket file in the data directory.
+pub const SOCKET_FILE: &str = "admin.sock";
+
+/// The largest request that the channel accepts.
+const MAX_REQUEST: usize = 64 * 1024;
+
+/// One request from the command line.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(tag = "request", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Request {
+    /// Queue a job on a machine.
+    Run {
+        /// The machine identifier.
+        machine: String,
+        /// The argument vector.
+        argv: Vec<String>,
+        /// The working directory on the machine.
+        cwd: String,
+        /// The wall-clock limit in seconds.
+        timeout_secs: u64,
+    },
+    /// Ask a job to stop.
+    Cancel {
+        /// The job identifier.
+        job: String,
+    },
+    /// Ask for the state of a job.
+    JobStatus {
+        /// The job identifier.
+        job: String,
+    },
+}
+
+/// One response to the command line.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(tag = "response", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Response {
+    /// The job is queued.
+    Accepted {
+        /// The job identifier.
+        job_id: String,
+    },
+    /// The state of a job.
+    Status {
+        /// The status name.
+        status: String,
+        /// The exit code, when the process exited on its own.
+        exit_code: Option<i32>,
+        /// Standard output, tail only.
+        stdout: String,
+        /// Standard error, tail only.
+        stderr: String,
+        /// True when the output is known to be incomplete.
+        output_gap: bool,
+    },
+    /// The request was refused.
+    Rejected {
+        /// A stable code, the same one that an error carries.
+        code: String,
+        /// A short explanation.
+        message: String,
+    },
+}
+
+/// Returns the socket path for a data directory.
+#[must_use]
+pub fn socket_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(SOCKET_FILE)
+}
+
+/// Serves the admin channel until the process stops.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the socket cannot be created.
+#[cfg(unix)]
+pub async fn serve(data_dir: &Path, context: Arc<HubContext>) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = socket_path(data_dir);
+    // A socket left by a crash would block the bind, so remove it first. The
+    // data directory is private, so this cannot remove another user's socket.
+    if path.exists() {
+        std::fs::remove_file(&path)
+            .map_err(|e| AerieError::Storage(format!("remove the old socket: {e}")))?;
+    }
+    let listener = tokio::net::UnixListener::bind(&path)
+        .map_err(|e| AerieError::Storage(format!("bind the admin socket: {e}")))?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| AerieError::Storage(format!("set the socket mode: {e}")))?;
+    tracing::info!(path = %path.display(), "admin channel started");
+    loop {
+        let (stream, _) = listener
+            .accept()
+            .await
+            .map_err(|e| AerieError::Storage(format!("accept on the admin socket: {e}")))?;
+        let context = Arc::clone(&context);
+        tokio::spawn(async move {
+            if let Err(error) = handle(stream, context).await {
+                tracing::warn!(error = %error, "admin request failed");
+            }
+        });
+    }
+}
+
+/// Reports that the channel needs a Unix host.
+///
+/// # Errors
+///
+/// Always returns [`AerieError::Config`].
+#[cfg(not(unix))]
+pub async fn serve(_data_dir: &Path, _context: Arc<HubContext>) -> Result<()> {
+    Err(AerieError::Config(
+        "the admin channel needs a Unix socket, which this host does not have".to_owned(),
+    ))
+}
+
+#[cfg(unix)]
+async fn handle(stream: tokio::net::UnixStream, context: Arc<HubContext>) -> Result<()> {
+    let (read, mut write) = stream.into_split();
+    let mut reader = BufReader::new(read);
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .await
+        .map_err(|e| AerieError::Storage(format!("read the request: {e}")))?;
+    if line.len() > MAX_REQUEST {
+        return reply(&mut write, refused("invalid", "the request is too large")).await;
+    }
+    let response = match serde_json::from_str::<Request>(&line) {
+        Ok(request) => answer(&context, request).await,
+        Err(error) => refused("invalid", &format!("the request is not valid: {error}")),
+    };
+    reply(&mut write, response).await
+}
+
+#[cfg(unix)]
+async fn reply(write: &mut tokio::net::unix::OwnedWriteHalf, response: Response) -> Result<()> {
+    let mut text = serde_json::to_string(&response)
+        .map_err(|e| AerieError::Internal(format!("encode the response: {e}")))?;
+    text.push('\n');
+    write
+        .write_all(text.as_bytes())
+        .await
+        .map_err(|e| AerieError::Storage(format!("write the response: {e}")))?;
+    write
+        .shutdown()
+        .await
+        .map_err(|e| AerieError::Storage(format!("close the response: {e}")))?;
+    Ok(())
+}
+
+fn refused(code: &str, message: &str) -> Response {
+    Response::Rejected {
+        code: code.to_owned(),
+        message: message.to_owned(),
+    }
+}
+
+/// Turns an error into a refusal, so a caller sees the reason instead of a
+/// closed socket.
+fn from_error(error: &AerieError) -> Response {
+    refused(error.code(), error.message())
+}
+
+async fn answer(context: &Arc<HubContext>, request: Request) -> Response {
+    match request {
+        Request::Run {
+            machine,
+            argv,
+            cwd,
+            timeout_secs,
+        } => match queue(context, &machine, &argv, cwd, timeout_secs).await {
+            Ok(job_id) => Response::Accepted { job_id },
+            Err(error) => from_error(&error),
+        },
+        Request::Cancel { job } => {
+            match aerie_store::jobs::request_cancel(context.store.pool(), &job).await {
+                Ok(()) => Response::Accepted { job_id: job },
+                Err(error) => from_error(&error),
+            }
+        }
+        Request::JobStatus { job } => status(context, &job).await,
+    }
+}
+
+async fn status(context: &Arc<HubContext>, job: &str) -> Response {
+    let pool = context.store.pool();
+    let (status, exit_code) = match aerie_store::jobs::job_status(pool, job).await {
+        Ok(pair) => pair,
+        Err(error) => return from_error(&error),
+    };
+    let stdout =
+        aerie_store::jobs::read_tail(pool, job, aerie_store::jobs::Stream::Stdout, 64 * 1024)
+            .await
+            .unwrap_or_default();
+    let stderr =
+        aerie_store::jobs::read_tail(pool, job, aerie_store::jobs::Stream::Stderr, 64 * 1024)
+            .await
+            .unwrap_or_default();
+    let output_gap = aerie_store::jobs::output_gap(pool, job)
+        .await
+        .unwrap_or(false);
+    Response::Status {
+        status,
+        exit_code,
+        stdout,
+        stderr,
+        output_gap,
+    }
+}
+
+async fn queue(
+    context: &Arc<HubContext>,
+    machine: &str,
+    argv: &[String],
+    cwd: String,
+    timeout_secs: u64,
+) -> Result<String> {
+    if argv.is_empty() {
+        return Err(AerieError::Invalid("the command is empty".to_owned()));
+    }
+    let machine_id = MachineId::parse(machine)?;
+    let known = aerie_store::jobs::list_machines(context.store.pool()).await?;
+    if !known.iter().any(|row| row.id == machine_id.to_string()) {
+        return Err(AerieError::NotFound(format!("machine {machine}")));
+    }
+    let bundle = aerie_policy::PolicyBundle::from_json(crate::cli::DEFAULT_POLICY_BUNDLE)?;
+    let capabilities = aerie_policy::CapabilitySet::baseline();
+    let engine = aerie_policy::PolicyEngine::new(&bundle, &capabilities);
+    let classified = engine.classify(argv)?;
+    if let aerie_policy::Classified::HardDeny(reason) = classified {
+        return Err(AerieError::PolicyDenied(reason));
+    }
+    let risk = classified.risk();
+    if risk.always_needs_approval() {
+        // The agent refuses this as well. Refusing here means the job never
+        // reaches the queue, so a refusal is not recorded as a failed run.
+        return Err(AerieError::PolicyDenied(format!(
+            "{} needs a per-action approval, and this build has no approval flow",
+            risk.label()
+        )));
+    }
+    let job_id = aerie_core::JobId::new().to_string();
+    aerie_store::jobs::create_job(
+        context.store.pool(),
+        &aerie_store::jobs::NewJob {
+            machine_id: &machine_id.to_string(),
+            conversation_id: None,
+            argv,
+            cwd: &cwd,
+            env_json: "{}",
+            risk_class: risk.as_str(),
+            network_policy: "none",
+            requested_by: None,
+        },
+        &job_id,
+    )
+    .await?;
+    aerie_store::append_audit(
+        context.store.pool(),
+        None,
+        None,
+        "job.queued",
+        &serde_json::json!({
+            "job_id": job_id,
+            "machine_id": machine_id.to_string(),
+            "risk_class": risk.as_str(),
+            "timeout_secs": timeout_secs,
+        }),
+    )
+    .await?;
+    tracing::info!(job_id = %job_id, machine_id = %machine_id, "job queued from the admin channel");
+    Ok(job_id)
+}
+
+/// Sends one request and returns one response.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when no listener owns the socket, and
+/// [`AerieError::Protocol`] when the answer is not a response.
+pub async fn call(data_dir: &Path, request: &Request) -> Result<Response> {
+    #[cfg(not(unix))]
+    {
+        let _ = (data_dir, request);
+        return Err(AerieError::Config(
+            "the admin channel needs a Unix socket, which this host does not have".to_owned(),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        let path = socket_path(data_dir);
+        let stream = tokio::net::UnixStream::connect(&path).await.map_err(|_| {
+            AerieError::NotFound(format!(
+                "no listener on {}; start the listener with `aerie-hub serve`",
+                path.display()
+            ))
+        })?;
+        let (read, mut write) = stream.into_split();
+        let mut text = serde_json::to_string(request)
+            .map_err(|e| AerieError::Protocol(format!("encode the request: {e}")))?;
+        text.push('\n');
+        write
+            .write_all(text.as_bytes())
+            .await
+            .map_err(|e| AerieError::Protocol(format!("send the request: {e}")))?;
+        let mut reader = BufReader::new(read);
+        let mut line = String::new();
+        reader
+            .read_line(&mut line)
+            .await
+            .map_err(|e| AerieError::Protocol(format!("read the response: {e}")))?;
+        serde_json::from_str(&line)
+            .map_err(|e| AerieError::Protocol(format!("the response is not valid: {e}")))
+    }
+}
+
+/// Returns true when a listener owns the socket.
+#[must_use]
+pub fn is_listening(data_dir: &Path) -> bool {
+    socket_path(data_dir).exists()
+}
+
+/// Removes the socket file, for a clean shutdown.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the file exists and cannot be removed.
+pub fn remove_socket(data_dir: &Path) -> Result<()> {
+    let path = socket_path(data_dir);
+    if path.exists() {
+        std::fs::remove_file(&path)
+            .map_err(|e| AerieError::Storage(format!("remove the socket: {e}")))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request_round_trips(request: Request) {
+        let text = serde_json::to_string(&request).unwrap();
+        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), request);
+    }
+
+    #[test]
+    fn a_run_request_round_trips() {
+        request_round_trips(Request::Run {
+            machine: "m-1".to_owned(),
+            argv: vec!["uname".to_owned(), "-a".to_owned()],
+            cwd: "/tmp".to_owned(),
+            timeout_secs: 30,
+        });
+    }
+
+    #[test]
+    fn an_unknown_field_is_refused() {
+        let text = r#"{"request":"job_status","job":"j","extra":1}"#;
+        assert!(serde_json::from_str::<Request>(text).is_err());
+    }
+
+    #[test]
+    fn an_unknown_request_is_refused() {
+        assert!(serde_json::from_str::<Request>(r#"{"request":"reboot"}"#).is_err());
+    }
+
+    #[test]
+    fn a_response_round_trips() {
+        let response = Response::Status {
+            status: "exited".to_owned(),
+            exit_code: Some(0),
+            stdout: "ok\n".to_owned(),
+            stderr: String::new(),
+            output_gap: false,
+        };
+        let text = serde_json::to_string(&response).unwrap();
+        assert_eq!(serde_json::from_str::<Response>(&text).unwrap(), response);
+    }
+}
