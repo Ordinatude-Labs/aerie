@@ -23,6 +23,7 @@ mod fsops;
 #[allow(dead_code)]
 mod guard;
 mod integrity;
+mod landlock_sandbox;
 mod nft;
 mod runner;
 mod sandbox;
@@ -95,6 +96,24 @@ enum Command {
     /// connect failed, which is what isolation looks like.
     #[command(hide = true)]
     EgressProbe,
+    /// Internal: apply a Landlock ruleset and then run the job.
+    ///
+    /// The runner places this subcommand inside the namespace and `setpriv`
+    /// chain. The ruleset applies in this process, and the job replaces it, so
+    /// the restriction cannot be dropped. Exit code 126 means the ruleset was
+    /// not applied and the job did not run.
+    #[command(hide = true)]
+    SandboxExec {
+        /// A path that the job may read and execute.
+        #[arg(long, value_name = "PATH")]
+        read: Vec<std::path::PathBuf>,
+        /// A path that the job may read and write.
+        #[arg(long, value_name = "PATH")]
+        write: Vec<std::path::PathBuf>,
+        /// The command and its arguments.
+        #[arg(required = true, trailing_var_arg = true)]
+        argv: Vec<String>,
+    },
     /// Run one job locally and record it in the store.
     ///
     /// This is the manual verification path. The hub drives the same runner.
@@ -138,6 +157,18 @@ fn main() -> ExitCode {
         } => enrol(cli.config.as_deref(), &hub, token, token_stdin),
         Command::Connect => connect(cli.config.as_deref()),
         Command::EgressProbe => egress_probe(),
+        Command::SandboxExec { read, write, argv } => {
+            match landlock_sandbox::run(&read, &write, &argv) {
+                Ok(()) => Ok(()),
+                Err(landlock_sandbox::SandboxError::Ruleset(message)) => {
+                    // Keep the failure closed: the job did not run, and the runner
+                    // can tell this exit code from a job failure.
+                    eprintln!("aerie-agent sandbox-exec: {message}");
+                    return ExitCode::from(landlock_sandbox::EXIT_RULESET_FAILED);
+                }
+                Err(error) => Err(AerieError::Internal(error.to_string())),
+            }
+        }
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

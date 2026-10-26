@@ -42,6 +42,10 @@ rcgen = "0.13"
 sqlx.workspace = true
 tempfile = "3"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Landlock is a Linux security module, so the crate is a Linux-only dependency.
+landlock = "0.4"
+
 [target.'cfg(unix)'.dependencies]
 # The terminal opens a pty pair and sets its window size. Both need the `pty`
 # and `termios` features of the crate that the runner already uses for signals.

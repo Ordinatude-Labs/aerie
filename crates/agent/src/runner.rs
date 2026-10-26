@@ -167,9 +167,9 @@ fn push_limit(script: &mut String, flag: &str, value: u64) {
 /// as positional parameters, so no caller data is interpolated into shell text.
 /// Each limit line stops the job when the host cannot set the limit.
 ///
-/// The limit script is the safe part of the rule set. Landlock and seccomp are
-/// still absent. Config validation already refuses `no_new_privs` set to false,
-/// so this function does not repeat that check.
+/// The limit script is the safe part of the rule set. Seccomp is still absent.
+/// Config validation already refuses `no_new_privs` set to false, so this
+/// function does not repeat that check.
 #[cfg(unix)]
 fn with_limits(rules: &crate::sandbox::Rules, argv: &[String]) -> Vec<String> {
     let mut script = String::new();
@@ -299,6 +299,16 @@ pub async fn run(
     // `unshare`.
     let limited = with_limits(&config.sandbox, argv);
     let launch = crate::egress::wrap_policy(*egress, *network_policy, *allowlist, &limited)?;
+    // Landlock sits inside the namespace and `setpriv` chain, so the ruleset
+    // covers the job and its children and nothing else. Without Landlock the
+    // vector is unchanged. A wrapper that cannot be built refuses the job,
+    // because the caller asked for a control that the agent cannot give.
+    let launch = if crate::sandbox::available() {
+        let (read, write) = crate::sandbox::job_paths(&config.allowed_roots);
+        crate::sandbox::landlock_launch(&read, &write, &launch)?
+    } else {
+        launch
+    };
     // `setpriv` sits outside the namespace wrapper, so the flag covers the
     // whole tree. A missing tool refuses the job rather than let it run with no
     // control.
@@ -827,6 +837,40 @@ mod tests {
     }
 
     #[test]
+    fn landlock_sits_inside_the_namespace_and_setpriv() {
+        if !crate::sandbox::available() {
+            eprintln!("skipped: this kernel does not support Landlock");
+            return;
+        }
+        let original = argv(&["cat", "note.txt"]);
+        let limited = with_limits(&crate::sandbox::Rules::default(), &original);
+        let (read, write) = crate::sandbox::job_paths(&["/srv/project".to_owned()]);
+        let launch = crate::sandbox::landlock_launch(&read, &write, &limited).unwrap();
+        let launch = with_no_new_privs(&crate::sandbox::Rules::default(), true, &launch).unwrap();
+        // `setpriv` is first, the sandbox is next, and the limit script is last,
+        // so the ruleset covers the script and the job.
+        assert_eq!(launch[0], "setpriv");
+        assert_eq!(launch[2], "--");
+        assert!(
+            launch[3].contains("aerie-agent"),
+            "the agent binary is next: {}",
+            launch[3]
+        );
+        let sandbox = launch
+            .iter()
+            .position(|part| part == "sandbox-exec")
+            .unwrap();
+        assert_eq!(sandbox, 4, "the sandbox is inside setpriv");
+        let separator = launch[sandbox..]
+            .iter()
+            .position(|part| part == "--")
+            .map(|index| index + sandbox)
+            .unwrap();
+        assert_eq!(launch[separator + 1], limit_shell());
+        assert_eq!(&launch[separator + 5..], original.as_slice());
+    }
+
+    #[test]
     fn a_missing_setpriv_refuses_the_job() {
         let error = with_no_new_privs(&crate::sandbox::Rules::default(), false, &argv(&["ls"]))
             .unwrap_err();
@@ -937,6 +981,61 @@ mod tests {
             .await
             .unwrap();
         assert!(tail.contains("hello from aerie"), "tail was {tail:?}");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_job_cannot_read_outside_its_allowed_roots() {
+        if !crate::sandbox::available() || !crate::sandbox::setpriv_available() {
+            eprintln!("skipped: this host cannot apply Landlock or run setpriv");
+            return;
+        }
+        // A world-readable file outside every root shows the rule on a normal
+        // user; root reads `/etc/shadow` instead.
+        let target = ["/etc/shadow", "/etc/hostname"]
+            .into_iter()
+            .find(|path| {
+                std::process::Command::new("cat")
+                    .arg(path)
+                    .output()
+                    .is_ok_and(|output| output.status.success())
+            })
+            .expect("a file outside the roots that is readable without the sandbox");
+        let (store, dir, machine) = fixture().await;
+        let config = AgentConfig {
+            allowed_roots: vec![dir.path().to_string_lossy().into_owned()],
+            ..AgentConfig::default()
+        };
+        let outcome = run(
+            &config,
+            &bundle(),
+            &caps(),
+            &store,
+            &JobSpec {
+                machine_id: &machine,
+                cwd: None,
+                spill_root: dir.path(),
+                argv: &argv(&["cat", target]),
+                timeout: Duration::from_secs(10),
+                egress: crate::egress::EgressMode::Off,
+                network_policy: aerie_policy::NetworkPolicy::None,
+                allowlist: None,
+                job_id: None,
+                sink: None,
+                cancel: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_ne!(outcome.exit_code, Some(0), "the job read {target}");
+        let job = newest_job(&store).await;
+        let tail = jobs::read_tail(store.pool(), &job, Stream::Stderr, 64)
+            .await
+            .unwrap();
+        assert!(
+            tail.contains("Permission denied"),
+            "the job did not report a permission error: {tail:?}"
+        );
         store.close().await;
     }
 

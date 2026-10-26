@@ -72,8 +72,19 @@ the host, so an operator turns them on per machine with `clients.pty` or
 `no_new_privs` is applied by `setpriv --no-new-privs` in front of the wrapper, so
 it covers the whole tree. When `setpriv` is missing the job is refused rather
 than run without the control, and the doctor says which of the two happened.
-The rlimits are set by the constant `ulimit` script, and Landlock and seccomp
-are not in this build.
+The rlimits are set by the constant `ulimit` script.
+
+Landlock is applied by a re-exec: the runner places `aerie-agent sandbox-exec`
+inside the namespace and `setpriv` chain, that process builds the ruleset and
+applies it, and the job replaces the process, so the restriction cannot be
+dropped. Read and execute are allowed under the allowed roots, read and write
+where a job may write, and system libraries and `/dev` are allowed so an ordinary
+command can start. Everything else is denied. Exit code 126 means the ruleset was
+not applied and the job did not run.
+
+Seccomp is not in this build. `enforcement()` reports `Full` when Landlock is
+available and `setpriv` exists, and `Partial` with the reason when either is
+missing, so the doctor never claims a control this build cannot show.
 
 ## Job audit
 

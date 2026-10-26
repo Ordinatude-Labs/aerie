@@ -34,6 +34,80 @@ pub fn setpriv_available() -> bool {
     })
 }
 
+/// Returns true when this host can enforce a Landlock ruleset.
+///
+/// The probe builds a ruleset and creates it. A kernel without Landlock
+/// returns an error, so the answer is false. The answer is not cached, because
+/// a test calls it and a cached negative would hide a later success.
+#[must_use]
+pub fn available() -> bool {
+    crate::landlock_sandbox::available()
+}
+
+/// Wraps an argument vector in the Landlock wrapper.
+///
+/// The wrapper runs this binary again as `sandbox-exec`, which applies the
+/// ruleset and then replaces itself with the vector. The read paths allow read
+/// and execute. The write paths allow read and write. The caller must place the
+/// wrapper inside the namespace and `setpriv` chain, so the job gets the network
+/// isolation and `no_new_privs` as well.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Config`] when the agent binary cannot be found, because
+/// a job must not run without the control that the caller asked for.
+pub fn landlock_launch(read: &[String], write: &[String], argv: &[String]) -> Result<Vec<String>> {
+    let exe = agent_binary().map_err(|e| {
+        AerieError::Config(format!(
+            "the sandbox needs the agent binary path and the system refused it: {e}"
+        ))
+    })?;
+    let mut wrapped: Vec<String> = Vec::with_capacity(argv.len() + read.len() + write.len() + 5);
+    wrapped.push(exe.to_string_lossy().into_owned());
+    wrapped.push("sandbox-exec".to_owned());
+    for path in read {
+        wrapped.push("--read".to_owned());
+        wrapped.push(path.clone());
+    }
+    for path in write {
+        wrapped.push("--write".to_owned());
+        wrapped.push(path.clone());
+    }
+    wrapped.push("--".to_owned());
+    wrapped.extend_from_slice(argv);
+    Ok(wrapped)
+}
+
+/// Returns the path of the agent binary that holds the `sandbox-exec`
+/// subcommand.
+///
+/// A release build runs `current_exe`, which is the agent. A unit test runs the
+/// test harness, which has no subcommand, so the test build finds or builds the
+/// real binary beside the harness.
+fn agent_binary() -> std::io::Result<std::path::PathBuf> {
+    #[cfg(test)]
+    {
+        if let Some(path) = tests::agent_binary() {
+            return Ok(path);
+        }
+    }
+    std::env::current_exe()
+}
+
+/// Returns the read and write paths for a job.
+///
+/// Every allowed root is both readable and writable. The first root is the
+/// default working directory, so a job must be able to write its output there.
+#[must_use]
+pub fn job_paths(allowed_roots: &[String]) -> (Vec<String>, Vec<String>) {
+    let paths: Vec<String> = allowed_roots
+        .iter()
+        .filter(|path| !path.trim().is_empty())
+        .cloned()
+        .collect();
+    (paths.clone(), paths)
+}
+
 /// The sandbox rules for a job.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -143,20 +217,28 @@ pub enum Enforcement {
 
 /// Returns what this build enforces for a job.
 ///
-/// On a Linux host with `setpriv` the kernel gets `no_new_privs` for the whole
-/// job tree, so every rule in [`Rules`] that this build implements is enforced.
-/// Without `setpriv` the limits are the only control, and the reason names the
-/// missing tool. Another platform has no part of this control.
+/// On a Linux host with both `setpriv` and Landlock the kernel gets
+/// `no_new_privs` for the whole job tree and a ruleset that denies every path
+/// outside the allowed roots, so every rule in [`Rules`] that this build
+/// implements is enforced. Without either control the reason names what is
+/// missing. Another platform has no part of this control.
 #[must_use]
 pub fn enforcement() -> Enforcement {
     #[cfg(target_os = "linux")]
     {
-        if setpriv_available() {
-            Enforcement::Full
-        } else {
-            Enforcement::Partial(
-                "rlimits only; setpriv is not installed, so no_new_privs is absent, and Landlock and seccomp are not in this build",
-            )
+        let setpriv = setpriv_available();
+        let landlock = available();
+        match (setpriv, landlock) {
+            (true, true) => Enforcement::Full,
+            (false, true) => Enforcement::Partial(
+                "rlimits and Landlock only; setpriv is not installed, so no_new_privs is absent",
+            ),
+            (true, false) => Enforcement::Partial(
+                "rlimits and no_new_privs only; the kernel does not support Landlock, so a job can write outside its roots",
+            ),
+            (false, false) => Enforcement::Partial(
+                "rlimits only; setpriv is not installed and the kernel does not support Landlock",
+            ),
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -167,7 +249,87 @@ pub fn enforcement() -> Enforcement {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+
     use super::*;
+
+    /// The agent binary that the runner tests re-exec.
+    static AGENT_BINARY: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+    /// Returns the real agent binary, and builds it when `cargo test` did not.
+    ///
+    /// `cargo test` builds the test harness only, so the runner tests need the
+    /// plain binary to exercise `sandbox-exec`. The answer is cached, so the
+    /// build runs once per test process.
+    pub(super) fn agent_binary() -> Option<PathBuf> {
+        AGENT_BINARY
+            .get_or_init(|| {
+                let exe = std::env::current_exe().ok()?;
+                let binary = exe.parent()?.parent()?.join(if cfg!(windows) {
+                    "aerie-agent.exe"
+                } else {
+                    "aerie-agent"
+                });
+                if binary.is_file() {
+                    return Some(binary);
+                }
+                let status = Command::new(env!("CARGO"))
+                    .args(["build", "-p", "aerie-agent", "--bin", "aerie-agent"])
+                    .status()
+                    .ok()?;
+                (status.success() && binary.is_file()).then_some(binary)
+            })
+            .clone()
+    }
+
+    #[test]
+    fn available_does_not_panic() {
+        // The probe must answer without a panic on any kernel.
+        let _: bool = available();
+    }
+
+    #[test]
+    fn the_launch_wrapper_keeps_the_job_vector_whole() {
+        let original: Vec<String> = ["cat", "note.txt"]
+            .iter()
+            .map(|part| (*part).to_owned())
+            .collect();
+        let read = vec!["/srv/project".to_owned()];
+        let write = vec!["/srv/project".to_owned()];
+        let wrapped = landlock_launch(&read, &write, &original).unwrap();
+        assert_eq!(wrapped[1], "sandbox-exec");
+        assert_eq!(
+            &wrapped[2..6],
+            &[
+                "--read".to_owned(),
+                "/srv/project".to_owned(),
+                "--write".to_owned(),
+                "/srv/project".to_owned(),
+            ]
+        );
+        let separator = wrapped.iter().position(|part| part == "--").unwrap();
+        assert_eq!(&wrapped[separator + 1..], original.as_slice());
+    }
+
+    #[test]
+    fn every_allowed_root_is_readable_and_writable() {
+        let roots = vec!["/srv/a".to_owned(), String::new(), "/srv/b".to_owned()];
+        let (read, write) = job_paths(&roots);
+        assert_eq!(read, vec!["/srv/a".to_owned(), "/srv/b".to_owned()]);
+        assert_eq!(write, read);
+    }
+
+    #[test]
+    fn enforcement_names_landlock_when_it_is_missing() {
+        match (available(), setpriv_available(), enforcement()) {
+            (true, true, Enforcement::Full)
+            | (true, false, Enforcement::Partial(_))
+            | (false, true, Enforcement::Partial(_))
+            | (false, false, Enforcement::Partial(_)) => {}
+            (_, _, other) => panic!("unexpected enforcement: {other:?}"),
+        }
+    }
 
     #[test]
     fn the_default_enables_no_new_privs_and_sets_no_limit() {
