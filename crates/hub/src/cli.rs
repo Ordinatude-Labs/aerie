@@ -621,6 +621,11 @@ pub enum TaskAction {
         /// The task identifier.
         id: String,
     },
+    /// Dispatch every pending child of one task that is done.
+    Release {
+        /// The parent task identifier.
+        parent: String,
+    },
 }
 
 /// Storage actions.
@@ -1564,6 +1569,39 @@ async fn run_task(data_dir: &Path, pool: &sqlx::SqlitePool, action: TaskAction) 
                         println!("exit={code}");
                     }
                     print!("{stdout_tail}");
+                    Ok(())
+                }
+                crate::admin::Response::Rejected { code, message } => {
+                    Err(rejection(&code, &message))
+                }
+                other => Err(AerieError::Protocol(format!(
+                    "the listener sent an unexpected answer: {other:?}"
+                ))),
+            }
+        }
+        TaskAction::Release { parent } => {
+            let response = crate::admin::call(
+                data_dir,
+                &crate::admin::Request::TaskRelease {
+                    parent: parent.clone(),
+                },
+            )
+            .await?;
+            match response {
+                crate::admin::Response::Released { job_ids } => {
+                    for job_id in &job_ids {
+                        println!("{job_id}");
+                    }
+                    if job_ids.is_empty() {
+                        let task = aerie_store::tasks::get(pool, &parent).await?;
+                        if task.state != "done" {
+                            eprintln!(
+                                "task {parent} is {}, so it did not succeed and no child was \
+                                 released",
+                                task.state
+                            );
+                        }
+                    }
                     Ok(())
                 }
                 crate::admin::Response::Rejected { code, message } => {

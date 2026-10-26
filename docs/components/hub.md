@@ -135,8 +135,8 @@ exits 1 rather than doing nothing. `task collect <id>` reports the state, the ex
 code, and the tail of the output. Both go through the admin socket, and a refusal
 names the task and the reason.
 
-Work flows forward only when the step before it succeeded. `dispatch_children`
-releases the pending children of a parent that is `done`, refuses a parent that is
+Work flows forward only when the step before it succeeded. `task release
+<parent>` releases the pending children of a parent that is `done`, refuses a parent that is
 not finished with its state in the message, and releases nothing when the parent
 failed, leaving the children pending for a person to look at. A test with two
 enrolled machines proves the parent runs on one, the child on the other, and

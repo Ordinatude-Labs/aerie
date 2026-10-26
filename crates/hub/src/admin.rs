@@ -98,6 +98,11 @@ pub enum Request {
         /// The task identifier.
         task: String,
     },
+    /// Dispatch every pending child of one task that is done.
+    TaskRelease {
+        /// The parent task identifier.
+        parent: String,
+    },
     /// Open an interactive terminal on a machine.
     ///
     /// The answer to this request is a stream of [`PtyEvent`] lines, not one
@@ -174,6 +179,11 @@ pub enum Response {
         exit_code: Option<i32>,
         /// Standard output, tail only.
         stdout_tail: String,
+    },
+    /// The children of the task are dispatched.
+    Released {
+        /// The job identifiers of the dispatched children, in creation order.
+        job_ids: Vec<String>,
     },
     /// The state of the fleet.
     Fleet {
@@ -763,6 +773,12 @@ async fn answer(context: &Arc<HubContext>, request: Request) -> Response {
             Err(error) => from_error(&error),
         },
         Request::TaskCollect { task } => collect_task(context, &task).await,
+        Request::TaskRelease { parent } => {
+            match crate::tasks::dispatch_children(context, &parent).await {
+                Ok(job_ids) => Response::Released { job_ids },
+                Err(error) => from_error(&error),
+            }
+        }
         Request::PtyOpen { .. } => refused(
             "invalid",
             "the terminal needs a stream connection, and this channel answers once",
@@ -1604,6 +1620,14 @@ mod tests {
         request_round_trips(Request::TaskCollect {
             task: "t-1".to_owned(),
         });
+        request_round_trips(Request::TaskRelease {
+            parent: "t-1".to_owned(),
+        });
+        let text = serde_json::to_string(&Request::TaskRelease {
+            parent: "t-1".to_owned(),
+        })
+        .unwrap();
+        assert_eq!(text, r#"{"request":"task_release","parent":"t-1"}"#);
         let text = serde_json::to_string(&Request::TaskDispatch {
             task: "t-1".to_owned(),
         })
@@ -2077,6 +2101,27 @@ mod tests {
                 .unwrap()
         }
 
+        async fn child_task(store: &Store, parent: &str) -> String {
+            let owner = aerie_store::current_owner(store.pool())
+                .await
+                .unwrap()
+                .user_id
+                .to_string();
+            let payload = serde_json::json!({
+                "machine": MACHINE,
+                "argv": ["uname", "-a"],
+            });
+            aerie_store::tasks::create(
+                store.pool(),
+                "a child",
+                Some(parent),
+                &owner,
+                &payload.to_string(),
+            )
+            .await
+            .unwrap()
+        }
+
         #[tokio::test]
         async fn a_dispatch_of_a_non_pending_task_names_the_state() {
             let (context, store) = context().await;
@@ -2122,6 +2167,53 @@ mod tests {
                     stdout_tail: String::new(),
                 }
             );
+        }
+
+        #[tokio::test]
+        async fn a_release_of_a_task_that_is_not_done_names_the_state() {
+            let (context, store) = context().await;
+            aerie_store::test_support::insert_machine(store.pool(), MACHINE).await;
+            let id = task(&store).await;
+            let child = child_task(&store, &id).await;
+            aerie_store::tasks::claim(store.pool(), &id, MACHINE)
+                .await
+                .unwrap();
+
+            let response = answer(&context, Request::TaskRelease { parent: id.clone() }).await;
+
+            let Response::Rejected { code, message } = response else {
+                panic!("expected a refusal, got {response:?}");
+            };
+            assert_eq!(code, "policy_denied");
+            assert!(message.contains(&id), "{message}");
+            assert!(message.contains("claimed"), "{message}");
+            let stored = aerie_store::tasks::get(store.pool(), &child).await.unwrap();
+            assert_eq!(stored.state, "pending");
+        }
+
+        #[tokio::test]
+        async fn a_release_of_a_failed_parent_answers_with_an_empty_list() {
+            let (context, store) = context().await;
+            aerie_store::test_support::insert_machine(store.pool(), MACHINE).await;
+            let id = task(&store).await;
+            let child = child_task(&store, &id).await;
+            aerie_store::tasks::claim(store.pool(), &id, MACHINE)
+                .await
+                .unwrap();
+            aerie_store::tasks::finish(store.pool(), &id, "failed", None)
+                .await
+                .unwrap();
+
+            let response = answer(&context, Request::TaskRelease { parent: id.clone() }).await;
+
+            assert_eq!(
+                response,
+                Response::Released {
+                    job_ids: Vec::new()
+                }
+            );
+            let stored = aerie_store::tasks::get(store.pool(), &child).await.unwrap();
+            assert_eq!(stored.state, "pending");
         }
     }
 }

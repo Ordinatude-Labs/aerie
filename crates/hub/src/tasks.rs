@@ -157,8 +157,6 @@ pub async fn collect(context: &Arc<HubContext>, task_id: &str) -> Result<Option<
 /// Returns [`AerieError::PolicyDenied`] when the parent is not done, and the
 /// error from [`dispatch`] when one child cannot be dispatched. Every refusal
 /// names the parent and its state.
-// The admin channel does not call this yet, so a release build has no caller.
-#[cfg_attr(not(test), allow(dead_code))]
 pub async fn dispatch_children(context: &Arc<HubContext>, parent_id: &str) -> Result<Vec<String>> {
     let pool = context.store.pool();
     let parent = aerie_store::tasks::get(pool, parent_id).await?;
