@@ -13,11 +13,12 @@ use std::time::Duration;
 
 use aerie_core::{AerieError, Result};
 use aerie_llm::{Message, ToolCall};
-use aerie_policy::{CapabilitySet, Classified, PolicyBundle, PolicyEngine, RiskClass};
+use aerie_policy::{CapabilitySet, PolicyBundle, RiskClass};
 use aerie_store::append_audit;
-use serde::Deserialize;
 use serde_json::json;
 use sqlx::SqlitePool;
+
+pub use aerie_protocol::{Proposal, gate, parse};
 
 /// The number of output bytes that one step sends back to the model.
 const OUTPUT_LIMIT: usize = 4 * 1024;
@@ -31,9 +32,6 @@ const POLL_LIMIT: u8 = 120;
 /// The wall-clock limit for one planned command, in seconds.
 const JOB_TIMEOUT_SECS: u64 = 300;
 
-/// The most characters of a bad reply that the error carries.
-const REPLY_LIMIT: usize = 200;
-
 /// The state that one planning step needs.
 #[derive(Debug)]
 pub struct Context<'a> {
@@ -43,21 +41,6 @@ pub struct Context<'a> {
     pub pool: &'a SqlitePool,
     /// The data directory that holds the admin socket.
     pub data_dir: &'a Path,
-}
-
-/// One command that the model proposes.
-///
-/// Unknown fields are ignored, so a model that adds an explanation does not
-/// break the step.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
-pub struct Proposal {
-    /// The program and its arguments.
-    pub argv: Vec<String>,
-    /// The machine to run on. When absent, the caller's machine applies.
-    #[serde(default)]
-    pub machine: Option<String>,
-    /// Why the model proposes this command.
-    pub reason: String,
 }
 
 /// One proposal and the decision of the gate.
@@ -77,63 +60,6 @@ impl Step {
     #[must_use]
     pub fn is_stop(&self) -> bool {
         self.proposal.argv.is_empty()
-    }
-}
-
-/// Parses the reply of the model.
-///
-/// The reply must hold one JSON object and nothing else. One fenced code block
-/// around the object is tolerated.
-///
-/// # Errors
-///
-/// Returns [`AerieError::Protocol`] when the reply is not one JSON object. The
-/// message holds the first 200 characters of the reply.
-pub fn parse(text: &str) -> Result<Proposal> {
-    let body = strip_fence(text).unwrap_or_else(|| text.trim());
-    serde_json::from_str(body).map_err(|_| {
-        AerieError::Protocol(format!(
-            "the planner reply is not one JSON object: {}",
-            first_chars(text, REPLY_LIMIT)
-        ))
-    })
-}
-
-/// Classifies one proposal and refuses what this build cannot run.
-///
-/// # Errors
-///
-/// Returns [`AerieError::PolicyDenied`] for an empty argument vector, for a
-/// program name with a path separator, for a hard deny, and for an R2 or R3
-/// action. An R2 or R3 action needs a per-action approval, and this build has
-/// no approval flow.
-pub fn gate(
-    proposal: &Proposal,
-    bundle: &PolicyBundle,
-    capabilities: &CapabilitySet,
-) -> Result<RiskClass> {
-    let Some(program) = proposal.argv.first() else {
-        return Err(AerieError::PolicyDenied(
-            "the proposal has an empty argument vector".to_owned(),
-        ));
-    };
-    if program.contains('/') || program.contains('\\') {
-        return Err(AerieError::PolicyDenied(format!(
-            "the program name {program} holds a path separator; use a bare program name"
-        )));
-    }
-    let engine = PolicyEngine::new(bundle, capabilities);
-    match engine.classify(&proposal.argv)? {
-        Classified::HardDeny(reason) => Err(AerieError::PolicyDenied(format!(
-            "the policy engine refuses this command: {reason}"
-        ))),
-        Classified::Class(risk) if risk.always_needs_approval() => {
-            Err(AerieError::PolicyDenied(format!(
-                "this command is {} and needs a per-action approval, and this build has no approval flow",
-                risk.label()
-            )))
-        }
-        Classified::Class(risk) => Ok(risk),
     }
 }
 
@@ -348,18 +274,6 @@ async fn machine_list(pool: &SqlitePool) -> Result<Vec<String>> {
         .collect())
 }
 
-/// Returns the body of one fenced code block, when the reply is fenced.
-fn strip_fence(text: &str) -> Option<&str> {
-    let rest = text.trim().strip_prefix("```")?;
-    let body = rest.split_once('\n')?.1.trim_end();
-    Some(body.strip_suffix("```")?.trim())
-}
-
-/// Returns at most `limit` characters of the text, without its outer space.
-fn first_chars(text: &str, limit: usize) -> String {
-    text.trim().chars().take(limit).collect()
-}
-
 /// Cuts the text to `limit` bytes on a character boundary.
 ///
 /// A long output gets a marker, so the model knows that the text is not
@@ -378,6 +292,8 @@ fn truncate(text: &str, limit: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    use aerie_policy::{CapabilitySet, PolicyBundle};
+
     use super::*;
 
     fn proposal(parts: &[&str]) -> Proposal {
@@ -390,30 +306,6 @@ mod tests {
 
     fn bundle() -> PolicyBundle {
         PolicyBundle::from_json(crate::cli::DEFAULT_POLICY_BUNDLE).unwrap()
-    }
-
-    #[test]
-    fn a_bare_object_parses() {
-        let text = r#"{"argv":["uname","-a"],"machine":"m-1","reason":"kernel"}"#;
-        let parsed = parse(text).unwrap();
-        assert_eq!(parsed.argv, vec!["uname".to_owned(), "-a".to_owned()]);
-        assert_eq!(parsed.machine.as_deref(), Some("m-1"));
-        assert_eq!(parsed.reason, "kernel");
-    }
-
-    #[test]
-    fn a_fenced_object_parses() {
-        let text = "```json\n{\"argv\":[\"ls\"],\"reason\":\"list\"}\n```\n";
-        let parsed = parse(text).unwrap();
-        assert_eq!(parsed.argv, vec!["ls".to_owned()]);
-        assert_eq!(parsed.machine, None);
-    }
-
-    #[test]
-    fn garbage_is_a_protocol_error() {
-        let error = parse("I will run ls for you.").unwrap_err();
-        assert!(matches!(error, AerieError::Protocol(_)), "{error:?}");
-        assert!(error.message().contains("I will run ls"), "{error}");
     }
 
     #[test]

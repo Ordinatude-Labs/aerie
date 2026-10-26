@@ -24,8 +24,10 @@ pub mod enrolment;
 pub mod envelope;
 pub mod limits;
 pub mod messages;
+pub mod proposal;
 pub mod version;
 
 pub use envelope::{Envelope, Sequence};
 pub use messages::Payload;
+pub use proposal::{Proposal, gate, parse};
 pub use version::{PROTOCOL_VERSION, Version};

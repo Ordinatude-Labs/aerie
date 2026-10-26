@@ -211,6 +211,7 @@ aerie/
     hub/                      # axum server, auth, storage, connection manager
     agent/                    # machine daemon, PTY, file ops, local policy
     installer/                # hub and agent setup wizard, doctor, service units
+    eval/                     # eval harness: prompt and policy regression cases
   apps/desktop/src-tauri/     # Tauri 2 wrapper
   ui/                         # Vue 3 + Vuetify + xterm.js
   deploy/                     # systemd, launchd, rc.d, Windows service, Docker
@@ -3406,6 +3407,19 @@ Rules:
 - A guardrail can block, warn, or request an approval. It can never approve.
 - Retrospectives use a small model and produce a structured record, not prose. They cost a fixed, small budget per task.
 
+#### The eval harness
+
+A guardrail covers a deterministic check. The planner also makes decisions that are not deterministic: it reads a model reply and turns it into a command, and it applies the policy gate to that command. A prompt change or a classifier change moves those decisions, and without a check the move is invisible until it reaches a machine.
+
+The eval harness makes the decision testable:
+
+- A **case** holds a name, a goal, a canned model reply, and the expected outcome: allow with a risk class, or refuse.
+- The harness sends the goal to a fake provider that returns the reply, parses the reply with the same parser the hub uses, and applies the same gate.
+- A case set must hold both an allowed and a refused example for each class it claims to cover, and at least one reply that must fail to parse. A harness that can only pass is not a check.
+- The shipped case set includes a malformed reply, so the harness proves it catches a failure and not only a success.
+
+The parser and the gate live in `crates/protocol/src/proposal.rs` and the harness in `crates/eval`. Both callers use one copy, so the harness cannot pass against code that the hub does not run.
+
 ### 7.42 Watch system: detectors, off-host alert, and drills
 
 - **Detector set:** invariant checks, schema checks, claim and evidence mismatch, egress attempts, protected-path access, persistence changes, tool-call spikes per run, dwell breaches, and missing heartbeats.
@@ -4013,6 +4027,7 @@ that only lives in a commit message is lost on the next clone.
 | 38 | The classifier rates six attacks below what they deserve, and two of them pass. | `crates/policy/tests/malicious.rs` pins 17 samples. Six gaps are recorded there as `TODO(security)` with the argv: download and execute and base64 into a shell are R2 rather than R3, `chmod 4755`, `nsenter`, `cat /etc/shadow`, and `cat ~/.ssh/id_ed25519` are R0 or R2 where they should be R3. The last two are allowed with the baseline capability set, so the first fix is a credential path rule. | 7.5, 7.49.22 |
 | 39 | The six gaps from row 38 were fixed in the classifier and the bundle. | Credential reads are R3, a download or decode piped into a shell is R3, a setuid or setgid `chmod` is R3, and `nsenter`, `unshare` against another process, and `docker run --privileged` are R3. The samples assert the new classes with no `TODO(security)` left, and `cat /etc/hostname` stays R0 so the credential rule did not swallow every read. | 7.5, 7.49.23 |
 | 40 | An approval lives in the hub store and the agent checks its own store, so an approved R2 terminal cannot open on a separate machine. | The live attempt with a real pseudo-terminal reached the agent and was refused for a per-action approval that exists in the hub database. The stores are separate by design. The grant has to travel in the open request as a signed value that the agent verifies with the key it holds, and the check that reads a local approvals table has to stop being the only path. | 7.10, 7.49.24 |
+| 41 | The eval harness tested a copy of the hub planner. | The hub crate was a binary with no library target, so the harness agent copied `parse`, `gate`, and `Proposal` into `crates/eval/src/planner.rs` with a note to keep the copy in step. A check that runs against a copy proves the copy, not the hub: a later change to the hub gate would leave the harness green. The reply parser and the gate moved to `crates/protocol/src/proposal.rs`, and both the hub and the harness import them, so one definition serves both. | 7.41, 7.49.25 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -6882,3 +6897,32 @@ append-only `used-grants` file at mode `0600`. The hub still spends the row in i
 own store before it sends, so a grant cannot be spent twice from either side.
 
 See row 40.
+
+#### 7.49.25 The harness proved a copy
+
+Phase 9 starts with the piece that makes the rest measurable: an eval harness
+that turns a prompt or classifier change into a check instead of an opinion. The
+first version passed all five shipped cases, and it did so against a copy of the
+hub planner. `aerie-hub` is a binary crate, so `crates/hub/src/planner.rs` is not
+reachable from another crate, and the agent that built the harness copied
+`parse`, `gate`, and `Proposal` into `crates/eval/src/planner.rs` with a comment
+asking future readers to keep the two in step.
+
+That comment is the defect. A check that runs against a copy proves the copy. The
+hub gate could change in a way that refuses a class the harness still allows, and
+the harness would stay green, which is worse than having no harness because it
+looks like evidence.
+
+The parser, the gate, and the proposal type now live in
+`crates/protocol/src/proposal.rs`. The protocol crate already depends on the
+policy crate, so the move needed no new edge in the dependency graph. The hub
+keeps `pub use aerie_protocol::{Proposal, gate, parse}` in its planner module, so
+its own callers did not change, and the harness imports the same items. The parse
+tests moved with the code; the gate tests stayed in the hub, where the default
+policy bundle is.
+
+The shipped case set is two allowed cases, two refused cases, and one malformed
+reply, and the harness has a test that a wrong expectation produces a `FAIL` line
+and not a panic. The point is that the suite has to be able to fail.
+
+See row 41.

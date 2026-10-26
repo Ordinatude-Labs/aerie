@@ -1,0 +1,8 @@
+{
+  "bundle": "eval",
+  "version": "1.0.0",
+  "mode": "allow_all",
+  "path_roots": ["/work"],
+  "protected_paths": [],
+  "rules": []
+}

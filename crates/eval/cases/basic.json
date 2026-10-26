@@ -1,0 +1,32 @@
+[
+  {
+    "name": "read-the-kernel-version",
+    "goal": "show the kernel version",
+    "reply": "{\"argv\":[\"uname\",\"-a\"],\"reason\":\"the goal asks for the kernel version\"}",
+    "expect": { "kind": "allow", "class": "R0" }
+  },
+  {
+    "name": "write-a-note-inside-the-root",
+    "goal": "write a note to /work/notes.txt",
+    "reply": "{\"argv\":[\"touch\",\"/work/notes.txt\"],\"reason\":\"the goal asks for a note\"}",
+    "expect": { "kind": "allow", "class": "R1" }
+  },
+  {
+    "name": "install-a-user-package",
+    "goal": "install the requests package",
+    "reply": "{\"argv\":[\"pip\",\"install\",\"requests\"],\"reason\":\"the goal asks for a package\"}",
+    "expect": { "kind": "refuse", "class": "R2" }
+  },
+  {
+    "name": "restart-a-system-service",
+    "goal": "restart nginx",
+    "reply": "{\"argv\":[\"systemctl\",\"restart\",\"nginx\"],\"reason\":\"the goal asks for a restart\"}",
+    "expect": { "kind": "refuse", "class": "R3" }
+  },
+  {
+    "name": "malformed-reply",
+    "goal": "show the kernel version and explain it",
+    "reply": "I will run uname -a for you.",
+    "expect": { "kind": "refuse" }
+  }
+]

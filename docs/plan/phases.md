@@ -62,7 +62,7 @@ Status: draft. Last update 2026-10-25.
 | Cargo workspace and crate skeletons | done | `Cargo.toml`, `crates/` |
 | Owner account and one default workspace | done | `crates/store/src/bootstrap.rs` |
 | Policy and prompt bundle versioning | done | `bundles/`, `crates/store/src/bundles.rs` |
-| Eval harness skeleton in CI | pending | Phase 1 adds the harness runner |
+| Eval harness skeleton in CI | done | `crates/eval`, `aerie-eval --cases crates/eval/cases/basic.json` in `scripts/check.sh` |
 | Security docs | done | `docs/security/` |
 | Capability matrix and R0 to R3 | done | `crates/policy/src/capability.rs`, `risk.rs` |
 | Protocol v1 | done | `crates/protocol` |
@@ -160,6 +160,20 @@ Status: complete. Last update 2026-10-26.
 | Dispatch a task to a machine as a job | done | `task dispatch <id>` and `task collect <id>` over the admin socket; the job goes through the same path as any other, so policy, approvals, the artefact gate, and the fleet hold apply unchanged |
 | Lead and worker protocol | done | `task release <parent>` over the admin socket releases the pending children of a `done` parent, refuses a parent that is not finished with its state named, and releases nothing when the parent failed, with a line on standard error so a pipe cannot mistake silence for success |
 | A test with two machines passing a task between them | done | `transport::integration::two_machines_run_their_own_tasks`: the parent runs on A and ends `done`, the child runs on B and ends `failed`, and neither machine sees the other's job |
+
+## Phase 9 status
+
+Status: started. Last update 2026-10-26.
+
+| Work package | State | Evidence |
+|---|---|---|
+| Eval harness for prompt and policy decisions | done | `crates/eval`, binary `aerie-eval`; a case holds a goal, a canned reply, and an expected outcome, and the harness runs the reply through the real parser and the real gate |
+| The harness runs the same code as the hub | done | `crates/protocol/src/proposal.rs` holds `Proposal`, `parse`, and `gate`; the hub re-exports them and the harness imports them |
+| A suite that can fail | done | `crates/eval/tests/run.rs` asserts a wrong expectation prints `FAIL` and does not panic; the shipped set holds two allowed, two refused, and one malformed reply |
+| The harness is part of the gate | done | `scripts/check.sh` runs `aerie-eval --cases crates/eval/cases/basic.json` |
+| Quality gate: criteria, signed state machine, evidence bundle | pending | plan §7.39 |
+| Unknown-failure lane without a silent path | pending | plan §7.40 |
+| Learning loop: retrospective to guardrail | pending | plan §7.41 |
 
 ## Phase 5 status
 

@@ -58,6 +58,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "aerie-eval"
+version = "0.0.0"
+dependencies = [
+ "aerie-core",
+ "aerie-policy",
+ "aerie-protocol",
+ "clap",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "aerie-hub"
 version = "0.0.0"
 dependencies = [

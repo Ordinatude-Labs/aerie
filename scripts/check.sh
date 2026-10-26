@@ -56,6 +56,11 @@ echo "== test =="
 # devcontainer/tpm.
 cargo test --workspace
 
+echo "== eval =="
+# The eval harness runs the planner's reply parser and the gate against fixed
+# cases, so a prompt or classifier change has a check. It needs no network.
+cargo run --quiet -p aerie-eval -- --cases crates/eval/cases/basic.json
+
 echo "== deny =="
 if command -v cargo-deny >/dev/null 2>&1; then
   cargo deny check
