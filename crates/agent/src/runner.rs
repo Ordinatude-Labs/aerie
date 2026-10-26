@@ -205,6 +205,42 @@ fn with_limits(_rules: &crate::sandbox::Rules, argv: &[String]) -> Vec<String> {
     argv.to_vec()
 }
 
+/// Wraps a launch vector so that the job cannot gain privilege.
+///
+/// The prefix is `setpriv --no-new-privs -- <rest>`, and it sits outside the
+/// namespace wrapper, so the flag applies to the whole job tree. `setpriv`
+/// takes no caller data, so the vector stays positional.
+///
+/// A job is refused when the tool is absent. A job that runs without
+/// `no_new_privs` breaks the sandbox contract, so the runner must not drop the
+/// control and continue.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Config`] when the rules ask for `no_new_privs` and
+/// `setpriv` is not on the host.
+fn with_no_new_privs(
+    rules: &crate::sandbox::Rules,
+    available: bool,
+    argv: &[String],
+) -> Result<Vec<String>> {
+    if !rules.no_new_privs {
+        return Ok(argv.to_vec());
+    }
+    if !available {
+        return Err(AerieError::Config(
+            "the sandbox needs `setpriv --no-new-privs` and util-linux is not installed, so the job does not run"
+                .to_owned(),
+        ));
+    }
+    let mut wrapped: Vec<String> = Vec::with_capacity(argv.len() + 3);
+    wrapped.push("setpriv".to_owned());
+    wrapped.push("--no-new-privs".to_owned());
+    wrapped.push("--".to_owned());
+    wrapped.extend_from_slice(argv);
+    Ok(wrapped)
+}
+
 /// Runs a job and records it.
 ///
 /// # Errors
@@ -257,6 +293,14 @@ pub async fn run(
     // `unshare`.
     let limited = with_limits(&config.sandbox, argv);
     let launch = crate::egress::wrap_policy(*egress, *network_policy, *allowlist, &limited)?;
+    // `setpriv` sits outside the namespace wrapper, so the flag covers the
+    // whole tree. A missing tool refuses the job rather than let it run with no
+    // control.
+    let launch = with_no_new_privs(
+        &config.sandbox,
+        crate::sandbox::setpriv_available(),
+        &launch,
+    )?;
     // A remote job names its directory and the guard has already approved it.
     // A local run has no directory to honour, so the first allowed root is the
     // default, and an agent with no root runs where the service started.
@@ -753,6 +797,35 @@ mod tests {
         let read_only = CapabilitySet::baseline();
         let (decision, _) = authorise(&bundle(), &read_only, &argv(&["touch", "/tmp/x"])).unwrap();
         assert!(!decision.is_allowed());
+    }
+
+    #[test]
+    fn the_wrapper_adds_setpriv_when_the_sandbox_asks() {
+        let original = argv(&["ls", "-l"]);
+        let wrapped =
+            with_no_new_privs(&crate::sandbox::Rules::default(), true, &original).unwrap();
+        assert_eq!(wrapped[0], "setpriv");
+        assert_eq!(wrapped[1], "--no-new-privs");
+        assert_eq!(wrapped[2], "--");
+        assert_eq!(&wrapped[3..], &original[..]);
+    }
+
+    #[test]
+    fn setpriv_sits_outside_the_namespace_wrapper() {
+        let original = argv(&["unshare", "--net", "--", "ls"]);
+        let wrapped =
+            with_no_new_privs(&crate::sandbox::Rules::default(), true, &original).unwrap();
+        assert_eq!(wrapped[0], "setpriv");
+        assert_eq!(wrapped[3], "unshare");
+        assert_eq!(&wrapped[4..], &original[1..]);
+    }
+
+    #[test]
+    fn a_missing_setpriv_refuses_the_job() {
+        let error = with_no_new_privs(&crate::sandbox::Rules::default(), false, &argv(&["ls"]))
+            .unwrap_err();
+        assert_eq!(error.code(), "config");
+        assert!(error.message().contains("setpriv"), "{}", error.message());
     }
 
     async fn fixture() -> (aerie_store::Store, tempfile::TempDir, String) {

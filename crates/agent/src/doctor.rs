@@ -130,7 +130,7 @@ pub fn doctor(config_path: Option<&Path>) -> Result<Report> {
     match sandbox::enforcement() {
         Enforcement::Full => report.push(Finding::pass(
             "sandbox",
-            "full: no_new_privs, rlimits, Landlock, and seccomp",
+            "full: no_new_privs and the configured rlimits are enforced",
         )),
         Enforcement::Partial(reason) => report.push(Finding::warn(
             "sandbox",
@@ -368,9 +368,18 @@ mod tests {
             .find(|finding| finding.check.name == "sandbox")
             .unwrap();
         match sandbox::enforcement() {
-            Enforcement::Full => assert!(finding.check.detail.contains("full")),
+            Enforcement::Full => {
+                assert!(
+                    finding.check.detail.contains("full"),
+                    "{}",
+                    finding.check.detail
+                );
+            }
             Enforcement::Partial(reason) | Enforcement::None(reason) => {
                 assert_eq!(finding.check.detail, reason);
+                if cfg!(target_os = "linux") {
+                    assert!(reason.contains("setpriv"), "{reason}");
+                }
             }
         }
     }

@@ -53,11 +53,27 @@ The same check covers a file path that the file tool will write. It allows a
 path that does not exist yet when its parent is inside a root, and it refuses a
 link that does not resolve.
 
+## Network allowlist
+
+A job whose policy is `allowlist` gets rules and nothing else. `network_allowlist`
+in the config names the addresses and the ports, and the agent applies a
+drop-by-default ruleset inside the job namespace before the process starts: no
+rules, or a half list with addresses but no ports, refuses the job instead of
+running it.
+
 ## Terminals and file browsers
 
 Both are off by default. A terminal can run commands and a file browser can read
 the host, so an operator turns them on per machine with `clients.pty` or
 `clients.files`. The doctor reports the choice and warns when either is on.
+
+## Limits
+
+`no_new_privs` is applied by `setpriv --no-new-privs` in front of the wrapper, so
+it covers the whole tree. When `setpriv` is missing the job is refused rather
+than run without the control, and the doctor says which of the two happened.
+The rlimits are set by the constant `ulimit` script, and Landlock and seccomp
+are not in this build.
 
 ## Job audit
 

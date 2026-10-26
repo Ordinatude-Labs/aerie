@@ -75,6 +75,11 @@ pub struct AgentConfig {
     /// The client surfaces. Both are off unless the operator opts in.
     #[serde(default)]
     pub clients: ClientsConfig,
+    /// The egress destinations that an `allowlist` job may reach.
+    ///
+    /// The default is empty, and `wrap_policy` then refuses an `allowlist` job.
+    #[serde(default)]
+    pub network_allowlist: crate::nft::Allowlist,
     /// The sandbox rules for a job.
     #[serde(default)]
     pub sandbox: crate::sandbox::Rules,
@@ -101,8 +106,8 @@ impl AgentConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`AerieError::Config`] for a plaintext remote hub URL or an
-    /// empty root entry.
+    /// Returns [`AerieError::Config`] for a plaintext remote hub URL, an
+    /// empty root entry, or an allowlist with only one side of a pair.
     pub fn validate(&self) -> Result<()> {
         if let Some(url) = &self.hub_url
             && !is_safe_hub_url(url)
@@ -116,6 +121,7 @@ impl AgentConfig {
                 return Err(AerieError::Config("an allowed root is empty".to_owned()));
             }
         }
+        self.network_allowlist.validate()?;
         crate::sandbox::validate(&self.sandbox)?;
         if self.mode == AgentMode::Hardened {
             self.validate_hardened()?;
@@ -301,6 +307,10 @@ mod tests {
             egress: EgressMode::Netns,
             mode: AgentMode::Hardened,
             clients: ClientsConfig::default(),
+            network_allowlist: crate::nft::Allowlist {
+                addresses: vec!["10.0.0.5".parse().unwrap()],
+                ports: vec![443],
+            },
             sandbox: crate::sandbox::Rules::hardened(),
         };
         std::fs::write(&path, serde_json::to_string(&config).unwrap()).unwrap();
@@ -333,6 +343,44 @@ mod tests {
         let parsed: AgentConfig =
             serde_json::from_str(r#"{"sandbox":{"no_new_privs":false}}"#).unwrap();
         assert!(parsed.validate().is_err());
+    }
+
+    #[test]
+    fn a_network_allowlist_parses() {
+        let parsed: AgentConfig = serde_json::from_str(
+            r#"{"network_allowlist":{"addresses":["10.0.0.5"],"ports":[443]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.network_allowlist.addresses,
+            vec!["10.0.0.5".parse::<std::net::IpAddr>().unwrap()]
+        );
+        assert_eq!(parsed.network_allowlist.ports, vec![443]);
+        parsed.validate().unwrap();
+    }
+
+    #[test]
+    fn a_bad_allowlist_address_fails() {
+        let text = r#"{"network_allowlist":{"addresses":["not-an-address"],"ports":[443]}}"#;
+        let error = serde_json::from_str::<AgentConfig>(text).unwrap_err();
+        assert!(error.to_string().contains("address"), "{error}");
+    }
+
+    #[test]
+    fn a_half_allowlist_fails_validation() {
+        let config = AgentConfig {
+            network_allowlist: crate::nft::Allowlist {
+                addresses: vec!["10.0.0.5".parse().unwrap()],
+                ports: Vec::new(),
+            },
+            ..AgentConfig::default()
+        };
+        let error = config.validate().unwrap_err();
+        assert!(
+            error.message().contains("network_allowlist"),
+            "{}",
+            error.message()
+        );
     }
 
     #[test]

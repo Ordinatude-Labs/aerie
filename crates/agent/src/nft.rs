@@ -16,13 +16,21 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use aerie_core::{AerieError, Result};
+use serde::{Deserialize, Serialize};
 
 /// The destinations that an approved job may reach.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+///
+/// The JSON form is an object such as
+/// `{"addresses": ["10.0.0.5"], "ports": [443]}`. An address is parsed as an
+/// [`IpAddr`], so a malformed address stops the config load.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Allowlist {
     /// The approved addresses.
+    #[serde(default)]
     pub addresses: Vec<IpAddr>,
     /// The approved ports. They apply to TCP and UDP.
+    #[serde(default)]
     pub ports: Vec<u16>,
 }
 
@@ -34,6 +42,23 @@ impl Allowlist {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.addresses.is_empty() || self.ports.is_empty()
+    }
+
+    /// Checks that the list can form a destination pair.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AerieError::Config`] when the list names addresses but no
+    /// ports, or ports but no addresses. Such a list cannot produce a rule, so
+    /// a job must not start with it.
+    pub fn validate(&self) -> Result<()> {
+        if self.addresses.is_empty() == self.ports.is_empty() {
+            return Ok(());
+        }
+        Err(AerieError::Config(
+            "`network_allowlist` needs both `addresses` and `ports`; a list with one side only cannot form a destination"
+                .to_owned(),
+        ))
     }
 }
 

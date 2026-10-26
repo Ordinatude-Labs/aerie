@@ -7,8 +7,32 @@
 //! because an operator who reads a false claim stops looking for the real
 //! control.
 
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+
 use aerie_core::{AerieError, Result};
 use serde::{Deserialize, Serialize};
+
+/// The cached result of the `setpriv` probe.
+static SETPRIV: OnceLock<bool> = OnceLock::new();
+
+/// Returns true when `setpriv` from util-linux is on this host.
+///
+/// The agent uses `setpriv --no-new-privs`, because an unprivileged process
+/// cannot set the flag with a system call without `unsafe` code. The probe runs
+/// once and the answer is cached.
+#[must_use]
+pub fn setpriv_available() -> bool {
+    *SETPRIV.get_or_init(|| {
+        Command::new("setpriv")
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    })
+}
 
 /// The sandbox rules for a job.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -119,14 +143,21 @@ pub enum Enforcement {
 
 /// Returns what this build enforces for a job.
 ///
-/// The build has rlimits and `no_new_privs` but no Landlock and no seccomp
-/// filter, so a Linux host gets [`Enforcement::Partial`]. Another platform has
-/// no part of this control.
+/// On a Linux host with `setpriv` the kernel gets `no_new_privs` for the whole
+/// job tree, so every rule in [`Rules`] that this build implements is enforced.
+/// Without `setpriv` the limits are the only control, and the reason names the
+/// missing tool. Another platform has no part of this control.
 #[must_use]
-pub const fn enforcement() -> Enforcement {
+pub fn enforcement() -> Enforcement {
     #[cfg(target_os = "linux")]
     {
-        Enforcement::Partial("rlimits and no_new_privs; Landlock and seccomp are not in this build")
+        if setpriv_available() {
+            Enforcement::Full
+        } else {
+            Enforcement::Partial(
+                "rlimits only; setpriv is not installed, so no_new_privs is absent, and Landlock and seccomp are not in this build",
+            )
+        }
     }
     #[cfg(not(target_os = "linux"))]
     {

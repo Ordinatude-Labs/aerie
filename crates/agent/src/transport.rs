@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use aerie_core::{AerieError, MachineId, RequestId, Result};
-use aerie_policy::CapabilitySet;
+use aerie_policy::{CapabilitySet, NetworkPolicy};
 use aerie_protocol::Envelope;
 use aerie_protocol::enrolment::EnrolmentReceipt;
 use aerie_protocol::messages::{
@@ -546,10 +546,15 @@ async fn run_remote_job(job: RemoteJob) {
             // The wire form is already the policy crate type, decoded from the
             // `none`, `hub`, or `allowlist` string.
             network_policy: start.network_policy,
-            // The allowlist policy has no configured addresses yet, so an
-            // `allowlist` job is refused by `wrap_policy` (fail closed) rather
-            // than run with no rules.
-            allowlist: None,
+            // A configured list reaches the wrapper only for an `allowlist`
+            // job. An empty list stays `None`, so `wrap_policy` refuses the
+            // job (fail closed) rather than run it with no rules.
+            allowlist: match start.network_policy {
+                NetworkPolicy::Allowlist if !config.network_allowlist.is_empty() => {
+                    Some(&config.network_allowlist)
+                }
+                _ => None,
+            },
             job_id: Some(&job_id),
             sink: Some(&events_ref),
             cancel: Some(&cancel),
