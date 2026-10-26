@@ -101,13 +101,79 @@ impl ApiError {
     }
 }
 
+/// One function that a client offers to the model.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ToolFunction {
+    /// The function name.
+    pub name: String,
+    /// The description that helps the model choose the function.
+    #[serde(default)]
+    pub description: String,
+    /// The JSON schema of the function arguments.
+    #[serde(default)]
+    pub parameters: serde_json::Value,
+}
+
+/// One tool that a client offers to the model.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Tool {
+    /// The tool kind. Aerie accepts `function`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// The function definition.
+    pub function: ToolFunction,
+}
+
+/// The function that the model asks to call.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ToolCallFunction {
+    /// The function name.
+    pub name: String,
+    /// The function arguments as a JSON string.
+    pub arguments: String,
+}
+
+/// One call that the model asks for.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ToolCall {
+    /// The call identifier. The client echoes it in the next turn.
+    pub id: String,
+    /// The tool kind. It is `function`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// The function name and its arguments.
+    pub function: ToolCallFunction,
+}
+
+impl ToolCall {
+    /// Builds one function call.
+    #[must_use]
+    pub fn new(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        arguments: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            kind: "function".to_owned(),
+            function: ToolCallFunction {
+                name: name.into(),
+                arguments: arguments.into(),
+            },
+        }
+    }
+}
+
 /// One message in a chat request or a chat reply.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ChatMessage {
     /// The role: `system`, `user`, or `assistant`.
     pub role: String,
-    /// The message text.
+    /// The message text. It is empty when the message carries tool calls.
     pub content: String,
+    /// The calls that the assistant asks for. It is absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCall>>,
 }
 
 /// One request to `POST /v1/chat/completions`.
@@ -123,6 +189,13 @@ pub struct ChatRequest {
     /// True when the client asked for server-sent events.
     #[serde(default)]
     pub stream: bool,
+    /// The tools that the client offers to the model.
+    #[serde(default)]
+    pub tools: Vec<Tool>,
+    /// The tool choice from the client. The endpoint accepts it and does not
+    /// use it.
+    #[serde(default)]
+    pub tool_choice: Option<serde_json::Value>,
 }
 
 impl ChatRequest {
@@ -135,6 +208,12 @@ impl ChatRequest {
             .find(|message| message.role.eq_ignore_ascii_case("user"))
             .map(|message| message.content.as_str())
     }
+
+    /// Returns true when the client offered at least one tool.
+    #[must_use]
+    pub fn requests_tools(&self) -> bool {
+        !self.tools.is_empty()
+    }
 }
 
 /// One choice in a chat completion.
@@ -144,7 +223,8 @@ pub struct Choice {
     pub index: u32,
     /// The reply message.
     pub message: ChatMessage,
-    /// Why the provider stopped. The hub returns `stop`.
+    /// Why the provider stopped. The hub returns `stop`, or `tool_calls` when
+    /// the message carries calls.
     pub finish_reason: String,
 }
 
@@ -177,8 +257,36 @@ impl ChatCompletion {
                 message: ChatMessage {
                     role: "assistant".to_owned(),
                     content,
+                    tool_calls: None,
                 },
                 finish_reason: "stop".to_owned(),
+            }],
+        }
+    }
+
+    /// Builds one reply that asks the client to call one or more functions.
+    ///
+    /// The message content is empty, and the finish reason is `tool_calls`.
+    #[must_use]
+    pub fn tool_calls(
+        id: String,
+        model: impl Into<String>,
+        created: i64,
+        tool_calls: Vec<ToolCall>,
+    ) -> Self {
+        Self {
+            id,
+            object: OBJECT.to_owned(),
+            created,
+            model: model.into(),
+            choices: vec![Choice {
+                index: 0,
+                message: ChatMessage {
+                    role: "assistant".to_owned(),
+                    content: String::new(),
+                    tool_calls: Some(tool_calls),
+                },
+                finish_reason: "tool_calls".to_owned(),
             }],
         }
     }
@@ -387,5 +495,54 @@ mod tests {
         assert_eq!(json["choices"][0]["message"]["role"], "assistant");
         assert_eq!(json["choices"][0]["message"]["content"], "hello");
         assert_eq!(json["choices"][0]["finish_reason"], "stop");
+        assert!(json["choices"][0]["message"].get("tool_calls").is_none());
+    }
+
+    #[test]
+    fn a_request_with_tools_is_accepted() {
+        let request = parse_request(
+            br#"{"model":"m","messages":[{"role":"user","content":"list"}],
+                 "tools":[{"type":"function","function":{"name":"aerie_run",
+                 "description":"run a command","parameters":{"type":"object"}}}],
+                 "tool_choice":"auto"}"#,
+        )
+        .unwrap();
+        assert!(request.requests_tools());
+        assert_eq!(request.tools[0].kind, "function");
+        assert_eq!(request.tools[0].function.name, "aerie_run");
+        assert_eq!(request.tool_choice, Some(json!("auto")));
+    }
+
+    #[test]
+    fn a_request_without_tools_offers_none() {
+        let request =
+            parse_request(br#"{"model":"m","messages":[{"role":"user","content":"list"}]}"#)
+                .unwrap();
+        assert!(!request.requests_tools());
+    }
+
+    #[test]
+    fn a_tool_call_reply_has_the_openai_shape() {
+        let call = ToolCall::new("call-1", "aerie_run", r#"{"argv":["uname"]}"#);
+        let reply = ChatCompletion::tool_calls("chatcmpl-1".to_owned(), "m", 7, vec![call]);
+        let json = serde_json::to_value(&reply).unwrap();
+        assert_eq!(json["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(json["choices"][0]["message"]["content"], "");
+        assert_eq!(
+            json["choices"][0]["message"]["tool_calls"][0]["id"],
+            "call-1"
+        );
+        assert_eq!(
+            json["choices"][0]["message"]["tool_calls"][0]["type"],
+            "function"
+        );
+        assert_eq!(
+            json["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+            "aerie_run"
+        );
+        assert_eq!(
+            json["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
+            r#"{"argv":["uname"]}"#
+        );
     }
 }

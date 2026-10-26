@@ -22,8 +22,9 @@ use aerie_core::{AerieError, Result};
 use aerie_llm::Config;
 use aerie_openai_api::{
     ApiError, ApiErrorCode, ChatCompletion, ChatCompletionChunk, MAX_BODY_BYTES, RequestError,
-    parse_request,
+    ToolCall, parse_request,
 };
+use aerie_policy::{CapabilitySet, PolicyBundle};
 use aerie_store::Store;
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
@@ -483,8 +484,18 @@ async fn turn<A: Api>(state: &A, user_id: &str, body: &[u8]) -> Response {
     }
 
     match state.ask(user_id, &prompt).await {
-        Ok(reply) if request.stream => stream_response(state.model(), reply),
-        Ok(reply) => json_response(200, &completion(state.model(), reply)),
+        Ok(reply) => {
+            if request.requests_tools()
+                && let Some(response) = tool_reply(state.model(), &reply)
+            {
+                return response;
+            }
+            if request.stream {
+                stream_response(state.model(), reply)
+            } else {
+                json_response(200, &completion(state.model(), reply))
+            }
+        }
         Err(error) => {
             tracing::error!(%error, "the chat turn failed");
             error_response(ApiErrorCode::Internal, "the chat turn failed")
@@ -713,6 +724,44 @@ fn reply_identity() -> (String, i64) {
 fn completion(model: &str, reply: String) -> ChatCompletion {
     let (id, created) = reply_identity();
     ChatCompletion::new(id, model, created, reply)
+}
+
+/// Builds the reply for one planner proposal, or `None` when the model reply
+/// is not a proposal.
+///
+/// The call is a proposal, not an action. The hub never runs it here.
+/// Execution stays on `aerie-hub plan --execute`, where a person confirms it.
+/// A tool call from an API client is a proposal and not an action.
+///
+/// When the gate refuses the proposal, the reply holds one sentence of content
+/// and no call, so a client is never handed a call that the hub would refuse.
+fn tool_reply(model: &str, reply: &str) -> Option<Response> {
+    let proposal = crate::planner::parse(reply).ok()?;
+    let bundle = PolicyBundle::from_json(crate::cli::DEFAULT_POLICY_BUNDLE).ok()?;
+    let capabilities = CapabilitySet::baseline();
+    if let Err(error) = crate::planner::gate(&proposal, &bundle, &capabilities) {
+        let reason = error.message().trim_end_matches('.');
+        return Some(json_response(
+            200,
+            &completion(model, format!("The hub refuses this tool call: {reason}.")),
+        ));
+    }
+    let (id, created) = reply_identity();
+    let count = REPLY_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let arguments = json!({
+        "argv": proposal.argv,
+        "machine": proposal.machine,
+        "reason": proposal.reason,
+    });
+    let call = ToolCall::new(
+        format!("call-{created}-{count}"),
+        "aerie_run",
+        arguments.to_string(),
+    );
+    Some(json_response(
+        200,
+        &ChatCompletion::tool_calls(id, model, created, vec![call]),
+    ))
 }
 
 /// Builds the event payloads for one complete reply.
@@ -1075,6 +1124,13 @@ mod tests {
 
     const BODY: &[u8] = br#"{"model":"ignored","messages":[{"role":"user","content":"hi"}]}"#;
 
+    const TOOLS_BODY: &[u8] =
+        br#"{"model":"ignored","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"aerie_run","description":"run a command","parameters":{"type":"object"}}}]}"#;
+
+    const PROPOSAL: &str = r#"{"argv":["uname","-a"],"machine":"m-1","reason":"kernel"}"#;
+
+    const REFUSED_PROPOSAL: &str = r#"{"argv":["rm","-rf","/"],"reason":"clean"}"#;
+
     /// Builds a UI directory with a shell, one asset, and a file outside it.
     async fn start_ui() -> (SocketAddr, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
@@ -1296,6 +1352,78 @@ mod tests {
             fake.prompts.lock().unwrap().as_slice(),
             &[("user-1".to_owned(), "hi".to_owned())]
         );
+    }
+
+    #[tokio::test]
+    async fn a_request_with_tools_answers_with_one_call() {
+        let (address, _fake) = start_with_reply(Options::default(), PROPOSAL).await;
+        let (status, body) = send(
+            address,
+            &head("POST", CHAT_PATH, Some("test-token"), TOOLS_BODY.len()),
+            TOOLS_BODY,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["choices"][0]["finish_reason"], "tool_calls");
+        let calls = body["choices"][0]["message"]["tool_calls"]
+            .as_array()
+            .unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(!calls[0]["id"].as_str().unwrap().is_empty());
+        assert_eq!(calls[0]["type"], "function");
+        assert_eq!(calls[0]["function"]["name"], "aerie_run");
+        let arguments: serde_json::Value =
+            serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            arguments,
+            json!({"argv":["uname","-a"],"machine":"m-1","reason":"kernel"})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_proposal_answers_with_content_and_no_call() {
+        let (address, _fake) = start_with_reply(Options::default(), REFUSED_PROPOSAL).await;
+        let (status, body) = send(
+            address,
+            &head("POST", CHAT_PATH, Some("test-token"), TOOLS_BODY.len()),
+            TOOLS_BODY,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["choices"][0]["finish_reason"], "stop");
+        let content = body["choices"][0]["message"]["content"].as_str().unwrap();
+        assert!(content.contains("refuses"), "{content}");
+        assert!(body["choices"][0]["message"].get("tool_calls").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_request_with_tools_answers_plain_content() {
+        let (address, _fake) = start_with_reply(Options::default(), "the reply").await;
+        let (status, body) = send(
+            address,
+            &head("POST", CHAT_PATH, Some("test-token"), TOOLS_BODY.len()),
+            TOOLS_BODY,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["choices"][0]["message"]["content"], "the reply");
+        assert_eq!(body["choices"][0]["finish_reason"], "stop");
+        assert!(body["choices"][0]["message"].get("tool_calls").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_request_without_tools_keeps_the_proposal_as_content() {
+        let (address, _fake) = start_with_reply(Options::default(), PROPOSAL).await;
+        let (status, body) = send(
+            address,
+            &head("POST", CHAT_PATH, Some("test-token"), BODY.len()),
+            BODY,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["choices"][0]["message"]["content"], PROPOSAL);
+        assert_eq!(body["choices"][0]["finish_reason"], "stop");
+        assert!(body["choices"][0]["message"].get("tool_calls").is_none());
     }
 
     #[tokio::test]

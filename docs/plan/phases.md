@@ -161,7 +161,7 @@ Status: started. Last update 2026-10-26.
 | The hub serves the built UI | done | `aerie-hub api --ui-dir` serves `ui/dist` with a traversal refusal and an SPA fallback; CORS is limited to listed origins |
 | The UI talks to the API | done | `createHttpChatClient` with bearer auth and mapped 401 and 413 errors, mock kept for tests |
 | Streaming | done | `stream: true` answers server-sent events with a chunk type, 200 character pieces split on character boundaries, and `[DONE]`; the reply is complete before it is split and the code says so |
-| Tool calls | pending | |
+| Tool calls | done | a request with `tools` answers `aerie_run` with `finish_reason: tool_calls` when the planner gate allows it, and with one sentence of content when it refuses; execution stays on `aerie-hub plan --execute` |
 | The full OpenAI surface (models, embeddings) | pending | |
 
 ## Phase 3 status

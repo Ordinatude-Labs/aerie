@@ -158,7 +158,14 @@ SHA-256. `aerie-hub api` serves `POST /v1/chat/completions` for an
 OpenAI-compatible client, with `Authorization: Bearer <token>`, and `GET
 /healthz` without a key. The model name in the request is ignored and the
 configured provider model is used. The listener is loopback by default and needs
-the mutual TLS configuration to bind anywhere else. `stream: true` answers server-sent events: one chunk per 200 character piece,
+the mutual TLS configuration to bind anywhere else. A request that carries `tools` may be answered with one `aerie_run` tool call and
+`finish_reason: tool_calls`. The proposal goes through the planner gate first, so
+a call the hub would refuse comes back as one sentence of content instead. The
+endpoint never executes the call: execution stays on `aerie-hub plan --execute`,
+where a person confirms it. A tool call from an API client is a proposal, not an
+action.
+
+`stream: true` answers server-sent events: one chunk per 200 character piece,
 split on character boundaries so a multi-byte character is never cut, then
 `[DONE]`. The reply is complete before it is split, and the code says so: this is
 a truthful event stream over a whole answer, not a token stream pretending to be
