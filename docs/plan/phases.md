@@ -191,7 +191,7 @@ Status: started. Last update 2026-10-26.
 | `unclassified enter`, `show`, `list`, `snapshot`, `triage`, `promote` | done | `aerie-hub unclassified`, audited with the case id and the stage, never the detail text |
 | Freeze mechanics: egress revoke, then SIGSTOP, then cgroup freeze, then a verified report | done | `crates/agent/src/freeze.rs`; the order is fixed and testable without root, a missing `cgroup.freeze` is not an error, and the report separates live processes from running ones |
 | Stop verification | done | `verify` reads the process group from `/proc`, counts listening sockets through `/proc/net/tcp` and the socket inodes, and errors rather than guessing when a table cannot be read |
-| A live caller for the freeze | pending | the store records no cancel reason and the hub sends one constant, so `runner::freeze_job_group` has no caller; it needs a reason column, the three wire codes, and a resume path |
+| A live caller for the freeze | done | migration 0019, `jobs.cancel_reason` from the closed set `owner`, `fleet`, `unclassified`; the hub sends the code, the agent maps it, an unknown code maps to `owner`, and an `unclassified` cancel freezes and then kills, with a `job.frozen` row that holds the counts and the summary |
 | Hold a frozen job until the owner decides, instead of killing it after the snapshot | pending | plan §7.40 |
 | A triage bot whose family is not in the bundle | pending | plan §7.40 |
 | Timer escalation, and dependent tasks waiting | pending | plan §7.40; no case leaves the lane on a timer, and no timer exists yet |

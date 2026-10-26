@@ -327,6 +327,10 @@ pub struct JobCancel {
     /// The job identifier.
     pub job_id: JobId,
     /// Why the hub cancelled the job.
+    ///
+    /// This field is a code from a closed set and not prose. The set is
+    /// `owner`, `fleet`, and `unclassified`. The agent reads the code to choose
+    /// the stop path, so a sender never puts free text here.
     pub reason: String,
 }
 

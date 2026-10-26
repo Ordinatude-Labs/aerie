@@ -195,7 +195,8 @@ pub async fn cancel_running_machine(pool: &SqlitePool, machine_id: &str) -> Resu
         ));
     }
     let result = sqlx::query(
-        "UPDATE jobs SET cancel_requested = 1 WHERE machine_id = ? AND status = 'running' AND cancel_requested = 0",
+        "UPDATE jobs SET cancel_requested = 1, cancel_reason = 'fleet' \
+         WHERE machine_id = ? AND status = 'running' AND cancel_requested = 0",
     )
     .bind(machine_id)
     .execute(pool)
@@ -214,7 +215,8 @@ pub async fn cancel_running_machine(pool: &SqlitePool, machine_id: &str) -> Resu
 /// Returns [`AerieError::Storage`] when the write fails.
 pub async fn cancel_running(pool: &SqlitePool) -> Result<u64> {
     let result = sqlx::query(
-        "UPDATE jobs SET cancel_requested = 1 WHERE status = 'running' AND cancel_requested = 0",
+        "UPDATE jobs SET cancel_requested = 1, cancel_reason = 'fleet' \
+         WHERE status = 'running' AND cancel_requested = 0",
     )
     .execute(pool)
     .await?;
@@ -347,6 +349,12 @@ mod tests {
 
         assert_eq!(cancel_running_machine(&pool, "m1").await.unwrap(), 1);
         assert_eq!(
+            crate::jobs::pending_cancel_reasons(&pool, "m1")
+                .await
+                .unwrap(),
+            vec![(mine, crate::jobs::CancelReason::Fleet)]
+        );
+        assert_eq!(
             crate::jobs::pending_cancels(&pool, "m1")
                 .await
                 .unwrap()
@@ -369,6 +377,12 @@ mod tests {
         let running = job(&pool, "m1").await;
         crate::jobs::mark_running(&pool, &running).await.unwrap();
         assert_eq!(cancel_running(&pool).await.unwrap(), 1);
+        assert_eq!(
+            crate::jobs::pending_cancel_reasons(&pool, "m1")
+                .await
+                .unwrap(),
+            vec![(running, crate::jobs::CancelReason::Fleet)]
+        );
         assert_eq!(
             crate::jobs::pending_cancels(&pool, "m1")
                 .await

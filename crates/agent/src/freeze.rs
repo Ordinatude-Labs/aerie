@@ -34,6 +34,12 @@ const STEP_CGROUP: &str = "cgroup freeze";
 /// The step name for the verify.
 const STEP_VERIFY: &str = "verify";
 /// The step name for the process group resume.
+///
+/// The resume path has no caller yet: the runner freezes a group and then kills
+/// it, so nothing brings a stopped group back. Holding a frozen job until the
+/// owner decides is the work that needs a resume, and it lands with the lane's
+/// control plane. The tests prove both directions in the meantime.
+#[allow(dead_code)]
 const STEP_RESUME: &str = "resume";
 
 /// One freeze, with the reason that the audit trail needs.
@@ -76,6 +82,7 @@ impl Freeze {
     ///
     /// Returns an error that names the resume step, for example when the group
     /// no longer exists.
+    #[allow(dead_code)]
     pub fn resume(&self) -> Result<()> {
         resume(self.pgid)
     }
@@ -88,6 +95,7 @@ impl Freeze {
     ///
     /// Returns an error that names the thaw step when the file exists and the
     /// write fails.
+    #[allow(dead_code)]
     pub fn thaw(&self) -> Result<bool> {
         match self.cgroup.as_deref() {
             Some(cgroup) => thaw(cgroup),
@@ -135,12 +143,6 @@ impl NftRevoke {
         Self {
             namespace: Some(PathBuf::from(format!("/proc/{pgid}/ns/net"))),
         }
-    }
-
-    /// Targets the network namespace of the calling process.
-    #[must_use]
-    pub fn current_namespace() -> Self {
-        Self { namespace: None }
     }
 }
 
@@ -260,6 +262,7 @@ pub fn freeze(pgid: u32, cgroup: Option<&Path>, egress: &mut dyn EgressRevoke) -
 ///
 /// Returns an error that names the resume step, for example when the group no
 /// longer exists.
+#[allow(dead_code)]
 pub fn resume(pgid: u32) -> Result<()> {
     signal_group(pgid, rustix::process::Signal::CONT, STEP_RESUME)
 }
@@ -273,6 +276,7 @@ pub fn resume(pgid: u32) -> Result<()> {
 ///
 /// Returns an error that names the thaw step when the file exists and the write
 /// fails.
+#[allow(dead_code)]
 pub fn thaw(cgroup: &Path) -> Result<bool> {
     set_cgroup_freeze(cgroup, "0", "cgroup thaw")
 }

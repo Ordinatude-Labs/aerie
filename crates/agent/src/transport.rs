@@ -524,7 +524,7 @@ struct RemoteJob {
     capabilities: CapabilitySet,
     start: JobStart,
     sink: tokio::sync::mpsc::UnboundedSender<String>,
-    cancel: tokio::sync::watch::Receiver<bool>,
+    cancel: tokio::sync::watch::Receiver<Option<Cancel>>,
     running: RunningJobs,
 }
 
@@ -619,7 +619,7 @@ async fn run_remote_job(job: RemoteJob) {
         loop {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             if crate::switch::engaged(&watch_dir) {
-                if watch_running.cancel(&watch_id) {
+                if watch_running.cancel(&watch_id, Cancel::Owner) {
                     tracing::warn!(job_id = %watch_id, "the local kill switch cancelled a job");
                 }
                 return;
@@ -688,11 +688,54 @@ async fn run_remote_job(job: RemoteJob) {
     running.finished(&job_id);
 }
 
+/// Why the hub asked to stop a job.
+///
+/// The set is closed. The runner freezes the process group only for
+/// [`Cancel::Unclassified`], because the unknown-failure lane keeps the process
+/// state as evidence. The other two codes kill the group.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Cancel {
+    /// The owner asked to stop the job.
+    Owner,
+    /// A fleet stop asked to stop the job.
+    Fleet,
+    /// The unknown-failure lane stopped the job.
+    Unclassified,
+}
+
+impl Cancel {
+    /// Returns the code that the wire carries.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Fleet => "fleet",
+            Self::Unclassified => "unclassified",
+        }
+    }
+
+    /// Returns the cancel for a wire code.
+    ///
+    /// An unknown code maps to [`Cancel::Owner`]. A code that this build does
+    /// not know must never freeze or hold a machine, and an owner cancel only
+    /// kills the group.
+    #[must_use]
+    pub fn from_code(code: &str) -> Self {
+        match code {
+            "fleet" => Self::Fleet,
+            "unclassified" => Self::Unclassified,
+            _ => Self::Owner,
+        }
+    }
+}
+
 /// The jobs that a session is running, so a cancel can reach one.
 #[derive(Clone, Debug, Default)]
 pub struct RunningJobs(
     std::sync::Arc<
-        std::sync::Mutex<std::collections::HashMap<String, tokio::sync::watch::Sender<bool>>>,
+        std::sync::Mutex<
+            std::collections::HashMap<String, tokio::sync::watch::Sender<Option<Cancel>>>,
+        >,
     >,
 );
 
@@ -704,8 +747,8 @@ impl RunningJobs {
     }
 
     /// Registers a job and returns the receiver that the runner watches.
-    fn start(&self, job_id: &str) -> tokio::sync::watch::Receiver<bool> {
-        let (sender, receiver) = tokio::sync::watch::channel(false);
+    fn start(&self, job_id: &str) -> tokio::sync::watch::Receiver<Option<Cancel>> {
+        let (sender, receiver) = tokio::sync::watch::channel(None);
         if let Ok(mut jobs) = self.0.lock() {
             jobs.insert(job_id.to_owned(), sender);
         }
@@ -719,18 +762,18 @@ impl RunningJobs {
         }
     }
 
-    /// Asks one job to stop.
+    /// Asks one job to stop, and says why.
     ///
     /// Returns false when the job is not running, so the caller can tell a
     /// cancel that landed from one that found nothing.
-    pub fn cancel(&self, job_id: &str) -> bool {
+    pub fn cancel(&self, job_id: &str, cancel: Cancel) -> bool {
         let Ok(jobs) = self.0.lock() else {
             return false;
         };
         let Some(sender) = jobs.get(job_id) else {
             return false;
         };
-        sender.send(true).is_ok()
+        sender.send(Some(cancel)).is_ok()
     }
 
     /// Returns the number of running jobs.
@@ -1182,17 +1225,22 @@ pub async fn session(
                                     .await;
                                 });
                             }
-                            Payload::JobCancel(cancel) => {
-                                let landed = running.cancel(&cancel.job_id.to_string());
+                            Payload::JobCancel(stop) => {
+                                // An unknown code must never freeze or hold a
+                                // machine, so it maps to an owner cancel.
+                                let cancel = Cancel::from_code(&stop.reason);
+                                let landed =
+                                    running.cancel(&stop.job_id.to_string(), cancel);
                                 // The reason is part of the record. A stop that
                                 // does not say why cannot be told apart from an
                                 // owner cancel, and the freeze path needs that
                                 // difference.
                                 tracing::info!(
-                                    job_id = %cancel.job_id,
+                                    job_id = %stop.job_id,
                                     landed,
                                     running = running.len(),
-                                    reason = %cancel.reason,
+                                    reason = %stop.reason,
+                                    cancel = %cancel.as_str(),
                                     "cancel requested"
                                 );
                             }
@@ -1386,6 +1434,25 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_cancel_code_maps_to_the_closed_set() {
+        assert_eq!(Cancel::from_code("owner"), Cancel::Owner);
+        assert_eq!(Cancel::from_code("fleet"), Cancel::Fleet);
+        assert_eq!(Cancel::from_code("unclassified"), Cancel::Unclassified);
+        // An unknown code must never freeze or hold a machine.
+        assert_eq!(Cancel::from_code("cancelled by the user"), Cancel::Owner);
+        assert_eq!(Cancel::from_code(""), Cancel::Owner);
+    }
+
+    #[tokio::test]
+    async fn a_running_job_receives_the_cancel_code() {
+        let running = RunningJobs::new();
+        let receiver = running.start("job-1");
+        assert!(running.cancel("job-1", Cancel::Unclassified));
+        assert_eq!(*receiver.borrow(), Some(Cancel::Unclassified));
+        assert!(!running.cancel("missing", Cancel::Owner));
+    }
 
     /// Writes a CA PEM file and returns its path.
     fn ca_file(name: &str, pems: &[String]) -> (tempfile::TempDir, PathBuf) {

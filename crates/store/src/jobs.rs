@@ -76,6 +76,49 @@ impl JobStatus {
     }
 }
 
+/// Why a cancel was asked for.
+///
+/// The set is closed. The unknown-failure lane stops a job in a different way
+/// from an owner cancel, so the reason travels with the request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CancelReason {
+    /// The owner asked to stop the job.
+    Owner,
+    /// A fleet stop asked to stop the job.
+    Fleet,
+    /// The unknown-failure lane stopped the job.
+    Unclassified,
+}
+
+impl CancelReason {
+    /// Returns the stored code.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Fleet => "fleet",
+            Self::Unclassified => "unclassified",
+        }
+    }
+
+    /// Returns the reason for a stored code.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AerieError::Integrity`] for a code that the schema does not
+    /// allow, which means that the row was edited by hand.
+    pub fn from_stored(stored: &str) -> Result<Self> {
+        match stored {
+            "owner" => Ok(Self::Owner),
+            "fleet" => Ok(Self::Fleet),
+            "unclassified" => Ok(Self::Unclassified),
+            other => Err(AerieError::Integrity(format!(
+                "the cancel reason {other} is not one that the schema allows"
+            ))),
+        }
+    }
+}
+
 /// A job to record.
 #[derive(Clone, Debug)]
 pub struct NewJob<'a> {
@@ -161,9 +204,25 @@ pub async fn next_queued(pool: &SqlitePool, machine_id: &str) -> Result<Option<Q
 ///
 /// Returns [`AerieError::NotFound`] when the job does not exist.
 pub async fn request_cancel(pool: &SqlitePool, job_id: &str) -> Result<()> {
+    request_cancel_with_reason(pool, job_id, CancelReason::Owner).await
+}
+
+/// Asks the listener to cancel a job, and records why.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when the job does not exist, and
+/// [`AerieError::Invalid`] when the job is not queued or running.
+pub async fn request_cancel_with_reason(
+    pool: &SqlitePool,
+    job_id: &str,
+    reason: CancelReason,
+) -> Result<()> {
     let result = sqlx::query(
-        "UPDATE jobs SET cancel_requested = 1 WHERE id = ? AND status IN ('queued', 'running')",
+        "UPDATE jobs SET cancel_requested = 1, cancel_reason = ? \
+         WHERE id = ? AND status IN ('queued', 'running')",
     )
+    .bind(reason.as_str())
     .bind(job_id)
     .execute(pool)
     .await?;
@@ -196,13 +255,48 @@ pub async fn pending_cancels(pool: &SqlitePool, machine_id: &str) -> Result<Vec<
     Ok(ids)
 }
 
-/// Clears the cancel flag, so one request sends one cancel.
+/// Returns the jobs of a machine that have a pending cancel, with the reason.
+///
+/// A pending flag without a stored reason reads as [`CancelReason::Owner`]. An
+/// old row predates the column, and an owner cancel only kills, so the default
+/// never freezes a machine.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails, and
+/// [`AerieError::Integrity`] for a stored reason that the schema does not
+/// allow.
+pub async fn pending_cancel_reasons(
+    pool: &SqlitePool,
+    machine_id: &str,
+) -> Result<Vec<(String, CancelReason)>> {
+    let rows = sqlx::query(
+        "SELECT id, cancel_reason FROM jobs WHERE machine_id = ? AND cancel_requested = 1 \
+         AND status IN ('queued', 'running')",
+    )
+    .bind(machine_id)
+    .fetch_all(pool)
+    .await?;
+    let mut cancels = Vec::with_capacity(rows.len());
+    for row in rows {
+        let id: String = row.try_get("id")?;
+        let stored: Option<String> = row.try_get("cancel_reason")?;
+        let reason = match stored {
+            Some(stored) => CancelReason::from_stored(&stored)?,
+            None => CancelReason::Owner,
+        };
+        cancels.push((id, reason));
+    }
+    Ok(cancels)
+}
+
+/// Clears the cancel flag and its reason, so one request sends one cancel.
 ///
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the update fails.
 pub async fn clear_cancel(pool: &SqlitePool, job_id: &str) -> Result<()> {
-    sqlx::query("UPDATE jobs SET cancel_requested = 0 WHERE id = ?")
+    sqlx::query("UPDATE jobs SET cancel_requested = 0, cancel_reason = NULL WHERE id = ?")
         .bind(job_id)
         .execute(pool)
         .await?;
@@ -1130,6 +1224,86 @@ mod tests {
         assert_eq!(status, "queued");
         assert!(code.is_none());
         assert!(job_status(store.pool(), "missing").await.is_err());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_cancel_records_the_reason_and_clears_it() {
+        let (store, dir, machine) = store_with_machine().await;
+        let job = new_job(store.pool(), &machine).await;
+        request_cancel_with_reason(store.pool(), &job, CancelReason::Unclassified)
+            .await
+            .unwrap();
+        assert_eq!(
+            pending_cancel_reasons(store.pool(), &machine)
+                .await
+                .unwrap(),
+            vec![(job.clone(), CancelReason::Unclassified)]
+        );
+        assert_eq!(
+            pending_cancels(store.pool(), &machine).await.unwrap(),
+            vec![job.clone()]
+        );
+        clear_cancel(store.pool(), &job).await.unwrap();
+        assert!(
+            pending_cancel_reasons(store.pool(), &machine)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT cancel_reason FROM jobs WHERE id = ?")
+                .bind(&job)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert!(stored.is_none(), "the reason was not cleared");
+
+        // The plain request keeps its signature and records an owner cancel.
+        request_cancel(store.pool(), &job).await.unwrap();
+        assert_eq!(
+            pending_cancel_reasons(store.pool(), &machine)
+                .await
+                .unwrap(),
+            vec![(job.clone(), CancelReason::Owner)]
+        );
+        let _ = dir;
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_unknown_stored_reason_is_an_integrity_error() {
+        let (store, dir, machine) = store_with_machine().await;
+        let job = new_job(store.pool(), &machine).await;
+        request_cancel(store.pool(), &job).await.unwrap();
+        // The CHECK refuses an unknown code on the normal path.
+        let refused = sqlx::query("UPDATE jobs SET cancel_reason = 'mystery' WHERE id = ?")
+            .bind(&job)
+            .execute(store.pool())
+            .await;
+        assert!(refused.is_err(), "the CHECK must refuse an unknown code");
+
+        // A row that bypassed the CHECK is caught on read. One connection is
+        // held, because the pragma applies to that connection only.
+        let mut conn = store.pool().acquire().await.unwrap();
+        sqlx::query("PRAGMA ignore_check_constraints = ON")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE jobs SET cancel_reason = 'mystery' WHERE id = ?")
+            .bind(&job)
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        drop(conn);
+        let error = pending_cancel_reasons(store.pool(), &machine)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, AerieError::Integrity(_)),
+            "an unknown stored reason must be an integrity error, got {error:?}"
+        );
+        let _ = dir;
         store.close().await;
     }
 

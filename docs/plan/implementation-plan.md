@@ -4034,7 +4034,7 @@ that only lives in a commit message is lost on the next clone.
 | 42 | A derived signing key had a zero fallback. | `approvals::derive_signing_key` returned `[0u8; 32]` when the HKDF expand step failed, with a comment that the failure cannot happen. The failure cannot happen, and the fallback was a fixed key that anyone who reads the source knows: an impossible branch had a catastrophic answer, and the criteria module copied it. `crates/store/src/kdf.rs` now holds a one-block HKDF-Expand built on the RFC 4231-tested HMAC in the policy crate, so the derivation has no error path at all. A test proves the output is byte-identical to the `hkdf` crate, so keys derived before the change stay valid. | 7.46, 7.49.26 |
 | 43 | The workflow loader picked the initial state by name order. | JSON objects carry no order after parsing, so the loader took the first state name in canonical byte order as the initial state, which made `AwaitingChecks` start before `Implementing` by accident of the alphabet. Renaming a state would have moved where every new instance starts, and nothing in the definition said so. The definition now names `initial`, and the loader refuses a name that no state uses. | 7.39, 7.49.27 |
 | 44 | Entering the unknown-failure lane stopped every machine. | The lane's entry path called `fleet::set_hold`, the global hold, so one bot that reported confusion stopped dispatch on the whole fleet. The plan says the freeze stops the job, unassigns the bot, and leaves unrelated work running, and a global hold breaks the third part. Entry now holds only the machine that the case names, through `fleet::hold_machine`; a case without a machine holds nothing, and a test asserts that the global hold stays clear. | 7.40, 7.49.28 |
-| 45 | The agent dropped the reason that came with a stop. | `job.cancel` carries `reason`, the agent read `job_id` only, and the value went nowhere, so a stop could not be told apart from an owner cancel. The freeze path needs exactly that difference, because an owner cancel is a kill and an unknown-failure stop is a freeze and then a kill. The reason is now part of the agent's record. The hub side still sends one constant string and the store records no reason, so the freeze entry point has no live caller yet, and the phase table says so. | 7.40, 7.49.29 |
+| 45 | The agent dropped the reason that came with a stop. | `job.cancel` carries `reason`, the agent read `job_id` only, and the value went nowhere, so a stop could not be told apart from an owner cancel. The freeze path needs exactly that difference, because an owner cancel is a kill and an unknown-failure stop is a freeze and then a kill. The reason is now part of the agent's record, and the chain is closed: the store keeps `cancel_reason` from a closed set of three codes, the hub sends the code, the agent maps it, and an `unclassified` cancel freezes the group and audits the report before the kill. | 7.40, 7.49.29 |
 | 46 | A correct freeze reported itself as incomplete. | The report counted every process it could see and called the freeze done only at zero, but a freeze stops a process and keeps it alive, so a group that was correctly held reported `partial` and the stop could never satisfy its own check. The report now separates live processes from running ones: a freeze is complete when no process can run and no socket still listens, and the live count is the evidence that the process was held and not killed. | 7.40, 7.49.29 |
 
 #### 7.49.3 Rules a later phase must not undo
@@ -7033,10 +7033,19 @@ agent read past: it cancelled on the job identifier and dropped the text. An
 owner cancel and an unknown-failure stop therefore arrived identical, so the
 agent had nothing to branch on. The reason is now in the agent's record.
 
-The remaining gap is on the hub side, where every cancel still says the same
-thing and the store records no reason. Closing it means a column, a wire
-semantic for the three codes, and a resume path that holds a stopped job until
-the owner decides instead of killing it after the snapshot. The phase table lists
-that work rather than implying the lane's freeze is finished.
+The hub side was the larger half of the break. Every cancel carried one
+constant string, and the store recorded no reason at all, so even a fixed agent
+had nothing to branch on. `jobs.cancel_reason` now holds one of three codes,
+`owner`, `fleet`, or `unclassified`, the CHECK holds the whole set, and the hub
+sends the code on the wire. A code that the agent does not know maps to `owner`,
+because an unknown code must never freeze a group or hold a machine. The audit
+row for a freeze carries the counts and the one-line summary, so a partial freeze
+is visible instead of being dropped.
+
+What is still open is the decision after the snapshot. The runner freezes, records
+the report, and then kills, because a stopped job has nowhere to go once the
+session ends. Holding it until the owner decides needs a resume path over the
+wire, and the phase table lists that work rather than implying the stage is
+finished.
 
 See rows 45 and 46.

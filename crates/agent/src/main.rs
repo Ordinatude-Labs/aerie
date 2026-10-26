@@ -15,11 +15,9 @@ mod config;
 mod doctor;
 mod egress;
 // The freeze stage of the unknown-failure lane stops a job group with signals,
-// so it exists only on Unix. The runner entry point is `pub(crate)` because the
-// cancel channel carries no reason yet, so the items have no caller in the
-// binary; the unit tests prove them.
+// so it exists only on Unix. The runner calls it when a cancel carries the
+// `unclassified` code; the remaining items are proven by the unit tests.
 #[cfg(unix)]
-#[allow(dead_code)]
 mod freeze;
 // The file tool is the only caller of these operations and it lands with the
 // transfer work. The unit tests exercise them until then.

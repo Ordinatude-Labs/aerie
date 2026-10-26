@@ -23,6 +23,7 @@ use serde_json::json;
 use tokio::io::AsyncReadExt;
 
 use crate::config::AgentConfig;
+use crate::transport::Cancel;
 
 /// The result of one job.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -130,8 +131,11 @@ pub struct JobSpec<'a> {
     pub job_id: Option<&'a str>,
     /// Where the events go, when a caller is watching.
     pub sink: Option<&'a EventSink>,
-    /// Set to true when the caller wants the process tree killed.
-    pub cancel: Option<&'a tokio::sync::watch::Receiver<bool>>,
+    /// The cancel signal, with the reason when one arrives.
+    ///
+    /// The runner kills the process group for every reason. An
+    /// [`Cancel::Unclassified`] value freezes the group first.
+    pub cancel: Option<&'a tokio::sync::watch::Receiver<Option<Cancel>>>,
 }
 
 /// The exit status that the limit script returns when a limit cannot be set.
@@ -421,13 +425,22 @@ pub async fn run(
             None
         }
         () = tokio::time::sleep(*timeout) => Some(Stop::Timeout),
-        () = wait_for_cancel(*cancel) => Some(Stop::Cancel),
+        reason = wait_for_cancel(*cancel) => Some(Stop::Cancel(reason)),
     };
     if stopped.is_some() {
+        // The unknown-failure lane keeps the process state as evidence, so the
+        // group is frozen before the kill. The other reasons kill only.
+        #[cfg(unix)]
+        if matches!(stopped, Some(Stop::Cancel(Cancel::Unclassified))) {
+            freeze_before_kill(store, machine_id, &job_id, leader, |pgid| {
+                freeze_job_group(pgid, None, "unclassified")
+            })
+            .await;
+        }
         let _ = kill_group(&child);
     }
     let timed_out = matches!(stopped, Some(Stop::Timeout));
-    let cancelled = matches!(stopped, Some(Stop::Cancel));
+    let cancelled = matches!(stopped, Some(Stop::Cancel(_)));
 
     let status = child
         .wait()
@@ -561,24 +574,23 @@ fn kill_group(child: &tokio::process::Child) -> std::io::Result<()> {
 enum Stop {
     /// The wall-clock limit was reached.
     Timeout,
-    /// The caller asked for a cancel.
-    Cancel,
+    /// The caller asked for a cancel, and named the reason.
+    Cancel(Cancel),
 }
 
-/// Resolves when the caller cancels, or never when nobody is watching.
-async fn wait_for_cancel(cancel: Option<&tokio::sync::watch::Receiver<bool>>) {
+/// Resolves with the cancel that the caller sent, or never when nobody is
+/// watching.
+async fn wait_for_cancel(cancel: Option<&tokio::sync::watch::Receiver<Option<Cancel>>>) -> Cancel {
     let Some(cancel) = cancel else {
-        std::future::pending::<()>().await;
-        return;
+        return std::future::pending::<Cancel>().await;
     };
     let mut cancel = cancel.clone();
     loop {
-        if *cancel.borrow() {
-            return;
+        if let Some(value) = *cancel.borrow() {
+            return value;
         }
         if cancel.changed().await.is_err() {
-            std::future::pending::<()>().await;
-            return;
+            return std::future::pending::<Cancel>().await;
         }
     }
 }
@@ -756,13 +768,9 @@ fn group_members(leader: Option<u32>) -> Vec<u32> {
 /// process state is evidence and a kill destroys it. An owner cancel does not
 /// call it: that path kills the group, and a kill is the design there.
 ///
-/// The hub names the reason in `JobCancel`, but the runner receives the cancel
-/// as a plain boolean. No caller in this crate can pass the reason yet, so this
-/// entry point stays `pub(crate)` and unused until the cancel channel carries
-/// the reason. The freeze order and the report are proven by the tests in
+/// The freeze order and the report are proven by the tests in
 /// [`crate::freeze`].
 #[cfg(unix)]
-#[allow(dead_code)] // No caller can name the reason yet; see the doc comment.
 pub(crate) fn freeze_job_group(
     pgid: u32,
     cgroup: Option<&std::path::Path>,
@@ -770,6 +778,67 @@ pub(crate) fn freeze_job_group(
 ) -> Result<crate::freeze::Report> {
     let freeze = crate::freeze::Freeze::new(pgid, cgroup, reason);
     freeze.freeze(&mut crate::freeze::NftRevoke::for_group(pgid))
+}
+
+/// Freezes the group of an unclassified stop and records the report.
+///
+/// The audit row is written for a partial report as well, so a freeze that did
+/// not complete is visible. A failed freeze writes a row with the error, so no
+/// report is dropped silently. The job still ends `cancelled`: the freeze
+/// keeps evidence, and it does not decide the job result.
+#[cfg(unix)]
+async fn freeze_before_kill(
+    store: &aerie_store::Store,
+    machine_id: &str,
+    job_id: &str,
+    leader: Option<u32>,
+    freeze: impl FnOnce(u32) -> Result<crate::freeze::Report>,
+) {
+    let Some(pgid) = leader else {
+        tracing::warn!(job_id = %job_id, "the frozen job has no process group");
+        return;
+    };
+    match freeze(pgid) {
+        Ok(report) => {
+            if let Err(error) = audit(
+                store,
+                machine_id,
+                "job.frozen",
+                &json!({
+                    "job_id": job_id,
+                    "frozen": report.frozen,
+                    "live_processes": report.live_processes,
+                    "running_processes": report.running_processes,
+                    "listening_sockets": report.listening_sockets,
+                    "summary": report.summary(),
+                }),
+            )
+            .await
+            {
+                tracing::warn!(%error, job_id = %job_id, "audit row for job.frozen failed");
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, job_id = %job_id, "the freeze failed");
+            if let Err(audit_error) = audit(
+                store,
+                machine_id,
+                "job.frozen",
+                &json!({
+                    "job_id": job_id,
+                    "frozen": false,
+                    "live_processes": 0,
+                    "running_processes": 0,
+                    "listening_sockets": 0,
+                    "error": error.to_string(),
+                }),
+            )
+            .await
+            {
+                tracing::warn!(%audit_error, job_id = %job_id, "audit row for job.frozen failed");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1108,7 +1177,7 @@ mod tests {
         let file = dir.path().join("wait.txt");
         std::fs::write(&file, "x\n").unwrap();
         let path = file.to_string_lossy().into_owned();
-        let (sender, receiver) = tokio::sync::watch::channel(false);
+        let (sender, receiver) = tokio::sync::watch::channel(None);
         let argv = argv(&["tail", "-f", &path]);
         let spec = JobSpec {
             cwd: None,
@@ -1128,13 +1197,115 @@ mod tests {
         let running = run(&config, &bundle, &caps, &store, &spec);
         let cancel = async {
             tokio::time::sleep(Duration::from_millis(200)).await;
-            let _ = sender.send(true);
+            let _ = sender.send(Some(Cancel::Owner));
         };
         let (outcome, ()) = tokio::join!(running, cancel);
         let outcome = outcome.unwrap();
         assert!(outcome.cancelled);
         assert!(!outcome.timed_out);
         assert_eq!(outcome.signal, Some(9));
+        store.close().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_partial_freeze_report_is_written_and_never_dropped() {
+        let (store, dir, machine) = fixture().await;
+        let report = crate::freeze::Report {
+            frozen: false,
+            live_processes: 2,
+            running_processes: 1,
+            listening_sockets: 1,
+        };
+        freeze_before_kill(&store, &machine, "job-1", Some(0), |_| Ok(report)).await;
+        let rows = audit_rows(&store).await;
+        let (action, detail) = rows
+            .iter()
+            .find(|(action, _)| action == "job.frozen")
+            .expect("no job.frozen row");
+        assert_eq!(action, "job.frozen");
+        assert_eq!(detail["job_id"], "job-1");
+        assert_eq!(detail["frozen"], false);
+        assert_eq!(detail["live_processes"], 2);
+        assert_eq!(detail["running_processes"], 1);
+        assert_eq!(detail["listening_sockets"], 1);
+
+        // A failed freeze is recorded as well, so no report is dropped
+        // silently.
+        freeze_before_kill(&store, &machine, "job-2", Some(0), |_| {
+            Err(AerieError::PolicyDenied(
+                "the test revoke refused".to_owned(),
+            ))
+        })
+        .await;
+        let rows = audit_rows(&store).await;
+        let (_, detail) = rows
+            .iter()
+            .rev()
+            .find(|(action, _)| action == "job.frozen")
+            .expect("no job.frozen row for the failed freeze");
+        assert_eq!(detail["job_id"], "job-2");
+        assert_eq!(detail["frozen"], false);
+        assert!(
+            detail["error"]
+                .as_str()
+                .is_some_and(|text| text.contains("the test revoke refused")),
+            "the row does not hold the error: {detail}"
+        );
+        let _ = dir;
+        store.close().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unclassified_cancel_writes_the_freeze_row() {
+        let (store, dir, machine) = fixture().await;
+        let config = AgentConfig {
+            allowed_roots: vec![dir.path().to_string_lossy().into_owned()],
+            ..AgentConfig::default()
+        };
+        let file = dir.path().join("wait.txt");
+        std::fs::write(&file, "x\n").unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let (sender, receiver) = tokio::sync::watch::channel(None);
+        let argv = argv(&["tail", "-f", &path]);
+        let spec = JobSpec {
+            cwd: None,
+            machine_id: &machine,
+            spill_root: dir.path(),
+            argv: &argv,
+            timeout: Duration::from_secs(30),
+            egress: crate::egress::EgressMode::Off,
+            network_policy: aerie_policy::NetworkPolicy::None,
+            allowlist: None,
+            job_id: None,
+            sink: None,
+            cancel: Some(&receiver),
+        };
+        let bundle = bundle();
+        let caps = caps();
+        let running = run(&config, &bundle, &caps, &store, &spec);
+        let cancel = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let _ = sender.send(Some(Cancel::Unclassified));
+        };
+        let (outcome, ()) = tokio::join!(running, cancel);
+        let outcome = outcome.unwrap();
+        assert!(outcome.cancelled, "the job must still end cancelled");
+
+        let job = newest_job(&store).await;
+        let rows = audit_rows(&store).await;
+        let (_, detail) = rows
+            .iter()
+            .find(|(action, _)| action == "job.frozen")
+            .expect("an unclassified cancel wrote no job.frozen row");
+        assert_eq!(detail["job_id"], job);
+        // A host without `nft` or root records a failed freeze. The row is the
+        // record either way, so the test checks its shape and not its verdict.
+        assert!(detail["frozen"].is_boolean());
+        assert!(detail["live_processes"].is_u64());
+        assert!(detail["running_processes"].is_u64());
+        assert!(detail["listening_sockets"].is_u64());
         store.close().await;
     }
 

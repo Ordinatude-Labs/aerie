@@ -883,13 +883,15 @@ async fn send_cancels<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    for id in aerie_store::jobs::pending_cancels(context.store.pool(), &handle.machine_id).await? {
+    for (id, reason) in
+        aerie_store::jobs::pending_cancel_reasons(context.store.pool(), &handle.machine_id).await?
+    {
         let Ok(job_id) = aerie_core::JobId::parse(&id) else {
             continue;
         };
         let cancel = Envelope::new(Payload::JobCancel(JobCancel {
             job_id,
-            reason: "cancelled by the user".to_owned(),
+            reason: reason.as_str().to_owned(),
         }));
         let bytes = cancel.to_bytes()?;
         sink.send(Message::Text(
@@ -2138,9 +2140,13 @@ mod integration {
         aerie_store::jobs::mark_running(store.pool(), &job_id)
             .await
             .unwrap();
-        aerie_store::jobs::request_cancel(store.pool(), &job_id)
-            .await
-            .unwrap();
+        aerie_store::jobs::request_cancel_with_reason(
+            store.pool(),
+            &job_id,
+            aerie_store::jobs::CancelReason::Fleet,
+        )
+        .await
+        .unwrap();
 
         let mut cancelled = false;
         for _ in 0..20 {
@@ -2151,6 +2157,10 @@ mod integration {
             };
             if let Payload::JobCancel(cancel) = envelope.message {
                 assert_eq!(cancel.job_id.to_string(), job_id);
+                assert_eq!(
+                    cancel.reason, "fleet",
+                    "the wire carries the reason code and not prose"
+                );
                 cancelled = true;
                 break;
             }
