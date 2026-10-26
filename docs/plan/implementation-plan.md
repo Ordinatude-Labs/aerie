@@ -125,6 +125,17 @@ Design input, not verified facts:
 - The pipeline post cites four studies. Aerie does not depend on their numbers. Before Aerie quotes a figure in its own docs or UI, the study must be read and the figure checked: Zhong et al. (test gaming, 54% to 9%), Wataoka et al. (self-preference bias), Cemri et al. (multi-agent failure modes), and Wu (silent-failure taxonomy).
 - The design keeps the mechanism and drops the number. For example, the quality gate keeps planted defects and hidden examples, and does not hardcode a recall target from a paper.
 
+## 4.2 Supported build targets
+
+| Target | State | How it is built |
+|---|---|---|
+| Linux x86_64 | works, checked on every commit | `scripts/check.sh` |
+| Windows x86_64 | builds, hub installs, agent refuses jobs | `installer/windows/build.sh` in a container |
+| macOS, FreeBSD | not built yet | Phase 10 |
+
+A target is only "works" when a build runs, not when the code is claimed to be
+portable. Finding 30 is what that costs.
+
 ## 5. Architecture
 
 ```mermaid
@@ -3925,6 +3936,7 @@ that only lives in a commit message is lost on the next clone.
 | 27 | The command line talks to the listener over a Unix socket, not the database. | The first version wrote a job row straight into the shared store. That works on one host and fails the moment the command line is not on the hub, and it needs the store, which is the hub's private state. A socket at `0600` lets the operating system decide who may use it. | 7.3, 7.49.12 |
 | 28 | A refusal carries its code across the channel, and the message without the prefix. | The first version rebuilt `policy_denied` from `error.to_string()`, which already starts with the prefix, so a caller saw the phrase twice. `AerieError::message` exists for this. | 7.3, 7.49.12 |
 | 29 | The host name comes from the kernel, not from `HOSTNAME`. | The agent and the store read the environment variable, which a service does not set, so the fleet view showed `unknown`. An operator cannot tell two machines apart, and the enrolment attempt identifier no longer depends on it. | 7.2, 7.49.13 |
+| 30 | The agent has a Windows process-tree kill, and the admin helpers are gated to Unix. | The runner called `kill_group`, which existed only under `cfg(unix)`, so the agent did not compile for Windows at all. A Linux-only build and a Linux-only check hid it until the first cross-compile. The Windows path uses `taskkill /T` after a new process group; the admin channel's request handlers are `cfg(unix)` because the socket is. | 7.2, 7.49.14 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -4159,6 +4171,31 @@ and returns an error rather than a placeholder when neither works.
 
 This is also why the enrolment attempt identifier no longer derives from the host
 name: an identity that depends on the environment is not an identity.
+
+#### 7.49.14 The Windows build
+
+The first cross-compile of the workspace for Windows failed, and the reason is
+worth keeping: the agent's runner called `kill_group` unconditionally, and the
+function existed only under `cfg(unix)`. The workspace had never been built for
+Windows, so nothing noticed.
+
+The fix is a Windows tree kill: the child gets `CREATE_NEW_PROCESS_GROUP`, and a
+cancel or a timeout calls `taskkill /PID <pid> /T /F`. It is the platform's way
+to reach a grandchild; the group flag alone does not.
+
+The admin channel's request handlers are now `cfg(unix)`, because the socket is.
+On Windows the command line reports that the channel needs a Unix host instead of
+compiling code that cannot run.
+
+The installer path is [docs/operations/windows-installer.md](../operations/windows-installer.md):
+a two-stage container builds the binaries with mingw and compiles the Inno Setup
+script under Wine. A build produces `dist/windows/aerie-<version>-setup.exe`, and
+this machine produced one.
+
+What the installer is not: the Windows agent refuses every job, because egress
+isolation is a Linux namespace; it has no service wrapper; the artefact is
+unsigned. The installer is honest about the first two in the documentation and
+the third in the release gate.
 
 ## 8. Data model
 

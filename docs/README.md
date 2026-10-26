@@ -102,6 +102,7 @@ This folder is the design source of record. A code change that alters behaviour 
 | [doctor.md](operations/doctor.md) | Pre-flight and post-change checks. |
 | [backup-and-restore.md](operations/backup-and-restore.md) | Encrypted, signed, restore-tested backups. |
 | [upgrade-and-rollback.md](operations/upgrade-and-rollback.md) | Upgrade and rollback. |
+| [windows-installer.md](operations/windows-installer.md) | The Windows installer: what it does, how to build it in a container, and how to sign it. |
 
 ## Decisions
 

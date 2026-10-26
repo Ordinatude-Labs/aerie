@@ -134,6 +134,25 @@ The running record of what the build proved is plan
 | Output gap detection | done | migration 0007, `jobs::missing_seqs`, `transport::integration::a_lost_chunk_fails_the_job_without_dropping_the_session` |
 | An admin channel, so the command line does not open the store | done | `crates/hub/src/admin.rs`, `admin.sock` at `0600` |
 | Two fake agents against one listener, with a restart | done | `transport::integration::two_machines_run_their_own_jobs_and_the_queue_survives_a_restart` |
+
+### Phase 2 status
+
+Status: partial. Last update 2026-10-25.
+
+| Work package | State | Evidence |
+|---|---|---|
+| Installer: preflight checks | done | `crates/installer/src/preflight.rs` |
+| Installer: the plan and `--dry-run` | done | `crates/installer/src/plan.rs`, `aerie-install` |
+| Installer: the interactive walkthrough | pending | This build prints the plan and refuses `--apply` |
+| Tailscale detection, MagicDNS, certificate, Funnel refusal | done | `crates/installer/src/tailscale.rs` |
+| `tailscale serve` and the HTTPS check | partial | The command is planned; applying it is pending |
+| Windows installer built in a container | done | `installer/windows/`, `docs/operations/windows-installer.md` |
+| Direct LAN mode with mutual TLS | pending | |
+| Run the verification pipeline for Tailscale and Aerie artefacts | pending | |
+| Hardened mode | pending | |
+| Sandbox rule engine | pending | |
+| Service units | pending | |
+| Doctor | partial | `aerie-agent check` and `aerie-hub store status` exist |
 | Kill switch, remote cancellation, fleet emergency stop | pending | |
 | Backup job scaffolding | pending | |
 | CLI test client | pending | |

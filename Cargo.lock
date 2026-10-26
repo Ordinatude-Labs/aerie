@@ -75,8 +75,13 @@ name = "aerie-installer"
 version = "0.0.0"
 dependencies = [
  "aerie-core",
+ "clap",
+ "rustix",
  "serde",
  "serde_json",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

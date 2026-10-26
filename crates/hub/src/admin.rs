@@ -182,10 +182,12 @@ fn refused(code: &str, message: &str) -> Response {
 
 /// Turns an error into a refusal, so a caller sees the reason instead of a
 /// closed socket.
+#[cfg(unix)]
 fn from_error(error: &AerieError) -> Response {
     refused(error.code(), error.message())
 }
 
+#[cfg(unix)]
 async fn answer(context: &Arc<HubContext>, request: Request) -> Response {
     match request {
         Request::Run {
@@ -207,6 +209,7 @@ async fn answer(context: &Arc<HubContext>, request: Request) -> Response {
     }
 }
 
+#[cfg(unix)]
 async fn status(context: &Arc<HubContext>, job: &str) -> Response {
     let pool = context.store.pool();
     let (status, exit_code) = match aerie_store::jobs::job_status(pool, job).await {
@@ -233,6 +236,7 @@ async fn status(context: &Arc<HubContext>, job: &str) -> Response {
     }
 }
 
+#[cfg(unix)]
 async fn queue(
     context: &Arc<HubContext>,
     machine: &str,

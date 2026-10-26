@@ -53,6 +53,25 @@ already has the answer locally.
 The triggers come back at the release phase, when a pull request needs a gate
 that does not depend on the author's machine.
 
+## Windows builds
+
+The Windows binaries and the Windows installer are built on Linux, in a
+container. No Windows host and no MSVC licence are needed.
+
+```bash
+installer/windows/build.sh                 # writes dist/windows/aerie-<version>-setup.exe
+DOCKER="sudo -n docker" installer/windows/build.sh
+```
+
+The build cross-compiles for `x86_64-pc-windows-gnu` and compiles the Inno Setup
+script under Wine. See
+[docs/operations/windows-installer.md](docs/operations/windows-installer.md) for
+what the installer does, how to sign the artefact, and how to run the build as a
+one-shot service in Dokploy.
+
+A Windows build is not part of `scripts/check.sh`: it takes minutes and pulls a
+large image. Run it when you touch the agent, the hub, or the installer script.
+
 ## Node
 
 The UI needs Node 24 or later. `ui/.nvmrc` and the root `.nvmrc` pin it, and

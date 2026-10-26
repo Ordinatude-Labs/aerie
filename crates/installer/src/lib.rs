@@ -12,6 +12,10 @@ use std::net::{IpAddr, SocketAddr};
 
 use aerie_core::{AerieError, Result};
 
+pub mod plan;
+pub mod preflight;
+pub mod tailscale;
+
 /// A bind address with its transport facts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BindCheck {

@@ -207,6 +207,13 @@ pub async fn run(
         // Own process group, so a cancel or a timeout can kill the whole tree.
         command.process_group(0);
     }
+    #[cfg(windows)]
+    {
+        // A new process group, so `taskkill /T` reaches the whole tree.
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        use std::os::windows::process::CommandExt as _;
+        command.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    }
 
     let mut child = command
         .spawn()
@@ -264,6 +271,27 @@ pub async fn run(
         chunks: chunks.load(std::sync::atomic::Ordering::Relaxed),
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
     })
+}
+
+/// Kills the job's process tree on Windows.
+#[cfg(windows)]
+fn kill_group(child: &tokio::process::Child) -> std::io::Result<()> {
+    let Some(pid) = child.id() else {
+        return Ok(());
+    };
+    let status = std::process::Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "taskkill exited with {status}"
+        )))
+    }
 }
 
 /// Why a job stopped before its streams ended.
@@ -378,6 +406,11 @@ async fn read_stream(
     Ok(())
 }
 
+/// Kills the job's process tree.
+///
+/// The two platforms name the tree differently and have no common call. Unix
+/// signals the process group. Windows asks `taskkill` for the tree, because the
+/// group flag alone does not reach a grandchild.
 #[cfg(unix)]
 fn kill_group(child: &tokio::process::Child) -> std::io::Result<()> {
     use rustix::process::{Pid, Signal, kill_process_group};

@@ -1,0 +1,26 @@
+# Builds the Windows installer on a Docker host that Dokploy manages.
+#
+# Dokploy deploys services, so this file builds an image and leaves the artefact
+# in a named volume. It is a build job, not a server: run it once, read the file,
+# stop it.
+#
+#   docker compose -f installer/windows/compose.dokploy.yml up --build
+#   docker compose -f installer/windows/compose.dokploy.yml run --rm --entrypoint sh build
+#     # then: ls -l /out
+#
+# In Dokploy: create a Compose service from this file, deploy once, then open a
+# terminal on the container and copy the file out. The volume is `aerie-dist`.
+services:
+  build:
+    build:
+      context: ../..
+      dockerfile: installer/windows/Dockerfile
+      target: artefacts
+      args:
+        APP_VERSION: "0.0.0"
+    volumes:
+      - aerie-dist:/out
+    restart: "no"
+
+volumes:
+  aerie-dist:
