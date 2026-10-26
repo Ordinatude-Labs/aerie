@@ -126,7 +126,7 @@ The running record of what the build proved is plan
 | Cancellation over the session | done | `aerie-hub cancel`, `RunningJobs`, `runner::wait_for_cancel` |
 | A machine starts `pending` and becomes `active` on first use | done | `enrolment::tests::a_new_machine_is_pending_until_it_connects` |
 | Pruning an abandoned enrolment | done | `machine prune` |
-| PTY, disabled by default | partial | The gate, the audit, the argument-vector approval hash, and raw mode on the local terminal are in. An approval is checked in the agent's own store, so an approved R2 terminal opens only where the agent shares the hub database; the signed grant has to travel in the open request |
+| PTY, disabled by default | done | The gate, the audit, raw mode on the local terminal, and a signed grant that travels in the open request: the agent verifies it with the hub key, refuses another machine's grant, an expired one, a replayed one, and a bad signature |
 | Orphan detection across the process tree | done | `runner.rs` scans the group through `/proc`, kills survivors, and writes `job.orphans_killed`; a Linux test covers it |
 | Egress baseline: network namespace with loopback only | done | `crates/agent/src/egress.rs`, probe re-execs the agent |
 | nftables rules inside the namespace and an allowlist | done | `network_allowlist` in the agent config supplies addresses and ports; the runner applies a drop-by-default ruleset before the job, and an empty list still refuses |
@@ -146,7 +146,7 @@ Status: partial. Last update 2026-10-26.
 | File read and write over the session | done | `FileRead`, `FileWrite`, `FileResult`, `guard::check_path` first, 1 MiB read cap, locked atomic write, one audit row per operation |
 | Policy classification | done | `crates/policy`, R0 to R3, hard deny |
 | Software verification of an install | done | migration 0013, `crates/store/src/artefacts.rs`, `aerie-hub artefact verify`; an R3 installer job names a file with a verified hash and signature, the hash is rechecked at queue time and again in the agent before it executes |
-| Audit coverage of every sensitive action | done | Jobs, files, machines, approvals, the fleet, backups, chat turns, planner steps, API requests, API refusals, and provider calls are recorded, each with lengths or identifiers and never with a secret, a prompt, or a reply. The terminal transport does not exist, so terminals have nothing to record |
+| Audit coverage of every sensitive action | done | Jobs, files, terminals, machines, capabilities, approvals, the fleet, backups, chat turns, planner steps, API requests and refusals, and provider calls are recorded, each with an identifier, a length, or a duration and never with a secret, a prompt, or a reply |
 
 ## Phase 5 status
 

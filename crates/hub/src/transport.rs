@@ -1637,6 +1637,7 @@ mod integration {
             cols: 80,
             rows: 24,
             read_only: false,
+            grant: None,
         };
         let machine = machine_id.to_string();
         let worker = tokio::spawn(async move { pty_open(&machine, open).await });
@@ -1710,6 +1711,7 @@ mod integration {
                 cols: 80,
                 rows: 24,
                 read_only: true,
+                grant: None,
             },
         )
         .await

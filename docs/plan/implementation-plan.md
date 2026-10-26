@@ -6874,9 +6874,11 @@ real pseudo-terminal failed for a reason that no unit test could show: the
 approval row is in the hub store and the agent checks its own store. The two
 databases are separate by design, so the lookup was asking the wrong machine.
 
-The fix is to carry the grant in the open request as a signed value and let the
-agent verify the signature with the key it already has. Until then the terminal
-opens only where the agent shares the hub's store, which is the single host
-development case and not the product.
+The fix is in: the grant travels in the open request, signed over the grant id,
+the machine, the action hash of the argument vector, and the expiry, and the
+agent verifies it with the hub key. A grant for another machine, an expired
+grant, a bad signature, and a replayed id are all refused, the last through an
+append-only `used-grants` file at mode `0600`. The hub still spends the row in its
+own store before it sends, so a grant cannot be spent twice from either side.
 
 See row 40.

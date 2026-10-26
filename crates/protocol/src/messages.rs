@@ -330,6 +330,27 @@ pub struct JobCancel {
     pub reason: String,
 }
 
+/// A signed approval grant that travels with a terminal open.
+///
+/// The hub signs `(id, machine_id, action_hash, expiry)` with the approval
+/// key. The agent already holds that key, so a terminal can open on a machine
+/// that never sees the hub approval table.
+///
+/// The grant does not carry the machine identifier or the action hash. The
+/// machine identifier comes from the authenticated session, and the agent
+/// computes the action hash from the argument vector that it receives. The
+/// agent therefore checks the grant against the command that it will run.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Grant {
+    /// The approval identifier in the hub database.
+    pub id: String,
+    /// When the grant stops being valid, as decimal Unix seconds.
+    pub expiry: String,
+    /// The hex HMAC-SHA256 of `(id, machine_id, action_hash, expiry)`.
+    pub signature: String,
+}
+
 /// Open an interactive terminal.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -346,6 +367,11 @@ pub struct PtyOpen {
     pub rows: u16,
     /// True when the session cannot write.
     pub read_only: bool,
+    /// The signed grant for a command that needs an approval.
+    ///
+    /// An older hub sends no grant, and an R2 command is then refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<Grant>,
 }
 
 /// The terminal is ready.
@@ -833,6 +859,11 @@ mod tests {
             cols: 80,
             rows: 24,
             read_only: true,
+            grant: Some(Grant {
+                id: "a1".to_owned(),
+                expiry: "1700000000".to_owned(),
+                signature: "00".to_owned(),
+            }),
         }));
         round_trip(Payload::PtyOpened(PtyOpened {
             terminal_id: "t1".to_owned(),

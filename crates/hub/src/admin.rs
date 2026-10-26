@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use aerie_core::{AerieError, MachineId, RequestId, Result};
-use aerie_protocol::messages::Payload;
+use aerie_protocol::messages::{Grant, Payload};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -279,8 +279,9 @@ pub async fn serve(data_dir: &Path, context: Arc<HubContext>) -> Result<()> {
             .await
             .map_err(|e| AerieError::Storage(format!("accept on the admin socket: {e}")))?;
         let context = Arc::clone(&context);
+        let data_dir = data_dir.to_path_buf();
         tokio::spawn(async move {
-            if let Err(error) = handle(stream, context).await {
+            if let Err(error) = handle(stream, context, &data_dir).await {
                 tracing::warn!(error = %error, "admin request failed");
             }
         });
@@ -300,7 +301,11 @@ pub async fn serve(_data_dir: &Path, _context: Arc<HubContext>) -> Result<()> {
 }
 
 #[cfg(unix)]
-async fn handle(stream: tokio::net::UnixStream, context: Arc<HubContext>) -> Result<()> {
+async fn handle(
+    stream: tokio::net::UnixStream,
+    context: Arc<HubContext>,
+    data_dir: &Path,
+) -> Result<()> {
     let (read, mut write) = stream.into_split();
     let mut reader = BufReader::new(read);
     let mut line = String::new();
@@ -335,6 +340,7 @@ async fn handle(stream: tokio::net::UnixStream, context: Arc<HubContext>) -> Res
                 reader,
                 write,
                 &context,
+                data_dir,
                 TerminalOpen {
                     machine,
                     argv,
@@ -412,38 +418,87 @@ struct TerminalOpen {
     approval: Option<String>,
 }
 
-/// Checks the approval that the caller named, without spending it.
+/// Checks the approval that the caller named and returns its grant facts.
 ///
-/// The agent checks the same grant and consumes it when the terminal opens, so
-/// this check only fails early for the common case.
+/// The hub owns the approval row, so this is the only place that reads it. The
+/// caller sends the signed grant to the agent, and the agent verifies it with
+/// the key that the installer gave it.
 #[cfg(unix)]
 async fn check_terminal_approval(
     context: &Arc<HubContext>,
     machine_id: &str,
     argv: &[String],
     approval: Option<&str>,
-) -> Result<()> {
+) -> Result<(String, i64)> {
     let action_hash = aerie_policy::grant::action_hash(argv);
     let found =
         aerie_store::approvals::find_unconsumed(context.store.pool(), machine_id, &action_hash)
             .await?;
-    match found {
-        Some(found) if approval.is_none_or(|requested| requested == found) => Ok(()),
-        Some(_) => Err(AerieError::PolicyDenied(
-            "the approval is not the unused grant for this machine and command".to_owned(),
-        )),
-        None => Err(AerieError::PolicyDenied(format!(
+    let Some(found) = found else {
+        return Err(AerieError::PolicyDenied(format!(
             "this command needs a per-action approval; run `aerie-hub approve --machine \
              {machine_id} -- {}` first",
             argv.join(" ")
-        ))),
+        )));
+    };
+    if approval.is_some_and(|requested| requested != found) {
+        return Err(AerieError::PolicyDenied(
+            "the approval is not the unused grant for this machine and command".to_owned(),
+        ));
     }
+    let rows = aerie_store::approvals::list(context.store.pool(), Some(machine_id)).await?;
+    let expires_at = rows
+        .into_iter()
+        .find(|row| row.id == found)
+        .map(|row| row.expires_at)
+        .ok_or_else(|| {
+            AerieError::PolicyDenied("the approval vanished from the hub store".to_owned())
+        })?;
+    Ok((found, expires_at))
+}
+
+/// Returns the approval key that this hub signs a grant with.
+#[cfg(unix)]
+fn approval_key(data_dir: &Path) -> Result<[u8; 32]> {
+    let path = data_dir.join("master.key");
+    if !path.is_file() {
+        return Err(AerieError::Config(format!(
+            "no master key at {}; this hub cannot sign a grant",
+            path.display()
+        )));
+    }
+    let master = aerie_store::secret_store::MasterKey::load_or_create(&path)?;
+    Ok(aerie_store::approvals::derive_signing_key(&master))
+}
+
+/// Signs one grant for one terminal on one machine.
+///
+/// The parts are `(id, machine_id, action_hash, expiry)`, the same facts that
+/// the agent checks. The action hash comes from the vector that the hub sends,
+/// so a grant never covers a different command.
+#[cfg(unix)]
+fn terminal_grant(
+    data_dir: &Path,
+    machine_id: &str,
+    id: &str,
+    action_hash: &str,
+    expires_at: i64,
+) -> Result<Grant> {
+    let key = approval_key(data_dir)?;
+    let expiry = expires_at.to_string();
+    let signature = aerie_policy::grant::sign(&key, &[id, machine_id, action_hash, &expiry]);
+    Ok(Grant {
+        id: id.to_owned(),
+        expiry,
+        signature,
+    })
 }
 
 /// Opens one terminal on a machine.
 #[cfg(unix)]
 async fn open_terminal(
     context: &Arc<HubContext>,
+    data_dir: &Path,
     request: &TerminalOpen,
 ) -> Result<crate::transport::PtyStream> {
     let machine_id = known_machine(context, &request.machine).await?.to_string();
@@ -459,7 +514,7 @@ async fn open_terminal(
     if let aerie_policy::Classified::HardDeny(reason) = classified {
         return Err(AerieError::PolicyDenied(reason));
     }
-    match classified.risk() {
+    let grant = match classified.risk() {
         aerie_policy::RiskClass::R3 => {
             return Err(AerieError::PolicyDenied(
                 "a terminal never runs a critical action; an approval does not change that"
@@ -467,16 +522,32 @@ async fn open_terminal(
             ));
         }
         aerie_policy::RiskClass::R2 => {
-            check_terminal_approval(
+            let (approval_id, expires_at) = check_terminal_approval(
                 context,
                 &machine_id,
                 &request.argv,
                 request.approval.as_deref(),
             )
             .await?;
+            let action_hash = aerie_policy::grant::action_hash(&request.argv);
+            let grant = terminal_grant(
+                data_dir,
+                &machine_id,
+                &approval_id,
+                &action_hash,
+                expires_at,
+            )?;
+            // The hub spends its own row, so one approval never signs two
+            // grants, even when the second open comes from another caller.
+            if !aerie_store::approvals::consume(context.store.pool(), &approval_id).await? {
+                return Err(AerieError::PolicyDenied(
+                    "the approval was already used or has expired".to_owned(),
+                ));
+            }
+            Some(grant)
         }
-        _ => {}
-    }
+        _ => None,
+    };
     let open = aerie_protocol::messages::PtyOpen {
         terminal_id: RequestId::new().to_string(),
         argv: request.argv.clone(),
@@ -484,6 +555,7 @@ async fn open_terminal(
         cols: request.cols,
         rows: request.rows,
         read_only: request.read_only,
+        grant,
     };
     crate::transport::pty_open(&machine_id, open).await
 }
@@ -494,10 +566,11 @@ async fn terminal_stream(
     mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
     mut write: tokio::net::unix::OwnedWriteHalf,
     context: &Arc<HubContext>,
+    data_dir: &Path,
     request: TerminalOpen,
 ) -> Result<()> {
     let machine = request.machine.clone();
-    let terminal = open_terminal(context, &request).await;
+    let terminal = open_terminal(context, data_dir, &request).await;
     let mut stream = match terminal {
         Ok(stream) => stream,
         Err(error) => {
@@ -1525,6 +1598,27 @@ mod tests {
             ]
         }
 
+        #[test]
+        fn a_terminal_grant_verifies_for_the_agent() {
+            let dir = tempfile::tempdir().unwrap();
+            let master = aerie_store::secret_store::MasterKey::from_bytes([9u8; 32]);
+            master.write_new(&dir.path().join("master.key")).unwrap();
+            let argv = r2_argv();
+            let hash = aerie_policy::grant::action_hash(&argv);
+            let grant = terminal_grant(dir.path(), MACHINE, "a1", &hash, 1_700_000_000).unwrap();
+            let key = aerie_store::approvals::derive_signing_key(&master);
+            let parts = ["a1", MACHINE, hash.as_str(), grant.expiry.as_str()];
+            assert!(
+                aerie_policy::grant::verify(&key, &parts, &grant.signature),
+                "the agent accepts the grant that the hub signs"
+            );
+            assert_eq!(grant.expiry, "1700000000");
+            assert!(
+                !aerie_policy::grant::verify(&key, &["a1", MACHINE, &hash, "1"], &grant.signature),
+                "another expiry breaks the signature"
+            );
+        }
+
         async fn grant(store: &Store) -> String {
             grant_for(store, &r2_argv()).await
         }
@@ -1716,6 +1810,7 @@ mod tests {
         #[tokio::test]
         async fn an_empty_terminal_command_is_refused() {
             let (context, _store) = context().await;
+            let dir = tempfile::tempdir().unwrap();
             let request = TerminalOpen {
                 machine: MACHINE.to_owned(),
                 argv: Vec::new(),
@@ -1725,13 +1820,16 @@ mod tests {
                 read_only: false,
                 approval: None,
             };
-            let error = open_terminal(&context, &request).await.unwrap_err();
+            let error = open_terminal(&context, dir.path(), &request)
+                .await
+                .unwrap_err();
             assert_eq!(error.code(), "invalid");
         }
 
         #[tokio::test]
         async fn a_terminal_with_arguments_reaches_the_agent() {
             let (context, _store) = context().await;
+            let dir = tempfile::tempdir().unwrap();
             let request = TerminalOpen {
                 machine: MACHINE.to_owned(),
                 argv: vec!["/bin/cat".to_owned(), "/etc/hostname".to_owned()],
@@ -1741,7 +1839,9 @@ mod tests {
                 read_only: false,
                 approval: None,
             };
-            let error = open_terminal(&context, &request).await.unwrap_err();
+            let error = open_terminal(&context, dir.path(), &request)
+                .await
+                .unwrap_err();
             assert_eq!(
                 error.code(),
                 "not_found",

@@ -10,14 +10,25 @@
 //!    terminal. Both are off by default.
 //! 2. The working directory must resolve inside an allowed root.
 //! 3. The policy classifies the command exactly as a job. An R2 action opens a
-//!    terminal only when the store holds an unconsumed, signed approval for the
-//!    exact command on this machine, and the open consumes that approval. An R3
-//!    action is always refused, and no approval changes that.
+//!    terminal only when the open request carries a grant that this agent
+//!    verifies for this machine, this command, and this time. The hub holds the
+//!    approval row and spends it, so the agent does not need the hub store. An
+//!    R3 action is always refused, and no approval changes that.
 //!
 //! A terminal runs in the job namespace, with `no_new_privs`. It writes the
-//! audit rows `pty.open`, with the length of the vector and the working
-//! directory, and `pty.close`, with the duration. It never writes the
-//! keystrokes and never writes the output.
+//! audit rows `pty.open`, with the length of the vector, the working directory,
+//! and the grant identifier, and `pty.close`, with the duration. It never
+//! writes the keystrokes and never writes the output.
+//!
+//! # The grant
+//!
+//! The grant signature covers `(id, machine_id, action_hash, expiry)`. The
+//! agent builds the action hash from the vector that it receives, so a grant
+//! for one command never allows another. The machine identifier comes from the
+//! session. The approval key is the key in `<data-dir>/master.key`, which the
+//! installer also gives to the hub. A grant identifier is written once to
+//! `<data-dir>/used-grants`, mode `0600`, so this machine refuses a replay even
+//! when the hub cannot see the second attempt.
 //!
 //! The build does not use `unsafe` code. A session with a controlling terminal
 //! needs `setsid(2)` after the fork, and `std` has no safe hook for that. The
@@ -29,9 +40,12 @@
 //! terminal.
 
 use std::ffi::OsStr;
+use std::fs::OpenOptions;
+use std::io::Write as _;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt as _;
-use std::path::Path;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -56,6 +70,12 @@ const CHUNK_BYTES: usize = 16 * 1024;
 /// The longest terminal identifier, in bytes.
 const MAX_ID_BYTES: usize = 128;
 
+/// The append-only file that holds the grant identifiers this machine used.
+const USED_GRANTS_FILE: &str = "used-grants";
+
+/// The lock that makes a check of the used grant file one step with an append.
+static USED_GRANTS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// How long the reader gets to deliver output after a close, in milliseconds.
 const CLOSE_GRACE_MS: u64 = 500;
 
@@ -78,6 +98,8 @@ pub struct PtySpec {
     pub rows: u16,
     /// True when the caller may not send input.
     pub read_only: bool,
+    /// The signed grant for a command that needs an approval.
+    pub grant: Option<aerie_protocol::messages::Grant>,
 }
 
 /// One step of the terminal loop.
@@ -170,7 +192,7 @@ impl PtyHandle {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GateAllowance {
     risk: RiskClass,
-    approval_id: Option<String>,
+    grant_id: Option<String>,
 }
 
 impl GateAllowance {
@@ -180,32 +202,151 @@ impl GateAllowance {
         self.risk
     }
 
-    /// Returns the approval that the open must consume.
+    /// Returns the grant identifier of the open.
     ///
     /// The value is present only for an R2 command.
     #[must_use]
-    pub fn approval_id(&self) -> Option<&str> {
-        self.approval_id.as_deref()
+    pub fn grant_id(&self) -> Option<&str> {
+        self.grant_id.as_deref()
     }
+}
+
+/// Returns the data directory that holds the approval key and the used grants.
+fn data_dir(config: &AgentConfig) -> Result<&Path> {
+    config.data_dir.as_deref().ok_or_else(|| {
+        AerieError::Config(
+            "the config needs a data directory, so a grant can be verified".to_owned(),
+        )
+    })
+}
+
+/// Returns the approval key that this agent holds.
+///
+/// The key is derived from `<data-dir>/master.key`, the same derivation that
+/// the hub uses. Without the file no grant verifies, so the check fails
+/// closed.
+fn approval_key(config: &AgentConfig) -> Result<[u8; 32]> {
+    let path = data_dir(config)?.join("master.key");
+    if !path.is_file() {
+        return Err(AerieError::PolicyDenied(
+            "this agent holds no approval key, so it cannot verify a grant".to_owned(),
+        ));
+    }
+    let master = aerie_store::secret_store::MasterKey::load_or_create(&path)?;
+    Ok(aerie_store::approvals::derive_signing_key(&master))
+}
+
+/// Checks one grant against this machine, this command, and this time.
+///
+/// The signature covers `(id, machine_id, action_hash, expiry)`. A grant for
+/// another machine or another command therefore fails the same check.
+fn verify_grant(
+    config: &AgentConfig,
+    machine_id: &str,
+    argv: &[String],
+    grant: &aerie_protocol::messages::Grant,
+) -> Result<()> {
+    if grant.id.is_empty() || grant.id.chars().any(char::is_control) {
+        return Err(AerieError::PolicyDenied(
+            "the grant identifier is not valid".to_owned(),
+        ));
+    }
+    let key = approval_key(config)?;
+    let action_hash = aerie_policy::grant::action_hash(argv);
+    let parts = [
+        grant.id.as_str(),
+        machine_id,
+        action_hash.as_str(),
+        grant.expiry.as_str(),
+    ];
+    if !aerie_policy::grant::verify(&key, &parts, &grant.signature) {
+        return Err(AerieError::PolicyDenied(
+            "the approval is not signed by this hub".to_owned(),
+        ));
+    }
+    let expiry: i64 = grant.expiry.parse().map_err(|_| {
+        AerieError::PolicyDenied("the approval expiry is not a Unix time".to_owned())
+    })?;
+    if expiry <= aerie_core::now_unix() {
+        return Err(AerieError::PolicyDenied(
+            "the approval expired; run `aerie-hub approve` to issue a new one".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Returns the path of the append-only file that holds the used grant ids.
+fn used_grants_path(config: &AgentConfig) -> Result<PathBuf> {
+    Ok(data_dir(config)?.join(USED_GRANTS_FILE))
+}
+
+/// Returns the text of the used grant file, or an empty string when it is new.
+fn read_used_grants(path: &Path) -> Result<String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(AerieError::Storage(format!(
+            "read the used grants: {error}"
+        ))),
+    }
+}
+
+/// Returns true when this machine has already accepted the grant.
+fn grant_used(config: &AgentConfig, id: &str) -> Result<bool> {
+    let path = used_grants_path(config)?;
+    let _guard = USED_GRANTS_LOCK
+        .lock()
+        .map_err(|_| AerieError::Internal("the used grant lock".to_owned()))?;
+    let text = read_used_grants(&path)?;
+    Ok(text.lines().any(|line| line == id))
+}
+
+/// Checks the grant for a replay and records it in one step.
+///
+/// The file is append-only and mode `0600`, so a later open of the same grant
+/// fails on this machine even when the hub cannot see the attempt.
+fn record_grant(config: &AgentConfig, id: &str) -> Result<()> {
+    let path = used_grants_path(config)?;
+    let _guard = USED_GRANTS_LOCK
+        .lock()
+        .map_err(|_| AerieError::Internal("the used grant lock".to_owned()))?;
+    if read_used_grants(&path)?.lines().any(|line| line == id) {
+        return Err(AerieError::PolicyDenied(
+            "the approval was already used on this machine".to_owned(),
+        ));
+    }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|error| AerieError::Storage(format!("open the used grants: {error}")))?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|error| AerieError::Storage(format!("set the used grants mode: {error}")))?;
+    writeln!(file, "{id}")
+        .and_then(|()| file.sync_all())
+        .map_err(|error| AerieError::Storage(format!("write the used grants: {error}")))?;
+    Ok(())
 }
 
 /// Checks the gate for one terminal without opening it.
 ///
-/// An R2 command passes only when the store holds an unused, signed approval
-/// for the exact command on this machine. This call does not consume the
-/// approval, so a caller that only asks for a decision spends nothing.
+/// An R2 command passes only when the request carries a grant that this agent
+/// verifies for this machine, this exact command, and this time, and that no
+/// earlier open on this machine used. This call does not record the grant, so a
+/// caller that only asks for a decision spends nothing.
 ///
 /// # Errors
 ///
 /// Returns [`AerieError::PolicyDenied`] when the client is off, when the
 /// directory is outside the roots, when the policy refuses the command, or when
-/// an R2 command has no approval, and [`AerieError::Invalid`] when the request
-/// names no usable terminal or command.
+/// an R2 command has no usable grant, and [`AerieError::Invalid`] when the
+/// request names no usable terminal or command.
 pub async fn gate(
     config: &AgentConfig,
     bundle: &PolicyBundle,
     capabilities: &CapabilitySet,
-    store: &aerie_store::Store,
+    _store: &aerie_store::Store,
     machine_id: &str,
     spec: &PtySpec,
 ) -> Result<GateAllowance> {
@@ -279,22 +420,27 @@ pub async fn gate(
         }
         return Ok(GateAllowance {
             risk,
-            approval_id: None,
+            grant_id: None,
         });
     }
-    let action_hash = aerie_policy::grant::action_hash(argv);
-    match aerie_store::approvals::find_unconsumed(store.pool(), machine_id, &action_hash).await? {
-        Some(approval_id) => Ok(GateAllowance {
-            risk,
-            approval_id: Some(approval_id),
-        }),
-        None => Err(AerieError::PolicyDenied(format!(
+    let Some(grant) = spec.grant.as_ref() else {
+        return Err(AerieError::PolicyDenied(format!(
             "the terminal command is {}, and it needs a per-action approval for this exact \
              command; run `aerie-hub approve --machine {machine_id} -- {}` first",
             risk.label(),
             spec.argv.join(" ")
-        ))),
+        )));
+    };
+    verify_grant(config, machine_id, argv, grant)?;
+    if grant_used(config, &grant.id)? {
+        return Err(AerieError::PolicyDenied(
+            "the approval was already used on this machine".to_owned(),
+        ));
     }
+    Ok(GateAllowance {
+        risk,
+        grant_id: Some(grant.id.clone()),
+    })
 }
 
 /// Opens one terminal and starts its task.
@@ -325,7 +471,7 @@ pub async fn open(
         }
     };
     let risk = allowance.risk();
-    let approval_id = allowance.approval_id().map(str::to_owned);
+    let grant_id = allowance.grant_id().map(str::to_owned);
     if !setsid_available() {
         let error = AerieError::Config(
             "a terminal needs `setsid` from util-linux, and it is not on this host".to_owned(),
@@ -333,16 +479,12 @@ pub async fn open(
         audit_refused(store, machine_id, &spec.terminal_id, &error).await;
         return Err(error);
     }
-    // The grant opens this terminal and no other open. It is spent before the
-    // process starts, so a failure to start does not leave a reusable grant.
-    if let Some(approval_id) = &approval_id
-        && !aerie_store::approvals::consume(store.pool(), approval_id).await?
+    // The grant opens one terminal on this machine. The identifier is written
+    // before the process starts, so a failure to start does not leave a grant
+    // that this machine accepts again.
+    if let Some(grant_id) = &grant_id
+        && let Err(error) = record_grant(config, grant_id)
     {
-        let error = AerieError::PolicyDenied(format!(
-            "the approval was already used or has expired; issue a new one with `aerie-hub \
-             approve --machine {machine_id} -- {}`",
-            spec.argv.join(" ")
-        ));
         audit_refused(store, machine_id, &spec.terminal_id, &error).await;
         return Err(error);
     }
@@ -357,7 +499,7 @@ pub async fn open(
             "argv_len": spec.argv.len(),
             "cwd": spec.cwd,
             "risk_class": risk.as_str(),
-            "approval_id": approval_id,
+            "grant_id": grant_id,
         }),
     )
     .await?;
@@ -834,16 +976,28 @@ mod tests {
         set
     }
 
+    const MASTER: [u8; 32] = [9u8; 32];
+
+    /// Returns the approval key that the fixture master key derives.
+    fn signing_key() -> [u8; 32] {
+        aerie_store::approvals::derive_signing_key(
+            &aerie_store::secret_store::MasterKey::from_bytes(MASTER),
+        )
+    }
+
     async fn fixture() -> (aerie_store::Store, tempfile::TempDir, AgentConfig, String) {
         let store = aerie_store::Store::open_memory().await.unwrap();
-        aerie_store::approvals::install_signing_key([9u8; 32]);
         aerie_store::bootstrap_owner(store.pool(), "owner", "correct horse battery", "Main")
             .await
             .unwrap();
         let dir = tempfile::tempdir().unwrap();
+        aerie_store::secret_store::MasterKey::from_bytes(MASTER)
+            .write_new(&dir.path().join("master.key"))
+            .unwrap();
         let machine = "machine-1".to_owned();
         aerie_store::test_support::insert_machine(store.pool(), &machine).await;
         let config = AgentConfig {
+            data_dir: Some(dir.path().to_path_buf()),
             allowed_roots: vec![dir.path().to_string_lossy().into_owned()],
             egress: crate::egress::EgressMode::Off,
             clients: crate::config::ClientsConfig {
@@ -863,6 +1017,7 @@ mod tests {
             cols: 80,
             rows: 24,
             read_only,
+            grant: None,
         }
     }
 
@@ -874,6 +1029,7 @@ mod tests {
             cols: 80,
             rows: 24,
             read_only,
+            grant: None,
         }
     }
 
@@ -888,20 +1044,34 @@ mod tests {
             .collect()
     }
 
-    /// Issues one signed approval for an exact command line on the machine.
-    async fn grant(store: &aerie_store::Store, machine: &str, argv: &[&str]) -> String {
-        let owner = aerie_store::current_owner(store.pool()).await.unwrap();
+    /// Builds one signed grant for an exact command line on the machine.
+    fn signed_grant(
+        id: &str,
+        machine: &str,
+        argv: &[&str],
+        expiry: i64,
+        key: &[u8],
+    ) -> aerie_protocol::messages::Grant {
         let argv: Vec<String> = argv.iter().map(|part| (*part).to_owned()).collect();
-        let hash = aerie_policy::grant::action_hash(&argv);
-        aerie_store::approvals::issue(
-            store.pool(),
+        let action_hash = aerie_policy::grant::action_hash(&argv);
+        let expiry = expiry.to_string();
+        let signature = aerie_policy::grant::sign(key, &[id, machine, &action_hash, &expiry]);
+        aerie_protocol::messages::Grant {
+            id: id.to_owned(),
+            expiry,
+            signature,
+        }
+    }
+
+    /// Builds one valid grant that expires in five minutes.
+    fn valid_grant(machine: &str, argv: &[&str]) -> aerie_protocol::messages::Grant {
+        signed_grant(
+            "grant-1",
             machine,
-            &hash,
-            &owner.user_id.to_string(),
-            300,
+            argv,
+            aerie_core::now_unix() + 300,
+            &signing_key(),
         )
-        .await
-        .unwrap()
     }
 
     #[tokio::test]
@@ -959,116 +1129,120 @@ mod tests {
             error.message().contains("aerie-hub approve"),
             "the refusal says how to issue an approval"
         );
-        assert!(
-            aerie_store::approvals::find_unconsumed(
-                store.pool(),
-                &machine,
-                &aerie_policy::grant::action_hash(&["/bin/sh".to_owned()]),
-            )
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_valid_grant_lets_an_r2_terminal_open() {
+        let (store, dir, config, machine) = fixture().await;
+        let mut request = spec(dir.path(), "/bin/sh", true);
+        request.grant = Some(valid_grant(&machine, &["/bin/sh"]));
+        let allowance = gate(&config, &bundle(), &caps(), &store, &machine, &request)
             .await
-            .unwrap()
-            .is_none()
+            .unwrap();
+        assert_eq!(allowance.risk(), RiskClass::R2);
+        assert_eq!(allowance.grant_id(), Some("grant-1"));
+        assert!(
+            !dir.path().join(USED_GRANTS_FILE).exists(),
+            "the gate does not record the grant"
         );
         store.close().await;
     }
 
     #[tokio::test]
-    async fn an_r2_terminal_with_an_approval_is_allowed() {
+    async fn a_grant_for_another_machine_is_refused() {
         let (store, dir, config, machine) = fixture().await;
-        let approval = grant(&store, &machine, &["/bin/sh"]).await;
-        let allowance = gate(
-            &config,
-            &bundle(),
-            &caps(),
-            &store,
-            &machine,
-            &spec(dir.path(), "/bin/sh", true),
-        )
-        .await
-        .unwrap();
-        assert_eq!(allowance.risk(), RiskClass::R2);
-        assert!(allowance.approval_id().is_some());
-        assert!(
-            aerie_store::approvals::find_unconsumed(
-                store.pool(),
-                &machine,
-                &aerie_policy::grant::action_hash(&["/bin/sh".to_owned()]),
-            )
+        let mut request = spec(dir.path(), "/bin/sh", true);
+        request.grant = Some(valid_grant("machine-2", &["/bin/sh"]));
+        let error = gate(&config, &bundle(), &caps(), &store, &machine, &request)
             .await
-            .unwrap()
-            .is_some(),
-            "the gate does not spend the approval"
-        );
+            .unwrap_err();
+        assert_eq!(error.code(), "policy_denied");
+        assert_eq!(error.message(), "the approval is not signed by this hub");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_grant_for_another_command_is_refused() {
+        let (store, dir, config, machine) = fixture().await;
+        let mut request = spec_argv(dir.path(), &["/bin/sh", "trusted.sh"], true);
+        request.grant = Some(valid_grant(&machine, &["/bin/sh", "untrusted.sh"]));
+        let error = gate(&config, &bundle(), &caps(), &store, &machine, &request)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "policy_denied");
+        assert_eq!(error.message(), "the approval is not signed by this hub");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_expired_grant_is_refused() {
+        let (store, dir, config, machine) = fixture().await;
+        let mut request = spec(dir.path(), "/bin/sh", true);
+        request.grant = Some(signed_grant(
+            "grant-1",
+            &machine,
+            &["/bin/sh"],
+            aerie_core::now_unix() - 1,
+            &signing_key(),
+        ));
+        let error = gate(&config, &bundle(), &caps(), &store, &machine, &request)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "policy_denied");
         assert!(
-            aerie_store::approvals::consume(store.pool(), &approval)
-                .await
-                .unwrap()
+            error.message().contains("expired"),
+            "the refusal names the expiry: {}",
+            error.message()
         );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_grant_with_a_bad_signature_is_refused() {
+        let (store, dir, config, machine) = fixture().await;
+        let mut request = spec(dir.path(), "/bin/sh", true);
+        request.grant = Some(signed_grant(
+            "grant-1",
+            &machine,
+            &["/bin/sh"],
+            aerie_core::now_unix() + 300,
+            b"another key",
+        ));
+        let error = gate(&config, &bundle(), &caps(), &store, &machine, &request)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "policy_denied");
+        assert_eq!(error.message(), "the approval is not signed by this hub");
         store.close().await;
     }
 
     #[tokio::test]
     async fn a_welcome_capability_lets_an_approved_r2_terminal_open() {
         let (store, dir, config, machine) = fixture().await;
-        let _approval = grant(&store, &machine, &["/bin/sh"]).await;
+        let grant = valid_grant(&machine, &["/bin/sh"]);
+        let mut request = spec(dir.path(), "/bin/sh", true);
+        request.grant = Some(grant.clone());
         let with = crate::transport::capabilities_from_welcome(&[
             "proc.exec.read".to_owned(),
             "proc.exec.write".to_owned(),
         ]);
-        let allowance = gate(
-            &config,
-            &bundle(),
-            &with,
-            &store,
-            &machine,
-            &spec(dir.path(), "/bin/sh", true),
-        )
-        .await
-        .unwrap();
+        let allowance = gate(&config, &bundle(), &with, &store, &machine, &request)
+            .await
+            .unwrap();
         assert_eq!(allowance.risk(), RiskClass::R2);
-        assert!(allowance.approval_id().is_some());
+        assert_eq!(allowance.grant_id(), Some("grant-1"));
 
         let without = crate::transport::capabilities_from_welcome(&["proc.exec.read".to_owned()]);
-        let error = gate(
-            &config,
-            &bundle(),
-            &without,
-            &store,
-            &machine,
-            &spec(dir.path(), "/bin/sh", true),
-        )
-        .await
-        .unwrap_err();
+        let error = gate(&config, &bundle(), &without, &store, &machine, &request)
+            .await
+            .unwrap_err();
         assert_eq!(error.code(), "policy_denied");
         assert!(
             error.message().contains("proc.exec.write"),
             "the refusal names the missing capability: {}",
             error.message()
         );
-        store.close().await;
-    }
-
-    #[tokio::test]
-    async fn an_approval_covers_the_whole_argument_vector() {
-        let (store, dir, config, machine) = fixture().await;
-        let _other = grant(&store, &machine, &["/bin/sh", "untrusted.sh"]).await;
-        let request = spec_argv(dir.path(), &["/bin/sh", "trusted.sh"], true);
-        let error = gate(&config, &bundle(), &caps(), &store, &machine, &request)
-            .await
-            .unwrap_err();
-        assert_eq!(error.code(), "policy_denied");
-        assert!(
-            error.message().contains("needs a per-action approval"),
-            "an approval for another vector does not authorise this one: {}",
-            error.message()
-        );
-
-        let _exact = grant(&store, &machine, &["/bin/sh", "trusted.sh"]).await;
-        let allowance = gate(&config, &bundle(), &caps(), &store, &machine, &request)
-            .await
-            .unwrap();
-        assert_eq!(allowance.risk(), RiskClass::R2);
-        assert!(allowance.approval_id().is_some());
         store.close().await;
     }
 
@@ -1080,17 +1254,11 @@ mod tests {
         let privileged = dir.path().join("sudo");
         std::os::unix::fs::symlink("/bin/true", &privileged).unwrap();
         let shell = privileged.to_string_lossy().into_owned();
-        let _approval = grant(&store, &machine, &[&shell]).await;
-        let error = gate(
-            &config,
-            &bundle(),
-            &caps(),
-            &store,
-            &machine,
-            &spec(dir.path(), &shell, true),
-        )
-        .await
-        .unwrap_err();
+        let mut request = spec(dir.path(), &shell, true);
+        request.grant = Some(valid_grant(&machine, &[&shell]));
+        let error = gate(&config, &bundle(), &caps(), &store, &machine, &request)
+            .await
+            .unwrap_err();
         assert_eq!(error.code(), "policy_denied");
         assert!(
             error.message().contains("critical"),
@@ -1101,41 +1269,63 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn opening_an_r2_terminal_consumes_the_approval() {
+    async fn opening_an_r2_terminal_records_the_grant() {
         let (store, dir, config, machine) = fixture().await;
-        let approval = grant(&store, &machine, &["/bin/sh"]).await;
+        let grant = valid_grant(&machine, &["/bin/sh"]);
+        let mut request = spec(dir.path(), "/bin/sh", true);
+        request.grant = Some(grant);
         let (sink, _frames) = tokio::sync::mpsc::unbounded_channel();
-        let (handle, task) = open(
-            &config,
-            &bundle(),
-            &caps(),
-            &store,
-            &machine,
-            spec(dir.path(), "/bin/sh", true),
-            sink,
-        )
-        .await
-        .unwrap();
+        let (handle, task) = open(&config, &bundle(), &caps(), &store, &machine, request, sink)
+            .await
+            .unwrap();
         handle.close().unwrap();
         task.await.unwrap();
-        assert!(
-            !aerie_store::approvals::consume(store.pool(), &approval)
-                .await
-                .unwrap(),
-            "the open used the approval"
-        );
+        let used = std::fs::read_to_string(dir.path().join(USED_GRANTS_FILE)).unwrap();
+        assert_eq!(used, "grant-1\n");
+        let mode = std::fs::metadata(dir.path().join(USED_GRANTS_FILE))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "the used grant file is private");
+        let rows = audit_rows(&store).await;
+        let open_row = rows
+            .iter()
+            .find(|(action, _)| action == "pty.open")
+            .expect("the open wrote an audit row");
+        assert_eq!(open_row.1["grant_id"], "grant-1");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_replayed_grant_is_refused() {
+        let (store, dir, config, machine) = fixture().await;
+        let grant = valid_grant(&machine, &["/bin/sh"]);
+        let mut first = spec(dir.path(), "/bin/sh", true);
+        first.grant = Some(grant.clone());
         let (sink, _frames) = tokio::sync::mpsc::unbounded_channel();
-        let error = open(
-            &config,
-            &bundle(),
-            &caps(),
-            &store,
-            &machine,
-            spec(dir.path(), "/bin/sh", true),
-            sink,
-        )
-        .await
-        .unwrap_err();
+        let (handle, task) = open(&config, &bundle(), &caps(), &store, &machine, first, sink)
+            .await
+            .unwrap();
+        handle.close().unwrap();
+        task.await.unwrap();
+
+        let mut second = spec(dir.path(), "/bin/sh", true);
+        second.grant = Some(grant);
+        let error = gate(&config, &bundle(), &caps(), &store, &machine, &second)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "policy_denied");
+        assert!(
+            error.message().contains("already used"),
+            "the refusal names the replay: {}",
+            error.message()
+        );
+
+        let (sink, _frames) = tokio::sync::mpsc::unbounded_channel();
+        let error = open(&config, &bundle(), &caps(), &store, &machine, second, sink)
+            .await
+            .unwrap_err();
         assert_eq!(error.code(), "policy_denied");
         store.close().await;
     }

@@ -113,10 +113,12 @@ characters do not echo twice. The guard restores the saved attributes in `Drop`,
 so an error or a panic leaves the terminal usable, and a pipe skips raw mode so a
 script still works.
 
-One limit is real and is recorded as plan row 40: the approval is checked in the
-agent's own approvals table, so an approved R2 terminal opens only where the agent
-shares the hub database. On a separate machine the grant has to travel in the open
-request as a signed value the agent verifies with the key it holds.
+An approval travels with the request as a signed grant over the grant id, the
+machine, the action hash of the argument vector, and the expiry. The agent
+verifies it with the hub key, so a separate data directory works. It refuses a
+grant for another machine, an expired grant, a bad signature, and an id it has
+already seen: the used ids live in `used-grants` at mode `0600`, append-only, so
+a replay on the same machine is refused too.
 
 ## Files
 

@@ -916,6 +916,7 @@ async fn on_pty_open(context: PtyOpenContext, request: PtyOpen) {
         cols: request.cols,
         rows: request.rows,
         read_only: request.read_only,
+        grant: request.grant,
     };
     match pty::open(
         &config,
