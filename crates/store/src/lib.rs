@@ -16,6 +16,7 @@
 
 pub mod api_keys;
 pub mod approvals;
+pub mod artefacts;
 pub mod audit;
 pub mod auth;
 pub mod backup;

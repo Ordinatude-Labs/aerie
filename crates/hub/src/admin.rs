@@ -667,6 +667,13 @@ async fn queue(
         return Err(AerieError::PolicyDenied(reason));
     }
     let risk = classified.risk();
+    // The classifier returns a class and not a reason text, so an installer
+    // reason is the package manager that heads the vector.
+    if risk == aerie_policy::RiskClass::R3 && aerie_store::artefacts::is_installer(argv) {
+        // A hash check here cannot stop a change between this check and the
+        // run, so the agent checks the same files again before it executes.
+        aerie_store::artefacts::check_all(context.store.pool(), argv).await?;
+    }
     let pool = context.store.pool();
     let machine_text = machine_id.to_string();
     let approval_id = if risk.always_needs_approval() {
@@ -970,8 +977,12 @@ mod tests {
         }
 
         async fn grant(store: &Store) -> String {
+            grant_for(store, &r2_argv()).await
+        }
+
+        async fn grant_for(store: &Store, argv: &[String]) -> String {
             let owner = aerie_store::current_owner(store.pool()).await.unwrap();
-            let hash = aerie_policy::grant::action_hash(&r2_argv());
+            let hash = aerie_policy::grant::action_hash(argv);
             aerie_store::approvals::issue(
                 store.pool(),
                 MACHINE,
@@ -1151,6 +1162,73 @@ mod tests {
                     .await
                     .unwrap()
             );
+        }
+
+        fn installer_argv(file: &Path) -> Vec<String> {
+            vec![
+                "apt-get".to_owned(),
+                "install".to_owned(),
+                "-y".to_owned(),
+                file.display().to_string(),
+            ]
+        }
+
+        #[tokio::test]
+        async fn an_r3_installer_without_a_record_is_refused_and_writes_no_row() {
+            let (context, store) = context().await;
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("aerie.deb");
+            std::fs::write(&file, b"payload").unwrap();
+            let argv = installer_argv(&file);
+            let error = queue(&context, MACHINE, &argv, ".".to_owned(), 30, None)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&error, AerieError::PolicyDenied(message) if message.contains("no verified artefact record")),
+                "unexpected error: {error:?}"
+            );
+            assert_eq!(aerie_store::test_support::job_count(store.pool()).await, 0);
+        }
+
+        #[tokio::test]
+        async fn an_r3_installer_with_a_record_is_accepted() {
+            let (context, store) = context().await;
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("aerie.deb");
+            std::fs::write(&file, b"payload").unwrap();
+            let sha256 = aerie_core::hash::sha256_file_hex(&file).unwrap();
+            aerie_store::artefacts::record(store.pool(), &file, &sha256, "sig", "key")
+                .await
+                .unwrap();
+            let argv = installer_argv(&file);
+            let id = grant_for(&store, &argv).await;
+            let job_id = queue(&context, MACHINE, &argv, ".".to_owned(), 30, Some(&id))
+                .await
+                .unwrap();
+            assert!(!job_id.is_empty());
+            assert_eq!(aerie_store::test_support::job_count(store.pool()).await, 1);
+        }
+
+        #[tokio::test]
+        async fn an_installer_file_changed_after_verification_is_refused() {
+            let (context, store) = context().await;
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("aerie.deb");
+            std::fs::write(&file, b"payload").unwrap();
+            let sha256 = aerie_core::hash::sha256_file_hex(&file).unwrap();
+            aerie_store::artefacts::record(store.pool(), &file, &sha256, "sig", "key")
+                .await
+                .unwrap();
+            std::fs::write(&file, b"tampered payload").unwrap();
+            let argv = installer_argv(&file);
+            let error = queue(&context, MACHINE, &argv, ".".to_owned(), 30, None)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&error, AerieError::PolicyDenied(message) if message.contains("changed after it was verified")),
+                "unexpected error: {error:?}"
+            );
+            assert_eq!(aerie_store::test_support::job_count(store.pool()).await, 0);
         }
     }
 }

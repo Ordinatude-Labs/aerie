@@ -90,6 +90,19 @@ machines, and Tailscale. A missing
 database is refused, not created, so a mistyped path cannot make an empty
 store. See [docs/operations/doctor.md](../operations/doctor.md).
 
+## Verified installs
+
+`aerie-hub artefact verify --path <file> --signature <file> --public-key <file>`
+recomputes the hash, verifies the signature over the file bytes, and records the
+result.
+
+A job the policy classifies as an installer is refused unless every argument
+that names an existing file has a record whose hash still matches, so the answer
+names the path and says whether the record is missing or the file changed. The
+agent checks again before it executes, so a change between the two checks does
+not slip through. The list of installer programs lives in one place,
+`artefacts::is_installer`, and both sides read it.
+
 ## Approvals
 
 An R2 job needs a grant for its exact argument vector. `aerie-hub approve

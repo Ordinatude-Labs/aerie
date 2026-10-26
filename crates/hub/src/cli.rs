@@ -57,6 +57,12 @@ pub enum Command {
         #[command(subcommand)]
         action: ApiKeyAction,
     },
+    /// Verified artefact commands.
+    Artefact {
+        /// The artefact action.
+        #[command(subcommand)]
+        action: ArtefactAction,
+    },
     /// Report what is wrong right now, without changing anything.
     Doctor {
         /// Print the report as JSON, for a script.
@@ -471,6 +477,31 @@ pub enum ApiKeyAction {
     },
 }
 
+/// Verified artefact actions.
+#[derive(Debug, Subcommand)]
+pub enum ArtefactAction {
+    /// Verify a file signature and record the file.
+    Verify {
+        /// The file to verify.
+        #[arg(long)]
+        path: PathBuf,
+        /// The detached Ed25519 signature, in a hex file.
+        #[arg(long)]
+        signature: PathBuf,
+        /// The Ed25519 public key, in a hex file.
+        #[arg(long)]
+        public_key: PathBuf,
+    },
+    /// List the verified artefacts.
+    List,
+    /// Remove the record of one file.
+    Forget {
+        /// The file to forget.
+        #[arg(long)]
+        path: PathBuf,
+    },
+}
+
 /// Storage actions.
 #[derive(Debug, Subcommand)]
 pub enum StoreAction {
@@ -591,6 +622,7 @@ impl Cli {
             }
             Command::Key { action } => run_key(&data_dir, action, &store).await,
             Command::ApiKey { action } => run_api_key(store.pool(), action).await,
+            Command::Artefact { action } => run_artefact(store.pool(), action).await,
             Command::Cancel { job } => {
                 match crate::admin::call(
                     &data_dir,
@@ -1997,6 +2029,59 @@ async fn run_api_key(pool: &sqlx::SqlitePool, action: ApiKeyAction) -> Result<()
         ApiKeyAction::Revoke { id } => {
             aerie_store::api_keys::revoke(pool, &id).await?;
             tracing::info!(key_id = %id, "API key revoked");
+            Ok(())
+        }
+    }
+}
+
+/// Runs one verified artefact command.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Config`] when an input file cannot be read,
+/// [`AerieError::Integrity`] when the signature does not verify,
+/// [`AerieError::NotFound`] when a forget names no record, and
+/// [`AerieError::Storage`] when the store fails.
+async fn run_artefact(pool: &sqlx::SqlitePool, action: ArtefactAction) -> Result<()> {
+    match action {
+        ArtefactAction::Verify {
+            path,
+            signature,
+            public_key,
+        } => {
+            let bytes = std::fs::read(&path)
+                .map_err(|e| AerieError::Config(format!("read {}: {e}", path.display())))?;
+            let signature_text = std::fs::read_to_string(&signature)
+                .map_err(|e| AerieError::Config(format!("read {}: {e}", signature.display())))?;
+            let key_text = std::fs::read_to_string(&public_key)
+                .map_err(|e| AerieError::Config(format!("read {}: {e}", public_key.display())))?;
+            // The signature covers the exact file bytes, so check it before
+            // the record can claim that the file is good.
+            aerie_installer::signature::verify_detached(&bytes, &signature_text, &key_text)?;
+            let sha256 = aerie_core::hash::sha256_hex(&bytes);
+            aerie_store::artefacts::record(
+                pool,
+                &path,
+                &sha256,
+                signature_text.trim(),
+                key_text.trim(),
+            )
+            .await?;
+            println!("{sha256}");
+            tracing::info!(path = %path.display(), sha256 = %sha256, "artefact verified");
+            Ok(())
+        }
+        ArtefactAction::List => {
+            for record in aerie_store::artefacts::list(pool).await? {
+                println!("{}\t{}\t{}", record.path, record.sha256, record.verified_at);
+            }
+            Ok(())
+        }
+        ArtefactAction::Forget { path } => {
+            if !aerie_store::artefacts::forget(pool, &path).await? {
+                return Err(AerieError::NotFound(format!("artefact {}", path.display())));
+            }
+            tracing::info!(path = %path.display(), "artefact record removed");
             Ok(())
         }
     }

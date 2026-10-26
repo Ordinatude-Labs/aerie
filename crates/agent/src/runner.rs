@@ -286,6 +286,12 @@ pub async fn run(
         return Err(AerieError::PolicyDenied(decision.reason().to_owned()));
     }
 
+    // The hub checked a verified artefact at queue time. A file can change
+    // between that check and this run, so check the same files again.
+    if risk == RiskClass::R3 {
+        aerie_store::artefacts::check_all(store.pool(), argv).await?;
+    }
+
     jobs::ensure_local_machine(store.pool(), machine_id).await?;
 
     // The classifier saw `argv`. The limit script and the egress wrapper are
