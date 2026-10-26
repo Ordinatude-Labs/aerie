@@ -1,7 +1,10 @@
 //! The OpenAI-compatible API for the fleet.
 //!
 //! One listener serves `POST /v1/chat/completions` behind an API key and
-//! `GET /healthz` without one. The HTTP parsing is hand written over
+//! `GET /healthz` without one. It also serves the built user interface when
+//! `--ui-dir` is set, and it falls back to `index.html` so that the Vue router
+//! owns the client routes. A browser origin can call the API only when
+//! `--allow-origin` lists it. The HTTP parsing is hand written over
 //! [`tokio::net::TcpStream`], in the same style as the provider client.
 //!
 //! The listener stays on loopback by default. A non-loopback address needs
@@ -10,6 +13,7 @@
 
 use std::future::Future;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -40,6 +44,25 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The reply identifiers are unique within one process.
 static REPLY_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// The headers that a browser may send to the chat endpoint.
+const CORS_ALLOW_HEADERS: &str = "authorization, content-type";
+
+/// The methods that a browser may use on the chat endpoint.
+const CORS_ALLOW_METHODS: &str = "POST, OPTIONS";
+
+/// The time that a browser may cache the preflight reply, in seconds.
+const CORS_MAX_AGE: &str = "600";
+
+/// The listener options that the command line sets.
+#[derive(Clone, Debug, Default)]
+pub struct Options {
+    /// The built user interface directory, or `None` when the hub serves no UI.
+    pub ui_dir: Option<PathBuf>,
+    /// The origins that may call the API from a browser. An empty list denies
+    /// every browser origin.
+    pub allow_origins: Vec<String>,
+}
 
 /// The reply source that the listener calls after it checks a caller.
 ///
@@ -109,24 +132,28 @@ impl Api for Hub {
 /// One HTTP response that the listener writes.
 struct Response {
     status: u16,
+    content_type: &'static str,
     body: Vec<u8>,
+    headers: Vec<(&'static str, String)>,
 }
 
 /// Starts the API listener and runs until the process stops.
 ///
 /// The model name in a request is ignored; the configured provider model is
-/// used.
+/// used. When `options` names a UI directory, the listener also serves the
+/// built user interface and falls back to `index.html` for a client route.
 ///
 /// # Errors
 ///
 /// Returns [`AerieError::Config`] when the address does not parse, a remote
-/// address has no TLS, or the TLS files do not load, and
-/// [`AerieError::Storage`] when the listener cannot bind.
+/// address has no TLS, the TLS files do not load, or the UI directory does not
+/// exist, and [`AerieError::Storage`] when the listener cannot bind.
 pub async fn serve(
     store: &Store,
     address: &str,
     config: Config,
     tls: Option<crate::tls::Config>,
+    options: Options,
 ) -> Result<()> {
     let parsed: SocketAddr = address
         .parse()
@@ -147,17 +174,38 @@ pub async fn serve(
     let local = listener
         .local_addr()
         .map_err(|e| AerieError::Storage(format!("listen address: {e}")))?;
+    let options = Arc::new(canonical_options(options).await?);
     tracing::info!(
         address = %local,
         tls = tls.is_some(),
+        ui = options.ui_dir.is_some(),
         "OpenAI-compatible API listener started"
     );
     serve_listener(
         listener,
         Arc::new(Hub::new(store.pool().clone(), config)),
         tls,
+        options,
     )
     .await
+}
+
+/// Resolves the UI directory to an absolute path with no symbolic link.
+///
+/// Every file request resolves against this path, so the prefix check compares
+/// two canonical paths.
+async fn canonical_options(mut options: Options) -> Result<Options> {
+    let Some(dir) = options.ui_dir.take() else {
+        return Ok(options);
+    };
+    let root = tokio::fs::canonicalize(&dir).await.map_err(|e| {
+        AerieError::Config(format!(
+            "cannot use the UI directory {}: {e}",
+            dir.display()
+        ))
+    })?;
+    options.ui_dir = Some(root);
+    Ok(options)
 }
 
 /// Refuses a plaintext listener on a non-loopback address.
@@ -179,6 +227,7 @@ async fn serve_listener<A: Api + 'static>(
     listener: TcpListener,
     state: Arc<A>,
     tls: Option<Arc<tokio_rustls::rustls::ServerConfig>>,
+    options: Arc<Options>,
 ) -> Result<()> {
     let acceptor = tls.map(TlsAcceptor::from);
     loop {
@@ -188,25 +237,26 @@ async fn serve_listener<A: Api + 'static>(
             .map_err(|e| AerieError::Storage(format!("accept: {e}")))?;
         let state = Arc::clone(&state);
         let acceptor = acceptor.clone();
+        let options = Arc::clone(&options);
         tokio::spawn(async move {
             match acceptor {
                 Some(acceptor) => match acceptor.accept(stream).await {
-                    Ok(stream) => exchange(stream, state).await,
+                    Ok(stream) => exchange(stream, state, options).await,
                     Err(error) => tracing::warn!(%peer, %error, "the TLS handshake failed"),
                 },
-                None => exchange(stream, state).await,
+                None => exchange(stream, state, options).await,
             }
         });
     }
 }
 
 /// Reads one request, writes one response, and closes the connection.
-async fn exchange<A: Api, S>(mut stream: S, state: Arc<A>)
+async fn exchange<A: Api, S>(mut stream: S, state: Arc<A>, options: Arc<Options>)
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let response = match tokio::time::timeout(READ_TIMEOUT, read_request(&mut stream)).await {
-        Ok(Ok(raw)) => handle(&*state, &raw).await,
+        Ok(Ok(raw)) => handle(&*state, &raw, &options).await,
         Ok(Err(response)) => response,
         Err(_) => error_response(
             ApiErrorCode::InvalidRequest,
@@ -277,7 +327,7 @@ fn content_length(head: &[u8]) -> Option<usize> {
 }
 
 /// Handles one complete request.
-async fn handle<A: Api>(state: &A, raw: &[u8]) -> Response {
+async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options) -> Response {
     let Some(end) = head_end(raw) else {
         return error_response(
             ApiErrorCode::InvalidRequest,
@@ -301,6 +351,8 @@ async fn handle<A: Api>(state: &A, raw: &[u8]) -> Response {
         );
     };
     let path = target.split('?').next().unwrap_or(target);
+    let headers: Vec<&str> = lines.collect();
+    let origin = allowed_origin(header_value(&headers, "origin"), &options.allow_origins);
 
     if path == HEALTH_PATH {
         if method != "GET" {
@@ -308,13 +360,39 @@ async fn handle<A: Api>(state: &A, raw: &[u8]) -> Response {
         }
         return json_response(200, &json!({"status": "ok"}));
     }
-    if path != CHAT_PATH {
+    if path == CHAT_PATH {
+        if method == "OPTIONS" {
+            return preflight(origin);
+        }
+        let mut response = chat(state, method, &headers, raw, end).await;
+        if let Some(origin) = origin {
+            response
+                .headers
+                .push(("Access-Control-Allow-Origin", origin.to_owned()));
+        }
+        return response;
+    }
+    if path.starts_with("/v1/") {
         return error_response(ApiErrorCode::NotFound, "no such path");
     }
+    if method != "GET" {
+        return method_not_allowed("use GET for the user interface");
+    }
+    serve_static(path, options).await
+}
+
+/// Handles one chat request after the CORS decision.
+async fn chat<A: Api>(
+    state: &A,
+    method: &str,
+    headers: &[&str],
+    raw: &[u8],
+    end: usize,
+) -> Response {
     if method != "POST" {
         return method_not_allowed("use POST for /v1/chat/completions");
     }
-    let Some(token) = bearer_token(lines) else {
+    let Some(token) = bearer_token(headers) else {
         return error_response(ApiErrorCode::InvalidApiKey, "the API key is missing");
     };
     let user_id = match state.user_for_token(&token).await {
@@ -356,6 +434,140 @@ async fn handle<A: Api>(state: &A, raw: &[u8]) -> Response {
     }
 }
 
+/// Returns the header value for a name, when the request has it.
+fn header_value<'a>(headers: &[&'a str], name: &str) -> Option<&'a str> {
+    headers.iter().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        if key.trim().eq_ignore_ascii_case(name) {
+            Some(value.trim())
+        } else {
+            None
+        }
+    })
+}
+
+/// Returns the request origin when the operator allows it.
+///
+/// The reply never names a wildcard. A wildcard would let any page on the
+/// machine spend the operator's key, so the origin must be on the list.
+fn allowed_origin<'a>(origin: Option<&'a str>, allowed: &[String]) -> Option<&'a str> {
+    let origin = origin?;
+    if origin.contains(['\r', '\n']) {
+        return None;
+    }
+    allowed
+        .iter()
+        .any(|candidate| candidate.as_str() == origin)
+        .then_some(origin)
+}
+
+/// Builds the reply to a CORS preflight request.
+fn preflight(origin: Option<&str>) -> Response {
+    let mut response = Response {
+        status: 204,
+        content_type: "text/plain",
+        body: Vec::new(),
+        headers: Vec::new(),
+    };
+    if let Some(origin) = origin {
+        response
+            .headers
+            .push(("Access-Control-Allow-Origin", origin.to_owned()));
+    }
+    response.headers.push((
+        "Access-Control-Allow-Headers",
+        CORS_ALLOW_HEADERS.to_owned(),
+    ));
+    response.headers.push((
+        "Access-Control-Allow-Methods",
+        CORS_ALLOW_METHODS.to_owned(),
+    ));
+    response
+        .headers
+        .push(("Access-Control-Max-Age", CORS_MAX_AGE.to_owned()));
+    response
+}
+
+/// Serves a file from the UI directory, or the single-page fallback.
+///
+/// The request path is decoded and joined to the canonical UI directory. The
+/// result is canonical again, so a symbolic link or a `..` segment cannot
+/// escape the directory. A path that resolves outside the directory is
+/// refused.
+async fn serve_static(path: &str, options: &Options) -> Response {
+    let Some(root) = options.ui_dir.as_deref() else {
+        return error_response(ApiErrorCode::NotFound, "no such path");
+    };
+    let relative = path.trim_start_matches('/');
+    let relative = if relative.is_empty() {
+        "index.html"
+    } else {
+        relative
+    };
+    let Some(decoded) = percent_decode(relative) else {
+        return error_response(ApiErrorCode::InvalidRequest, "the path is not valid");
+    };
+    let candidate = root.join(&decoded);
+    let found = match tokio::fs::canonicalize(&candidate).await {
+        Ok(found) if found.starts_with(root) => found,
+        Ok(_) => {
+            return error_response(
+                ApiErrorCode::PolicyDenied,
+                "the path is outside the user interface",
+            );
+        }
+        Err(_) if relative.starts_with("assets/") => {
+            return error_response(ApiErrorCode::NotFound, "no such asset");
+        }
+        // The Vue router owns the client routes, so any other path gets the
+        // application shell and the router resolves it.
+        Err(_) => root.join("index.html"),
+    };
+    match tokio::fs::read(&found).await {
+        Ok(body) => Response {
+            status: 200,
+            content_type: content_type(&found),
+            body,
+            headers: Vec::new(),
+        },
+        Err(_) => error_response(ApiErrorCode::NotFound, "no such file"),
+    }
+}
+
+/// Decodes the percent escapes in a request path.
+///
+/// Returns `None` for an escape that is not a byte in UTF-8.
+fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = input.get(index + 1..index + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Returns the content type for a file path.
+fn content_type(path: &Path) -> &'static str {
+    match path.extension().and_then(|extension| extension.to_str()) {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("woff2") => "font/woff2",
+        Some("png") => "image/png",
+        Some("ico") => "image/x-icon",
+        _ => "application/octet-stream",
+    }
+}
+
 /// Splits the request line into the method and the target.
 fn request_line(line: &str) -> Option<(&str, &str)> {
     let mut parts = line.split_whitespace();
@@ -369,8 +581,8 @@ fn request_line(line: &str) -> Option<(&str, &str)> {
 }
 
 /// Returns the bearer token from the request head.
-fn bearer_token<'a>(mut lines: impl Iterator<Item = &'a str>) -> Option<String> {
-    lines.find_map(|line| {
+fn bearer_token(headers: &[&str]) -> Option<String> {
+    headers.iter().find_map(|line| {
         let (name, value) = line.split_once(':')?;
         if !name.trim().eq_ignore_ascii_case("authorization") {
             return None;
@@ -419,7 +631,12 @@ fn json_response<T: serde::Serialize>(status: u16, value: &T) -> Response {
         br#"{"error":{"message":"cannot encode the reply","type":"aerie_error","code":"internal"}}"#
             .to_vec()
     });
-    Response { status, body }
+    Response {
+        status,
+        content_type: "application/json",
+        body,
+        headers: Vec::new(),
+    }
 }
 
 /// Writes one response and closes the connection.
@@ -427,12 +644,24 @@ async fn write_response<S: AsyncWrite + Unpin>(
     stream: &mut S,
     response: &Response,
 ) -> std::io::Result<()> {
-    let head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n",
         response.status,
         reason(response.status),
         response.body.len()
     );
+    if response.status != 204 {
+        head.push_str("Content-Type: ");
+        head.push_str(response.content_type);
+        head.push_str("\r\n");
+    }
+    for (name, value) in &response.headers {
+        head.push_str(name);
+        head.push_str(": ");
+        head.push_str(value);
+        head.push_str("\r\n");
+    }
+    head.push_str("\r\n");
     stream.write_all(head.as_bytes()).await?;
     stream.write_all(&response.body).await?;
     stream.flush().await?;
@@ -443,8 +672,10 @@ async fn write_response<S: AsyncWrite + Unpin>(
 const fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         413 => "Payload Too Large",
@@ -495,22 +726,26 @@ mod tests {
     }
 
     async fn start() -> (SocketAddr, Arc<Fake>) {
+        start_with(Options::default()).await
+    }
+
+    async fn start_with(options: Options) -> (SocketAddr, Arc<Fake>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let state = Arc::new(Fake::new());
-        tokio::spawn(serve_listener(listener, Arc::clone(&state), None));
+        let options = Arc::new(canonical_options(options).await.unwrap());
+        tokio::spawn(serve_listener(listener, Arc::clone(&state), None, options));
         (address, state)
     }
 
-    async fn send(address: SocketAddr, head: &str, body: &[u8]) -> (u16, serde_json::Value) {
+    async fn raw(address: SocketAddr, request: &str) -> (u16, String, Vec<u8>) {
         let mut stream = TcpStream::connect(address).await.unwrap();
-        stream.write_all(head.as_bytes()).await.unwrap();
-        stream.write_all(body).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
         stream.shutdown().await.unwrap();
-        let mut raw = Vec::new();
-        stream.read_to_end(&mut raw).await.unwrap();
-        let end = head_end(&raw).unwrap();
-        let head = std::str::from_utf8(&raw[..end]).unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        let end = head_end(&response).unwrap();
+        let head = std::str::from_utf8(&response[..end]).unwrap().to_owned();
         let status = head
             .lines()
             .next()
@@ -520,7 +755,24 @@ mod tests {
             .unwrap()
             .parse()
             .unwrap();
-        (status, serde_json::from_slice(&raw[end..]).unwrap())
+        (status, head, response[end..].to_vec())
+    }
+
+    async fn send(address: SocketAddr, head: &str, body: &[u8]) -> (u16, serde_json::Value) {
+        let mut request = head.as_bytes().to_vec();
+        request.extend_from_slice(body);
+        let request = String::from_utf8(request).unwrap();
+        let (status, _, body) = raw(address, &request).await;
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    fn response_header(head: &str, name: &str) -> Option<String> {
+        head.lines().skip(1).find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.trim()
+                .eq_ignore_ascii_case(name)
+                .then(|| value.trim().to_owned())
+        })
     }
 
     fn head(method: &str, path: &str, token: Option<&str>, length: usize) -> String {
@@ -533,6 +785,31 @@ mod tests {
     }
 
     const BODY: &[u8] = br#"{"model":"ignored","messages":[{"role":"user","content":"hi"}]}"#;
+
+    /// Builds a UI directory with a shell, one asset, and a file outside it.
+    async fn start_ui() -> (SocketAddr, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let ui = dir.path().join("ui");
+        std::fs::create_dir(&ui).unwrap();
+        std::fs::create_dir(ui.join("assets")).unwrap();
+        std::fs::write(
+            ui.join("index.html"),
+            "<!doctype html><title>aerie shell</title>",
+        )
+        .unwrap();
+        std::fs::write(ui.join("assets/app.js"), "console.log('aerie')").unwrap();
+        std::fs::write(dir.path().join("secret.txt"), "secret").unwrap();
+        let (address, _) = start_with(Options {
+            ui_dir: Some(ui),
+            allow_origins: Vec::new(),
+        })
+        .await;
+        (address, dir)
+    }
+
+    fn get(path: &str) -> String {
+        format!("GET {path} HTTP/1.1\r\nHost: test\r\n\r\n")
+    }
 
     #[tokio::test]
     async fn a_request_without_a_key_is_refused() {
@@ -610,5 +887,115 @@ mod tests {
         assert!(require_tls_for_remote(address, true).is_ok());
         let loopback: SocketAddr = "127.0.0.1:8790".parse().unwrap();
         assert!(require_tls_for_remote(loopback, false).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_traversing_path_is_forbidden() {
+        let (address, _dir) = start_ui().await;
+        let (status, _, _) = raw(address, &get("/../secret.txt")).await;
+        assert_eq!(status, 403);
+        let (status, _, _) = raw(address, &get("/assets/../../secret.txt")).await;
+        assert_eq!(status, 403);
+    }
+
+    #[tokio::test]
+    async fn a_missing_asset_is_not_found() {
+        let (address, _dir) = start_ui().await;
+        let (status, _, _) = raw(address, &get("/assets/missing.js")).await;
+        assert_eq!(status, 404);
+    }
+
+    #[tokio::test]
+    async fn the_root_serves_the_shell_and_a_route_falls_back() {
+        let (address, _dir) = start_ui().await;
+        let (status, head, body) = raw(address, &get("/")).await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            response_header(&head, "content-type").as_deref(),
+            Some("text/html; charset=utf-8")
+        );
+        assert!(std::str::from_utf8(&body).unwrap().contains("aerie shell"));
+
+        let (status, _, body) = raw(address, &get("/chat/1")).await;
+        assert_eq!(status, 200);
+        assert!(std::str::from_utf8(&body).unwrap().contains("aerie shell"));
+
+        let (status, head, _) = raw(address, &get("/assets/app.js")).await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            response_header(&head, "content-type").as_deref(),
+            Some("text/javascript; charset=utf-8")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_allowed_origin_gets_the_header() {
+        let (address, _) = start_with(Options {
+            ui_dir: None,
+            allow_origins: vec!["http://127.0.0.1:5173".to_owned()],
+        })
+        .await;
+        let request = "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: test\r\nOrigin: http://127.0.0.1:5173\r\n\r\n";
+        let (status, head, _) = raw(address, request).await;
+        assert_eq!(status, 204);
+        assert_eq!(
+            response_header(&head, "access-control-allow-origin").as_deref(),
+            Some("http://127.0.0.1:5173")
+        );
+        assert_eq!(
+            response_header(&head, "access-control-allow-headers").as_deref(),
+            Some(CORS_ALLOW_HEADERS)
+        );
+        assert_eq!(
+            response_header(&head, "access-control-allow-methods").as_deref(),
+            Some(CORS_ALLOW_METHODS)
+        );
+        assert_eq!(
+            response_header(&head, "access-control-max-age").as_deref(),
+            Some(CORS_MAX_AGE)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unlisted_origin_gets_no_header() {
+        let (address, _) = start_with(Options {
+            ui_dir: None,
+            allow_origins: vec!["http://127.0.0.1:5173".to_owned()],
+        })
+        .await;
+        let request = "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: test\r\nOrigin: http://evil.example\r\n\r\n";
+        let (status, head, _) = raw(address, request).await;
+        assert_eq!(status, 204);
+        assert_eq!(response_header(&head, "access-control-allow-origin"), None);
+
+        let request = "POST /v1/chat/completions HTTP/1.1\r\nHost: test\r\nOrigin: http://evil.example\r\nAuthorization: Bearer test-token\r\nContent-Type: application/json\r\nContent-Length: 69\r\n\r\n{\"model\":\"ignored\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+        let (status, head, _) = raw(address, request).await;
+        assert_eq!(status, 200);
+        assert_eq!(response_header(&head, "access-control-allow-origin"), None);
+    }
+
+    #[tokio::test]
+    async fn the_post_reply_carries_an_allowed_origin() {
+        let (address, _) = start_with(Options {
+            ui_dir: None,
+            allow_origins: vec!["http://127.0.0.1:5173".to_owned()],
+        })
+        .await;
+        let request = "POST /v1/chat/completions HTTP/1.1\r\nHost: test\r\nOrigin: http://127.0.0.1:5173\r\nAuthorization: Bearer test-token\r\nContent-Type: application/json\r\nContent-Length: 69\r\n\r\n{\"model\":\"ignored\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+        let (status, head, _) = raw(address, request).await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            response_header(&head, "access-control-allow-origin").as_deref(),
+            Some("http://127.0.0.1:5173")
+        );
+    }
+
+    #[tokio::test]
+    async fn options_is_no_content() {
+        let (address, _) = start().await;
+        let request = "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: test\r\n\r\n";
+        let (status, _, body) = raw(address, request).await;
+        assert_eq!(status, 204);
+        assert!(body.is_empty());
     }
 }

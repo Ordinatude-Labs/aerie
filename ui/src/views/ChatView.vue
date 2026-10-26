@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import {
   VAlert,
   VBtn,
@@ -12,11 +12,22 @@ import {
   VListItemTitle,
   VTextarea,
 } from 'vuetify/components'
-import { createMockChatClient } from '../api/chat'
+import { createHttpChatClient, createMockChatClient } from '../api/chat'
 import type { ChatClient, ChatMessage } from '../api/chat'
+import { apiConfig } from '../api/config'
 
-const props = withDefaults(defineProps<{ client?: ChatClient }>(), {
-  client: () => createMockChatClient(),
+const props = defineProps<{ client?: ChatClient }>()
+
+const config = apiConfig()
+const fallbackClient = config.baseUrl === ''
+  ? createMockChatClient()
+  : createHttpChatClient(config)
+const client = computed<ChatClient>(() => props.client ?? fallbackClient)
+const clientLabel = computed<string>(() => {
+  if (props.client != null) {
+    return 'a client from the parent'
+  }
+  return config.baseUrl === '' ? 'the mock client' : 'the HTTP client'
 })
 
 const messages = ref<ChatMessage[]>([])
@@ -42,7 +53,7 @@ async function handleSend(): Promise<void> {
   messages.value.push({ role: 'user', content: text })
   prompt.value = ''
   try {
-    const result = await props.client.send(text, conversation.value ?? undefined)
+    const result = await client.value.send(text, conversation.value ?? undefined)
     conversation.value = result.conversation
     messages.value.push({ role: 'assistant', content: result.reply })
   }
@@ -107,6 +118,12 @@ async function handleSend(): Promise<void> {
           </VBtn>
           <span class="text-caption">Press Ctrl+Enter to send.</span>
         </div>
+        <p
+          class="text-caption mt-2"
+          data-testid="client-name"
+        >
+          Client in use: {{ clientLabel }}.
+        </p>
       </VCardText>
     </VCard>
   </VContainer>

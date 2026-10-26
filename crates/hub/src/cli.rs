@@ -95,6 +95,12 @@ pub enum Command {
         /// The listen address. Defaults to loopback.
         #[arg(long, default_value = "127.0.0.1:8790")]
         bind: String,
+        /// The built user interface directory. The hub serves it and falls back to `index.html` for a client route.
+        #[arg(long, value_name = "DIR")]
+        ui_dir: Option<PathBuf>,
+        /// An origin that may call the API from a browser, for example `http://127.0.0.1:5173`. Repeat for more.
+        #[arg(long = "allow-origin", value_name = "ORIGIN")]
+        allow_origins: Vec<String>,
         /// The listener certificate chain, in PEM form. Required for a non-loopback bind.
         #[arg(long, value_name = "PEM", requires_all = ["tls_key", "client_ca"])]
         tls_cert: Option<PathBuf>,
@@ -631,6 +637,8 @@ impl Cli {
             }
             Command::Api {
                 bind,
+                ui_dir,
+                allow_origins,
                 tls_cert,
                 tls_key,
                 client_ca,
@@ -649,7 +657,17 @@ impl Cli {
                         ));
                     }
                 };
-                crate::api::serve(&store, &bind, provider_config()?, tls).await
+                crate::api::serve(
+                    &store,
+                    &bind,
+                    provider_config()?,
+                    tls,
+                    crate::api::Options {
+                        ui_dir,
+                        allow_origins,
+                    },
+                )
+                .await
             }
             Command::Audit {
                 action: AuditAction::Verify,

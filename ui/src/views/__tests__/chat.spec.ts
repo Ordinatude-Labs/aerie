@@ -3,7 +3,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { VBtn } from 'vuetify/components'
 import ChatView from '../ChatView.vue'
 import { vuetify } from '../../plugins/vuetify'
-import { createMockChatClient } from '../../api/chat'
+import { createHttpChatClient, createMockChatClient } from '../../api/chat'
 import type { ChatClient, ChatSendResult } from '../../api/chat'
 
 interface DeferredSend {
@@ -124,5 +124,77 @@ describe('ChatView', () => {
     expect(second.conversation).toBe(first.conversation)
     expect(second.reply).toContain('Again')
     expect(messages).toHaveLength(4)
+  })
+})
+
+describe('createHttpChatClient', () => {
+  function clientWith(fetchImpl: typeof fetch): ChatClient {
+    return createHttpChatClient({
+      baseUrl: 'https://hub.example',
+      token: 'secret-token',
+      fetchImpl,
+    })
+  }
+
+  it('maps 401 to a refused key message', async () => {
+    const fetchImpl = vi.fn<typeof fetch>()
+    fetchImpl.mockResolvedValue(new Response('{}', { status: 401 }))
+    const client = clientWith(fetchImpl)
+
+    await expect(client.send('Hello')).rejects.toThrow('the API key was refused')
+  })
+
+  it('maps 413 to a too large message', async () => {
+    const fetchImpl = vi.fn<typeof fetch>()
+    fetchImpl.mockResolvedValue(new Response('{}', { status: 413 }))
+    const client = clientWith(fetchImpl)
+
+    await expect(client.send('Hello')).rejects.toThrow('the message is too large')
+  })
+
+  it('uses the error message from the body for other failures', async () => {
+    const fetchImpl = vi.fn<typeof fetch>()
+    fetchImpl.mockResolvedValue(
+      new Response(JSON.stringify({ error: { message: 'hub is down' } }), { status: 503 }),
+    )
+    const client = clientWith(fetchImpl)
+
+    await expect(client.send('Hello')).rejects.toThrow('hub is down')
+  })
+
+  it('returns the response id as the conversation', async () => {
+    const fetchImpl = vi.fn<typeof fetch>()
+    fetchImpl.mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          id: 'chat-42',
+          choices: [{ message: { content: 'Hi there' } }],
+        }),
+        { status: 200 },
+      ),
+    )
+    const client = clientWith(fetchImpl)
+
+    const result = await client.send('Hello')
+
+    expect(result).toEqual({ conversation: 'chat-42', reply: 'Hi there' })
+  })
+
+  it('sends the bearer header to the completions path', async () => {
+    const fetchImpl = vi.fn<typeof fetch>()
+    fetchImpl.mockResolvedValue(
+      new Response(
+        JSON.stringify({ id: 'c1', choices: [{ message: { content: 'ok' } }] }),
+        { status: 200 },
+      ),
+    )
+    const client = clientWith(fetchImpl)
+
+    await client.send('Hello')
+
+    const [url, init] = fetchImpl.mock.calls[0] ?? []
+    expect(url).toBe('https://hub.example/v1/chat/completions')
+    expect(init?.method).toBe('POST')
+    expect((init?.headers as Record<string, string>)?.Authorization).toBe('Bearer secret-token')
   })
 })

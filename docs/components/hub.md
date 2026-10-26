@@ -135,6 +135,13 @@ configured provider model is used. The listener is loopback by default and needs
 the mutual TLS configuration to bind anywhere else. Streaming and tool calls are
 not implemented and the endpoint says so rather than half answering.
 
+`--ui-dir` serves the built UI from the same listener: static files with a
+`Content-Type` from the extension, an SPA fallback to `index.html` for the
+router, and a refusal for any path that canonicalises outside the directory.
+`--allow-origin` lists the origins that may call the API from a browser. There
+is no wildcard, because a wildcard would let any page on the machine spend the
+operator's key.
+
 ## Certificates
 
 `aerie-hub pki show` prints the private CA certificate and one line per enrolled

@@ -145,6 +145,8 @@ Status: started. Last update 2026-10-26.
 | `POST /v1/chat/completions` | done | `crates/openai-api` types and `crates/hub/src/api.rs`; bearer auth, `401` in the OpenAI error shape, `405`, `413`, and `400` for `stream: true` |
 | `GET /healthz` without a key | done | The only unauthenticated route |
 | Loopback by default, TLS to leave it | done | A remote bind reuses the hub mutual TLS config |
+| The hub serves the built UI | done | `aerie-hub api --ui-dir` serves `ui/dist` with a traversal refusal and an SPA fallback; CORS is limited to listed origins |
+| The UI talks to the API | done | `createHttpChatClient` with bearer auth and mapped 401 and 413 errors, mock kept for tests |
 | Streaming and tool calls | pending | |
 | The full OpenAI surface (models, embeddings) | pending | |
 

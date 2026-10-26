@@ -21,6 +21,87 @@ export interface ChatClient {
   history(conversation: string): Promise<ChatMessage[]>
 }
 
+/** The options for the HTTP chat client. */
+export interface HttpChatClientOptions {
+  baseUrl: string
+  token: string
+  fetchImpl?: typeof fetch
+}
+
+/** One choice in an OpenAI-style chat completion response. */
+interface CompletionChoice {
+  message?: { content?: string }
+}
+
+/** The shape of the chat completion response that we read. */
+interface CompletionResponse {
+  id?: string
+  choices?: CompletionChoice[]
+}
+
+/** The shape of an error body that we read. */
+interface ErrorResponse {
+  error?: { message?: string }
+}
+
+/**
+ * Read the error message from a failed response.
+ * A missing message falls back to the status line.
+ */
+async function failureOf(response: Response): Promise<Error> {
+  if (response.status === 401) {
+    return new Error('the API key was refused')
+  }
+  if (response.status === 413) {
+    return new Error('the message is too large')
+  }
+  const body = await response.json().catch(() => null) as ErrorResponse | null
+  const message = body?.error?.message ?? ''
+  if (message !== '') {
+    return new Error(message)
+  }
+  return new Error(`${response.status} ${response.statusText}`.trim())
+}
+
+/**
+ * Create a chat client that talks to the hub chat API.
+ * The token is passed in by the caller and is not stored here.
+ */
+export function createHttpChatClient(options: HttpChatClientOptions): ChatClient {
+  const doFetch = options.fetchImpl ?? fetch
+  const conversations = new Map<string, ChatMessage[]>()
+
+  return {
+    async send(prompt, conversation) {
+      const response = await doFetch(`${options.baseUrl}/v1/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${options.token}`,
+        },
+        body: JSON.stringify({
+          model: 'aerie',
+          messages: [{ role: 'user', content: prompt }],
+        }),
+      })
+      if (!response.ok) {
+        throw await failureOf(response)
+      }
+      const body = (await response.json()) as CompletionResponse
+      const id = body.id ?? conversation ?? ''
+      const reply = body.choices?.[0]?.message?.content ?? ''
+      const messages = conversations.get(id) ?? []
+      messages.push({ role: 'user', content: prompt })
+      messages.push({ role: 'assistant', content: reply })
+      conversations.set(id, messages)
+      return { conversation: id, reply }
+    },
+    history(conversation) {
+      return Promise.resolve([...(conversations.get(conversation) ?? [])])
+    },
+  }
+}
+
 /** The canned reply prefix that the mock client returns. */
 const MOCK_REPLY_PREFIX = 'Mock reply: '
 
