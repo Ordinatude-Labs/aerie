@@ -11,12 +11,13 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use aerie_core::{AerieError, MachineId, Result};
+use aerie_core::{AerieError, MachineId, RequestId, Result};
 use aerie_policy::CapabilitySet;
 use aerie_protocol::Envelope;
 use aerie_protocol::enrolment::EnrolmentReceipt;
 use aerie_protocol::messages::{
-    Heartbeat, Hello, JobExit, JobOutput, JobStart, JobStarted, Payload, Rejected, Welcome,
+    CertIssued, CertRenew, Heartbeat, Hello, JobExit, JobOutput, JobStart, JobStarted, Payload,
+    Rejected, Welcome,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -41,6 +42,18 @@ pub const IDENTITY_FILE: &str = "machine.json";
 /// apply because it names one installation.
 pub const ATTEMPT_FILE: &str = "enrolment-attempt";
 
+/// The file that holds the client certificate after a renewal.
+pub const CLIENT_CERT_FILE: &str = "client.crt.pem";
+
+/// The file that holds the client private key after a renewal.
+pub const CLIENT_KEY_FILE: &str = "client.key.pem";
+
+/// The file that holds the certificate expiry when the identity has none.
+pub const CLIENT_EXPIRY_FILE: &str = "client.not_after";
+
+/// How soon before expiry the agent asks for a renewal, in seconds.
+const RENEW_BEFORE: i64 = 7 * 24 * 60 * 60;
+
 /// The header that carries the credential.
 const AUTH_HEADER: &str = "authorization";
 
@@ -64,6 +77,9 @@ pub struct Identity {
     pub secret: String,
     /// The hub URL that the identity was issued for.
     pub hub_url: String,
+    /// The expiry of the current client certificate, in Unix seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_after: Option<i64>,
 }
 
 impl std::fmt::Debug for Identity {
@@ -72,6 +88,7 @@ impl std::fmt::Debug for Identity {
             .field("machine_id", &self.machine_id)
             .field("secret", &"[redacted]")
             .field("hub_url", &self.hub_url)
+            .field("not_after", &self.not_after)
             .finish()
     }
 }
@@ -176,6 +193,76 @@ fn check_private(path: &Path) -> Result<()> {
             )));
         }
     }
+    Ok(())
+}
+
+/// Returns true when the certificate expires within the renewal window.
+///
+/// A certificate with no recorded expiry is left alone: the agent cannot prove
+/// that a renewal is due, and a needless renewal replaces a usable key.
+fn renewal_due(not_after: Option<i64>) -> bool {
+    not_after.is_some_and(|expiry| expiry.saturating_sub(aerie_core::now_unix()) <= RENEW_BEFORE)
+}
+
+/// Writes a private file with mode `0600`.
+///
+/// The mode is set after the write as well, so a file that already existed with
+/// wider permissions becomes private.
+fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|e| AerieError::Config(format!("write {}: {e}", path.display())))?;
+    use std::io::Write as _;
+    file.write_all(bytes)
+        .map_err(|e| AerieError::Config(format!("write {}: {e}", path.display())))?;
+    file.sync_all()
+        .map_err(|e| AerieError::Config(format!("sync {}: {e}", path.display())))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| AerieError::Config(format!("chmod {}: {e}", path.display())))?;
+    }
+    Ok(())
+}
+
+/// Returns the expiry that the data directory records, when there is one.
+///
+/// A renewal writes this value next to the certificate, so an installation whose
+/// identity file predates the `not_after` field still renews on time.
+fn recorded_expiry(data_dir: &Path) -> Option<i64> {
+    let text = std::fs::read_to_string(data_dir.join(CLIENT_EXPIRY_FILE)).ok()?;
+    text.trim().parse().ok()
+}
+
+/// Writes a renewed certificate and key, and records the new expiry.
+fn store_renewed_certificate(
+    data_dir: &Path,
+    identity: &Identity,
+    issued: &CertIssued,
+) -> Result<()> {
+    if issued.cert_pem.trim().is_empty() || issued.key_pem.trim().is_empty() {
+        return Err(AerieError::Protocol(
+            "the hub sent an empty certificate or key".to_owned(),
+        ));
+    }
+    write_private(&data_dir.join(CLIENT_CERT_FILE), issued.cert_pem.as_bytes())?;
+    write_private(&data_dir.join(CLIENT_KEY_FILE), issued.key_pem.as_bytes())?;
+    write_private(
+        &data_dir.join(CLIENT_EXPIRY_FILE),
+        issued.not_after.to_string().as_bytes(),
+    )?;
+    let mut updated = identity.clone();
+    updated.not_after = Some(issued.not_after);
+    updated.save(data_dir)?;
+    tracing::info!(not_after = issued.not_after, "client certificate renewed");
     Ok(())
 }
 
@@ -305,6 +392,7 @@ pub async fn enrol(
         machine_id: receipt.machine_id,
         secret: receipt.secret,
         hub_url: hub_url.to_owned(),
+        not_after: None,
     };
     identity.save(data_dir)?;
     tracing::info!(machine_id = %identity.machine_id, "machine enrolled");
@@ -621,6 +709,8 @@ pub async fn session(
     };
     let interval = Duration::from_secs(u64::from(heartbeat_interval_secs.max(1)));
     let mut ticker = tokio::time::interval(interval);
+    let mut not_after = identity.not_after.or_else(|| recorded_expiry(data_dir));
+    let mut pending_renewal: Option<RequestId> = None;
     let outcome = loop {
         tokio::select! {
             _ = ticker.tick() => {
@@ -630,6 +720,17 @@ pub async fn session(
                     load1: 0.0,
                 }));
                 let _ = outgoing.send(String::from_utf8_lossy(&beat.to_bytes()?).into_owned());
+                if pending_renewal.is_none() && renewal_due(not_after) {
+                    let reply_to = RequestId::new();
+                    let request = Envelope {
+                        protocol: aerie_protocol::PROTOCOL_VERSION,
+                        request_id: reply_to,
+                        message: Payload::CertRenew(CertRenew { reply_to }),
+                    };
+                    let _ = outgoing.send(String::from_utf8_lossy(&request.to_bytes()?).into_owned());
+                    pending_renewal = Some(reply_to);
+                    tracing::info!("client certificate renewal requested");
+                }
             }
             frame = incoming.next() => {
                 match frame {
@@ -645,6 +746,7 @@ pub async fn session(
                                 continue;
                             }
                         };
+                        let request_id = envelope.request_id;
                         match envelope.message {
                             Payload::JobStart(start) => {
                                 tracing::info!(job_id = %start.job_id, "job accepted");
@@ -677,6 +779,25 @@ pub async fn session(
                                     running = running.len(),
                                     "cancel requested"
                                 );
+                            }
+                            Payload::CertIssued(issued) => {
+                                if pending_renewal == Some(issued.reply_to) {
+                                    match store_renewed_certificate(data_dir, identity, &issued) {
+                                        Ok(()) => not_after = Some(issued.not_after),
+                                        Err(error) => {
+                                            tracing::warn!(error = %error, "cannot store the renewed certificate");
+                                        }
+                                    }
+                                    pending_renewal = None;
+                                } else {
+                                    tracing::warn!(reply_to = %issued.reply_to, "unexpected certificate answer; dropped");
+                                }
+                            }
+                            Payload::Rejected(refused) => {
+                                if pending_renewal == Some(request_id) {
+                                    tracing::warn!(reason = ?refused.reason, message = %refused.message, "certificate renewal refused");
+                                    pending_renewal = None;
+                                }
                             }
                             Payload::Heartbeat(_) => {}
                             other => {
@@ -764,6 +885,7 @@ mod tests {
             machine_id: MachineId::new(),
             secret: "ab".repeat(32),
             hub_url: "ws://127.0.0.1:1/agent".to_owned(),
+            not_after: None,
         };
         let text = format!("{identity:?}");
         assert!(text.contains("[redacted]"));
@@ -793,6 +915,7 @@ mod tests {
             machine_id: MachineId::new(),
             secret: "cd".repeat(32),
             hub_url: "ws://127.0.0.1:1/agent".to_owned(),
+            not_after: None,
         };
         let path = identity.save(dir.path()).unwrap();
         #[cfg(unix)]
@@ -805,12 +928,64 @@ mod tests {
     }
 
     #[test]
+    fn renewal_is_due_only_inside_the_window() {
+        let now = aerie_core::now_unix();
+        assert!(renewal_due(Some(now + 60)));
+        assert!(renewal_due(Some(now - 60)));
+        assert!(!renewal_due(Some(now + RENEW_BEFORE + 60)));
+        assert!(!renewal_due(None));
+    }
+
+    #[test]
+    fn a_renewed_certificate_is_written_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = Identity {
+            machine_id: MachineId::new(),
+            secret: "aa".repeat(32),
+            hub_url: "ws://127.0.0.1:1/agent".to_owned(),
+            not_after: None,
+        };
+        identity.save(dir.path()).unwrap();
+        let issued = CertIssued {
+            reply_to: RequestId::new(),
+            cert_pem: "certificate".to_owned(),
+            key_pem: "private-key".to_owned(),
+            not_after: 123,
+        };
+
+        store_renewed_certificate(dir.path(), &identity, &issued).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(CLIENT_CERT_FILE)).unwrap(),
+            "certificate"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(CLIENT_KEY_FILE)).unwrap(),
+            "private-key"
+        );
+        assert_eq!(Identity::load(dir.path()).unwrap().not_after, Some(123));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for name in [CLIENT_CERT_FILE, CLIENT_KEY_FILE] {
+                let mode = std::fs::metadata(dir.path().join(name))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o600);
+            }
+        }
+    }
+
+    #[test]
     fn a_world_readable_identity_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let identity = Identity {
             machine_id: MachineId::new(),
             secret: "ef".repeat(32),
             hub_url: "ws://127.0.0.1:1/agent".to_owned(),
+            not_after: None,
         };
         let path = identity.save(dir.path()).unwrap();
         #[cfg(unix)]

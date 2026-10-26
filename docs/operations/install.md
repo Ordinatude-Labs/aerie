@@ -177,6 +177,15 @@ runs the enrolment with the token on standard input, and finishes with
 `0600` file, or piped; it never appears in an argument or in a log. An existing
 `agent.json` is refused unless `--repair` is given.
 
+## Release signing
+
+`scripts/release.sh` builds, writes `SHA256SUMS`, and signs it with
+`AERIE_RELEASE_KEY`, refusing a key file that another user can read and printing
+every command before it runs. `.github/workflows/release.yml` is the same steps
+on demand: it is `workflow_dispatch` only, a dry run cannot reach the publish
+job, and the key is written from a secret into a `0600` file that an exit trap
+deletes.
+
 ## Repair and uninstall
 
 `aerie-install --repair` keeps the store and the keys and re-runs only what can

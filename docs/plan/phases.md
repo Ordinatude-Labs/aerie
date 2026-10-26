@@ -147,12 +147,12 @@ Status: complete, with three items carried into Phase 2 by dependency. Last upda
 | Installer: the walkthrough and `--apply` | done | `crates/installer/src/{prompt,apply}.rs`, `docs/operations/install.md` |
 | Tailscale detection, MagicDNS, certificate, Funnel refusal | done | `crates/installer/src/tailscale.rs` |
 | The agent speaks TLS to a `wss://` hub | done | `rustls` provider installed at start, test dials TLS at a plaintext listener |
-| `tailscale serve` and the HTTPS check | partial | The command is planned; applying it is pending |
+| `tailscale serve` and the HTTPS check | done | `installer/src/tailscale.rs` runs `serve` and `serve status`, `installer/src/https.rs` verifies the chain against the public roots and the status line |
 | Windows installer built in a container | done | `installer/windows/`, `docs/operations/windows-installer.md` |
 | Linux packages: `.deb`, `.rpm`, shell installer | done (unsigned) | `installer/linux/`, `docs/operations/linux-packages.md` |
 | macOS `.pkg` | unverified | Scripts written; needs the `macOS package` workflow to run |
-| Direct LAN mode with mutual TLS | partial | TLS 1.3 with a required client certificate; a private CA in the store, `pki issue` and `pki renew` with 30 and 90 day lives, and certificate files at `0600`; renewal over the agent channel and the subnet allowlist are pending |
-| Run the verification pipeline for Tailscale and Aerie artefacts | partial | `aerie-install verify` checks an artefact against `SHA256SUMS` and checks the Ed25519 signature over that file; the release key, the pipeline, and the Tailscale artefact are pending |
+| Direct LAN mode with mutual TLS | done | TLS 1.3 with a required client certificate, a private CA, `pki issue` and `pki renew`, renewal over the authenticated session, and a `--allowed-subnet` check before the handshake |
+| Run the verification pipeline for Tailscale and Aerie artefacts | done | `aerie-install verify` checks the hash and the Ed25519 signature; `.github/workflows/release.yml` and `scripts/release.sh` build, write `SHA256SUMS`, and sign it, with the key kept off the command line |
 | Hardened mode | partial | The agent refuses the settings that hardened mode forbids (`mode: hardened`) and the doctor reports them; the dedicated user, rlimits, Landlock, and seccomp are pending |
 | Sandbox rule engine | partial | `no_new_privs`, validated rules, and the rlimits applied at spawn through a constant `ulimit` script; Landlock and seccomp are not in this build and the doctor says `Partial` |
 | Service units | done (Linux) | `installer/linux/systemd/aerie-{hub,agent}.service` |

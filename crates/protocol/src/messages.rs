@@ -129,6 +129,12 @@ pub enum Payload {
     /// Restart the agent.
     #[serde(rename = "agent.restart")]
     AgentRestart(AgentRestart),
+    /// The agent asks for a renewed client certificate.
+    #[serde(rename = "cert.renew")]
+    CertRenew(CertRenew),
+    /// The hub issues a renewed client certificate.
+    #[serde(rename = "cert.issued")]
+    CertIssued(CertIssued),
 }
 
 /// First message from an agent.
@@ -665,6 +671,32 @@ pub struct AgentRestart {
     pub reason: String,
 }
 
+/// A request for a renewed client certificate.
+///
+/// The hub binds the new certificate to the machine that the authenticated
+/// session names. A refused renewal arrives as [`Payload::Rejected`] with the
+/// request identifier of this request.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CertRenew {
+    /// The request identifier that the reply must echo.
+    pub reply_to: RequestId,
+}
+
+/// A renewed client certificate.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CertIssued {
+    /// The request identifier from the request.
+    pub reply_to: RequestId,
+    /// The certificate chain, in PEM form.
+    pub cert_pem: String,
+    /// The private key, in PEM form.
+    pub key_pem: String,
+    /// The certificate expiry, in Unix seconds.
+    pub not_after: i64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -805,6 +837,14 @@ mod tests {
         }));
         round_trip(Payload::AgentRestart(AgentRestart {
             reason: "config".to_owned(),
+        }));
+        let reply_to = RequestId::new();
+        round_trip(Payload::CertRenew(CertRenew { reply_to }));
+        round_trip(Payload::CertIssued(CertIssued {
+            reply_to,
+            cert_pem: "cert".to_owned(),
+            key_pem: "key".to_owned(),
+            not_after: 1,
         }));
     }
 

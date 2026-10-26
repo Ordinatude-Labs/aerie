@@ -64,6 +64,9 @@ pub enum Command {
         /// Allow a non-loopback plaintext listen address. A TLS listener does not need this.
         #[arg(long)]
         allow_remote: bool,
+        /// A CIDR subnet that may open a direct LAN connection. Repeat for more.
+        #[arg(long = "allowed-subnet", value_name = "CIDR")]
+        allowed_subnets: Vec<String>,
         /// The listener certificate chain, in PEM form. Give all three TLS options, or none.
         #[arg(long, value_name = "PEM", requires_all = ["tls_key", "client_ca"])]
         tls_cert: Option<PathBuf>,
@@ -443,6 +446,7 @@ impl Cli {
             Command::Serve {
                 bind,
                 allow_remote,
+                allowed_subnets,
                 heartbeat,
                 tls_cert,
                 tls_key,
@@ -453,6 +457,7 @@ impl Cli {
                     &data_dir,
                     &bind,
                     allow_remote,
+                    &allowed_subnets,
                     heartbeat,
                     tls_cert,
                     tls_key,
@@ -637,7 +642,8 @@ async fn pki_write(
         ));
     }
     let (cert_pem, key_pem) = if renewal {
-        crate::tls::renew(pool, machine, san).await?
+        let (cert, key, _) = crate::tls::renew(pool, machine, san).await?;
+        (cert, key)
     } else {
         crate::tls::issue(pool, machine, san).await?
     };
@@ -1023,11 +1029,13 @@ async fn serve(
     data_dir: &std::path::Path,
     address: &str,
     allow_remote: bool,
+    allowed_subnets: &[String],
     heartbeat_interval_secs: u32,
     tls_cert: Option<PathBuf>,
     tls_key: Option<PathBuf>,
     client_ca: Option<PathBuf>,
 ) -> Result<()> {
+    let allowed_subnets = crate::transport::Subnet::parse_all(allowed_subnets)?;
     let tls = match (tls_cert, tls_key, client_ca) {
         (None, None, None) => None,
         (Some(cert), Some(key), Some(client_ca)) => {
@@ -1058,6 +1066,7 @@ async fn serve(
         approval_public_key: approval_public_key(store.pool()).await?,
         heartbeat_interval_secs,
         spill_root: data_dir.join("job-output"),
+        allowed_subnets,
     });
     tracing::info!(address = %local, allow_remote, tls = tls.is_some(), "agent listener started");
     let admin = {

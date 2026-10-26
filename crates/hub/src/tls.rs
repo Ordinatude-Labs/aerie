@@ -141,7 +141,7 @@ pub async fn issue(pool: &SqlitePool, machine_id: &str, san: &str) -> Result<(St
 /// Issues a renewed client certificate for one machine, valid for 90 days.
 ///
 /// A machine needs an existing certificate, and that certificate must not be
-/// revoked.
+/// revoked. Returns the certificate, the key, and the expiry in Unix seconds.
 ///
 /// # Errors
 ///
@@ -149,7 +149,11 @@ pub async fn issue(pool: &SqlitePool, machine_id: &str, san: &str) -> Result<(St
 /// [`AerieError::PolicyDenied`] when the certificate is revoked,
 /// [`AerieError::Crypto`] when the certificate cannot be signed, and
 /// [`AerieError::Storage`] when the store fails.
-pub async fn renew(pool: &SqlitePool, machine_id: &str, san: &str) -> Result<(String, String)> {
+pub async fn renew(
+    pool: &SqlitePool,
+    machine_id: &str,
+    san: &str,
+) -> Result<(String, String, i64)> {
     let Some(existing) = aerie_store::pki::machine_cert(pool, machine_id).await? else {
         return Err(AerieError::NotFound(format!(
             "machine {machine_id} has no certificate; enrol it first"
@@ -162,7 +166,7 @@ pub async fn renew(pool: &SqlitePool, machine_id: &str, san: &str) -> Result<(St
     }
     let (cert_pem, key_pem, not_after) = sign(pool, san, RENEW_DAYS).await?;
     aerie_store::pki::save_machine_cert(pool, machine_id, &cert_pem, not_after).await?;
-    Ok((cert_pem, key_pem))
+    Ok((cert_pem, key_pem, not_after))
 }
 
 /// Signs one client certificate and returns the pair and its expiry.

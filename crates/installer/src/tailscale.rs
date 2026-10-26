@@ -9,6 +9,7 @@
 //! private control plane; an operator who wants it can run it, but the installer
 //! will not do it by accident.
 
+use std::path::Path;
 use std::process::Command;
 
 use aerie_core::{AerieError, Result};
@@ -236,6 +237,29 @@ pub fn unserve_args() -> Vec<String> {
     vec!["serve".to_owned(), "reset".to_owned()]
 }
 
+/// Publishes the loopback hub over the tailnet.
+///
+/// This call changes the tailnet: it adds a serve mapping on the local node.
+/// The installer asks the operator before it calls this function.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Config`] when `tailscale` is missing or exits with a
+/// non-zero status. The message holds the output from `tailscale`.
+pub fn serve(port: u16) -> Result<()> {
+    run(&serve_args(port)).map(|_| ())
+}
+
+/// Runs `tailscale serve status` and returns its output.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Config`] when `tailscale` is missing or exits with a
+/// non-zero status. The message holds the output from `tailscale`.
+pub fn serve_status() -> Result<String> {
+    run(&["serve".to_owned(), "status".to_owned()])
+}
+
 /// Returns the argument vector that prints the serve mapping as JSON.
 #[must_use]
 pub fn serve_status_args() -> Vec<String> {
@@ -257,6 +281,43 @@ pub fn up_args(auth_key_file: &str, tags: &[String]) -> Vec<String> {
         args.push(format!("--advertise-tags={}", tags.join(",")));
     }
     args
+}
+
+/// Runs `tailscale` with `argv` and returns its standard output.
+fn run(argv: &[String]) -> Result<String> {
+    run_with_path(argv, None)
+}
+
+/// Runs `tailscale` with an optional `PATH` value.
+///
+/// The `PATH` argument exists for a test that must prove a missing binary is a
+/// configuration error, without a change to the host environment.
+fn run_with_path(argv: &[String], path: Option<&Path>) -> Result<String> {
+    let mut command = Command::new("tailscale");
+    command.args(argv);
+    if let Some(path) = path {
+        command.env("PATH", path);
+    }
+    let output = command.output().map_err(|e| {
+        AerieError::Config(format!(
+            "cannot run `tailscale`: {e}; install Tailscale and add it to PATH"
+        ))
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let message = stderr.trim();
+        let detail = if message.is_empty() {
+            "no message"
+        } else {
+            message
+        };
+        return Err(AerieError::Config(format!(
+            "`tailscale {}` failed with {}: {detail}",
+            argv.join(" "),
+            output.status
+        )));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 #[cfg(test)]
@@ -377,5 +438,15 @@ mod tests {
     fn an_empty_tag_list_is_not_passed() {
         let args = up_args("/run/aerie/authkey", &[]);
         assert!(!args.iter().any(|arg| arg.starts_with("--advertise-tags")));
+    }
+
+    #[test]
+    fn a_missing_binary_is_a_config_error() {
+        // An empty directory on PATH makes the lookup fail without a change to
+        // the host, so the test does not depend on an installed Tailscale.
+        let empty = tempfile::tempdir().unwrap();
+        let argv = serve_args(8787);
+        let error = run_with_path(&argv, Some(empty.path())).err().unwrap();
+        assert!(matches!(error, AerieError::Config(_)));
     }
 }

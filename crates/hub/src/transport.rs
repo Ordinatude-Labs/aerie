@@ -27,7 +27,7 @@ use std::time::Duration;
 use aerie_core::{AerieError, MachineId, Result};
 use aerie_protocol::enrolment::EnrolmentReceipt;
 use aerie_protocol::messages::{
-    Heartbeat, JobCancel, JobStart, Payload, RejectReason, Rejected, Welcome,
+    CertIssued, CertRenew, Heartbeat, JobCancel, JobStart, Payload, RejectReason, Rejected, Welcome,
 };
 use aerie_protocol::{Envelope, PROTOCOL_VERSION};
 use aerie_store::Store;
@@ -72,6 +72,9 @@ pub struct HubContext {
     pub heartbeat_interval_secs: u32,
     /// The directory that holds spilled job output.
     pub spill_root: std::path::PathBuf,
+    /// The subnets that may open a direct LAN connection. An empty list keeps
+    /// the existing behaviour: loopback only for plaintext, any address for TLS.
+    pub allowed_subnets: Vec<Subnet>,
 }
 
 /// The credential that the upgrade request carried.
@@ -149,6 +152,15 @@ pub async fn serve(
         let context = Arc::clone(&context);
         let acceptor = acceptor.clone();
         tokio::spawn(async move {
+            if !context.allowed_subnets.is_empty()
+                && !context
+                    .allowed_subnets
+                    .iter()
+                    .any(|subnet| subnet.contains(peer.ip()))
+            {
+                tracing::warn!(peer = %peer, "peer outside the allowed subnets; refused");
+                return;
+            }
             let result = match acceptor {
                 Some(acceptor) => match acceptor.accept(stream).await {
                     Ok(stream) => handle(stream, context).await,
@@ -407,6 +419,9 @@ where
                             }
                             Payload::Hello(_) => {
                                 tracing::warn!("a second hello in one session; dropped");
+                            }
+                            Payload::CertRenew(request) => {
+                                on_cert_renew(context, &mut sink, handle, &request).await?;
                             }
                             other => {
                                 tracing::warn!(family = ?std::mem::discriminant(&other), "message family not handled yet");
@@ -678,6 +693,104 @@ async fn on_heartbeat(
     Ok(())
 }
 
+/// Answers a certificate renewal request.
+///
+/// Only an active machine gets a new certificate, and the certificate of the
+/// machine must not be revoked. The new certificate binds the machine
+/// identifier, not a name that the agent supplies.
+async fn on_cert_renew<S>(
+    context: &Arc<HubContext>,
+    sink: &mut futures_util::stream::SplitSink<tokio_tungstenite::WebSocketStream<S>, Message>,
+    handle: &crate::session::SessionHandle,
+    request: &CertRenew,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let pool = context.store.pool();
+    let active = aerie_store::jobs::machine_status(pool, &handle.machine_id)
+        .await
+        .is_ok_and(|status| status == "active");
+    if !active {
+        send_renewal_refusal(
+            sink,
+            request.reply_to,
+            "the machine is not active; a renewal is refused",
+        )
+        .await?;
+        return Ok(());
+    }
+    match crate::tls::renew(pool, &handle.machine_id, &handle.machine_id).await {
+        Ok((cert_pem, key_pem, not_after)) => {
+            let envelope = Envelope {
+                protocol: PROTOCOL_VERSION,
+                request_id: request.reply_to,
+                message: Payload::CertIssued(CertIssued {
+                    reply_to: request.reply_to,
+                    cert_pem,
+                    key_pem,
+                    not_after,
+                }),
+            };
+            send_envelope(sink, &envelope).await?;
+            aerie_store::append_audit(
+                pool,
+                None,
+                Some(&handle.machine_id),
+                "machine.cert_renewed",
+                &serde_json::json!({ "not_after": not_after }),
+            )
+            .await?;
+            tracing::info!(machine_id = %handle.machine_id, "certificate renewed");
+        }
+        Err(error) => {
+            send_renewal_refusal(
+                sink,
+                request.reply_to,
+                &format!("the renewal is refused: {error}"),
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Sends a refusal for a renewal request, with the request identifier.
+async fn send_renewal_refusal<S>(
+    sink: &mut futures_util::stream::SplitSink<tokio_tungstenite::WebSocketStream<S>, Message>,
+    reply_to: aerie_core::RequestId,
+    message: &str,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let envelope = Envelope {
+        protocol: PROTOCOL_VERSION,
+        request_id: reply_to,
+        message: Payload::Rejected(Rejected {
+            reason: RejectReason::RevokedMachine,
+            message: message.to_owned(),
+        }),
+    };
+    send_envelope(sink, &envelope).await
+}
+
+/// Sends one envelope on the session sink.
+async fn send_envelope<S>(
+    sink: &mut futures_util::stream::SplitSink<tokio_tungstenite::WebSocketStream<S>, Message>,
+    envelope: &Envelope,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let bytes = envelope.to_bytes()?;
+    sink.send(Message::Text(
+        String::from_utf8_lossy(&bytes).into_owned().into(),
+    ))
+    .await
+    .map_err(|e| AerieError::Protocol(format!("send frame: {e}")))
+}
+
 async fn reject<S>(
     socket: &mut tokio_tungstenite::WebSocketStream<S>,
     reason: RejectReason,
@@ -705,6 +818,93 @@ fn refuse(reason: &str) -> ErrorResponse {
     let mut response = ErrorResponse::new(Some(reason.to_owned()));
     *response.status_mut() = tokio_tungstenite::tungstenite::http::StatusCode::UNAUTHORIZED;
     response
+}
+
+/// A CIDR subnet that may open a direct LAN connection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Subnet {
+    network: std::net::IpAddr,
+    prefix: u8,
+}
+
+impl Subnet {
+    /// Parses `a.b.c.d/n` or `::/n`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AerieError::Config`] when the address or the prefix is not
+    /// valid for the address family.
+    pub fn parse(text: &str) -> Result<Self> {
+        let (address, prefix) = text
+            .split_once('/')
+            .ok_or_else(|| AerieError::Config(format!("a subnet needs a prefix: {text}")))?;
+        let address: std::net::IpAddr = address
+            .trim()
+            .parse()
+            .map_err(|_| AerieError::Config(format!("bad subnet address: {text}")))?;
+        let prefix: u8 = prefix
+            .trim()
+            .parse()
+            .map_err(|_| AerieError::Config(format!("bad subnet prefix: {text}")))?;
+        let maximum = if address.is_ipv4() { 32 } else { 128 };
+        if prefix > maximum {
+            return Err(AerieError::Config(format!(
+                "the subnet prefix is larger than {maximum}: {text}"
+            )));
+        }
+        let network = match address {
+            std::net::IpAddr::V4(address) => {
+                let mask = if prefix == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - prefix)
+                };
+                std::net::IpAddr::V4(std::net::Ipv4Addr::from(u32::from(address) & mask))
+            }
+            std::net::IpAddr::V6(address) => {
+                let mask = if prefix == 0 {
+                    0
+                } else {
+                    u128::MAX << (128 - prefix)
+                };
+                std::net::IpAddr::V6(std::net::Ipv6Addr::from(u128::from(address) & mask))
+            }
+        };
+        Ok(Self { network, prefix })
+    }
+
+    /// Parses every entry, and refuses the first bad one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AerieError::Config`] for the first entry that does not parse.
+    pub fn parse_all(entries: &[String]) -> Result<Vec<Self>> {
+        entries.iter().map(|entry| Self::parse(entry)).collect()
+    }
+
+    /// Returns true when `address` is inside this subnet.
+    #[must_use]
+    pub fn contains(&self, address: std::net::IpAddr) -> bool {
+        match (self.network, address) {
+            (std::net::IpAddr::V4(network), std::net::IpAddr::V4(address)) => {
+                let mask = if self.prefix == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - self.prefix)
+                };
+                u32::from(network) & mask == u32::from(address) & mask
+            }
+            (std::net::IpAddr::V6(network), std::net::IpAddr::V6(address)) => {
+                let mask = if self.prefix == 0 {
+                    0
+                } else {
+                    u128::MAX << (128 - self.prefix)
+                };
+                u128::from(network) & mask == u128::from(address) & mask
+            }
+            _ => false,
+        }
+    }
 }
 
 /// Binds the listener.
@@ -769,6 +969,37 @@ mod tests {
     async fn a_loopback_bind_is_allowed() {
         assert!(bind("127.0.0.1:0", false).await.is_ok());
     }
+
+    #[test]
+    fn a_subnet_matches_an_address_inside_it() {
+        let subnet = Subnet::parse("192.168.1.0/24").unwrap();
+        assert!(subnet.contains("192.168.1.7".parse().unwrap()));
+        assert!(
+            Subnet::parse("::/0")
+                .unwrap()
+                .contains("2001:db8::1".parse().unwrap())
+        );
+        assert!(
+            Subnet::parse("2001:db8::/32")
+                .unwrap()
+                .contains("2001:db8::1".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn a_subnet_refuses_an_address_outside_it() {
+        let subnet = Subnet::parse("10.0.0.0/8").unwrap();
+        assert!(!subnet.contains("192.168.1.1".parse().unwrap()));
+        assert!(!subnet.contains("::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn a_bad_subnet_entry_is_refused() {
+        assert!(Subnet::parse("192.168.1.0").is_err());
+        assert!(Subnet::parse("192.168.1.0/33").is_err());
+        assert!(Subnet::parse("not-an-address/24").is_err());
+        assert!(Subnet::parse_all(&["10.0.0.0/8".to_owned(), "bad".to_owned()]).is_err());
+    }
 }
 
 #[cfg(test)]
@@ -793,6 +1024,7 @@ mod integration {
             approval_public_key: "00".repeat(32),
             heartbeat_interval_secs: 5,
             spill_root: std::env::temp_dir(),
+            allowed_subnets: Vec::new(),
         });
         (context, store, owner.user_id)
     }
@@ -878,6 +1110,89 @@ mod integration {
         socket.send(text(&heartbeat())).await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(context.registry.len().unwrap(), 1);
+
+        server.abort();
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_renewal_for_a_revoked_machine_is_refused() {
+        let (context, store, owner) = context().await;
+        let listener = bind("127.0.0.1:0", false).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve(listener, Arc::clone(&context), None));
+
+        let token = aerie_store::enrolment::issue_token(store.pool(), &owner, 600)
+            .await
+            .unwrap();
+        let (machine_id, secret) = enrolled(address, &token.token).await;
+        crate::tls::issue(store.pool(), &machine_id.to_string(), "agent.example")
+            .await
+            .unwrap();
+        aerie_store::pki::revoke_machine_cert(store.pool(), &machine_id.to_string())
+            .await
+            .unwrap();
+
+        let mut socket = connect(address, &format!("Aerie {machine_id}:{secret}")).await;
+        socket.send(text(&hello())).await.unwrap();
+        let _ = next_text(&mut socket).await;
+
+        let reply_to = aerie_core::RequestId::new();
+        let request = Envelope {
+            protocol: PROTOCOL_VERSION,
+            request_id: reply_to,
+            message: Payload::CertRenew(CertRenew { reply_to }),
+        };
+        socket.send(text(&request)).await.unwrap();
+
+        let answer = Envelope::from_bytes(next_text(&mut socket).await.as_bytes()).unwrap();
+        assert_eq!(answer.request_id, reply_to);
+        match answer.message {
+            Payload::Rejected(body) => assert_eq!(body.reason, RejectReason::RevokedMachine),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+
+        server.abort();
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_active_machine_receives_a_renewed_certificate() {
+        let (context, store, owner) = context().await;
+        let listener = bind("127.0.0.1:0", false).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve(listener, Arc::clone(&context), None));
+
+        let token = aerie_store::enrolment::issue_token(store.pool(), &owner, 600)
+            .await
+            .unwrap();
+        let (machine_id, secret) = enrolled(address, &token.token).await;
+        crate::tls::issue(store.pool(), &machine_id.to_string(), "agent.example")
+            .await
+            .unwrap();
+
+        let mut socket = connect(address, &format!("Aerie {machine_id}:{secret}")).await;
+        socket.send(text(&hello())).await.unwrap();
+        let _ = next_text(&mut socket).await;
+
+        let reply_to = aerie_core::RequestId::new();
+        let request = Envelope {
+            protocol: PROTOCOL_VERSION,
+            request_id: reply_to,
+            message: Payload::CertRenew(CertRenew { reply_to }),
+        };
+        socket.send(text(&request)).await.unwrap();
+
+        let answer = Envelope::from_bytes(next_text(&mut socket).await.as_bytes()).unwrap();
+        match answer.message {
+            Payload::CertIssued(body) => {
+                assert_eq!(body.reply_to, reply_to);
+                assert!(body.cert_pem.contains("CERTIFICATE"));
+                assert!(body.key_pem.contains("PRIVATE KEY"));
+                assert!(body.not_after > aerie_core::now_unix());
+            }
+            other => panic!("expected a certificate, got {other:?}"),
+        }
 
         server.abort();
         store.close().await;

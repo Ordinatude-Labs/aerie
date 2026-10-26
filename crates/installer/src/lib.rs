@@ -14,6 +14,7 @@ use aerie_core::{AerieError, Result};
 
 pub mod apply;
 pub mod doctor;
+pub mod https;
 pub mod plan;
 pub mod preflight;
 pub mod prompt;

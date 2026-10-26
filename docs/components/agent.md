@@ -70,6 +70,14 @@ logged and the job keeps its own outcome, because the work is already done.
 The argument vector is not in the audit detail. It can carry a secret, so the
 row keeps its length and the risk class.
 
+## Certificate renewal
+
+When a client certificate is within seven days of expiry, the agent asks the hub
+for a new one over the session it already has. The hub answers only for an
+active machine, so a revoked machine cannot renew. The agent writes
+`client.crt.pem`, `client.key.pem`, and `client.not_after` at `0600` and updates
+its identity. The first certificate comes from `aerie-hub pki issue`.
+
 ## Orphans
 
 The job runs in its own process group. When the leader exits, the agent looks for

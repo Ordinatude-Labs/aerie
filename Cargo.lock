@@ -87,11 +87,13 @@ dependencies = [
  "ed25519-dalek",
  "rand 0.8.8",
  "rustix",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",
  "tracing",
  "tracing-subscriber",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]

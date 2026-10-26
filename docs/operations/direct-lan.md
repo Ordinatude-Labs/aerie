@@ -1,9 +1,9 @@
 # Direct LAN
 
-Status: partial. The hub serves TLS 1.3 with a required client certificate
-when it is given a certificate, a key, and a client CA, and it holds a private CA
-that issues and renews per-agent certificates. Renewal over the agent channel
-and the subnet allowlist are not built.
+Status: implemented for the hub and the session. The hub serves TLS 1.3 with a
+required client certificate, holds a private CA, issues and renews per-agent
+certificates, and refuses a peer outside `--allowed-subnet` before the handshake.
+The agent writes a renewed certificate at `0600`.
 
 This document says what direct LAN mode must do, and what a reader may and may
 not assume today.
@@ -22,8 +22,8 @@ Parent: [docs/README.md](../README.md).
 | Tailscale HTTPS in front of loopback | Planned by the installer; the tailnet on the development host has no certificate, so it has not run. |
 | TLS listener in the hub | Built: `serve --tls-cert --tls-key --client-ca`. |
 | Private CA, server certificate, per-agent client certificates | Built: `aerie-hub pki show`, `pki issue`, `pki renew`. |
-| Certificate renewal over the authenticated channel | Not built. |
-| Subnet allowlist and firewall rules | Not built. |
+| Certificate renewal over the authenticated channel | Built: `CertRenew`, answered only for an active machine. |
+| Subnet allowlist | Built: `--allowed-subnet`, checked before the TLS handshake. Firewall rules stay the operator's. |
 
 ## What the mode must do
 
