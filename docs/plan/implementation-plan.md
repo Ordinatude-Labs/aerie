@@ -4095,6 +4095,7 @@ that only lives in a commit message is lost on the next clone.
 | 72 | The gate failed once on `a_wrong_secret_is_refused`, which asserts a value that another task releases. | The test asserted that the session registry was empty as soon as the rejection arrived, and the slot of the enrolment that the same test performed is released by the session task when its socket drops. Six full runs of the hub binary and two full workspace runs did not reproduce the failure, so the cause is not proven; the assertion now waits up to a second for the registry to settle instead of reading it once, which removes the hazard whether or not it was the cause. | 7.49.51 |
 | 73 | The freeze test gave a signal two seconds to appear in `/proc`, and a loaded machine missed it. | `a_freeze_stops_the_group_and_a_resume_brings_it_back` waits for the stopped state with a two-second budget. Reproduced: under a full workspace run it failed with "the child is not in state T after the stop", and the same test passes alone in eight consecutive runs. The signal is delivered at once and the observation is a `/proc` read from a test thread that a parallel run can leave unscheduled. Every signal wait in the module now uses one 30-second constant, paid in full only when the signal never arrives. | 7.49.51 |
 | 74 | Two security documents described an Ed25519 approval key that the build never creates. | `docs/security/approvals.md` said the hub signs a grant with its Ed25519 key and the agent verifies under a pinned key, and `docs/security/asset-protection.md` drew the key as derived from the master key and listed it as a 180-day `hub_keys` row. The live mechanism is HMAC-SHA256 over `(id, machine_id, action_hash, expiry)` under an HKDF key from `master.key`, `hub_keys` is created by migration 0001 and never written, and the approval public key the hub sends is all zeros. Both documents now describe the MAC, say the agent must hold the master key, and record that the Ed25519 type is used only by protocol messages for features this build does not have. | 7.49.52 |
+| 75 | A sentence written in row 74 named an in-memory ledger as the single-use mechanism. | Row 74's replacement text said the single-use test was `GrantLedger::verify_once`, which is the in-memory set used by the Ed25519 type and is not on the live path. The live path is `record_grant` in `crates/agent/src/pty.rs`, an append-only `0600` file, which is what makes a replay fail after a restart. The document now names the file, says which ledger is not live, and points at the tests that cover it. Caught before the commit. | 7.49.52 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -7646,3 +7647,10 @@ rule that the agent needs the hub's master key, and mark the Ed25519 type and it
 table as present-but-unused with the reason.
 
 See row 74.
+
+Row 75 is the same paragraph, caught a minute later. Replacing a wrong
+description of the signature with a wrong description of the replay record would
+have been a smaller error and a worse one, because a reader would have gone
+looking for a ledger in the agent and found only an unused type. The lesson is
+narrow and worth writing down: a correction is code and needs the same check as
+code, which here meant opening `pty.rs` and reading what records the identifier.

@@ -15,7 +15,7 @@ Design source: [7.10 Capabilities, destructive actions, and anti-rogue controls]
 4. R3 needs step-up authentication and the machine name typed by hand.
 5. The hub signs a grant with an HMAC-SHA256 key derived from the master key.
 6. The agent derives the same key, and verifies the signature, the action hash, the expiry, and the single-use flag.
-7. The agent records the identifier as used before the action starts.
+7. The agent appends the identifier to `used-grants` on its own disk, mode `0600`, before the action starts, so a replay fails on that machine even when the hub cannot see the attempt.
 8. The hub and the agent both audit the request, the decision, and the result.
 
 The agent must hold the same `master.key` as the hub, because that is where the
@@ -77,7 +77,11 @@ The agent refuses a grant when:
 - the signature does not verify under the derived key;
 - the identifier was already used.
 
-Tests: `grant::tests::valid_grant_verifies`, `grant::tests::tampered_body_is_refused`, `grant::tests::bad_signature_is_refused`, `grant::tests::malformed_signature_hex_is_refused`, and `GrantLedger::verify_once` for the single use.
+The single-use record is `crates/agent/src/pty.rs::record_grant`, which reads the
+file and appends to it under one lock. `aerie_policy::grant::GrantLedger` is an
+in-memory set for the Ed25519 type and is not on the live path.
+
+Tests: `grant::tests::valid_grant_verifies`, `grant::tests::tampered_body_is_refused`, `grant::tests::bad_signature_is_refused`, `grant::tests::malformed_signature_hex_is_refused`, and the `record_grant` tests in `crates/agent/src/pty.rs`.
 
 ## What cannot approve
 
