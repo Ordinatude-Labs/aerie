@@ -1067,6 +1067,19 @@ async fn on_output(
         aerie_protocol::messages::Stream::Stderr => aerie_store::jobs::Stream::Stderr,
     };
     let job_id = chunk.job_id.to_string();
+    // An agent is trusted for its own jobs only. Without this check one machine
+    // could write into another machine's job and hide what that job printed.
+    if let Err(error) =
+        aerie_store::jobs::require_owner(context.store.pool(), &job_id, &handle.machine_id).await
+    {
+        tracing::error!(
+            job_id = %job_id,
+            machine_id = %handle.machine_id,
+            error = %error,
+            "output refused: the job does not belong to this machine"
+        );
+        return Ok(());
+    }
     let spill_root = context.spill_root.clone();
     let appended = aerie_store::jobs::append_output(
         context.store.pool(),
@@ -1103,6 +1116,34 @@ async fn on_exit(
     // A signal means the process was stopped. The agent distinguishes a cancel
     // from a timeout on its own row; the hub records the visible fact.
     let job_id = exit.job_id.to_string();
+    // An agent answers for its own jobs only, and it settles a job once. A
+    // second report must not overwrite the exit code that a task already read.
+    if let Err(error) =
+        aerie_store::jobs::require_owner(context.store.pool(), &job_id, &handle.machine_id).await
+    {
+        tracing::error!(
+            job_id = %job_id,
+            machine_id = %handle.machine_id,
+            error = %error,
+            "exit refused: the job does not belong to this machine"
+        );
+        return Ok(());
+    }
+    let (status, _) = match aerie_store::jobs::job_status(context.store.pool(), &job_id).await {
+        Ok(found) => found,
+        Err(error) => {
+            tracing::error!(job_id = %job_id, error = %error, "exit refused");
+            return Ok(());
+        }
+    };
+    if aerie_store::jobs::is_terminal(&status) {
+        tracing::warn!(
+            job_id = %job_id,
+            status = %status,
+            "a second exit for a job that already finished; dropped"
+        );
+        return Ok(());
+    }
     // A chunk that arrived out of order was already refused and marked, so the
     // stored rows can look contiguous while the stream is not.
     let mut complete = !aerie_store::jobs::output_gap(context.store.pool(), &job_id).await?;
@@ -2714,6 +2755,112 @@ mod integration {
             panic!("expected job.start");
         };
         assert_eq!(start.job_id.to_string(), queued_while_down);
+
+        server.abort();
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_machine_cannot_write_into_another_machines_job() {
+        let (context, store, owner) = context().await;
+        let listener = bind("127.0.0.1:0", false).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve(listener, Arc::clone(&context), None));
+
+        let mut machines = Vec::new();
+        for _ in 0..2 {
+            let token = aerie_store::enrolment::issue_token(store.pool(), &owner, 600)
+                .await
+                .unwrap();
+            let (machine_id, secret) = enrolled(address, &token.token).await;
+            let mut socket = connect(address, &format!("Aerie {machine_id}:{secret}")).await;
+            socket.send(text(&hello())).await.unwrap();
+            let _ = next_text(&mut socket).await;
+            machines.push((machine_id, socket));
+        }
+
+        // The job belongs to the first machine, which receives it.
+        let job_id = queue_job(&store, &machines[0].0).await;
+        let envelope = read_until(&mut machines[0].1, |payload| {
+            matches!(payload, Payload::JobStart(_))
+        })
+        .await
+        .expect("no job.start arrived");
+        let Payload::JobStart(start) = envelope.message else {
+            panic!("expected job.start");
+        };
+        assert_eq!(start.job_id.to_string(), job_id);
+
+        // The second machine tries to speak for that job.
+        let foreign = Envelope::new(Payload::JobOutput(aerie_protocol::messages::JobOutput {
+            job_id: start.job_id,
+            seq: 0,
+            stream: aerie_protocol::messages::Stream::Stdout,
+            data_hex: aerie_core::hash::hex_encode(b"not mine"),
+            redacted: false,
+        }));
+        machines[1].1.send(text(&foreign)).await.unwrap();
+        let exit = Envelope::new(Payload::JobExit(aerie_protocol::messages::JobExit {
+            job_id: start.job_id,
+            exit_code: Some(0),
+            signal: None,
+            duration_ms: 1,
+            truncated: false,
+        }));
+        machines[1].1.send(text(&exit)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM job_outputs WHERE job_id = ?")
+            .bind(&job_id)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(rows, 0, "another machine stored output for this job");
+        let (status, code) = aerie_store::jobs::job_status(store.pool(), &job_id)
+            .await
+            .unwrap();
+        assert_eq!(status, "running", "another machine settled this job");
+        assert_eq!(code, None);
+
+        // The owner is still believed, and it settles the job once.
+        let own = Envelope::new(Payload::JobOutput(aerie_protocol::messages::JobOutput {
+            job_id: start.job_id,
+            seq: 0,
+            stream: aerie_protocol::messages::Stream::Stdout,
+            data_hex: aerie_core::hash::hex_encode(b"mine"),
+            redacted: false,
+        }));
+        machines[0].1.send(text(&own)).await.unwrap();
+        machines[0].1.send(text(&exit)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM job_outputs WHERE job_id = ?")
+            .bind(&job_id)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(rows, 1, "the owner's output was refused");
+        let (status, code) = aerie_store::jobs::job_status(store.pool(), &job_id)
+            .await
+            .unwrap();
+        assert_eq!(status, "exited");
+        assert_eq!(code, Some(0));
+
+        // A second exit must not overwrite the code that a task already read.
+        let again = Envelope::new(Payload::JobExit(aerie_protocol::messages::JobExit {
+            job_id: start.job_id,
+            exit_code: Some(9),
+            signal: None,
+            duration_ms: 2,
+            truncated: false,
+        }));
+        machines[0].1.send(text(&again)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let (status, code) = aerie_store::jobs::job_status(store.pool(), &job_id)
+            .await
+            .unwrap();
+        assert_eq!(status, "exited");
+        assert_eq!(code, Some(0), "a second exit overwrote the exit code");
 
         server.abort();
         store.close().await;

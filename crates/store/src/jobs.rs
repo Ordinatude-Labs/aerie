@@ -403,6 +403,27 @@ pub async fn job_status(pool: &SqlitePool, job_id: &str) -> Result<(String, Opti
     Ok((row.try_get("status")?, row.try_get("exit_code")?))
 }
 
+/// Refuses a job that another machine owns.
+///
+/// The hub dispatches a job to one machine and the agent answers for it. A
+/// message that names a job of a different machine must not write output or
+/// settle the job, even though both halves are authenticated.
+pub async fn require_owner(pool: &SqlitePool, job_id: &str, machine_id: &str) -> Result<()> {
+    let owner: Option<String> = sqlx::query_scalar("SELECT machine_id FROM jobs WHERE id = ?")
+        .bind(job_id)
+        .fetch_optional(pool)
+        .await?;
+    let Some(owner) = owner else {
+        return Err(AerieError::NotFound(format!("job {job_id}")));
+    };
+    if owner != machine_id {
+        return Err(AerieError::Invalid(format!(
+            "job {job_id} belongs to machine {owner}, not {machine_id}"
+        )));
+    }
+    Ok(())
+}
+
 /// Returns true when a job status is final.
 #[must_use]
 pub fn is_terminal(status: &str) -> bool {
@@ -1159,6 +1180,22 @@ mod tests {
                 .unwrap(),
             "err"
         );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_job_answers_only_to_the_machine_that_owns_it() {
+        let (store, _, machine) = store_with_machine().await;
+        insert_machine(&store, "machine-2").await;
+        let job = new_job(store.pool(), &machine).await;
+        require_owner(store.pool(), &job, &machine).await.unwrap();
+        let refused = require_owner(store.pool(), &job, "machine-2").await;
+        assert!(
+            refused.is_err(),
+            "another machine was accepted as the owner of the job"
+        );
+        let missing = require_owner(store.pool(), "no-such-job", &machine).await;
+        assert!(missing.is_err(), "a job that does not exist was accepted");
         store.close().await;
     }
 

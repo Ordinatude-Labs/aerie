@@ -4087,6 +4087,7 @@ that only lives in a commit message is lost on the next clone.
 | 64 | A grant overrode a missing capability, and then the fix hid the obstacle behind the other one. | The job-grant change returned `allow` as soon as a grant verified, without consulting the decision that row 54 had just taught to require `creds.read` or `net.egress`, so an approval would have allowed a credential read on a machine with no `creds.read`. The first fix checked the capability but treated `decide`'s `ask` as a refusal, so every approved job was refused with the grant's own prompt; the check is now on `is_denied`, and a command that faces both obstacles names both, because advice that omits one sends the operator down a path that cannot succeed. | 7.10, 7.49.44 |
 | 65 | Nothing said that an agent must hold the hub's `master.key` to verify a grant. | The approval key is derived from `master.key`, so the hub signs with one and the agent verifies with the other, and the two match only when the file is the same. The terminal path has depended on this since Phase 4 and the job path took it on in row 62, and no document said so: an operator copying the wrong file would see every destructive job refused with no explanation of why. §7.10 now states the derivation, the deployment rule, both failure directions, and the residual risk, and the threat model lists it with the rest. | 7.10, 7.49.45 |
 | 66 | A hello could name a different machine than its credential, and nothing compared the two. | The credential names a machine and `Hello.machine_id` names a machine, and the hub read only the credential. A copy of an agent image with a duplicated `agent.json` would present one machine in the credential and another in the hello, and two hosts would share one identity and take each other's jobs. The hub now refuses a session whose two names differ, and the agent refuses a welcome that names a machine other than the one it enrolled as. | 3.2, 7.49.46 |
+| 67 | An agent could write output into, and settle, another machine's job. | The hub stored a `job.output` chunk and a `job.exit` against whatever `job_id` the message named, so a machine that held a valid credential could append to another machine's job and set its exit code: a failed deployment on one host could be reported as `exited 0` on another. `jobs.machine_id` existed and nothing consulted it. `jobs::require_owner` now refuses a job that another machine owns on both paths, and a second `job.exit` for a job that already finished is dropped instead of overwriting a code that a task has already read. | 3.2, 7.49.47 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -7473,3 +7474,35 @@ and it named a scheme the build does not use, so it now says so and its shape is
 checked rather than trusted.
 
 See row 66.
+
+#### 7.49.47 One machine speaking for another machine's job
+
+Rows 62 to 66 came from one question asked of every message in the fleet link:
+which fields does the far side read, and which does it only carry? The method
+keeps producing results, because the same shape repeats — a message that names
+something, and a handler that trusts the name.
+
+`job.output` and `job.exit` carry a job identifier and nothing else that ties
+them to the machine that sent them. The session does know its machine, and the
+job row does record `machine_id`, and the hub looked at neither. Any enrolled
+machine could therefore append bytes to another machine's job, or settle it. The
+second is the worse one: a task reads a job's exit code to decide whether a
+deployment worked, so one host reporting `exited 0` for another host's failed job
+turns a failure into a success in the task result and in the chain that follows
+it.
+
+The check is one query. `jobs::require_owner` refuses a job whose `machine_id` is
+not the session's, on output and on exit, and logs the refusal without ending the
+session — the same rule the output path already used for a gap, because one bad
+message must not take the fleet link down.
+
+The same audit found the second half: `on_exit` settled a job unconditionally, so
+a replayed exit overwrote a code that a task had already read. A job settles once
+now, and a later report is dropped with a warning.
+
+The test proves the refusal from a second machine's live session, and it was run
+against the unfixed handler first: it fails there, with one output row stored for
+the wrong machine. That is the only way to know the check is doing the work
+rather than the test passing for its own reasons.
+
+See row 67.
