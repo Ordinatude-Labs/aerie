@@ -142,14 +142,18 @@ pub async fn collect(context: &Arc<HubContext>, task_id: &str) -> Result<Option<
     }
     let stdout = jobs::read_tail(pool, &job_id, Stream::Stdout, RESULT_TAIL).await?;
     let result = serde_json::json!({
+        "status": status,
         "exit_code": exit_code,
         "stdout_tail": tail(&stdout, RESULT_TAIL),
     })
     .to_string();
-    let state = if exit_code == Some(0) {
-        "done"
-    } else {
-        "failed"
+    // The exit code alone cannot tell a failure from a cancel: a cancelled job
+    // has no exit code at all, and calling that a failure loses the difference
+    // that the task state machine exists to keep.
+    let state = match status.as_str() {
+        "exited" if exit_code == Some(0) => "done",
+        "cancelled" => "cancelled",
+        _ => "failed",
     };
     aerie_store::tasks::finish(pool, task_id, state, Some(&result)).await?;
     Ok(Some(result))
@@ -522,8 +526,37 @@ mod tests {
 
         let value: serde_json::Value = serde_json::from_str(&result).unwrap();
         assert_eq!(value["exit_code"], 1);
+        assert_eq!(value["status"], "exited");
         let stored = aerie_store::tasks::get(store.pool(), &id).await.unwrap();
         assert_eq!(stored.state, "failed");
+    }
+
+    #[tokio::test]
+    async fn collect_keeps_a_cancelled_job_cancelled() {
+        // A cancel has no exit code, so a collector that read only the code
+        // recorded a cancelled task as failed and lost the difference.
+        let (context, store) = context().await;
+        active_machine(&store).await;
+        let id = task(&store, read_argv()).await;
+        let job_id = dispatch(&context, &id).await.unwrap();
+        aerie_store::jobs::finish_job(
+            store.pool(),
+            &job_id,
+            jobs::JobStatus::Cancelled,
+            None,
+            Some(15),
+        )
+        .await
+        .unwrap();
+
+        let result = collect(&context, &id).await.unwrap().unwrap();
+
+        let value: serde_json::Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(value["status"], "cancelled");
+        assert!(value["exit_code"].is_null());
+        let stored = aerie_store::tasks::get(store.pool(), &id).await.unwrap();
+        assert_eq!(stored.state, "cancelled");
+        store.close().await;
     }
 
     #[tokio::test]

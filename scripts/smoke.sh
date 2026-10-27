@@ -423,6 +423,92 @@ if [ ! -e "$dir/pty-probe.txt" ]; then
   exit 1
 fi
 
+# A cancel has to reach a running job and be visible in the record. The command is
+# an R2 `sleep`, so it needs its own approval; the cancel then has to win.
+step "cancel a running job and see it end cancelled"
+sleep_bin=$(command -v sleep)
+cancel_approval=$("$hub" --data-dir "$dir" approve --machine "$machine" -- \
+  "$sleep_bin" 30 2>"$dir/approve-cancel.log" | tr -d '\r')
+if [ -z "$cancel_approval" ]; then
+  echo "$prog: the cancel approval was not issued" >&2
+  sed -n '1,20p' "$dir/approve-cancel.log" >&2
+  exit 1
+fi
+cancel_task=$("$hub" --data-dir "$dir" task add "a job to cancel" \
+  --machine "$machine" --cwd "$dir" -- "$sleep_bin" 30 2>"$dir/cancel-task.err" \
+  | tr -d '\r')
+cancel_job=$("$hub" --data-dir "$dir" task dispatch "$cancel_task" \
+  2>"$dir/cancel-dispatch.err" | head -1 | tr -d '\r')
+if [ -z "$cancel_job" ]; then
+  echo "$prog: the cancel task was not dispatched" >&2
+  sed -n '1,20p' "$dir/cancel-dispatch.err" >&2
+  exit 1
+fi
+# The agent has to have accepted the job, or the cancel arrives with nothing to
+# stop.
+sleep 1
+"$hub" --data-dir "$dir" cancel "$cancel_job" >"$dir/cancel.out" 2>"$dir/cancel.err" \
+  || {
+    echo "$prog: cancel was refused" >&2
+    sed -n '1,20p' "$dir/cancel.err" >&2
+    exit 1
+  }
+cancelled=""
+for _ in $(seq 1 200); do
+  cancelled=$("$hub" --data-dir "$dir" task collect "$cancel_task" 2>"$dir/cancel-collect.err" || true)
+  case "$cancelled" in
+    *cancelled*) break ;;
+    *) sleep 0.1 ;;
+  esac
+done
+case "$cancelled" in
+  *cancelled*) step "the job ended cancelled" ;;
+  *)
+    echo "$prog: the cancelled job did not end cancelled: $cancelled" >&2
+    sed -n '1,20p' "$dir/cancel-collect.err" >&2
+    exit 1
+    ;;
+esac
+
+step "export the audit chain and verify the export"
+"$hub" --data-dir "$dir" audit export --out "$dir/audit-export.jsonl" \
+  >"$dir/export.out" 2>"$dir/export.err" || {
+    echo "$prog: the audit export failed" >&2
+    sed -n '1,20p' "$dir/export.err" >&2
+    exit 1
+  }
+if [ ! -f "$dir/audit-export.jsonl.manifest.json" ]; then
+  echo "$prog: the export wrote no manifest" >&2
+  exit 1
+fi
+"$hub" --data-dir "$dir" audit verify-export --body "$dir/audit-export.jsonl" \
+  --manifest "$dir/audit-export.jsonl.manifest.json" \
+  >"$dir/verify-export.out" 2>"$dir/verify-export.err" || {
+    echo "$prog: the export did not verify" >&2
+    sed -n '1,20p' "$dir/verify-export.err" >&2
+    exit 1
+  }
+# A tampered body must fail, or the manifest proves nothing.
+cp "$dir/audit-export.jsonl" "$dir/tampered.jsonl"
+# The first row is not always a plain lowercase name (`setup.owner_created` has an
+# underscore), so the pattern covers what an action name can hold.
+sed -i '1s/"action":"[A-Za-z0-9._]*"/"action":"tampered"/' "$dir/tampered.jsonl"
+if cmp -s "$dir/audit-export.jsonl" "$dir/tampered.jsonl"; then
+  echo "$prog: the body was not edited, so the check below would prove nothing" >&2
+  exit 1
+fi
+if "$hub" --data-dir "$dir" audit verify-export --body "$dir/tampered.jsonl" \
+  --manifest "$dir/audit-export.jsonl.manifest.json" \
+  >"$dir/tampered.out" 2>"$dir/tampered.err"; then
+  echo "$prog: an edited export verified" >&2
+  exit 1
+fi
+if ! grep -q "hash" "$dir/tampered.err"; then
+  echo "$prog: the edited export failed for a reason that did not name the hash" >&2
+  sed -n '1,20p' "$dir/tampered.err" >&2
+  exit 1
+fi
+
 step "verify the audit chain"
 "$hub" --data-dir "$dir" audit verify >/dev/null 2>&1
 

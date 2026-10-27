@@ -4112,6 +4112,7 @@ that only lives in a commit message is lost on the next clone.
 | 77 | A job took its machine identifier from the config, so an enrolled agent had none and no approval could verify. | The terminal path used the identity that enrolment wrote to disk; the job path used `config.machine_id`, which a real `agent.json` does not contain, so the identifier was the empty string. The agent then signed nothing that matched and refused every approved job with "the approval is not signed by this hub" — a message about a key, for a value that was missing. `aerie-agent run` refused outright with "run needs a machine identifier in the config" for the same reason. The job now carries the session's identifier, `verify_grant` refuses an empty one and names it, and the local run falls back to the identity on disk. Found by the new end-to-end smoke run, not by a test. | 7.49.54 |
 | 78 | `task add` could not record a command, so no task created on the command line could ever be dispatched. | The command wrote the payload `{}`, and `dispatch` refuses a task that names no argv, so the two commands that the phase table shows as done could not be used one after the other. `task add` now takes `--machine`, `--cwd`, and the command, writes the `{machine, argv, cwd}` payload that `dispatch` reads, and says on standard error when no command is given. | 7.49.55 |
 | 79 | A dispatched task ran in `.`, which the agent resolved against its own directory and refused. | `queue_job` hardcoded `cwd: "."`, and `guard::check_cwd` canonicalized it, so the job's directory was wherever the daemon happened to run — here the repository root, outside the allowed roots, so every task was refused with "outside the allowed roots". The working directory now travels in the task payload, and the guard refuses a relative path and says why: a relative one means a different place on every machine. | 7.49.55 |
+| 80 | `task collect` recorded a cancelled job as a failed task. | The task state came from the exit code alone, and a cancelled job has none, so every cancel produced `failed` and the difference the task state machine exists to keep was lost. `collect` now reads the job status: `exited` with code zero is `done`, `cancelled` is `cancelled`, anything else is `failed`, and the result names the status. Found by the smoke run's cancel step. | 7.49.55 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -7747,3 +7748,17 @@ every host.
 
 The smoke run dispatches a task and collects `done`, so the pair is exercised in
 the gate from now on.
+
+The smoke run's cancel step is what found row 80. The unit test that covered
+`collect` finished a job with `JobStatus::Exited` and exit code one and asserted
+`failed`, which is correct and says nothing about a status that has no code. One
+line in the collector decided a task's state from the exit code, and the task state
+machine has carried a `cancelled` state all along.
+
+The first version of that step also *passed for the wrong reason*, twice. It first
+asserted that a terminal always needs an approval, which the code contradicts on
+purpose; then, in the export step, its edit to the body matched nothing, so the
+export verified and the step reported success for a body it had not changed. Both
+were caught by reading the step rather than by the step failing. A test that has
+never failed is a test that has not been shown to measure anything, and the edit
+now aborts the run when it changes nothing.
