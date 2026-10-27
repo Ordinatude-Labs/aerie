@@ -62,6 +62,39 @@ impl<'a> PolicyEngine<'a> {
                 true,
             ));
         }
+        // The capability a caller asks for is one value, and an action can need
+        // more than it names. A read of a key file or a program that reaches the
+        // network needs the matching capability as well, and a caller that asks
+        // only for execution does not get those powers by accident.
+        let extra_ctx = ClassifyContext {
+            allowed_roots: &self.bundle.path_roots,
+            protected_paths: &self.bundle.protected_paths,
+        };
+        let risk_for_extra = match classify_argv(request.argv, &extra_ctx) {
+            Classified::Class(risk) => risk,
+            Classified::HardDeny(_) => RiskClass::R3,
+        };
+        for needed in needed_capabilities(request.argv, risk_for_extra, &extra_ctx) {
+            if needed == request.capability {
+                continue;
+            }
+            // Only the capabilities that an action adds beyond its execution
+            // class are checked here, so a caller that names the strongest one
+            // does not have to name the weaker ones as well.
+            if matches!(needed, Capability::CredsRead | Capability::NetEgress)
+                && !self.capabilities.contains(needed)
+            {
+                return Ok(Decision::deny(
+                    format!(
+                        "the action needs {} as well as {}, and {} is not granted",
+                        needed.as_str(),
+                        request.capability.as_str(),
+                        needed.as_str()
+                    ),
+                    true,
+                ));
+            }
+        }
 
         let ctx = ClassifyContext {
             allowed_roots: &self.bundle.path_roots,
@@ -113,13 +146,15 @@ impl<'a> PolicyEngine<'a> {
 /// The binaries whose use needs the network egress capability on top of the
 /// execution capability.
 ///
-/// The list is short on purpose. A program that is not here may still open a
-/// socket, and the network namespace is what stops that; this list is the
-/// declaration that the caller asked for the network, so an allowlist or an
-/// approval can be attached to it.
+/// The list is short on purpose, and it holds programs that exist to reach the
+/// network. A build tool or a version control client can reach it too, and
+/// listing those would deny `git status` for the crime of being able to fetch.
+/// The network namespace is what stops an unlisted program from reaching out;
+/// this list is the declaration that the caller asked for the network, so an
+/// allowlist or an approval can be attached to it.
 pub const NETWORK_BINARIES: &[&str] = &[
     "curl", "wget", "ssh", "scp", "sftp", "nc", "netcat", "ncat", "telnet", "dig", "nslookup",
-    "host", "ftp", "git", "pip", "npm", "pnpm", "cargo", "docker", "podman", "kubectl",
+    "host", "ftp",
 ];
 
 /// Returns every capability that one action needs.

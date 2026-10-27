@@ -3476,6 +3476,12 @@ Cheapest-capable routing (§7.13) can move a verifier onto the same model family
 
 - The model registry stores `family` for every model, from provider metadata or an owner override. An unknown family is stored as `unknown`. A model with no row reads as `unknown`, and an owner override is not replaced by a later record from provider metadata, because the owner's word outranks a guess from a metadata field.
 - `unknown` is not a wildcard. It counts as the same family as anything, so a triage model whose family is not known is refused rather than allowed, and the refusal names both models and both families.
+
+#### Capabilities that an action adds
+
+The capability a caller names is one value, and an action can need more than it names. `decide` derives the rest from the argument vector: a read of a protected path needs `creds.read`, and a program that exists to reach the network needs `net.egress`. A caller that asks only for execution therefore does not receive the power to read a key file or to reach the network by accident, and the denial names both capabilities.
+
+The network list holds programs that exist to reach the network, and not build tools or version control clients that can. Listing those would deny `git status` for the ability to fetch, and the network namespace is what stops an unlisted program from reaching out.
 - A task that uses the quality gate sets `review_family_distinct = true`.
 - The router treats the family as a hard constraint for the verifier role. `unknown` counts as the same family, so it fails closed.
 - If no capable model outside the worker family fits the budget, the gate moves to `blocked` and tells the owner. It never downgrades the review silently.
