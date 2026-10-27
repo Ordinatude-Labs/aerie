@@ -103,7 +103,7 @@ The length is checked before the parse. Test: `envelope::tests::oversized_frame_
 | `job.start` | hub to agent | Argument vector, cwd, environment, timeout, network policy, risk class, approval |
 | `job.started` | agent to hub | Process ID and start time |
 | `job.output` | agent to hub | Sequence number, stream, chunk |
-| `job.exit` | agent to hub | Exit code or signal, duration, truncation flag |
+| `job.exit` | agent to hub | Exit code or signal, duration, truncation flag, and the machine's reason when it refused the job |
 | `job.cancel` | hub to agent | Reason |
 | `pty.open`, `pty.opened`, `pty.input`, `pty.output`, `pty.resize`, `pty.close` | both | Terminal identifier, size, chunk |
 | `fs.read`, `fs.read_result` | both | Path, size, hash, contents |
@@ -128,6 +128,11 @@ Every output and terminal chunk carries a sequence number. The receiver stops th
 - A new field, a new message, or a changed meaning needs a new version.
 - A change that removes or renames a field needs a new major number.
 - An agent and a hub exchange the version in `hello` and `welcome` before any work.
+
+The current version is **1.2**. Version 1.1 added the optional approval grant to
+`job.start`, and 1.2 added the optional reason to `job.exit`. Both are additive: an
+older peer never reads a field it does not know, and a newer peer treats a missing
+one as absent.
 
 ## Fuzz targets
 
