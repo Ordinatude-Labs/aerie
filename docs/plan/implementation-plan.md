@@ -4094,6 +4094,7 @@ that only lives in a commit message is lost on the next clone.
 | 71 | The Phase 4 table silently left out seven packages that Phase 4 of the plan lists. | The table showed five packages, all `done`, and the phase said `partial` with no row to explain why — while the plan's Phase 4 section also lists capture, the persistence watcher and revert, the 1Password provider and injector, the security centre UI, notification channels, policy what-if replay, and immutable audit export. None is built. The table now carries them as `pending` rows with the evidence checked, the status names the gap, and the closing claim that "every other row is done" is corrected. | 7.49.50 |
 | 72 | The gate failed once on `a_wrong_secret_is_refused`, which asserts a value that another task releases. | The test asserted that the session registry was empty as soon as the rejection arrived, and the slot of the enrolment that the same test performed is released by the session task when its socket drops. Six full runs of the hub binary and two full workspace runs did not reproduce the failure, so the cause is not proven; the assertion now waits up to a second for the registry to settle instead of reading it once, which removes the hazard whether or not it was the cause. | 7.49.51 |
 | 73 | The freeze test gave a signal two seconds to appear in `/proc`, and a loaded machine missed it. | `a_freeze_stops_the_group_and_a_resume_brings_it_back` waits for the stopped state with a two-second budget. Reproduced: under a full workspace run it failed with "the child is not in state T after the stop", and the same test passes alone in eight consecutive runs. The signal is delivered at once and the observation is a `/proc` read from a test thread that a parallel run can leave unscheduled. Every signal wait in the module now uses one 30-second constant, paid in full only when the signal never arrives. | 7.49.51 |
+| 74 | Two security documents described an Ed25519 approval key that the build never creates. | `docs/security/approvals.md` said the hub signs a grant with its Ed25519 key and the agent verifies under a pinned key, and `docs/security/asset-protection.md` drew the key as derived from the master key and listed it as a 180-day `hub_keys` row. The live mechanism is HMAC-SHA256 over `(id, machine_id, action_hash, expiry)` under an HKDF key from `master.key`, `hub_keys` is created by migration 0001 and never written, and the approval public key the hub sends is all zeros. Both documents now describe the MAC, say the agent must hold the master key, and record that the Ed25519 type is used only by protocol messages for features this build does not have. | 7.49.52 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -7620,3 +7621,28 @@ every signal wait in that module is one constant now, thirty seconds, and it is
 only ever paid in full when the signal truly never arrived.
 
 Rows 72 and 73 are why the gate is run before a commit and not after one.
+
+#### 7.49.52 The key that was drawn but never made
+
+Row 65 corrected the plan and the threat model for saying nothing about the key
+an approval depends on. This is the other direction, in two other files: they said
+something, and it was the wrong thing.
+
+`approvals.md` carried a `GrantBody` with a `key_id`, an `ApprovalGrant` with a
+`key_id`, a sentence about a pinned key and a rotation that is detectable through
+it. `asset-protection.md` drew the approval key as a child of the master key and
+gave it a `hub_keys` row with a 180-day lifetime. The protocol messages and that
+table exist, so every one of those statements has a true-looking referent.
+
+What runs is an HMAC. The agent derives the key from `master.key`, which is why
+row 65 exists at all. `hub_keys` has no writer, so the public key the hub sends
+in a welcome is `00` repeated 32 times, and the Ed25519 type is reachable only
+from messages for unbuilt features. A reader of the old document would have gone
+looking for a key rotation path and a `hub_keys` row, and found neither.
+
+Both documents now describe the MAC, name the derivation and the two files that
+hold it, say that the machine identifier is inside the MAC, state the deployment
+rule that the agent needs the hub's master key, and mark the Ed25519 type and its
+table as present-but-unused with the reason.
+
+See row 74.

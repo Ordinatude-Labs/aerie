@@ -13,10 +13,14 @@ Design source: [7.10 Capabilities, destructive actions, and anti-rogue controls]
 2. The hub writes the approval row and shows the full action in the UI.
 3. The owner answers: allow once, or deny. R1 also allows a pattern. R2 and R3 do not.
 4. R3 needs step-up authentication and the machine name typed by hand.
-5. The hub signs a grant with its Ed25519 key.
-6. The agent verifies the signature, the action hash, the expiry, and the single-use flag.
-7. The agent consumes the nonce in the same transaction as the action.
+5. The hub signs a grant with an HMAC-SHA256 key derived from the master key.
+6. The agent derives the same key, and verifies the signature, the action hash, the expiry, and the single-use flag.
+7. The agent records the identifier as used before the action starts.
 8. The hub and the agent both audit the request, the decision, and the result.
+
+The agent must hold the same `master.key` as the hub, because that is where the
+MAC key comes from. That is a deployment rule and not a detail: see
+[7.10](../plan/implementation-plan.md#710-capabilities-destructive-actions-and-anti-rogue-controls).
 
 A timeout is a deny. The default is 5 minutes for R2 and 2 minutes for R3.
 
@@ -41,26 +45,39 @@ The hash is the SHA-256 of the canonical JSON. Canonical JSON sorts object keys,
 
 ## Grant
 
+What travels on the fleet link is `aerie_protocol::messages::Grant`:
+
 ```text
-GrantBody {
-  approval_id, action_hash, approver_user_id, nonce, expires_at, single_use: true
+Grant {
+  id,        // the approval row in the hub database
+  expiry,    // decimal Unix seconds
+  signature, // hex HMAC-SHA256 over (id, machine_id, action_hash, expiry)
 }
-ApprovalGrant { body, signature, key_id }
 ```
 
-The signature covers the canonical form of the body only. `key_id` names the hub key so a rotation is detectable.
+The MAC key is derived with HKDF from `master.key`, salt `aerie approval
+signature`, info `approval-grant-hmac-v1` (`crates/store/src/approvals.rs` and
+`crates/store/src/kdf.rs`). The machine identifier is inside the MAC, so a grant
+for one machine does not verify on another.
+
+`aerie_policy::grant::ApprovalGrant` is a separate Ed25519 type. It is used by
+protocol messages for features that this build does not have — `FsWrite`,
+`FsPatch`, `FsPersistApply`, `FsPersistRevert`, and capture — and no live path
+signs or verifies one. The `hub_keys` table it would need is created by migration
+0001 and never written, so the approval public key that the hub sends in a
+welcome is all zeros and fails closed.
 
 ## Verification rules
 
 The agent refuses a grant when:
 
-- `single_use` is false;
+- the machine identifier differs;
 - the action hash differs;
-- `expires_at` is not in the future;
-- the signature does not verify under the pinned key;
-- the nonce was already used.
+- the expiry is not in the future;
+- the signature does not verify under the derived key;
+- the identifier was already used.
 
-Tests: `grant::tests::valid_grant_verifies`, `grant::tests::tampered_body_is_refused`, `grant::tests::bad_signature_is_refused`, `grant::tests::malformed_signature_hex_is_refused`.
+Tests: `grant::tests::valid_grant_verifies`, `grant::tests::tampered_body_is_refused`, `grant::tests::bad_signature_is_refused`, `grant::tests::malformed_signature_hex_is_refused`, and `GrantLedger::verify_once` for the single use.
 
 ## What cannot approve
 

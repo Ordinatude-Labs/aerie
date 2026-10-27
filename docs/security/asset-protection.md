@@ -24,7 +24,7 @@ flowchart TD
   RK["Recovery key, offline"] --> MK["Master key, 0600 or keystore"]
   MK --> DK["Data key per class, wrapped"]
   DK --> SV["Sealed rows"]
-  MK --> AK["Hub Ed25519 approval key"]
+  MK --> AK["Approval MAC key, derived on both sides"]
   MK --> BK["Backup key, separate"]
 ```
 
@@ -33,7 +33,8 @@ flowchart TD
 | Recovery key | Paper or hardware token, offline | Years |
 | Master key | `master.key`, mode `0600`, or OS keystore or TPM | Life of the install |
 | Data key, per class | `key_versions` row, ciphertext only | 90 days |
-| Hub approval key | `hub_keys`, private part sealed | 180 days |
+| Approval MAC key | Derived from the master key; no row | Life of the master key |
+| Ed25519 approval key | `hub_keys`, created by migration 0001 and never written in this build | Not used |
 | TLS key | Tailscale Serve, or a `0600` file | 90 days |
 | Backup key | Offline, never with the backup | Per backup set |
 
