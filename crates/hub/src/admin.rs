@@ -541,7 +541,7 @@ async fn open_terminal(
     data_dir: &Path,
     request: &TerminalOpen,
 ) -> Result<crate::transport::PtyStream> {
-    let machine_id = known_machine(context, &request.machine).await?.to_string();
+    let machine_id = active_machine(context, &request.machine).await?.to_string();
     if request.argv.is_empty() {
         return Err(AerieError::Invalid(
             "the terminal command is empty".to_owned(),
@@ -812,7 +812,7 @@ async fn answer(context: &Arc<HubContext>, request: Request) -> Response {
 /// Answers one file read from a machine.
 #[cfg(unix)]
 async fn file_read(context: &Arc<HubContext>, machine: &str, path: &str) -> Response {
-    let machine = match known_machine(context, machine).await {
+    let machine = match active_machine(context, machine).await {
         Ok(machine) => machine.to_string(),
         Err(error) => return from_error(&error),
     };
@@ -839,7 +839,7 @@ async fn file_write(
     path: &str,
     data_hex: &str,
 ) -> Response {
-    let machine = match known_machine(context, machine).await {
+    let machine = match active_machine(context, machine).await {
         Ok(machine) => machine.to_string(),
         Err(error) => return from_error(&error),
     };
@@ -864,6 +864,25 @@ async fn file_write(
 async fn known_machine(context: &Arc<HubContext>, machine: &str) -> Result<MachineId> {
     let machine_id = MachineId::parse(machine)?;
     aerie_store::jobs::machine_status(context.store.pool(), &machine_id.to_string()).await?;
+    Ok(machine_id)
+}
+
+/// Returns a machine that may serve a request, or refuses with its state.
+///
+/// A job is refused for a machine that is not active, and so is a file read, a
+/// file write, and a terminal: quarantining a machine and then reading its files
+/// would make the quarantine a label. Fleet operations use [`known_machine`],
+/// because an operator must be able to see and release a machine whatever state it
+/// is in.
+async fn active_machine(context: &Arc<HubContext>, machine: &str) -> Result<MachineId> {
+    let machine_id = known_machine(context, machine).await?;
+    let status =
+        aerie_store::jobs::machine_status(context.store.pool(), &machine_id.to_string()).await?;
+    if status != "active" {
+        return Err(AerieError::PolicyDenied(format!(
+            "machine {machine_id} is {status}; it serves no request until it is active"
+        )));
+    }
     Ok(machine_id)
 }
 

@@ -625,6 +625,58 @@ if ! grep -q "carries up to" "$dir/toobig.err"; then
   exit 1
 fi
 
+# Revocation is the only way to take a machine out for good, so it has to bite at
+# the hub and at the agent, and it has to survive the session that is still open.
+step "revoke the machine and prove it takes no work and cannot come back"
+"$hub" --data-dir "$dir" machine revoke "$machine" \
+  >"$dir/revoke.out" 2>"$dir/revoke.err" || {
+    echo "$prog: the machine could not be revoked" >&2
+    sed -n '1,20p' "$dir/revoke.err" >&2
+    exit 1
+  }
+if "$hub" --data-dir "$dir" run --machine "$machine" --cwd "$dir" -- date +%s \
+  >"$dir/revoked-run.out" 2>"$dir/revoked-run.err"; then
+  echo "$prog: a revoked machine took a job" >&2
+  exit 1
+fi
+if ! grep -q "revoked" "$dir/revoked-run.err"; then
+  echo "$prog: the job was refused for a reason that did not name the revocation" >&2
+  sed -n '1,20p' "$dir/revoked-run.err" >&2
+  exit 1
+fi
+# A revoked machine serves no file request either, even with its session still
+# open: a revocation that leaves the tools working is a label.
+if "$hub" --data-dir "$dir" file get --machine "$machine" --path "$dir/remote.txt" \
+  >"$dir/revoked-file.out" 2>"$dir/revoked-file.err"; then
+  echo "$prog: a revoked machine served a file request" >&2
+  exit 1
+fi
+if ! grep -q "revoked" "$dir/revoked-file.err"; then
+  echo "$prog: the file request was refused without naming the revocation" >&2
+  sed -n '1,20p' "$dir/revoked-file.err" >&2
+  exit 1
+fi
+# The credential is gone, so a reconnect must be refused. The agent reconnects only
+# after its session ends, so the session is ended for it.
+kill "$agent_pid" 2>/dev/null || true
+wait "$agent_pid" 2>/dev/null || true
+"$agent" --config "$config" connect >>"$dir/agent.log" 2>&1 &
+agent_pid=$!
+refused_hello=0
+for _ in $(seq 1 150); do
+  if grep -q "the machine is unknown, revoked, or the secret is wrong" "$dir/agent.log"; then
+    refused_hello=1
+    break
+  fi
+  sleep 0.2
+done
+if [ "$refused_hello" -ne 1 ]; then
+  echo "$prog: the revoked machine was never refused on a reconnect" >&2
+  tail -5 "$dir/agent.log" >&2
+  exit 1
+fi
+step "the revoked machine was refused on its next hello"
+
 step "verify the audit chain"
 "$hub" --data-dir "$dir" audit verify >/dev/null 2>&1
 

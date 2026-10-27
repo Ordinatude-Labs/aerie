@@ -125,6 +125,11 @@ statement. The command and the working directory go into the payload that
 `task dispatch` reads; without a command the dispatch is refused, and the working
 directory must be absolute because the agent refuses a relative one.
 
+A machine that is not active serves nothing: a job, a file read, a file write, and
+a terminal are all refused with the state in the message. Fleet operations are the
+exception, because an operator has to be able to see and release a machine whatever
+state it is in.
+
 A task is claimed once. The claim is a single update whose affected rows are the
 answer, so two machines cannot both win, and a machine that is not active is
 refused with its state in the message. `dispatch` and `collect` in
