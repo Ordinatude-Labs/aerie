@@ -1117,7 +1117,9 @@ pub async fn session(
 
     let welcome = next_envelope(&mut incoming).await?;
     let Payload::Welcome(Welcome {
+        machine_id: assigned_machine_id,
         heartbeat_interval_secs,
+        approval_public_key,
         capabilities,
         ..
     }) = welcome.message
@@ -1129,6 +1131,34 @@ pub async fn session(
         return Err(AerieError::Protocol("expected welcome".to_owned()));
     };
     let capabilities = capabilities_from_welcome(&capabilities);
+    // The hub names the machine it just authenticated. A welcome that names a
+    // different machine is a hub answering for someone else, and this agent
+    // must not take jobs on its behalf.
+    if assigned_machine_id != identity.machine_id {
+        tracing::error!(
+            enrolled = %identity.machine_id,
+            assigned = %assigned_machine_id,
+            "the hub accepted this agent as another machine"
+        );
+        return Err(AerieError::Protocol(format!(
+            "the hub assigned machine {assigned_machine_id}, and this agent enrolled as {}",
+            identity.machine_id
+        )));
+    }
+    // The field carries the key for an approval scheme that this build does not
+    // use: a grant here is an HMAC derived from `master.key`, not an Ed25519
+    // signature. The value is checked for shape so a hub that sends nonsense is
+    // visible, and it is otherwise ignored. The terminal and job paths both
+    // verify with the derived key, so nothing depends on this field.
+    if !approval_public_key.is_empty()
+        && (approval_public_key.len() != 64
+            || !approval_public_key.chars().all(|c| c.is_ascii_hexdigit()))
+    {
+        tracing::warn!(
+            length = approval_public_key.len(),
+            "the hub sent an approval key that is not 32 bytes of hex; this build does not use it"
+        );
+    }
     tracing::info!(
         machine_id = %identity.machine_id,
         heartbeat_interval_secs,
@@ -1429,6 +1459,27 @@ mod tests {
         let mut names = aerie_policy::CapabilitySet::baseline().names();
         names.push("proc.pty".to_owned());
         names
+    }
+
+    #[test]
+    fn a_hello_names_the_enrolled_machine() {
+        // The hub answers with the machine it authenticated. The agent compares
+        // that value with the identity it enrolled as, so the field has to be
+        // the enrolled one and not something else.
+        // A machine identifier is a UUID, so the fixture is one.
+        let enrolled = "00000000-0000-4000-8000-000000000001";
+        let config = AgentConfig {
+            machine_id: Some(enrolled.to_owned()),
+            ..AgentConfig::default()
+        };
+        let envelope = hello(&config);
+        let aerie_protocol::Payload::Hello(hello) = envelope.message else {
+            panic!("the hello frame is not a hello");
+        };
+        assert_eq!(
+            hello.machine_id.map(|id| id.to_string()).as_deref(),
+            Some(enrolled)
+        );
     }
 
     #[test]

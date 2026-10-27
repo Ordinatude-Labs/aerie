@@ -718,6 +718,27 @@ where
                 .await?;
                 return Ok(());
             }
+            // The credential names a machine and the hello names a machine, and
+            // a copy of an image with a duplicated `agent.json` presents one of
+            // each. A mismatch means two hosts believe they are the same
+            // machine, so the session is refused rather than letting them
+            // share an identity and take each other's jobs.
+            if let Some(claimed) = hello.machine_id
+                && claimed != machine_id
+            {
+                tracing::warn!(
+                    credential = %machine_id,
+                    claimed = %claimed,
+                    "the agent credential and the hello name different machines"
+                );
+                reject(
+                    &mut socket,
+                    RejectReason::UnknownMachine,
+                    "the credential and the hello name different machines",
+                )
+                .await?;
+                return Ok(());
+            }
             (machine_id, None)
         }
     };
@@ -1570,6 +1591,48 @@ mod integration {
         let welcome = Envelope::from_bytes(next_text(&mut socket).await.as_bytes()).unwrap();
         assert!(matches!(welcome.message, Payload::Welcome(_)));
         (receipt.machine_id, receipt.secret)
+    }
+
+    #[tokio::test]
+    async fn a_hello_that_names_another_machine_is_refused() {
+        // A copy of an image with a duplicated `agent.json` presents one machine
+        // in the credential and another in the hello. Two hosts would then share
+        // one identity and take each other's jobs, so the session is refused.
+        let (context, store, owner) = context().await;
+        let listener = bind("127.0.0.1:0", false).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener, Arc::clone(&context), None));
+
+        let token = aerie_store::enrolment::issue_token(store.pool(), &owner, 600)
+            .await
+            .unwrap();
+        let (machine_id, secret) = enrolled(address, &token.token).await;
+
+        let mut socket = connect(address, &format!("Aerie {machine_id}:{secret}")).await;
+        let other = MachineId::new();
+        socket
+            .send(text(&Envelope::new(Payload::Hello(
+                aerie_protocol::messages::Hello {
+                    agent_version: "0.0.0".to_owned(),
+                    machine_id: Some(other),
+                    hostname: "host-a".to_owned(),
+                    os: "linux".to_owned(),
+                    arch: "x86_64".to_owned(),
+                    capabilities: vec![],
+                },
+            ))))
+            .await
+            .unwrap();
+        let reply = Envelope::from_bytes(next_text(&mut socket).await.as_bytes()).unwrap();
+        match reply.message {
+            Payload::Rejected(refused) => assert_eq!(
+                refused.reason,
+                RejectReason::UnknownMachine,
+                "{}",
+                refused.message
+            ),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
     }
 
     #[tokio::test]

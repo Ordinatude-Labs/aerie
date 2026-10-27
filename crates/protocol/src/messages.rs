@@ -189,7 +189,14 @@ pub struct Welcome {
     pub machine_id: MachineId,
     /// How often the agent must send a heartbeat, in seconds.
     pub heartbeat_interval_secs: u32,
-    /// The Ed25519 approval public key, in hex. The agent pins it.
+    /// The Ed25519 approval public key, in hex.
+    ///
+    /// This field names a scheme that the build does not use. An approval here
+    /// is an HMAC-SHA256 over `(id, machine_id, action_hash, expiry)` under a key
+    /// derived from `master.key`, and both the terminal path and the job path
+    /// verify it that way. The hub fills this field and the agent checks its
+    /// shape and otherwise ignores it, so nothing depends on it and no reader
+    /// should treat it as the key that verifies a grant.
     pub approval_public_key: String,
     /// The effective capability names for this machine.
     pub capabilities: Vec<String>,

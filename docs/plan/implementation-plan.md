@@ -4086,6 +4086,7 @@ that only lives in a commit message is lost on the next clone.
 | 63 | The agent half of the capability exchange had no test, and the field it sends was described wrongly. | `hello.capabilities` was documented as "the capability names that the agent offers", which reads as the set a job will be allowed to use. It is the baseline only: the hub is the authority that adds the owner's grants in its welcome frame and never reads the field. `capabilities_from_welcome` had no test at all, so the only coverage of the exchange was on the hub side, which is the same shape as row 62. Three tests now cover the agent half against the hub's own output shape, and the field says what it is. | 7.10, 7.49.43 |
 | 64 | A grant overrode a missing capability, and then the fix hid the obstacle behind the other one. | The job-grant change returned `allow` as soon as a grant verified, without consulting the decision that row 54 had just taught to require `creds.read` or `net.egress`, so an approval would have allowed a credential read on a machine with no `creds.read`. The first fix checked the capability but treated `decide`'s `ask` as a refusal, so every approved job was refused with the grant's own prompt; the check is now on `is_denied`, and a command that faces both obstacles names both, because advice that omits one sends the operator down a path that cannot succeed. | 7.10, 7.49.44 |
 | 65 | Nothing said that an agent must hold the hub's `master.key` to verify a grant. | The approval key is derived from `master.key`, so the hub signs with one and the agent verifies with the other, and the two match only when the file is the same. The terminal path has depended on this since Phase 4 and the job path took it on in row 62, and no document said so: an operator copying the wrong file would see every destructive job refused with no explanation of why. §7.10 now states the derivation, the deployment rule, both failure directions, and the residual risk, and the threat model lists it with the rest. | 7.10, 7.49.45 |
+| 66 | A hello could name a different machine than its credential, and nothing compared the two. | The credential names a machine and `Hello.machine_id` names a machine, and the hub read only the credential. A copy of an agent image with a duplicated `agent.json` would present one machine in the credential and another in the hello, and two hosts would share one identity and take each other's jobs. The hub now refuses a session whose two names differ, and the agent refuses a welcome that names a machine other than the one it enrolled as. | 3.2, 7.49.46 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -7451,3 +7452,24 @@ Row 62 gave the job path the grant mechanism the terminal path already used. Bot
 The silence has two failure directions and they are not equally bad. An agent with a different or fresh `master.key` refuses every R2 and R3 job with "this machine cannot verify a grant", which is loud, safe, and impossible to diagnose without reading the code. An agent that holds the hub's key can sign its own approvals, which is quiet and bad — and is the reason the rule belongs in the plan rather than in a footnote.
 
 §7.10 now states the derivation, names the requirement, describes both failures, and says the consequence plainly: an agent that needs approvals is a machine that already runs the owner's code as the owner, so the trust boundary is where it always was.
+
+#### 7.49.46 Two names for one machine
+
+A session carries the machine identifier twice. The credential has it, because
+that is how the hub authenticates a machine, and `Hello` has it, because the agent
+knows what it enrolled as. The hub compared nothing: it took the credential's
+name and ignored the hello's, and the agent took the welcome's name and ignored
+it too.
+
+That leaves the case the two fields exist to catch. An operator clones an agent
+image, both copies carry the same `agent.json`, and two hosts present the same
+secret. The hub attaches both, evicts the older session, and the two machines
+trade jobs with one identity — so an approval for one host runs a command on the
+other. Nothing in the code connected the two names.
+
+The audit that found it looked for exactly this: a field sent and ignored on one
+side, or read and never filled. `Welcome.approval_public_key` was the other one,
+and it named a scheme the build does not use, so it now says so and its shape is
+checked rather than trusted.
+
+See row 66.
