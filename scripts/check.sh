@@ -91,6 +91,17 @@ else
   echo "pnpm is not installed; skipping the UI checks"
 fi
 
+echo "== drill =="
+# The backup drill backs up a populated store, restores it, and proves the copy
+# opens, shows its signed criteria, and verifies its own audit chain. It runs
+# here because a backup that does not restore is a control nobody has.
+if [ -x target/debug/aerie-hub ] && [ -x target/debug/aerie-install ]; then
+  scripts/drill.sh > /dev/null
+  echo "the backup drill passed"
+else
+  echo "the binaries are not built; skipping the drill"
+fi
+
 echo "== sbom =="
 # The bill of materials is checked here and written by the release script, so a
 # change that breaks the generator fails the gate and not the release.

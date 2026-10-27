@@ -83,6 +83,12 @@ with the recovery key that the installer printed, and keep both offline.
 
 ## Drill result
 
+`scripts/drill.sh` runs this sequence from a temporary directory and is part of
+`scripts/check.sh`, so the drill happens on every gate run and not only when
+someone remembers. It populates a store, backs it up, restores the copy, opens
+it, checks the task count and the signed criteria set, and verifies the audit
+chain. It exits non-zero and names the step that failed.
+
 Status: run on 2026-10-26 on this host, against a populated store.
 
 | Step | Result |
@@ -104,7 +110,7 @@ before a release claims a recovery time.
 - An off-host target. The command writes a local file; a timer and `rsync`,
   `restic`, or a bucket copy is the operator's job today.
 - A scheduled job in the hub. A systemd timer is the current answer.
-- A discovery step that makes the drill above repeatable without a script: today
-  it is a sequence a person runs, and a test that runs it would be better.
+- A drill at the size the owner expects. `scripts/drill.sh` proves the path works
+  on a small store; a million-row restore has not been measured.
 - High availability, which changes the copy strategy because the database is no
   longer the only copy of the truth.
