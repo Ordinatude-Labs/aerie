@@ -128,13 +128,39 @@ fn pty_streams() -> &'static PtyStreams {
     PTY_STREAMS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Removes one terminal stream and returns its sender.
-fn take_stream(terminal_id: &str) -> Option<tokio::sync::mpsc::UnboundedSender<PtyEvent>> {
-    pty_streams()
-        .lock()
-        .ok()
-        .and_then(|mut streams| streams.remove(terminal_id))
-        .map(|(_, sender)| sender)
+/// Returns the sender of one terminal, or `None` when another machine owns it.
+///
+/// A terminal belongs to the machine that opened it. The identifier travels in
+/// the clear on the fleet link, so without this check one machine could inject
+/// output into another machine's terminal, or end its stream.
+fn sender_for(
+    terminal_id: &str,
+    machine_id: &str,
+) -> Option<tokio::sync::mpsc::UnboundedSender<PtyEvent>> {
+    pty_streams().lock().ok().and_then(|streams| {
+        streams.get(terminal_id).and_then(|(owner, sender)| {
+            if owner == machine_id {
+                Some(sender.clone())
+            } else {
+                None
+            }
+        })
+    })
+}
+
+/// Removes one terminal stream that a machine owns and returns its sender.
+fn take_stream(
+    terminal_id: &str,
+    machine_id: &str,
+) -> Option<tokio::sync::mpsc::UnboundedSender<PtyEvent>> {
+    let mut streams = pty_streams().lock().ok()?;
+    let owned = streams
+        .get(terminal_id)
+        .is_some_and(|(owner, _)| owner == machine_id);
+    if !owned {
+        return None;
+    }
+    streams.remove(terminal_id).map(|(_, sender)| sender)
 }
 
 /// Removes every terminal stream of one machine when its session ends.
@@ -189,7 +215,7 @@ pub async fn pty_open(machine: &str, open: PtyOpen) -> Result<PtyStream> {
         streams.insert(terminal_id.clone(), (machine.to_owned(), sender));
     }
     if let Err(error) = send_to_machine(machine, Payload::PtyOpen(open), RequestId::new()).await {
-        let _ = take_stream(&terminal_id);
+        let _ = take_stream(&terminal_id, machine);
         return Err(error);
     }
     Ok(PtyStream {
@@ -247,13 +273,8 @@ pub async fn pty_close(machine: &str, terminal_id: &str) -> Result<()> {
 }
 
 /// Hands `pty.opened` to the caller.
-fn on_pty_opened(opened: &PtyOpened) {
-    let sender = pty_streams().lock().ok().and_then(|streams| {
-        streams
-            .get(&opened.terminal_id)
-            .map(|(_, sender)| sender.clone())
-    });
-    match sender {
+fn on_pty_opened(opened: &PtyOpened, machine_id: &str) {
+    match sender_for(&opened.terminal_id, machine_id) {
         Some(sender) => {
             let _ = sender.send(PtyEvent::Opened);
         }
@@ -264,23 +285,21 @@ fn on_pty_opened(opened: &PtyOpened) {
 }
 
 /// Hands `pty.output` to the caller.
-fn on_pty_output(output: &PtyOutput) {
+fn on_pty_output(output: &PtyOutput, machine_id: &str) {
     let bytes = match aerie_core::hash::hex_decode(&output.data_hex) {
         Ok(bytes) => bytes,
         Err(error) => {
-            on_pty_error(&PtyError {
-                terminal_id: output.terminal_id.clone(),
-                message: format!("the terminal output is not hex: {error}"),
-            });
+            on_pty_error(
+                &PtyError {
+                    terminal_id: output.terminal_id.clone(),
+                    message: format!("the terminal output is not hex: {error}"),
+                },
+                machine_id,
+            );
             return;
         }
     };
-    let sender = pty_streams().lock().ok().and_then(|streams| {
-        streams
-            .get(&output.terminal_id)
-            .map(|(_, sender)| sender.clone())
-    });
-    match sender {
+    match sender_for(&output.terminal_id, machine_id) {
         Some(sender) => {
             let _ = sender.send(PtyEvent::Output(bytes));
         }
@@ -291,8 +310,8 @@ fn on_pty_output(output: &PtyOutput) {
 }
 
 /// Hands `pty.error` to the caller and removes the stream.
-fn on_pty_error(error: &PtyError) {
-    if let Some(sender) = take_stream(&error.terminal_id) {
+fn on_pty_error(error: &PtyError, machine_id: &str) {
+    if let Some(sender) = take_stream(&error.terminal_id, machine_id) {
         let _ = sender.send(PtyEvent::Ended {
             exit_code: None,
             message: Some(error.message.clone()),
@@ -303,8 +322,8 @@ fn on_pty_error(error: &PtyError) {
 }
 
 /// Hands `pty.closed` to the caller and removes the stream.
-fn on_pty_closed(closed: &aerie_protocol::messages::PtyClosed) {
-    if let Some(sender) = take_stream(&closed.terminal_id) {
+fn on_pty_closed(closed: &aerie_protocol::messages::PtyClosed, machine_id: &str) {
+    if let Some(sender) = take_stream(&closed.terminal_id, machine_id) {
         let _ = sender.send(PtyEvent::Ended {
             exit_code: closed.exit_code,
             message: None,
@@ -851,16 +870,16 @@ where
                                 on_file_result(&result);
                             }
                             Payload::PtyOpened(opened) => {
-                                on_pty_opened(&opened);
+                                on_pty_opened(&opened, &handle.machine_id);
                             }
                             Payload::PtyOutput(output) => {
-                                on_pty_output(&output);
+                                on_pty_output(&output, &handle.machine_id);
                             }
                             Payload::PtyError(error) => {
-                                on_pty_error(&error);
+                                on_pty_error(&error, &handle.machine_id);
                             }
                             Payload::PtyClosed(closed) => {
-                                on_pty_closed(&closed);
+                                on_pty_closed(&closed, &handle.machine_id);
                             }
                             Payload::Hello(_) => {
                                 tracing::warn!("a second hello in one session; dropped");
@@ -1832,6 +1851,91 @@ mod integration {
             duration_ms: 5,
         }));
         socket.send(text(&closed)).await.unwrap();
+        assert_eq!(
+            stream.events.recv().await,
+            Some(PtyEvent::Ended {
+                exit_code: Some(0),
+                message: None,
+            })
+        );
+
+        server.abort();
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_machine_cannot_reach_another_machines_terminal() {
+        let (context, store, owner) = context().await;
+        let listener = bind("127.0.0.1:0", false).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve(listener, Arc::clone(&context), None));
+
+        let mut machines = Vec::new();
+        for _ in 0..2 {
+            let token = aerie_store::enrolment::issue_token(store.pool(), &owner, 600)
+                .await
+                .unwrap();
+            let (machine_id, secret) = enrolled(address, &token.token).await;
+            let mut socket = connect(address, &format!("Aerie {machine_id}:{secret}")).await;
+            socket.send(text(&hello())).await.unwrap();
+            let _ = next_text(&mut socket).await;
+            machines.push((machine_id, socket));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // The terminal belongs to the first machine.
+        let terminal_id = RequestId::new().to_string();
+        let open = PtyOpen {
+            terminal_id: terminal_id.clone(),
+            argv: vec!["/bin/cat".to_owned()],
+            cwd: "/srv".to_owned(),
+            cols: 80,
+            rows: 24,
+            read_only: false,
+            grant: None,
+        };
+        let machine = machines[0].0.to_string();
+        let worker = tokio::spawn(async move { pty_open(&machine, open).await });
+        let frame = Envelope::from_bytes(next_text(&mut machines[0].1).await.as_bytes()).unwrap();
+        assert!(matches!(frame.message, Payload::PtyOpen(_)));
+        let opened = Envelope::new(Payload::PtyOpened(PtyOpened {
+            terminal_id: terminal_id.clone(),
+        }));
+        machines[0].1.send(text(&opened)).await.unwrap();
+        let mut stream = worker.await.unwrap().unwrap();
+        assert_eq!(stream.events.recv().await, Some(PtyEvent::Opened));
+
+        // The second machine tries to write to that terminal and to end it.
+        let chunk = Envelope::new(Payload::PtyOutput(PtyOutput {
+            terminal_id: terminal_id.clone(),
+            seq: 0,
+            data_hex: aerie_core::hash::hex_encode(b"forged"),
+        }));
+        machines[1].1.send(text(&chunk)).await.unwrap();
+        let closed = Envelope::new(Payload::PtyClosed(aerie_protocol::messages::PtyClosed {
+            terminal_id: terminal_id.clone(),
+            exit_code: Some(0),
+            signal: None,
+            duration_ms: 1,
+        }));
+        machines[1].1.send(text(&closed)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        // Nothing reached the owner's stream.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), stream.events.recv())
+                .await
+                .is_err(),
+            "another machine reached this terminal"
+        );
+
+        // The owner still reaches it.
+        machines[0].1.send(text(&chunk)).await.unwrap();
+        assert_eq!(
+            stream.events.recv().await,
+            Some(PtyEvent::Output(b"forged".to_vec()))
+        );
+        machines[0].1.send(text(&closed)).await.unwrap();
         assert_eq!(
             stream.events.recv().await,
             Some(PtyEvent::Ended {

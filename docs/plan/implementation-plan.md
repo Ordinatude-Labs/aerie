@@ -4088,6 +4088,7 @@ that only lives in a commit message is lost on the next clone.
 | 65 | Nothing said that an agent must hold the hub's `master.key` to verify a grant. | The approval key is derived from `master.key`, so the hub signs with one and the agent verifies with the other, and the two match only when the file is the same. The terminal path has depended on this since Phase 4 and the job path took it on in row 62, and no document said so: an operator copying the wrong file would see every destructive job refused with no explanation of why. §7.10 now states the derivation, the deployment rule, both failure directions, and the residual risk, and the threat model lists it with the rest. | 7.10, 7.49.45 |
 | 66 | A hello could name a different machine than its credential, and nothing compared the two. | The credential names a machine and `Hello.machine_id` names a machine, and the hub read only the credential. A copy of an agent image with a duplicated `agent.json` would present one machine in the credential and another in the hello, and two hosts would share one identity and take each other's jobs. The hub now refuses a session whose two names differ, and the agent refuses a welcome that names a machine other than the one it enrolled as. | 3.2, 7.49.46 |
 | 67 | An agent could write output into, and settle, another machine's job. | The hub stored a `job.output` chunk and a `job.exit` against whatever `job_id` the message named, so a machine that held a valid credential could append to another machine's job and set its exit code: a failed deployment on one host could be reported as `exited 0` on another. `jobs.machine_id` existed and nothing consulted it. `jobs::require_owner` now refuses a job that another machine owns on both paths, and a second `job.exit` for a job that already finished is dropped instead of overwriting a code that a task has already read. | 3.2, 7.49.47 |
+| 68 | One machine could write into another machine's terminal and end its stream. | The live terminal map was keyed by terminal identifier alone, so a `pty.output`, `pty.error`, or `pty.closed` from any session reached the stream of whichever machine owned that identifier. The map stored the owning machine and nothing compared it. Every terminal reply is now answered only for the machine that opened the terminal. | 3.2, 7.49.47 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -7506,3 +7507,23 @@ the wrong machine. That is the only way to know the check is doing the work
 rather than the test passing for its own reasons.
 
 See row 67.
+
+#### 7.49.48 A terminal that answered to any session
+
+The same audit covered the terminal path, and it had the same shape. The live
+terminal map was keyed by terminal identifier, and it stored the owning machine
+in the value — but every reply handler looked the entry up by identifier alone.
+A `pty.output` from any live session therefore reached the stream of whichever
+machine owned that identifier, and a `pty.closed` ended it. The owner's reader
+would see forged output, or an end that never happened.
+
+`pty_open` was protected by the map's busy rule rather than by a check, which is
+not the same thing: it refuses a duplicate identifier, so a machine cannot open a
+second terminal with the same name, but nothing stopped it from speaking for the
+one that was there.
+
+The lookup and the removal now both take the session's machine. A reply for a
+terminal that belongs to another machine is dropped with a warning, the same way
+an unknown identifier already was.
+
+See row 68.
