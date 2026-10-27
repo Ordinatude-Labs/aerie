@@ -112,5 +112,9 @@ before a release claims a recovery time.
 - A scheduled job in the hub. A systemd timer is the current answer.
 - A drill at the size the owner expects. `scripts/drill.sh` proves the path works
   on a small store; a million-row restore has not been measured.
+- A scheduled drill against the live hub. The doctor reads a recorded drill, and
+  the record comes from a real restore, so a hub that never restores never has
+  one. `scripts/drill.sh` runs against a temporary store and deliberately does
+  not touch an installation.
 - High availability, which changes the copy strategy because the database is no
   longer the only copy of the truth.

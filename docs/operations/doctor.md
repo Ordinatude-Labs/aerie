@@ -96,7 +96,13 @@ that a reader does not trust a report that says all is well.
 - The agent does not compare its policy bundle to a version that the hub sends.
 - The hub prints an ACL checklist instead of reading the tailnet ACL, because
   the API does not expose the applied policy.
-- Nothing checks that the last backup succeeded.
+- The backup check reports the last copy and whether a restore drill succeeded,
+  but the drill is recorded by a restore, and `scripts/drill.sh` runs against a
+  temporary store, so it does not record one for the live hub. An operator who
+  never restores sees the warning, which is the honest answer: a copy nobody has
+  restored is a copy nobody has tested.
+- Nothing checks that the last backup succeeded. A backup that wrote its record
+  succeeded at copying; whether the copy is usable is the drill's answer.
 
 ## Adding a check
 

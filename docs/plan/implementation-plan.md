@@ -4066,6 +4066,7 @@ that only lives in a commit message is lost on the next clone.
 | 56 | A single-use grant verified as many times as it was asked. | `ApprovalGrant::verify` is a pure check and holds no state, so it cannot answer "has this been used", and the invariant was left to each caller to remember. `GrantLedger::verify_once` checks and records in one call, so a caller that has no ledger of its own cannot spend a grant twice by forgetting to. | 7.10, 7.49.36 |
 | 57 | The backup runbook said encryption and a signature were not implemented, and they were. | The section listed "encryption and a signature over the copy" as work for the release pipeline, while `backup` already wrote AES-256-GCM ciphertext and an Ed25519 signature and `restore` already checked both. A runbook that understates a control is worse than one that overstates it, because the operator stops asking. The section now lists what is actually missing: an off-host target, a scheduled job, and a repeatable drill. It also records the drill numbers and warns that they describe one small store. | 4.4, 7.49.37 |
 | 58 | The first generated-input parser test proved nothing. | The test fed the envelope parser random bytes and mutations of a document, asserted that it never panicked, and passed, and it did so without a single accepted input. A generator that only produces refusals tests the refusal path and nothing else, and the template it mutated did not even parse, so every mutation failed for one reason. The test now asserts that both outcomes happened and builds a third shape: a well-formed document with random field values. | 3.2, 7.49.38 |
+| 59 | Two documents said the doctor had no backup-drill check, and it had. | `docs/operations/backup-and-restore.md` said "until it exists, the doctor says what the last backup was and nothing about whether it restores", and `docs/operations/doctor.md` listed "nothing checks that the last backup succeeded". The doctor reads `backup::last_restore`, requires it within thirty days, and passes only with both. The same file had already understated the encryption (row 57), which makes this the second stale claim in one document about one control. Both now state what the check does and what it still cannot see. | 4.4, 7.49.39 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -7276,3 +7277,27 @@ produces refusals now fails the test, which is the property that keeps the test
 honest the next time someone adjusts it.
 
 See row 58.
+
+#### 7.49.39 The same document, wrong about the same control, twice
+
+Row 57 was a runbook that said encryption and a signature over a backup were not
+implemented, when both were and both were checked on the restore path. The same
+document, twenty lines further down, said the doctor reported nothing about
+whether a copy restores. It does: the doctor reads `backup::last_restore`,
+requires it within thirty days, and passes the `backup` check only when the copy
+exists, is recent, and a drill succeeded. `docs/operations/doctor.md` repeated
+the claim in its own list of gaps.
+
+Two stale claims about one control in one round is not bad luck. Both were
+written when the code was smaller, and neither was revisited when the control
+landed, because a document has no test. The cheap guard is the one this
+repository already uses for code: when a control changes, the row that describes
+it changes in the same commit. That rule was applied to the plan and not to the
+operations documents, and it should be.
+
+Both files now say what the check does and what it still cannot see: the drill is
+recorded by a real restore, `scripts/drill.sh` runs against a temporary store and
+records nothing for the live hub, so a hub that has never restored still warns,
+and that warning is correct.
+
+See row 59.
