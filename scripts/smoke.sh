@@ -297,6 +297,63 @@ case "$collected" in
     ;;
 esac
 
+# Two controls that stop work, and the way back from each. A stop with no way back
+# is worse than no stop, so both are driven to completion here.
+step "quarantine the machine, prove a job is refused, and release it"
+"$hub" --data-dir "$dir" machine quarantine "$machine" --reason "smoke run" \
+  >"$dir/quarantine.out" 2>"$dir/quarantine.err"
+if "$hub" --data-dir "$dir" run --machine "$machine" --cwd "$dir" -- date +%s \
+  >"$dir/q.out" 2>"$dir/q.err"; then
+  echo "$prog: a quarantined machine took a job" >&2
+  exit 1
+fi
+if ! grep -q "quarantined" "$dir/q.err"; then
+  echo "$prog: the job failed for a reason other than the quarantine" >&2
+  sed -n '1,20p' "$dir/q.err" >&2
+  exit 1
+fi
+"$hub" --data-dir "$dir" machine unquarantine "$machine" \
+  >"$dir/unquarantine.out" 2>"$dir/unquarantine.err"
+if ! "$hub" --data-dir "$dir" run --machine "$machine" --cwd "$dir" -- date +%s \
+  >"$dir/qu.out" 2>"$dir/qu.err"; then
+  echo "$prog: a released machine refused a job" >&2
+  sed -n '1,20p' "$dir/qu.err" >&2
+  exit 1
+fi
+
+step "hold the fleet, prove a job is refused, and release it with an approval"
+"$hub" --data-dir "$dir" fleet stop --machine "$machine" --reason "smoke run" \
+  >"$dir/stop.out" 2>"$dir/stop.err"
+if "$hub" --data-dir "$dir" run --machine "$machine" --cwd "$dir" -- date +%s \
+  >"$dir/h.out" 2>"$dir/h.err"; then
+  echo "$prog: a held fleet ran a job" >&2
+  exit 1
+fi
+if ! grep -q "on hold" "$dir/h.err"; then
+  echo "$prog: the job failed for a reason other than the hold" >&2
+  sed -n '1,20p' "$dir/h.err" >&2
+  exit 1
+fi
+release_approval=$("$hub" --data-dir "$dir" approve --machine "$machine" -- \
+  fleet release "$machine" 2>"$dir/approve-release.log" | tr -d '\r')
+if [ -z "$release_approval" ]; then
+  echo "$prog: the release approval was not issued" >&2
+  sed -n '1,20p' "$dir/approve-release.log" >&2
+  exit 1
+fi
+"$hub" --data-dir "$dir" fleet release --machine "$machine" \
+  --approval "$release_approval" >"$dir/release.out" 2>"$dir/release.err" || {
+    echo "$prog: the fleet release failed" >&2
+    sed -n '1,20p' "$dir/release.err" >&2
+    exit 1
+  }
+if ! "$hub" --data-dir "$dir" run --machine "$machine" --cwd "$dir" -- date +%s \
+  >"$dir/r.out" 2>"$dir/r.err"; then
+  echo "$prog: the released fleet refused a job" >&2
+  sed -n '1,20p' "$dir/r.err" >&2
+  exit 1
+fi
+
 step "verify the audit chain"
 "$hub" --data-dir "$dir" audit verify >/dev/null 2>&1
 
