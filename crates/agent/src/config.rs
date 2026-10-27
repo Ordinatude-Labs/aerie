@@ -88,6 +88,19 @@ pub struct AgentConfig {
     /// The sandbox rules for a job.
     #[serde(default)]
     pub sandbox: crate::sandbox::Rules,
+    /// The persistence files that this machine protects.
+    #[serde(default)]
+    pub persist: PersistConfig,
+}
+
+/// The files whose unapproved changes the agent reverts.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersistConfig {
+    /// Absolute paths. An empty list turns the check off, which is the default:
+    /// a machine that has not been told what to protect protects nothing.
+    #[serde(default)]
+    pub paths: Vec<String>,
 }
 
 impl AgentConfig {
@@ -318,9 +331,21 @@ mod tests {
                 ports: vec![443],
             },
             sandbox: crate::sandbox::Rules::hardened(),
+            persist: PersistConfig {
+                paths: vec!["/etc/ssh/sshd_config".to_owned()],
+            },
         };
         std::fs::write(&path, serde_json::to_string(&config).unwrap()).unwrap();
         assert_eq!(AgentConfig::load(Some(&path)).unwrap(), config);
+    }
+
+    #[test]
+    fn no_persistence_paths_means_no_protection() {
+        let parsed: AgentConfig = serde_json::from_str(r#"{"egress":"off"}"#).unwrap();
+        assert!(
+            parsed.persist.paths.is_empty(),
+            "a machine that was not told what to protect protects nothing"
+        );
     }
 
     #[test]

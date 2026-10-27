@@ -31,6 +31,8 @@ mod hold;
 mod integrity;
 mod landlock_sandbox;
 mod nft;
+#[cfg(unix)]
+mod persist;
 mod runner;
 mod sandbox;
 mod seccomp;
@@ -76,6 +78,16 @@ enum Command {
         /// The held-jobs action.
         #[command(subcommand)]
         action: HoldAction,
+    },
+    /// Keep a copy of a persistence file and put it back when it changes.
+    ///
+    /// The paths come from `persist.paths` in the agent config. The check runs
+    /// after every job and on demand, so the revert happens at the next job or
+    /// the next `persist check`, and not on a watch.
+    Persist {
+        /// The persistence action.
+        #[command(subcommand)]
+        action: PersistAction,
     },
     /// Report what is wrong right now, without changing anything.
     Doctor {
@@ -170,6 +182,7 @@ fn main() -> ExitCode {
         Command::Panic { reason } => agent_panic(cli.config.as_deref(), &reason),
         Command::Resume => agent_resume(cli.config.as_deref()),
         Command::Hold { action } => agent_hold(cli.config.as_deref(), action),
+        Command::Persist { action } => agent_persist(cli.config.as_deref(), action),
         Command::Explain { argv } => doctor::explain(cli.config.as_deref(), &argv),
         Command::Run { timeout, argv } => run_job(cli.config.as_deref(), &argv, timeout),
         Command::Enrol {
@@ -276,6 +289,121 @@ fn agent_hold(config_path: Option<&std::path::Path>, action: HoldAction) -> Resu
             Ok(())
         }
     }
+}
+
+/// Runs the persistence commands.
+///
+/// A check writes one audit row for each change it found and restored, so an
+/// operator can see what was put back and when.
+fn agent_persist(config_path: Option<&std::path::Path>, action: PersistAction) -> Result<()> {
+    let config = AgentConfig::load(config_path)?;
+    let data_dir = data_dir(&config)?;
+    match action {
+        PersistAction::Baseline => {
+            if config.persist.paths.is_empty() {
+                return Err(AerieError::Config(
+                    "the config has no persist.paths; add the files that this machine protects"
+                        .to_owned(),
+                ));
+            }
+            let entries = persist::record(&data_dir, &config.persist.paths)?;
+            for entry in &entries {
+                println!("{}\t{}", entry.sha256, entry.path);
+            }
+            tracing::info!(files = entries.len(), "persistence baseline recorded");
+            Ok(())
+        }
+        PersistAction::Check => {
+            let changes = persist::check(&data_dir)?;
+            if changes.is_empty() {
+                println!("no protected file changed");
+                return Ok(());
+            }
+            // The same row the runner writes after a job, so a manual check and
+            // an automatic one leave the same record. A store that will not open
+            // is a warning and not a failure: the revert already happened.
+            if let Some(machine_id) = config.machine_id.clone()
+                && let Err(error) =
+                    runtime()?.block_on(audit_persist_changes(&data_dir, &machine_id, &changes))
+            {
+                tracing::warn!(%error, "the store did not open, so the revert is not audited");
+            }
+            for change in &changes {
+                println!(
+                    "{}\t{}\t{}",
+                    change.path,
+                    if change.reverted {
+                        "reverted"
+                    } else {
+                        "NOT reverted"
+                    },
+                    change
+                        .problem
+                        .as_deref()
+                        .unwrap_or("the file matches the baseline again")
+                );
+            }
+            if changes.iter().any(|change| !change.reverted) {
+                return Err(AerieError::Storage(
+                    "a protected file changed and could not be restored".to_owned(),
+                ));
+            }
+            Ok(())
+        }
+        PersistAction::Status => {
+            let entries = persist::read_baseline(&data_dir)?;
+            if entries.is_empty() {
+                println!("no persistence baseline on this machine");
+                return Ok(());
+            }
+            for entry in &entries {
+                println!("{}\t{}", entry.sha256, entry.path);
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Writes one audit row for each persistence change.
+async fn audit_persist_changes(
+    data_dir: &std::path::Path,
+    machine_id: &str,
+    changes: &[persist::Change],
+) -> Result<()> {
+    let store = aerie_store::Store::open(&data_dir.join("aerie.db")).await?;
+    for change in changes {
+        let detail = serde_json::json!({
+            "path": change.path,
+            "expected": change.expected,
+            "found": change.found,
+            "reverted": change.reverted,
+            "problem": change.problem,
+        });
+        if let Err(error) = aerie_store::append_audit(
+            store.pool(),
+            None,
+            Some(machine_id),
+            "persist.reverted",
+            &detail,
+        )
+        .await
+        {
+            tracing::warn!(%error, "audit row for persist.reverted failed");
+        }
+    }
+    store.close().await;
+    Ok(())
+}
+
+/// The actions of `aerie-agent persist`.
+#[derive(Debug, Subcommand)]
+enum PersistAction {
+    /// Record the current contents of every protected file as the baseline.
+    Baseline,
+    /// Compare every protected file and restore what changed.
+    Check,
+    /// List the baseline without touching a file.
+    Status,
 }
 
 /// The actions of `aerie-agent hold`.

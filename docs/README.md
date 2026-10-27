@@ -42,6 +42,7 @@ This folder is the design source of record. A code change that alters behaviour 
 | [threat-model.md](security/threat-model.md) | Assets, adversaries, mitigations. |
 | [capabilities.md](security/capabilities.md) | Capability classes and risk classes R0 to R3. |
 | [approvals.md](security/approvals.md) | Signed, single-use, action-bound grants. |
+| [persistence-guard.md](security/persistence-guard.md) | The baseline and the revert of an unapproved persistence change, with the latency it does not hide. |
 | [supply-chain.md](security/supply-chain.md) | Install verification, signatures, SBOM, updates. |
 | [asset-protection.md](security/asset-protection.md) | Key hierarchy, envelope encryption, unlock methods, rotation, loss. |
 | [screenshot-and-media.md](security/screenshot-and-media.md) | Capture, sensitive-data handling, consent. |

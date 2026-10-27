@@ -138,9 +138,9 @@ The running record of what the build proved is plan
 ### Phase 4 status
 
 Status: partial. Last update 2026-10-27. Every row in the table below is `done`
-except the five with the state `pending`, which the plan's Phase 4 section lists and
-this build does not have. They are rows now instead of an assumption, and none of
-them has been deferred by a decision.
+except four with the state `pending` and one `partial`, which the plan's Phase 4
+section lists and this build has in the state named. They are rows now instead of
+an assumption, and none of them has been deferred by a decision.
 
 | Work package | State | Evidence |
 |---|---|---|
@@ -151,7 +151,7 @@ them has been deferred by a decision.
 | Software verification of an install | done | migration 0013, `crates/store/src/artefacts.rs`, `aerie-hub artefact verify`; an R3 installer job names a file with a verified hash and signature, the hash is rechecked at queue time and again in the agent before it executes |
 | Audit coverage of every sensitive action | done | Jobs, files, terminals, machines, capabilities, approvals, the fleet, backups, chat turns, planner steps, API requests and refusals, and provider calls are recorded, each with an identifier, a length, or a duration and never with a secret, a prompt, or a reply |
 | Capture: screenshots, audio, video, clipboard, input events | pending | not built. `crates/policy/src/capability.rs` names the permissions and there is no capture code, so no control is exercised and none can be claimed. It needs a capture path per display server (X11 and Wayland are different problems), a quarantine store, a viewer, and the delete-or-keep decision, which is why it is the largest of the five |
-| Persistence watcher and auto-revert | pending | not built. No file-watch dependency is in the workspace and no revert path exists beyond the artefact hash check. It needs a baseline per machine, a copy the agent can restore from, a watch (or a check after every job, which is weaker and should say so), and a new protocol message, so it is a protocol change and not a local one |
+| Persistence watcher and auto-revert | partial | the baseline, the private copies, the revert, and the audit row are built: `crates/agent/src/persist.rs`, `persist.paths` in the agent config, `aerie-agent persist baseline\|check\|status`, and a check after every job. It is `partial` and not `done` because there is no watch: the check is a poll, so a change between jobs is reverted at the next job or the next command. There is also no approved-change path, so every change is reverted. [persistence-guard.md](../security/persistence-guard.md) states both limits |
 | 1Password provider and the injector | pending | not built. The string `op://` appears nowhere in the workspace, and there is no one-way pipe injector. It needs an allowlisted egress path from the hub to the provider, a vault and item allowlist, and a file-descriptor handoff in the runner, so it is both a network decision and a runner change |
 | Security centre UI | pending | not built. No view or route under `ui/src` covers alerts, pause, kill switch, process or egress monitor, or integrity status. The pause and the kill switch exist as commands, and the hub has no read API for the UI to call, so this needs an admin HTTP surface with its own authentication before it needs a view |
 | Notification channels and rules | pending | not built. No notifier, quiet hours, digest, or channel transport exists. Every channel is egress to a third party, and the hub has none by design, so this starts with a decision about which endpoint may be reached and what the payload may contain |
@@ -351,7 +351,8 @@ Status: complete, with three items carried into Phase 2 by dependency. Last upda
 Nothing else is deferred. Every other row in Phases 0 to 5 is `done`, names a
 control it cannot have in this build (Landlock and seccomp need `unsafe` or a
 crate the workspace forbids), or is `pending` with the missing work named. Phase 4
-carries five such rows and they are the reason its status says partial.
+carries five such rows — four `pending` and one `partial` — and they are the
+reason its status says partial.
 
 ### Phase 1 gate
 

@@ -612,6 +612,42 @@ pub async fn run(
         tracing::warn!(%error, job_id = %job_id, "audit row for job.finished failed");
     }
 
+    // A job that changed a protected file is the case the baseline exists for.
+    // The check runs after the job, so the revert lands before the caller reads
+    // the result, and one audit row per file records what was put back.
+    #[cfg(unix)]
+    if let Some(data_dir) = config.data_dir.as_deref()
+        && !config.persist.paths.is_empty()
+    {
+        match crate::persist::check(data_dir) {
+            Ok(changes) => {
+                for change in changes {
+                    if let Err(error) = audit(
+                        store,
+                        machine_id,
+                        "persist.reverted",
+                        &json!({
+                            "path": change.path,
+                            "expected": change.expected,
+                            "found": change.found,
+                            "reverted": change.reverted,
+                            "problem": change.problem,
+                        }),
+                    )
+                    .await
+                    {
+                        tracing::warn!(%error, "audit row for persist.reverted failed");
+                    }
+                }
+            }
+            Err(error) => {
+                // A baseline that cannot be checked is not a reason to lose the
+                // job's result, and it is not silent either.
+                tracing::error!(%error, "the persistence check failed");
+            }
+        }
+    }
+
     Ok(RunOutcome {
         exit_code: status.code(),
         signal,
@@ -1860,6 +1896,117 @@ mod tests {
         let (_, finished) = &rows[1];
         assert_eq!(finished["status"], "exited");
         assert_eq!(finished["exit_code"], 0);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_job_that_changes_a_protected_file_has_it_put_back() {
+        let (store, dir, machine) = fixture().await;
+        let root = dir.path().to_string_lossy().into_owned();
+        let protected = dir.path().join("authorized_keys");
+        std::fs::write(&protected, "ssh-ed25519 AAAA owner\n").unwrap();
+        let path = protected.to_string_lossy().into_owned();
+        crate::persist::record(dir.path(), std::slice::from_ref(&path)).unwrap();
+        let config = AgentConfig {
+            allowed_roots: vec![root],
+            data_dir: Some(dir.path().to_path_buf()),
+            persist: crate::config::PersistConfig {
+                paths: vec![path.clone()],
+            },
+            ..AgentConfig::default()
+        };
+
+        // The file changes outside the job, which is the case the check exists
+        // for: something edited it and no approval covers the edit. The job
+        // itself is benign, and the check runs after it.
+        std::fs::write(&protected, "").unwrap();
+        run(
+            &config,
+            &bundle(),
+            &caps(),
+            &store,
+            &JobSpec {
+                machine_id: &machine,
+                cwd: None,
+                spill_root: dir.path(),
+                data_dir: dir.path(),
+                argv: &argv(&["ls"]),
+                timeout: Duration::from_secs(10),
+                egress: crate::egress::EgressMode::Off,
+                network_policy: aerie_policy::NetworkPolicy::None,
+                allowlist: None,
+                job_id: None,
+                grant: None,
+                sink: None,
+                cancel: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&protected).unwrap(),
+            "ssh-ed25519 AAAA owner\n",
+            "the protected file was not restored"
+        );
+        let rows: Vec<_> = audit_rows(&store)
+            .await
+            .into_iter()
+            .filter(|(action, _)| action == "persist.reverted")
+            .collect();
+        assert_eq!(rows.len(), 1, "the revert was not audited");
+        let (_, detail) = &rows[0];
+        assert_eq!(detail["path"], path.as_str());
+        assert_eq!(detail["reverted"], true);
+        assert_ne!(detail["found"], detail["expected"]);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_job_with_no_baseline_leaves_the_files_alone() {
+        let (store, dir, machine) = fixture().await;
+        let file = dir.path().join("note.txt");
+        std::fs::write(&file, "hello\n").unwrap();
+        let config = AgentConfig {
+            allowed_roots: vec![dir.path().to_string_lossy().into_owned()],
+            data_dir: Some(dir.path().to_path_buf()),
+            ..AgentConfig::default()
+        };
+        std::fs::write(&file, "").unwrap();
+        run(
+            &config,
+            &bundle(),
+            &caps(),
+            &store,
+            &JobSpec {
+                machine_id: &machine,
+                cwd: None,
+                spill_root: dir.path(),
+                data_dir: dir.path(),
+                argv: &argv(&["ls"]),
+                timeout: Duration::from_secs(10),
+                egress: crate::egress::EgressMode::Off,
+                network_policy: aerie_policy::NetworkPolicy::None,
+                allowlist: None,
+                job_id: None,
+                grant: None,
+                sink: None,
+                cancel: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "",
+            "a machine with no baseline touched the file"
+        );
+        let rows: Vec<_> = audit_rows(&store)
+            .await
+            .into_iter()
+            .filter(|(action, _)| action == "persist.reverted")
+            .collect();
+        assert!(rows.is_empty(), "a revert ran with no baseline");
         store.close().await;
     }
 

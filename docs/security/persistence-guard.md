@@ -1,0 +1,86 @@
+# The persistence guard
+
+Status: draft.
+
+A persistence file decides what runs later: `authorized_keys`, a shell profile, a
+cron entry, a service unit. An intruder who edits one keeps a foothold across a
+reboot. The agent keeps a private copy of each protected file and puts the copy
+back when the live file no longer matches.
+
+Parent: [docs/README.md](../README.md).
+Design source: [7.14 Approved persistence changes](../plan/implementation-plan.md#714-approved-persistence-changes).
+
+## What is built
+
+| Piece | Where |
+|---|---|
+| The configuration | `persist.paths` in `agent.json`, absolute paths, empty by default |
+| The baseline and the copies | `<data-dir>/persist-baseline.json` and `<data-dir>/persist-baseline/<sha256>`, both mode `0600` |
+| The check | `crates/agent/src/persist.rs`, `check` |
+| When it runs | after every job the agent finishes, and on demand |
+| The commands | `aerie-agent persist baseline`, `persist check`, `persist status` |
+| The audit row | `persist.reverted`, with the path, the expected hash, the found hash, whether the revert worked, and why not |
+
+## How a check decides
+
+1. Read the baseline. No baseline means nothing is protected and nothing is
+   touched.
+2. For each entry, hash the live file.
+3. A hash that matches is left alone, and the file is not rewritten, so the
+   mtime does not change.
+4. A hash that differs, or a file that is gone, is a change. The saved copy is
+   written back through the locked atomic write that the file tool uses, so a
+   reader never sees a half-restored file.
+5. Every change writes one audit row, including a change that could not be
+   restored — which is the row an operator most needs.
+
+A baseline that names a copy that cannot be read is an error, not a silent
+success. A baseline without its copy cannot restore anything, and pretending
+otherwise is how a guard becomes decoration.
+
+## What it does not do
+
+- **It does not watch.** There is no file-watch dependency in this workspace, so
+  the check is a poll: after each job and on demand. A change made between jobs is
+  reverted at the next job or the next `persist check`. The latency is one job or
+  one command, and this page states it rather than implying a watch.
+- **It does not approve anything.** There is no approved-change path yet, so
+  every change is reverted whether or not somebody meant it. An operator who
+  means to change a protected file runs `aerie-agent persist baseline` afterwards,
+  which is deliberate and auditable. The approved-change workflow in §7.14 is not
+  built.
+- **It cannot stop a change while a job runs.** The revert is after the fact. A
+  job that needs to write a persistence file is refused by the policy engine
+  first (`fs.persist.manage` is off by default and the path is R3), so this is a
+  second line and not the first.
+- **It does not survive a determined root.** A process that can write the file can
+  also write the baseline and its copies. The guard detects an edit by something
+  that is not the agent; it is not a defence against the agent's own user being
+  compromised, and the copy sits on the same disk as the file.
+- **It does not cover Windows.** The module is built on Unix only, because the
+  mode bits and the locking are Unix.
+
+## Enabling it
+
+```json
+{
+  "persist": {
+    "paths": ["/home/owner/.ssh/authorized_keys", "/home/owner/.bashrc"]
+  }
+}
+```
+
+```console
+$ aerie-agent --config /etc/aerie/agent.json persist baseline
+9f2c…  /home/owner/.ssh/authorized_keys
+41ab…  /home/owner/.bashrc
+```
+
+Then a change shows up as:
+
+```console
+$ aerie-agent --config /etc/aerie/agent.json persist check
+/home/owner/.bashrc  reverted  the file matches the baseline again
+```
+
+`persist check` exits non-zero when a change could not be restored.
