@@ -4067,6 +4067,7 @@ that only lives in a commit message is lost on the next clone.
 | 57 | The backup runbook said encryption and a signature were not implemented, and they were. | The section listed "encryption and a signature over the copy" as work for the release pipeline, while `backup` already wrote AES-256-GCM ciphertext and an Ed25519 signature and `restore` already checked both. A runbook that understates a control is worse than one that overstates it, because the operator stops asking. The section now lists what is actually missing: an off-host target, a scheduled job, and a repeatable drill. It also records the drill numbers and warns that they describe one small store. | 4.4, 7.49.37 |
 | 58 | The first generated-input parser test proved nothing. | The test fed the envelope parser random bytes and mutations of a document, asserted that it never panicked, and passed, and it did so without a single accepted input. A generator that only produces refusals tests the refusal path and nothing else, and the template it mutated did not even parse, so every mutation failed for one reason. The test now asserts that both outcomes happened and builds a third shape: a well-formed document with random field values. | 3.2, 7.49.38 |
 | 59 | Two documents said the doctor had no backup-drill check, and it had. | `docs/operations/backup-and-restore.md` said "until it exists, the doctor says what the last backup was and nothing about whether it restores", and `docs/operations/doctor.md` listed "nothing checks that the last backup succeeded". The doctor reads `backup::last_restore`, requires it within thirty days, and passes only with both. The same file had already understated the encryption (row 57), which makes this the second stale claim in one document about one control. Both now state what the check does and what it still cannot see. | 4.4, 7.49.39 |
+| 60 | A calendar import could store the same remote event twice. | `calendar_event` had no column for the identifier a server gives an event, so the import skipped on the summary and the times. A server keeps the UID stable across a rename and a move, and the summary does not, so a renamed event imported a second time and the owner saw it twice with no way to tell which row was real. Migration 0027 adds `uid` with a unique index over `(calendar, uid)` where it is not null, and the import skips on that. | 7.32, 7.49.40 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -7301,3 +7302,25 @@ records nothing for the live hub, so a hub that has never restored still warns,
 and that warning is correct.
 
 See row 59.
+
+#### 7.49.40 Two rows for one event
+
+A CalDAV import has to answer one question: is this event already here. The
+event had no column for the identifier the server gives it, so the import
+compared the summary and the times. That works until an event is renamed or
+moved, which is the most ordinary thing an owner does to a calendar entry. The
+import then finds no match, adds a second row, and the owner sees the same
+meeting twice with nothing to say which one is real.
+
+The fix is the column the design always implied. Migration 0027 adds `uid`, with
+a unique index over `(calendar, uid)` where the uid is not null, so two rows
+cannot claim one remote event and a hub-created event with no remote identifier
+is not constrained. `add_event_from` refuses a duplicate with the identifier in
+the message, and `has_uid` answers the question before an import writes anything,
+so a re-import reports what it skipped instead of failing on the index.
+
+The import also holds a set of the identifiers it has seen in one response,
+because a server may return the same event twice and the skip should not depend
+on the order of the rows.
+
+See row 60.

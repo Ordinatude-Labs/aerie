@@ -252,8 +252,9 @@ Status: started. Last update 2026-10-26.
 | A send is recorded only after the server accepts it | done | `mail::ready_to_send` gates and writes nothing, the submission runs, and `mail::mark_sent` writes the row afterwards; a failed submission calls `mail::refuse`, so a `sent` row means the server took the message and a failure leaves `refused` with the reason |
 | IMAP read | done | `crates/hub/src/imap.rs`; TLS or loopback only, a tagged request per command with a monotonic tag, `CAPABILITY`, `LOGIN`, `SELECT`, `FETCH` with `BODY.PEEK`, a body cap that refuses, the headers that matter, a body hash and character count, and an injection label from a fixed phrase list |
 | The body of a message is data | done | the read returns the body to the caller, prints it only with `--body`, and records nothing; a message that addresses an assistant carries a label, and the module says the label is a heuristic |
-| A calendar connector (CalDAV or a provider adapter) | pending | plan §7.32; a zone is a stored label in this slice and nothing converts it |
+| A calendar connector (CalDAV) | done | `crates/hub/src/caldav.rs`; a `calendar-query` REPORT over TLS or loopback, a parser that unfolds lines and refuses an unterminated component, a missing UID, an unparseable date, or a line over the cap, and `calendar sync` that imports through the store |
 | Reservations through the desktop container with user-completed checkout | pending | plan §7.32; it needs the desktop container, which is deferred with the desktop app |
+| A zone is a stored label, and nothing converts it | by design, with a consequence | CalDAV reads a `Z` time as UTC, a `TZID` time as wall clock with that label, and a floating time as `floating`, and applies no offset. A `VTIMEZONE` is ignored and daylight saving is not handled, so two events in different zones are compared as instants and shown with their own labels |
 
 ## Phase 12 status
 

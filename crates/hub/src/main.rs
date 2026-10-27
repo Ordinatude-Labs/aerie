@@ -12,6 +12,7 @@ mod admin;
 mod api;
 mod ask;
 mod broker;
+mod caldav;
 mod cli;
 mod imap;
 mod planner;

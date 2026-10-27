@@ -369,6 +369,30 @@ fn event_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Event> {
 ///
 /// Returns [`AerieError::Storage`] when the query fails, and
 /// [`AerieError::Integrity`] when a stored attendee list is not valid JSON.
+/// Returns true when the calendar already holds the remote event.
+///
+/// An import asks this before it adds anything, so a re-import of a mailbox or
+/// calendar reports what it skipped instead of failing on the unique index.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn has_uid(pool: &SqlitePool, calendar: &str, uid: &str) -> Result<bool> {
+    let found: Option<i64> =
+        sqlx::query_scalar("SELECT 1 FROM calendar_event WHERE calendar = ? AND uid = ?")
+            .bind(calendar.trim())
+            .bind(uid.trim())
+            .fetch_optional(pool)
+            .await?;
+    Ok(found.is_some())
+}
+
+/// Lists the events of one calendar, earliest first.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails, and
+/// [`AerieError::Integrity`] when a stored attendee list is not JSON.
 pub async fn events(pool: &SqlitePool, calendar: &str) -> Result<Vec<Event>> {
     let rows = sqlx::query(
         "SELECT id, calendar, title, starts_at, ends_at, zone, attendees_json, created_by, \
@@ -407,6 +431,49 @@ pub async fn add_event(
     series_id: Option<&str>,
     allow_overlap: bool,
 ) -> Result<Event> {
+    add_event_from(
+        pool,
+        calendar,
+        title,
+        starts_at,
+        ends_at,
+        zone,
+        attendees,
+        created_by,
+        external,
+        series_id,
+        allow_overlap,
+        None,
+    )
+    .await
+}
+
+/// Adds one event with the identifier that a remote server gave it.
+///
+/// An import passes the `uid` so a second import of the same remote event is
+/// refused rather than stored again. An event that this hub created passes
+/// `None`, because it has no remote identifier.
+///
+/// # Errors
+///
+/// Returns every error that [`add_event`] returns, and
+/// [`AerieError::Invalid`] when the calendar already holds an event with the
+/// same `uid`.
+#[allow(clippy::too_many_arguments)]
+pub async fn add_event_from(
+    pool: &SqlitePool,
+    calendar: &str,
+    title: &str,
+    starts_at: i64,
+    ends_at: i64,
+    zone: &str,
+    attendees: &[String],
+    created_by: &str,
+    external: bool,
+    series_id: Option<&str>,
+    allow_overlap: bool,
+    uid: Option<&str>,
+) -> Result<Event> {
     require(calendar, "calendar")?;
     require(title, "title")?;
     require(zone, "zone")?;
@@ -436,11 +503,12 @@ pub async fn add_event(
         tx.rollback().await?;
         return Err(busy.refusal(calendar, starts_at, ends_at, DEFAULT_BUFFER_SECS));
     }
-    sqlx::query(
+    let inserted = sqlx::query(
         "INSERT INTO calendar_event \
              (id, calendar, title, starts_at, ends_at, zone, attendees_json, created_by, \
-              external, series_id, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+              external, series_id, uid, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+         ON CONFLICT DO NOTHING",
     )
     .bind(&id)
     .bind(calendar)
@@ -452,10 +520,20 @@ pub async fn add_event(
     .bind(created_by)
     .bind(if external { 1 } else { 0 })
     .bind(series_id)
+    .bind(uid)
     .bind(now)
     .bind(now)
     .execute(&mut *tx)
     .await?;
+    // The unique index over (calendar, uid) refuses a second row for one remote
+    // event, and a conflict here means the event is already held.
+    if inserted.rows_affected() == 0 {
+        tx.rollback().await?;
+        return Err(AerieError::Invalid(format!(
+            "the calendar {calendar} already holds an event with the remote identifier {}",
+            uid.unwrap_or("")
+        )));
+    }
     tx.commit().await?;
     append_audit(
         pool,
@@ -1280,6 +1358,68 @@ mod tests {
                 .unwrap();
         assert!(released.is_some());
         assert_eq!(live_holds(pool, CALENDAR).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_remote_event_is_stored_once() {
+        let store = store().await;
+        let pool = store.pool();
+        add_event_from(
+            pool,
+            "work",
+            "Standup",
+            1_000,
+            1_600,
+            "UTC",
+            &[],
+            "caldav",
+            false,
+            None,
+            true,
+            Some("remote-uid-1"),
+        )
+        .await
+        .unwrap();
+        assert!(has_uid(pool, "work", "remote-uid-1").await.unwrap());
+        assert!(!has_uid(pool, "work", "remote-uid-2").await.unwrap());
+
+        let error = add_event_from(
+            pool,
+            "work",
+            "Standup renamed",
+            1_000,
+            1_600,
+            "UTC",
+            &[],
+            "caldav",
+            false,
+            None,
+            true,
+            Some("remote-uid-1"),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.message().contains("remote-uid-1"), "{error}");
+        assert_eq!(events(pool, "work").await.unwrap().len(), 1);
+
+        // Two calendars may hold the same remote identifier.
+        add_event_from(
+            pool,
+            "home",
+            "Standup",
+            1_000,
+            1_600,
+            "UTC",
+            &[],
+            "caldav",
+            false,
+            None,
+            true,
+            Some("remote-uid-1"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(events(pool, "home").await.unwrap().len(), 1);
     }
 
     #[tokio::test]

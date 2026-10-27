@@ -1003,6 +1003,30 @@ pub enum CalendarAction {
     },
     /// Release every hold whose time has passed.
     Expire,
+    /// Read one collection over CalDAV and import its events.
+    ///
+    /// The command sends one `REPORT`, parses every `VCALENDAR`, and stores
+    /// each event through `calendar::add_event` with `created_by` `caldav`.
+    /// It skips an event that the calendar already holds. A conflict does not
+    /// refuse the import, because a calendar from a server is a fact.
+    Sync {
+        /// The target as `host:port` or `https://host:port`. A remote host
+        /// uses TLS with the public roots. A plaintext target is accepted only
+        /// on loopback.
+        #[arg(long, value_name = "URL")]
+        target: String,
+        /// The collection path on the server, from the first slash.
+        #[arg(long, value_name = "PATH")]
+        path: String,
+        /// The user name for Basic authentication. The secret comes from the
+        /// `AERIE_CALDAV_SECRET` environment variable and is never an
+        /// argument.
+        #[arg(long, value_name = "NAME")]
+        user: Option<String>,
+        /// The calendar that receives the events.
+        #[arg(long, value_name = "NAME", default_value = "default")]
+        calendar: String,
+    },
 }
 
 /// Acceptance criteria actions.
@@ -5360,7 +5384,99 @@ async fn run_calendar(pool: &sqlx::SqlitePool, action: CalendarAction) -> Result
             eprintln!("released {released} calendar holds past their time");
             Ok(())
         }
+        CalendarAction::Sync {
+            target,
+            path,
+            user,
+            calendar,
+        } => {
+            let credentials = caldav_credentials(user.as_deref())?;
+            let events = crate::caldav::fetch(
+                &target,
+                &credentials,
+                &path,
+                crate::caldav::Limits::default(),
+            )
+            .await?;
+            let mut imported = 0_usize;
+            let mut skipped = 0_usize;
+            let mut held = std::collections::HashSet::new();
+            for event in &events {
+                // The remote identifier is what a server keeps stable across a
+                // rename or a move, so the skip is exact. A set of what this
+                // import has already seen covers a server that returns the same
+                // event twice in one response.
+                let seen = !held.insert(event.uid.clone())
+                    || calendar_store::has_uid(pool, &calendar, &event.uid).await?;
+                if seen {
+                    skipped += 1;
+                    continue;
+                }
+                let new = event.as_new_event(&calendar);
+                calendar_store::add_event_from(
+                    pool,
+                    new.calendar,
+                    new.title,
+                    new.starts_at,
+                    new.ends_at,
+                    new.zone,
+                    new.attendees,
+                    "caldav",
+                    new.external,
+                    new.series_id,
+                    new.allow_overlap,
+                    Some(&event.uid),
+                )
+                .await?;
+                imported += 1;
+            }
+            println!("imported\t{imported}\tskipped\t{skipped}");
+            tracing::info!(
+                imported,
+                skipped,
+                calendar = %calendar,
+                "calendar events imported"
+            );
+            Ok(())
+        }
     }
+}
+
+/// Builds the credentials for one CalDAV read from the environment.
+///
+/// The secret is read from `AERIE_CALDAV_SECRET`, so it never appears in an
+/// argument list or in the process list. The value is never logged. Without a
+/// user name the read continues unauthenticated, and the server decides. A
+/// secret without a user name is a refusal, because the pair is not usable.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Config`] when `--user` is given and the variable is
+/// absent or empty, and when the variable is set and `--user` is absent. The
+/// error names the variable and not a value.
+fn caldav_credentials(user: Option<&str>) -> Result<crate::caldav::Credentials> {
+    let secret = std::env::var("AERIE_CALDAV_SECRET").unwrap_or_default();
+    let Some(user) = user else {
+        if secret.is_empty() {
+            return Ok(crate::caldav::Credentials {
+                user: String::new(),
+                secret: aerie_core::SecretValue::new(String::new()),
+            });
+        }
+        return Err(AerieError::Config(
+            "AERIE_CALDAV_SECRET needs --user, because a secret alone is not a credential"
+                .to_owned(),
+        ));
+    };
+    if secret.is_empty() {
+        return Err(AerieError::Config(
+            "--user needs a secret in AERIE_CALDAV_SECRET".to_owned(),
+        ));
+    }
+    Ok(crate::caldav::Credentials {
+        user: user.to_owned(),
+        secret: aerie_core::SecretValue::new(secret),
+    })
 }
 
 /// Parses one `NAME=SHA256` attachment value per argument.
