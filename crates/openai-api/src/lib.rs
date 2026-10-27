@@ -300,6 +300,36 @@ pub struct ChatCompletion {
     pub model: String,
     /// The choices. The hub returns exactly one.
     pub choices: Vec<Choice>,
+    /// The token usage that the provider reported.
+    ///
+    /// The object is always present, because a client that reads it should not
+    /// have to decide what a missing one means. A provider that reports no usage
+    /// gives zero counts, and the hub says so rather than estimating.
+    pub usage: Usage,
+}
+
+/// The token usage of one reply.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Usage {
+    /// The tokens in the request.
+    pub prompt_tokens: u64,
+    /// The tokens in the reply.
+    pub completion_tokens: u64,
+    /// The sum of the two.
+    pub total_tokens: u64,
+}
+
+impl Usage {
+    /// Builds a usage from the two counts.
+    #[must_use]
+    pub fn new(prompt_tokens: u64, completion_tokens: u64) -> Self {
+        Self {
+            prompt_tokens,
+            completion_tokens,
+            total_tokens: prompt_tokens.saturating_add(completion_tokens),
+        }
+    }
 }
 
 impl ChatCompletion {
@@ -320,7 +350,15 @@ impl ChatCompletion {
                 },
                 finish_reason: "stop".to_owned(),
             }],
+            usage: Usage::default(),
         }
+    }
+
+    /// Returns this reply with a usage object.
+    #[must_use]
+    pub fn with_usage(mut self, usage: Usage) -> Self {
+        self.usage = usage;
+        self
     }
 
     /// Builds one reply that asks the client to call one or more functions.
@@ -347,6 +385,7 @@ impl ChatCompletion {
                 },
                 finish_reason: "tool_calls".to_owned(),
             }],
+            usage: Usage::default(),
         }
     }
 }

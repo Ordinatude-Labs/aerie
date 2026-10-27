@@ -59,14 +59,36 @@ pub struct Context<'a> {
 /// the instance is quarantined. Returns the client error when the provider
 /// call fails.
 pub async fn call(context: &Context<'_>, messages: &[Message]) -> Result<String> {
+    Ok(call_with_usage(context, messages).await?.0)
+}
+
+/// Calls the provider and returns the reply with its token usage.
+///
+/// The usage is the provider's, and a provider that reports none gives zeros.
+/// The audit row holds the counts as well as the duration, so a turn's cost can
+/// be added up without reading a reply.
+///
+/// # Errors
+///
+/// Returns the same errors as [`call`].
+pub async fn call_with_usage(
+    context: &Context<'_>,
+    messages: &[Message],
+) -> Result<(String, aerie_llm::TokenUsage)> {
     let started = Instant::now();
     let result = async {
         let _permit = context.broker.admit(&context.key, context.pace).await?;
-        aerie_llm::complete(&context.config, messages).await
+        aerie_llm::client::complete_with_usage(&context.config, messages).await
     }
     .await;
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    audit(&context.config.model, duration_ms, result.is_ok()).await;
+    audit(
+        &context.config.model,
+        duration_ms,
+        result.is_ok(),
+        result.as_ref().ok().map(|(_, usage)| *usage),
+    )
+    .await;
     result
 }
 
@@ -88,7 +110,7 @@ pub async fn embed(context: &Context<'_>, input: &[String]) -> Result<Vec<Vec<f3
     }
     .await;
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    audit(&context.config.model, duration_ms, result.is_ok()).await;
+    audit(&context.config.model, duration_ms, result.is_ok(), None).await;
     result
 }
 
@@ -96,14 +118,17 @@ pub async fn embed(context: &Context<'_>, input: &[String]) -> Result<Vec<Vec<f3
 ///
 /// A call with no installed pool writes no row. A failed row write is a
 /// warning, so a provider reply is not lost because the audit log is busy.
-async fn audit(model: &str, duration_ms: u64, ok: bool) {
+async fn audit(model: &str, duration_ms: u64, ok: bool, usage: Option<aerie_llm::TokenUsage>) {
     let Some(pool) = AUDIT_POOL.get() else {
         return;
     };
+    let usage = usage.unwrap_or_default();
     let detail = json!({
         "model": model,
         "duration_ms": duration_ms,
         "ok": ok,
+        "input_tokens": usage.input_tokens,
+        "output_tokens": usage.output_tokens,
     });
     if let Err(error) = aerie_store::append_audit(pool, None, None, "provider.call", &detail).await
     {

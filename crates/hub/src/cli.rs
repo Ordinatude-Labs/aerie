@@ -2185,8 +2185,13 @@ async fn run_ask(store: &Store, conversation: Option<String>, prompt: Vec<String
     )
     .await?;
     eprintln!("{conversation_id}");
-    let reply = crate::ask::ask(&context, Some(conversation_id), prompt).await?;
+    let (reply, usage) = crate::ask::ask(&context, Some(conversation_id), prompt).await?;
     println!("{reply}");
+    tracing::info!(
+        input_tokens = usage.input_tokens,
+        output_tokens = usage.output_tokens,
+        "the turn used these tokens"
+    );
     Ok(())
 }
 

@@ -287,9 +287,8 @@ Status: started. Last update 2026-10-26.
 
 Status: partial. Last update 2026-10-27. The rows below are the part that is built.
 The plan's Phase 5 section also lists project binding, key scopes, the
-`X-Aerie-Machines` header, usage accounting, proxy mode, and the API approval flow,
-and this build has none of them; they are `pending` rows now so the gap is visible
-instead of assumed.
+`X-Aerie-Machines` header, proxy mode, and the API approval flow, and this build has
+none of them; they are `pending` rows now so the gap is visible instead of assumed.
 
 | Work package | State | Evidence |
 |---|---|---|
@@ -306,7 +305,7 @@ instead of assumed.
 | Per-key model and machine scopes | pending | not built. `api_keys` holds the user, the label, the hint, the hash, and the dates, and `api_keys::verify` returns the user identifier only, so a scope has nowhere to live and nothing to enforce it |
 | `X-Aerie-Machines` scope header | pending | not built. The string appears nowhere in the workspace |
 | Per-key rate limit | done | a token bucket per key row in `crates/hub/src/api.rs`, `--requests-per-minute` (default 60, `0` turns it off), answered as `429` in the OpenAI error shape with one refusal row and no provider call. The bucket fills at limit/60 a second, the state is in-process so a restart refills it, and `api_keys::verify` now returns the key identifier that the bucket is kept for (the audit row can name the key as well). 3 tests |
-| Usage accounting | pending | not built. A chat completion response holds no `usage` object, the embedding usage is reported as zero tokens, and the audit row holds the input byte count and the status instead of a token count |
+| Usage accounting | done | `aerie_llm::client::complete_with_usage` reads the provider's `usage` object, `provider.call_with_usage` puts the counts in the `provider.call` audit row, a `chat.turn` row carries them, the assistant message stores its output count, and a chat completion response holds an `usage` object with prompt, completion, and total tokens. A provider that reports none gives zeros, and the code says why it does not estimate. Embedding usage stays zero. 3 tests, one of which goes through the real client |
 | Pass-through proxy mode | pending | not built. The API has one mode: the hub's own planner path. A pass-through needs a decision about which provider sees a request that an API key sent |
 | API approval flow for an R2 or R3 request | pending | not built. A tool call that the gate refuses answers one sentence of content, and an approval is a command line act; nothing in the API waits for the owner |
 | Client documentation for Cline, Continue, Open WebUI, and the OpenAI SDK | done | [connecting-a-client.md](../operations/connecting-a-client.md): the three setup commands, the base URL, the key, the model, the routes, the mutual-TLS rule off loopback, and the three gaps a client will meet — no `usage`, no `X-Project`, no `X-Aerie-Machines`. It gives the settings the named clients ask for and says why it claims nothing else about them |

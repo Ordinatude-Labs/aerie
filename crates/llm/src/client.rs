@@ -169,12 +169,28 @@ pub fn prepare_embeddings(config: &Config, input: &[String]) -> Result<PreparedR
 /// connection or the TLS handshake fails, the provider answers with a non-2xx
 /// status, or the response holds no reply. The message never holds the key.
 pub async fn complete(config: &Config, messages: &[Message]) -> Result<String> {
+    Ok(complete_with_usage(config, messages).await?.0)
+}
+
+/// Sends one chat request and returns the reply with its token usage.
+///
+/// A provider that reports no `usage` object gives zero counts, which is what
+/// the response says and not an estimate: the hub does not count tokens itself,
+/// because a count that disagrees with the provider's is worse than a zero.
+///
+/// # Errors
+///
+/// Returns the same errors as [`complete`].
+pub async fn complete_with_usage(
+    config: &Config,
+    messages: &[Message],
+) -> Result<(String, crate::TokenUsage)> {
     let prepared = prepare(config, messages)?;
     let endpoint = Endpoint::parse(&config.base_url)?;
     let path = endpoint.request_path();
     let exchange = exchange(&endpoint, &prepared, config.api_key.expose(), &path);
     let raw = timed(exchange).await?;
-    decode_response(&raw, config.api_key.expose())
+    decode_response_with_usage(&raw, config.api_key.expose())
 }
 
 /// Sends one embedding request and returns one vector per input.
@@ -416,9 +432,31 @@ fn split_response(raw: &[u8]) -> Result<(&[u8], &[u8])> {
 }
 
 /// Reads the status and the body of a response and returns the reply text.
-fn decode_response(raw: &[u8], key: &str) -> Result<String> {
+/// Returns the reply and the usage from one response.
+fn decode_response_with_usage(raw: &[u8], key: &str) -> Result<(String, crate::TokenUsage)> {
     let body = decode_body(raw, key)?;
-    reply_content(&body)
+    let reply = reply_content(&body)?;
+    let value: serde_json::Value = serde_json::from_slice(&body)
+        .map_err(|e| AerieError::Config(format!("the provider response is not JSON: {e}")))?;
+    let usage = usage_of(&value);
+    Ok((reply, usage))
+}
+
+/// Reads the usage object, and returns zeros when the provider sends none.
+pub fn usage_of(value: &serde_json::Value) -> crate::TokenUsage {
+    let Some(usage) = value.get("usage") else {
+        return crate::TokenUsage::default();
+    };
+    crate::TokenUsage {
+        input_tokens: usage
+            .get("prompt_tokens")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+        output_tokens: usage
+            .get("completion_tokens")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+    }
 }
 
 /// Reads the status and the body of a response and returns the embeddings.
@@ -697,7 +735,7 @@ mod tests {
     fn a_non_2xx_status_carries_the_provider_message() {
         let raw = b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\n\r\n\
                     {\"error\":{\"message\":\"invalid api key\"}}";
-        let error = decode_response(raw, "sk-test-secret").unwrap_err();
+        let error = decode_response_with_usage(raw, "sk-test-secret").unwrap_err();
         let text = error.to_string();
         assert!(text.contains("401"));
         assert!(text.contains("invalid api key"));
@@ -708,7 +746,7 @@ mod tests {
     fn a_provider_that_echoes_the_key_does_not_leak_it() {
         let raw = b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\n\r\n\
                     {\"error\":{\"message\":\"bad key sk-test-secret\"}}";
-        let error = decode_response(raw, "sk-test-secret").unwrap_err();
+        let error = decode_response_with_usage(raw, "sk-test-secret").unwrap_err();
         let text = error.to_string();
         assert!(!text.contains("sk-test-secret"));
         assert!(text.contains("Secret(<redacted>)"));
@@ -718,14 +756,20 @@ mod tests {
     fn a_reply_is_read_from_the_first_choice() {
         let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 45\r\n\r\n\
                     {\"choices\":[{\"message\":{\"content\":\"hello\"}}]}";
-        assert_eq!(decode_response(raw, "sk-test-secret").unwrap(), "hello");
+        assert_eq!(
+            decode_response_with_usage(raw, "sk-test-secret").unwrap().0,
+            "hello"
+        );
     }
 
     #[test]
     fn a_chunked_reply_is_decoded() {
         let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
                     5\r\n{\"cho\r\n25\r\nices\":[{\"message\":{\"content\":\"hi\"}}]}\r\n0\r\n\r\n";
-        assert_eq!(decode_response(raw, "sk-test-secret").unwrap(), "hi");
+        assert_eq!(
+            decode_response_with_usage(raw, "sk-test-secret").unwrap().0,
+            "hi"
+        );
     }
 
     #[tokio::test]

@@ -158,8 +158,13 @@ pub trait Api: Send + Sync {
     /// Returns the caller for a token, or `None` when the token is not valid.
     fn caller_for_token(&self, token: &str) -> impl Future<Output = Result<Option<Caller>>> + Send;
 
-    /// Asks one question for an authenticated user and returns the reply.
-    fn ask(&self, user_id: &str, prompt: &str) -> impl Future<Output = Result<String>> + Send;
+    /// Asks one question for an authenticated user and returns the reply with
+    /// the token usage that the provider reported.
+    fn ask(
+        &self,
+        user_id: &str,
+        prompt: &str,
+    ) -> impl Future<Output = Result<(String, aerie_llm::TokenUsage)>> + Send;
 
     /// Returns one embedding vector per input.
     fn embed(&self, input: &[String]) -> impl Future<Output = Result<Vec<Vec<f32>>>> + Send;
@@ -220,7 +225,7 @@ impl Api for Hub {
         self.limiter.allow(key_id)
     }
 
-    async fn ask(&self, user_id: &str, prompt: &str) -> Result<String> {
+    async fn ask(&self, user_id: &str, prompt: &str) -> Result<(String, aerie_llm::TokenUsage)> {
         // The provider context owns its configuration, and a secret key is not
         // `Clone`, so each turn builds one from the configured values.
         let config = Config {
@@ -762,16 +767,19 @@ async fn turn<A: Api>(state: &A, user_id: &str, body: &[u8]) -> Response {
     }
 
     match state.ask(user_id, &prompt).await {
-        Ok(reply) => {
+        Ok((reply, usage)) => {
             if request.requests_tools()
                 && let Some(response) = tool_reply(state.model(), &reply)
             {
                 return response;
             }
             if request.stream {
+                // A streamed reply carries no usage object: the OpenAI shape puts
+                // usage in a final chunk only when the client asks for it, and
+                // this hub does not read `stream_options`.
                 stream_response(state.model(), reply)
             } else {
-                json_response(200, &completion(state.model(), reply))
+                json_response(200, &completion(state.model(), reply, usage))
             }
         }
         Err(error) => {
@@ -1004,9 +1012,14 @@ fn reply_identity() -> (String, i64) {
 }
 
 /// Builds one completion with a unique identifier.
-fn completion(model: &str, reply: String) -> ChatCompletion {
+fn completion(model: &str, reply: String, usage: aerie_llm::TokenUsage) -> ChatCompletion {
     let (id, created) = reply_identity();
-    ChatCompletion::new(id, model, created, reply)
+    ChatCompletion::new(id, model, created, reply).with_usage(crate::api::usage(usage))
+}
+
+/// Converts the client's usage into the OpenAI shape.
+fn usage(usage: aerie_llm::TokenUsage) -> aerie_openai_api::Usage {
+    aerie_openai_api::Usage::new(usage.input_tokens, usage.output_tokens)
 }
 
 /// Builds the reply for one planner proposal, or `None` when the model reply
@@ -1026,7 +1039,11 @@ fn tool_reply(model: &str, reply: &str) -> Option<Response> {
         let reason = error.message().trim_end_matches('.');
         return Some(json_response(
             200,
-            &completion(model, format!("The hub refuses this tool call: {reason}.")),
+            &completion(
+                model,
+                format!("The hub refuses this tool call: {reason}."),
+                aerie_llm::TokenUsage::default(),
+            ),
         ));
     }
     let (id, created) = reply_identity();
@@ -1246,6 +1263,8 @@ mod tests {
         /// The requests that this fake accepts per key before it refuses, or
         /// `None` for no limit.
         limit: Option<std::sync::atomic::AtomicUsize>,
+        /// The usage that this fake reports for a reply.
+        usage: aerie_llm::TokenUsage,
     }
 
     /// A provider endpoint on loopback that [`crate::provider::call`] can reach.
@@ -1262,6 +1281,7 @@ mod tests {
                 pool: None,
                 endpoint: None,
                 limit: None,
+                usage: aerie_llm::TokenUsage::default(),
             }
         }
     }
@@ -1297,13 +1317,17 @@ mod tests {
             previous < 2
         }
 
-        async fn ask(&self, user_id: &str, prompt: &str) -> Result<String> {
+        async fn ask(
+            &self,
+            user_id: &str,
+            prompt: &str,
+        ) -> Result<(String, aerie_llm::TokenUsage)> {
             self.prompts
                 .lock()
                 .unwrap()
                 .push((user_id.to_owned(), prompt.to_owned()));
             let Some(endpoint) = &self.endpoint else {
-                return Ok(self.reply.clone());
+                return Ok((self.reply.clone(), self.usage));
             };
             let context = crate::provider::Context {
                 broker: &endpoint.broker,
@@ -1318,7 +1342,7 @@ mod tests {
             let messages = [aerie_llm::Message::User {
                 content: prompt.to_owned(),
             }];
-            crate::provider::call(&context, &messages).await
+            crate::provider::call_with_usage(&context, &messages).await
         }
 
         fn model(&self) -> &str {
@@ -1474,6 +1498,42 @@ mod tests {
     }
 
     /// Starts a loopback provider that answers one call with `reply`.
+    /// Starts a provider on loopback that answers with a usage object.
+    async fn start_provider_with_usage(reply: &str, prompt: u64, completion: u64) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let body = json!({
+            "choices": [{"message": {"role": "assistant", "content": reply}}],
+            "usage": {"prompt_tokens": prompt, "completion_tokens": completion},
+        })
+        .to_string();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let count = stream.read(&mut chunk).await.unwrap();
+                if count == 0 {
+                    break;
+                }
+                buffer.extend_from_slice(&chunk[..count]);
+                if let Some(end) = head_end(&buffer) {
+                    let length = content_length(&buffer[..end]).unwrap_or(0);
+                    if buffer.len() >= end + length {
+                        break;
+                    }
+                }
+            }
+            let length = body.len();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.shutdown().await.unwrap();
+        });
+        format!("http://{address}/v1")
+    }
+
     async fn start_provider(reply: &str) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1576,6 +1636,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_usage_reaches_the_client_through_the_real_provider_path() {
+        // The other usage test uses a fake that answers directly. This one goes
+        // through the client, so it proves that the provider's `usage` object is
+        // read rather than that a value was stored.
+        let base_url = start_provider_with_usage("the reply", 13, 5).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let state = Arc::new(Fake {
+            prompts: Mutex::new(Vec::new()),
+            reply: "the reply".to_owned(),
+            pool: None,
+            endpoint: Some(FakeEndpoint {
+                broker: crate::broker::Broker::new(),
+                base_url,
+            }),
+            limit: None,
+            usage: aerie_llm::TokenUsage::default(),
+        });
+        let options = Arc::new(canonical_options(Options::default()).await.unwrap());
+        tokio::spawn(serve_listener(listener, Arc::clone(&state), None, options));
+
+        let (status, body) = send(
+            address,
+            &head("POST", CHAT_PATH, Some("test-token"), BODY.len()),
+            BODY,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["usage"]["prompt_tokens"], 13);
+        assert_eq!(body["usage"]["completion_tokens"], 5);
+        assert_eq!(body["usage"]["total_tokens"], 18);
+    }
+
+    #[tokio::test]
+    async fn a_reply_carries_the_usage_that_the_provider_reported() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut fake = Fake::with_reply("the reply");
+        fake.usage = aerie_llm::TokenUsage {
+            input_tokens: 11,
+            output_tokens: 7,
+        };
+        let state = Arc::new(fake);
+        let options = Arc::new(canonical_options(Options::default()).await.unwrap());
+        tokio::spawn(serve_listener(listener, Arc::clone(&state), None, options));
+
+        let (status, body) = send(
+            address,
+            &head("POST", CHAT_PATH, Some("test-token"), BODY.len()),
+            BODY,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["usage"]["prompt_tokens"], 11);
+        assert_eq!(body["usage"]["completion_tokens"], 7);
+        assert_eq!(body["usage"]["total_tokens"], 18);
+    }
+
+    #[tokio::test]
+    async fn a_provider_that_reports_no_usage_gives_zeros() {
+        let (address, _) = start().await;
+        let (status, body) = send(
+            address,
+            &head("POST", CHAT_PATH, Some("test-token"), BODY.len()),
+            BODY,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["usage"]["prompt_tokens"], 0);
+        assert_eq!(body["usage"]["total_tokens"], 0);
+    }
+
+    #[tokio::test]
     async fn a_request_without_a_key_is_refused() {
         let (address, _) = start().await;
         let (status, body) = send(address, &head("POST", CHAT_PATH, None, BODY.len()), BODY).await;
@@ -1650,6 +1783,7 @@ mod tests {
             pool: Some(store.pool().clone()),
             endpoint: None,
             limit: None,
+            usage: aerie_llm::TokenUsage::default(),
         });
         tokio::spawn(serve_listener(
             listener,
@@ -1896,6 +2030,7 @@ mod tests {
                 base_url,
             }),
             limit: None,
+            usage: aerie_llm::TokenUsage::default(),
         });
         tokio::spawn(serve_listener(
             listener,
@@ -1942,6 +2077,7 @@ mod tests {
             pool: Some(store.pool().clone()),
             endpoint: None,
             limit: None,
+            usage: aerie_llm::TokenUsage::default(),
         });
         tokio::spawn(serve_listener(
             listener,
@@ -1982,6 +2118,7 @@ mod tests {
             pool: Some(store.pool().clone()),
             endpoint: None,
             limit: None,
+            usage: aerie_llm::TokenUsage::default(),
         });
         tokio::spawn(serve_listener(
             listener,

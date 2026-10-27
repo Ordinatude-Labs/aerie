@@ -71,7 +71,7 @@ pub async fn ask(
     context: &Context<'_>,
     conversation: Option<String>,
     prompt: String,
-) -> Result<String> {
+) -> Result<(String, aerie_llm::TokenUsage)> {
     let conversation_id = resolve(
         context.pool,
         context.owner_user_id,
@@ -98,8 +98,15 @@ pub async fn ask(
 
     // The question stays stored when the provider fails, so the caller can
     // retry the same turn.
-    let reply = crate::provider::call(context.provider, &messages).await?;
-    conversations::append(context.pool, &conversation_id, "assistant", &reply, 0).await?;
+    let (reply, usage) = crate::provider::call_with_usage(context.provider, &messages).await?;
+    conversations::append(
+        context.pool,
+        &conversation_id,
+        "assistant",
+        &reply,
+        i64::try_from(usage.output_tokens).unwrap_or(i64::MAX),
+    )
+    .await?;
     append_audit(
         context.pool,
         Some(context.owner_user_id),
@@ -109,11 +116,13 @@ pub async fn ask(
             "conversation_id": conversation_id,
             "prompt_len": prompt.chars().count(),
             "reply_len": reply.chars().count(),
+            "input_tokens": usage.input_tokens,
+            "output_tokens": usage.output_tokens,
             "system_hash": crate::prompt::bundle_hash()?,
         }),
     )
     .await?;
-    Ok(reply)
+    Ok((reply, usage))
 }
 
 /// Collects the facts for the system prompt.
