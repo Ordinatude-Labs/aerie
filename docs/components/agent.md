@@ -192,6 +192,16 @@ The refusal names the setting and the fix, and it happens before anything runs,
 so a misconfigured hardened agent never starts. The doctor reports the mode and
 the four checks, so an operator can see which line broke the start.
 
+## The persistence guard
+
+`persist.paths` lists the files that decide what runs later. The agent records a
+private copy of each and puts the copy back when the live file differs or is
+gone, after every job and on demand with `aerie-agent persist check`. Every change
+writes a `persist.reverted` audit row. The check is a poll and not a watch, and
+there is no approved-change path yet, so every change is reverted; the page
+[docs/security/persistence-guard.md](../security/persistence-guard.md) states both
+limits.
+
 ## The local kill switch
 
 `aerie-agent panic` writes one file in the data directory, mode `0600`. While the

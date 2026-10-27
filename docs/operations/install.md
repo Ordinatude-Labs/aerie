@@ -208,7 +208,8 @@ hand, choose the mode deliberately:
   "hub_url": "wss://hub.example.ts.net",
   "data_dir": "/var/lib/aerie",
   "egress": "netns",
-  "allowed_roots": ["/srv/project"]
+  "allowed_roots": ["/srv/project"],
+  "persist": { "paths": ["/home/owner/.ssh/authorized_keys"] }
 }
 ```
 
@@ -216,6 +217,13 @@ hand, choose the mode deliberately:
 `/root`, `/home`, and root. The refusal names the setting, so the agent does not
 start on a config that contradicts the choice. See
 [docs/components/agent.md](../components/agent.md).
+
+`persist.paths` is optional and empty by default. A path listed there is one the
+agent keeps a private copy of and puts back when it changes, after every job and
+on demand. Run `aerie-agent persist baseline` after the first start, or the list
+protects nothing. See
+[docs/security/persistence-guard.md](../security/persistence-guard.md) for the
+latency it does not hide.
 
 ## What is not automated
 
