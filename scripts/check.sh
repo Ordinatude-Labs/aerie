@@ -91,6 +91,14 @@ else
   echo "pnpm is not installed; skipping the UI checks"
 fi
 
+echo "== fuzz targets =="
+# The fuzz crate is outside the workspace, so nothing above compiles it. It has
+# gone stale once already: a field added to the classifier context left the
+# target uncompilable and no check noticed. A fuzz target that does not compile
+# is a fuzz target nobody can run.
+cargo check --manifest-path fuzz/Cargo.toml --quiet 2>&1 | tail -5
+echo "the fuzz targets compile"
+
 echo "== drill =="
 # The backup drill backs up a populated store, restores it, and proves the copy
 # opens, shows its signed criteria, and verifies its own audit chain. It runs

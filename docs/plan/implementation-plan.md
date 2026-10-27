@@ -4068,6 +4068,7 @@ that only lives in a commit message is lost on the next clone.
 | 58 | The first generated-input parser test proved nothing. | The test fed the envelope parser random bytes and mutations of a document, asserted that it never panicked, and passed, and it did so without a single accepted input. A generator that only produces refusals tests the refusal path and nothing else, and the template it mutated did not even parse, so every mutation failed for one reason. The test now asserts that both outcomes happened and builds a third shape: a well-formed document with random field values. | 3.2, 7.49.38 |
 | 59 | Two documents said the doctor had no backup-drill check, and it had. | `docs/operations/backup-and-restore.md` said "until it exists, the doctor says what the last backup was and nothing about whether it restores", and `docs/operations/doctor.md` listed "nothing checks that the last backup succeeded". The doctor reads `backup::last_restore`, requires it within thirty days, and passes only with both. The same file had already understated the encryption (row 57), which makes this the second stale claim in one document about one control. Both now state what the check does and what it still cannot see. | 4.4, 7.49.39 |
 | 60 | A calendar import could store the same remote event twice. | `calendar_event` had no column for the identifier a server gives an event, so the import skipped on the summary and the times. A server keeps the UID stable across a rename and a move, and the summary does not, so a renamed event imported a second time and the owner saw it twice with no way to tell which row was real. Migration 0027 adds `uid` with a unique index over `(calendar, uid)` where it is not null, and the import skips on that. | 7.32, 7.49.40 |
+| 61 | The classifier fuzz target had not compiled since a context field was added. | `ClassifyContext` gained `protected_paths`, and `fuzz/fuzz_targets/classifier.rs` still built the struct without it. The fuzz crate sits outside the workspace, so `cargo clippy --workspace` never touched it and no gate step noticed. A fuzz target that does not compile is a target nobody can run, and the repository has been claiming two fuzz targets since Phase 0. `cargo check` on the crate works on the stable toolchain, so the gate now runs it, and the target gained a case that a protected path is never below R3. | 3.2, 7.49.41 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -7324,3 +7325,24 @@ because a server may return the same event twice and the skip should not depend
 on the order of the rows.
 
 See row 60.
+
+#### 7.49.41 A fuzz target nobody could run
+
+The repository has claimed two fuzz targets since Phase 0. `fuzz/` is excluded
+from the workspace, because `cargo fuzz` needs a nightly toolchain, and that
+exclusion is exactly why nobody noticed that `fuzz_targets/classifier.rs` had
+stopped compiling. `ClassifyContext` gained a `protected_paths` field, the
+target still built the struct without it, and every gate run since has passed
+over a crate that no step opens.
+
+The first fix is the field. The second is the check that would have caught it:
+`cargo check --manifest-path fuzz/Cargo.toml` runs on the stable toolchain,
+takes a fraction of a second, and now runs in the gate. Coverage-guided fuzzing
+still needs nightly and still has not happened here, and the phase table keeps
+saying so.
+
+The target also gained a case that a protected path is never classified below
+R3, which is a property the credential rule depends on and the target had no
+input for.
+
+See row 61.
