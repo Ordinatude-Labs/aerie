@@ -26,6 +26,16 @@ use aerie_core::{AerieError, Result};
 /// [`AerieError::PolicyDenied`] when the directory is outside every root or the
 /// root list is empty.
 pub fn check_cwd(cwd: &str, roots: &[String]) -> Result<()> {
+    // A relative directory resolves against the daemon's own working directory,
+    // so the same job would run somewhere different on every machine and could
+    // land outside the roots through no fault of the caller. Refuse it and say
+    // what to send instead.
+    if !Path::new(cwd).is_absolute() {
+        return Err(AerieError::PolicyDenied(format!(
+            "the job working directory {cwd} is relative; send an absolute path inside an \
+             allowed root, because a relative one resolves against the agent's own directory"
+        )));
+    }
     let resolved = std::fs::canonicalize(cwd).map_err(|error| {
         AerieError::Invalid(format!(
             "the job working directory {cwd} does not exist: {error}"
@@ -149,6 +159,21 @@ mod tests {
         let roots = roots(&root);
         check_cwd(&text(&inside), &roots).unwrap();
         check_path(&text(&inside), &roots).unwrap();
+    }
+
+    #[test]
+    fn a_relative_working_directory_is_refused_by_name() {
+        // A relative directory would resolve against the daemon's own working
+        // directory, so the same job would run somewhere else on another machine.
+        let root = TempDir::new().unwrap();
+        let roots = roots(&root);
+        let error = check_cwd(".", &roots).unwrap_err();
+        assert!(
+            error.message().contains("relative"),
+            "the refusal must name the reason: {}",
+            error.message()
+        );
+        assert!(matches!(error, AerieError::PolicyDenied(_)));
     }
 
     #[test]

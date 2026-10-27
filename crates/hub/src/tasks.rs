@@ -31,6 +31,13 @@ struct Payload {
     /// The argument vector of the job.
     #[serde(default)]
     argv: Vec<String>,
+    /// The working directory on the machine.
+    ///
+    /// An absent value sends `.`, and the agent refuses a relative directory
+    /// because it would resolve against the daemon's own working directory and
+    /// mean a different place on every machine. Name an absolute path.
+    #[serde(default)]
+    cwd: Option<String>,
 }
 
 /// Hands one pending task to one machine, and returns the job identifier.
@@ -79,7 +86,8 @@ pub async fn dispatch(context: &Arc<HubContext>, task_id: &str) -> Result<String
         return Err(error);
     }
     aerie_store::tasks::claim(pool, task_id, &machine).await?;
-    let job_id = queue_job(pool, task_id, &machine, &payload.argv).await?;
+    let cwd = payload.cwd.as_deref().unwrap_or(".");
+    let job_id = queue_job(pool, task_id, &machine, &payload.argv, cwd).await?;
     aerie_store::tasks::start(pool, task_id).await?;
     set_result(
         pool,
@@ -252,6 +260,7 @@ async fn queue_job(
     task_id: &str,
     machine: &str,
     argv: &[String],
+    cwd: &str,
 ) -> Result<String> {
     if let Some(error) = unavailable(pool, task_id, machine).await? {
         return Err(error);
@@ -292,7 +301,7 @@ async fn queue_job(
         machine_id: machine,
         conversation_id: None,
         argv,
-        cwd: ".",
+        cwd,
         env_json: "{}",
         risk_class: risk.as_str(),
         network_policy: "none",
@@ -445,6 +454,27 @@ mod tests {
         assert_eq!(stored.machine.as_deref(), Some(MACHINE));
         assert!(stored.result.unwrap().contains(&job_id));
         assert_eq!(aerie_store::test_support::job_count(store.pool()).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_task_payload_names_the_directory_the_job_runs_in() {
+        // Without this the job carried `.`, which the agent resolved against its
+        // own working directory and then refused as outside the roots.
+        let (context, store) = context().await;
+        active_machine(&store).await;
+        let id = task(
+            &store,
+            json!({ "argv": ["uname", "-a"], "cwd": "/srv/project" }),
+        )
+        .await;
+        let job_id = dispatch(&context, &id).await.unwrap();
+        let cwd: String = sqlx::query_scalar("SELECT cwd FROM jobs WHERE id = ?")
+            .bind(&job_id)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(cwd, "/srv/project");
+        store.close().await;
     }
 
     #[tokio::test]

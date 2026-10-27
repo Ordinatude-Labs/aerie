@@ -4110,6 +4110,8 @@ that only lives in a commit message is lost on the next clone.
 | 75 | A sentence written in row 74 named an in-memory ledger as the single-use mechanism. | Row 74's replacement text said the single-use test was `GrantLedger::verify_once`, which is the in-memory set used by the Ed25519 type and is not on the live path. The live path is `record_grant` in `crates/agent/src/pty.rs`, an append-only `0600` file, which is what makes a replay fail after a restart. The document now names the file, says which ledger is not live, and points at the tests that cover it. Caught before the commit. | 7.49.52 |
 | 76 | The Phase 5 table left out eight packages that Phase 5 of the plan lists. | The table showed nine built items and the phase said `started` with nothing to explain it, while the plan also lists project binding with `X-Project`, per-key model and machine scopes, the `X-Aerie-Machines` header, a per-key rate limit, usage accounting, pass-through proxy mode, the API approval flow, and client documentation. Eight `pending` rows now name each one, with the check that established it — no project column, no scope columns, `verify` returning only the user id, no `usage` object in the response, one API mode, no waiting path, and no page naming a client. | 7.49.53 |
 | 77 | A job took its machine identifier from the config, so an enrolled agent had none and no approval could verify. | The terminal path used the identity that enrolment wrote to disk; the job path used `config.machine_id`, which a real `agent.json` does not contain, so the identifier was the empty string. The agent then signed nothing that matched and refused every approved job with "the approval is not signed by this hub" — a message about a key, for a value that was missing. `aerie-agent run` refused outright with "run needs a machine identifier in the config" for the same reason. The job now carries the session's identifier, `verify_grant` refuses an empty one and names it, and the local run falls back to the identity on disk. Found by the new end-to-end smoke run, not by a test. | 7.49.54 |
+| 78 | `task add` could not record a command, so no task created on the command line could ever be dispatched. | The command wrote the payload `{}`, and `dispatch` refuses a task that names no argv, so the two commands that the phase table shows as done could not be used one after the other. `task add` now takes `--machine`, `--cwd`, and the command, writes the `{machine, argv, cwd}` payload that `dispatch` reads, and says on standard error when no command is given. | 7.49.55 |
+| 79 | A dispatched task ran in `.`, which the agent resolved against its own directory and refused. | `queue_job` hardcoded `cwd: "."`, and `guard::check_cwd` canonicalized it, so the job's directory was wherever the daemon happened to run — here the repository root, outside the allowed roots, so every task was refused with "outside the allowed roots". The working directory now travels in the task payload, and the guard refuses a relative path and says why: a relative one means a different place on every machine. | 7.49.55 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -7721,3 +7723,27 @@ supplied the missing value by hand. That is the argument for the script in one
 sentence.
 
 See row 77.
+
+#### 7.49.55 Two commands that were each tested and never used together
+
+The phase table lists `task add`, `list`, `show`, `cancel` as done, and `task
+dispatch` as done. Both statements were true, and the pair did not work: `task add`
+wrote the payload `{}` and `dispatch` refuses a task that names no command. No test
+covered the pair, because the tests build tasks through
+`aerie_store::tasks::create` with a payload of their own — the same shape as row
+77, one layer up. The command learned to carry the command.
+
+Fixing that exposed the second half, which only a real agent could show. `queue_job`
+sent `cwd: "."` for every task, and the guard canonicalized it, so the directory
+was the daemon's own: `/home/rmarrs/code/aerie` in this run, outside the allowed
+roots, and every dispatched task was refused. On another machine it would have
+been a different directory, which is the worse failure — the same task running in
+a place nobody named, or in a place inside a root by accident.
+
+The directory travels in the payload now, `task add --cwd` sets it, and the guard
+refuses a relative path outright. That last rule is the one worth keeping: a
+relative working directory is not a smaller absolute one, it is a different job on
+every host.
+
+The smoke run dispatches a task and collects `done`, so the pair is exercised in
+the gate from now on.

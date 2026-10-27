@@ -248,6 +248,55 @@ if "$hub" --data-dir "$dir" run --machine "$machine" --cwd "$dir" \
   exit 1
 fi
 
+# The file path and the task path go through the admin channel and the session,
+# and the two maps that answer them are keyed by a request identifier, which is
+# where rows 68 and 69 lived. Both are exercised here so a change to those maps
+# fails the gate and not a client.
+step "write a file on $machine and read it back"
+printf 'smoke payload\n' >"$dir/upload.txt"
+"$hub" --data-dir "$dir" file put --machine "$machine" --path "$dir/remote.txt" \
+  --in "$dir/upload.txt" >"$dir/put.out" 2>"$dir/put.err"
+"$hub" --data-dir "$dir" file get --machine "$machine" --path "$dir/remote.txt" \
+  --out "$dir/download.txt" >"$dir/get.out" 2>"$dir/get.err"
+if ! cmp -s "$dir/upload.txt" "$dir/download.txt"; then
+  echo "$prog: the file did not come back unchanged" >&2
+  sed -n '1,20p' "$dir/put.err" "$dir/get.err" >&2
+  exit 1
+fi
+
+step "add a task, dispatch it, and collect it"
+task=$("$hub" --data-dir "$dir" task add "smoke task" --machine "$machine" --cwd "$dir" -- \
+  date +%s 2>"$dir/task.err" | tr -d '\r')
+if [ -z "$task" ]; then
+  echo "$prog: task add printed no identifier" >&2
+  sed -n '1,20p' "$dir/task.err" >&2
+  exit 1
+fi
+"$hub" --data-dir "$dir" task dispatch "$task" >"$dir/dispatch.out" 2>"$dir/dispatch.err" \
+  || {
+    echo "$prog: task dispatch failed" >&2
+    sed -n '1,20p' "$dir/dispatch.err" >&2
+    exit 1
+  }
+# Dispatch returns when the job is queued, so collect is polled until the task
+# ends rather than read once.
+collected=""
+for _ in $(seq 1 200); do
+  collected=$("$hub" --data-dir "$dir" task collect "$task" 2>"$dir/collect.err" || true)
+  case "$collected" in
+    *done*|*failed*|*cancelled*) break ;;
+    *) sleep 0.1 ;;
+  esac
+done
+case "$collected" in
+  *done*) step "the task ended: $(printf '%s' "$collected" | head -1)" ;;
+  *)
+    echo "$prog: the task did not end as done: $collected" >&2
+    sed -n '1,20p' "$dir/collect.err" >&2
+    exit 1
+    ;;
+esac
+
 step "verify the audit chain"
 "$hub" --data-dir "$dir" audit verify >/dev/null 2>&1
 

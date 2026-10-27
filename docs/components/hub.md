@@ -118,9 +118,12 @@ not slip through. The list of installer programs lives in one place,
 
 ## Tasks
 
-`aerie-hub task add <title> [--parent <id>]` records a task in a graph, `task
-list` and `task show` read it, and `task cancel` cancels a task and every
-descendant that has not reached a terminal state, in one statement.
+`aerie-hub task add <title> [--parent <id>] [--machine <id>] [--cwd <path>] -- <command…>`
+records a task in a graph, `task list` and `task show` read it, and `task cancel`
+cancels a task and every descendant that has not reached a terminal state, in one
+statement. The command and the working directory go into the payload that
+`task dispatch` reads; without a command the dispatch is refused, and the working
+directory must be absolute because the agent refuses a relative one.
 
 A task is claimed once. The claim is a single update whose affected rows are the
 answer, so two machines cannot both win, and a machine that is not active is

@@ -705,12 +705,27 @@ pub enum ArtefactAction {
 #[derive(Debug, Subcommand)]
 pub enum TaskAction {
     /// Add one task and print its identifier.
+    ///
+    /// A task without a command cannot be dispatched, so give the command that
+    /// the task runs. The payload is the same `{machine, argv}` object that
+    /// `task dispatch` reads.
     Add {
         /// The task title.
         title: String,
         /// The parent task identifier.
         #[arg(long)]
         parent: Option<String>,
+        /// The machine that runs this task. Without it, dispatch takes the
+        /// first active machine.
+        #[arg(long)]
+        machine: Option<String>,
+        /// The working directory on the machine. It must be absolute, because a
+        /// relative one resolves against the agent's own directory.
+        #[arg(long)]
+        cwd: Option<String>,
+        /// The command and its arguments. No shell is involved.
+        #[arg(trailing_var_arg = true)]
+        argv: Vec<String>,
     },
     /// List tasks, oldest first.
     List {
@@ -2488,12 +2503,29 @@ async fn list_approvals(pool: &sqlx::SqlitePool, machine: Option<String>) -> Res
 
 async fn run_task(data_dir: &Path, pool: &sqlx::SqlitePool, action: TaskAction) -> Result<()> {
     match action {
-        TaskAction::Add { title, parent } => {
+        TaskAction::Add {
+            title,
+            parent,
+            machine,
+            cwd,
+            argv,
+        } => {
             let owner = current_owner(pool).await?;
             let requested_by = owner.user_id.to_string();
-            let id =
-                aerie_store::tasks::create(pool, &title, parent.as_deref(), &requested_by, "{}")
-                    .await?;
+            if argv.is_empty() {
+                eprintln!(
+                    "note: this task names no command, so `task dispatch` will refuse it until one is set"
+                );
+            }
+            let payload = json!({ "machine": machine, "argv": argv, "cwd": cwd }).to_string();
+            let id = aerie_store::tasks::create(
+                pool,
+                &title,
+                parent.as_deref(),
+                &requested_by,
+                &payload,
+            )
+            .await?;
             append_audit(
                 pool,
                 Some(&requested_by),
