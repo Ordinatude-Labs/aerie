@@ -351,7 +351,7 @@ Status: complete, with three items carried into Phase 2 by dependency. Last upda
 Nothing else is deferred. Every other row in Phases 0 to 5 is `done`, names a
 control it cannot have in this build (Landlock and seccomp need `unsafe` or a
 crate the workspace forbids), or is `pending` with the missing work named. Phase 4
-carries seven such rows and they are the reason its status says partial.
+carries five such rows and they are the reason its status says partial.
 
 ### Phase 1 gate
 
