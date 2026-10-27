@@ -22,6 +22,7 @@ pub mod auth;
 pub mod backup;
 pub mod bootstrap;
 pub mod bundles;
+pub mod calendar;
 pub mod capabilities;
 pub mod conversations;
 pub mod criteria;
@@ -35,6 +36,7 @@ pub mod kdf;
 pub mod keys;
 #[cfg(feature = "keystore")]
 pub mod keystore;
+pub mod mail;
 pub mod master_key;
 pub mod passkey;
 pub mod pki;

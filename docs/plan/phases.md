@@ -236,6 +236,22 @@ Status: started. Last update 2026-10-26.
 | The hub chooses the transport from the manifest | done | `plugin handshake` treats an `http` entry point as an HTTP server with the declared network hosts as its allowlist, and anything else as a child process with the declared file roots |
 | Desktop app (Tauri 2) | deferred to a later version | see the deferred table: this host cannot build, launch, or test one, and the app wraps a UI that the hub already serves |
 
+## Phase 8 status
+
+Status: started. Last update 2026-10-26.
+
+| Work package | State | Evidence |
+|---|---|---|
+| Draft-first outbound mail with a review card | done | migration 0025, `crates/store/src/mail.rs`; a draft stores the body hash and the character count and never the body, the review card carries the recipients, the subject, the hash, the attachments, and the warnings, and a send needs a single-use confirmation of that exact hash |
+| The email gates | done | a recipient cap of 25, an external-domain warning, a duplicate send inside 24 hours refused without an explicit override that is recorded, and an audit row with the account, the recipients, the subject, the hash, and the remote id and never the body |
+| Mail is recorded and not transmitted | by design | no SMTP, no IMAP, and no provider adapter, so `mail send` prints `not_transmitted` and the receipt is the local record |
+| Calendar conflict checks, slots, and short holds | done | migration 0026, `crates/store/src/calendar.rs`; a conflict check runs before a proposal or a hold and covers events and live holds with the buffer on both sides, up to three slots come back each with its reason, and a hold lasts 15 minutes and expires |
+| A slot is never double-booked | done | an overlap with an event or a live hold is refused with the clash named, and `--allow-overlap` is the only way past it and is recorded |
+| A short hold is the one deadline in the store | by design | `expire` releases the holds past their time and nothing else in the database has a deadline |
+| An email connector (IMAP, SMTP, or a provider adapter) | pending | plan §7.32; this slice gates and records a send and does not transmit |
+| A calendar connector (CalDAV or a provider adapter) | pending | plan §7.32; a zone is a stored label in this slice and nothing converts it |
+| Reservations through the desktop container with user-completed checkout | pending | plan §7.32; it needs the desktop container, which is deferred with the desktop app |
+
 ## Phase 5 status
 
 Status: started. Last update 2026-10-26.

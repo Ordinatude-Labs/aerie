@@ -4049,6 +4049,7 @@ that only lives in a commit message is lost on the next clone.
 | 48 | Entering a case held the machine and left its running work running. | The lane's entry held the machine, which stops new dispatch, and did nothing about the jobs already running, so the case was frozen on paper and the bot kept working. The freeze path existed and had no reachable caller: a cancel is the only thing that reaches the agent, and no code asked for an unclassified cancel. Entry now asks the machine's running jobs to stop with the `unclassified` reason, so the agent revokes egress, stops the group, verifies the stop, and records the report before the kill. A test proves the job row carries that reason, and a second proves that a case without a machine stops nothing. | 7.40, 7.49.31 |
 | 49 | The task reconciler reverted a finished task to itself. | A terminal state has no successors, so a pass that asked only "can a transition reach this state from the audited one" found `done` unreachable and rewrote `done` to `done`, which counted as a revert and wrote an audit row on every pass. The check now treats the audited state as explained, and tests cover `done`, `failed`, and `cancelled`. | 7.39, 7.49.32 |
 | 50 | A plugin row held everything about a plugin except what is needed to start it. | The registry stored the manifest hash, the permissions, and the signature, and not the entry point, the capability list, or the sandbox flags, so the hub could describe an installed plugin and had no way to run it. Storing the document is also what makes a later start checkable: `plugins::manifest` re-parses it and re-verifies the hash on every read, so a hand edit of the row stops the plugin instead of launching something that was never signed. | 7.20, 7.49.33 |
+| 51 | A commit that named one feature did not build on its own. | The mail and calendar slices landed in one working tree, and both write handlers into `crates/hub/src/cli.rs`. The commit that held the mail module staged that file in full, so it carried the calendar commands without the calendar module and could not compile. A history where one commit does not build is a history where a bisect finds a lie. The two slices are one commit, because a file that two features share cannot be split by file and should not be split by hunk to make a story read better. | 4.1, 7.49.34 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -7148,3 +7149,21 @@ A migration that guessed an entry point would be a migration that invented a
 command.
 
 See row 50.
+
+#### 7.49.34 A commit that did not build
+
+Two features landed in one working tree: draft-first mail and calendar
+conflicts. They are separate modules with separate migrations, and they both add
+a command group to `crates/hub/src/cli.rs`. The first commit staged the mail
+module and the whole of that file, which meant it also carried the calendar
+handlers and not the calendar module. That commit does not compile.
+
+The mistake is small and the reason it matters is not. A commit that does not
+build breaks `git bisect`, which is how a defect in a working tree gets found
+later. This project has already had one commit rewritten for the same reason, and
+the lesson did not stick, so the rule is written here: when two features share a
+file, they are one commit, because the alternative is a commit that is either
+unbuildable or one that stages part of a file to make a narrative tidier than the
+tree.
+
+See row 51.

@@ -265,6 +265,24 @@ pub enum Command {
         #[command(subcommand)]
         action: PluginAction,
     },
+    /// Outbound mail draft, confirmation, and send-record commands.
+    ///
+    /// This group records and gates a message. It does not transmit the
+    /// message, because the hub makes no network call and no SMTP connection.
+    Mail {
+        /// The mail action.
+        #[command(subcommand)]
+        action: MailAction,
+    },
+    /// Calendar event, proposal, and hold commands.
+    ///
+    /// A conflict is a refusal and not a warning. An event line and a slot line
+    /// hold the zone label, because a read never infers a zone.
+    Calendar {
+        /// The calendar action.
+        #[command(subcommand)]
+        action: CalendarAction,
+    },
     /// Machine commands.
     Machine {
         /// The machine action.
@@ -755,6 +773,178 @@ pub enum PluginAction {
         #[arg(long)]
         id: String,
     },
+}
+
+/// Outbound mail actions.
+#[derive(Debug, Subcommand)]
+pub enum MailAction {
+    /// Create a draft and print its identifier and review.
+    ///
+    /// The body comes from a file, so the body never appears in an argument
+    /// list or in the process list.
+    Draft {
+        /// The account that would send the message.
+        #[arg(long)]
+        account: String,
+        /// A recipient address. Repeat for each recipient.
+        #[arg(long = "to", value_name = "ADDR", required = true)]
+        to: Vec<String>,
+        /// The subject line.
+        #[arg(long)]
+        subject: String,
+        /// The file that holds the body.
+        #[arg(long = "body-file", value_name = "FILE")]
+        body_file: PathBuf,
+        /// An attachment as `NAME=SHA256`. Repeat for each attachment.
+        #[arg(long = "attach", value_name = "NAME=SHA256")]
+        attach: Vec<String>,
+    },
+    /// Show the review fields of one message.
+    Show {
+        /// The message identifier.
+        #[arg(long)]
+        id: String,
+    },
+    /// Confirm one draft. The confirmation covers this exact draft.
+    Confirm {
+        /// The message identifier.
+        #[arg(long)]
+        id: String,
+    },
+    /// Record one send of a confirmed message and print its receipt.
+    Send {
+        /// The message identifier.
+        #[arg(long)]
+        id: String,
+        /// The identifier that the remote side gave the message.
+        #[arg(long = "remote-id", value_name = "ID")]
+        remote_id: String,
+        /// Send again when the same recipients, subject, and body hash were sent
+        /// in the last 24 hours.
+        #[arg(long)]
+        duplicate_override: bool,
+    },
+    /// List messages, oldest first.
+    List {
+        /// Show only this state.
+        #[arg(long)]
+        state: Option<MailState>,
+    },
+}
+
+/// An outbound message state, for the command line.
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum MailState {
+    /// The message is a draft and nothing was sent.
+    Draft,
+    /// A confirmation covers the exact draft.
+    Confirmed,
+    /// The message was sent and its receipt exists.
+    Sent,
+    /// A policy gate refused the message.
+    Refused,
+}
+
+impl MailState {
+    /// Returns the store state that this value names.
+    fn to_store(self) -> aerie_store::mail::State {
+        match self {
+            Self::Draft => aerie_store::mail::State::Draft,
+            Self::Confirmed => aerie_store::mail::State::Confirmed,
+            Self::Sent => aerie_store::mail::State::Sent,
+            Self::Refused => aerie_store::mail::State::Refused,
+        }
+    }
+}
+
+/// Calendar actions.
+#[derive(Debug, Subcommand)]
+pub enum CalendarAction {
+    /// Store one event and print its identifier.
+    Add {
+        /// The calendar that owns the event.
+        #[arg(long)]
+        calendar: String,
+        /// The short title.
+        #[arg(long)]
+        title: String,
+        /// The start, in Unix seconds.
+        #[arg(long)]
+        start: i64,
+        /// The end, in Unix seconds.
+        #[arg(long)]
+        end: i64,
+        /// The zone label that the event is shown in.
+        #[arg(long)]
+        zone: String,
+        /// An attendee address. Repeat for each attendee.
+        #[arg(long = "attendee", value_name = "ADDR")]
+        attendee: Vec<String>,
+        /// Store the event also when it clashes with an event or a live hold.
+        #[arg(long)]
+        allow_overlap: bool,
+    },
+    /// List the events of one calendar, earliest first.
+    List {
+        /// The calendar to read.
+        #[arg(long)]
+        calendar: String,
+    },
+    /// Refuse or accept a slot in one calendar.
+    Check {
+        /// The calendar to read.
+        #[arg(long)]
+        calendar: String,
+        /// The start, in Unix seconds.
+        #[arg(long)]
+        start: i64,
+        /// The end, in Unix seconds.
+        #[arg(long)]
+        end: i64,
+    },
+    /// Propose up to three free slots in the working hours.
+    Propose {
+        /// The calendar to read.
+        #[arg(long)]
+        calendar: String,
+        /// Midnight of the day to search, in Unix seconds. The working window
+        /// is measured from this instant, so it has to be midnight in the zone
+        /// that `--zone` names.
+        #[arg(long)]
+        day_start: i64,
+        /// The end of the day, in Unix seconds.
+        #[arg(long)]
+        day_end: i64,
+        /// The slot length, in minutes.
+        #[arg(long)]
+        duration_minutes: i64,
+        /// The zone label that the slots are shown in.
+        #[arg(long)]
+        zone: String,
+        /// The seconds that must stay free between two events.
+        #[arg(long)]
+        buffer_seconds: Option<i64>,
+    },
+    /// Take a short hold on one slot of a proposal.
+    Hold {
+        /// The proposal identifier.
+        #[arg(long)]
+        proposal: String,
+        /// The slot index in the proposal, from zero.
+        #[arg(long)]
+        slot: usize,
+        /// Why the hold exists.
+        #[arg(long)]
+        reason: String,
+    },
+    /// List the holds that still block a slot in one calendar.
+    Holds {
+        /// The calendar to read.
+        #[arg(long)]
+        calendar: String,
+    },
+    /// Release every hold whose time has passed.
+    Expire,
 }
 
 /// Acceptance criteria actions.
@@ -1348,6 +1538,8 @@ impl Cli {
             Command::Machine { action } => run_machine(store.pool(), action).await,
             Command::Model { action } => run_model(store.pool(), action).await,
             Command::Plugin { action } => run_plugin(store.pool(), action).await,
+            Command::Mail { action } => run_mail(store.pool(), action).await,
+            Command::Calendar { action } => run_calendar(store.pool(), action).await,
             Command::Pki { action } => run_pki(store.pool(), action).await,
             Command::Fleet { action } => run_fleet(&data_dir, store.pool(), action).await,
             Command::File { action } => run_file(&data_dir, action).await,
@@ -4712,6 +4904,281 @@ async fn register_bundles(pool: &sqlx::SqlitePool) -> Result<(String, String)> {
     Ok((policy_hash, prompt_hash))
 }
 
+/// Runs one outbound mail command.
+///
+/// The data goes to standard output and the messages go to standard error. A
+/// draft prints its identifier and then the review. The review holds no body
+/// text, because the store holds only the body hash.
+///
+/// This function records and gates a send. It does not transmit the message,
+/// and it makes no network call.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Config`] when the body file cannot be read,
+/// [`AerieError::NotFound`] when there is no owner or the message does not
+/// exist, [`AerieError::Invalid`] for a refused draft, confirmation, or send,
+/// and [`AerieError::Storage`] when the store fails.
+async fn run_mail(pool: &sqlx::SqlitePool, action: MailAction) -> Result<()> {
+    match action {
+        MailAction::Draft {
+            account,
+            to,
+            subject,
+            body_file,
+            attach,
+        } => {
+            let body = std::fs::read_to_string(&body_file).map_err(|error| {
+                AerieError::Config(format!("read {}: {error}", body_file.display()))
+            })?;
+            let attachments = parse_attachments(&attach)?;
+            let (draft, review) =
+                aerie_store::mail::draft(pool, &account, &to, &subject, &body, &attachments)
+                    .await?;
+            println!("{}", draft.id);
+            print_review(&review);
+            tracing::info!(message_id = %draft.id, "mail draft recorded");
+            Ok(())
+        }
+        MailAction::Show { id } => {
+            let review = aerie_store::mail::review(pool, &id).await?;
+            print_review(&review);
+            Ok(())
+        }
+        MailAction::Confirm { id } => {
+            let owner = current_owner(pool).await?;
+            let confirmation =
+                aerie_store::mail::confirm(pool, &id, &owner.user_id.to_string()).await?;
+            println!("{confirmation}");
+            tracing::info!(message_id = %id, confirmation = %confirmation, "mail draft confirmed");
+            Ok(())
+        }
+        MailAction::Send {
+            id,
+            remote_id,
+            duplicate_override,
+        } => {
+            let receipt =
+                aerie_store::mail::send(pool, &id, &remote_id, duplicate_override).await?;
+            println!("{}\t{}", receipt.message_id, receipt.message_id_remote);
+            eprintln!(
+                "not_transmitted: the send of outbound message {} is recorded, and no message \
+                 left this host",
+                receipt.message_id
+            );
+            tracing::info!(
+                message_id = %receipt.message_id,
+                remote_id = %receipt.message_id_remote,
+                "mail send recorded"
+            );
+            Ok(())
+        }
+        MailAction::List { state } => {
+            let messages =
+                aerie_store::mail::messages(pool, state.map(MailState::to_store)).await?;
+            for message in messages {
+                println!(
+                    "{}\t{}\t{}\t{}\t{}",
+                    message.id,
+                    message.state.as_str(),
+                    message.account,
+                    message.recipients.len(),
+                    message.body_sha256
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Runs one calendar command.
+///
+/// Data goes to standard output and a message goes to standard error. A
+/// conflict is a refusal, so the command returns an error and the process
+/// exits with code 1.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when the owner or a proposal does not
+/// exist, [`AerieError::Invalid`] for a refusal or an argument out of range,
+/// and [`AerieError::Storage`] when the store fails.
+async fn run_calendar(pool: &sqlx::SqlitePool, action: CalendarAction) -> Result<()> {
+    use aerie_store::calendar as calendar_store;
+
+    match action {
+        CalendarAction::Add {
+            calendar,
+            title,
+            start,
+            end,
+            zone,
+            attendee,
+            allow_overlap,
+        } => {
+            let owner = current_owner(pool).await?;
+            let event = calendar_store::add_event(
+                pool,
+                &calendar,
+                &title,
+                start,
+                end,
+                &zone,
+                &attendee,
+                &owner.user_id.to_string(),
+                false,
+                None,
+                allow_overlap,
+            )
+            .await?;
+            println!(
+                "{}\t{}\t{}\t{}\t{}",
+                event.id, event.calendar, event.starts_at, event.ends_at, event.zone
+            );
+            tracing::info!(event_id = %event.id, calendar = %event.calendar, "calendar event added");
+            Ok(())
+        }
+        CalendarAction::List { calendar } => {
+            for event in calendar_store::events(pool, &calendar).await? {
+                println!(
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    event.id,
+                    event.starts_at,
+                    event.ends_at,
+                    event.zone,
+                    event.title,
+                    event.attendees.join(","),
+                    if event.external {
+                        "external"
+                    } else {
+                        "internal"
+                    }
+                );
+            }
+            Ok(())
+        }
+        CalendarAction::Check {
+            calendar,
+            start,
+            end,
+        } => {
+            calendar_store::check(
+                pool,
+                &calendar,
+                start,
+                end,
+                calendar_store::DEFAULT_BUFFER_SECS,
+            )
+            .await?;
+            println!(
+                "free\t{calendar}\t{start}\t{end}\t{}",
+                calendar_store::DEFAULT_BUFFER_SECS
+            );
+            Ok(())
+        }
+        CalendarAction::Propose {
+            calendar,
+            day_start,
+            day_end,
+            duration_minutes,
+            zone,
+            buffer_seconds,
+        } => {
+            let duration_secs = duration_minutes.checked_mul(60).ok_or_else(|| {
+                AerieError::Invalid(format!("duration {duration_minutes} minutes is too large"))
+            })?;
+            let buffer_secs = buffer_seconds.unwrap_or(calendar_store::DEFAULT_BUFFER_SECS);
+            let proposal = calendar_store::propose(
+                pool,
+                &calendar,
+                day_start,
+                day_end,
+                duration_secs,
+                buffer_secs,
+                calendar_store::DEFAULT_WINDOW,
+                &zone,
+            )
+            .await?;
+            println!("proposal\t{}", proposal.id);
+            for slot in &proposal.slots {
+                println!(
+                    "{}\t{}\t{}\t{}",
+                    slot.starts_at, slot.ends_at, slot.zone, slot.reason
+                );
+            }
+            tracing::info!(
+                proposal_id = %proposal.id,
+                slots = proposal.slots.len(),
+                "calendar slots proposed"
+            );
+            Ok(())
+        }
+        CalendarAction::Hold {
+            proposal,
+            slot,
+            reason,
+        } => {
+            let hold = calendar_store::hold(pool, &proposal, slot, &reason).await?;
+            println!(
+                "{}\t{}\t{}\t{}\t{}",
+                hold.id, hold.starts_at, hold.ends_at, hold.zone, hold.expires_at
+            );
+            tracing::info!(hold_id = %hold.id, proposal_id = %proposal, "calendar hold taken");
+            Ok(())
+        }
+        CalendarAction::Holds { calendar } => {
+            for hold in calendar_store::live_holds(pool, &calendar).await? {
+                println!(
+                    "{}\t{}\t{}\t{}\t{}\t{}",
+                    hold.id, hold.starts_at, hold.ends_at, hold.zone, hold.expires_at, hold.reason
+                );
+            }
+            Ok(())
+        }
+        CalendarAction::Expire => {
+            let released = calendar_store::expire(pool).await?;
+            println!("{released}");
+            eprintln!("released {released} calendar holds past their time");
+            Ok(())
+        }
+    }
+}
+
+/// Parses one `NAME=SHA256` attachment value per argument.
+///
+/// The store checks the name and the digest. This function checks only the
+/// shape of the argument.
+fn parse_attachments(values: &[String]) -> Result<Vec<aerie_store::mail::Attachment>> {
+    values
+        .iter()
+        .map(|value| {
+            let (name, sha256) = value.split_once('=').ok_or_else(|| {
+                AerieError::Invalid(format!("attachment {value} needs the form NAME=SHA256"))
+            })?;
+            Ok(aerie_store::mail::Attachment {
+                name: name.to_owned(),
+                sha256: sha256.to_owned(),
+            })
+        })
+        .collect()
+}
+
+/// Prints the review fields and each warning on its own line.
+fn print_review(review: &aerie_store::mail::Review) {
+    println!("account\t{}", review.account);
+    println!("subject\t{}", review.subject);
+    println!("body_sha256\t{}", review.body_sha256);
+    println!("body_chars\t{}", review.body_chars);
+    for recipient in &review.recipients {
+        println!("recipient\t{recipient}");
+    }
+    for attachment in &review.attachments {
+        println!("attachment\t{}\t{}", attachment.name, attachment.sha256);
+    }
+    for warning in &review.warnings {
+        println!("warning\t{warning}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5425,5 +5892,266 @@ mod tests {
         drop(guard);
 
         assert_eq!(*current.borrow(), cooked);
+    }
+
+    #[test]
+    fn the_mail_commands_parse() {
+        let cli = Cli::try_parse_from([
+            "aerie-hub",
+            "mail",
+            "draft",
+            "--account",
+            "example-account",
+            "--to",
+            "alice@example.invalid",
+            "--to",
+            "bob@example.invalid",
+            "--subject",
+            "Example subject",
+            "--body-file",
+            "/data/body.txt",
+            "--attach",
+            "example.txt=abababababababababababababababababababababababababababababababab",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Mail {
+                action:
+                    MailAction::Draft {
+                        account,
+                        to,
+                        subject,
+                        body_file,
+                        attach,
+                    },
+            } => {
+                assert_eq!(account, "example-account");
+                assert_eq!(to.len(), 2);
+                assert_eq!(subject, "Example subject");
+                assert_eq!(body_file, PathBuf::from("/data/body.txt"));
+                assert_eq!(attach.len(), 1);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let send = Cli::try_parse_from([
+            "aerie-hub",
+            "mail",
+            "send",
+            "--id",
+            "message-1",
+            "--remote-id",
+            "remote-1",
+            "--duplicate-override",
+        ])
+        .unwrap();
+        match send.command {
+            Command::Mail {
+                action:
+                    MailAction::Send {
+                        id,
+                        remote_id,
+                        duplicate_override,
+                    },
+            } => {
+                assert_eq!(id, "message-1");
+                assert_eq!(remote_id, "remote-1");
+                assert!(duplicate_override);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let list = Cli::try_parse_from(["aerie-hub", "mail", "list", "--state", "sent"]).unwrap();
+        match list.command {
+            Command::Mail {
+                action: MailAction::List { state: Some(state) },
+            } => assert!(matches!(state, MailState::Sent)),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        assert!(Cli::try_parse_from(["aerie-hub", "mail", "list", "--state", "other"]).is_err());
+        assert!(Cli::try_parse_from(["aerie-hub", "mail", "draft", "--account", "a"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_mail_send_round_trips_through_the_cli() {
+        let store = Store::open_memory().await.unwrap();
+        bootstrap_owner(store.pool(), "owner", "a long password 1", "Default")
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let body_file = dir.path().join("body.txt");
+        std::fs::write(&body_file, "The example body holds no instructions.").unwrap();
+
+        run_mail(
+            store.pool(),
+            MailAction::Draft {
+                account: "example-account".to_owned(),
+                to: vec!["alice@example.invalid".to_owned()],
+                subject: "Example subject".to_owned(),
+                body_file,
+                attach: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let messages = aerie_store::mail::messages(store.pool(), None)
+            .await
+            .unwrap();
+        assert_eq!(messages.len(), 1);
+        let id = messages[0].id.clone();
+        run_mail(store.pool(), MailAction::Show { id: id.clone() })
+            .await
+            .unwrap();
+        run_mail(store.pool(), MailAction::Confirm { id: id.clone() })
+            .await
+            .unwrap();
+        run_mail(
+            store.pool(),
+            MailAction::Send {
+                id: id.clone(),
+                remote_id: "remote-1".to_owned(),
+                duplicate_override: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        let stored = aerie_store::mail::get(store.pool(), &id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.state, aerie_store::mail::State::Sent);
+    }
+
+    #[tokio::test]
+    async fn a_calendar_event_is_added_and_a_conflict_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("aerie.db")).await.unwrap();
+        bootstrap_owner(store.pool(), "owner", "a long password 1", "Default")
+            .await
+            .unwrap();
+        let calendar = "example-calendar".to_owned();
+        run_calendar(
+            store.pool(),
+            CalendarAction::Add {
+                calendar: calendar.clone(),
+                title: "Standup".to_owned(),
+                start: 1_700_000_000,
+                end: 1_700_003_600,
+                zone: "Europe/Amsterdam".to_owned(),
+                attendee: vec!["guest@example.invalid".to_owned()],
+                allow_overlap: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        let error = run_calendar(
+            store.pool(),
+            CalendarAction::Add {
+                calendar: calendar.clone(),
+                title: "Retro".to_owned(),
+                start: 1_700_001_800,
+                end: 1_700_005_400,
+                zone: "Europe/Amsterdam".to_owned(),
+                attendee: vec![],
+                allow_overlap: false,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, AerieError::Invalid(_)));
+        assert_eq!(
+            aerie_store::calendar::events(store.pool(), &calendar)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        run_calendar(
+            store.pool(),
+            CalendarAction::Check {
+                calendar: calendar.clone(),
+                start: 1_700_010_000,
+                end: 1_700_013_600,
+            },
+        )
+        .await
+        .unwrap();
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_calendar_proposal_can_be_held_and_expired() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("aerie.db")).await.unwrap();
+        bootstrap_owner(store.pool(), "owner", "a long password 1", "Default")
+            .await
+            .unwrap();
+        let calendar = "example-calendar".to_owned();
+        run_calendar(
+            store.pool(),
+            CalendarAction::Propose {
+                calendar: calendar.clone(),
+                day_start: 1_700_000_000,
+                day_end: 1_700_086_400,
+                duration_minutes: 30,
+                zone: "Europe/Amsterdam".to_owned(),
+                buffer_seconds: Some(600),
+            },
+        )
+        .await
+        .unwrap();
+        let proposal: String =
+            sqlx::query_scalar("SELECT id FROM calendar_proposal ORDER BY created_at DESC LIMIT 1")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+
+        run_calendar(
+            store.pool(),
+            CalendarAction::Hold {
+                proposal: proposal.clone(),
+                slot: 0,
+                reason: "owner asked".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            aerie_store::calendar::live_holds(store.pool(), &calendar)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let error = run_calendar(
+            store.pool(),
+            CalendarAction::Hold {
+                proposal,
+                slot: 0,
+                reason: "again".to_owned(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, AerieError::Invalid(_)));
+
+        run_calendar(store.pool(), CalendarAction::Expire)
+            .await
+            .unwrap();
+        run_calendar(
+            store.pool(),
+            CalendarAction::Holds {
+                calendar: calendar.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        store.close().await;
     }
 }
