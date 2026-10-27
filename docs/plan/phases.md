@@ -285,7 +285,10 @@ Status: started. Last update 2026-10-26.
 
 ## Phase 5 status
 
-Status: started. Last update 2026-10-26.
+Status: partial. Last update 2026-10-27. The rows below are the part that is built.
+The plan's Phase 5 section also lists scoping, usage, proxy mode, the API approval
+flow, and client documentation, and this build has none of them; they are `pending`
+rows now so the gap is visible instead of assumed.
 
 | Work package | State | Evidence |
 |---|---|---|
@@ -298,6 +301,14 @@ Status: started. Last update 2026-10-26.
 | Streaming | done | `stream: true` answers server-sent events with a chunk type, 200 character pieces split on character boundaries, and `[DONE]`; the reply is complete before it is split and the code says so |
 | Tool calls | done | a request with `tools` answers `aerie_run` with `finish_reason: tool_calls` when the planner gate allows it, and with one sentence of content when it refuses; execution stays on `aerie-hub plan --execute` |
 | The OpenAI surface: models and embeddings | done | `GET /v1/models` and `/v1/models/aerie`; `POST /v1/embeddings` through the broker, with the input as a string or an array and one `api.request` row holding the count and never the text |
+| API keys bound to a project, with `X-Project` | pending | not built. There is no project table or column, and the header is not read. It needs the project model from §7.45 or a smaller key-scope model, and a decision about which of the two is the seam |
+| Per-key model and machine scopes | pending | not built. `api_keys` holds the user, the label, the hint, the hash, and the dates, and `api_keys::verify` returns the user identifier only, so a scope has nowhere to live and nothing to enforce it |
+| `X-Aerie-Machines` scope header | pending | not built. The string appears nowhere in the workspace |
+| Per-key rate limit | pending | not built. `crates/hub/src/broker.rs` paces provider calls with a token bucket for the whole hub, which is a different control from a limit on one key |
+| Usage accounting | pending | not built. A chat completion response holds no `usage` object, the embedding usage is reported as zero tokens, and the audit row holds the input byte count and the status instead of a token count |
+| Pass-through proxy mode | pending | not built. The API has one mode: the hub's own planner path. A pass-through needs a decision about which provider sees a request that an API key sent |
+| API approval flow for an R2 or R3 request | pending | not built. A tool call that the gate refuses answers one sentence of content, and an approval is a command line act; nothing in the API waits for the owner |
+| Client documentation for Cline, Continue, Open WebUI, and the OpenAI SDK | pending | not written. No page names a client or gives a base URL and a key to paste |
 
 ## Phase 3 status
 

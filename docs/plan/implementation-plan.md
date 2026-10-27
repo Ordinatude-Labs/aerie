@@ -4108,6 +4108,7 @@ that only lives in a commit message is lost on the next clone.
 | 73 | The freeze test gave a signal two seconds to appear in `/proc`, and a loaded machine missed it. | `a_freeze_stops_the_group_and_a_resume_brings_it_back` waits for the stopped state with a two-second budget. Reproduced: under a full workspace run it failed with "the child is not in state T after the stop", and the same test passes alone in eight consecutive runs. The signal is delivered at once and the observation is a `/proc` read from a test thread that a parallel run can leave unscheduled. Every signal wait in the module now uses one 30-second constant, paid in full only when the signal never arrives. | 7.49.51 |
 | 74 | Two security documents described an Ed25519 approval key that the build never creates. | `docs/security/approvals.md` said the hub signs a grant with its Ed25519 key and the agent verifies under a pinned key, and `docs/security/asset-protection.md` drew the key as derived from the master key and listed it as a 180-day `hub_keys` row. The live mechanism is HMAC-SHA256 over `(id, machine_id, action_hash, expiry)` under an HKDF key from `master.key`, `hub_keys` is created by migration 0001 and never written, and the approval public key the hub sends is all zeros. Both documents now describe the MAC, say the agent must hold the master key, and record that the Ed25519 type is used only by protocol messages for features this build does not have. | 7.49.52 |
 | 75 | A sentence written in row 74 named an in-memory ledger as the single-use mechanism. | Row 74's replacement text said the single-use test was `GrantLedger::verify_once`, which is the in-memory set used by the Ed25519 type and is not on the live path. The live path is `record_grant` in `crates/agent/src/pty.rs`, an append-only `0600` file, which is what makes a replay fail after a restart. The document now names the file, says which ledger is not live, and points at the tests that cover it. Caught before the commit. | 7.49.52 |
+| 76 | The Phase 5 table left out eight packages that Phase 5 of the plan lists. | The table showed nine built items and the phase said `started` with nothing to explain it, while the plan also lists project binding with `X-Project`, per-key model and machine scopes, the `X-Aerie-Machines` header, a per-key rate limit, usage accounting, pass-through proxy mode, the API approval flow, and client documentation. Eight `pending` rows now name each one, with the check that established it — no project column, no scope columns, `verify` returning only the user id, no `usage` object in the response, one API mode, no waiting path, and no page naming a client. | 7.49.53 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -7666,3 +7667,25 @@ have been a smaller error and a worse one, because a reader would have gone
 looking for a ledger in the agent and found only an unused type. The lesson is
 narrow and worth writing down: a correction is code and needs the same check as
 code, which here meant opening `pty.rs` and reading what records the identifier.
+
+#### 7.49.53 One table per phase, and the one that was thin
+
+Row 71 found that Phase 4's table covered five of twelve of the plan's packages.
+The same question put to Phase 5 found eight missing ones, and the answer had a
+different shape: Phase 4's status said `partial` with every row `done`, so the
+contradiction was in the file. Phase 5 said `started`, which is true of every
+phase in which something is unfinished, and a status nobody can contradict is a
+status that stops no one.
+
+What the eight have in common is that each is a control a client would assume from
+the description "OpenAI-compatible with scoped API keys". A key with no scope runs
+with the owner's full reach. A response with no `usage` object tells a client that
+billing is somebody else's problem. A rate limit that exists for the hub and not
+for a key is the broker's control wearing the key's name.
+
+The check for each was one command — does the column exist, does the field exist,
+does the string exist — which is the same check that closed rows 53 to 56. The
+lesson that keeps repeating is that the cheapest way to falsify a status table is
+to grep for the nouns it uses.
+
+See row 76.
