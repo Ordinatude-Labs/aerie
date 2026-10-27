@@ -576,7 +576,7 @@ async fn duplicate_before(
 /// Returns [`AerieError::NotFound`] when the message does not exist,
 /// [`AerieError::Invalid`] for a refusal, and [`AerieError::Storage`] when a
 /// query or a write fails.
-pub async fn send(
+pub async fn mark_sent(
     pool: &SqlitePool,
     id: &str,
     remote_id: &str,
@@ -589,50 +589,14 @@ pub async fn send(
         )));
     }
     let mut tx = pool.begin().await?;
-    let draft = draft_in_tx(&mut tx, id.trim()).await?;
-    if draft.state != State::Confirmed {
-        tx.rollback().await?;
-        return Err(AerieError::Invalid(format!(
-            "outbound message {} is {}; only a confirmed message can be sent",
-            draft.id,
-            draft.state.as_str()
-        )));
-    }
-    let confirmation: Option<(String, String)> = sqlx::query_as(
-        "SELECT id, body_sha256 FROM outbound_confirmation \
-         WHERE message_id = ? AND used_at IS NULL",
-    )
-    .bind(&draft.id)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some((confirmation_id, confirmed_hash)) = confirmation else {
-        tx.rollback().await?;
-        return Err(AerieError::Invalid(format!(
-            "outbound message {} has no unused confirmation, so it was not confirmed",
-            draft.id
-        )));
+    let (draft, confirmation_id) = match readiness(&mut tx, id, duplicate_override).await {
+        Ok(ready) => ready,
+        Err(error) => {
+            tx.rollback().await?;
+            return Err(error);
+        }
     };
-    if confirmed_hash != draft.body_sha256 {
-        tx.rollback().await?;
-        return Err(AerieError::Invalid(format!(
-            "confirmation {confirmation_id} covers body hash {confirmed_hash}, and outbound \
-             message {} holds {body_hash}; the draft changed after the confirmation",
-            draft.id,
-            body_hash = draft.body_sha256
-        )));
-    }
     let now = now_unix();
-    if let Some(prior) = duplicate_before(&mut tx, &draft, now).await?
-        && !duplicate_override
-    {
-        tx.rollback().await?;
-        return Err(AerieError::Invalid(format!(
-            "outbound message {} repeats sent message {prior} within {} hours; set the \
-             duplicate override to send it again",
-            draft.id,
-            DUPLICATE_WINDOW_SECS / 3_600
-        )));
-    }
     let used = sqlx::query(
         "UPDATE outbound_confirmation SET used_at = ? WHERE id = ? AND used_at IS NULL",
     )
@@ -692,6 +656,135 @@ pub async fn send(
         sent_at: now,
         duplicate_override,
     })
+}
+
+/// Applies the send rules inside a transaction and returns the draft and the
+/// identifier of the confirmation that covers it.
+///
+/// The function writes nothing, so a caller can run it as a check and run it
+/// again as the first step of the write, and the second run is what keeps two
+/// submissions from both passing.
+async fn readiness(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    id: &str,
+    duplicate_override: bool,
+) -> Result<(Draft, String)> {
+    let draft = draft_in_tx(tx, id.trim()).await?;
+    if draft.state != State::Confirmed {
+        return Err(AerieError::Invalid(format!(
+            "outbound message {} is {}; only a confirmed message can be sent",
+            draft.id,
+            draft.state.as_str()
+        )));
+    }
+    let confirmation: Option<(String, String)> = sqlx::query_as(
+        "SELECT id, body_sha256 FROM outbound_confirmation \
+         WHERE message_id = ? AND used_at IS NULL",
+    )
+    .bind(&draft.id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some((confirmation_id, confirmed_hash)) = confirmation else {
+        return Err(AerieError::Invalid(format!(
+            "outbound message {} has no unused confirmation, so it was not confirmed",
+            draft.id
+        )));
+    };
+    if confirmed_hash != draft.body_sha256 {
+        return Err(AerieError::Invalid(format!(
+            "confirmation {confirmation_id} covers body hash {confirmed_hash}, and outbound \
+             message {} holds {body_hash}; the draft changed after the confirmation",
+            draft.id,
+            body_hash = draft.body_sha256
+        )));
+    }
+    if let Some(prior) = duplicate_before(tx, &draft, now_unix()).await?
+        && !duplicate_override
+    {
+        return Err(AerieError::Invalid(format!(
+            "outbound message {} repeats sent message {prior} within {} hours; set the \
+             duplicate override to send it again",
+            draft.id,
+            DUPLICATE_WINDOW_SECS / 3_600
+        )));
+    }
+    Ok((draft, confirmation_id))
+}
+
+/// Checks that one message may be transmitted, and writes nothing.
+///
+/// This is the gate that runs **before** a submission, so that a refusal
+/// reaches the caller without a row that claims something happened. It applies
+/// the same rules as [`mark_sent`]: the state is `confirmed`, an unused
+/// confirmation exists, its body hash matches, and a duplicate inside the
+/// window needs the override.
+///
+/// The rules are applied again inside [`mark_sent`], because a check that runs
+/// before a network call is a check on a snapshot, and the second one is what
+/// keeps two submissions from both passing.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when the message does not exist,
+/// [`AerieError::Invalid`] for a refusal, and [`AerieError::Storage`] when a
+/// query fails.
+pub async fn ready_to_send(pool: &SqlitePool, id: &str, duplicate_override: bool) -> Result<Draft> {
+    let mut tx = pool.begin().await?;
+    let checked = readiness(&mut tx, id, duplicate_override).await;
+    let draft = match checked {
+        Ok((draft, _confirmation)) => draft,
+        Err(error) => {
+            tx.rollback().await?;
+            return Err(error);
+        }
+    };
+    tx.rollback().await?;
+    Ok(draft)
+}
+
+/// Marks one message refused, with the reason.
+///
+/// A submission that fails leaves the local record `refused`, so a reader can
+/// tell a message that never left from one that did. The audit row
+/// `mail.refused` holds the message identifier and the reason, and never the
+/// body.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when the message does not exist,
+/// [`AerieError::Invalid`] when it is already `sent`, and
+/// [`AerieError::Storage`] when a write fails.
+pub async fn refuse(pool: &SqlitePool, id: &str, reason: &str) -> Result<()> {
+    let reason = reason.trim();
+    if reason.is_empty() {
+        return Err(AerieError::Invalid("a refusal needs a reason".to_owned()));
+    }
+    let mut tx = pool.begin().await?;
+    let draft = draft_in_tx(&mut tx, id.trim()).await?;
+    if draft.state == State::Sent {
+        tx.rollback().await?;
+        return Err(AerieError::Invalid(format!(
+            "outbound message {} was sent, so it cannot be refused",
+            draft.id
+        )));
+    }
+    sqlx::query("UPDATE outbound_message SET state = ?, refusal = ?, updated_at = ? WHERE id = ?")
+        .bind(State::Refused.as_str())
+        .bind(reason)
+        .bind(now_unix())
+        .bind(&draft.id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    append_audit(
+        pool,
+        None,
+        None,
+        "mail.refused",
+        &json!({"message_id": &draft.id, "reason": reason}),
+    )
+    .await?;
+    Ok(())
 }
 
 /// Lists messages, oldest first, and filters on the state when one is given.
@@ -1043,7 +1136,9 @@ mod tests {
         let pool = store.pool();
         let draft = draft_one(pool).await;
 
-        let error = send(pool, &draft.id, "remote-1", false).await.unwrap_err();
+        let error = mark_sent(pool, &draft.id, "remote-1", false)
+            .await
+            .unwrap_err();
         invalid(error, &draft.id);
         assert_eq!(
             get(pool, &draft.id).await.unwrap().unwrap().state,
@@ -1071,7 +1166,9 @@ mod tests {
             .await
             .unwrap();
 
-        let error = send(pool, &draft.id, "remote-1", false).await.unwrap_err();
+        let error = mark_sent(pool, &draft.id, "remote-1", false)
+            .await
+            .unwrap_err();
         invalid(error, "changed after the confirmation");
         let receipts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outbound_receipt")
             .fetch_one(pool)
@@ -1081,12 +1178,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_refusal_is_recorded_and_a_sent_message_cannot_be_refused() {
+        let store = store().await;
+        let draft = draft_one(store.pool()).await;
+        confirm(store.pool(), &draft.id, "owner").await.unwrap();
+        refuse(store.pool(), &draft.id, "the submission reached no server")
+            .await
+            .unwrap();
+        let stored = get(store.pool(), &draft.id).await.unwrap().unwrap();
+        assert_eq!(stored.state, State::Refused);
+        assert!(
+            stored
+                .refusal
+                .as_deref()
+                .is_some_and(|reason| reason.contains("no server")),
+            "{:?}",
+            stored.refusal
+        );
+
+        let other = draft_one(store.pool()).await;
+        confirm(store.pool(), &other.id, "owner").await.unwrap();
+        mark_sent(store.pool(), &other.id, "remote-1", false)
+            .await
+            .unwrap();
+        let error = refuse(store.pool(), &other.id, "too late")
+            .await
+            .unwrap_err();
+        assert!(error.message().contains("cannot be refused"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn ready_to_send_writes_nothing() {
+        let store = store().await;
+        let draft = draft_one(store.pool()).await;
+        confirm(store.pool(), &draft.id, "owner").await.unwrap();
+        let ready = ready_to_send(store.pool(), &draft.id, false).await.unwrap();
+        assert_eq!(ready.state, State::Confirmed);
+        let stored = get(store.pool(), &draft.id).await.unwrap().unwrap();
+        assert_eq!(stored.state, State::Confirmed, "the gate writes nothing");
+        let receipts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outbound_receipt")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(receipts, 0, "no receipt is written before a send");
+    }
+
+    #[tokio::test]
     async fn a_duplicate_inside_the_window_needs_the_override() {
         let store = store().await;
         let pool = store.pool();
         let first = draft_one(pool).await;
         confirm(pool, &first.id, "owner-1").await.unwrap();
-        send(pool, &first.id, "remote-1", false).await.unwrap();
+        mark_sent(pool, &first.id, "remote-1", false).await.unwrap();
 
         let (second, _) = draft(
             pool,
@@ -1100,14 +1243,16 @@ mod tests {
         .unwrap();
         confirm(pool, &second.id, "owner-1").await.unwrap();
 
-        let error = send(pool, &second.id, "remote-2", false).await.unwrap_err();
+        let error = mark_sent(pool, &second.id, "remote-2", false)
+            .await
+            .unwrap_err();
         invalid(error, &first.id);
         assert_eq!(
             get(pool, &second.id).await.unwrap().unwrap().state,
             State::Confirmed
         );
 
-        let receipt = send(pool, &second.id, "remote-2", true).await.unwrap();
+        let receipt = mark_sent(pool, &second.id, "remote-2", true).await.unwrap();
         assert!(receipt.duplicate_override);
         assert_eq!(receipt.message_id, second.id);
         assert_eq!(
@@ -1122,7 +1267,7 @@ mod tests {
         let pool = store.pool();
         let first = draft_one(pool).await;
         confirm(pool, &first.id, "owner-1").await.unwrap();
-        send(pool, &first.id, "remote-1", false).await.unwrap();
+        mark_sent(pool, &first.id, "remote-1", false).await.unwrap();
         sqlx::query("UPDATE outbound_receipt SET sent_at = ? WHERE message_id = ?")
             .bind(now_unix() - DUPLICATE_WINDOW_SECS - 1)
             .bind(&first.id)
@@ -1132,7 +1277,9 @@ mod tests {
 
         let second = draft_one(pool).await;
         confirm(pool, &second.id, "owner-1").await.unwrap();
-        let receipt = send(pool, &second.id, "remote-2", false).await.unwrap();
+        let receipt = mark_sent(pool, &second.id, "remote-2", false)
+            .await
+            .unwrap();
         assert!(!receipt.duplicate_override);
     }
 
@@ -1142,7 +1289,7 @@ mod tests {
         let pool = store.pool();
         let draft = draft_one(pool).await;
         confirm(pool, &draft.id, "owner-1").await.unwrap();
-        send(pool, &draft.id, "remote-1", false).await.unwrap();
+        mark_sent(pool, &draft.id, "remote-1", false).await.unwrap();
 
         let receipt: (String, String) = sqlx::query_as(
             "SELECT message_id_remote, CAST(duplicate_override AS TEXT) FROM outbound_receipt \
@@ -1169,7 +1316,7 @@ mod tests {
         let pool = store.pool();
         let draft = draft_one(pool).await;
         confirm(pool, &draft.id, "owner-1").await.unwrap();
-        send(pool, &draft.id, "remote-1", false).await.unwrap();
+        mark_sent(pool, &draft.id, "remote-1", false).await.unwrap();
 
         let delete = sqlx::query("DELETE FROM outbound_receipt WHERE message_id = ?")
             .bind(&draft.id)

@@ -22,6 +22,7 @@ aerie-openai-api.workspace = true
 aerie-policy.workspace = true
 aerie-protocol.workspace = true
 aerie-store.workspace = true
+base64 = "0.22"
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -37,6 +38,8 @@ rcgen = "0.13"
 time = { version = "0.3", features = ["formatting"] }
 futures-util.workspace = true
 tracing.workspace = true
+# The SMTP submission reaches a remote server over TLS with the public roots.
+webpki-roots = "0.26"
 tracing-subscriber.workspace = true
 
 # The terminal command reads and writes the local terminal attributes.

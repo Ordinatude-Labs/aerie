@@ -248,7 +248,9 @@ Status: started. Last update 2026-10-26.
 | Calendar conflict checks, slots, and short holds | done | migration 0026, `crates/store/src/calendar.rs`; a conflict check runs before a proposal or a hold and covers events and live holds with the buffer on both sides, up to three slots come back each with its reason, and a hold lasts 15 minutes and expires |
 | A slot is never double-booked | done | an overlap with an event or a live hold is refused with the clash named, and `--allow-overlap` is the only way past it and is recorded |
 | A short hold is the one deadline in the store | by design | `expire` releases the holds past their time and nothing else in the database has a deadline |
-| An email connector (IMAP, SMTP, or a provider adapter) | pending | plan §7.32; this slice gates and records a send and does not transmit |
+| SMTP submission | done | `crates/hub/src/smtp.rs`; TLS with the public roots for a remote host and plaintext on loopback only, `EHLO`, optional `AUTH PLAIN`, `MAIL FROM`, one `RCPT TO` per recipient, `DATA` with dot-stuffing and CRLF, and `QUIT`, with a timeout and a response cap |
+| A send is recorded only after the server accepts it | done | `mail::ready_to_send` gates and writes nothing, the submission runs, and `mail::mark_sent` writes the row afterwards; a failed submission calls `mail::refuse`, so a `sent` row means the server took the message and a failure leaves `refused` with the reason |
+| An IMAP or provider adapter for reading | pending | plan §7.32; the send path is the half that needed to be real first |
 | A calendar connector (CalDAV or a provider adapter) | pending | plan §7.32; a zone is a stored label in this slice and nothing converts it |
 | Reservations through the desktop container with user-completed checkout | pending | plan §7.32; it needs the desktop container, which is deferred with the desktop app |
 

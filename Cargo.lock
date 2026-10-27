@@ -81,6 +81,7 @@ dependencies = [
  "aerie-policy",
  "aerie-protocol",
  "aerie-store",
+ "base64 0.22.1",
  "clap",
  "futures-util",
  "rcgen",
@@ -97,6 +98,7 @@ dependencies = [
  "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]

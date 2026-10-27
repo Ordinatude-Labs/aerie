@@ -3094,6 +3094,9 @@ These are high-value tasks with real-world consequences. They are draft-first, p
 - Label outbound mail with "Drafted with Aerie" only when the user enables that policy. Never impersonate the user in a way that hides automation when the law or the organization requires disclosure.
 - Respect reply-to, thread headers, and signatures. Do not change the subject of a reply unless the user asks.
 - A send is audited with the account, recipients, subject, body SHA-256, attachments, approval, and message ID. The body is not copied into the audit log.
+- Submission is the last step and nothing else. The envelope comes from the confirmed draft, the headers come from the caller, and the transport owns only the framing: dot-stuffing, CRLF line endings, and the terminating `.`. A refused recipient stops the transaction before DATA, so a refused address never receives the message.
+- A submission that fails leaves the local record `refused` with the reason and exits non-zero. A record that says `sent` means the server accepted the message, and nothing else. The hub does not retry a submission on its own, because a retry that nobody asked for is a duplicate that the duplicate rule exists to prevent.
+- Credentials reach the transport from the secret provider and are never logged, never printed in an error, and never stored in the message row. A submission without a credential continues unauthenticated and the server decides.
 
 #### Calendar and scheduling rules
 
@@ -4050,6 +4053,7 @@ that only lives in a commit message is lost on the next clone.
 | 49 | The task reconciler reverted a finished task to itself. | A terminal state has no successors, so a pass that asked only "can a transition reach this state from the audited one" found `done` unreachable and rewrote `done` to `done`, which counted as a revert and wrote an audit row on every pass. The check now treats the audited state as explained, and tests cover `done`, `failed`, and `cancelled`. | 7.39, 7.49.32 |
 | 50 | A plugin row held everything about a plugin except what is needed to start it. | The registry stored the manifest hash, the permissions, and the signature, and not the entry point, the capability list, or the sandbox flags, so the hub could describe an installed plugin and had no way to run it. Storing the document is also what makes a later start checkable: `plugins::manifest` re-parses it and re-verifies the hash on every read, so a hand edit of the row stops the plugin instead of launching something that was never signed. | 7.20, 7.49.33 |
 | 51 | A commit that named one feature did not build on its own. | The mail and calendar slices landed in one working tree, and both write handlers into `crates/hub/src/cli.rs`. The commit that held the mail module staged that file in full, so it carried the calendar commands without the calendar module and could not compile. A history where one commit does not build is a history where a bisect finds a lie. The two slices are one commit, because a file that two features share cannot be split by file and should not be split by hunk to make a story read better. | 4.1, 7.49.34 |
+| 52 | A failed submission left a `mail.sent` row in an append-only audit chain. | The send path wrote the `sent` state, the receipt, and the `mail.sent` audit row before it transmitted, and corrected the state to `refused` when the transport failed. The state could be corrected; the audit row and the receipt could not, because the chain rejects UPDATE and the receipt table rejects DELETE. So a message that never left had a permanent record saying it did. The order is now gate, transmit, then record: `ready_to_send` writes nothing, the transport runs, `mark_sent` writes on success, and `refuse` writes the failure. | 7.32, 7.49.35 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -7167,3 +7171,30 @@ unbuildable or one that stages part of a file to make a narrative tidier than th
 tree.
 
 See row 51.
+
+#### 7.49.35 An audit chain that recorded a send that never happened
+
+The send path wrote its record and then transmitted. The reason was sound on its
+own: a local error should not leave a confirmation spent, so the write came first
+and the network call last, and a failure corrected the row to `refused`.
+
+The audit chain is append-only and the receipt table rejects DELETE. Those two
+rules are what make the record worth having, and together they turned the
+correction into a lie: the state said `refused` while a `mail.sent` row and a
+receipt said the message had gone. A reader could not tell which to believe, and
+the one they cannot fix is the chain.
+
+The order is now the other way round. `ready_to_send` applies every gate and
+writes nothing, so a refusal still leaves the confirmation unused. The transport
+runs. `mark_sent` writes the state, the receipt, and the audit row after the
+server answers, and `refuse` writes the state and a `mail.refused` row when it
+does not. The gates are checked twice, once before the network call and once
+inside the write, because the first check is a snapshot and the second is what
+keeps two submissions from both passing.
+
+The live run is the evidence: a submission to a listening server produced
+`mail.sent` and a receipt with the identifier the server gave, and a submission
+to a port with nothing behind it produced `mail.refused` with the reason, a
+`refused` state, and no `mail.sent` row at all.
+
+See row 52.

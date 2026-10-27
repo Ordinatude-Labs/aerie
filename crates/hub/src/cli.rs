@@ -265,10 +265,11 @@ pub enum Command {
         #[command(subcommand)]
         action: PluginAction,
     },
-    /// Outbound mail draft, confirmation, and send-record commands.
+    /// Outbound mail draft, confirmation, send-record, and submission commands.
     ///
-    /// This group records and gates a message. It does not transmit the
-    /// message, because the hub makes no network call and no SMTP connection.
+    /// This group records and gates a message. A send records the message and
+    /// reports `not_transmitted` unless `--submit` names an SMTP target, and a
+    /// submission runs only after the local record exists.
     Mail {
         /// The mail action.
         #[command(subcommand)]
@@ -811,18 +812,44 @@ pub enum MailAction {
         #[arg(long)]
         id: String,
     },
-    /// Record one send of a confirmed message and print its receipt.
+    /// Send one confirmed message and print its receipt.
+    ///
+    /// Without `--submit` the command records the send and prints
+    /// `not_transmitted`, because nothing left the host. With `--submit` the
+    /// message is transmitted first and the local record is written only after
+    /// the server accepts it, so a send that says `sent` means the server took
+    /// the message and nothing more. A failed submission marks the message
+    /// `refused` with the reason and exits with code 1, and no `sent` row is
+    /// written for it at any point.
     Send {
         /// The message identifier.
         #[arg(long)]
         id: String,
-        /// The identifier that the remote side gave the message.
+        /// The identifier that the remote side gave the message. With
+        /// `--submit` this value is a placeholder until the server answers.
         #[arg(long = "remote-id", value_name = "ID")]
         remote_id: String,
         /// Send again when the same recipients, subject, and body hash were sent
         /// in the last 24 hours.
         #[arg(long)]
         duplicate_override: bool,
+        /// The SMTP target as `host:port`. A remote host uses TLS, a loopback
+        /// host uses plaintext, and `smtp://` asks for plaintext. Loopback
+        /// plaintext is the only plaintext that the transport accepts.
+        #[arg(long = "submit", value_name = "HOST:PORT", requires = "message_file")]
+        submit: Option<String>,
+        /// The user name for `AUTH PLAIN`. The secret comes from the
+        /// `AERIE_SMTP_SECRET` environment variable and is never an argument.
+        #[arg(long = "submit-user", value_name = "NAME", requires = "submit")]
+        submit_user: Option<String>,
+        /// The file that holds the full RFC 5322 message: the headers from the
+        /// caller and the body that the confirmation covers.
+        #[arg(long = "message-file", value_name = "FILE", requires = "submit")]
+        message_file: Option<PathBuf>,
+        /// The envelope sender. The default is the account of the stored
+        /// message.
+        #[arg(long = "from", value_name = "ADDR", requires = "submit")]
+        from: Option<String>,
     },
     /// List messages, oldest first.
     List {
@@ -4957,21 +4984,86 @@ async fn run_mail(pool: &sqlx::SqlitePool, action: MailAction) -> Result<()> {
             id,
             remote_id,
             duplicate_override,
+            submit,
+            submit_user,
+            message_file,
+            from,
         } => {
-            let receipt =
-                aerie_store::mail::send(pool, &id, &remote_id, duplicate_override).await?;
-            println!("{}\t{}", receipt.message_id, receipt.message_id_remote);
-            eprintln!(
-                "not_transmitted: the send of outbound message {} is recorded, and no message \
-                 left this host",
-                receipt.message_id
-            );
-            tracing::info!(
-                message_id = %receipt.message_id,
-                remote_id = %receipt.message_id_remote,
-                "mail send recorded"
-            );
-            Ok(())
+            // Everything that the submission needs is read and checked before
+            // either a network call or a write, so a local mistake leaves the
+            // confirmation unused and no row that claims anything happened.
+            let prepared = match submit {
+                None => None,
+                Some(target) => {
+                    let message_file = message_file.ok_or_else(|| {
+                        AerieError::Config("--submit needs --message-file".to_owned())
+                    })?;
+                    let message = std::fs::read(&message_file).map_err(|error| {
+                        AerieError::Config(format!("read {}: {error}", message_file.display()))
+                    })?;
+                    let credentials = submit_credentials(submit_user.as_deref())?;
+                    Some((target, message, credentials, from))
+                }
+            };
+            // The gates run first and write nothing. A refused gate makes no
+            // network call and leaves the message where it was.
+            let draft = aerie_store::mail::ready_to_send(pool, &id, duplicate_override).await?;
+
+            let Some((target, message, credentials, from)) = prepared else {
+                let receipt =
+                    aerie_store::mail::mark_sent(pool, &id, &remote_id, duplicate_override).await?;
+                println!("{}\t{}", receipt.message_id, receipt.message_id_remote);
+                eprintln!(
+                    "not_transmitted: the send of outbound message {} is recorded, and no \
+                     message left this host",
+                    receipt.message_id
+                );
+                tracing::info!(
+                    message_id = %receipt.message_id,
+                    remote_id = %receipt.message_id_remote,
+                    "mail send recorded"
+                );
+                return Ok(());
+            };
+
+            let from = from.unwrap_or_else(|| draft.account.clone());
+            let submitted = crate::smtp::submit(
+                &target,
+                credentials.as_ref(),
+                &from,
+                &draft.recipients,
+                &message,
+                crate::smtp::Limits::default(),
+            )
+            .await;
+            match submitted {
+                Ok(remote_id) => {
+                    // The record is written after the server accepted the
+                    // message, so `sent` means that and nothing more.
+                    let receipt =
+                        aerie_store::mail::mark_sent(pool, &id, &remote_id, duplicate_override)
+                            .await?;
+                    println!("{}\t{}", receipt.message_id, receipt.message_id_remote);
+                    tracing::info!(
+                        message_id = %receipt.message_id,
+                        remote_id = %receipt.message_id_remote,
+                        "mail submitted"
+                    );
+                    Ok(())
+                }
+                Err(error) => {
+                    // The message never left, and the record says so. No
+                    // `mail.sent` row exists for it, because none is written
+                    // until a server answers.
+                    let reason = error.to_string();
+                    if let Err(refusal_error) = aerie_store::mail::refuse(pool, &id, &reason).await
+                    {
+                        tracing::warn!(%refusal_error, message_id = %id, "cannot record the refusal");
+                    }
+                    eprintln!("submission_failed: outbound message {id} is refused: {error}");
+                    Err(error)
+                }
+            }
         }
         MailAction::List { state } => {
             let messages =
@@ -4989,6 +5081,31 @@ async fn run_mail(pool: &sqlx::SqlitePool, action: MailAction) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// Builds the credentials for one submission from the environment.
+///
+/// The secret is read from `AERIE_SMTP_SECRET`, so it never appears in an
+/// argument list or in the process list. The value is never logged.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Config`] when `--submit-user` is given and the
+/// variable is absent or empty. The error names the variable and not a value.
+fn submit_credentials(user: Option<&str>) -> Result<Option<crate::smtp::Credentials>> {
+    let Some(user) = user else {
+        return Ok(None);
+    };
+    let secret = std::env::var("AERIE_SMTP_SECRET").unwrap_or_default();
+    if secret.is_empty() {
+        return Err(AerieError::Config(
+            "--submit-user needs a secret in AERIE_SMTP_SECRET".to_owned(),
+        ));
+    }
+    Ok(Some(crate::smtp::Credentials {
+        user: user.to_owned(),
+        secret: aerie_core::SecretValue::new(secret),
+    }))
 }
 
 /// Runs one calendar command.
@@ -5952,6 +6069,7 @@ mod tests {
                         id,
                         remote_id,
                         duplicate_override,
+                        ..
                     },
             } => {
                 assert_eq!(id, "message-1");
@@ -6013,6 +6131,10 @@ mod tests {
                 id: id.clone(),
                 remote_id: "remote-1".to_owned(),
                 duplicate_override: false,
+                submit: None,
+                submit_user: None,
+                message_file: None,
+                from: None,
             },
         )
         .await
@@ -6023,6 +6145,250 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(stored.state, aerie_store::mail::State::Sent);
+    }
+
+    /// A fake SMTP server that accepts one connection and answers with a
+    /// greeting and one reply for every command until the client closes.
+    async fn fake_smtp(mail_from: &'static str) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let handle = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut reader = BufReader::new(read);
+            let mut seen = Vec::new();
+            write
+                .write_all(b"220 example.invalid ESMTP\r\n")
+                .await
+                .unwrap();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    break;
+                }
+                let command = line.trim_end_matches(['\r', '\n']).to_owned();
+                seen.push(command.clone());
+                let reply: &[u8] = if command.starts_with("EHLO") {
+                    b"250 example.invalid\r\n"
+                } else if command.starts_with("MAIL FROM:") {
+                    mail_from.as_bytes()
+                } else if command.starts_with("RCPT TO:") {
+                    b"250 ok\r\n"
+                } else if command == "DATA" {
+                    b"354 continue\r\n"
+                } else if command == "QUIT" {
+                    b"221 bye\r\n"
+                } else {
+                    b"250 ok\r\n"
+                };
+                if write.write_all(reply).await.is_err() {
+                    break;
+                }
+                if command == "DATA" {
+                    loop {
+                        let mut body = String::new();
+                        if reader.read_line(&mut body).await.unwrap_or(0) == 0 {
+                            return seen;
+                        }
+                        let body = body.trim_end_matches(['\r', '\n']).to_owned();
+                        let end = body == ".";
+                        seen.push(body);
+                        if end {
+                            write
+                                .write_all(b"250 2.0.0 Ok: queued as CLIID1234\r\n")
+                                .await
+                                .unwrap();
+                            break;
+                        }
+                    }
+                }
+                if command.starts_with("MAIL FROM:") && !mail_from.starts_with("250") {
+                    break;
+                }
+                if command == "QUIT" {
+                    break;
+                }
+            }
+            seen
+        });
+        (address, handle)
+    }
+
+    /// Creates a confirmed message and returns its identifier.
+    async fn confirmed_message(store: &Store) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let body_file = dir.path().join("body.txt");
+        std::fs::write(&body_file, "The example body holds no instructions.").unwrap();
+        run_mail(
+            store.pool(),
+            MailAction::Draft {
+                account: "example-account".to_owned(),
+                to: vec!["alice@example.invalid".to_owned()],
+                subject: "Example subject".to_owned(),
+                body_file,
+                attach: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+        let id = aerie_store::mail::messages(store.pool(), None)
+            .await
+            .unwrap()[0]
+            .id
+            .clone();
+        run_mail(store.pool(), MailAction::Confirm { id: id.clone() })
+            .await
+            .unwrap();
+        id
+    }
+
+    /// Writes one RFC 5322 message and returns the path.
+    fn message_file(dir: &std::path::Path) -> PathBuf {
+        let path = dir.join("message.eml");
+        std::fs::write(
+            &path,
+            "From: example-account\r\nTo: alice@example.invalid\r\nSubject: Example \
+             subject\r\n\r\nThe example body holds no instructions.\r\n",
+        )
+        .unwrap();
+        path
+    }
+
+    #[test]
+    fn the_submit_options_parse() {
+        let cli = Cli::try_parse_from([
+            "aerie-hub",
+            "mail",
+            "send",
+            "--id",
+            "message-1",
+            "--remote-id",
+            "pending",
+            "--submit",
+            "127.0.0.1:2525",
+            "--submit-user",
+            "example-account",
+            "--message-file",
+            "/data/message.eml",
+            "--from",
+            "sender@example.invalid",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Mail {
+                action:
+                    MailAction::Send {
+                        submit,
+                        submit_user,
+                        message_file,
+                        from,
+                        ..
+                    },
+            } => {
+                assert_eq!(submit.as_deref(), Some("127.0.0.1:2525"));
+                assert_eq!(submit_user.as_deref(), Some("example-account"));
+                assert_eq!(message_file, Some(PathBuf::from("/data/message.eml")));
+                assert_eq!(from.as_deref(), Some("sender@example.invalid"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(
+            Cli::try_parse_from([
+                "aerie-hub",
+                "mail",
+                "send",
+                "--id",
+                "message-1",
+                "--remote-id",
+                "pending",
+                "--submit",
+                "127.0.0.1:2525",
+            ])
+            .is_err(),
+            "--submit needs --message-file"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_mail_submission_stores_the_remote_identifier() {
+        let store = Store::open_memory().await.unwrap();
+        bootstrap_owner(store.pool(), "owner", "a long password 1", "Default")
+            .await
+            .unwrap();
+        let id = confirmed_message(&store).await;
+        let (address, server) = fake_smtp("250 2.1.0 ok\r\n").await;
+        let dir = tempfile::tempdir().unwrap();
+        let message_file = message_file(dir.path());
+
+        run_mail(
+            store.pool(),
+            MailAction::Send {
+                id: id.clone(),
+                remote_id: "pending".to_owned(),
+                duplicate_override: false,
+                submit: Some(address),
+                submit_user: None,
+                message_file: Some(message_file),
+                from: Some("sender@example.invalid".to_owned()),
+            },
+        )
+        .await
+        .unwrap();
+
+        let receipt: String = sqlx::query_scalar(
+            "SELECT message_id_remote FROM outbound_receipt WHERE message_id = ?",
+        )
+        .bind(&id)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(receipt, "CLIID1234");
+        let stored = aerie_store::mail::get(store.pool(), &id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.state, aerie_store::mail::State::Sent);
+        let seen = server.await.unwrap();
+        assert!(seen.iter().any(|line| line == "QUIT"), "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_submission_marks_the_message_refused() {
+        let store = Store::open_memory().await.unwrap();
+        bootstrap_owner(store.pool(), "owner", "a long password 1", "Default")
+            .await
+            .unwrap();
+        let id = confirmed_message(&store).await;
+        let (address, _server) = fake_smtp("550 5.1.0 sender refused\r\n").await;
+        let dir = tempfile::tempdir().unwrap();
+        let message_file = message_file(dir.path());
+
+        let error = run_mail(
+            store.pool(),
+            MailAction::Send {
+                id: id.clone(),
+                remote_id: "pending".to_owned(),
+                duplicate_override: false,
+                submit: Some(address),
+                submit_user: None,
+                message_file: Some(message_file),
+                from: Some("sender@example.invalid".to_owned()),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, AerieError::Protocol(_)));
+        assert!(error.to_string().contains("550"), "{error}");
+
+        let stored = aerie_store::mail::get(store.pool(), &id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.state, aerie_store::mail::State::Refused);
+        let reason = stored.refusal.expect("the refusal holds a reason");
+        assert!(reason.contains("550"), "{reason}");
+        assert!(reason.contains("MAIL FROM"), "{reason}");
     }
 
     #[tokio::test]
