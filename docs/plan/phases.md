@@ -137,11 +137,10 @@ The running record of what the build proved is plan
 
 ### Phase 4 status
 
-Status: partial. Last update 2026-10-27. Every row in the table below is `done`,
-and the phase is still partial because the plan's Phase 4 section lists packages
-that this build does not have and that the table used to leave out. They are rows
-with the state `pending` below now, so the gap is visible instead of assumed.
-None of them has been deferred by a decision; they are simply not built.
+Status: partial. Last update 2026-10-27. Every row in the table below is `done`
+except the six with the state `pending`, which the plan's Phase 4 section lists and
+this build does not have. They are rows now instead of an assumption, and none of
+them has been deferred by a decision.
 
 | Work package | State | Evidence |
 |---|---|---|
@@ -156,7 +155,7 @@ None of them has been deferred by a decision; they are simply not built.
 | 1Password provider and the injector | pending | not built. The string `op://` appears nowhere in the workspace, and there is no one-way pipe injector |
 | Security centre UI | pending | not built. No view or route under `ui/src` covers alerts, pause, kill switch, process or egress monitor, or integrity status |
 | Notification channels and rules | pending | not built. No notifier, quiet hours, digest, or channel transport exists |
-| Policy what-if replay | pending | not built |
+| Policy what-if replay | done | `aerie-hub policy what-if --limit N [--policy file.json] [--machine id] [--json]`, `crates/hub/src/whatif.rs`: replays the recorded argument vectors through the decision pipeline twice, once with the bundle in force and once with the proposed one, reports only the verdicts that differ, honours each machine's own capability set, writes one `policy.whatif` audit row with counts and a bundle hash and no command, and touches no job, approval, or policy row. 6 tests, including one that compares every job row before and after |
 | Immutable audit export with a signed manifest | pending | not built. The audit chain verifies locally and there is no export path |
 
 ## Phase 6 status

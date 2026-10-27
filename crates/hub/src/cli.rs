@@ -57,6 +57,12 @@ pub enum Command {
         #[command(subcommand)]
         action: ApiKeyAction,
     },
+    /// Policy commands.
+    Policy {
+        /// The policy action.
+        #[command(subcommand)]
+        action: PolicyAction,
+    },
     /// Verified artefact commands.
     Artefact {
         /// The artefact action.
@@ -646,7 +652,28 @@ pub enum ApiKeyAction {
     },
 }
 
-/// Verified artefact actions.
+/// Policy actions.
+#[derive(Debug, Subcommand)]
+pub enum PolicyAction {
+    /// Replay the last actions against a proposed bundle. Changes nothing.
+    WhatIf {
+        /// How many of the most recent actions to read.
+        #[arg(long, default_value_t = 100)]
+        limit: i64,
+        /// A bundle in JSON, the shape of `bundles/policy/default-1.1.0.json`.
+        /// Without it the bundle in force is replayed against itself.
+        #[arg(long)]
+        policy: Option<PathBuf>,
+        /// Read the actions of one machine only.
+        #[arg(long)]
+        machine: Option<String>,
+        /// Print the report as JSON, for a script.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// The artefact subcommands.
 #[derive(Debug, Subcommand)]
 pub enum ArtefactAction {
     /// Verify a file signature and record the file.
@@ -1580,6 +1607,7 @@ impl Cli {
             }
             Command::Key { action } => run_key(&data_dir, action, &store).await,
             Command::ApiKey { action } => run_api_key(store.pool(), action).await,
+            Command::Policy { action } => run_policy(store.pool(), action).await,
             Command::Artefact { action } => run_artefact(store.pool(), action).await,
             Command::Cancel { job } => {
                 match crate::admin::call(
@@ -4557,6 +4585,50 @@ async fn run_api_key(pool: &sqlx::SqlitePool, action: ApiKeyAction) -> Result<()
 /// [`AerieError::Integrity`] when the signature does not verify,
 /// [`AerieError::NotFound`] when a forget names no record, and
 /// [`AerieError::Storage`] when the store fails.
+/// Runs the policy commands.
+///
+/// Every action here reads and reports. A what-if run writes one audit row and
+/// nothing else, so an operator can test a bundle against real history before
+/// putting it anywhere near the fleet.
+async fn run_policy(pool: &sqlx::SqlitePool, action: PolicyAction) -> Result<()> {
+    match action {
+        PolicyAction::WhatIf {
+            limit,
+            policy,
+            machine,
+            json,
+        } => {
+            let proposed = match policy {
+                Some(path) => {
+                    let text = std::fs::read_to_string(&path)
+                        .map_err(|e| AerieError::Config(format!("read {}: {e}", path.display())))?;
+                    aerie_policy::bundle::PolicyBundle::from_json(&text)?
+                }
+                None => aerie_policy::bundle::PolicyBundle::from_json(DEFAULT_POLICY_BUNDLE)?,
+            };
+            let report = crate::whatif::replay(pool, limit, machine.as_deref(), &proposed).await?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report)
+                        .map_err(|e| AerieError::Internal(format!("render the report: {e}")))?
+                );
+            } else {
+                for line in crate::whatif::render(&report) {
+                    println!("{line}");
+                }
+            }
+            tracing::info!(
+                considered = report.considered,
+                changes = report.changes.len(),
+                proposed = %report.proposed_sha256,
+                "policy what-if replayed"
+            );
+            Ok(())
+        }
+    }
+}
+
 async fn run_artefact(pool: &sqlx::SqlitePool, action: ArtefactAction) -> Result<()> {
     match action {
         ArtefactAction::Verify {
@@ -5519,6 +5591,78 @@ fn print_review(review: &aerie_store::mail::Review) {
 mod tests {
     use super::*;
     use aerie_store::Store;
+
+    #[tokio::test]
+    async fn a_policy_what_if_reads_the_command_line_and_changes_no_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("aerie.db")).await.unwrap();
+        bootstrap_owner(store.pool(), "owner", "a long password 1", "Default")
+            .await
+            .unwrap();
+        let machine = "00000000-0000-4000-8000-0000000000aa";
+        aerie_store::test_support::insert_machine(store.pool(), machine).await;
+        for name in ["proc.exec.read", "proc.exec.write"] {
+            aerie_store::capabilities::grant(store.pool(), machine, name)
+                .await
+                .unwrap();
+        }
+        aerie_store::jobs::create_job(
+            store.pool(),
+            &aerie_store::jobs::NewJob {
+                machine_id: machine,
+                conversation_id: None,
+                argv: &["git".to_owned(), "status".to_owned()],
+                cwd: "/tmp",
+                env_json: "{}",
+                risk_class: "R0",
+                network_policy: "none",
+                requested_by: None,
+            },
+            "00000000-0000-4000-8000-0000000000bb",
+        )
+        .await
+        .unwrap();
+
+        let cli = Cli::parse_from(["aerie-hub", "policy", "what-if", "--limit", "5", "--json"]);
+        let Command::Policy {
+            action:
+                PolicyAction::WhatIf {
+                    limit,
+                    policy,
+                    machine: only,
+                    json,
+                },
+        } = cli.command
+        else {
+            panic!("the wrong command was parsed");
+        };
+        assert_eq!(limit, 5);
+        assert!(policy.is_none());
+        assert!(only.is_none());
+        assert!(json);
+
+        run_policy(
+            store.pool(),
+            PolicyAction::WhatIf {
+                limit,
+                policy,
+                machine: only,
+                json,
+            },
+        )
+        .await
+        .unwrap();
+
+        // The command reports; it does not run, deny, or approve anything.
+        let (status,): (String,) = sqlx::query_as(
+            "SELECT status FROM jobs WHERE id = '00000000-0000-4000-8000-0000000000bb'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(status, "queued");
+        store.close().await;
+    }
 
     #[tokio::test]
     async fn init_then_status_then_verify() {

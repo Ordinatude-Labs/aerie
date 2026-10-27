@@ -23,6 +23,7 @@ mod smtp;
 mod tasks;
 mod tls;
 mod transport;
+mod whatif;
 
 use std::process::ExitCode;
 
