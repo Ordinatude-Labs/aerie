@@ -55,3 +55,9 @@ cargo audit --db "$HOME/.cargo/advisory-db-audit"
 ```
 
 `scripts/check.sh` runs the same checks as CI. Use it before a push.
+
+The gate also runs the two binary-level checks, which the unit tests cannot make:
+`scripts/drill.sh` backs a populated store up and restores it, and
+`scripts/smoke.sh` starts a real hub and a real agent, enrols a machine over the
+wire, dispatches one job, reads its output back, and verifies the audit chain. A
+fleet link that compiles and cannot run fails the gate.

@@ -1,0 +1,189 @@
+#!/bin/sh
+# Run a real hub and a real agent against each other, and run one job through them.
+#
+# The unit and integration tests use a fake agent, because they need to speak the
+# protocol on purpose and break it on purpose. This script does the opposite: it
+# starts the two binaries, enrols a machine over the wire, waits for the hub to
+# see it, dispatches a read-only job, and reads the output back. It is the only
+# check in this repository that exercises enrolment, TLS-free loopback transport,
+# the admin channel, and the job path in one run.
+#
+# Everything is written under a temporary directory and removed afterwards.
+#
+# Usage: scripts/smoke.sh [--keep]
+#
+#   --keep  Leave the temporary directory and print its path.
+#
+# Exit code 0 means the machine enrolled, became active, ran the command, and the
+# output arrived. Any other exit code means the run failed and the message says
+# which step.
+set -eu
+
+prog=smoke.sh
+keep=0
+case "${1:-}" in
+  --keep) keep=1 ;;
+  -h|--help)
+    sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'
+    exit 0
+    ;;
+  "") ;;
+  *)
+    echo "$prog: unknown argument: $1" >&2
+    exit 2
+    ;;
+esac
+
+cd "$(dirname "$0")/.."
+root="$PWD"
+hub="$root/target/debug/aerie-hub"
+agent="$root/target/debug/aerie-agent"
+for binary in "$hub" "$agent"; do
+  if [ ! -x "$binary" ]; then
+    echo "$prog: build the binaries first: cargo build -p aerie-hub -p aerie-agent" >&2
+    exit 2
+  fi
+done
+
+dir=$(mktemp -d)
+hub_pid=""
+agent_pid=""
+cleanup() {
+  # A pid from a shell job is the child, and the child is what must stop.
+  for pid in $agent_pid $hub_pid; do
+    if [ -n "$pid" ]; then
+      kill "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+    fi
+  done
+  if [ "$keep" -eq 1 ]; then
+    echo "$prog: kept $dir" >&2
+  else
+    rm -rf "$dir"
+  fi
+}
+trap cleanup EXIT INT TERM
+
+step() {
+  printf '%s: %s\n' "$prog" "$1" >&2
+}
+
+# A port that nothing is listening on, chosen by the kernel and given up. The
+# window between the two calls is small and the script fails loudly if it loses.
+port=$(python3 - <<'PY'
+import socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+s.close()
+PY
+)
+
+step "initialize a hub in $dir"
+printf 'a long smoke password 1\n' | "$hub" --data-dir "$dir" store init --password-stdin \
+  >"$dir/init.log" 2>&1
+
+step "serve on 127.0.0.1:$port"
+"$hub" --data-dir "$dir" serve --bind "127.0.0.1:$port" >"$dir/hub.log" 2>&1 &
+hub_pid=$!
+
+# The listener creates the admin socket before it accepts an agent, and the token
+# command needs the socket's directory to exist rather than the socket itself, so
+# the wait is for the port.
+ready=0
+for _ in $(seq 1 100); do
+  if python3 - "$port" <<'PY'
+import socket
+import sys
+port = int(sys.argv[1])
+s = socket.socket()
+s.settimeout(0.2)
+try:
+    s.connect(("127.0.0.1", port))
+except OSError:
+    sys.exit(1)
+finally:
+    s.close()
+PY
+  then
+    ready=1
+    break
+  fi
+  sleep 0.1
+done
+if [ "$ready" -ne 1 ]; then
+  echo "$prog: the hub did not listen on $port" >&2
+  sed -n '1,40p' "$dir/hub.log" >&2 || true
+  exit 1
+fi
+
+step "issue an enrolment token"
+token=$("$hub" --data-dir "$dir" machine token 2>"$dir/token.log" | tr -d '\r')
+if [ -z "$token" ]; then
+  echo "$prog: no token was printed" >&2
+  exit 1
+fi
+
+step "enrol an agent"
+config="$dir/agent.json"
+# `egress: off` keeps the job out of a network namespace, which an unprivileged
+# test run cannot create. Everything else is the shipped default.
+cat >"$config" <<JSON
+{
+  "mode": "standard",
+  "hub_url": "ws://127.0.0.1:$port",
+  "data_dir": "$dir/agent",
+  "allowed_roots": ["$dir"],
+  "egress": "off"
+}
+JSON
+mkdir -p "$dir/agent"
+"$agent" --config "$config" enrol --hub "ws://127.0.0.1:$port" --token "$token" >"$dir/agent-enrol.log" 2>&1
+
+step "connect the agent"
+"$agent" --config "$config" connect >"$dir/agent.log" 2>&1 &
+agent_pid=$!
+
+machine=""
+for _ in $(seq 1 100); do
+  machine=$("$hub" --data-dir "$dir" machine list --json 2>/dev/null \
+    | python3 -c 'import json,sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    row = json.loads(line)
+    if row.get("status") == "active":
+        print(row["id"])
+        break' || true)
+  if [ -n "$machine" ]; then
+    break
+  fi
+  sleep 0.1
+done
+if [ -z "$machine" ]; then
+  echo "$prog: the machine did not become active" >&2
+  sed -n '1,40p' "$dir/agent.log" >&2 || true
+  exit 1
+fi
+
+# `date` is a read-only binary, so the job needs no approval and no capability
+# beyond the baseline. Its output is the machine's clock, which proves the bytes
+# crossed the session.
+step "run a command on $machine and read its output back"
+printed=$("$hub" --data-dir "$dir" run --machine "$machine" --cwd "$dir" -- date +%s 2>"$dir/run2.log" || true)
+case "$printed" in
+  *[0-9][0-9][0-9][0-9]*)
+    step "the job ran and printed $printed"
+    ;;
+  *)
+    echo "$prog: the job output did not arrive: $printed" >&2
+    sed -n '1,60p' "$dir/run2.log" >&2 || true
+    exit 1
+    ;;
+esac
+
+step "verify the audit chain"
+"$hub" --data-dir "$dir" audit verify >/dev/null 2>&1
+
+step "the smoke run passed"

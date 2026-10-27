@@ -110,6 +110,18 @@ else
   echo "the binaries are not built; skipping the drill"
 fi
 
+echo "== smoke =="
+# The unit tests use a fake agent and speak the protocol on purpose. This runs the
+# two real binaries against each other: enrolment over the wire, the machine
+# becoming active, one job dispatched, its output read back, and the chain checked.
+# It is the only check that would notice a fleet link that compiles and cannot run.
+if [ -x target/debug/aerie-hub ] && [ -x target/debug/aerie-agent ]; then
+  scripts/smoke.sh > /dev/null
+  echo "the hub and agent ran a job end to end"
+else
+  echo "the binaries are not built; skipping the smoke run"
+fi
+
 echo "== sbom =="
 # The bill of materials is checked here and written by the release script, so a
 # change that breaks the generator fails the gate and not the release.
