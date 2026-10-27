@@ -259,6 +259,12 @@ pub enum Command {
         #[command(subcommand)]
         action: RetrospectiveAction,
     },
+    /// Plugin commands for MCP servers and connectors.
+    Plugin {
+        /// The plugin action.
+        #[command(subcommand)]
+        action: PluginAction,
+    },
     /// Machine commands.
     Machine {
         /// The machine action.
@@ -697,6 +703,58 @@ pub enum TaskAction {
     },
     /// Compare every task state with the audit chain and revert an impossible one.
     Reconcile,
+}
+
+/// Plugin actions.
+#[derive(Debug, Subcommand)]
+pub enum PluginAction {
+    /// Verify one signed manifest and install it.
+    Install {
+        /// The manifest file.
+        #[arg(long)]
+        manifest: std::path::PathBuf,
+        /// The signing key, in hex. It is not stored.
+        #[arg(long)]
+        key: String,
+        /// The publisher of this key is known to the host, so a good signature
+        /// makes the plugin verified instead of unverified.
+        #[arg(long)]
+        known_publisher: bool,
+    },
+    /// List the installed plugins.
+    List,
+    /// Show one plugin and its permissions.
+    Show {
+        /// The plugin row identifier.
+        #[arg(long)]
+        id: String,
+    },
+    /// Start one plugin, list its tools, and store them.
+    Handshake {
+        /// The plugin row identifier.
+        #[arg(long)]
+        id: String,
+    },
+    /// Show the tools of every installed plugin.
+    Tools,
+    /// Move one plugin to `quarantined`, so its tools leave the tool list.
+    Quarantine {
+        /// The plugin row identifier.
+        #[arg(long)]
+        id: String,
+    },
+    /// Move one quarantined plugin back to `installed`.
+    Restore {
+        /// The plugin row identifier.
+        #[arg(long)]
+        id: String,
+    },
+    /// Move one plugin to `uninstalled`, so its tools leave the tool list.
+    Uninstall {
+        /// The plugin row identifier.
+        #[arg(long)]
+        id: String,
+    },
 }
 
 /// Acceptance criteria actions.
@@ -1289,6 +1347,7 @@ impl Cli {
             Command::Retrospective { action } => run_retrospective(store.pool(), action).await,
             Command::Machine { action } => run_machine(store.pool(), action).await,
             Command::Model { action } => run_model(store.pool(), action).await,
+            Command::Plugin { action } => run_plugin(store.pool(), action).await,
             Command::Pki { action } => run_pki(store.pool(), action).await,
             Command::Fleet { action } => run_fleet(&data_dir, store.pool(), action).await,
             Command::File { action } => run_file(&data_dir, action).await,
@@ -2655,6 +2714,158 @@ async fn run_unclassified(pool: &sqlx::SqlitePool, action: UnclassifiedAction) -
 /// Returns [`AerieError::Invalid`] when a value is empty or the spend passes
 /// the budget, [`AerieError::NotFound`] when an identifier names no
 /// retrospective, and [`AerieError::Storage`] when the store fails.
+/// Runs one plugin command.
+///
+/// The install path verifies the manifest before a row exists, so a plugin that
+/// does not verify never reaches the store. The handshake starts the server
+/// from the stored manifest, lists its tools, and stores them; a server that
+/// does not answer is quarantined by the transport, and its tools never reach
+/// the tool list.
+async fn run_plugin(pool: &sqlx::SqlitePool, action: PluginAction) -> Result<()> {
+    match action {
+        PluginAction::Install {
+            manifest,
+            key,
+            known_publisher,
+        } => {
+            let text = std::fs::read_to_string(&manifest).map_err(|error| {
+                AerieError::Config(format!("cannot read {}: {error}", manifest.display()))
+            })?;
+            let (parsed, trust) =
+                aerie_mcp::manifest::Manifest::open(&text, &key, known_publisher)?;
+            let verified = matches!(trust, aerie_mcp::manifest::Trust::Verified);
+            let plugin = aerie_store::plugins::install(pool, &parsed, verified).await?;
+            println!(
+                "{}\t{}\t{}\t{}",
+                plugin.id,
+                plugin.plugin_id,
+                plugin.version,
+                trust_label(trust)
+            );
+            tracing::info!(
+                plugin_row = %plugin.id,
+                plugin_id = %plugin.plugin_id,
+                version = %plugin.version,
+                "plugin installed"
+            );
+            Ok(())
+        }
+        PluginAction::List => {
+            for plugin in aerie_store::plugins::list(pool).await? {
+                println!(
+                    "{}\t{}\t{}\t{}\t{}",
+                    plugin.id,
+                    plugin.plugin_id,
+                    plugin.version,
+                    plugin.state.as_str(),
+                    plugin.publisher
+                );
+            }
+            Ok(())
+        }
+        PluginAction::Show { id } => {
+            let plugin = aerie_store::plugins::get(pool, &id)
+                .await?
+                .ok_or_else(|| AerieError::NotFound(format!("plugin {id}")))?;
+            println!("id\t{}", plugin.id);
+            println!("plugin_id\t{}", plugin.plugin_id);
+            println!("kind\t{}", plugin.kind);
+            println!("version\t{}", plugin.version);
+            println!("publisher\t{}", plugin.publisher);
+            println!("state\t{}", plugin.state.as_str());
+            println!("manifest_sha256\t{}", plugin.manifest_sha256);
+            for (kind, value) in aerie_store::plugins::permissions(pool, &id).await? {
+                println!("permission\t{}\t{}", kind.as_str(), value);
+            }
+            Ok(())
+        }
+        PluginAction::Handshake { id } => {
+            let tools = handshake(pool, &id).await?;
+            for tool in &tools {
+                println!("{tool}");
+            }
+            Ok(())
+        }
+        PluginAction::Tools => {
+            for (plugin, tool) in aerie_store::plugins::tools(pool).await? {
+                println!("{plugin}\t{}", tool.tool_name);
+            }
+            Ok(())
+        }
+        PluginAction::Quarantine { id } => {
+            set_plugin_state(pool, &id, PluginState::Quarantined).await
+        }
+        PluginAction::Restore { id } => set_plugin_state(pool, &id, PluginState::Installed).await,
+        PluginAction::Uninstall { id } => {
+            set_plugin_state(pool, &id, PluginState::Uninstalled).await
+        }
+    }
+}
+
+/// Returns the short label of a trust decision.
+fn trust_label(trust: aerie_mcp::manifest::Trust) -> &'static str {
+    match trust {
+        aerie_mcp::manifest::Trust::Verified => "verified",
+        aerie_mcp::manifest::Trust::UnverifiedPublisher => "unverified-publisher",
+        aerie_mcp::manifest::Trust::Refused { .. } => "refused",
+    }
+}
+
+/// The store state that a plugin command moves to.
+type PluginState = aerie_store::plugins::State;
+
+/// Moves one plugin to a state and prints the result.
+async fn set_plugin_state(pool: &sqlx::SqlitePool, id: &str, state: PluginState) -> Result<()> {
+    let plugin = aerie_store::plugins::set_state(pool, id, state).await?;
+    println!("{}\t{}", plugin.id, plugin.state.as_str());
+    tracing::info!(plugin_row = %plugin.id, state = plugin.state.as_str(), "plugin state changed");
+    Ok(())
+}
+
+/// Starts one plugin, lists its tools, stores them, and returns their names.
+async fn handshake(pool: &sqlx::SqlitePool, id: &str) -> Result<Vec<String>> {
+    let plugin = aerie_store::plugins::get(pool, id)
+        .await?
+        .ok_or_else(|| AerieError::NotFound(format!("plugin {id}")))?;
+    if plugin.state != aerie_store::plugins::State::Installed {
+        return Err(AerieError::PolicyDenied(format!(
+            "plugin {id} is {}; only an installed plugin starts",
+            plugin.state.as_str()
+        )));
+    }
+    let manifest = aerie_store::plugins::manifest(pool, id).await?;
+    let roots = manifest
+        .permissions
+        .file_roots
+        .iter()
+        .map(std::path::PathBuf::from)
+        .collect::<Vec<_>>();
+    let mut server = aerie_mcp::stdio::Server::spawn(
+        &manifest.entry_point,
+        &[],
+        &[],
+        &roots,
+        aerie_mcp::stdio::Limits::default(),
+    )?;
+    server
+        .initialize("aerie-hub", env!("CARGO_PKG_VERSION"))
+        .await?;
+    let listed = server.list_tools().await?;
+    let tools = listed
+        .iter()
+        .map(|tool| {
+            let name = aerie_mcp::ToolName::new(&plugin.plugin_id, &tool.name)?;
+            let schema = serde_json::to_string(&tool.input_schema)
+                .map_err(|error| AerieError::Internal(format!("tool schema: {error}")))?;
+            Ok((name.to_string(), schema))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let stored = aerie_store::plugins::record_tools(pool, id, &tools).await?;
+    server.close().await?;
+    tracing::info!(plugin_row = %id, tools = stored, "plugin handshake finished");
+    Ok(tools.into_iter().map(|(name, _)| name).collect())
+}
+
 async fn run_retrospective(pool: &sqlx::SqlitePool, action: RetrospectiveAction) -> Result<()> {
     match action {
         RetrospectiveAction::Open {
@@ -4887,6 +5098,48 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn the_plugin_commands_parse() {
+        let cli = Cli::try_parse_from([
+            "aerie-hub",
+            "plugin",
+            "install",
+            "--manifest",
+            "example.json",
+            "--key",
+            "aa",
+            "--known-publisher",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Plugin {
+                action:
+                    PluginAction::Install {
+                        manifest,
+                        key,
+                        known_publisher,
+                    },
+            } => {
+                assert_eq!(manifest.to_string_lossy(), "example.json");
+                assert_eq!(key, "aa");
+                assert!(known_publisher);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli =
+            Cli::try_parse_from(["aerie-hub", "plugin", "handshake", "--id", "row-1"]).unwrap();
+        match cli.command {
+            Command::Plugin {
+                action: PluginAction::Handshake { id },
+            } => assert_eq!(id, "row-1"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // An unknown state is not a command, so a typo cannot move a plugin.
+        assert!(Cli::try_parse_from(["aerie-hub", "plugin", "disable", "--id", "row-1"]).is_err());
     }
 
     #[test]

@@ -14,6 +14,12 @@ aerie-core.workspace = true
 aerie-installer.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+# The close path signals the whole process group, so a child that starts its
+# own child does not survive the close.
+rustix = { version = "1", features = ["process"] }
 
 [lints]
 workspace = true

@@ -12,6 +12,7 @@
 )]
 
 pub mod manifest;
+pub mod stdio;
 
 use aerie_core::{AerieError, Result};
 

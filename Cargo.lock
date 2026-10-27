@@ -76,6 +76,7 @@ dependencies = [
  "aerie-core",
  "aerie-installer",
  "aerie-llm",
+ "aerie-mcp",
  "aerie-openai-api",
  "aerie-policy",
  "aerie-protocol",
@@ -137,8 +138,10 @@ version = "0.0.0"
 dependencies = [
  "aerie-core",
  "aerie-installer",
+ "rustix",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -194,6 +197,7 @@ name = "aerie-store"
 version = "0.0.0"
 dependencies = [
  "aerie-core",
+ "aerie-mcp",
  "aerie-policy",
  "aes-gcm",
  "argon2",

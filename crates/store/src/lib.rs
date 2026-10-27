@@ -38,6 +38,7 @@ pub mod keystore;
 pub mod master_key;
 pub mod passkey;
 pub mod pki;
+pub mod plugins;
 pub mod pool;
 pub mod recovery;
 pub mod retrospective;
