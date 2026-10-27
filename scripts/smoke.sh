@@ -134,7 +134,8 @@ cat >"$config" <<JSON
   "hub_url": "ws://127.0.0.1:$port",
   "data_dir": "$dir/agent",
   "allowed_roots": ["$dir"],
-  "egress": "off"
+  "egress": "off",
+  "clients": { "pty": true }
 }
 JSON
 mkdir -p "$dir/agent"
@@ -351,6 +352,74 @@ if ! "$hub" --data-dir "$dir" run --machine "$machine" --cwd "$dir" -- date +%s 
   >"$dir/r.out" 2>"$dir/r.err"; then
   echo "$prog: the released fleet refused a job" >&2
   sed -n '1,20p' "$dir/r.err" >&2
+  exit 1
+fi
+
+# The terminal is a different path to the same machine: it carries a grant, opens
+# a pseudo-terminal, and streams bytes back. Its gate is stricter than a job's, so
+# it gets its own capability and its own approved command.
+step "grant proc.pty and open a terminal on $machine"
+"$hub" --data-dir "$dir" machine capability grant "$machine" proc.pty \
+  >>"$dir/hub.log" 2>&1
+kill "$agent_pid" 2>/dev/null || true
+wait "$agent_pid" 2>/dev/null || true
+"$agent" --config "$config" connect >>"$dir/agent.log" 2>&1 &
+agent_pid=$!
+for _ in $(seq 1 100); do
+  if "$hub" --data-dir "$dir" machine list --json 2>/dev/null \
+    | grep -q '"status":"active"'; then
+    break
+  fi
+  sleep 0.1
+done
+
+# The terminal gate refuses a command that is not an absolute path, because a
+# terminal outlives the environment that resolved a name.
+date_bin=$(command -v date)
+touch_bin=$(command -v touch)
+# An R0 terminal needs the capability and no approval: the gate asks for a grant
+# only for a class that always needs one.
+step "an R0 terminal with no approval opens and prints"
+terminal_out=$(timeout 30 "$hub" --data-dir "$dir" pty --machine "$machine" \
+  --cwd "$dir" -- "$date_bin" +%s </dev/null 2>"$dir/pty.err" || true)
+case "$terminal_out" in
+  *[0-9][0-9][0-9][0-9]*)
+    step "the terminal printed back: $(printf '%s' "$terminal_out" | tr -d '\r' | head -1)"
+    ;;
+  *)
+    echo "$prog: the terminal printed nothing usable: $terminal_out" >&2
+    sed -n '1,30p' "$dir/pty.err" >&2
+    exit 1
+    ;;
+esac
+
+# An R2 command in a terminal needs a grant, exactly as it does as a job.
+step "an R2 terminal without an approval is refused"
+if timeout 20 "$hub" --data-dir "$dir" pty --machine "$machine" --cwd "$dir" -- \
+  "$touch_bin" "$dir/pty-probe.txt" </dev/null >"$dir/pty-r2.out" 2>"$dir/pty-r2.err"; then
+  echo "$prog: an R2 terminal opened with no approval" >&2
+  exit 1
+fi
+if ! grep -q "approv" "$dir/pty-r2.err"; then
+  echo "$prog: the terminal was refused for a reason that did not name the approval" >&2
+  sed -n '1,20p' "$dir/pty-r2.err" >&2
+  exit 1
+fi
+
+step "an R2 terminal with an approval opens"
+r2_approval=$("$hub" --data-dir "$dir" approve --machine "$machine" -- \
+  "$touch_bin" "$dir/pty-probe.txt" 2>"$dir/approve-r2pty.log" | tr -d '\r')
+if [ -z "$r2_approval" ]; then
+  echo "$prog: the R2 terminal approval was not issued" >&2
+  sed -n '1,20p' "$dir/approve-r2pty.log" >&2
+  exit 1
+fi
+timeout 30 "$hub" --data-dir "$dir" pty --machine "$machine" --cwd "$dir" \
+  --approval "$r2_approval" -- "$touch_bin" "$dir/pty-probe.txt" </dev/null \
+  >"$dir/pty-r2ok.out" 2>"$dir/pty-r2ok.err" || true
+if [ ! -e "$dir/pty-probe.txt" ]; then
+  echo "$prog: the approved R2 terminal did not run" >&2
+  sed -n '1,30p' "$dir/pty-r2ok.err" >&2
   exit 1
 fi
 
