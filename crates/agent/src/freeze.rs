@@ -578,7 +578,7 @@ mod tests {
         // The child sets the group before it execs. Poll for the group, so the
         // test never guesses with a sleep.
         assert!(
-            wait_for(Duration::from_secs(2), || proc_group(pgid) == Some(pgid)),
+            wait_for(SETTLE, || proc_group(pgid) == Some(pgid)),
             "the child did not enter its own process group"
         );
         (child, pgid)
@@ -608,6 +608,15 @@ mod tests {
         }
         check()
     }
+
+    /// The longest a test waits for a signal to be visible in `/proc`.
+    ///
+    /// A stop or a resume takes effect at once, but the observation is a read of
+    /// `/proc` from a test thread, and a full workspace run can leave that thread
+    /// unscheduled for longer than a short budget allows. The wait is generous
+    /// because it is only paid in full when the signal never arrives, which is
+    /// the case the test exists to catch.
+    const SETTLE: Duration = Duration::from_secs(30);
 
     /// Returns the state of one process.
     #[cfg(target_os = "linux")]
@@ -715,7 +724,7 @@ mod tests {
         );
         assert_eq!(report.listening_sockets, 0);
         assert!(
-            wait_for(Duration::from_secs(2), || proc_state(pgid) == Some('T')),
+            wait_for(SETTLE, || proc_state(pgid) == Some('T')),
             "the child is not in state T after the stop"
         );
         // The stop is verified from the same /proc state that the report reads.
@@ -723,7 +732,7 @@ mod tests {
         assert_eq!(after.live_processes, report.live_processes);
         resume(pgid).unwrap();
         assert!(
-            wait_for(Duration::from_secs(2), || proc_state(pgid) != Some('T')),
+            wait_for(SETTLE, || proc_state(pgid) != Some('T')),
             "the child stayed stopped after the resume"
         );
         clean_up(pgid, &mut child);
@@ -746,7 +755,7 @@ mod tests {
             "the revoke ran after the stop, so the order is wrong"
         );
         drop(states);
-        assert!(wait_for(Duration::from_secs(2), || proc_state(pgid) == Some('T')));
+        assert!(wait_for(SETTLE, || proc_state(pgid) == Some('T')));
         clean_up(pgid, &mut child);
     }
 
@@ -754,9 +763,7 @@ mod tests {
     #[test]
     fn a_failed_egress_revoke_leaves_the_process_running() {
         let (mut child, pgid) = spawn_sleep();
-        assert!(wait_for(Duration::from_secs(2), || {
-            proc_state(pgid) != Some('T')
-        }));
+        assert!(wait_for(SETTLE, || { proc_state(pgid) != Some('T') }));
         let error = freeze(
             pgid,
             None,
@@ -803,7 +810,7 @@ mod tests {
         let report = freeze(pgid, Some(dir.path()), &mut Recording::default()).unwrap();
         assert!(!dir.path().join(CGROUP_FREEZE_FILE).exists());
         assert!(report.live_processes >= 1);
-        assert!(wait_for(Duration::from_secs(2), || proc_state(pgid) == Some('T')));
+        assert!(wait_for(SETTLE, || proc_state(pgid) == Some('T')));
         resume(pgid).unwrap();
         clean_up(pgid, &mut child);
     }

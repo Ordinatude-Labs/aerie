@@ -4093,6 +4093,7 @@ that only lives in a commit message is lost on the next clone.
 | 70 | The chat page could never send an API key, so its HTTP client always failed. | Nothing called `setApiToken`, so the token was always empty and the hub refused every request from the UI with 401 while the page said "Client in use: the HTTP client". §7's own table recorded the surface as done with the transport pending. The page now asks for the hub API key when it talks to the hub, holds it in memory only, rebuilds the client, and refuses to send until it has one. | 7.49.49 |
 | 71 | The Phase 4 table silently left out seven packages that Phase 4 of the plan lists. | The table showed five packages, all `done`, and the phase said `partial` with no row to explain why — while the plan's Phase 4 section also lists capture, the persistence watcher and revert, the 1Password provider and injector, the security centre UI, notification channels, policy what-if replay, and immutable audit export. None is built. The table now carries them as `pending` rows with the evidence checked, the status names the gap, and the closing claim that "every other row is done" is corrected. | 7.49.50 |
 | 72 | The gate failed once on `a_wrong_secret_is_refused`, which asserts a value that another task releases. | The test asserted that the session registry was empty as soon as the rejection arrived, and the slot of the enrolment that the same test performed is released by the session task when its socket drops. Six full runs of the hub binary and two full workspace runs did not reproduce the failure, so the cause is not proven; the assertion now waits up to a second for the registry to settle instead of reading it once, which removes the hazard whether or not it was the cause. | 7.49.51 |
+| 73 | The freeze test gave a signal two seconds to appear in `/proc`, and a loaded machine missed it. | `a_freeze_stops_the_group_and_a_resume_brings_it_back` waits for the stopped state with a two-second budget. Reproduced: under a full workspace run it failed with "the child is not in state T after the stop", and the same test passes alone in eight consecutive runs. The signal is delivered at once and the observation is a `/proc` read from a test thread that a parallel run can leave unscheduled. Every signal wait in the module now uses one 30-second constant, paid in full only when the signal never arrives. | 7.49.51 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -7608,3 +7609,14 @@ What this row is really recording is that a gate which fails once and then passe
 is worse than a gate that fails every time, because the temptation is to rerun it.
 The test now waits; the failure is written down; and the next occurrence has an
 assertion message to read instead of a name in a list.
+
+The next run of the gate failed in a different test, with a message this time: the
+freeze test's two-second budget for a `SIGSTOP` to show as state `T` in `/proc`.
+That one reproduced — it fails under a full workspace run and passes alone eight
+times over — so the two have the same shape and not the same proof. A signal
+arrives at once; the *observation* of it is a file read from a test thread, and a
+parallel run can leave that thread unscheduled for two seconds. The budget for
+every signal wait in that module is one constant now, thirty seconds, and it is
+only ever paid in full when the signal truly never arrived.
+
+Rows 72 and 73 are why the gate is run before a commit and not after one.
