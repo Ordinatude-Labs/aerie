@@ -74,14 +74,17 @@ static FILE_CHANNELS: OnceLock<Mutex<HashMap<String, tokio::sync::mpsc::Unbounde
     OnceLock::new();
 
 /// The pending file results, by request identifier.
-static FILE_RESULTS: OnceLock<Mutex<HashMap<RequestId, tokio::sync::oneshot::Sender<FileResult>>>> =
-    OnceLock::new();
+/// One waiting file request: the machine it went to and its answer channel.
+type PendingFileResults =
+    Mutex<HashMap<RequestId, (String, tokio::sync::oneshot::Sender<FileResult>)>>;
+
+static FILE_RESULTS: OnceLock<PendingFileResults> = OnceLock::new();
 
 fn file_channels() -> &'static Mutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<String>>> {
     FILE_CHANNELS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn file_results() -> &'static Mutex<HashMap<RequestId, tokio::sync::oneshot::Sender<FileResult>>> {
+fn file_results() -> &'static PendingFileResults {
     FILE_RESULTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -370,8 +373,9 @@ impl Drop for FileChannelGuard {
 
 /// Sends one file read or write to a live machine and waits for the result.
 ///
-/// The request travels on the authenticated session of the machine, so the
-/// agent answers only the machine that the hub named.
+/// The request travels on the authenticated session of the machine and the
+/// answer is accepted only from that machine, so one host cannot answer for
+/// another host's file.
 ///
 /// # Errors
 ///
@@ -387,7 +391,7 @@ pub async fn file_request(
     file_results()
         .lock()
         .map_err(|_| AerieError::Internal("the file result map lock".to_owned()))?
-        .insert(request, sender);
+        .insert(request, (machine.to_owned(), sender));
 
     let outcome = send_to_machine(machine, payload, request).await;
     let answer = match outcome {
@@ -438,17 +442,26 @@ async fn send_to_machine(machine: &str, payload: Payload, request: RequestId) ->
 }
 
 /// Hands one file result to the task that waits for it.
-fn on_file_result(result: &FileResult) {
-    let sender = file_results()
-        .lock()
-        .ok()
-        .and_then(|mut pending| pending.remove(&result.request));
+fn on_file_result(result: &FileResult, machine_id: &str) {
+    let sender = file_results().lock().ok().and_then(|mut pending| {
+        let owner = pending.get(&result.request).map(|(owner, _)| owner.clone());
+        match owner {
+            Some(owner) if owner == machine_id => pending.remove(&result.request),
+            _ => None,
+        }
+    });
     match sender {
-        Some(sender) => {
+        Some((_, sender)) => {
             let _ = sender.send(result.clone());
         }
         None => {
-            tracing::warn!(request_id = %result.request, "unexpected file result; dropped");
+            // A result for a request this session was not given is either late
+            // or from a machine that is answering for another machine's file.
+            tracing::warn!(
+                request_id = %result.request,
+                machine_id = %machine_id,
+                "unexpected file result; dropped"
+            );
         }
     }
 }
@@ -867,7 +880,7 @@ where
                                 on_exit(context, handle, &exit).await?;
                             }
                             Payload::FileResult(result) => {
-                                on_file_result(&result);
+                                on_file_result(&result, &handle.machine_id);
                             }
                             Payload::PtyOpened(opened) => {
                                 on_pty_opened(&opened, &handle.machine_id);
@@ -1858,6 +1871,73 @@ mod integration {
                 message: None,
             })
         );
+
+        server.abort();
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_machine_cannot_answer_another_machines_file_request() {
+        let (context, store, owner) = context().await;
+        let listener = bind("127.0.0.1:0", false).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve(listener, Arc::clone(&context), None));
+
+        let mut machines = Vec::new();
+        for _ in 0..2 {
+            let token = aerie_store::enrolment::issue_token(store.pool(), &owner, 600)
+                .await
+                .unwrap();
+            let (machine_id, secret) = enrolled(address, &token.token).await;
+            let mut socket = connect(address, &format!("Aerie {machine_id}:{secret}")).await;
+            socket.send(text(&hello())).await.unwrap();
+            let _ = next_text(&mut socket).await;
+            machines.push((machine_id, socket));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let request = RequestId::new();
+        let payload = Payload::FileRead(aerie_protocol::messages::FileRead {
+            request,
+            path: "/srv/a".to_owned(),
+        });
+        let machine = machines[0].0.to_string();
+        let worker = tokio::spawn(async move { file_request(&machine, payload, request).await });
+        let frame = Envelope::from_bytes(next_text(&mut machines[0].1).await.as_bytes()).unwrap();
+        assert!(matches!(frame.message, Payload::FileRead(_)));
+
+        // The second machine answers a request that was not sent to it.
+        let forged = Envelope {
+            protocol: PROTOCOL_VERSION,
+            request_id: request,
+            message: Payload::FileResult(FileResult {
+                request,
+                path: "/srv/a".to_owned(),
+                data_hex: "dead".to_owned(),
+                error: None,
+            }),
+        };
+        machines[1].1.send(text(&forged)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !worker.is_finished(),
+            "another machine answered this file request"
+        );
+
+        // The machine that was asked still answers it.
+        let honest = Envelope {
+            protocol: PROTOCOL_VERSION,
+            request_id: request,
+            message: Payload::FileResult(FileResult {
+                request,
+                path: "/srv/a".to_owned(),
+                data_hex: "00ff".to_owned(),
+                error: None,
+            }),
+        };
+        machines[0].1.send(text(&honest)).await.unwrap();
+        let result = worker.await.unwrap().unwrap();
+        assert_eq!(result.data_hex, "00ff", "the forged answer was used");
 
         server.abort();
         store.close().await;

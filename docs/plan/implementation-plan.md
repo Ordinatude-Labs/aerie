@@ -4089,6 +4089,7 @@ that only lives in a commit message is lost on the next clone.
 | 66 | A hello could name a different machine than its credential, and nothing compared the two. | The credential names a machine and `Hello.machine_id` names a machine, and the hub read only the credential. A copy of an agent image with a duplicated `agent.json` would present one machine in the credential and another in the hello, and two hosts would share one identity and take each other's jobs. The hub now refuses a session whose two names differ, and the agent refuses a welcome that names a machine other than the one it enrolled as. | 3.2, 7.49.46 |
 | 67 | An agent could write output into, and settle, another machine's job. | The hub stored a `job.output` chunk and a `job.exit` against whatever `job_id` the message named, so a machine that held a valid credential could append to another machine's job and set its exit code: a failed deployment on one host could be reported as `exited 0` on another. `jobs.machine_id` existed and nothing consulted it. `jobs::require_owner` now refuses a job that another machine owns on both paths, and a second `job.exit` for a job that already finished is dropped instead of overwriting a code that a task has already read. | 3.2, 7.49.47 |
 | 68 | One machine could write into another machine's terminal and end its stream. | The live terminal map was keyed by terminal identifier alone, so a `pty.output`, `pty.error`, or `pty.closed` from any session reached the stream of whichever machine owned that identifier. The map stored the owning machine and nothing compared it. Every terminal reply is now answered only for the machine that opened the terminal. | 3.2, 7.49.47 |
+| 69 | One machine could answer another machine's file request. | The waiting-request map was keyed by request identifier alone, so a `file.result` from any session resolved the request the hub had sent to a different machine — a forged read or a forged write receipt. The doc comment claimed the answer came only from the machine that was asked, and nothing checked it. The map now holds the machine and a result from any other machine is dropped. | 3.2, 7.49.48 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -7526,4 +7527,18 @@ The lookup and the removal now both take the session's machine. A reply for a
 terminal that belongs to another machine is dropped with a warning, the same way
 an unknown identifier already was.
 
-See row 68.
+The file path had the third instance. The map of waiting file requests was keyed
+by request identifier alone, and its doc comment said that the answer came from
+the machine that was asked. It did not: any session could send a `file.result`
+naming the identifier and resolve another machine's request, so a read could
+return bytes that the machine never held, and a write could report success for a
+file that was never touched. The map carries the machine now, and a result from
+any other machine is dropped.
+
+Three instances in one section is the point worth recording. Rows 62 to 66 were
+found by reading the messages; rows 67 to 69 by reading the *maps* that the
+handlers use, which is where a message's name turns into a lookup. Every one of
+those maps was keyed by the identifier in the message and held the machine in the
+value, and none of them compared the two.
+
+See rows 68 and 69.
