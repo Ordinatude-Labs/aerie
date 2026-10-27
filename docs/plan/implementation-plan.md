@@ -4064,6 +4064,7 @@ that only lives in a commit message is lost on the next clone.
 | 54 | A credential read asked for `proc.exec.write` and never for `creds.read`. | The risk class decided the capability and nothing else, so a shadow read and an ordinary read asked for the same grant. `needed_capabilities` now adds `creds.read` when any argument is a protected path and `net.egress` when the program is one that reaches the network, so a grant for ordinary execution is not also a grant for a key file or for egress. | 7.10, 7.49.36 |
 | 55 | A container that mounted the host root was R2. | Only `--privileged` was R3, so `-v /:/host` passed as a destructive action rather than a critical one. A bind mount of the host root gives the same power as `--privileged` and is easier to write by accident. The classifier now reads the volume source in both spellings and treats a mount of `/`, `/etc`, `/root`, `/home`, `/var`, `/usr`, or `/boot` as R3. | 7.16, 7.49.36 |
 | 56 | A single-use grant verified as many times as it was asked. | `ApprovalGrant::verify` is a pure check and holds no state, so it cannot answer "has this been used", and the invariant was left to each caller to remember. `GrantLedger::verify_once` checks and records in one call, so a caller that has no ledger of its own cannot spend a grant twice by forgetting to. | 7.10, 7.49.36 |
+| 57 | The backup runbook said encryption and a signature were not implemented, and they were. | The section listed "encryption and a signature over the copy" as work for the release pipeline, while `backup` already wrote AES-256-GCM ciphertext and an Ed25519 signature and `restore` already checked both. A runbook that understates a control is worse than one that overstates it, because the operator stops asking. The section now lists what is actually missing: an off-host target, a scheduled job, and a repeatable drill. It also records the drill numbers and warns that they describe one small store. | 4.4, 7.49.37 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -7230,3 +7231,25 @@ Each is fixed at the layer that owns it: the path list, `needed_capabilities`,
 the container rule, and a `GrantLedger` that checks and records in one call. The
 corpus keeps them fixed, because a case that stops passing fails the build, and
 the completeness test fails if a family loses a case.
+
+#### 7.49.37 A runbook that understated its own control
+
+`docs/operations/backup-and-restore.md` ended with a list of what was not
+implemented, and the first entry said that encryption and a signature over the
+copy were still to come. Both had been implemented and both are checked by the
+restore path: the ciphertext is AES-256-GCM under a per-backup key that the
+master key wraps, and the signature is Ed25519 over the header.
+
+The list was written when it was true and nobody read it again when the code
+changed. That is how a runbook rots, and the direction of the error is what makes
+it serious: an operator who reads that a copy is unencrypted puts it somewhere
+they would not otherwise, or stops taking copies at all.
+
+The drill that found it also produced numbers the runbook can now quote, and a
+warning that goes with them: 598 KB and 85 audit rows backed up in 783 ms and
+restored in 602 ms, with the restored copy listing every task, showing the signed
+criteria set, and verifying its own audit chain. A store with a million audit
+rows will not restore in 602 ms, and the document says so instead of letting the
+number stand as a promise.
+
+See row 57.

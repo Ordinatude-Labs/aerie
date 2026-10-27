@@ -50,8 +50,11 @@ master key wraps. The signature is Ed25519 over the header, with the key you pas
 with `--signing-key`; a key file that another user can read is refused.
 
 ```sh
+# The command appends .enc and .sig, so the argument is a base name.
 aerie-hub backup --to /var/backups/aerie/2026-10-26.db --signing-key /root/release.key
-aerie-hub restore --from /var/backups/aerie/2026-10-26.db.enc --signing-key /root/release.pub
+# Result: 2026-10-26.db.enc and 2026-10-26.db.sig
+aerie-hub restore --from /var/backups/aerie/2026-10-26.db.enc \
+  --to /var/lib/aerie/aerie.db --signing-key /root/release.pub
 ```
 
 `restore` checks the ciphertext hash, then the signature, then decrypts, then
@@ -78,14 +81,30 @@ with the recovery key that the installer printed, and keep both offline.
 6. Run `aerie-hub machine list`. A machine that enrolled after the backup is
    gone from the copy, and it must enrol again with a fresh token.
 
+## Drill result
+
+Status: run on 2026-10-26 on this host, against a populated store.
+
+| Step | Result |
+|---|---|
+| Population | 41 tasks, one signed criteria set, 85 audit rows, 598 KB of database |
+| Backup | 783 ms; the summary reports the audit head, the row count, the schema version, and the signature path |
+| Restore | 602 ms into a new file, with the same audit head and row count as the backup |
+| Use | the restored copy opened, listed all 41 tasks, and showed the signed criteria set with the same hash and signer |
+| Audit chain | verified in the restored copy, 86 rows, one row more than the backup because the restore records itself |
+| Recovery point | the audit head of the backup, which is the last committed transaction before the copy |
+| Recovery time | under two seconds of command time on a store of this size, plus the operator's steps to stop and move directories |
+
+The numbers describe one small store. A store with a million audit rows will not
+restore in 602 ms, and the drill should be repeated at the size the owner expects
+before a release claims a recovery time.
+
 ## Not implemented yet
 
-- Encryption and a signature over the copy. The plan puts both in the release
-  pipeline, and until they land a copy is as safe as the disk it sits on.
 - An off-host target. The command writes a local file; a timer and `rsync`,
   `restic`, or a bucket copy is the operator's job today.
 - A scheduled job in the hub. A systemd timer is the current answer.
-- A restore drill that the doctor can report. Until it exists, the doctor says
-  what the last backup was and nothing about whether it restores.
+- A discovery step that makes the drill above repeatable without a script: today
+  it is a sequence a person runs, and a test that runs it would be better.
 - High availability, which changes the copy strategy because the database is no
   longer the only copy of the truth.

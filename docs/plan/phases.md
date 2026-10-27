@@ -266,7 +266,7 @@ Status: started. Last update 2026-10-26.
 | Residual risk documented | done | `docs/security/threat-model.md`; the boundary, the controls that are narrower than their names, and the four things a release must still prove |
 | Independent security review | pending | the review is an outside action and cannot be performed from this workspace |
 | Two-hub failover, Postgres, and a drain | pending | plan §7.31; the store is SQLite and the hub is a single process, so this is a design change and not a task |
-| Backup and restore drill on the release candidate | pending | needs the release candidate |
+| Backup and restore drill | done on this host, repeatable on a release candidate | `docs/operations/backup-and-restore.md`; 598 KB and 85 audit rows backed up in 783 ms and restored in 602 ms, with the restored copy listing 41 tasks, showing the signed criteria set, and verifying its audit chain |
 | Cross-platform acceptance on Windows and FreeBSD | pending | this host is Linux only; the Windows build exists and has never run |
 | Load tests and fuzzing on the release build | pending | `fuzz/` exists and has not run under the gate |
 
