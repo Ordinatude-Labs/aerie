@@ -4071,6 +4071,7 @@ that only lives in a commit message is lost on the next clone.
 | 61 | The classifier fuzz target had not compiled since a context field was added. | `ClassifyContext` gained `protected_paths`, and `fuzz/fuzz_targets/classifier.rs` still built the struct without it. The fuzz crate sits outside the workspace, so `cargo clippy --workspace` never touched it and no gate step noticed. A fuzz target that does not compile is a target nobody can run, and the repository has been claiming two fuzz targets since Phase 0. `cargo check` on the crate works on the stable toolchain, so the gate now runs it, and the target gained a case that a protected path is never below R3. | 3.2, 7.49.41 |
 | 62 | An approved job could never run. | The hub refused an R2 or R3 task unless an approval existed, told the operator to run `aerie-hub approve`, spent the approval with `consume_and_queue`, and queued the job. The agent then refused any risk class that needs an approval, with "this agent has no approval channel yet". The approval was spent and the work did not happen, and `JobStart` carried an `approval` field that nothing filled and nothing read. The job now carries a `Grant` over `(id, machine_id, action_hash, expiry)`, signed by the hub and verified and spent by the agent through the same check the terminal path already used, and the protocol moves to 1.1. | 7.10, 7.49.42 |
 | 63 | The agent half of the capability exchange had no test, and the field it sends was described wrongly. | `hello.capabilities` was documented as "the capability names that the agent offers", which reads as the set a job will be allowed to use. It is the baseline only: the hub is the authority that adds the owner's grants in its welcome frame and never reads the field. `capabilities_from_welcome` had no test at all, so the only coverage of the exchange was on the hub side, which is the same shape as row 62. Three tests now cover the agent half against the hub's own output shape, and the field says what it is. | 7.10, 7.49.43 |
+| 64 | A grant overrode a missing capability, and then the fix hid the obstacle behind the other one. | The job-grant change returned `allow` as soon as a grant verified, without consulting the decision that row 54 had just taught to require `creds.read` or `net.egress`, so an approval would have allowed a credential read on a machine with no `creds.read`. The first fix checked the capability but treated `decide`'s `ask` as a refusal, so every approved job was refused with the grant's own prompt; the check is now on `is_denied`, and a command that faces both obstacles names both, because advice that omits one sends the operator down a path that cannot succeed. | 7.10, 7.49.44 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -7404,3 +7405,27 @@ granted, and an empty welcome grants nothing. The field says that it is a floor
 and that no decision reads it.
 
 See row 63.
+
+#### 7.49.44 Two fixes that fought each other
+
+Row 54 made `decide` refuse an action whose derived capability the machine does
+not hold. Row 62 made an approved job run by returning `allow` as soon as a
+grant verified. Each was right alone. Together, the second one undid the first:
+a verified grant returned `allow` before anyone looked at the decision, so an
+approval would have allowed a credential read on a machine that holds no
+`creds.read`.
+
+The first repair was also wrong, and the test suite said so at once. It treated
+'any decision that is not `allow`' as a capability refusal, and `decide` answers
+`ask` for every class that needs an approval, which is the grant's own job. So
+every approved job was refused with the grant's prompt as its reason. The
+distinction is `is_denied`: `ask` is what a grant answers, `deny` is what nothing
+answers.
+
+The third version names both obstacles when both are present, and only when the
+grant is also missing. A refusal that says "grant the capability" to an operator
+who has not approved yet, or "approve this" to one whose machine lacks the
+capability, sends them down a path that cannot succeed — which is exactly the
+defect in row 62, one level down.
+
+See row 64.

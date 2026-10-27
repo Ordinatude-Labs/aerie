@@ -70,6 +70,35 @@ pub fn authorise(
             // vector, and this time. A grant is spent on this machine before
             // the job may run.
             if risk.always_needs_approval() {
+                // A command can face two obstacles: a capability this machine
+                // does not hold, and a grant for this exact action. Naming one
+                // and not the other sends the operator on a path that cannot
+                // succeed, which is the defect that let an approved job be
+                // refused with advice that never worked. Both are named, and
+                // the capability comes first because a grant cannot supply it.
+                // `decide` answers `ask` for a class that needs an approval,
+                // which is the grant's job, and `deny` for a capability this
+                // machine does not hold, which no grant can supply. Only the
+                // second one survives a valid grant.
+                if decision.is_denied() {
+                    if grant.is_none() {
+                        return Ok((
+                            Decision::deny(
+                                format!(
+                                    "{}: {}. It also needs a per-action approval; run \
+                                     `aerie-hub approve --machine {machine_id}` for this exact \
+                                     command, and grant the missing capability to this machine \
+                                     first",
+                                    risk.label(),
+                                    decision.reason()
+                                ),
+                                false,
+                            ),
+                            *risk,
+                        ));
+                    }
+                    return Ok((decision, *risk));
+                }
                 let Some(grant) = grant else {
                     return Ok((
                         Decision::deny(
@@ -1108,6 +1137,55 @@ mod tests {
         .unwrap();
         assert!(decision.is_allowed(), "{}", decision.reason());
         assert_eq!(risk, RiskClass::R2);
+    }
+
+    #[test]
+    fn a_grant_does_not_grant_a_missing_capability() {
+        // A credential read is R3, so it needs a grant, and the derived
+        // `creds.read` is a separate question that no grant answers. A machine
+        // with process execution and an approval still may not read a key file.
+        let command = argv(&["cat", "/etc/shadow"]);
+        let grant = signed_grant(
+            "grant-shadow",
+            "machine-1",
+            &command,
+            aerie_core::now_unix() + 300,
+        );
+        let (decision, risk) = check(&command, Some(&grant));
+        assert_eq!(risk, RiskClass::R3);
+        assert!(
+            !decision.is_allowed(),
+            "a grant overrode the missing creds.read capability"
+        );
+        assert!(
+            decision.reason().contains("creds.read"),
+            "the refusal does not name the missing capability: {}",
+            decision.reason()
+        );
+    }
+
+    #[test]
+    fn a_grant_and_the_capability_together_allow_a_credential_read() {
+        let command = argv(&["cat", "/etc/shadow"]);
+        let grant = signed_grant(
+            "grant-shadow-2",
+            "machine-1",
+            &command,
+            aerie_core::now_unix() + 300,
+        );
+        let mut capabilities = caps();
+        capabilities.insert(aerie_policy::Capability::CredsRead);
+        let (decision, risk) = authorise(
+            &grant_config(tempfile::tempdir().unwrap().path()),
+            "machine-1",
+            &bundle(),
+            &capabilities,
+            &command,
+            Some(&grant),
+        )
+        .unwrap();
+        assert!(decision.is_allowed(), "{}", decision.reason());
+        assert_eq!(risk, RiskClass::R3);
     }
 
     #[test]
