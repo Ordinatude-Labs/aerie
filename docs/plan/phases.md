@@ -268,7 +268,8 @@ Status: started. Last update 2026-10-26.
 | Two-hub failover, Postgres, and a drain | pending | plan §7.31; the store is SQLite and the hub is a single process, so this is a design change and not a task |
 | Backup and restore drill | done | `scripts/drill.sh`, part of `scripts/check.sh`; 598 KB and 85 audit rows backed up in 783 ms and restored in 602 ms, and the restored copy lists every task, shows the signed criteria set, and verifies its own audit chain |
 | Cross-platform acceptance on Windows and FreeBSD | pending | this host is Linux only; the Windows build exists and has never run |
-| Load tests and fuzzing on the release build | pending | `fuzz/` exists and has not run under the gate |
+| Parser robustness under generated input | done | `crates/protocol/tests/robustness.rs`; 4,000 generated inputs in three shapes, the property that a refusal is fine and a panic is not, a round-trip check on every accepted document, and an assertion that both outcomes happened so a generator that only produces garbage cannot pass |
+| Fuzzing with coverage guidance | pending | `fuzz/` holds two targets and no nightly toolchain is installed on this host, so a fuzz run has never happened here. The generated-input test is a stand-in and says so |
 
 ## Phase 5 status
 
