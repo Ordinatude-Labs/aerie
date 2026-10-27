@@ -213,6 +213,22 @@ can be attached twice.
 | A retrospective costs a fixed budget | done | the budget is recorded at open time and a spend that would pass it is refused with both numbers in the message |
 | A retrospective opens only on a promoted case | done | `retrospective open-case` reads the case, refuses any other stage with the stage named, and takes the project and subject from the case |
 
+## Phase 10 status
+
+Status: started. Last update 2026-10-26.
+
+| Work package | State | Evidence |
+|---|---|---|
+| Windows installer | done | `installer/windows/`, Inno Setup in a container, a 10.9 MB `.exe` built |
+| Linux packages | done | `installer/linux/`, `.deb`, `.rpm`, and `.tar.gz` from one script in a container |
+| Signed releases | done | `aerie-install sign` writes `SHA256SUMS.sig`, and `aerie-install verify` checks the signature before the hash |
+| Bill of materials as a release artefact | done | `scripts/release.sh` and the release workflow write it before the checksums, so the signature covers it, and the gate checks its shape |
+| Tool namespacing | done | `crates/mcp`, `mcp__<server>__<tool>`, with the prefix refused when absent so a server cannot reach a built-in name |
+| Plugin manifest and trust decision | pending | plan §7.20 |
+| MCP stdio transport: initialize, tools/list, tools/call | pending | plan §7.20 |
+| MCP over Streamable HTTP behind the egress proxy | pending | plan §7.20 |
+| Desktop app (Tauri 2) | pending | `apps/desktop` does not exist. It needs a desktop toolchain and a webview, which this host has no way to build or test, so a scaffold would be unverified code. The same reasoning applies to the macOS package |
+
 ## Phase 5 status
 
 Status: started. Last update 2026-10-26.
