@@ -1,0 +1,105 @@
+# Connecting a client
+
+Status: draft.
+
+The hub serves an OpenAI-compatible API, so a client that speaks the OpenAI
+protocol can send prompts to the fleet. This page gives the settings to paste and
+states the three places where the surface is narrower than the OpenAI one.
+
+Parent: [docs/README.md](../README.md).
+Design source: [Phase 5](../plan/implementation-plan.md#phase-5-openai-compatible-api).
+
+## Before a client can connect
+
+Three commands, in this order.
+
+```console
+$ export AERIE_BASE_URL=https://api.provider.example/v1
+$ export AERIE_MODEL=<the provider's model name>
+$ printf '%s' "$PROVIDER_KEY" | aerie-hub provider test
+```
+
+`provider test` sends one request with the key on standard input, so the key is
+not in the environment and not in the process list. A provider base URL that is
+not `https` is refused unless it is loopback, because a plaintext key crosses
+every hop.
+
+Then issue a key for a client and serve the API:
+
+```console
+$ aerie-hub apikey new --label "continue on the laptop"
+aer_...
+$ aerie-hub api --bind 127.0.0.1:8790
+```
+
+The token prints once. Only its hash is stored, so a lost token is replaced and
+not recovered.
+
+## The settings
+
+| Setting | Value |
+|---|---|
+| Base URL | `http://127.0.0.1:8790/v1` |
+| API key | The `aer_` token from `apikey new` |
+| Model | `aerie`. The name in a request is ignored and the configured provider model is used |
+| Routes | `POST /v1/chat/completions`, `GET /v1/models`, `GET /v1/models/aerie`, `POST /v1/embeddings` |
+| Health | `GET /healthz` takes no key |
+
+The listener is loopback by default. A bind on any other address requires TLS
+**and a client certificate authority**, so the API speaks mutual TLS off loopback:
+an OpenAI SDK client that cannot present a client certificate cannot reach it
+directly. Put the hub behind Tailscale Serve, or run the client on the same
+machine, and point the client at that.
+
+Some clients want a key to be tested on a models list. `GET /v1/models` answers
+one entry, `aerie`, so a client that lists models sees one.
+
+## What a client will and will not get
+
+| Feature | State |
+|---|---|
+| Non-streaming completions | Works. The reply is one message |
+| `stream: true` | Works. The answer is server-sent events, split into 200-character pieces on character boundaries and ended with `[DONE]`. The reply is complete before it is split, so the pieces are not tokens |
+| `tools` | A request that carries tools answers one `aerie_run` tool call when the planner gate allows it, and one sentence of content when it refuses. **Execution does not happen through the API**: run the proposal with `aerie-hub plan --execute` |
+| `usage` | **Absent from the response.** The hub does not account tokens, so a client that reads `usage` gets nothing and a client that bills from it bills nothing |
+| `X-Project` | **Not read.** Keys are not bound to a project |
+| `X-Aerie-Machines` | **Not read.** A key reaches every machine that the owner reaches |
+| Per-key rate limit | **None.** The hub paces calls to the provider with one token bucket for the whole instance |
+| Request body size | 1 MiB. A larger body gets `413` in the OpenAI error shape |
+| Other methods on a route | `405` |
+
+The three bold rows are the difference between "compatible" and "safe to hand to
+a colleague". Until scoping exists, a key is a key to the whole fleet.
+
+## Error shapes
+
+Every refusal uses the OpenAI envelope:
+
+```json
+{ "error": { "message": "…", "type": "…", "code": "…" } }
+```
+
+A wrong or revoked key answers `401` with `the API key is not valid`, and a request
+with no `Authorization` header answers `401` with `the API key is missing`. Each request
+writes one `api.request` audit row with the route, the key hint, the user, the
+status, and the input byte count — never the prompt, the reply, or the key.
+
+## A request without a client
+
+```console
+$ curl -s http://127.0.0.1:8790/v1/chat/completions \
+  -H "Authorization: Bearer $AERIE_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"aerie","messages":[{"role":"user","content":"what is the load on the fleet?"}]}'
+```
+
+CORS is off unless an origin is listed with `aerie-hub api --allow-origin`, so a
+browser client on a development server needs that flag and a server-side client
+does not.
+
+## What is not written yet
+
+This page names no product-specific settings for Cline, Continue, or Open WebUI
+beyond the table above. Each of those clients asks for a base URL, a key, and a
+model name, and the table gives all three; anything beyond that would be a claim
+about a client version that this workspace cannot run.

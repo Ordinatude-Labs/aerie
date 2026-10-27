@@ -286,9 +286,9 @@ Status: started. Last update 2026-10-26.
 ## Phase 5 status
 
 Status: partial. Last update 2026-10-27. The rows below are the part that is built.
-The plan's Phase 5 section also lists scoping, usage, proxy mode, the API approval
-flow, and client documentation, and this build has none of them; they are `pending`
-rows now so the gap is visible instead of assumed.
+The plan's Phase 5 section also lists scoping, usage, proxy mode, and the API
+approval flow, and this build has none of them; they are `pending` rows now so the
+gap is visible instead of assumed.
 
 | Work package | State | Evidence |
 |---|---|---|
@@ -308,7 +308,7 @@ rows now so the gap is visible instead of assumed.
 | Usage accounting | pending | not built. A chat completion response holds no `usage` object, the embedding usage is reported as zero tokens, and the audit row holds the input byte count and the status instead of a token count |
 | Pass-through proxy mode | pending | not built. The API has one mode: the hub's own planner path. A pass-through needs a decision about which provider sees a request that an API key sent |
 | API approval flow for an R2 or R3 request | pending | not built. A tool call that the gate refuses answers one sentence of content, and an approval is a command line act; nothing in the API waits for the owner |
-| Client documentation for Cline, Continue, Open WebUI, and the OpenAI SDK | pending | not written. No page names a client or gives a base URL and a key to paste |
+| Client documentation for Cline, Continue, Open WebUI, and the OpenAI SDK | done | [connecting-a-client.md](../operations/connecting-a-client.md): the three setup commands, the base URL, the key, the model, the routes, the mutual-TLS rule off loopback, and the three gaps a client will meet — no `usage`, no `X-Project`, no `X-Aerie-Machines`. It gives the settings the named clients ask for and says why it claims nothing else about them |
 
 ## Phase 3 status
 
