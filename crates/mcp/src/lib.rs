@@ -11,6 +11,8 @@
     allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, missing_docs)
 )]
 
+pub mod manifest;
+
 use aerie_core::{AerieError, Result};
 
 /// The prefix of a namespaced MCP tool.

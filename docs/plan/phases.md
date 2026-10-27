@@ -224,8 +224,9 @@ Status: started. Last update 2026-10-26.
 | Signed releases | done | `aerie-install sign` writes `SHA256SUMS.sig`, and `aerie-install verify` checks the signature before the hash |
 | Bill of materials as a release artefact | done | `scripts/release.sh` and the release workflow write it before the checksums, so the signature covers it, and the gate checks its shape |
 | Tool namespacing | done | `crates/mcp`, `mcp__<server>__<tool>`, with the prefix refused when absent so a server cannot reach a built-in name |
-| Plugin manifest and trust decision | pending | plan §7.20 |
-| MCP stdio transport: initialize, tools/list, tools/call | pending | plan §7.20 |
+| Plugin manifest and trust decision | done | `crates/mcp/src/manifest.rs`; a strict manifest with an exact version, a closed capability set, exact permission lists that refuse a wildcard, a canonical content hash, a detached signature check, and a trust decision of `Verified`, `UnverifiedPublisher`, or `Refused` |
+| A manifest cannot be used unverified | done | `Manifest::open` loads, checks the hash and the signature, and returns an error for a refused manifest, so the safe path is the only path that returns a value |
+| MCP stdio transport: initialize, tools/list, tools/call | pending | plan §7.20. It needs a framed JSON-RPC client with a per-call timeout, a response size cap, captured stderr, and a sandboxed spawn, which is the next slice |
 | MCP over Streamable HTTP behind the egress proxy | pending | plan §7.20 |
 | Desktop app (Tauri 2) | pending | `apps/desktop` does not exist. It needs a desktop toolchain and a webview, which this host has no way to build or test, so a scaffold would be unverified code. The same reasoning applies to the macOS package |
 

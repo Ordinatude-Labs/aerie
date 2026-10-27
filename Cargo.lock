@@ -136,6 +136,7 @@ name = "aerie-mcp"
 version = "0.0.0"
 dependencies = [
  "aerie-core",
+ "aerie-installer",
  "serde",
  "serde_json",
 ]
