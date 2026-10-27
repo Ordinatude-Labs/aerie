@@ -12,6 +12,112 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{Row, SqlitePool};
 
+/// One audit row, as an export carries it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditRow {
+    /// The row identifier. Rows are numbered in order.
+    pub id: i64,
+    /// When the row was written, in Unix seconds.
+    pub ts: i64,
+    /// Who asked, when a person asked.
+    pub actor_user_id: Option<String>,
+    /// The machine, when the action belongs to one.
+    pub machine_id: Option<String>,
+    /// The action name.
+    pub action: String,
+    /// The detail, as the JSON text that the chain hashes.
+    pub detail_json: String,
+    /// The hash of the row before this one.
+    pub prev_hash: String,
+    /// The hash of this row.
+    pub hash: String,
+}
+
+/// Reads the audit rows after one identifier, in order.
+///
+/// `after` is exclusive, so a caller that exports repeatedly passes the last
+/// identifier of the previous export and never writes a row twice.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when `limit` is outside `1..=100_000`, and a
+/// storage error when the query fails.
+pub async fn rows_after(pool: &SqlitePool, after: i64, limit: i64) -> Result<Vec<AuditRow>> {
+    if !(1..=100_000).contains(&limit) {
+        return Err(AerieError::Invalid(format!(
+            "a read of {limit} audit rows is outside 1..=100000"
+        )));
+    }
+    let rows = sqlx::query(
+        "SELECT id, ts, actor_user_id, machine_id, action, detail_json, prev_hash, hash \
+         FROM audit_events WHERE id > ? ORDER BY id ASC LIMIT ?",
+    )
+    .bind(after)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in &rows {
+        out.push(AuditRow {
+            id: row.try_get("id")?,
+            ts: row.try_get("ts")?,
+            actor_user_id: row.try_get("actor_user_id")?,
+            machine_id: row.try_get("machine_id")?,
+            action: row.try_get("action")?,
+            detail_json: row.try_get("detail_json")?,
+            prev_hash: row.try_get("prev_hash")?,
+            hash: row.try_get("hash")?,
+        });
+    }
+    Ok(out)
+}
+
+/// Checks the chain of a list of rows.
+///
+/// The first row must link to the hash the caller expects, which is the genesis
+/// hash for a full export and the last hash of the previous one for a partial
+/// export.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when a detail is not JSON or a hash does not
+/// match.
+pub fn check_rows(rows: &[AuditRow], expected_prev: &str) -> Result<()> {
+    let mut expected = expected_prev.to_owned();
+    for row in rows {
+        let detail: Value = serde_json::from_str(&row.detail_json).map_err(|e| {
+            AerieError::Storage(format!(
+                "audit row {} holds invalid detail JSON: {e}",
+                row.id
+            ))
+        })?;
+        let recomputed = row_hash(
+            row.id,
+            row.ts,
+            row.actor_user_id.as_deref(),
+            row.machine_id.as_deref(),
+            &row.action,
+            &detail,
+            &row.prev_hash,
+        )?;
+        if row.prev_hash != expected {
+            return Err(AerieError::Storage(format!(
+                "audit row {} does not link to the row before it",
+                row.id
+            )));
+        }
+        if recomputed != row.hash {
+            return Err(AerieError::Storage(format!(
+                "audit row {} does not match its own hash",
+                row.id
+            )));
+        }
+        expected.clone_from(&row.hash);
+    }
+    Ok(())
+}
+
 /// The result of a chain check.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]

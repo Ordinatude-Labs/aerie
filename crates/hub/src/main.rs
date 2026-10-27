@@ -11,6 +11,7 @@
 mod admin;
 mod api;
 mod ask;
+mod audit_export;
 mod broker;
 mod caldav;
 mod cli;

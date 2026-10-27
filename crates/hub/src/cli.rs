@@ -1508,6 +1508,29 @@ pub enum StoreAction {
 pub enum AuditAction {
     /// Verify the hash chain.
     Verify,
+    /// Write an export with a signed manifest.
+    Export {
+        /// The body file to write. The manifest goes beside it, as
+        /// `<path>.manifest.json`. An existing file is not overwritten.
+        #[arg(long)]
+        out: PathBuf,
+        /// Export the rows after this identifier. Use the last identifier of
+        /// the previous export, so a series of exports never repeats a row.
+        #[arg(long, default_value_t = 0)]
+        after: i64,
+        /// The most rows to export.
+        #[arg(long, default_value_t = 10_000)]
+        limit: i64,
+    },
+    /// Check an export against its manifest.
+    VerifyExport {
+        /// The body file.
+        #[arg(long)]
+        body: PathBuf,
+        /// The manifest file.
+        #[arg(long)]
+        manifest: PathBuf,
+    },
 }
 
 impl Cli {
@@ -1752,27 +1775,132 @@ impl Cli {
                 )
                 .await
             }
-            Command::Audit {
-                action: AuditAction::Verify,
-            } => {
-                let report = verify_chain(store.pool()).await?;
-                tracing::info!(
-                    count = report.count,
-                    ok = report.ok,
-                    head_hash = %report.head_hash,
-                    "audit chain checked"
-                );
-                if report.ok {
-                    Ok(())
-                } else {
-                    Err(AerieError::Storage(format!(
-                        "the audit chain is broken at row {:?}",
-                        report.first_bad_id
-                    )))
+            Command::Audit { action } => match action {
+                AuditAction::Verify => {
+                    let report = verify_chain(store.pool()).await?;
+                    tracing::info!(
+                        count = report.count,
+                        ok = report.ok,
+                        head_hash = %report.head_hash,
+                        "audit chain checked"
+                    );
+                    if report.ok {
+                        Ok(())
+                    } else {
+                        Err(AerieError::Storage(format!(
+                            "the audit chain is broken at row {:?}",
+                            report.first_bad_id
+                        )))
+                    }
                 }
-            }
+                AuditAction::Export { out, after, limit } => {
+                    export_audit(&data_dir, store.pool(), &out, after, limit).await
+                }
+                AuditAction::VerifyExport { body, manifest } => {
+                    verify_audit_export(&data_dir, &body, &manifest)
+                }
+            },
         }
     }
+}
+
+/// Writes an audit export and its manifest.
+///
+/// The body is written to a temporary file and renamed, so a reader never sees a
+/// half-written export. An existing body is refused: an export is an immutable
+/// record, and replacing one would destroy the evidence that it existed.
+async fn export_audit(
+    data_dir: &Path,
+    pool: &sqlx::SqlitePool,
+    out: &Path,
+    after: i64,
+    limit: i64,
+) -> Result<()> {
+    if out.exists() {
+        return Err(AerieError::Invalid(format!(
+            "{} already exists; an export is not overwritten",
+            out.display()
+        )));
+    }
+    let rows = aerie_store::audit::rows_after(pool, after, limit).await?;
+    if rows.is_empty() {
+        // Not an error: it says the cursor is current, which is what a scheduled
+        // export needs to hear.
+        println!("no audit rows after {after}");
+        return Ok(());
+    }
+    // The rows are checked before anything is written, so a broken chain is a
+    // refusal and not a file that a reader has to notice for itself.
+    aerie_store::audit::check_rows(&rows, &rows[0].prev_hash)?;
+    let master = load_master_key(data_dir)?;
+    let text = crate::audit_export::body(&rows)?;
+    let manifest = crate::audit_export::manifest(&rows, &text, &master)?;
+    let partial = out.with_extension("partial");
+    std::fs::write(&partial, text.as_bytes())
+        .map_err(|e| AerieError::Storage(format!("write {}: {e}", partial.display())))?;
+    std::fs::rename(&partial, out)
+        .map_err(|e| AerieError::Storage(format!("rename {}: {e}", partial.display())))?;
+    let manifest_path = manifest_path(out);
+    let body = serde_json::to_string_pretty(&manifest)
+        .map_err(|e| AerieError::Internal(format!("render the manifest: {e}")))?;
+    std::fs::write(&manifest_path, body.as_bytes())
+        .map_err(|e| AerieError::Storage(format!("write {}: {e}", manifest_path.display())))?;
+    println!(
+        "{} rows {} to {} written to {}; head {}",
+        manifest.count,
+        manifest.from_id,
+        manifest.to_id,
+        out.display(),
+        manifest.head_hash
+    );
+    tracing::info!(
+        count = manifest.count,
+        from_id = manifest.from_id,
+        to_id = manifest.to_id,
+        body_sha256 = %manifest.body_sha256,
+        "audit export written"
+    );
+    Ok(())
+}
+
+/// Loads the master key, and refuses to create one.
+///
+/// An export is signed with the key this hub already has. Creating a key here
+/// would sign with a key that no earlier export used and that no reader holds,
+/// so a missing key is an error and not a fresh start.
+fn load_master_key(data_dir: &Path) -> Result<aerie_store::secret_store::MasterKey> {
+    let path = data_dir.join("master.key");
+    if !path.is_file() {
+        return Err(AerieError::NotFound(format!(
+            "no master key at {}; this hub cannot sign an audit export",
+            path.display()
+        )));
+    }
+    aerie_store::secret_store::MasterKey::load_or_create(&path)
+}
+
+/// Returns the manifest path for a body path.
+fn manifest_path(out: &Path) -> PathBuf {
+    let mut name = out.as_os_str().to_owned();
+    name.push(".manifest.json");
+    PathBuf::from(name)
+}
+
+/// Checks an audit export against its manifest.
+fn verify_audit_export(data_dir: &Path, body: &Path, manifest: &Path) -> Result<()> {
+    let text = std::fs::read_to_string(body)
+        .map_err(|e| AerieError::Config(format!("read {}: {e}", body.display())))?;
+    let manifest_text = std::fs::read_to_string(manifest)
+        .map_err(|e| AerieError::Config(format!("read {}: {e}", manifest.display())))?;
+    let parsed: crate::audit_export::Manifest = serde_json::from_str(&manifest_text)
+        .map_err(|e| AerieError::Invalid(format!("the manifest is not readable: {e}")))?;
+    let master = load_master_key(data_dir)?;
+    let count = crate::audit_export::verify(&text, &parsed, &master)?;
+    println!(
+        "{count} rows {} to {} verified; head {}",
+        parsed.from_id, parsed.to_id, parsed.head_hash
+    );
+    Ok(())
 }
 
 /// Writes a backup and reports it.
@@ -5591,6 +5719,94 @@ fn print_review(review: &aerie_store::mail::Review) {
 mod tests {
     use super::*;
     use aerie_store::Store;
+
+    #[tokio::test]
+    async fn an_audit_export_is_written_and_verified_against_its_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("aerie.db")).await.unwrap();
+        bootstrap_owner(store.pool(), "owner", "a long password 1", "Default")
+            .await
+            .unwrap();
+        append_audit(store.pool(), None, None, "test.one", &json!({ "n": 1 }))
+            .await
+            .unwrap();
+        append_audit(store.pool(), None, None, "test.two", &json!({ "n": 2 }))
+            .await
+            .unwrap();
+        aerie_store::secret_store::MasterKey::from_bytes([21u8; 32])
+            .write_new(&dir.path().join("master.key"))
+            .unwrap();
+        let body = dir.path().join("audit.jsonl");
+        export_audit(dir.path(), store.pool(), &body, 0, 100)
+            .await
+            .unwrap();
+        let manifest = manifest_path(&body);
+        assert!(body.is_file(), "the export wrote no body");
+        assert!(manifest.is_file(), "the export wrote no manifest");
+
+        verify_audit_export(dir.path(), &body, &manifest).unwrap();
+
+        // A second export of the same range is refused, and the body is kept.
+        let error = export_audit(dir.path(), store.pool(), &body, 0, 100)
+            .await
+            .expect_err("an export was overwritten");
+        assert_eq!(error.code(), "invalid");
+        let kept = std::fs::read_to_string(&body).unwrap();
+        assert!(kept.contains("test.two"));
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_export_with_no_new_rows_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("aerie.db")).await.unwrap();
+        bootstrap_owner(store.pool(), "owner", "a long password 1", "Default")
+            .await
+            .unwrap();
+        append_audit(store.pool(), None, None, "test.one", &json!({}))
+            .await
+            .unwrap();
+        aerie_store::secret_store::MasterKey::from_bytes([22u8; 32])
+            .write_new(&dir.path().join("master.key"))
+            .unwrap();
+        let body = dir.path().join("audit.jsonl");
+        export_audit(dir.path(), store.pool(), &body, 0, 100)
+            .await
+            .unwrap();
+        let last = aerie_store::audit::rows_after(store.pool(), 0, 100)
+            .await
+            .unwrap();
+        let cursor = last.last().unwrap().id;
+        // The second run has nothing to add, so it writes no file and says so
+        // instead of failing a scheduled export.
+        let again = dir.path().join("audit-2.jsonl");
+        export_audit(dir.path(), store.pool(), &again, cursor, 100)
+            .await
+            .unwrap();
+        assert!(!again.exists(), "an empty export wrote a file");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_audit_export_without_a_master_key_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("aerie.db")).await.unwrap();
+        bootstrap_owner(store.pool(), "owner", "a long password 1", "Default")
+            .await
+            .unwrap();
+        append_audit(store.pool(), None, None, "test.one", &json!({}))
+            .await
+            .unwrap();
+        // The data directory has a database and no key, which is the state a
+        // half-copied directory is in.
+        let body = dir.path().join("audit.jsonl");
+        let error = export_audit(dir.path(), store.pool(), &body, 0, 100)
+            .await
+            .expect_err("an export was signed without a key");
+        assert_eq!(error.code(), "not_found");
+        assert!(!body.exists(), "the export wrote a body it did not sign");
+        store.close().await;
+    }
 
     #[tokio::test]
     async fn a_policy_what_if_reads_the_command_line_and_changes_no_job() {

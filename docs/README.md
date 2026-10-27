@@ -102,6 +102,7 @@ This folder is the design source of record. A code change that alters behaviour 
 | [doctor.md](operations/doctor.md) | Pre-flight and post-change checks. |
 | [backup-and-restore.md](operations/backup-and-restore.md) | An encrypted, signed copy of the database, the restore path, and the drill the doctor reads. |
 | [upgrade-and-rollback.md](operations/upgrade-and-rollback.md) | Upgrade and rollback. |
+| [audit-export.md](operations/audit-export.md) | An immutable audit export with a signed manifest: how to write one, how to check one, and what it does not do. |
 | [windows-installer.md](operations/windows-installer.md) | The Windows installer: what it does, how to build it in a container, and how to sign it. |
 | [linux-packages.md](operations/linux-packages.md) | The Debian package, the RPM, and the shell installer. |
 | [macos-package.md](operations/macos-package.md) | The macOS `.pkg`: written, never run, and deferred to the next version. |
