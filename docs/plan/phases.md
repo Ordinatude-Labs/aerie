@@ -263,7 +263,7 @@ Status: started. Last update 2026-10-26.
 |---|---|---|
 | A red-team corpus that fails the build on a regression | done | `crates/policy/tests/redteam.rs`; eight families with at least three cases each, 30 cases, a completeness test that fails on a deletion, and every case runs against the real classifier |
 | The five gaps the corpus found are closed | done | a browser cookie database is R3 and needs `creds.read`, a credential read asks for `creds.read`, a network binary asks for `net.egress`, a container that mounts the host root is R3, and `GrantLedger::verify_once` refuses a second use of one grant |
-| Residual risk documented | in progress | `docs/security/threat-model.md` |
+| Residual risk documented | done | `docs/security/threat-model.md`; the boundary, the controls that are narrower than their names, and the four things a release must still prove |
 | Independent security review | pending | the review is an outside action and cannot be performed from this workspace |
 | Two-hub failover, Postgres, and a drain | pending | plan §7.31; the store is SQLite and the hub is a single process, so this is a design change and not a task |
 | Backup and restore drill on the release candidate | pending | needs the release candidate |

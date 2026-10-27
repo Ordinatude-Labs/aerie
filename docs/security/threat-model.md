@@ -78,6 +78,34 @@ These actions are refused from any remote session:
 
 ## Residual risk
 
+Status: reviewed 2026-10-26, after Phase 9 and the Phase 12 red-team corpus.
+
+### Outside the boundary
+
 - A compromised host with root access is outside the agent boundary. Use a dedicated virtual machine for the highest assurance.
 - A user who approves without reading is a risk that no control removes. The UI must show the full command and the diff.
 - A provider that ignores its stated data handling is outside the control of Aerie. Choose the provider with that in mind.
+- An independent security review has not been performed. Everything below was found by the people who wrote the code, which is the weakest form of review there is.
+
+### Controls that are narrower than they look
+
+- **The injection label is a heuristic.** A message that addresses an assistant is labelled from a fixed phrase list. A message that says the same thing in words the list does not hold is not labelled. The label is a warning for a human and never a decision by the code.
+- **The network declaration is a list, not a boundary.** `net.egress` is required for programs that exist to reach the network. A build tool or a script can reach it too, and what stops that is the network namespace, not the list.
+- **The capability derivation covers two additions.** A credential read adds `creds.read` and a network client adds `net.egress`. A future capability that an action implies has to be added to the derivation, and nothing fails if it is forgotten.
+- **Single use needs a record, and the policy layer's record is in memory.** `GrantLedger` proves the rule, and the hub spends the approval row in the transaction that queues the job while the agent keeps an append-only file. A caller that uses none of the three has no single use.
+- **A frozen job is released to a kill.** A hold keeps the process state for triage and never resumes it, because the output pipes belong to a stream task that ended at the freeze. Resuming needs a task that can be attached twice.
+- **A send is recorded and, without `--submit`, nothing leaves.** The record says so on standard error. With `--submit` the record is written after the server accepts, so `sent` means the server took the message, and it says nothing about what the recipient does with it.
+- **A time zone is a stored label.** The calendar stores the zone with the event and nothing converts it. Two zones that differ are shown as they were given, and an arithmetic conflict across zones is not detected.
+- **The plugin transports are one request per connection.** An MCP HTTP server is reached without a session and without event streams, and a server that requires either is refused with a message saying so.
+- **The MCP sandbox wrapper is applied by the caller.** `Server::spawn` starts a child with the declared roots and does not itself apply `setpriv`, the namespace, Landlock, or seccomp. The caller does, and a caller that forgets is not stopped by this type.
+
+### Things a release must still prove
+
+- The sandbox profiles block the red-team corpus on Windows and FreeBSD. The corpus runs on Linux and the other two platforms have never run it.
+- A backup restores into a working hub, measured against a target recovery time.
+- The load numbers hold at the machine count the owner expects.
+- The release artefacts are reproducible from the tag.
+
+### Why this section exists
+
+A residual-risk list that holds only what an attacker outside the house can do is a list that flatters the build. The section above holds the controls that are narrower than their names, because those are the ones an owner will rely on without checking.
