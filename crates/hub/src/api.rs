@@ -81,6 +81,73 @@ pub struct Options {
     /// The origins that may call the API from a browser. An empty list denies
     /// every browser origin.
     pub allow_origins: Vec<String>,
+    /// The requests that one key may make in a minute. Zero turns the limit off.
+    pub requests_per_minute: u32,
+}
+
+/// A caller that presented a valid key.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Caller {
+    /// The key row identifier, which is what a limit is kept for.
+    pub key_id: String,
+    /// The user that the key belongs to.
+    pub user_id: String,
+}
+
+/// A token bucket for one key.
+struct Bucket {
+    tokens: f64,
+    filled_at: std::time::Instant,
+}
+
+/// The per-key rate limiter.
+///
+/// Each key gets a bucket that holds [`Options::requests_per_minute`] requests
+/// and refills at that rate. The state lives in this process, so a restart
+/// refills every bucket: a limit that survived a restart would need a table and
+/// a transaction on every request, and this control exists to stop a runaway
+/// client, not to bill one.
+struct Limiter {
+    limit: u32,
+    buckets: std::sync::Mutex<std::collections::HashMap<String, Bucket>>,
+}
+
+impl Limiter {
+    fn new(limit: u32) -> Self {
+        Self {
+            limit,
+            buckets: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// Takes one token for a key. False means the key is over its limit.
+    fn allow(&self, key_id: &str) -> bool {
+        if self.limit == 0 {
+            return true;
+        }
+        let capacity = f64::from(self.limit);
+        let per_second = capacity / 60.0;
+        let now = std::time::Instant::now();
+        let Ok(mut buckets) = self.buckets.lock() else {
+            // A poisoned lock is not a reason to refuse a request, and it is not
+            // a reason to ignore the limit either: refuse and let the operator
+            // read the log.
+            tracing::error!("the rate limiter lock is poisoned; the request is refused");
+            return false;
+        };
+        let bucket = buckets.entry(key_id.to_owned()).or_insert(Bucket {
+            tokens: capacity,
+            filled_at: now,
+        });
+        let elapsed = now.duration_since(bucket.filled_at).as_secs_f64();
+        bucket.tokens = (bucket.tokens + elapsed * per_second).min(capacity);
+        bucket.filled_at = now;
+        if bucket.tokens < 1.0 {
+            return false;
+        }
+        bucket.tokens -= 1.0;
+        true
+    }
 }
 
 /// The reply source that the listener calls after it checks a caller.
@@ -88,8 +155,8 @@ pub struct Options {
 /// The listener takes this trait, so a test injects a fake and needs no store
 /// and no provider.
 pub trait Api: Send + Sync {
-    /// Returns the user id for a token, or `None` when the token is not valid.
-    fn user_for_token(&self, token: &str) -> impl Future<Output = Result<Option<String>>> + Send;
+    /// Returns the caller for a token, or `None` when the token is not valid.
+    fn caller_for_token(&self, token: &str) -> impl Future<Output = Result<Option<Caller>>> + Send;
 
     /// Asks one question for an authenticated user and returns the reply.
     fn ask(&self, user_id: &str, prompt: &str) -> impl Future<Output = Result<String>> + Send;
@@ -99,6 +166,15 @@ pub trait Api: Send + Sync {
 
     /// Returns the configured model name that a reply reports.
     fn model(&self) -> &str;
+
+    /// Returns true when this key may make a request now.
+    ///
+    /// The default allows every request, which is what a test fake wants. The
+    /// listener asks once per authenticated request, and a refusal is answered
+    /// as `429` in the OpenAI error shape.
+    fn allow_request(&self, _key_id: &str) -> bool {
+        true
+    }
 
     /// Returns the store pool for the audit rows, or `None` when the caller
     /// keeps no audit log.
@@ -116,21 +192,32 @@ struct Hub {
     pool: SqlitePool,
     broker: crate::broker::Broker,
     config: Config,
+    limiter: Limiter,
 }
 
 impl Hub {
-    fn new(pool: SqlitePool, config: Config) -> Self {
+    fn new(pool: SqlitePool, config: Config, requests_per_minute: u32) -> Self {
         Self {
             pool,
             broker: crate::broker::Broker::new(),
             config,
+            limiter: Limiter::new(requests_per_minute),
         }
     }
 }
 
 impl Api for Hub {
-    async fn user_for_token(&self, token: &str) -> Result<Option<String>> {
-        aerie_store::api_keys::verify(&self.pool, token).await
+    async fn caller_for_token(&self, token: &str) -> Result<Option<Caller>> {
+        Ok(aerie_store::api_keys::verify(&self.pool, token)
+            .await?
+            .map(|verified| Caller {
+                key_id: verified.key_id,
+                user_id: verified.user_id,
+            }))
+    }
+
+    fn allow_request(&self, key_id: &str) -> bool {
+        self.limiter.allow(key_id)
     }
 
     async fn ask(&self, user_id: &str, prompt: &str) -> Result<String> {
@@ -239,7 +326,11 @@ pub async fn serve(
     crate::provider::set_audit_pool(store.pool().clone());
     serve_listener(
         listener,
-        Arc::new(Hub::new(store.pool().clone(), config)),
+        Arc::new(Hub::new(
+            store.pool().clone(),
+            config,
+            options.requests_per_minute,
+        )),
         tls,
         options,
     )
@@ -477,10 +568,11 @@ async fn chat<A: Api>(
     if method != "POST" {
         return method_not_allowed("use POST for /v1/chat/completions");
     }
-    let (token, user_id) = match authenticate(state, headers, peer, CHAT_PATH).await {
+    let (token, caller) = match authenticate(state, headers, peer, CHAT_PATH).await {
         Ok(pair) => pair,
         Err(response) => return response,
     };
+    let user_id = caller.user_id;
 
     let body = &raw[end..];
     let response = turn(state, &user_id, body).await;
@@ -518,10 +610,11 @@ async fn embeddings<A: Api>(
     if method != "POST" {
         return method_not_allowed("use POST for /v1/embeddings");
     }
-    let (_token, user_id) = match authenticate(state, headers, peer, EMBEDDINGS_PATH).await {
+    let (_token, caller) = match authenticate(state, headers, peer, EMBEDDINGS_PATH).await {
         Ok(pair) => pair,
         Err(response) => return response,
     };
+    let user_id = caller.user_id;
 
     let body = &raw[end..];
     if body.len() > MAX_BODY_BYTES {
@@ -572,7 +665,7 @@ async fn authenticate<A: Api>(
     headers: &[&str],
     peer: SocketAddr,
     route: &str,
-) -> std::result::Result<(String, String), Response> {
+) -> std::result::Result<(String, Caller), Response> {
     let Some(token) = bearer_token(headers) else {
         refuse(state, route, peer).await;
         return Err(error_response(
@@ -580,8 +673,17 @@ async fn authenticate<A: Api>(
             "the API key is missing",
         ));
     };
-    match state.user_for_token(&token).await {
-        Ok(Some(user_id)) => Ok((token, user_id)),
+    match state.caller_for_token(&token).await {
+        Ok(Some(caller)) => {
+            if !state.allow_request(&caller.key_id) {
+                refuse(state, route, peer).await;
+                return Err(error_response(
+                    ApiErrorCode::RateLimitExceeded,
+                    "this API key is over its request limit; try again in a minute",
+                ));
+            }
+            Ok((token, caller))
+        }
         Ok(None) => {
             refuse(state, route, peer).await;
             Err(error_response(
@@ -614,7 +716,7 @@ async fn models<A: Api>(
         return method_not_allowed("use GET for the model list");
     }
     let user_id = match authenticate(state, headers, peer, path).await {
-        Ok((_token, user_id)) => user_id,
+        Ok((_token, caller)) => caller.user_id,
         Err(response) => return response,
     };
     let created = now_seconds();
@@ -1141,6 +1243,9 @@ mod tests {
         reply: String,
         pool: Option<SqlitePool>,
         endpoint: Option<FakeEndpoint>,
+        /// The requests that this fake accepts per key before it refuses, or
+        /// `None` for no limit.
+        limit: Option<std::sync::atomic::AtomicUsize>,
     }
 
     /// A provider endpoint on loopback that [`crate::provider::call`] can reach.
@@ -1156,6 +1261,7 @@ mod tests {
                 reply: reply.to_owned(),
                 pool: None,
                 endpoint: None,
+                limit: None,
             }
         }
     }
@@ -1172,12 +1278,23 @@ mod tests {
         br#"{"model":"ignored","messages":[{"role":"user","content":"prompt-secret-7c1"}]}"#;
 
     impl Api for Fake {
-        async fn user_for_token(&self, token: &str) -> Result<Option<String>> {
+        async fn caller_for_token(&self, token: &str) -> Result<Option<Caller>> {
             if token == GOOD_TOKEN || token == "test-token" {
-                Ok(Some("user-1".to_owned()))
+                Ok(Some(Caller {
+                    key_id: token.to_owned(),
+                    user_id: "user-1".to_owned(),
+                }))
             } else {
                 Ok(None)
             }
+        }
+
+        fn allow_request(&self, _key_id: &str) -> bool {
+            let Some(limit) = &self.limit else {
+                return true;
+            };
+            let previous = limit.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            previous < 2
         }
 
         async fn ask(&self, user_id: &str, prompt: &str) -> Result<String> {
@@ -1336,6 +1453,7 @@ mod tests {
         let (address, _) = start_with(Options {
             ui_dir: Some(ui),
             allow_origins: Vec::new(),
+            requests_per_minute: 0,
         })
         .await;
         (address, dir)
@@ -1396,6 +1514,65 @@ mod tests {
             .fetch_all(pool)
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_key_over_its_limit_is_refused_with_429() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut fake = Fake::with_reply("the reply");
+        fake.limit = Some(std::sync::atomic::AtomicUsize::new(0));
+        let state = Arc::new(fake);
+        let options = Arc::new(canonical_options(Options::default()).await.unwrap());
+        tokio::spawn(serve_listener(listener, Arc::clone(&state), None, options));
+
+        // The fake allows two requests and then refuses, so the third is the
+        // one that must carry the OpenAI rate-limit shape.
+        let mut statuses = Vec::new();
+        let mut last = serde_json::Value::Null;
+        for _ in 0..3 {
+            let (status, body) = send(
+                address,
+                &head("POST", CHAT_PATH, Some("test-token"), BODY.len()),
+                BODY,
+            )
+            .await;
+            statuses.push(status);
+            last = body;
+        }
+        assert_eq!(statuses, [200, 200, 429]);
+        assert_eq!(last["error"]["type"], "aerie_error");
+        assert_eq!(last["error"]["code"], "ratelimitexceeded");
+        assert!(
+            statuses.contains(&429) && state.prompts.lock().unwrap().len() == 2,
+            "the refused request still reached the provider"
+        );
+    }
+
+    #[test]
+    fn the_limiter_holds_a_limit_per_key_and_zero_turns_it_off() {
+        let limiter = Limiter::new(2);
+        assert!(limiter.allow("a"));
+        assert!(limiter.allow("a"));
+        assert!(!limiter.allow("a"), "a third request passed a limit of two");
+        // Another key has its own bucket.
+        assert!(limiter.allow("b"));
+        // A limit of zero is off.
+        assert!(Limiter::new(0).allow("c"));
+    }
+
+    #[test]
+    fn the_limiter_refills_at_one_sixtieth_of_its_limit_each_second() {
+        // A minute of 60 is one request a second. The bucket starts full, so a
+        // caller drains it, waits, and gets a token back. The wait can only be
+        // longer than asked, which refills more, so this cannot flake downwards.
+        let limiter = Limiter::new(60);
+        for _ in 0..60 {
+            assert!(limiter.allow("a"));
+        }
+        assert!(!limiter.allow("a"), "a full bucket gave a 61st request");
+        std::thread::sleep(std::time::Duration::from_millis(1_100));
+        assert!(limiter.allow("a"), "the bucket did not refill");
     }
 
     #[tokio::test]
@@ -1472,6 +1649,7 @@ mod tests {
             reply: "the reply".to_owned(),
             pool: Some(store.pool().clone()),
             endpoint: None,
+            limit: None,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -1579,6 +1757,7 @@ mod tests {
         let (address, _) = start_with(Options {
             ui_dir: None,
             allow_origins: vec!["http://127.0.0.1:5173".to_owned()],
+            requests_per_minute: 0,
         })
         .await;
         let (status, head, _) =
@@ -1716,6 +1895,7 @@ mod tests {
                 broker: crate::broker::Broker::new(),
                 base_url,
             }),
+            limit: None,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -1761,6 +1941,7 @@ mod tests {
             reply: "the reply".to_owned(),
             pool: Some(store.pool().clone()),
             endpoint: None,
+            limit: None,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -1800,6 +1981,7 @@ mod tests {
             reply: "the reply".to_owned(),
             pool: Some(store.pool().clone()),
             endpoint: None,
+            limit: None,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -1875,6 +2057,7 @@ mod tests {
         let (address, _) = start_with(Options {
             ui_dir: None,
             allow_origins: vec!["http://127.0.0.1:5173".to_owned()],
+            requests_per_minute: 0,
         })
         .await;
         let request = "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: test\r\nOrigin: http://127.0.0.1:5173\r\n\r\n";
@@ -1903,6 +2086,7 @@ mod tests {
         let (address, _) = start_with(Options {
             ui_dir: None,
             allow_origins: vec!["http://127.0.0.1:5173".to_owned()],
+            requests_per_minute: 0,
         })
         .await;
         let request = "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: test\r\nOrigin: http://evil.example\r\n\r\n";
@@ -1921,6 +2105,7 @@ mod tests {
         let (address, _) = start_with(Options {
             ui_dir: None,
             allow_origins: vec!["http://127.0.0.1:5173".to_owned()],
+            requests_per_minute: 0,
         })
         .await;
         let request = "POST /v1/chat/completions HTTP/1.1\r\nHost: test\r\nOrigin: http://127.0.0.1:5173\r\nAuthorization: Bearer test-token\r\nContent-Type: application/json\r\nContent-Length: 69\r\n\r\n{\"model\":\"ignored\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
@@ -1995,6 +2180,7 @@ mod tests {
         let (address, _) = start_with(Options {
             ui_dir: None,
             allow_origins: vec!["http://127.0.0.1:5173".to_owned()],
+            requests_per_minute: 0,
         })
         .await;
         let (status, head, _) = raw(

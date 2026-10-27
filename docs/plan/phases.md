@@ -286,9 +286,10 @@ Status: started. Last update 2026-10-26.
 ## Phase 5 status
 
 Status: partial. Last update 2026-10-27. The rows below are the part that is built.
-The plan's Phase 5 section also lists scoping, usage, proxy mode, and the API
-approval flow, and this build has none of them; they are `pending` rows now so the
-gap is visible instead of assumed.
+The plan's Phase 5 section also lists project binding, key scopes, the
+`X-Aerie-Machines` header, usage accounting, proxy mode, and the API approval flow,
+and this build has none of them; they are `pending` rows now so the gap is visible
+instead of assumed.
 
 | Work package | State | Evidence |
 |---|---|---|
@@ -304,7 +305,7 @@ gap is visible instead of assumed.
 | API keys bound to a project, with `X-Project` | pending | not built. There is no project table or column, and the header is not read. It needs the project model from §7.45 or a smaller key-scope model, and a decision about which of the two is the seam |
 | Per-key model and machine scopes | pending | not built. `api_keys` holds the user, the label, the hint, the hash, and the dates, and `api_keys::verify` returns the user identifier only, so a scope has nowhere to live and nothing to enforce it |
 | `X-Aerie-Machines` scope header | pending | not built. The string appears nowhere in the workspace |
-| Per-key rate limit | pending | not built. `crates/hub/src/broker.rs` paces provider calls with a token bucket for the whole hub, which is a different control from a limit on one key |
+| Per-key rate limit | done | a token bucket per key row in `crates/hub/src/api.rs`, `--requests-per-minute` (default 60, `0` turns it off), answered as `429` in the OpenAI error shape with one refusal row and no provider call. The bucket fills at limit/60 a second, the state is in-process so a restart refills it, and `api_keys::verify` now returns the key identifier that the bucket is kept for (the audit row can name the key as well). 3 tests |
 | Usage accounting | pending | not built. A chat completion response holds no `usage` object, the embedding usage is reported as zero tokens, and the audit row holds the input byte count and the status instead of a token count |
 | Pass-through proxy mode | pending | not built. The API has one mode: the hub's own planner path. A pass-through needs a decision about which provider sees a request that an API key sent |
 | API approval flow for an R2 or R3 request | pending | not built. A tool call that the gate refuses answers one sentence of content, and an approval is a command line act; nothing in the API waits for the owner |

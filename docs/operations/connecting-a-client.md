@@ -64,12 +64,12 @@ one entry, `aerie`, so a client that lists models sees one.
 | `usage` | **Absent from the response.** The hub does not account tokens, so a client that reads `usage` gets nothing and a client that bills from it bills nothing |
 | `X-Project` | **Not read.** Keys are not bound to a project |
 | `X-Aerie-Machines` | **Not read.** A key reaches every machine that the owner reaches |
-| Per-key rate limit | **None.** The hub paces calls to the provider with one token bucket for the whole instance |
+| Per-key rate limit | 60 requests a minute per key by default, with `aerie-hub api --requests-per-minute N` to change it and `0` to turn it off. A key over the limit gets `429` and does not reach the provider |
 | Request body size | 1 MiB. A larger body gets `413` in the OpenAI error shape |
 | Other methods on a route | `405` |
 
-The three bold rows are the difference between "compatible" and "safe to hand to
-a colleague". Until scoping exists, a key is a key to the whole fleet.
+The two bold rows are the difference between "compatible" and "safe to hand to a
+colleague". Until scoping exists, a key is a key to the whole fleet.
 
 ## Error shapes
 

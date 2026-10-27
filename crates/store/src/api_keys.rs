@@ -104,7 +104,16 @@ pub async fn issue(pool: &SqlitePool, user_id: &str, label: &str) -> Result<Issu
     Ok(Issued { id, token, hint })
 }
 
-/// Returns the user identifier when the token matches a live key.
+/// A key that matched a token.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Verified {
+    /// The key row identifier, so a caller can name the key it met.
+    pub key_id: String,
+    /// The user that the key belongs to.
+    pub user_id: String,
+}
+
+/// Returns the key and its user when the token matches a live key.
 ///
 /// A wrong, unknown, or revoked token returns `Ok(None)`, never an error, so a
 /// caller cannot tell the cases apart. A match records `last_used_at`.
@@ -112,7 +121,7 @@ pub async fn issue(pool: &SqlitePool, user_id: &str, label: &str) -> Result<Issu
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the query or the update fails.
-pub async fn verify(pool: &SqlitePool, token: &str) -> Result<Option<String>> {
+pub async fn verify(pool: &SqlitePool, token: &str) -> Result<Option<Verified>> {
     let computed = hash_token(token);
     let row = sqlx::query(
         "SELECT id, user_id, secret_hash FROM api_keys \
@@ -135,7 +144,10 @@ pub async fn verify(pool: &SqlitePool, token: &str) -> Result<Option<String>> {
         .bind(&id)
         .execute(pool)
         .await?;
-    Ok(Some(user_id))
+    Ok(Some(Verified {
+        key_id: id,
+        user_id,
+    }))
 }
 
 /// Revokes one key.
@@ -241,10 +253,9 @@ mod tests {
             issued.token.chars().take(12).collect::<String>()
         );
 
-        assert_eq!(
-            verify(store.pool(), &issued.token).await.unwrap(),
-            Some(user_id.clone())
-        );
+        let first = verify(store.pool(), &issued.token).await.unwrap().unwrap();
+        assert_eq!(first.user_id, user_id);
+        assert_eq!(first.key_id, issued.id);
         let used: Option<i64> =
             sqlx::query_scalar("SELECT last_used_at FROM api_keys WHERE id = ?")
                 .bind(&issued.id)
@@ -254,7 +265,10 @@ mod tests {
         assert!(used.is_some());
 
         assert_eq!(
-            verify(store.pool(), &issued.token).await.unwrap(),
+            verify(store.pool(), &issued.token)
+                .await
+                .unwrap()
+                .map(|verified| verified.user_id),
             Some(user_id)
         );
         store.close().await;

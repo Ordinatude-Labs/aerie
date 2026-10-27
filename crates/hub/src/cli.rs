@@ -113,6 +113,9 @@ pub enum Command {
         /// An origin that may call the API from a browser, for example `http://127.0.0.1:5173`. Repeat for more.
         #[arg(long = "allow-origin", value_name = "ORIGIN")]
         allow_origins: Vec<String>,
+        /// The requests that one API key may make in a minute. Zero turns the limit off.
+        #[arg(long, default_value_t = 60)]
+        requests_per_minute: u32,
         /// The listener certificate chain, in PEM form. Required for a non-loopback bind.
         #[arg(long, value_name = "PEM", requires_all = ["tls_key", "client_ca"])]
         tls_cert: Option<PathBuf>,
@@ -1745,6 +1748,7 @@ impl Cli {
                 bind,
                 ui_dir,
                 allow_origins,
+                requests_per_minute,
                 tls_cert,
                 tls_key,
                 client_ca,
@@ -1771,6 +1775,7 @@ impl Cli {
                     crate::api::Options {
                         ui_dir,
                         allow_origins,
+                        requests_per_minute,
                     },
                 )
                 .await
