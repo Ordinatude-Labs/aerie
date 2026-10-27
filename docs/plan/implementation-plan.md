@@ -4092,6 +4092,7 @@ that only lives in a commit message is lost on the next clone.
 | 69 | One machine could answer another machine's file request. | The waiting-request map was keyed by request identifier alone, so a `file.result` from any session resolved the request the hub had sent to a different machine — a forged read or a forged write receipt. The doc comment claimed the answer came only from the machine that was asked, and nothing checked it. The map now holds the machine and a result from any other machine is dropped. | 3.2, 7.49.48 |
 | 70 | The chat page could never send an API key, so its HTTP client always failed. | Nothing called `setApiToken`, so the token was always empty and the hub refused every request from the UI with 401 while the page said "Client in use: the HTTP client". §7's own table recorded the surface as done with the transport pending. The page now asks for the hub API key when it talks to the hub, holds it in memory only, rebuilds the client, and refuses to send until it has one. | 7.49.49 |
 | 71 | The Phase 4 table silently left out seven packages that Phase 4 of the plan lists. | The table showed five packages, all `done`, and the phase said `partial` with no row to explain why — while the plan's Phase 4 section also lists capture, the persistence watcher and revert, the 1Password provider and injector, the security centre UI, notification channels, policy what-if replay, and immutable audit export. None is built. The table now carries them as `pending` rows with the evidence checked, the status names the gap, and the closing claim that "every other row is done" is corrected. | 7.49.50 |
+| 72 | The gate failed once on `a_wrong_secret_is_refused`, which asserts a value that another task releases. | The test asserted that the session registry was empty as soon as the rejection arrived, and the slot of the enrolment that the same test performed is released by the session task when its socket drops. Six full runs of the hub binary and two full workspace runs did not reproduce the failure, so the cause is not proven; the assertion now waits up to a second for the registry to settle instead of reading it once, which removes the hazard whether or not it was the cause. | 7.49.51 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -7585,3 +7586,25 @@ view under `ui/src` for the security centre, no notifier, no what-if, no export.
 The status stays `partial` and names them.
 
 See row 71.
+
+#### 7.49.51 A failure that could not be reproduced
+
+`./scripts/check.sh` failed once, in one test, and the same test passed alone, six
+times in a row as a binary, and twice as part of the whole workspace. The exact
+assertion was not captured, so the cause is an inference and this row says so.
+
+The inference has something behind it: the test asserts that the session registry
+is empty, immediately after a rejection, in a test that first enrolled a machine
+over the same context. That enrolment's socket is dropped by a helper, and the
+slot is released by the session task when it notices, which is not the caller's
+thread. An assertion of emptiness at that moment is racy by construction, whether
+or not it was what failed.
+
+The assertion waits now. That is the smaller of the two changes available: the
+larger one would be to make the registry signal a drop synchronously, which would
+change a production path to satisfy a test.
+
+What this row is really recording is that a gate which fails once and then passes
+is worse than a gate that fails every time, because the temptation is to rerun it.
+The test now waits; the failure is written down; and the next occurrence has an
+assertion message to read instead of a name in a list.

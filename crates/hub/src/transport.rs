@@ -3122,6 +3122,21 @@ mod integration {
         store.close().await;
     }
 
+    /// Waits for the session registry to empty after a socket is dropped.
+    ///
+    /// A dropped socket is noticed by the session task, not by the caller, so a
+    /// test that asserts emptiness straight away can observe the session of the
+    /// enrolment that just finished.
+    async fn registry_settles(context: &Arc<HubContext>) -> bool {
+        for _ in 0..50 {
+            if context.registry.is_empty().unwrap_or(false) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
     #[tokio::test]
     async fn a_wrong_secret_is_refused() {
         let (context, store, owner) = context().await;
@@ -3144,7 +3159,10 @@ mod integration {
                 ..
             })
         ));
-        assert!(context.registry.is_empty().unwrap());
+        assert!(
+            registry_settles(&context).await,
+            "the refused session left a slot behind"
+        );
 
         server.abort();
         store.close().await;
