@@ -4091,6 +4091,7 @@ that only lives in a commit message is lost on the next clone.
 | 68 | One machine could write into another machine's terminal and end its stream. | The live terminal map was keyed by terminal identifier alone, so a `pty.output`, `pty.error`, or `pty.closed` from any session reached the stream of whichever machine owned that identifier. The map stored the owning machine and nothing compared it. Every terminal reply is now answered only for the machine that opened the terminal. | 3.2, 7.49.47 |
 | 69 | One machine could answer another machine's file request. | The waiting-request map was keyed by request identifier alone, so a `file.result` from any session resolved the request the hub had sent to a different machine — a forged read or a forged write receipt. The doc comment claimed the answer came only from the machine that was asked, and nothing checked it. The map now holds the machine and a result from any other machine is dropped. | 3.2, 7.49.48 |
 | 70 | The chat page could never send an API key, so its HTTP client always failed. | Nothing called `setApiToken`, so the token was always empty and the hub refused every request from the UI with 401 while the page said "Client in use: the HTTP client". §7's own table recorded the surface as done with the transport pending. The page now asks for the hub API key when it talks to the hub, holds it in memory only, rebuilds the client, and refuses to send until it has one. | 7.49.49 |
+| 71 | The Phase 4 table silently left out seven packages that Phase 4 of the plan lists. | The table showed five packages, all `done`, and the phase said `partial` with no row to explain why — while the plan's Phase 4 section also lists capture, the persistence watcher and revert, the 1Password provider and injector, the security centre UI, notification channels, policy what-if replay, and immutable audit export. None is built. The table now carries them as `pending` rows with the evidence checked, the status names the gap, and the closing claim that "every other row is done" is corrected. | 7.49.50 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -7562,3 +7563,25 @@ the header that the request carries. It was run with the `setApiToken` call
 removed first and fails there, so it measures the wiring and not the mock.
 
 See row 70.
+
+#### 7.49.50 A phase table that agreed with itself
+
+Phase 4 said `partial` and every row in its table said `done`, and the file's
+closing paragraph said every row in Phases 0 to 5 was `done`. Three statements
+that cannot all be true, and the one that was wrong is the interesting one: the
+table was not the whole of Phase 4. The plan lists capture, the persistence
+watcher and its revert, the 1Password provider and the injector, the security
+centre, notification channels, what-if replay, and an immutable audit export, and
+none of them exists in this workspace.
+
+The first repair was to change the status to `complete`, which was worse than the
+original defect: it asserted a fact the code does not support. The audit caught it
+before the commit, because the sentence that replaced the status named a scope
+decision — that those packages are Version 2 — and the plan says no such thing.
+
+The table now carries a `pending` row for each of the seven, with the check that
+established it: no capture code, no file-watch dependency, no `op://` string, no
+view under `ui/src` for the security centre, no notifier, no what-if, no export.
+The status stays `partial` and names them.
+
+See row 71.

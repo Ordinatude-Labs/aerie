@@ -137,7 +137,11 @@ The running record of what the build proved is plan
 
 ### Phase 4 status
 
-Status: partial. Last update 2026-10-26.
+Status: partial. Last update 2026-10-27. Every row in the table below is `done`,
+and the phase is still partial because the plan's Phase 4 section lists packages
+that this build does not have and that the table used to leave out. They are rows
+with the state `pending` below now, so the gap is visible instead of assumed.
+None of them has been deferred by a decision; they are simply not built.
 
 | Work package | State | Evidence |
 |---|---|---|
@@ -147,6 +151,13 @@ Status: partial. Last update 2026-10-26.
 | Policy classification | done | `crates/policy`, R0 to R3, hard deny |
 | Software verification of an install | done | migration 0013, `crates/store/src/artefacts.rs`, `aerie-hub artefact verify`; an R3 installer job names a file with a verified hash and signature, the hash is rechecked at queue time and again in the agent before it executes |
 | Audit coverage of every sensitive action | done | Jobs, files, terminals, machines, capabilities, approvals, the fleet, backups, chat turns, planner steps, API requests and refusals, and provider calls are recorded, each with an identifier, a length, or a duration and never with a secret, a prompt, or a reply |
+| Capture: screenshots, audio, video, clipboard, input events | pending | not built. `crates/policy/src/capability.rs` names the permission and there is no capture code, so no control is exercised and none can be claimed |
+| Persistence watcher and auto-revert | pending | not built. No file-watch dependency is in the workspace and no revert path exists beyond the artefact hash check |
+| 1Password provider and the injector | pending | not built. The string `op://` appears nowhere in the workspace, and there is no one-way pipe injector |
+| Security centre UI | pending | not built. No view or route under `ui/src` covers alerts, pause, kill switch, process or egress monitor, or integrity status |
+| Notification channels and rules | pending | not built. No notifier, quiet hours, digest, or channel transport exists |
+| Policy what-if replay | pending | not built |
+| Immutable audit export with a signed manifest | pending | not built. The audit chain verifies locally and there is no export path |
 
 ## Phase 6 status
 
@@ -338,9 +349,10 @@ Status: complete, with three items carried into Phase 2 by dependency. Last upda
 | macOS `.pkg` | The owner has no Mac to test on. The scripts in `installer/macos/` are written and have never run, and an installer nobody has executed is not an installer. It moves to the next version, where it can be built and run on a Mac before it is offered. |
 | Desktop app (Tauri 2) | This host cannot build or run one: it needs a webview, a desktop toolchain, and a target to launch the result on. The UI that the app would wrap already exists in `ui/` and is served by the hub, so the app adds a shell and not a feature. A scaffold that nobody has launched is the same class of artefact as the macOS package, and it waits for the same reason. |
 
-Nothing else is deferred. Every other row in Phases 0 to 5 is `done`, or names the
-control it cannot have in this build: Landlock and seccomp need `unsafe` or a
-crate the workspace forbids.
+Nothing else is deferred. Every other row in Phases 0 to 5 is `done`, names a
+control it cannot have in this build (Landlock and seccomp need `unsafe` or a
+crate the workspace forbids), or is `pending` with the missing work named. Phase 4
+carries seven such rows and they are the reason its status says partial.
 
 ### Phase 1 gate
 
