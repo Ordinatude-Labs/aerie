@@ -10,25 +10,42 @@ import {
   VListItem,
   VListItemSubtitle,
   VListItemTitle,
+  VTextField,
   VTextarea,
 } from 'vuetify/components'
 import { createHttpChatClient, createMockChatClient } from '../api/chat'
 import type { ChatClient, ChatMessage } from '../api/chat'
-import { apiConfig } from '../api/config'
+import { apiConfig, setApiToken } from '../api/config'
 
 const props = defineProps<{ client?: ChatClient }>()
 
 const config = apiConfig()
-const fallbackClient = config.baseUrl === ''
-  ? createMockChatClient()
-  : createHttpChatClient(config)
-const client = computed<ChatClient>(() => props.client ?? fallbackClient)
+const fallbackClient = ref<ChatClient>(
+  config.baseUrl === ''
+    ? createMockChatClient()
+    : createHttpChatClient(config),
+)
+// The hub refuses a chat request without an API key, and the key is not built
+// into the page, so the operator supplies it once per page load.
+const tokenInput = ref<string>('')
+const signedIn = ref<boolean>(config.token !== '')
+const client = computed<ChatClient>(() => props.client ?? fallbackClient.value)
 const clientLabel = computed<string>(() => {
   if (props.client != null) {
     return 'a client from the parent'
   }
   return config.baseUrl === '' ? 'the mock client' : 'the HTTP client'
 })
+const needsToken = computed<boolean>(
+  () => props.client == null && config.baseUrl !== '' && !signedIn.value,
+)
+
+function signIn(): void {
+  setApiToken(tokenInput.value)
+  fallbackClient.value = createHttpChatClient(apiConfig())
+  signedIn.value = apiConfig().token !== ''
+  tokenInput.value = ''
+}
 
 const messages = ref<ChatMessage[]>([])
 const prompt = ref<string>('')
@@ -44,7 +61,7 @@ function messageOf(cause: unknown): string {
 }
 
 async function handleSend(): Promise<void> {
-  if (busy.value || prompt.value.trim() === '') {
+  if (busy.value || needsToken.value || prompt.value.trim() === '') {
     return
   }
   const text = prompt.value.trim()
@@ -100,6 +117,26 @@ async function handleSend(): Promise<void> {
         >
           {{ error }}
         </VAlert>
+        <div
+          v-if="needsToken"
+          class="d-flex align-center ga-4 mb-4"
+          data-testid="token-row"
+        >
+          <VTextField
+            v-model="tokenInput"
+            data-testid="token"
+            density="compact"
+            label="Hub API key"
+            type="password"
+            @keydown.enter.prevent="signIn"
+          />
+          <VBtn
+            data-testid="sign-in"
+            @click="signIn"
+          >
+            Use key
+          </VBtn>
+        </div>
         <VTextarea
           v-model="prompt"
           data-testid="prompt"

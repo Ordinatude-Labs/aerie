@@ -4090,6 +4090,7 @@ that only lives in a commit message is lost on the next clone.
 | 67 | An agent could write output into, and settle, another machine's job. | The hub stored a `job.output` chunk and a `job.exit` against whatever `job_id` the message named, so a machine that held a valid credential could append to another machine's job and set its exit code: a failed deployment on one host could be reported as `exited 0` on another. `jobs.machine_id` existed and nothing consulted it. `jobs::require_owner` now refuses a job that another machine owns on both paths, and a second `job.exit` for a job that already finished is dropped instead of overwriting a code that a task has already read. | 3.2, 7.49.47 |
 | 68 | One machine could write into another machine's terminal and end its stream. | The live terminal map was keyed by terminal identifier alone, so a `pty.output`, `pty.error`, or `pty.closed` from any session reached the stream of whichever machine owned that identifier. The map stored the owning machine and nothing compared it. Every terminal reply is now answered only for the machine that opened the terminal. | 3.2, 7.49.47 |
 | 69 | One machine could answer another machine's file request. | The waiting-request map was keyed by request identifier alone, so a `file.result` from any session resolved the request the hub had sent to a different machine — a forged read or a forged write receipt. The doc comment claimed the answer came only from the machine that was asked, and nothing checked it. The map now holds the machine and a result from any other machine is dropped. | 3.2, 7.49.48 |
+| 70 | The chat page could never send an API key, so its HTTP client always failed. | Nothing called `setApiToken`, so the token was always empty and the hub refused every request from the UI with 401 while the page said "Client in use: the HTTP client". §7's own table recorded the surface as done with the transport pending. The page now asks for the hub API key when it talks to the hub, holds it in memory only, rebuilds the client, and refuses to send until it has one. | 7.49.49 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -7542,3 +7543,22 @@ those maps was keyed by the identifier in the message and held the machine in th
 value, and none of them compared the two.
 
 See rows 68 and 69.
+
+#### 7.49.49 A client with no way to be given a key
+
+The chat page chose between a mock client and the HTTP client by whether a base
+URL was configured, and the HTTP client took a token. `setApiToken` existed to
+supply it and nothing called it, so the token was the empty string for the life
+of every page load. With `VITE_AERIE_API` set the page showed "Client in use: the
+HTTP client" and every send was refused with 401 — the control was present, wired
+up, and mute.
+
+The page asks for the key now, when and only when it talks to the hub. The key is
+held in memory and never in local storage, which is the reason `setApiToken`
+exists rather than a config field, and Send is refused until the key is in.
+
+The test mounts the page with no client injected, stubs the base URL, and reads
+the header that the request carries. It was run with the `setApiToken` call
+removed first and fails there, so it measures the wiring and not the mock.
+
+See row 70.

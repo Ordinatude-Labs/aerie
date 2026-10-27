@@ -302,7 +302,7 @@ Status: started. Last update 2026-10-26.
 | Conversations and the first chat turn | done | migration 0010, `crates/store/src/conversations.rs`, `aerie-hub ask`, `chat.turn` audit with lengths only |
 | System prompt with fleet facts | done | `crates/hub/src/prompt.rs`, hashed into the `chat.turn` audit, with a fallback when a fact cannot be read |
 | Planner and orchestrator | done | `crates/hub/src/planner.rs`: strict JSON proposal, policy gate that refuses R2 and R3, bounded loop over the admin channel, `planner.step` audit per executed step |
-| Chat surface in the UI | done | `ui/src/views/ChatView.vue` with a mocked client, 6 view tests, route `/chat`; the hub HTTP transport is pending |
+| Chat surface in the UI | done | `ui/src/views/ChatView.vue` against the hub's `POST /v1/chat/completions`: it takes the hub API key in memory, refuses to send until it has one, and switches to the mock client only when no base URL is configured. 12 view tests, route `/chat`, and one test that reads the bearer header off the request |
 | Approval grants for R2 | done | migration 0011, `crates/store/src/approvals.rs`, `aerie-hub approve` and `approvals`; a grant is single use, consumed in the same transaction as the job insert, and signed with HMAC-SHA256 under a key derived from the master key, so an edited row is refused |
 
 ## Phase 2 status

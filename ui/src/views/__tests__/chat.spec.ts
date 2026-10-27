@@ -4,6 +4,7 @@ import { VBtn } from 'vuetify/components'
 import ChatView from '../ChatView.vue'
 import { vuetify } from '../../plugins/vuetify'
 import { createHttpChatClient, createMockChatClient } from '../../api/chat'
+import { setApiToken } from '../../api/config'
 import type { ChatClient, ChatSendResult } from '../../api/chat'
 
 interface DeferredSend {
@@ -196,5 +197,36 @@ describe('createHttpChatClient', () => {
     expect(url).toBe('https://hub.example/v1/chat/completions')
     expect(init?.method).toBe('POST')
     expect((init?.headers as Record<string, string>)?.Authorization).toBe('Bearer secret-token')
+  })
+})
+
+describe('ChatView against the hub API', () => {
+  it('asks for the key, and the request carries it once supplied', async () => {
+    vi.stubEnv('VITE_AERIE_API', 'http://hub.test')
+    const seen: RequestInit[] = []
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      seen.push(init ?? {})
+      return new Response(
+        JSON.stringify({ id: 'conv-1', choices: [{ message: { content: 'pong' } }] }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )
+    }))
+
+    const wrapper = mount(ChatView, { global: { plugins: [vuetify] } })
+    expect(wrapper.find('[data-testid="token-row"]').exists()).toBe(true)
+
+    await wrapper.get('[data-testid="token"] input').setValue('hub-key')
+    await wrapper.get('[data-testid="sign-in"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="token-row"]').exists()).toBe(false)
+
+    await sendPrompt(wrapper, 'ping')
+    expect(wrapper.text()).toContain('pong')
+    const headers = seen[0]?.headers as Record<string, string>
+    expect(headers.Authorization).toBe('Bearer hub-key')
+
+    setApiToken('')
+    vi.unstubAllEnvs()
+    vi.unstubAllGlobals()
   })
 })
