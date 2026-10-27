@@ -4048,6 +4048,7 @@ that only lives in a commit message is lost on the next clone.
 | 47 | A spill test failed once in ten runs and left one number and no evidence. | `a_chunk_past_the_limit_spills` read the spill file back after the write returned `Ok` and got zero bytes once, under the load of the whole-workspace test run. Nine later runs, including three of the whole store suite and two of the whole workspace, passed. The test now reads the file length before the content and asserts both, so the next failure names its own cause: a zero length means the write did not land, and a correct length with a short read means the read did. Nothing is retried and no assertion is weakened. | 7.2, 7.49.30 |
 | 48 | Entering a case held the machine and left its running work running. | The lane's entry held the machine, which stops new dispatch, and did nothing about the jobs already running, so the case was frozen on paper and the bot kept working. The freeze path existed and had no reachable caller: a cancel is the only thing that reaches the agent, and no code asked for an unclassified cancel. Entry now asks the machine's running jobs to stop with the `unclassified` reason, so the agent revokes egress, stops the group, verifies the stop, and records the report before the kill. A test proves the job row carries that reason, and a second proves that a case without a machine stops nothing. | 7.40, 7.49.31 |
 | 49 | The task reconciler reverted a finished task to itself. | A terminal state has no successors, so a pass that asked only "can a transition reach this state from the audited one" found `done` unreachable and rewrote `done` to `done`, which counted as a revert and wrote an audit row on every pass. The check now treats the audited state as explained, and tests cover `done`, `failed`, and `cancelled`. | 7.39, 7.49.32 |
+| 50 | A plugin row held everything about a plugin except what is needed to start it. | The registry stored the manifest hash, the permissions, and the signature, and not the entry point, the capability list, or the sandbox flags, so the hub could describe an installed plugin and had no way to run it. Storing the document is also what makes a later start checkable: `plugins::manifest` re-parses it and re-verifies the hash on every read, so a hand edit of the row stops the plugin instead of launching something that was never signed. | 7.20, 7.49.33 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -7126,3 +7127,24 @@ and `cancelled` survive a pass untouched, and a task moved from `running` back t
 `pending` by hand is put back with one row that says `reconciler`.
 
 See row 49.
+
+#### 7.49.33 A row that could not start what it described
+
+The plugin registry stored what an auditor needs: the identifier, the version,
+the publisher, the manifest hash, the signature, the key id, and the permissions
+as rows. It did not store the entry point. The manifest holds the entry point,
+the capability list, and the sandbox requirements, and the row held none of them,
+so `plugin install` could write a plugin that the hub could then only describe.
+
+The fix is one column and one read. `plugins.manifest_json` holds the document
+that `manifest_sha256` covers, and `plugins::manifest` parses it and verifies the
+hash again on every read. That second part is what makes the column worth having:
+a stored copy of a signed document that nothing re-checks is a document a hand
+edit can turn into an unsigned one, and the hub would start it.
+
+A row written before the column existed holds null, and the read refuses it with
+the reason and the remedy, which is to install it again from its signed document.
+A migration that guessed an entry point would be a migration that invented a
+command.
+
+See row 50.

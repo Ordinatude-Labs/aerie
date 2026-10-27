@@ -226,9 +226,13 @@ Status: started. Last update 2026-10-26.
 | Tool namespacing | done | `crates/mcp`, `mcp__<server>__<tool>`, with the prefix refused when absent so a server cannot reach a built-in name |
 | Plugin manifest and trust decision | done | `crates/mcp/src/manifest.rs`; a strict manifest with an exact version, a closed capability set, exact permission lists that refuse a wildcard, a canonical content hash, a detached signature check, and a trust decision of `Verified`, `UnverifiedPublisher`, or `Refused` |
 | A manifest cannot be used unverified | done | `Manifest::open` loads, checks the hash and the signature, and returns an error for a refused manifest, so the safe path is the only path that returns a value |
-| MCP stdio transport: initialize, tools/list, tools/call | pending | plan §7.20. It needs a framed JSON-RPC client with a per-call timeout, a response size cap, captured stderr, and a sandboxed spawn, which is the next slice |
+| MCP stdio transport | done | `crates/mcp/src/stdio.rs`; newline-delimited JSON-RPC with a monotonic id, a 30-second call timeout, a 1 MiB refusal cap, captured stderr, a lexical root check, and `SIGTERM` then `SIGKILL` on close |
+| A server that stops answering is quarantined | done | a timeout or a response over the cap sets the quarantine with the reason, and every later call on that server is `PolicyDenied` naming it, so its tools cannot be used |
+| Plugin registry | done | migration 0023, `crates/store/src/plugins.rs`; install refuses a manifest whose hash does not verify and a duplicate pinned version, the permission rows are the grant, and tools leave the list when a plugin is quarantined or uninstalled |
+| An install that the hub can start | done | migration 0024 stores the manifest, and `plugins::manifest` re-verifies it on read, so a hand edit stops a plugin from starting instead of running something unsigned |
+| `plugin install`, `list`, `show`, `handshake`, `tools`, `quarantine`, `restore`, `uninstall` | done | `aerie-hub plugin`; install verifies before a row exists, and handshake starts the server from the stored manifest and stores the namespaced tools |
 | MCP over Streamable HTTP behind the egress proxy | pending | plan §7.20 |
-| Desktop app (Tauri 2) | pending | `apps/desktop` does not exist. It needs a desktop toolchain and a webview, which this host has no way to build or test, so a scaffold would be unverified code. The same reasoning applies to the macOS package |
+| Desktop app (Tauri 2) | deferred to a later version | see the deferred table: this host cannot build, launch, or test one, and the app wraps a UI that the hub already serves |
 
 ## Phase 5 status
 
@@ -293,6 +297,7 @@ Status: complete, with three items carried into Phase 2 by dependency. Last upda
 | Item | Why it is not in this version |
 |---|---|
 | macOS `.pkg` | The owner has no Mac to test on. The scripts in `installer/macos/` are written and have never run, and an installer nobody has executed is not an installer. It moves to the next version, where it can be built and run on a Mac before it is offered. |
+| Desktop app (Tauri 2) | This host cannot build or run one: it needs a webview, a desktop toolchain, and a target to launch the result on. The UI that the app would wrap already exists in `ui/` and is served by the hub, so the app adds a shell and not a feature. A scaffold that nobody has launched is the same class of artefact as the macOS package, and it waits for the same reason. |
 
 Nothing else is deferred. Every other row in Phases 0 to 5 is `done`, or names the
 control it cannot have in this build: Landlock and seccomp need `unsafe` or a
