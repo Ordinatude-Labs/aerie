@@ -134,6 +134,7 @@ The running record of what the build proved is plan
 | Output gap detection | done | migration 0007, `jobs::missing_seqs`, `transport::integration::a_lost_chunk_fails_the_job_without_dropping_the_session` |
 | An admin channel, so the command line does not open the store | done | `crates/hub/src/admin.rs`, `admin.sock` at `0600` |
 | Two fake agents against one listener, with a restart | done | `transport::integration::two_machines_run_their_own_jobs_and_the_queue_survives_a_restart` |
+| A real hub and a real agent, with an approval | done | `scripts/smoke.sh`, run by the gate: enrolment over the wire, the machine becoming active, a read-only job whose output is read back, a write refused without an approval, the same write running once with one, and the same approval refused for a second job. It found row 77, which no unit test could |
 
 ### Phase 4 status
 

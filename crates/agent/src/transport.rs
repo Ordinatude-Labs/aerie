@@ -522,6 +522,12 @@ const fn wire_stream(stream: aerie_store::jobs::Stream) -> aerie_protocol::messa
 /// The state that a remote job needs.
 struct RemoteJob {
     config: AgentConfig,
+    /// The machine this session enrolled as.
+    ///
+    /// The identity is on disk, not in the config, so a job that took its
+    /// machine identifier from the config got an empty string and no approval
+    /// could ever verify.
+    machine_id: String,
     store: aerie_store::Store,
     data_dir: std::path::PathBuf,
     bundle: aerie_policy::PolicyBundle,
@@ -536,6 +542,7 @@ struct RemoteJob {
 async fn run_remote_job(job: RemoteJob) {
     let RemoteJob {
         config,
+        machine_id,
         store,
         data_dir,
         bundle,
@@ -637,7 +644,7 @@ async fn run_remote_job(job: RemoteJob) {
         &capabilities,
         &store,
         &JobSpec {
-            machine_id: &config.machine_id.clone().unwrap_or_default(),
+            machine_id: &machine_id,
             cwd: Some(&start.cwd),
             spill_root: &spill_root,
             data_dir: &spill_root,
@@ -1246,9 +1253,11 @@ pub async fn session(
                                 let out = outgoing.clone();
                                 let receiver = running.start(&start.job_id.to_string());
                                 let jobs = running.clone();
+                                let machine_id = identity.machine_id.to_string();
                                 tokio::spawn(async move {
                                     run_remote_job(RemoteJob {
                                         config,
+                                        machine_id,
                                         store,
                                         data_dir,
                                         bundle,

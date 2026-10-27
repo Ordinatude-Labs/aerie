@@ -4109,6 +4109,7 @@ that only lives in a commit message is lost on the next clone.
 | 74 | Two security documents described an Ed25519 approval key that the build never creates. | `docs/security/approvals.md` said the hub signs a grant with its Ed25519 key and the agent verifies under a pinned key, and `docs/security/asset-protection.md` drew the key as derived from the master key and listed it as a 180-day `hub_keys` row. The live mechanism is HMAC-SHA256 over `(id, machine_id, action_hash, expiry)` under an HKDF key from `master.key`, `hub_keys` is created by migration 0001 and never written, and the approval public key the hub sends is all zeros. Both documents now describe the MAC, say the agent must hold the master key, and record that the Ed25519 type is used only by protocol messages for features this build does not have. | 7.49.52 |
 | 75 | A sentence written in row 74 named an in-memory ledger as the single-use mechanism. | Row 74's replacement text said the single-use test was `GrantLedger::verify_once`, which is the in-memory set used by the Ed25519 type and is not on the live path. The live path is `record_grant` in `crates/agent/src/pty.rs`, an append-only `0600` file, which is what makes a replay fail after a restart. The document now names the file, says which ledger is not live, and points at the tests that cover it. Caught before the commit. | 7.49.52 |
 | 76 | The Phase 5 table left out eight packages that Phase 5 of the plan lists. | The table showed nine built items and the phase said `started` with nothing to explain it, while the plan also lists project binding with `X-Project`, per-key model and machine scopes, the `X-Aerie-Machines` header, a per-key rate limit, usage accounting, pass-through proxy mode, the API approval flow, and client documentation. Eight `pending` rows now name each one, with the check that established it — no project column, no scope columns, `verify` returning only the user id, no `usage` object in the response, one API mode, no waiting path, and no page naming a client. | 7.49.53 |
+| 77 | A job took its machine identifier from the config, so an enrolled agent had none and no approval could verify. | The terminal path used the identity that enrolment wrote to disk; the job path used `config.machine_id`, which a real `agent.json` does not contain, so the identifier was the empty string. The agent then signed nothing that matched and refused every approved job with "the approval is not signed by this hub" — a message about a key, for a value that was missing. `aerie-agent run` refused outright with "run needs a machine identifier in the config" for the same reason. The job now carries the session's identifier, `verify_grant` refuses an empty one and names it, and the local run falls back to the identity on disk. Found by the new end-to-end smoke run, not by a test. | 7.49.54 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -7689,3 +7690,34 @@ lesson that keeps repeating is that the cheapest way to falsify a status table i
 to grep for the nouns it uses.
 
 See row 76.
+
+#### 7.49.54 The identifier that the tests supplied and the install did not
+
+Row 62 found that an approved job could never run, because the approval never
+reached the agent. This is the same control failing one layer down, and it
+survived 62 and 65 because every test of the grant path built its own
+`AgentConfig` with `machine_id: Some("machine-1")`.
+
+A real installation has no such field. Enrolment writes the identifier to
+`<data-dir>/identity.json`, and `agent.json` holds the URL, the roots, and the
+egress mode. The terminal path read the identity; the job path read the config and
+got `""`. The grant is an HMAC over `(id, machine_id, action_hash, expiry)`, so an
+empty machine identifier produces a signature that can never verify, and the agent
+reported the only thing it could see: a signature that did not match. The operator
+would go looking for a master key mismatch that was not there.
+
+`aerie-agent run` had the same root cause with a clearer symptom: it refused
+outright with "run needs a machine identifier in the config" on a machine that had
+been enrolled correctly.
+
+Both are fixed by asking the object that knows. The job carries the session's
+identifier, the local run reads the identity file, and `verify_grant` refuses an
+empty identifier and says which value is missing rather than blaming the
+signature.
+
+What found it was `scripts/smoke.sh`: a real hub, a real agent, a real approval.
+The 1070 unit and integration tests did not, and could not, because they all
+supplied the missing value by hand. That is the argument for the script in one
+sentence.
+
+See row 77.

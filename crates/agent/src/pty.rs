@@ -251,6 +251,14 @@ pub(crate) fn verify_grant(
             "the grant identifier is not valid".to_owned(),
         ));
     }
+    // A grant names the machine it was issued for. An empty identifier matches no
+    // grant, and reporting that as a signature failure sends an operator looking
+    // for a key problem that does not exist.
+    if machine_id.trim().is_empty() {
+        return Err(AerieError::PolicyDenied(
+            "this job carries no machine identifier, so no approval can name it".to_owned(),
+        ));
+    }
     let key = approval_key(config)?;
     let action_hash = aerie_policy::grant::action_hash(argv);
     let parts = [
@@ -1145,6 +1153,26 @@ mod tests {
         assert!(
             !dir.path().join(USED_GRANTS_FILE).exists(),
             "the gate does not record the grant"
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_job_with_no_machine_identifier_cannot_use_a_grant() {
+        // The identifier comes from the identity on disk, not from the config.
+        // When it was read from the config an enrolled agent had an empty one and
+        // every approved job was refused with a message about the signature.
+        let (store, dir, config, machine) = fixture().await;
+        let mut request = spec(dir.path(), "/bin/sh", true);
+        request.grant = Some(valid_grant(&machine, &["/bin/sh"]));
+        let error = gate(&config, &bundle(), &caps(), &store, "", &request)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "policy_denied");
+        assert!(
+            error.message().contains("machine identifier"),
+            "the refusal must name the identifier and not the signature: {}",
+            error.message()
         );
         store.close().await;
     }

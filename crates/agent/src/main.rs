@@ -454,9 +454,13 @@ fn run_job(
         .data_dir
         .clone()
         .ok_or_else(|| AerieError::Config("run needs a data directory in the config".to_owned()))?;
-    let machine_id = config.machine_id.clone().ok_or_else(|| {
-        AerieError::Config("run needs a machine identifier in the config".to_owned())
-    })?;
+    // An enrolled agent carries its identifier on disk and not in the config,
+    // so the identity is the second place to look and the one a real
+    // installation has.
+    let machine_id = match config.machine_id.clone() {
+        Some(id) => id,
+        None => transport::Identity::load(&data_dir)?.machine_id.to_string(),
+    };
     let spill_root = data_dir.join("job-output");
     std::fs::create_dir_all(&spill_root)
         .map_err(|e| AerieError::Config(format!("create the output directory: {e}")))?;

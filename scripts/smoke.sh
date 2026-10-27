@@ -183,6 +183,71 @@ case "$printed" in
     ;;
 esac
 
+# The approval flow is the control that a refusal and a grant both depend on, and
+# it failed once in a way no unit test noticed: the hub spent the approval and
+# the agent refused the job. This exercises it on the wire.
+step "grant proc.exec.write so an R2 command can be considered at all"
+"$hub" --data-dir "$dir" machine capability grant "$machine" proc.exec.write \
+  >>"$dir/hub.log" 2>&1
+
+# The agent verifies a grant with a key derived from the master key, so the two
+# data directories must hold the same file. That rule is in the plan; this run
+# depends on it, so it copies the key rather than assuming it.
+cp "$dir/master.key" "$dir/agent/master.key"
+chmod 600 "$dir/agent/master.key"
+step "restart the agent so it derives the approval key"
+kill "$agent_pid" 2>/dev/null || true
+wait "$agent_pid" 2>/dev/null || true
+"$agent" --config "$config" connect >>"$dir/agent.log" 2>&1 &
+agent_pid=$!
+for _ in $(seq 1 100); do
+  if "$hub" --data-dir "$dir" machine list --json 2>/dev/null \
+    | grep -q '"status":"active"'; then
+    break
+  fi
+  sleep 0.1
+done
+
+probe="$dir/probe.txt"
+step "a write without an approval is refused"
+if "$hub" --data-dir "$dir" run --machine "$machine" --cwd "$dir" -- \
+  touch "$probe" >"$dir/refused.out" 2>"$dir/refused.err"; then
+  echo "$prog: an unapproved write ran" >&2
+  exit 1
+fi
+if [ -e "$probe" ]; then
+  echo "$prog: the refused command still created $probe" >&2
+  exit 1
+fi
+if ! grep -q "approve" "$dir/refused.err"; then
+  echo "$prog: the refusal did not name the approve command" >&2
+  sed -n '1,20p' "$dir/refused.err" >&2
+  exit 1
+fi
+
+step "approve that exact command and run it once"
+approval=$("$hub" --data-dir "$dir" approve --machine "$machine" -- touch "$probe" \
+  2>"$dir/approve.log" | tr -d '\r')
+if [ -z "$approval" ]; then
+  echo "$prog: approve printed no identifier" >&2
+  sed -n '1,20p' "$dir/approve.log" >&2
+  exit 1
+fi
+"$hub" --data-dir "$dir" run --machine "$machine" --cwd "$dir" \
+  --approval "$approval" -- touch "$probe" >"$dir/ran.out" 2>"$dir/ran.err"
+if [ ! -e "$probe" ]; then
+  echo "$prog: the approved command did not run" >&2
+  sed -n '1,20p' "$dir/ran.err" >&2
+  exit 1
+fi
+
+step "the same approval cannot be used again"
+if "$hub" --data-dir "$dir" run --machine "$machine" --cwd "$dir" \
+  --approval "$approval" -- touch "$probe" >"$dir/reused.out" 2>"$dir/reused.err"; then
+  echo "$prog: one approval ran two jobs" >&2
+  exit 1
+fi
+
 step "verify the audit chain"
 "$hub" --data-dir "$dir" audit verify >/dev/null 2>&1
 
