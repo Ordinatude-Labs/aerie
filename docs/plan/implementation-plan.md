@@ -1070,6 +1070,19 @@ Appendix A contains an ACL example.
 
 ### 7.10 Capabilities, destructive actions, and anti-rogue controls
 
+#### The approval key on a machine
+
+A grant is an HMAC-SHA256 over `(id, machine_id, action_hash, expiry)`, under a key derived from `master.key` with the label `aerie approval signature` and the info string `approval-grant-hmac-v1`. Both ends derive it the same way, which means **the agent that verifies a grant must hold the same `master.key` the hub signed it with**.
+
+That is a deployment requirement and not a convenience:
+
+- The installer copies the hub `master.key` to an agent that will receive approved jobs, at mode `0600`, and `aerie-agent check` reports whether the file verifies a known grant.
+- An agent whose `master.key` differs from the hub's refuses every R2 and R3 job with "this machine cannot verify a grant", which is the fail-closed answer and not a crash.
+- An agent with no `master.key` generates one, and then no hub grant verifies. That is the correct behaviour for an agent that only ever runs R0 and R1 work.
+- The terminal transport uses the same key, so the requirement has been live since Phase 4 and was never written down.
+
+This is the weakest joint in the approval chain and it is stated here rather than implied: an operator who copies the wrong file sees every destructive job refused, and one who copies it to a host they do not trust has handed that host the ability to sign its own approvals. The second failure is worse, and the answer is that an agent which needs approvals is a machine that already runs the owner's code as the owner.
+
 #### Agent capability set
 
 The agent has no hidden features. Every capability is explicit, versioned, and visible in the UI.
@@ -4072,6 +4085,7 @@ that only lives in a commit message is lost on the next clone.
 | 62 | An approved job could never run. | The hub refused an R2 or R3 task unless an approval existed, told the operator to run `aerie-hub approve`, spent the approval with `consume_and_queue`, and queued the job. The agent then refused any risk class that needs an approval, with "this agent has no approval channel yet". The approval was spent and the work did not happen, and `JobStart` carried an `approval` field that nothing filled and nothing read. The job now carries a `Grant` over `(id, machine_id, action_hash, expiry)`, signed by the hub and verified and spent by the agent through the same check the terminal path already used, and the protocol moves to 1.1. | 7.10, 7.49.42 |
 | 63 | The agent half of the capability exchange had no test, and the field it sends was described wrongly. | `hello.capabilities` was documented as "the capability names that the agent offers", which reads as the set a job will be allowed to use. It is the baseline only: the hub is the authority that adds the owner's grants in its welcome frame and never reads the field. `capabilities_from_welcome` had no test at all, so the only coverage of the exchange was on the hub side, which is the same shape as row 62. Three tests now cover the agent half against the hub's own output shape, and the field says what it is. | 7.10, 7.49.43 |
 | 64 | A grant overrode a missing capability, and then the fix hid the obstacle behind the other one. | The job-grant change returned `allow` as soon as a grant verified, without consulting the decision that row 54 had just taught to require `creds.read` or `net.egress`, so an approval would have allowed a credential read on a machine with no `creds.read`. The first fix checked the capability but treated `decide`'s `ask` as a refusal, so every approved job was refused with the grant's own prompt; the check is now on `is_denied`, and a command that faces both obstacles names both, because advice that omits one sends the operator down a path that cannot succeed. | 7.10, 7.49.44 |
+| 65 | Nothing said that an agent must hold the hub's `master.key` to verify a grant. | The approval key is derived from `master.key`, so the hub signs with one and the agent verifies with the other, and the two match only when the file is the same. The terminal path has depended on this since Phase 4 and the job path took it on in row 62, and no document said so: an operator copying the wrong file would see every destructive job refused with no explanation of why. §7.10 now states the derivation, the deployment rule, both failure directions, and the residual risk, and the threat model lists it with the rest. | 7.10, 7.49.45 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -7429,3 +7443,11 @@ capability, sends them down a path that cannot succeed — which is exactly the
 defect in row 62, one level down.
 
 See row 64.
+
+#### 7.49.45 A requirement that lived only in the code
+
+Row 62 gave the job path the grant mechanism the terminal path already used. Both derive an HMAC key from `master.key`, and the derivation only matches when the two ends hold the same file. That has been true since Phase 4 for terminals, and no document said it.
+
+The silence has two failure directions and they are not equally bad. An agent with a different or fresh `master.key` refuses every R2 and R3 job with "this machine cannot verify a grant", which is loud, safe, and impossible to diagnose without reading the code. An agent that holds the hub's key can sign its own approvals, which is quiet and bad — and is the reason the rule belongs in the plan rather than in a footnote.
+
+§7.10 now states the derivation, names the requirement, describes both failures, and says the consequence plainly: an agent that needs approvals is a machine that already runs the owner's code as the owner, so the trust boundary is where it always was.
