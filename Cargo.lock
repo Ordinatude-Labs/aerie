@@ -176,6 +176,7 @@ name = "aerie-policy"
 version = "0.0.0"
 dependencies = [
  "aerie-core",
+ "aerie-mcp",
  "ed25519-dalek",
  "globset",
  "hex",

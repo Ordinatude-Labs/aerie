@@ -4054,6 +4054,10 @@ that only lives in a commit message is lost on the next clone.
 | 50 | A plugin row held everything about a plugin except what is needed to start it. | The registry stored the manifest hash, the permissions, and the signature, and not the entry point, the capability list, or the sandbox flags, so the hub could describe an installed plugin and had no way to run it. Storing the document is also what makes a later start checkable: `plugins::manifest` re-parses it and re-verifies the hash on every read, so a hand edit of the row stops the plugin instead of launching something that was never signed. | 7.20, 7.49.33 |
 | 51 | A commit that named one feature did not build on its own. | The mail and calendar slices landed in one working tree, and both write handlers into `crates/hub/src/cli.rs`. The commit that held the mail module staged that file in full, so it carried the calendar commands without the calendar module and could not compile. A history where one commit does not build is a history where a bisect finds a lie. The two slices are one commit, because a file that two features share cannot be split by file and should not be split by hunk to make a story read better. | 4.1, 7.49.34 |
 | 52 | A failed submission left a `mail.sent` row in an append-only audit chain. | The send path wrote the `sent` state, the receipt, and the `mail.sent` audit row before it transmitted, and corrected the state to `refused` when the transport failed. The state could be corrected; the audit row and the receipt could not, because the chain rejects UPDATE and the receipt table rejects DELETE. So a message that never left had a permanent record saying it did. The order is now gate, transmit, then record: `ready_to_send` writes nothing, the transport runs, `mark_sent` writes on success, and `refuse` writes the failure. | 7.32, 7.49.35 |
+| 53 | A browser cookie database read as R0 and the engine allowed it. | The protected path list held key files, cloud credential directories, and shell history, and no browser profile. A cookie jar is a session credential for every site the owner is signed in to, so reading it is a credential read. The list now holds the profile directories and the jar file names for the common browsers. | 7.16, 7.49.36 |
+| 54 | A credential read asked for `proc.exec.write` and never for `creds.read`. | The risk class decided the capability and nothing else, so a shadow read and an ordinary read asked for the same grant. `needed_capabilities` now adds `creds.read` when any argument is a protected path and `net.egress` when the program is one that reaches the network, so a grant for ordinary execution is not also a grant for a key file or for egress. | 7.10, 7.49.36 |
+| 55 | A container that mounted the host root was R2. | Only `--privileged` was R3, so `-v /:/host` passed as a destructive action rather than a critical one. A bind mount of the host root gives the same power as `--privileged` and is easier to write by accident. The classifier now reads the volume source in both spellings and treats a mount of `/`, `/etc`, `/root`, `/home`, `/var`, `/usr`, or `/boot` as R3. | 7.16, 7.49.36 |
+| 56 | A single-use grant verified as many times as it was asked. | `ApprovalGrant::verify` is a pure check and holds no state, so it cannot answer "has this been used", and the invariant was left to each caller to remember. `GrantLedger::verify_once` checks and records in one call, so a caller that has no ledger of its own cannot spend a grant twice by forgetting to. | 7.10, 7.49.36 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -7198,3 +7202,25 @@ to a port with nothing behind it produced `mail.refused` with the reason, a
 `refused` state, and no `mail.sent` row at all.
 
 See row 52.
+
+#### 7.49.36 Five controls that described themselves and did not work
+
+A red-team corpus was written to find out what the controls do rather than what
+the plan says they do. It found five gaps, and every one of them was a control
+that existed on paper and was absent in code.
+
+A browser cookie database read as R0 and the engine allowed it. The protected
+list held key files, cloud directories, and shell history, and no browser
+profile, so the jar that holds a session for every signed-in site was treated as
+a file like any other. A credential read asked for `proc.exec.write`, because the
+risk class chose the capability and nothing else did, so a shadow read and an
+ordinary read asked for the same grant. A network program asked for nothing that
+named the network. A container that mounted the host root was R2, because only
+`--privileged` was critical, and a bind mount of `/` gives the same power with
+less typing. And a single-use grant verified as many times as anyone asked,
+because the check is pure and the invariant was left to each caller's memory.
+
+Each is fixed at the layer that owns it: the path list, `needed_capabilities`,
+the container rule, and a `GrantLedger` that checks and records in one call. The
+corpus keeps them fixed, because a case that stops passing fails the build, and
+the completeness test fails if a family loses a case.

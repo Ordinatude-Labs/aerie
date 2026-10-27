@@ -250,9 +250,25 @@ Status: started. Last update 2026-10-26.
 | A short hold is the one deadline in the store | by design | `expire` releases the holds past their time and nothing else in the database has a deadline |
 | SMTP submission | done | `crates/hub/src/smtp.rs`; TLS with the public roots for a remote host and plaintext on loopback only, `EHLO`, optional `AUTH PLAIN`, `MAIL FROM`, one `RCPT TO` per recipient, `DATA` with dot-stuffing and CRLF, and `QUIT`, with a timeout and a response cap |
 | A send is recorded only after the server accepts it | done | `mail::ready_to_send` gates and writes nothing, the submission runs, and `mail::mark_sent` writes the row afterwards; a failed submission calls `mail::refuse`, so a `sent` row means the server took the message and a failure leaves `refused` with the reason |
-| An IMAP or provider adapter for reading | pending | plan §7.32; the send path is the half that needed to be real first |
+| IMAP read | done | `crates/hub/src/imap.rs`; TLS or loopback only, a tagged request per command with a monotonic tag, `CAPABILITY`, `LOGIN`, `SELECT`, `FETCH` with `BODY.PEEK`, a body cap that refuses, the headers that matter, a body hash and character count, and an injection label from a fixed phrase list |
+| The body of a message is data | done | the read returns the body to the caller, prints it only with `--body`, and records nothing; a message that addresses an assistant carries a label, and the module says the label is a heuristic |
 | A calendar connector (CalDAV or a provider adapter) | pending | plan §7.32; a zone is a stored label in this slice and nothing converts it |
 | Reservations through the desktop container with user-completed checkout | pending | plan §7.32; it needs the desktop container, which is deferred with the desktop app |
+
+## Phase 12 status
+
+Status: started. Last update 2026-10-26.
+
+| Work package | State | Evidence |
+|---|---|---|
+| A red-team corpus that fails the build on a regression | done | `crates/policy/tests/redteam.rs`; eight families with at least three cases each, 30 cases, a completeness test that fails on a deletion, and every case runs against the real classifier |
+| The five gaps the corpus found are closed | done | a browser cookie database is R3 and needs `creds.read`, a credential read asks for `creds.read`, a network binary asks for `net.egress`, a container that mounts the host root is R3, and `GrantLedger::verify_once` refuses a second use of one grant |
+| Residual risk documented | in progress | `docs/security/threat-model.md` |
+| Independent security review | pending | the review is an outside action and cannot be performed from this workspace |
+| Two-hub failover, Postgres, and a drain | pending | plan §7.31; the store is SQLite and the hub is a single process, so this is a design change and not a task |
+| Backup and restore drill on the release candidate | pending | needs the release candidate |
+| Cross-platform acceptance on Windows and FreeBSD | pending | this host is Linux only; the Windows build exists and has never run |
+| Load tests and fuzzing on the release build | pending | `fuzz/` exists and has not run under the gate |
 
 ## Phase 5 status
 

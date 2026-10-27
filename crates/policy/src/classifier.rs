@@ -454,7 +454,40 @@ fn namespace_escape(binary: &str, args: &[String]) -> bool {
 }
 
 fn container_is_privileged(args: &[String]) -> bool {
-    args.iter().any(|arg| arg == "--privileged")
+    args.iter().any(|arg| arg == "--privileged") || mounts_the_host_root(args)
+}
+
+/// Returns true when a container command binds the host root or a host system
+/// path into the container.
+///
+/// A bind mount of `/` hands the container the whole host file system, which is
+/// the same power that `--privileged` gives and is easier to write by accident.
+/// The check covers the short and long spellings of the volume flag.
+fn mounts_the_host_root(args: &[String]) -> bool {
+    let mut rest = args.iter().peekable();
+    while let Some(argument) = rest.next() {
+        let target = if argument == "-v" || argument == "--volume" {
+            rest.peek().map(|value| value.as_str())
+        } else {
+            argument.strip_prefix("--volume=")
+        };
+        let Some(target) = target else {
+            continue;
+        };
+        // A volume is `source:destination[:mode]`, and the source is what the
+        // container gains access to.
+        let source = target.split(':').next().unwrap_or(target);
+        let source = source.trim_end_matches('/');
+        if source.is_empty()
+            || matches!(
+                source,
+                "/" | "/etc" | "/root" | "/home" | "/var" | "/usr" | "/boot"
+            )
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn pipeline_feeds_shell(text: &str) -> bool {

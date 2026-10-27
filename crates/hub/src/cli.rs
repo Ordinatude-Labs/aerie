@@ -265,11 +265,13 @@ pub enum Command {
         #[command(subcommand)]
         action: PluginAction,
     },
-    /// Outbound mail draft, confirmation, send-record, and submission commands.
+    /// Outbound mail draft, confirmation, send-record, and submission commands,
+    /// and one inbound read.
     ///
     /// This group records and gates a message. A send records the message and
     /// reports `not_transmitted` unless `--submit` names an SMTP target, and a
-    /// submission runs only after the local record exists.
+    /// submission runs only after the local record exists. A read fetches one
+    /// message from IMAP and stores nothing.
     Mail {
         /// The mail action.
         #[command(subcommand)]
@@ -856,6 +858,35 @@ pub enum MailAction {
         /// Show only this state.
         #[arg(long)]
         state: Option<MailState>,
+    },
+    /// Read one message from a mailbox.
+    ///
+    /// This is a read and not a stored message. The command stores nothing and
+    /// changes no record. It prints the sender, the subject, the body hash,
+    /// the character count, the attachment count, and each label. The body
+    /// goes to standard output only with `--body`, and the caller must treat
+    /// it as data.
+    Read {
+        /// The IMAP target as `host:port`. A remote host uses TLS, a loopback
+        /// host uses plaintext, and `imap://` asks for plaintext. A plaintext
+        /// remote target is refused.
+        #[arg(long, value_name = "HOST:PORT")]
+        target: String,
+        /// The mailbox name.
+        #[arg(long, value_name = "NAME")]
+        mailbox: String,
+        /// The message uid, as a search returns it.
+        #[arg(long)]
+        uid: u32,
+        /// The user name for `LOGIN`. The secret comes from the
+        /// `AERIE_IMAP_SECRET` environment variable and is never an argument.
+        /// Without a user name the read continues unauthenticated, and the
+        /// server decides.
+        #[arg(long = "submit-user", value_name = "NAME")]
+        submit_user: Option<String>,
+        /// Print the body to standard output.
+        #[arg(long)]
+        body: bool,
     },
 }
 
@@ -4931,21 +4962,23 @@ async fn register_bundles(pool: &sqlx::SqlitePool) -> Result<(String, String)> {
     Ok((policy_hash, prompt_hash))
 }
 
-/// Runs one outbound mail command.
+/// Runs one mail command.
 ///
 /// The data goes to standard output and the messages go to standard error. A
 /// draft prints its identifier and then the review. The review holds no body
 /// text, because the store holds only the body hash.
 ///
-/// This function records and gates a send. It does not transmit the message,
-/// and it makes no network call.
+/// A send records and gates a message and makes no network call unless
+/// `--submit` names a target. A read fetches one message over IMAP, stores
+/// nothing, and prints the body only when the caller asks for it.
 ///
 /// # Errors
 ///
-/// Returns [`AerieError::Config`] when the body file cannot be read,
-/// [`AerieError::NotFound`] when there is no owner or the message does not
-/// exist, [`AerieError::Invalid`] for a refused draft, confirmation, or send,
-/// and [`AerieError::Storage`] when the store fails.
+/// Returns [`AerieError::Config`] when the body file cannot be read or a
+/// credential is missing, [`AerieError::NotFound`] when there is no owner or
+/// the message does not exist, [`AerieError::Invalid`] for a refused draft,
+/// confirmation, or send, [`AerieError::Protocol`] when a fetch fails, and
+/// [`AerieError::Storage`] when the store fails.
 async fn run_mail(pool: &sqlx::SqlitePool, action: MailAction) -> Result<()> {
     match action {
         MailAction::Draft {
@@ -5080,7 +5113,77 @@ async fn run_mail(pool: &sqlx::SqlitePool, action: MailAction) -> Result<()> {
             }
             Ok(())
         }
+        MailAction::Read {
+            target,
+            mailbox,
+            uid,
+            submit_user,
+            body,
+        } => {
+            let credentials = read_credentials(submit_user.as_deref())?;
+            let fetched = crate::imap::fetch(
+                &target,
+                &credentials,
+                &mailbox,
+                uid,
+                crate::imap::Limits::default(),
+            )
+            .await?;
+            let message = &fetched.message;
+            println!("from\t{}", message.from);
+            println!("subject\t{}", message.subject);
+            println!("sha256\t{}", message.body_sha256);
+            println!("chars\t{}", message.body_chars);
+            println!("attachments\t{}", message.attachments);
+            for label in &message.labels {
+                println!("label\t{label}");
+            }
+            // The body is data. The caller asked for it, so it goes to
+            // standard output and to no log line and no record.
+            if body {
+                print!("{}", fetched.body);
+            }
+            tracing::info!(
+                mailbox = %mailbox,
+                uid,
+                from = %message.from,
+                subject = %message.subject,
+                body_sha256 = %message.body_sha256,
+                attachments = message.attachments,
+                "mail read"
+            );
+            Ok(())
+        }
     }
+}
+
+/// Builds the credentials for one read from the environment.
+///
+/// The secret is read from `AERIE_IMAP_SECRET`, so it never appears in an
+/// argument list or in the process list. The value is never logged. Without a
+/// user name the read continues unauthenticated and the server decides.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Config`] when `--submit-user` is given and the
+/// variable is absent or empty. The error names the variable and not a value.
+fn read_credentials(user: Option<&str>) -> Result<crate::imap::Credentials> {
+    let Some(user) = user else {
+        return Ok(crate::imap::Credentials {
+            user: String::new(),
+            secret: aerie_core::SecretValue::new(String::new()),
+        });
+    };
+    let secret = std::env::var("AERIE_IMAP_SECRET").unwrap_or_default();
+    if secret.is_empty() {
+        return Err(AerieError::Config(
+            "--submit-user needs a secret in AERIE_IMAP_SECRET".to_owned(),
+        ));
+    }
+    Ok(crate::imap::Credentials {
+        user: user.to_owned(),
+        secret: aerie_core::SecretValue::new(secret),
+    })
 }
 
 /// Builds the credentials for one submission from the environment.
@@ -6087,8 +6190,42 @@ mod tests {
             other => panic!("unexpected command: {other:?}"),
         }
 
+        let read = Cli::try_parse_from([
+            "aerie-hub",
+            "mail",
+            "read",
+            "--target",
+            "127.0.0.1:143",
+            "--mailbox",
+            "INBOX",
+            "--uid",
+            "42",
+            "--body",
+        ])
+        .unwrap();
+        match read.command {
+            Command::Mail {
+                action:
+                    MailAction::Read {
+                        target,
+                        mailbox,
+                        uid,
+                        submit_user,
+                        body,
+                    },
+            } => {
+                assert_eq!(target, "127.0.0.1:143");
+                assert_eq!(mailbox, "INBOX");
+                assert_eq!(uid, 42);
+                assert!(submit_user.is_none());
+                assert!(body);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
         assert!(Cli::try_parse_from(["aerie-hub", "mail", "list", "--state", "other"]).is_err());
         assert!(Cli::try_parse_from(["aerie-hub", "mail", "draft", "--account", "a"]).is_err());
+        assert!(Cli::try_parse_from(["aerie-hub", "mail", "read", "--mailbox", "INBOX"]).is_err());
     }
 
     #[tokio::test]

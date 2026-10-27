@@ -145,6 +145,8 @@ pub struct ApprovalGrant {
 /// Why a grant was refused.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GrantError {
+    /// The grant has already been spent.
+    AlreadyUsed,
     /// The risk class needs a grant and the caller supplied none.
     Missing,
     /// The grant is past its expiry.
@@ -168,6 +170,7 @@ impl std::fmt::Display for GrantError {
             Self::BadSignature => "the grant signature is not valid",
             Self::NotSingleUse => "the grant is not single-use",
             Self::Malformed => "the grant body is malformed",
+            Self::AlreadyUsed => "the grant has already been spent",
         };
         f.write_str(text)
     }
@@ -223,6 +226,15 @@ impl ApprovalGrant {
         verifying_key
             .verify(&bytes, &signature)
             .map_err(|_| GrantError::BadSignature)
+    }
+
+    /// Returns the nonce of this grant.
+    ///
+    /// The nonce is what a ledger records, so a caller that keeps its own
+    /// ledger can refuse a repeat without holding the whole grant.
+    #[must_use]
+    pub fn nonce(&self) -> Nonce {
+        self.body.nonce
     }
 
     /// Builds an unsigned grant. Tests and protocol fixtures use it.
@@ -484,5 +496,65 @@ mod tests {
             approval_permits(RiskClass::R1, &argv(&["touch", "x"]), None),
             Ok(())
         );
+    }
+}
+
+/// The set of grants that have been used, so a second use is refused.
+///
+/// [`ApprovalGrant::verify`] is a pure check: it answers "does this grant cover
+/// this action, and is it in date". It cannot answer "has this grant been used",
+/// because it holds no state. Single use needs a record, and this is the one the
+/// policy layer offers.
+///
+/// The hub and the agent each keep their own record. The hub spends the approval
+/// row in the same transaction that queues the job, and the agent keeps an
+/// append-only file, so a grant cannot be spent twice from either side. A caller
+/// that has neither spends its ledger here.
+#[derive(Debug, Default)]
+pub struct GrantLedger {
+    used: std::collections::HashSet<Nonce>,
+}
+
+impl GrantLedger {
+    /// Returns an empty ledger.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Verifies one grant and records it as used.
+    ///
+    /// The check and the record happen together, so a grant that verifies is
+    /// spent by the same call.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GrantError::AlreadyUsed`] when the nonce is in the ledger, and
+    /// every error that [`ApprovalGrant::verify`] returns.
+    pub fn verify_once(
+        &mut self,
+        grant: &ApprovalGrant,
+        verifying_key: &VerifyingKey,
+        action_hash: &str,
+        now: i64,
+    ) -> std::result::Result<(), GrantError> {
+        if self.used.contains(&grant.nonce()) {
+            return Err(GrantError::AlreadyUsed);
+        }
+        grant.verify(verifying_key, action_hash, now)?;
+        self.used.insert(grant.nonce());
+        Ok(())
+    }
+
+    /// Returns how many grants the ledger has spent.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.used.len()
+    }
+
+    /// Returns true when no grant has been spent.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.used.is_empty()
     }
 }

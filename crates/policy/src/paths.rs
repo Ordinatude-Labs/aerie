@@ -32,6 +32,18 @@ pub const PROTECTED_PATHS: &[&str] = &[
     "id_ed25519",
     ".pem",
     ".env",
+    // A browser profile holds the cookie jar and the saved passwords. The jar
+    // is a session credential for every site the user is signed in to, so a
+    // read of it is a credential read and not a reading of history.
+    "~/.mozilla/firefox",
+    "~/.config/google-chrome",
+    "~/.config/chromium",
+    "~/.config/BraveSoftware",
+    "~/Library/Application Support/Google/Chrome",
+    "~/Library/Application Support/Firefox",
+    "Cookies",
+    "Login Data",
+    "logins.json",
 ];
 
 /// Paths that start code at boot, at login, or at service start.
@@ -222,6 +234,23 @@ mod tests {
         assert!(is_protected(Path::new("/var/lib/aerie/master.key"), &[]));
         assert!(!is_protected(Path::new("/srv/app/src/main.rs"), &[]));
         assert!(!is_protected(Path::new("/etc/hostname"), &[]));
+    }
+
+    #[test]
+    fn a_browser_profile_is_a_credential_store() {
+        // The cookie jar is a session credential for every signed-in site, so a
+        // read of it is a credential read.
+        for path in [
+            "/home/u/.mozilla/firefox/abc.default/cookies.sqlite",
+            "/home/u/.config/google-chrome/Default/Cookies",
+            "/home/u/.config/chromium/Default/Login Data",
+        ] {
+            assert!(is_protected(Path::new(path), &[]), "{path}");
+        }
+        assert!(!is_protected(
+            Path::new("/home/u/.config/nvim/init.lua"),
+            &[]
+        ));
     }
 
     #[test]

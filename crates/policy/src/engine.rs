@@ -18,6 +18,7 @@ use crate::bundle::PolicyBundle;
 use crate::capability::{Capability, CapabilitySet};
 use crate::classifier::{Classified, ClassifyContext, classify_argv};
 use crate::decision::Decision;
+use crate::paths as aerie_policy_paths;
 use crate::risk::RiskClass;
 
 /// One request for a decision.
@@ -107,6 +108,50 @@ impl<'a> PolicyEngine<'a> {
         };
         Ok(classify_argv(argv, &ctx))
     }
+}
+
+/// The binaries whose use needs the network egress capability on top of the
+/// execution capability.
+///
+/// The list is short on purpose. A program that is not here may still open a
+/// socket, and the network namespace is what stops that; this list is the
+/// declaration that the caller asked for the network, so an allowlist or an
+/// approval can be attached to it.
+pub const NETWORK_BINARIES: &[&str] = &[
+    "curl", "wget", "ssh", "scp", "sftp", "nc", "netcat", "ncat", "telnet", "dig", "nslookup",
+    "host", "ftp", "git", "pip", "npm", "pnpm", "cargo", "docker", "podman", "kubectl",
+];
+
+/// Returns every capability that one action needs.
+///
+/// The risk class decides the execution capability, and the action adds the
+/// capabilities that it actually uses: a read of a protected path needs
+/// `creds.read`, and a program from [`NETWORK_BINARIES`] needs `net.egress`.
+/// The caller passes the whole set to [`PolicyEngine::decide`], so a grant for
+/// ordinary execution is not also a grant for reading a key file or for the
+/// network.
+#[must_use]
+pub fn needed_capabilities(
+    argv: &[String],
+    risk: RiskClass,
+    ctx: &ClassifyContext<'_>,
+) -> Vec<Capability> {
+    let mut needed = vec![exec_capability(risk)];
+    let touches_protected = argv.iter().any(|argument| {
+        aerie_policy_paths::normalize(argument)
+            .is_ok_and(|path| aerie_policy_paths::is_protected(&path, ctx.protected_paths))
+    });
+    if touches_protected {
+        needed.push(Capability::CredsRead);
+    }
+    let uses_network = argv.first().is_some_and(|program| {
+        let name = program.rsplit('/').next().unwrap_or(program);
+        NETWORK_BINARIES.contains(&name)
+    });
+    if uses_network {
+        needed.push(Capability::NetEgress);
+    }
+    needed
 }
 
 /// Returns the capability that a risk class needs for process execution.

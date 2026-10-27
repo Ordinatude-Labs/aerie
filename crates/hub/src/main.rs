@@ -13,6 +13,7 @@ mod api;
 mod ask;
 mod broker;
 mod cli;
+mod imap;
 mod planner;
 mod prompt;
 mod provider;
