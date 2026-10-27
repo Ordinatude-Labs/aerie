@@ -1628,6 +1628,18 @@ Users sometimes need the agent to create `authorized_keys`, a shell profile entr
 - Do not create keys. Generate a key only if the user explicitly asks, and show the fingerprint before use.
 - Log the change locally and on the hub. Notify the user in the UI.
 
+#### 7.14.1 What the guard does today
+
+The baseline and the revert are built; the approved-change workflow above is not.
+`persist.paths` in the agent config names the files, the agent records a private
+copy of each, and a check after every job and on demand puts the copy back when a
+file differs or is gone. The check is a poll and not a watch, and every change is
+reverted because nothing can approve one yet. Whether the `write_persistence` step
+in the workflow above can approve a change, and how, is the open question this
+section leaves.
+
+Page: [docs/security/persistence-guard.md](../security/persistence-guard.md).
+
 ### 7.15 Role-based bot squads and shared workspace
 
 A single planner is not enough for a week of parallel work. The system can also run squads of specialized bots with separate context, memory, budget, and permissions.
