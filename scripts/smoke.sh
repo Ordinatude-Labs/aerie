@@ -509,6 +509,74 @@ if ! grep -q "hash" "$dir/tampered.err"; then
   exit 1
 fi
 
+# The local kill switch outranks the hub: it refuses new jobs and cancels the ones
+# that are running, and it needs no hub and no session to work. A stop with no way
+# back is worse than no stop, so the resume is driven too.
+step "engage the agent kill switch while a job runs"
+switch_approval=$("$hub" --data-dir "$dir" approve --machine "$machine" -- \
+  "$sleep_bin" 60 2>"$dir/approve-switch.log" | tr -d '\r')
+if [ -z "$switch_approval" ]; then
+  echo "$prog: the switch approval was not issued" >&2
+  sed -n '1,20p' "$dir/approve-switch.log" >&2
+  exit 1
+fi
+switch_task=$("$hub" --data-dir "$dir" task add "a job the switch stops" \
+  --machine "$machine" --cwd "$dir" -- "$sleep_bin" 60 2>"$dir/switch-task.err" \
+  | tr -d '\r')
+switch_job=$("$hub" --data-dir "$dir" task dispatch "$switch_task" \
+  2>"$dir/switch-dispatch.err" | head -1 | tr -d '\r')
+if [ -z "$switch_job" ]; then
+  echo "$prog: the switch task was not dispatched" >&2
+  sed -n '1,20p' "$dir/switch-dispatch.err" >&2
+  exit 1
+fi
+sleep 1
+"$agent" --config "$config" panic --reason "smoke run" \
+  >"$dir/panic.out" 2>"$dir/panic.err" || {
+    echo "$prog: the kill switch did not engage" >&2
+    sed -n '1,20p' "$dir/panic.err" >&2
+    exit 1
+  }
+stopped=""
+for _ in $(seq 1 200); do
+  stopped=$("$hub" --data-dir "$dir" task collect "$switch_task" \
+    2>"$dir/switch-collect.err" || true)
+  case "$stopped" in
+    *cancelled*|*failed*) break ;;
+    *) sleep 0.1 ;;
+  esac
+done
+case "$stopped" in
+  *cancelled*|*failed*) step "the running job stopped when the switch went in" ;;
+  *)
+    echo "$prog: the kill switch did not stop the running job: $stopped" >&2
+    exit 1
+    ;;
+esac
+
+step "the switch refuses a new job, and the resume lets one run again"
+if "$hub" --data-dir "$dir" run --machine "$machine" --cwd "$dir" -- date +%s \
+  >"$dir/switch-run.out" 2>"$dir/switch-run.err"; then
+  echo "$prog: a stopped machine took a job" >&2
+  exit 1
+fi
+if ! grep -q "kill switch is engaged" "$dir/switch-run.err"; then
+  echo "$prog: the job was refused without the machine's reason reaching the operator" >&2
+  sed -n '1,20p' "$dir/switch-run.err" >&2
+  exit 1
+fi
+"$agent" --config "$config" resume >"$dir/resume.out" 2>"$dir/resume.err" || {
+  echo "$prog: the kill switch did not resume" >&2
+  sed -n '1,20p' "$dir/resume.err" >&2
+  exit 1
+}
+if ! "$hub" --data-dir "$dir" run --machine "$machine" --cwd "$dir" -- date +%s \
+  >"$dir/resumed.out" 2>"$dir/resumed.err"; then
+  echo "$prog: a resumed machine refused a job" >&2
+  sed -n '1,20p' "$dir/resumed.err" >&2
+  exit 1
+fi
+
 step "verify the audit chain"
 "$hub" --data-dir "$dir" audit verify >/dev/null 2>&1
 

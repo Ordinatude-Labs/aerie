@@ -424,6 +424,47 @@ pub async fn require_owner(pool: &SqlitePool, job_id: &str, machine_id: &str) ->
     Ok(())
 }
 
+/// Records why a machine ended a job as it did.
+///
+/// The reason comes from the agent and is one short line. A job that exited on its
+/// own has none; a job that the agent refused has one, so a reader can tell a
+/// refusal from a failure without opening that machine's log.
+///
+/// # Errors
+///
+/// Returns a storage error when the update fails, and [`AerieError::NotFound`] for
+/// an unknown job.
+pub async fn set_failure_reason(pool: &SqlitePool, job_id: &str, reason: &str) -> Result<()> {
+    // One line, bounded, because this text reaches an audit row and a terminal.
+    let line = reason.lines().next().unwrap_or_default();
+    let text: String = line.chars().take(500).collect();
+    let changed = sqlx::query("UPDATE jobs SET failure_reason = ? WHERE id = ?")
+        .bind(&text)
+        .bind(job_id)
+        .execute(pool)
+        .await?
+        .rows_affected();
+    if changed == 0 {
+        return Err(AerieError::NotFound(format!("job {job_id}")));
+    }
+    Ok(())
+}
+
+/// Returns the reason that a machine gave for ending a job, when it gave one.
+///
+/// # Errors
+///
+/// Returns a storage error when the read fails.
+pub async fn failure_reason(pool: &SqlitePool, job_id: &str) -> Result<Option<String>> {
+    Ok(
+        sqlx::query_scalar("SELECT failure_reason FROM jobs WHERE id = ?")
+            .bind(job_id)
+            .fetch_optional(pool)
+            .await?
+            .flatten(),
+    )
+}
+
 /// Returns true when a job status is final.
 #[must_use]
 pub fn is_terminal(status: &str) -> bool {

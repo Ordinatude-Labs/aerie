@@ -1207,6 +1207,14 @@ async fn on_exit(
     } else {
         aerie_store::jobs::JobStatus::Failed
     };
+    // The reason a machine gave is recorded before the job is settled, so a
+    // reader that sees `failed` can see why in the same row.
+    if let Some(reason) = exit.reason.as_deref()
+        && let Err(error) =
+            aerie_store::jobs::set_failure_reason(context.store.pool(), &job_id, reason).await
+    {
+        tracing::warn!(job_id = %job_id, error = %error, "cannot record the reason");
+    }
     aerie_store::jobs::finish_job(
         context.store.pool(),
         &job_id,
@@ -2462,6 +2470,7 @@ mod integration {
             signal: None,
             duration_ms: 12,
             truncated: false,
+            reason: None,
         }));
         socket.send(text(&exit)).await.unwrap();
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -2623,6 +2632,7 @@ mod integration {
             signal: None,
             duration_ms: 5,
             truncated: false,
+            reason: None,
         }));
         socket.send(text(&exit)).await.unwrap();
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -2725,6 +2735,7 @@ mod integration {
             signal: None,
             duration_ms: 5,
             truncated: false,
+            reason: None,
         }))
     }
 
@@ -2990,6 +3001,7 @@ mod integration {
             signal: None,
             duration_ms: 1,
             truncated: false,
+            reason: None,
         }));
         machines[1].1.send(text(&exit)).await.unwrap();
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -3037,6 +3049,7 @@ mod integration {
             signal: None,
             duration_ms: 2,
             truncated: false,
+            reason: None,
         }));
         machines[0].1.send(text(&again)).await.unwrap();
         tokio::time::sleep(Duration::from_millis(300)).await;

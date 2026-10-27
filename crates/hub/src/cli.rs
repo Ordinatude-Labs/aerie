@@ -3594,6 +3594,7 @@ async fn run_job(
             stdout,
             stderr,
             output_gap,
+            reason,
         } = answer
         else {
             return Err(AerieError::Protocol(
@@ -3603,11 +3604,17 @@ async fn run_job(
         if aerie_store::jobs::is_terminal(&status) {
             print!("{stdout}");
             eprint!("{stderr}");
+            // A machine that refused the job says why. Without this the operator
+            // reads "failed" and the reason stays on the machine's own log.
+            if let Some(reason) = reason.as_deref() {
+                eprintln!("aerie-hub run: {reason}");
+            }
             tracing::info!(
                 job_id = %job_id,
                 status = %status,
                 exit_code = ?exit_code,
                 output_gap,
+                reason = reason.as_deref().unwrap_or(""),
                 "job finished"
             );
             return match status.as_str() {

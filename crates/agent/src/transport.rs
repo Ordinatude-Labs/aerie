@@ -564,6 +564,10 @@ async fn run_remote_job(job: RemoteJob) {
             signal: None,
             duration_ms: 0,
             truncated: false,
+            reason: Some(
+                "the local kill switch is engaged on this machine; run `aerie-agent resume`                  on it to take jobs again"
+                    .to_owned(),
+            ),
         };
         if let Ok(bytes) = Envelope::new(Payload::JobExit(exit)).to_bytes() {
             let _ = sink.send(String::from_utf8_lossy(&bytes).into_owned());
@@ -581,6 +585,7 @@ async fn run_remote_job(job: RemoteJob) {
             signal: None,
             duration_ms: 0,
             truncated: false,
+            reason: Some(error.to_string()),
         };
         if let Ok(bytes) = Envelope::new(Payload::JobExit(exit)).to_bytes() {
             let _ = sink.send(String::from_utf8_lossy(&bytes).into_owned());
@@ -682,8 +687,11 @@ async fn run_remote_job(job: RemoteJob) {
             signal: outcome.signal,
             duration_ms: outcome.duration_ms,
             truncated: false,
+            reason: None,
         },
         Err(error) => {
+            // A refusal and a crash both arrive here without an exit code. The
+            // reason is what tells them apart at the hub.
             tracing::warn!(job_id = %job_id, error = %error, "job refused or failed");
             JobExit {
                 job_id: aerie_core::JobId::parse(&job_id)
@@ -692,6 +700,7 @@ async fn run_remote_job(job: RemoteJob) {
                 signal: None,
                 duration_ms: 0,
                 truncated: false,
+                reason: Some(error.to_string()),
             }
         }
     };

@@ -4113,6 +4113,7 @@ that only lives in a commit message is lost on the next clone.
 | 78 | `task add` could not record a command, so no task created on the command line could ever be dispatched. | The command wrote the payload `{}`, and `dispatch` refuses a task that names no argv, so the two commands that the phase table shows as done could not be used one after the other. `task add` now takes `--machine`, `--cwd`, and the command, writes the `{machine, argv, cwd}` payload that `dispatch` reads, and says on standard error when no command is given. | 7.49.55 |
 | 79 | A dispatched task ran in `.`, which the agent resolved against its own directory and refused. | `queue_job` hardcoded `cwd: "."`, and `guard::check_cwd` canonicalized it, so the job's directory was wherever the daemon happened to run — here the repository root, outside the allowed roots, so every task was refused with "outside the allowed roots". The working directory now travels in the task payload, and the guard refuses a relative path and says why: a relative one means a different place on every machine. | 7.49.55 |
 | 80 | `task collect` recorded a cancelled job as a failed task. | The task state came from the exit code alone, and a cancelled job has none, so every cancel produced `failed` and the difference the task state machine exists to keep was lost. `collect` now reads the job status: `exited` with code zero is `done`, `cancelled` is `cancelled`, anything else is `failed`, and the result names the status. Found by the smoke run's cancel step. | 7.49.55 |
+| 81 | A job that a machine refused was reported as `failed` with no reason. | The agent answered every refusal with a `JobExit` that carried no exit code and no explanation, so the hub recorded `failed` and the reason — kill switch engaged, working directory outside the roots, policy refusal — stayed in that machine's own log. An operator at the hub saw `the job ended with status failed` for all of them. `JobExit` gained an optional `reason` (protocol 1.2), the agent fills it at every refusal, the hub records it in `jobs.failure_reason` (migration 0028), the admin channel returns it, and `aerie-hub run` prints it. | 7.49.56 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -7762,3 +7763,27 @@ export verified and the step reported success for a body it had not changed. Bot
 were caught by reading the step rather than by the step failing. A test that has
 never failed is a test that has not been shown to measure anything, and the edit
 now aborts the run when it changes nothing.
+
+#### 7.49.56 A failure with no reason
+
+Rows 62, 65 and 77 are one control failing in three places. Row 81 is the
+diagnosis layer under all of them: when a machine refuses a job, the hub said
+`failed` and stopped there.
+
+The agent answered every refusal through one branch — an error from the runner —
+with `JobExit { exit_code: None, signal: None }`. That shape is also what a crash
+looks like, and it is what the kill switch, the allowed-roots guard, and a policy
+refusal all produced. The reason existed, in the agent's `tracing::warn!`, on that
+machine, where the operator was not.
+
+The fix is a field, and the field is worth more than it looks: `run` now prints
+`the kill switch is engaged on this machine; run aerie-agent resume on it to take
+jobs again` instead of `the job ended with status failed`. An operator who reads the
+first sentence knows what to do; the second sends them to the logs of a machine
+they may not have a shell on.
+
+Protocol 1.2 because the field is additive and an older agent simply sends none.
+The smoke run now asserts the message, so the reason cannot quietly stop
+travelling.
+
+See row 81.

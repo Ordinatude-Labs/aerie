@@ -170,6 +170,9 @@ pub enum Response {
         stderr: String,
         /// True when the output is known to be incomplete.
         output_gap: bool,
+        /// Why the machine ended the job this way, when it said so.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     /// The state of a task.
     Task {
@@ -1128,12 +1131,16 @@ async fn status(context: &Arc<HubContext>, job: &str) -> Response {
     let output_gap = aerie_store::jobs::output_gap(pool, job)
         .await
         .unwrap_or(false);
+    let reason = aerie_store::jobs::failure_reason(pool, job)
+        .await
+        .unwrap_or(None);
     Response::Status {
         status,
         exit_code,
         stdout,
         stderr,
         output_gap,
+        reason,
     }
 }
 
@@ -1672,6 +1679,7 @@ mod tests {
             stdout: "ok\n".to_owned(),
             stderr: String::new(),
             output_gap: false,
+            reason: None,
         };
         let text = serde_json::to_string(&response).unwrap();
         assert_eq!(serde_json::from_str::<Response>(&text).unwrap(), response);

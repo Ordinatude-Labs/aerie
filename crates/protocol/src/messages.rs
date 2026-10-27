@@ -336,6 +336,14 @@ pub struct JobExit {
     pub duration_ms: u64,
     /// True when the output limit cut the capture.
     pub truncated: bool,
+    /// Why the machine ended the job this way, when it never started or the
+    /// machine refused it.
+    ///
+    /// A refused job and a crashed one both carry no exit code, so without this
+    /// the hub reported "failed" for both and the reason stayed in the agent's
+    /// log. One short line, and nothing that a refusal did not already say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// Cancel a running job.
@@ -874,6 +882,7 @@ mod tests {
             signal: None,
             duration_ms: 5,
             truncated: false,
+            reason: Some("the machine refused it".to_owned()),
         }));
         round_trip(Payload::JobCancel(JobCancel {
             job_id,
