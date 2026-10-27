@@ -366,6 +366,10 @@ fn hello(config: &AgentConfig) -> Envelope {
         hostname: hostname(),
         os: std::env::consts::OS.to_owned(),
         arch: std::env::consts::ARCH.to_owned(),
+        // The capabilities that this agent enforces without the hub. The hub
+        // may add to the set in its welcome, from the grants that the owner
+        // recorded for this machine, and it ignores this field. The claim is
+        // therefore the floor and not the whole set.
         capabilities: CapabilitySet::baseline().names(),
     }))
 }
@@ -1413,6 +1417,66 @@ pub async fn connect_forever(
 
 #[cfg(test)]
 mod tests {
+    /// The capabilities that the hub sends in its welcome frame, in the exact
+    /// shape that `welcome_capabilities` in the hub produces: the baseline, then
+    /// one granted name.
+    ///
+    /// The agent half of this exchange had no test, which is the shape of the
+    /// defect that let an approved job be refused: each side was tested alone
+    /// and neither test crossed the boundary. This one takes the hub's own
+    /// output shape as its input.
+    fn welcome_shape() -> Vec<String> {
+        let mut names = aerie_policy::CapabilitySet::baseline().names();
+        names.push("proc.pty".to_owned());
+        names
+    }
+
+    #[test]
+    fn the_welcome_gives_the_baseline_and_the_granted_names() {
+        let capabilities = capabilities_from_welcome(&welcome_shape());
+        assert!(capabilities.contains(aerie_policy::Capability::ProcPty));
+        for capability in aerie_policy::CapabilitySet::baseline().names() {
+            assert!(
+                capabilities.contains(aerie_policy::Capability::from_name(&capability).unwrap()),
+                "{capability} was dropped from the baseline"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_name_from_the_hub_is_not_granted() {
+        let mut names = welcome_shape();
+        names.push("root.everything".to_owned());
+        let capabilities = capabilities_from_welcome(&names);
+        assert_eq!(
+            capabilities.len(),
+            aerie_policy::CapabilitySet::baseline().len() + 1,
+            "an unknown name was granted"
+        );
+    }
+
+    #[test]
+    fn an_empty_welcome_grants_nothing() {
+        let capabilities = capabilities_from_welcome(&[]);
+        assert!(capabilities.is_empty(), "{:?}", capabilities.names());
+    }
+
+    #[test]
+    fn the_hello_reports_the_baseline_and_not_the_hub_grants() {
+        // The agent cannot know the grants before the hub sends them, so its
+        // claim is the floor it enforces on its own. The hub is the authority
+        // that adds to it, and it ignores this field.
+        let config = AgentConfig::default();
+        let envelope = hello(&config);
+        let aerie_protocol::Payload::Hello(hello) = envelope.message else {
+            panic!("the hello frame is not a hello");
+        };
+        assert_eq!(
+            hello.capabilities,
+            aerie_policy::CapabilitySet::baseline().names()
+        );
+    }
+
     #[tokio::test]
     async fn a_wss_url_is_a_tls_client_and_not_a_plain_socket() {
         // A plaintext listener answers a TLS handshake with bytes that are not

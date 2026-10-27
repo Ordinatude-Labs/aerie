@@ -166,7 +166,14 @@ pub struct Hello {
     pub os: String,
     /// The CPU architecture.
     pub arch: String,
-    /// The capability names that the agent offers.
+    /// The capability names that the agent enforces without the hub.
+    ///
+    /// This is the agent's floor and not the whole set. The hub is the authority
+    /// that adds to it: its welcome frame carries the baseline plus the grants
+    /// that the owner recorded for this machine, and it builds that set from its
+    /// own store. The hub does not read this field, so it is a claim about the
+    /// agent and not an input to a decision. A reader must not treat it as the
+    /// set that a job will be allowed to use.
     pub capabilities: Vec<String>,
 }
 

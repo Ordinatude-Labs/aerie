@@ -4070,6 +4070,7 @@ that only lives in a commit message is lost on the next clone.
 | 60 | A calendar import could store the same remote event twice. | `calendar_event` had no column for the identifier a server gives an event, so the import skipped on the summary and the times. A server keeps the UID stable across a rename and a move, and the summary does not, so a renamed event imported a second time and the owner saw it twice with no way to tell which row was real. Migration 0027 adds `uid` with a unique index over `(calendar, uid)` where it is not null, and the import skips on that. | 7.32, 7.49.40 |
 | 61 | The classifier fuzz target had not compiled since a context field was added. | `ClassifyContext` gained `protected_paths`, and `fuzz/fuzz_targets/classifier.rs` still built the struct without it. The fuzz crate sits outside the workspace, so `cargo clippy --workspace` never touched it and no gate step noticed. A fuzz target that does not compile is a target nobody can run, and the repository has been claiming two fuzz targets since Phase 0. `cargo check` on the crate works on the stable toolchain, so the gate now runs it, and the target gained a case that a protected path is never below R3. | 3.2, 7.49.41 |
 | 62 | An approved job could never run. | The hub refused an R2 or R3 task unless an approval existed, told the operator to run `aerie-hub approve`, spent the approval with `consume_and_queue`, and queued the job. The agent then refused any risk class that needs an approval, with "this agent has no approval channel yet". The approval was spent and the work did not happen, and `JobStart` carried an `approval` field that nothing filled and nothing read. The job now carries a `Grant` over `(id, machine_id, action_hash, expiry)`, signed by the hub and verified and spent by the agent through the same check the terminal path already used, and the protocol moves to 1.1. | 7.10, 7.49.42 |
+| 63 | The agent half of the capability exchange had no test, and the field it sends was described wrongly. | `hello.capabilities` was documented as "the capability names that the agent offers", which reads as the set a job will be allowed to use. It is the baseline only: the hub is the authority that adds the owner's grants in its welcome frame and never reads the field. `capabilities_from_welcome` had no test at all, so the only coverage of the exchange was on the hub side, which is the same shape as row 62. Three tests now cover the agent half against the hub's own output shape, and the field says what it is. | 7.10, 7.49.43 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -7381,3 +7382,25 @@ boundary is not a control: the hub's tests proved the hub did its half, and no
 test ran an approved job through an agent.
 
 See row 62.
+
+#### 7.49.43 The same gap on the other side of a different boundary
+
+Row 62 was an approval tested on the hub and never through an agent. The same
+audit found the same shape in the capability exchange: `capabilities_from_welcome`
+had no test, and the only coverage of what a machine may run was on the hub side,
+where `welcome_capabilities` was tested twice.
+
+The field itself was described wrongly as well. `hello.capabilities` said "the
+capability names that the agent offers", which reads as the set a job may use. It
+is the baseline: the agent cannot know the owner's grants before the hub sends
+them, so its claim is the floor, and the hub adds the grants from its own store
+and never reads the field. A reader who trusted the claim would under-estimate
+what a machine can run, which is the safe direction to be wrong in and the wrong
+thing to be vague about.
+
+Three tests now cover the agent half against the hub's own output shape: a
+welcome carrying the baseline plus one grant yields both, an unknown name is not
+granted, and an empty welcome grants nothing. The field says that it is a floor
+and that no decision reads it.
+
+See row 63.
