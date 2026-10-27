@@ -577,6 +577,54 @@ if ! "$hub" --data-dir "$dir" run --machine "$machine" --cwd "$dir" -- date +%s 
   exit 1
 fi
 
+# Output past the inline limit spills to a file on the hub and is still read back.
+# The hybrid store is the part of the job path that a small test never touches.
+step "copy a large file in with the file tool and read it back"
+python3 - "$dir/large.bin" <<'PY_BYTES'
+import sys
+with open(sys.argv[1], "wb") as handle:
+    handle.write(bytes(range(256)) * 2400)
+PY_BYTES
+large_size=$(wc -c <"$dir/large.bin")
+if [ "$large_size" -le 262144 ]; then
+  echo "$prog: the large file is only $large_size bytes" >&2
+  exit 1
+fi
+"$hub" --data-dir "$dir" file put --machine "$machine" --path "$dir/remote-large.bin" \
+  --in "$dir/large.bin" >"$dir/bigput.out" 2>"$dir/bigput.err" || {
+    echo "$prog: the large file was refused" >&2
+    sed -n '1,20p' "$dir/bigput.err" >&2
+    exit 1
+  }
+"$hub" --data-dir "$dir" file get --machine "$machine" --path "$dir/remote-large.bin" \
+  --out "$dir/large-back.bin" >"$dir/bigget.out" 2>"$dir/bigget.err" || {
+    echo "$prog: the large file did not come back" >&2
+    sed -n '1,20p' "$dir/bigget.err" >&2
+    exit 1
+  }
+if ! cmp -s "$dir/large.bin" "$dir/large-back.bin"; then
+  echo "$prog: the large file came back changed" >&2
+  exit 1
+fi
+step "the large file crossed the session unchanged ($large_size bytes)"
+
+step "a file above the tool's cap is refused with the number"
+python3 - "$dir/too-big.bin" <<'PY_TOO_BIG'
+import sys
+with open(sys.argv[1], "wb") as handle:
+    handle.write(b"x" * (1024 * 1024 + 1))
+PY_TOO_BIG
+if "$hub" --data-dir "$dir" file put --machine "$machine" --path "$dir/too-big.bin" \
+  --in "$dir/too-big.bin" >"$dir/toobig.out" 2>"$dir/toobig.err"; then
+  echo "$prog: a file above the cap was written" >&2
+  exit 1
+fi
+if ! grep -q "carries up to" "$dir/toobig.err"; then
+  echo "$prog: the oversized file was refused without naming the limit" >&2
+  sed -n '1,20p' "$dir/toobig.err" >&2
+  exit 1
+fi
+
 step "verify the audit chain"
 "$hub" --data-dir "$dir" audit verify >/dev/null 2>&1
 

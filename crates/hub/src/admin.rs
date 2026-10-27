@@ -29,7 +29,15 @@ use crate::transport::HubContext;
 pub const SOCKET_FILE: &str = "admin.sock";
 
 /// The largest request that the channel accepts.
-const MAX_REQUEST: usize = 64 * 1024;
+/// The largest request line that the admin channel accepts.
+///
+/// The channel is a `0600` Unix socket, so the caller is already the owner. The
+/// limit is a guard against a runaway writer, not an authentication boundary, and
+/// it has to be large enough for the largest thing the channel carries: a file
+/// write, which travels as hex and so costs two bytes for each byte of the file.
+/// The file tool's own cap is 1 MiB, which needs a little over 2 MiB of line, plus
+/// the JSON around it.
+const MAX_REQUEST: usize = 4 * 1024 * 1024;
 
 /// One request from the command line.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]

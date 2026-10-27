@@ -4114,6 +4114,7 @@ that only lives in a commit message is lost on the next clone.
 | 79 | A dispatched task ran in `.`, which the agent resolved against its own directory and refused. | `queue_job` hardcoded `cwd: "."`, and `guard::check_cwd` canonicalized it, so the job's directory was wherever the daemon happened to run — here the repository root, outside the allowed roots, so every task was refused with "outside the allowed roots". The working directory now travels in the task payload, and the guard refuses a relative path and says why: a relative one means a different place on every machine. | 7.49.55 |
 | 80 | `task collect` recorded a cancelled job as a failed task. | The task state came from the exit code alone, and a cancelled job has none, so every cancel produced `failed` and the difference the task state machine exists to keep was lost. `collect` now reads the job status: `exited` with code zero is `done`, `cancelled` is `cancelled`, anything else is `failed`, and the result names the status. Found by the smoke run's cancel step. | 7.49.55 |
 | 81 | A job that a machine refused was reported as `failed` with no reason. | The agent answered every refusal with a `JobExit` that carried no exit code and no explanation, so the hub recorded `failed` and the reason — kill switch engaged, working directory outside the roots, policy refusal — stayed in that machine's own log. An operator at the hub saw `the job ended with status failed` for all of them. `JobExit` gained an optional `reason` (protocol 1.2), the agent fills it at every refusal, the hub records it in `jobs.failure_reason` (migration 0028), the admin channel returns it, and `aerie-hub run` prints it. | 7.49.56 |
+| 82 | The file tool could not carry the file size that its own code documents. | `aerie-hub file put` sends the bytes as hex, so a request is twice the file; the admin channel's limit was 64 KiB, which refused anything above about 32 KiB with "the request is too large", while the agent's read cap was 1 MiB and the protocol's was 16 MiB. The phase table claims a 1 MiB cap. The admin limit is 4 MiB now, sized from the largest thing the channel carries, and the command refuses a file above 1 MiB with the number instead of a round trip that answers in three words. Found by a smoke step that moved 600 KiB. | 7.49.57 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -7787,3 +7788,26 @@ The smoke run now asserts the message, so the reason cannot quietly stop
 travelling.
 
 See row 81.
+
+#### 7.49.57 A limit that could not be reached
+
+The file tool encodes a file as hex, so the request is twice the size of the file.
+The admin channel accepted 64 KiB of request, which means about 32 KiB of file.
+The agent's own cap was 1 MiB, the protocol's read allowance 16 MiB, and the phase
+table promised a 1 MiB cap. Three numbers, and the smallest one was not written
+down anywhere as the real limit.
+
+It surfaced in a smoke step that moved 600 KiB: refused, instantly, with "the
+request is too large". Nothing was broken about the encoder or the guard. The
+channel that carries the request was sized for messages that are not files.
+
+The limit is 4 MiB now, and it is justified by the largest thing the channel
+carries rather than by a round number: 1 MiB of file, twice for the hex, plus the
+JSON around it. The command also refuses an oversized file itself, naming the
+number, so the operator reads "the file is 1048577 bytes and the file tool carries
+up to 1048576" instead of a sentence about a request they never wrote.
+
+The boundary is now in the smoke run at both ends: 600 KiB crosses unchanged, and
+1 MiB + 1 byte is refused with the number.
+
+See row 82.

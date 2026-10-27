@@ -15,6 +15,12 @@ use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
 
 /// The policy bundle that ships with this build.
+/// The largest file that the file tool writes or reads, in bytes.
+///
+/// It matches the agent's own cap. The channel carries a file as hex, so the
+/// request is twice this size; the admin limit is set to carry that.
+pub const FILE_LIMIT: usize = 1024 * 1024;
+
 pub const DEFAULT_POLICY_BUNDLE: &str = include_str!("../../../bundles/policy/default-1.1.0.json");
 
 /// The hub command line.
@@ -4088,6 +4094,15 @@ async fn run_file(data_dir: &Path, action: FileAction) -> Result<()> {
                     buffer
                 }
             };
+            // The channel carries the file as hex, so a file above the agent's own
+            // cap is refused here with the number rather than after a round trip
+            // that answers "the request is too large".
+            if bytes.len() > FILE_LIMIT {
+                return Err(AerieError::Invalid(format!(
+                    "the file is {} bytes and the file tool carries up to {FILE_LIMIT}",
+                    bytes.len()
+                )));
+            }
             let answer = crate::admin::call(
                 data_dir,
                 &crate::admin::Request::FileWrite {
