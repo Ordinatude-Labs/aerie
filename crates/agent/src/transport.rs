@@ -38,7 +38,7 @@ use crate::runner::{self, JobSpec, RunnerEvent};
 // `pty.open` with a clear refusal.
 #[cfg(unix)]
 #[path = "pty.rs"]
-mod pty;
+pub(crate) mod pty;
 
 type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -653,6 +653,7 @@ async fn run_remote_job(job: RemoteJob) {
                 _ => None,
             },
             job_id: Some(&job_id),
+            grant: start.grant.as_ref(),
             sink: Some(&events_ref),
             cancel: Some(&cancel),
         },

@@ -258,6 +258,30 @@ pub async fn prune_expired(pool: &SqlitePool) -> Result<u64> {
     Ok(result.rows_affected())
 }
 
+/// Builds one approval row from a query result.
+fn row_from_sql(row: &sqlx::sqlite::SqliteRow, now: i64) -> Result<ApprovalRow> {
+    let consumed_at: Option<i64> = row.try_get("consumed_at")?;
+    let expires_at: i64 = row.try_get("expires_at")?;
+    let state = if consumed_at.is_some() {
+        ApprovalState::Consumed
+    } else if expires_at <= now {
+        ApprovalState::Expired
+    } else {
+        ApprovalState::Pending
+    };
+    Ok(ApprovalRow {
+        id: row.try_get("id")?,
+        machine_id: row.try_get("machine_id")?,
+        action_hash: row.try_get("action_hash")?,
+        approver: row.try_get("approver")?,
+        issued_at: row.try_get("issued_at")?,
+        expires_at,
+        consumed_at,
+        signature: row.try_get("signature")?,
+        state,
+    })
+}
+
 /// Lists approvals, newest first, and marks the state of each one.
 ///
 /// # Errors
@@ -276,28 +300,67 @@ pub async fn list(pool: &SqlitePool, machine_id: Option<&str>) -> Result<Vec<App
     let now = now_unix();
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
-        let consumed_at: Option<i64> = row.try_get("consumed_at")?;
-        let expires_at: i64 = row.try_get("expires_at")?;
-        let state = if consumed_at.is_some() {
-            ApprovalState::Consumed
-        } else if expires_at <= now {
-            ApprovalState::Expired
-        } else {
-            ApprovalState::Pending
-        };
-        out.push(ApprovalRow {
-            id: row.try_get("id")?,
-            machine_id: row.try_get("machine_id")?,
-            action_hash: row.try_get("action_hash")?,
-            approver: row.try_get("approver")?,
-            issued_at: row.try_get("issued_at")?,
-            expires_at,
-            consumed_at,
-            signature: row.try_get("signature")?,
-            state,
-        });
+        out.push(row_from_sql(&row, now)?);
     }
     Ok(out)
+}
+
+/// Returns one approval row by identifier.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn get(pool: &SqlitePool, id: &str) -> Result<Option<ApprovalRow>> {
+    let row = sqlx::query(
+        "SELECT id, machine_id, action_hash, approver, issued_at, expires_at, consumed_at, \
+         signature FROM approvals WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    row.as_ref()
+        .map(|row| row_from_sql(row, now_unix()))
+        .transpose()
+}
+
+/// Returns true when the stored signature covers this row.
+///
+/// A caller that is about to send the row facts to an agent checks this first.
+/// A row that somebody edited by hand fails the check.
+#[must_use]
+pub fn row_is_signed(row: &ApprovalRow) -> bool {
+    verify_row(
+        &row.id,
+        &row.machine_id,
+        &row.action_hash,
+        row.expires_at,
+        &row.signature,
+    )
+}
+
+/// Signs one grant with the approval key that this process installed.
+///
+/// The parts are `(id, machine_id, action_hash, expires_at)`, the same parts
+/// that the agent checks. The caller builds the protocol grant from the
+/// returned signature. This function never returns the key.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Config`] when no signing key is installed.
+pub fn sign_grant(
+    id: &str,
+    machine_id: &str,
+    action_hash: &str,
+    expires_at: i64,
+) -> Result<String> {
+    let Some(key) = signing_key() else {
+        return Err(AerieError::Config(
+            "the approval signing key is not installed".to_owned(),
+        ));
+    };
+    let parts = signed_parts(id, machine_id, action_hash, expires_at);
+    let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+    Ok(aerie_policy::grant::sign(&key, &refs))
 }
 
 /// Consumes one approval and inserts one job in the same transaction.

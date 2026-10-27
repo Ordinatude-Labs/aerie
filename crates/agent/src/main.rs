@@ -354,6 +354,9 @@ fn run_job(
                 network_policy: aerie_policy::NetworkPolicy::None,
                 allowlist: None,
                 job_id: None,
+                // A local run has no hub approval, so an R2 or R3 action is
+                // refused.
+                grant: None,
                 sink: None,
                 cancel: None,
             },

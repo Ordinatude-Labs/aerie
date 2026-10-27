@@ -3,7 +3,11 @@
 use serde::{Deserialize, Serialize};
 
 /// The protocol version that this build speaks.
-pub const PROTOCOL_VERSION: Version = Version::new(1, 0);
+///
+/// Version 1.1 adds the optional approval grant to `JobStart`. The field is
+/// additive, so a 1.1 hub works with a 1.1 agent, and a 1.0 agent refuses a
+/// 1.1 envelope rather than run an action that needs a grant.
+pub const PROTOCOL_VERSION: Version = Version::new(1, 1);
 
 /// A protocol version.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -41,6 +45,11 @@ impl std::fmt::Display for Version {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_build_speaks_version_one_one() {
+        assert_eq!(PROTOCOL_VERSION, Version::new(1, 1));
+    }
 
     #[test]
     fn same_version_is_compatible() {

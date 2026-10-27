@@ -29,8 +29,8 @@ use aerie_core::{AerieError, MachineId, RequestId, Result};
 use aerie_policy::{Capability, CapabilitySet};
 use aerie_protocol::enrolment::EnrolmentReceipt;
 use aerie_protocol::messages::{
-    CertIssued, CertRenew, FileResult, Heartbeat, JobCancel, JobStart, Payload, PtyClose, PtyError,
-    PtyInput, PtyOpen, PtyOpened, PtyOutput, PtyResize, RejectReason, Rejected, Welcome,
+    CertIssued, CertRenew, FileResult, Grant, Heartbeat, JobCancel, JobStart, Payload, PtyClose,
+    PtyError, PtyInput, PtyOpen, PtyOpened, PtyOutput, PtyResize, RejectReason, Rejected, Welcome,
 };
 use aerie_protocol::{Envelope, PROTOCOL_VERSION};
 use aerie_store::Store;
@@ -967,6 +967,44 @@ where
         "allowlist" => aerie_policy::NetworkPolicy::Allowlist,
         _ => aerie_policy::NetworkPolicy::None,
     };
+    // An approved job carries the grant that the agent verifies. The grant
+    // repeats the facts of the row that was spent for this job, so a job that
+    // was never approved has no grant and the agent refuses it.
+    let approval_id = aerie_store::jobs::approval_id(context.store.pool(), &job.id).await?;
+    let action_hash = aerie_policy::grant::action_hash(&job.argv);
+    let grant = match approval_id {
+        Some(id) => match aerie_store::approvals::get(context.store.pool(), &id).await? {
+            Some(row)
+                if row.machine_id == handle.machine_id
+                    && row.action_hash == action_hash
+                    && aerie_store::approvals::row_is_signed(&row) =>
+            {
+                let signature = aerie_store::approvals::sign_grant(
+                    &row.id,
+                    &row.machine_id,
+                    &row.action_hash,
+                    row.expires_at,
+                )?;
+                Some(Grant {
+                    id: row.id,
+                    expiry: row.expires_at.to_string(),
+                    signature,
+                })
+            }
+            Some(_) => {
+                tracing::warn!(
+                    job_id = %job.id,
+                    "the approval does not cover this machine, command, or signature"
+                );
+                None
+            }
+            None => {
+                tracing::warn!(job_id = %job.id, "the job names an approval that is gone");
+                None
+            }
+        },
+        None => None,
+    };
     let start = Envelope::new(Payload::JobStart(JobStart {
         job_id,
         argv: job.argv.clone(),
@@ -975,7 +1013,7 @@ where
         timeout_secs: 300,
         network_policy: network,
         risk_class: risk,
-        approval: None,
+        grant,
     }));
     let bytes = start.to_bytes()?;
     sink.send(Message::Text(
@@ -1864,6 +1902,7 @@ mod integration {
             if let Payload::JobStart(start) = envelope.message {
                 assert_eq!(start.job_id.to_string(), job_id);
                 assert_eq!(start.argv, argv);
+                assert!(start.grant.is_none(), "an unapproved job has no grant");
                 dispatched = true;
                 break;
             }
@@ -1873,6 +1912,71 @@ mod integration {
             .await
             .unwrap();
         assert_eq!(status, "running");
+
+        server.abort();
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_approved_job_start_carries_a_grant() {
+        let (context, store, owner) = context().await;
+        aerie_store::approvals::install_signing_key([9u8; 32]);
+        let listener = bind("127.0.0.1:0", false).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve(listener, Arc::clone(&context), None));
+
+        let token = aerie_store::enrolment::issue_token(store.pool(), &owner, 600)
+            .await
+            .unwrap();
+        let (machine_id, secret) = enrolled(address, &token.token).await;
+        let mut socket = connect(address, &format!("Aerie {machine_id}:{secret}")).await;
+        socket.send(text(&hello())).await.unwrap();
+        let _ = next_text(&mut socket).await;
+
+        let machine = machine_id.to_string();
+        let argv = vec!["rm".to_owned(), "-rf".to_owned(), "/var/tmp/x".to_owned()];
+        let action_hash = aerie_policy::grant::action_hash(&argv);
+        let approval = aerie_store::approvals::issue(
+            store.pool(),
+            &machine,
+            &action_hash,
+            &owner.to_string(),
+            300,
+        )
+        .await
+        .unwrap();
+        let job_id = aerie_core::JobId::new().to_string();
+        assert!(
+            aerie_store::approvals::consume_and_queue(
+                store.pool(),
+                &approval,
+                &aerie_store::jobs::NewJob {
+                    machine_id: &machine,
+                    conversation_id: None,
+                    argv: &argv,
+                    cwd: "/tmp",
+                    env_json: "{}",
+                    risk_class: "R2",
+                    network_policy: "none",
+                    requested_by: None,
+                },
+                &job_id,
+            )
+            .await
+            .unwrap()
+        );
+
+        let start = job_start(&mut socket).await;
+        assert_eq!(start.job_id.to_string(), job_id);
+        assert_eq!(start.risk_class, aerie_policy::RiskClass::R2);
+        let grant = start.grant.expect("the approved job carries a grant");
+        assert_eq!(grant.id, approval);
+        let row = aerie_store::approvals::get(store.pool(), &approval)
+            .await
+            .unwrap()
+            .expect("the approval row exists");
+        assert_eq!(grant.expiry, row.expires_at.to_string());
+        assert!(!grant.signature.is_empty());
 
         server.abort();
         store.close().await;

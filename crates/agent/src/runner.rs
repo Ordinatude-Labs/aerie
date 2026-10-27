@@ -4,8 +4,9 @@
 //! get wrong and no second parse. The runner:
 //!
 //! 1. Classifies the vector and asks the policy engine.
-//! 2. Refuses anything that needs an approval the caller does not hold. In this
-//!    phase there is no grant path, so every R2 and R3 action is refused.
+//! 2. Refuses anything that needs an approval the caller does not hold. An R2
+//!    or R3 action needs a signed grant for this machine and this exact vector,
+//!    and the grant is spent once on this machine.
 //! 3. Starts the process in its own group, so a cancel kills the whole tree.
 //! 4. Enforces a wall-clock timeout.
 //! 5. Streams output to the store, with the hybrid inline and spill rule.
@@ -49,9 +50,12 @@ pub struct RunOutcome {
 /// Returns [`AerieError::PolicyDenied`] when the policy refuses the action, and
 /// [`AerieError::Internal`] when the engine has no decision for the class.
 pub fn authorise(
+    config: &AgentConfig,
+    machine_id: &str,
     bundle: &PolicyBundle,
     capabilities: &aerie_policy::CapabilitySet,
     argv: &[String],
+    grant: Option<&aerie_protocol::messages::Grant>,
 ) -> Result<(Decision, RiskClass)> {
     let engine = PolicyEngine::new(bundle, capabilities);
     let classified = engine.classify(argv)?;
@@ -62,24 +66,80 @@ pub fn authorise(
                 argv,
                 capability: aerie_policy::exec_capability(*risk),
             })?;
-            // A destructive action needs a grant. This phase has no grant path,
-            // so it is refused rather than queued.
+            // A destructive action needs a grant for this machine, this exact
+            // vector, and this time. A grant is spent on this machine before
+            // the job may run.
             if risk.always_needs_approval() {
-                return Ok((
-                    Decision::deny(
-                        format!(
-                            "{} needs a per-action approval, and this agent has no approval \
-                             channel yet",
-                            risk.label()
+                let Some(grant) = grant else {
+                    return Ok((
+                        Decision::deny(
+                            format!(
+                                "{} needs a per-action approval, and this job carries none; run \
+                                 `aerie-hub approve --machine {machine_id}` for this exact command \
+                                 and dispatch the job again",
+                                risk.label()
+                            ),
+                            false,
                         ),
-                        false,
-                    ),
+                        *risk,
+                    ));
+                };
+                if let Err(error) = spend_grant(config, machine_id, argv, grant) {
+                    return Ok((
+                        Decision::deny(
+                            format!(
+                                "{} needs a per-action approval: {}",
+                                risk.label(),
+                                error.message()
+                            ),
+                            false,
+                        ),
+                        *risk,
+                    ));
+                }
+                return Ok((
+                    Decision::allow(format!(
+                        "{} runs with an approval that this machine spent for this command",
+                        risk.label()
+                    )),
                     *risk,
                 ));
             }
             Ok((decision, *risk))
         }
     }
+}
+
+/// Verifies one grant for this machine, this command, and this time, then
+/// spends its identifier on this machine.
+///
+/// The terminal transport holds the only implementation of the check, so this
+/// path shares it: the same signature, the same machine, the same vector, and
+/// the same used-grants record. A grant that fails a check is not spent.
+#[cfg(unix)]
+fn spend_grant(
+    config: &AgentConfig,
+    machine_id: &str,
+    argv: &[String],
+    grant: &aerie_protocol::messages::Grant,
+) -> Result<()> {
+    crate::transport::pty::verify_grant(config, machine_id, argv, grant)?;
+    crate::transport::pty::record_grant(config, &grant.id)
+}
+
+/// Refuses a grant on a platform that does not build the terminal transport.
+///
+/// No code on this platform verifies the signature, so the check fails closed.
+#[cfg(not(unix))]
+fn spend_grant(
+    _config: &AgentConfig,
+    _machine_id: &str,
+    _argv: &[String],
+    _grant: &aerie_protocol::messages::Grant,
+) -> Result<()> {
+    Err(AerieError::PolicyDenied(
+        "this platform cannot verify an approval grant".to_owned(),
+    ))
 }
 
 /// One event that the runner reports as it happens.
@@ -131,6 +191,8 @@ pub struct JobSpec<'a> {
     pub allowlist: Option<&'a crate::nft::Allowlist>,
     /// The job identifier. The hub assigns one; a local run gets a new one.
     pub job_id: Option<&'a str>,
+    /// The signed approval for an R2 or R3 action. A local run has none.
+    pub grant: Option<&'a aerie_protocol::messages::Grant>,
     /// Where the events go, when a caller is watching.
     pub sink: Option<&'a EventSink>,
     /// The cancel signal, with the reason when one arrives.
@@ -266,6 +328,7 @@ pub async fn run(
         argv,
         timeout,
         job_id,
+        grant,
         sink,
         cancel,
         egress,
@@ -278,7 +341,7 @@ pub async fn run(
     let job_id = job_id
         .map(str::to_owned)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let (decision, risk) = authorise(bundle, capabilities, argv)?;
+    let (decision, risk) = authorise(config, machine_id, bundle, capabilities, argv, *grant)?;
     if !decision.is_allowed() {
         tracing::warn!(reason = decision.reason(), "job refused by policy");
         // No started row is written, so a reader can tell a job that never ran
@@ -922,9 +985,63 @@ mod tests {
         parts.iter().map(|part| (*part).to_owned()).collect()
     }
 
+    /// Checks one vector with no grant, against the fixture machine.
+    fn check(
+        argv: &[String],
+        grant: Option<&aerie_protocol::messages::Grant>,
+    ) -> (Decision, RiskClass) {
+        authorise(
+            &AgentConfig::default(),
+            "machine-1",
+            &bundle(),
+            &caps(),
+            argv,
+            grant,
+        )
+        .unwrap()
+    }
+
+    const GRANT_MASTER: [u8; 32] = [9u8; 32];
+
+    /// Returns the approval key that the test master key derives.
+    fn grant_key() -> [u8; 32] {
+        aerie_store::approvals::derive_signing_key(
+            &aerie_store::secret_store::MasterKey::from_bytes(GRANT_MASTER),
+        )
+    }
+
+    /// Writes a master key and returns a config that points at it.
+    fn grant_config(dir: &std::path::Path) -> AgentConfig {
+        aerie_store::secret_store::MasterKey::from_bytes(GRANT_MASTER)
+            .write_new(&dir.join("master.key"))
+            .unwrap();
+        AgentConfig {
+            data_dir: Some(dir.to_path_buf()),
+            ..AgentConfig::default()
+        }
+    }
+
+    /// Builds one signed grant for an exact command line on one machine.
+    fn signed_grant(
+        id: &str,
+        machine: &str,
+        argv: &[String],
+        expiry: i64,
+    ) -> aerie_protocol::messages::Grant {
+        let action_hash = aerie_policy::grant::action_hash(argv);
+        let expiry = expiry.to_string();
+        let signature =
+            aerie_policy::grant::sign(&grant_key(), &[id, machine, &action_hash, &expiry]);
+        aerie_protocol::messages::Grant {
+            id: id.to_owned(),
+            expiry,
+            signature,
+        }
+    }
+
     #[test]
     fn a_read_is_authorised() {
-        let (decision, risk) = authorise(&bundle(), &caps(), &argv(&["ls"])).unwrap();
+        let (decision, risk) = check(&argv(&["ls"]), None);
         assert!(decision.is_allowed());
         assert_eq!(risk, RiskClass::R0);
     }
@@ -932,16 +1049,16 @@ mod tests {
     #[test]
     fn a_destructive_action_is_refused_even_in_allow_all() {
         // A delete outside the allowed roots is R2, so it needs a grant.
-        let (decision, risk) =
-            authorise(&bundle(), &caps(), &argv(&["rm", "-rf", "/var/tmp/x"])).unwrap();
+        let (decision, risk) = check(&argv(&["rm", "-rf", "/var/tmp/x"]), None);
         assert!(!decision.is_allowed());
         assert_eq!(risk, RiskClass::R2);
         assert!(decision.reason().contains("per-action approval"));
+        assert!(decision.reason().contains("carries none"));
     }
 
     #[test]
     fn a_critical_action_is_refused() {
-        let (decision, risk) = authorise(&bundle(), &caps(), &argv(&["sudo", "ls"])).unwrap();
+        let (decision, risk) = check(&argv(&["sudo", "ls"]), None);
         assert!(!decision.is_allowed());
         assert_eq!(risk, RiskClass::R3);
         assert!(decision.reason().contains("per-action approval"));
@@ -949,7 +1066,7 @@ mod tests {
 
     #[test]
     fn a_hard_deny_is_refused_with_the_reason() {
-        let (decision, _) = authorise(&bundle(), &caps(), &argv(&["rm", "-rf", "/"])).unwrap();
+        let (decision, _) = check(&argv(&["rm", "-rf", "/"]), None);
         assert!(!decision.is_allowed());
         assert!(decision.reason().contains("hard deny"));
     }
@@ -957,8 +1074,161 @@ mod tests {
     #[test]
     fn a_missing_capability_is_refused() {
         let read_only = CapabilitySet::baseline();
-        let (decision, _) = authorise(&bundle(), &read_only, &argv(&["touch", "/tmp/x"])).unwrap();
+        let (decision, _) = authorise(
+            &AgentConfig::default(),
+            "machine-1",
+            &bundle(),
+            &read_only,
+            &argv(&["touch", "/tmp/x"]),
+            None,
+        )
+        .unwrap();
         assert!(!decision.is_allowed());
+    }
+
+    #[test]
+    fn a_destructive_action_with_a_valid_grant_is_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = grant_config(dir.path());
+        let command = argv(&["rm", "-rf", "/var/tmp/x"]);
+        let grant = signed_grant(
+            "grant-1",
+            "machine-1",
+            &command,
+            aerie_core::now_unix() + 300,
+        );
+        let (decision, risk) = authorise(
+            &config,
+            "machine-1",
+            &bundle(),
+            &caps(),
+            &command,
+            Some(&grant),
+        )
+        .unwrap();
+        assert!(decision.is_allowed(), "{}", decision.reason());
+        assert_eq!(risk, RiskClass::R2);
+    }
+
+    #[test]
+    fn a_destructive_action_without_a_grant_names_the_approval() {
+        let (decision, risk) = check(&argv(&["rm", "-rf", "/var/tmp/x"]), None);
+        assert!(!decision.is_allowed());
+        assert_eq!(risk, RiskClass::R2);
+        assert!(decision.reason().contains("aerie-hub approve"));
+    }
+
+    #[test]
+    fn a_grant_for_another_machine_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = grant_config(dir.path());
+        let command = argv(&["rm", "-rf", "/var/tmp/x"]);
+        let grant = signed_grant(
+            "grant-1",
+            "machine-2",
+            &command,
+            aerie_core::now_unix() + 300,
+        );
+        let (decision, _) = authorise(
+            &config,
+            "machine-1",
+            &bundle(),
+            &caps(),
+            &command,
+            Some(&grant),
+        )
+        .unwrap();
+        assert!(!decision.is_allowed());
+        assert!(
+            decision.reason().contains("not signed"),
+            "{}",
+            decision.reason()
+        );
+    }
+
+    #[test]
+    fn a_grant_for_another_command_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = grant_config(dir.path());
+        let command = argv(&["rm", "-rf", "/var/tmp/x"]);
+        let other = argv(&["rm", "-rf", "/var/tmp/y"]);
+        let grant = signed_grant("grant-1", "machine-1", &other, aerie_core::now_unix() + 300);
+        let (decision, _) = authorise(
+            &config,
+            "machine-1",
+            &bundle(),
+            &caps(),
+            &command,
+            Some(&grant),
+        )
+        .unwrap();
+        assert!(!decision.is_allowed());
+        assert!(
+            decision.reason().contains("not signed"),
+            "{}",
+            decision.reason()
+        );
+    }
+
+    #[test]
+    fn an_expired_grant_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = grant_config(dir.path());
+        let command = argv(&["rm", "-rf", "/var/tmp/x"]);
+        let grant = signed_grant("grant-1", "machine-1", &command, aerie_core::now_unix() - 1);
+        let (decision, _) = authorise(
+            &config,
+            "machine-1",
+            &bundle(),
+            &caps(),
+            &command,
+            Some(&grant),
+        )
+        .unwrap();
+        assert!(!decision.is_allowed());
+        assert!(
+            decision.reason().contains("expired"),
+            "{}",
+            decision.reason()
+        );
+    }
+
+    #[test]
+    fn a_replayed_grant_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = grant_config(dir.path());
+        let command = argv(&["rm", "-rf", "/var/tmp/x"]);
+        let grant = signed_grant(
+            "grant-1",
+            "machine-1",
+            &command,
+            aerie_core::now_unix() + 300,
+        );
+        let (first, _) = authorise(
+            &config,
+            "machine-1",
+            &bundle(),
+            &caps(),
+            &command,
+            Some(&grant),
+        )
+        .unwrap();
+        assert!(first.is_allowed(), "{}", first.reason());
+        let (second, _) = authorise(
+            &config,
+            "machine-1",
+            &bundle(),
+            &caps(),
+            &command,
+            Some(&grant),
+        )
+        .unwrap();
+        assert!(!second.is_allowed());
+        assert!(
+            second.reason().contains("already used"),
+            "{}",
+            second.reason()
+        );
     }
 
     #[test]
@@ -1080,6 +1350,7 @@ mod tests {
                 network_policy: aerie_policy::NetworkPolicy::None,
                 allowlist: None,
                 job_id: None,
+                grant: None,
                 sink: None,
                 cancel: None,
             },
@@ -1115,6 +1386,7 @@ mod tests {
                 network_policy: aerie_policy::NetworkPolicy::None,
                 allowlist: None,
                 job_id: None,
+                grant: None,
                 sink: None,
                 cancel: None,
             },
@@ -1170,6 +1442,7 @@ mod tests {
                 network_policy: aerie_policy::NetworkPolicy::None,
                 allowlist: None,
                 job_id: None,
+                grant: None,
                 sink: None,
                 cancel: None,
             },
@@ -1215,6 +1488,7 @@ mod tests {
                 network_policy: aerie_policy::NetworkPolicy::None,
                 allowlist: None,
                 job_id: None,
+                grant: None,
                 sink: None,
                 cancel: None,
             },
@@ -1249,6 +1523,7 @@ mod tests {
             network_policy: aerie_policy::NetworkPolicy::None,
             allowlist: None,
             job_id: None,
+            grant: None,
             sink: None,
             cancel: Some(&receiver),
         };
@@ -1393,6 +1668,7 @@ mod tests {
             network_policy: aerie_policy::NetworkPolicy::None,
             allowlist: None,
             job_id: None,
+            grant: None,
             sink: None,
             cancel: Some(&receiver),
         };
@@ -1443,6 +1719,7 @@ mod tests {
                 network_policy: aerie_policy::NetworkPolicy::None,
                 allowlist: None,
                 job_id: None,
+                grant: None,
                 sink: None,
                 cancel: None,
             },
@@ -1480,6 +1757,7 @@ mod tests {
                 network_policy: aerie_policy::NetworkPolicy::None,
                 allowlist: None,
                 job_id: None,
+                grant: None,
                 sink: None,
                 cancel: None,
             },
@@ -1527,6 +1805,7 @@ mod tests {
                 network_policy: aerie_policy::NetworkPolicy::None,
                 allowlist: None,
                 job_id: None,
+                grant: None,
                 sink: None,
                 cancel: None,
             },
@@ -1536,11 +1815,9 @@ mod tests {
         let rows = audit_rows(&store).await;
         let actions: Vec<&str> = rows.iter().map(|(action, _)| action.as_str()).collect();
         assert_eq!(actions, ["job.refused"]);
-        assert!(
-            rows[0].1["reason"]
-                .as_str()
-                .is_some_and(|reason| reason.contains("per-action approval"))
-        );
+        assert!(rows[0].1["reason"].as_str().is_some_and(|reason| {
+            reason.contains("per-action approval") && reason.contains("carries none")
+        }));
         store.close().await;
     }
 
@@ -1588,6 +1865,7 @@ mod tests {
             network_policy: aerie_policy::NetworkPolicy::None,
             allowlist: None,
             job_id: None,
+            grant: None,
             sink: None,
             cancel: None,
         };
@@ -1642,6 +1920,7 @@ mod tests {
                 network_policy: aerie_policy::NetworkPolicy::None,
                 allowlist: None,
                 job_id: None,
+                grant: None,
                 sink: None,
                 cancel: None,
             },
@@ -1713,6 +1992,7 @@ mod tests {
                 network_policy: aerie_policy::NetworkPolicy::None,
                 allowlist: None,
                 job_id: None,
+                grant: None,
                 sink: None,
                 cancel: None,
             },
@@ -1746,6 +2026,7 @@ mod tests {
                 network_policy: aerie_policy::NetworkPolicy::Allowlist,
                 allowlist: None,
                 job_id: None,
+                grant: None,
                 sink: None,
                 cancel: None,
             },

@@ -347,7 +347,7 @@ crate the workspace forbids.
 | Gate item | State |
 |---|---|
 | The agent cannot reach the network from a job by default | pass on Linux: every job runs in a netns, and a machine where the probe reaches the network refuses the job |
-| The agent cannot run R2 or R3 without an approval grant | pass, a test proves the refusal and the empty table |
+| The agent cannot run R2 or R3 without an approval grant | pass: a job with no grant is refused and names the command to approve, a job with a valid grant runs, and a grant for another machine, another vector, an expired time, or a reused id is refused |
 | The agent kills the full process tree | pass, a timeout test kills `tail -f` |
 | The agent logs no secret | pass, the environment is cleared and the job never sees the agent secret |
 | The hub rejects an unsigned or unauthenticated agent | pass, no credential means no upgrade, and a wrong secret gets `rejected` before a session opens |

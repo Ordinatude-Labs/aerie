@@ -4069,6 +4069,7 @@ that only lives in a commit message is lost on the next clone.
 | 59 | Two documents said the doctor had no backup-drill check, and it had. | `docs/operations/backup-and-restore.md` said "until it exists, the doctor says what the last backup was and nothing about whether it restores", and `docs/operations/doctor.md` listed "nothing checks that the last backup succeeded". The doctor reads `backup::last_restore`, requires it within thirty days, and passes only with both. The same file had already understated the encryption (row 57), which makes this the second stale claim in one document about one control. Both now state what the check does and what it still cannot see. | 4.4, 7.49.39 |
 | 60 | A calendar import could store the same remote event twice. | `calendar_event` had no column for the identifier a server gives an event, so the import skipped on the summary and the times. A server keeps the UID stable across a rename and a move, and the summary does not, so a renamed event imported a second time and the owner saw it twice with no way to tell which row was real. Migration 0027 adds `uid` with a unique index over `(calendar, uid)` where it is not null, and the import skips on that. | 7.32, 7.49.40 |
 | 61 | The classifier fuzz target had not compiled since a context field was added. | `ClassifyContext` gained `protected_paths`, and `fuzz/fuzz_targets/classifier.rs` still built the struct without it. The fuzz crate sits outside the workspace, so `cargo clippy --workspace` never touched it and no gate step noticed. A fuzz target that does not compile is a target nobody can run, and the repository has been claiming two fuzz targets since Phase 0. `cargo check` on the crate works on the stable toolchain, so the gate now runs it, and the target gained a case that a protected path is never below R3. | 3.2, 7.49.41 |
+| 62 | An approved job could never run. | The hub refused an R2 or R3 task unless an approval existed, told the operator to run `aerie-hub approve`, spent the approval with `consume_and_queue`, and queued the job. The agent then refused any risk class that needs an approval, with "this agent has no approval channel yet". The approval was spent and the work did not happen, and `JobStart` carried an `approval` field that nothing filled and nothing read. The job now carries a `Grant` over `(id, machine_id, action_hash, expiry)`, signed by the hub and verified and spent by the agent through the same check the terminal path already used, and the protocol moves to 1.1. | 7.10, 7.49.42 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -7346,3 +7347,37 @@ R3, which is a property the credential rule depends on and the target had no
 input for.
 
 See row 61.
+
+#### 7.49.42 An approval that was spent and did nothing
+
+The approval flow was built in Phase 4 and tested from end to end on the hub
+side: an operator runs `aerie-hub approve --machine <m> -- <command>`, the row
+is signed, the row is looked up by machine and action hash, and the job is
+queued with the approval consumed in the same transaction.
+
+The agent refused that job. `runner::authorise` treated "this class needs an
+approval" as "refuse", with the message "this agent has no approval channel
+yet", which was true when it was written and stopped being true two phases
+later. So the operator did exactly what the hub told them, the approval was
+spent, and the command never ran. Nothing failed loudly: the approval was gone,
+the job was `denied`, and the operator's only recourse was to approve again and
+watch the same thing happen.
+
+`JobStart` even carried an `approval: Option<ApprovalGrant>` field for this, and
+nothing ever filled it and nothing ever read it. The Ed25519 type would not have
+worked either, because the agent holds no hub verifying key.
+
+The fix uses the mechanism that already worked for terminals. The job carries a
+`Grant` over `(id, machine_id, action_hash, expiry)`, an HMAC under a key
+derived from `master.key`, and the agent verifies and spends it through the same
+helper the terminal path uses, including the append-only record that makes a
+replay fail. A grant for another machine, another vector, an expired time, or a
+replayed id is refused with the reason named, and a job with no grant says which
+command to approve. The protocol moves to 1.1, which is additive and ships on
+both sides at once.
+
+The lesson is not about the grant. It is that a control tested on one side of a
+boundary is not a control: the hub's tests proved the hub did its half, and no
+test ran an approved job through an agent.
+
+See row 62.

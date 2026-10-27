@@ -240,7 +240,7 @@ fn approval_key(config: &AgentConfig) -> Result<[u8; 32]> {
 ///
 /// The signature covers `(id, machine_id, action_hash, expiry)`. A grant for
 /// another machine or another command therefore fails the same check.
-fn verify_grant(
+pub(crate) fn verify_grant(
     config: &AgentConfig,
     machine_id: &str,
     argv: &[String],
@@ -305,7 +305,7 @@ fn grant_used(config: &AgentConfig, id: &str) -> Result<bool> {
 ///
 /// The file is append-only and mode `0600`, so a later open of the same grant
 /// fails on this machine even when the hub cannot see the attempt.
-fn record_grant(config: &AgentConfig, id: &str) -> Result<()> {
+pub(crate) fn record_grant(config: &AgentConfig, id: &str) -> Result<()> {
     let path = used_grants_path(config)?;
     let _guard = USED_GRANTS_LOCK
         .lock()

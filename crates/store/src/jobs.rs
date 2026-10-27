@@ -198,6 +198,26 @@ pub async fn next_queued(pool: &SqlitePool, machine_id: &str) -> Result<Option<Q
     }))
 }
 
+/// Returns the approval identifier of one job, when the job has one.
+///
+/// A job that needed an approval when it was queued keeps the identifier of
+/// the row that was spent for it. A job that needed none has no value.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when the job does not exist, and
+/// [`AerieError::Storage`] when the query fails.
+pub async fn approval_id(pool: &SqlitePool, job_id: &str) -> Result<Option<String>> {
+    let row = sqlx::query("SELECT approval_id FROM jobs WHERE id = ?")
+        .bind(job_id)
+        .fetch_optional(pool)
+        .await?;
+    let Some(row) = row else {
+        return Err(AerieError::NotFound(format!("job {job_id}")));
+    };
+    Ok(row.try_get("approval_id")?)
+}
+
 /// Asks the listener to cancel a job.
 ///
 /// # Errors

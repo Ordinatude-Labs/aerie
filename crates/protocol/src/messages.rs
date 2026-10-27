@@ -262,8 +262,12 @@ pub struct JobStart {
     pub network_policy: NetworkPolicy,
     /// The risk class that the hub assigned.
     pub risk_class: RiskClass,
-    /// The approval for an R2 or R3 action. Absent for R0 and R1.
-    pub approval: Option<ApprovalGrant>,
+    /// The signed approval for an R2 or R3 action.
+    ///
+    /// The hub signs the grant for this machine and this exact argument
+    /// vector. The field is absent for R0 and R1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<Grant>,
 }
 
 /// The job started.
@@ -819,6 +823,11 @@ mod tests {
     #[test]
     fn all_families_round_trip() {
         let grant = ApprovalGrant::unsigned_for_test("hash", 1);
+        let signed = Grant {
+            id: "a1".to_owned(),
+            expiry: "10".to_owned(),
+            signature: "00".repeat(32),
+        };
         let job_id = JobId::new();
         round_trip(Payload::Stats(Stats {
             cpu_percent: 1.0,
@@ -836,7 +845,7 @@ mod tests {
             timeout_secs: 30,
             network_policy: NetworkPolicy::None,
             risk_class: RiskClass::R0,
-            approval: Some(grant.clone()),
+            grant: Some(signed),
         }));
         round_trip(Payload::JobOutput(JobOutput {
             job_id,
