@@ -2834,23 +2834,42 @@ async fn handshake(pool: &sqlx::SqlitePool, id: &str) -> Result<Vec<String>> {
         )));
     }
     let manifest = aerie_store::plugins::manifest(pool, id).await?;
-    let roots = manifest
-        .permissions
-        .file_roots
-        .iter()
-        .map(std::path::PathBuf::from)
-        .collect::<Vec<_>>();
-    let mut server = aerie_mcp::stdio::Server::spawn(
-        &manifest.entry_point,
-        &[],
-        &[],
-        &roots,
-        aerie_mcp::stdio::Limits::default(),
-    )?;
-    server
-        .initialize("aerie-hub", env!("CARGO_PKG_VERSION"))
-        .await?;
-    let listed = server.list_tools().await?;
+    // The entry point names the transport. A URL means an HTTP server, which may
+    // reach only the hosts the manifest declared; anything else is a program,
+    // which starts as a child with only the declared file roots.
+    let listed = if manifest.entry_point.starts_with("http") {
+        let limits = aerie_mcp::http::HttpLimits {
+            allowed_hosts: manifest.permissions.network_hosts.clone(),
+            ..aerie_mcp::http::HttpLimits::default()
+        };
+        let mut client = aerie_mcp::http::Client::connect(&manifest.entry_point, limits)?;
+        client
+            .initialize("aerie-hub", env!("CARGO_PKG_VERSION"))
+            .await?;
+        let listed = client.list_tools().await?;
+        client.close().await?;
+        listed
+    } else {
+        let roots = manifest
+            .permissions
+            .file_roots
+            .iter()
+            .map(std::path::PathBuf::from)
+            .collect::<Vec<_>>();
+        let mut server = aerie_mcp::stdio::Server::spawn(
+            &manifest.entry_point,
+            &[],
+            &[],
+            &roots,
+            aerie_mcp::stdio::Limits::default(),
+        )?;
+        server
+            .initialize("aerie-hub", env!("CARGO_PKG_VERSION"))
+            .await?;
+        let listed = server.list_tools().await?;
+        server.close().await?;
+        listed
+    };
     let tools = listed
         .iter()
         .map(|tool| {
@@ -2861,7 +2880,6 @@ async fn handshake(pool: &sqlx::SqlitePool, id: &str) -> Result<Vec<String>> {
         })
         .collect::<Result<Vec<_>>>()?;
     let stored = aerie_store::plugins::record_tools(pool, id, &tools).await?;
-    server.close().await?;
     tracing::info!(plugin_row = %id, tools = stored, "plugin handshake finished");
     Ok(tools.into_iter().map(|(name, _)| name).collect())
 }

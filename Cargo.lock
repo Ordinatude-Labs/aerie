@@ -139,9 +139,12 @@ dependencies = [
  "aerie-core",
  "aerie-installer",
  "rustix",
+ "rustls",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-rustls",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]

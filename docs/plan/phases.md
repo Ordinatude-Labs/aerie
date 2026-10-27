@@ -231,7 +231,9 @@ Status: started. Last update 2026-10-26.
 | Plugin registry | done | migration 0023, `crates/store/src/plugins.rs`; install refuses a manifest whose hash does not verify and a duplicate pinned version, the permission rows are the grant, and tools leave the list when a plugin is quarantined or uninstalled |
 | An install that the hub can start | done | migration 0024 stores the manifest, and `plugins::manifest` re-verifies it on read, so a hand edit stops a plugin from starting instead of running something unsigned |
 | `plugin install`, `list`, `show`, `handshake`, `tools`, `quarantine`, `restore`, `uninstall` | done | `aerie-hub plugin`; install verifies before a row exists, and handshake starts the server from the stored manifest and stores the namespaced tools |
-| MCP over Streamable HTTP behind the egress proxy | pending | plan §7.20 |
+| MCP over HTTP | done | `crates/mcp/src/http.rs`; TLS with the public roots or plaintext on loopback only, an allowlist that fails closed when it is empty, a per-call timeout, a response cap that refuses rather than truncates, `Content-Length` or chunked bodies and nothing else, and a quarantine on timeout or overrun |
+| An event-stream answer is refused, not half-parsed | done | a `text/event-stream` response is an error naming the unsupported transport; the session and the SSE path are a later slice |
+| The hub chooses the transport from the manifest | done | `plugin handshake` treats an `http` entry point as an HTTP server with the declared network hosts as its allowlist, and anything else as a child process with the declared file roots |
 | Desktop app (Tauri 2) | deferred to a later version | see the deferred table: this host cannot build, launch, or test one, and the app wraps a UI that the hub already serves |
 
 ## Phase 5 status
