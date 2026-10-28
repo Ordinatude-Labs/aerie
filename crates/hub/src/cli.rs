@@ -1692,7 +1692,7 @@ impl Cli {
             Command::Evidence { action } => run_evidence(store.pool(), action).await,
             Command::Unclassified { action } => run_unclassified(store.pool(), action).await,
             Command::Retrospective { action } => run_retrospective(store.pool(), action).await,
-            Command::Machine { action } => run_machine(store.pool(), action).await,
+            Command::Machine { action } => run_machine(&data_dir, store.pool(), action).await,
             Command::Model { action } => run_model(store.pool(), action).await,
             Command::Plugin { action } => run_plugin(store.pool(), action).await,
             Command::Mail { action } => run_mail(store.pool(), action).await,
@@ -4559,7 +4559,11 @@ async fn run_model(pool: &sqlx::SqlitePool, action: ModelAction) -> Result<()> {
 }
 
 /// Runs a machine command and writes an audit row for each change.
-async fn run_machine(pool: &sqlx::SqlitePool, action: MachineAction) -> Result<()> {
+async fn run_machine(
+    data_dir: &std::path::Path,
+    pool: &sqlx::SqlitePool,
+    action: MachineAction,
+) -> Result<()> {
     use aerie_store::enrolment;
     let owner = current_owner(pool).await?;
     let actor = owner.user_id.to_string();
@@ -4663,6 +4667,25 @@ async fn run_machine(pool: &sqlx::SqlitePool, action: MachineAction) -> Result<(
                 &json!({"machine_id": id, "cancelled": cancelled}),
             )
             .await?;
+            // The registry lives in the serving process, so a hub that is running
+            // is asked to close the socket. A hub that is not running has no
+            // session to close, and a failure here does not undo the revocation:
+            // the command reports it and continues.
+            match crate::admin::call(
+                data_dir,
+                &crate::admin::Request::MachineEvict {
+                    machine: machine_id.to_string(),
+                },
+            )
+            .await
+            {
+                Ok(_) => tracing::info!(machine_id = %id, "the open session was closed"),
+                Err(error) => tracing::info!(
+                    error = %error,
+                    machine_id = %id,
+                    "no session was closed; the revocation stands and the machine is refused on                      its next hello"
+                ),
+            }
             tracing::info!(machine_id = %id, cancelled, "machine revoked");
             Ok(())
         }

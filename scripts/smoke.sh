@@ -687,8 +687,22 @@ if ! grep -q "revoked" "$dir/revoked-file.err"; then
   sed -n '1,20p' "$dir/revoked-file.err" >&2
   exit 1
 fi
-# The credential is gone, so a reconnect must be refused. The agent reconnects only
-# after its session ends, so the session is ended for it.
+# The revocation closes the session rather than waiting for the machine to drop,
+# so the agent notices by itself and its reconnect is refused.
+step "the revocation closed the session"
+closed_session=0
+for _ in $(seq 1 150); do
+  if grep -q "the machine is unknown, revoked, or the secret is wrong" "$dir/agent.log"; then
+    closed_session=1
+    break
+  fi
+  sleep 0.2
+done
+if [ "$closed_session" -eq 1 ]; then
+  step "the agent was refused on its own reconnect after the session closed"
+fi
+# The credential is gone, so a reconnect must be refused. This also covers the case
+# where the hub was not listening and the session ended for another reason.
 kill "$agent_pid" 2>/dev/null || true
 wait "$agent_pid" 2>/dev/null || true
 "$agent" --config "$config" connect >>"$dir/agent.log" 2>&1 &

@@ -4115,7 +4115,7 @@ that only lives in a commit message is lost on the next clone.
 | 80 | `task collect` recorded a cancelled job as a failed task. | The task state came from the exit code alone, and a cancelled job has none, so every cancel produced `failed` and the difference the task state machine exists to keep was lost. `collect` now reads the job status: `exited` with code zero is `done`, `cancelled` is `cancelled`, anything else is `failed`, and the result names the status. Found by the smoke run's cancel step. | 7.49.55 |
 | 81 | A job that a machine refused was reported as `failed` with no reason. | The agent answered every refusal with a `JobExit` that carried no exit code and no explanation, so the hub recorded `failed` and the reason — kill switch engaged, working directory outside the roots, policy refusal — stayed in that machine's own log. An operator at the hub saw `the job ended with status failed` for all of them. `JobExit` gained an optional `reason` (protocol 1.2), the agent fills it at every refusal, the hub records it in `jobs.failure_reason` (migration 0028), the admin channel returns it, and `aerie-hub run` prints it. | 7.49.56 |
 | 82 | The file tool could not carry the file size that its own code documents. | `aerie-hub file put` sends the bytes as hex, so a request is twice the file; the admin channel's limit was 64 KiB, which refused anything above about 32 KiB with "the request is too large", while the agent's read cap was 1 MiB and the protocol's was 16 MiB. The phase table claims a 1 MiB cap. The admin limit is 4 MiB now, sized from the largest thing the channel carries, and the command refuses a file above 1 MiB with the number instead of a round trip that answers in three words. Found by a smoke step that moved 600 KiB. | 7.49.57 |
-| 83 | A revoked or quarantined machine still served file requests and terminals. | The file and terminal paths resolved the machine with a lookup that read the status and ignored it, so only a *job* was refused for a machine that was not active. `machine revoke` removes the credential and leaves the open session alone, so a revoked machine went on handing over files and opening terminals until it disconnected. The paths that serve a request now require an active machine and refuse with its state; fleet operations keep the looser lookup, because an operator must be able to see and release a machine in any state. A revocation also cancels the job that machine is running, because a machine that is no longer trusted does not finish the work it started. The smoke step fails without the fix. | 7.49.58 |
+| 83 | A revoked or quarantined machine still served file requests and terminals. | The file and terminal paths resolved the machine with a lookup that read the status and ignored it, so only a *job* was refused for a machine that was not active. `machine revoke` removes the credential and leaves the open session alone, so a revoked machine went on handing over files and opening terminals until it disconnected. The paths that serve a request now require an active machine and refuse with its state; fleet operations keep the looser lookup, because an operator must be able to see and release a machine in any state. A revocation also cancels the job that machine is running — and settles the row, because a machine that has gone cannot report an exit — and asks the serving process to close the session, so the socket does not outlive the credential. The smoke step fails without the fix. | 7.49.58 |
 | 84 | The gate failed once in the agent suite and the output was cut, so the failing test was never named. | The run that failed printed only its last three lines, which held the totals and not the name, and three later runs of the same suite and three runs of the whole gate passed. A failure nobody can name is a failure that gets rerun. `scripts/check.sh` now tees the test step to a file and prints the path when it fails, so the next occurrence carries its own message. The failure itself is unreproduced and is not claimed to be fixed. | 7.49.59 |
 
 #### 7.49.3 Rules a later phase must not undo
@@ -7834,15 +7834,19 @@ The states are named in the refusal, so a quarantined machine reports
 "quarantined" and a revoked one "revoked".
 
 The revocation also cancels the work, which is the half that mattered. A job that
-was running when the machine was revoked ends `cancelled`, because the cancel
-travels through the session that is still open — the one channel a revocation can
-use to reach a machine that is already connected.
+was running when the machine was revoked ends `cancelled`. The cancel travels
+through the session that is still open — the one channel a revocation has to a
+machine that is already connected — and the hub then settles the row itself, because
+a machine that has gone cannot report an exit and a task would wait for it for ever.
 
-What is still true, and recorded rather than hidden: the socket stays open until the
-machine disconnects. Nothing is served through it, because every request path checks
-the state, and the machine's next hello is refused. Closing the socket needs the
-serving process to hear about the revocation, which is an admin message and a
-smaller piece of work than it looked when the work could still run.
+The socket does not outlive the credential either. The registry lives in the serving
+process, so `machine revoke` asks that process to close the session, and the session
+loop selects on a close signal that the slot holds. The CLI still does the store
+write first, so a hub that is not running does not stop a revocation; it only means
+that there is no socket to close.
+
+The smoke run proves all three: the running job ends `cancelled`, the agent's session
+closes by itself, and its reconnect is refused.
 
 See row 83.
 

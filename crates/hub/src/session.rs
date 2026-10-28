@@ -28,6 +28,12 @@ struct Slot {
     epoch: u64,
     /// The most recent request identifiers, newest last.
     recent: VecDeque<RequestId>,
+    /// Set to true when something outside the session wants it closed.
+    ///
+    /// A revocation has to reach a machine that is already connected, and the
+    /// only channel to it is the session it holds. The sender lives in the slot
+    /// and the session loop holds the receiver, so one call closes one socket.
+    close: tokio::sync::watch::Sender<bool>,
 }
 
 /// The set of live sessions, keyed by machine.
@@ -74,7 +80,19 @@ impl SessionRegistry {
     /// # Errors
     ///
     /// Returns [`aerie_core::AerieError::Internal`] when the lock is poisoned.
-    pub fn attach(&self, machine_id: &MachineId) -> aerie_core::Result<SessionHandle> {
+    /// Takes the slot for a machine and returns the receiver that closes it.
+    ///
+    /// The receiver becomes ready when [`SessionRegistry::close`] is called for
+    /// this machine. A session loop selects on it, so a revocation ends the socket
+    /// without waiting for the machine to disconnect.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`aerie_core::AerieError::Internal`] when the lock is poisoned.
+    pub fn attach_with_close(
+        &self,
+        machine_id: &MachineId,
+    ) -> aerie_core::Result<(SessionHandle, tokio::sync::watch::Receiver<bool>)> {
         let key = machine_id.to_string();
         let mut inner = self
             .inner
@@ -82,6 +100,7 @@ impl SessionRegistry {
             .map_err(|_| aerie_core::AerieError::Internal("session registry lock".to_owned()))?;
         inner.next_epoch += 1;
         let epoch = inner.next_epoch;
+        let (close, receiver) = tokio::sync::watch::channel(false);
         let evicted = inner
             .slots
             .insert(
@@ -89,14 +108,41 @@ impl SessionRegistry {
                 Slot {
                     epoch,
                     recent: VecDeque::with_capacity(RECENT_IDS),
+                    close,
                 },
             )
             .is_some();
-        Ok(SessionHandle {
-            machine_id: key,
-            epoch,
-            evicted,
-        })
+        Ok((
+            SessionHandle {
+                machine_id: key,
+                epoch,
+                evicted,
+            },
+            receiver,
+        ))
+    }
+
+    /// Asks one machine's session to close, and returns true when it was open.
+    ///
+    /// The session ends as soon as its loop sees the signal. Nothing is served
+    /// through the socket in between, because every request path checks the
+    /// machine's state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`aerie_core::AerieError::Internal`] when the lock is poisoned.
+    pub fn close(&self, machine_id: &str) -> aerie_core::Result<bool> {
+        let inner = self
+            .inner
+            .lock()
+            .map_err(|_| aerie_core::AerieError::Internal("session registry lock".to_owned()))?;
+        let Some(slot) = inner.slots.get(machine_id) else {
+            return Ok(false);
+        };
+        // A send failure means the receiver is gone, which means the session is
+        // already closing.
+        let _ = slot.close.send(true);
+        Ok(true)
     }
 
     /// Releases the slot, when this session still owns it.
@@ -185,8 +231,8 @@ mod tests {
     fn a_second_session_evicts_the_first() {
         let registry = SessionRegistry::new();
         let machine = MachineId::new();
-        let first = registry.attach(&machine).unwrap();
-        let second = registry.attach(&machine).unwrap();
+        let first = registry.attach_with_close(&machine).unwrap().0;
+        let second = registry.attach_with_close(&machine).unwrap().0;
         assert!(!first.evicted);
         assert!(second.evicted);
         assert_eq!(registry.len().unwrap(), 1);
@@ -199,7 +245,7 @@ mod tests {
     #[test]
     fn a_repeated_identifier_is_a_replay() {
         let registry = SessionRegistry::new();
-        let handle = registry.attach(&MachineId::new()).unwrap();
+        let handle = registry.attach_with_close(&MachineId::new()).unwrap().0;
         let id = RequestId::new();
         assert!(registry.check_frame(&handle, id).is_ok());
         assert_eq!(registry.check_frame(&handle, id), Err(FrameRefusal::Replay));
@@ -208,7 +254,7 @@ mod tests {
     #[test]
     fn the_recent_set_is_bounded() {
         let registry = SessionRegistry::new();
-        let handle = registry.attach(&MachineId::new()).unwrap();
+        let handle = registry.attach_with_close(&MachineId::new()).unwrap().0;
         for _ in 0..(RECENT_IDS + 8) {
             assert!(registry.check_frame(&handle, RequestId::new()).is_ok());
         }
@@ -218,7 +264,7 @@ mod tests {
     #[test]
     fn a_detached_session_frees_the_slot() {
         let registry = SessionRegistry::new();
-        let handle = registry.attach(&MachineId::new()).unwrap();
+        let handle = registry.attach_with_close(&MachineId::new()).unwrap().0;
         registry.detach(&handle).unwrap();
         assert!(registry.is_empty().unwrap());
     }
@@ -227,8 +273,8 @@ mod tests {
     fn a_stale_detach_does_not_free_the_new_slot() {
         let registry = SessionRegistry::new();
         let machine = MachineId::new();
-        let first = registry.attach(&machine).unwrap();
-        let second = registry.attach(&machine).unwrap();
+        let first = registry.attach_with_close(&machine).unwrap().0;
+        let second = registry.attach_with_close(&machine).unwrap().0;
         registry.detach(&first).unwrap();
         assert_eq!(registry.len().unwrap(), 1);
         registry.detach(&second).unwrap();

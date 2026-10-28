@@ -782,7 +782,7 @@ where
             .map_err(|e| AerieError::Protocol(format!("send receipt: {e}")))?;
     }
 
-    let handle = context.registry.attach(&machine_id)?;
+    let (handle, mut closed) = context.registry.attach_with_close(&machine_id)?;
     if handle.evicted {
         tracing::info!(machine_id = %machine_id, "an earlier session was replaced");
     }
@@ -818,7 +818,7 @@ where
     let quiet = Duration::from_secs(
         u64::from(context.heartbeat_interval_secs) * u64::from(MISSED_HEARTBEATS),
     );
-    let outcome = session_loop(socket, &context, &handle, quiet).await;
+    let outcome = session_loop(socket, &context, &handle, quiet, &mut closed).await;
     context.registry.detach(&handle)?;
     tracing::info!(machine_id = %machine_id, epoch = handle.epoch, "agent session closed");
     outcome
@@ -829,6 +829,7 @@ async fn session_loop<S>(
     context: &Arc<HubContext>,
     handle: &crate::session::SessionHandle,
     quiet: Duration,
+    closed: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -843,6 +844,17 @@ where
 
     loop {
         tokio::select! {
+            // A machine that was revoked is closed here rather than at its next
+            // frame, so the socket does not outlive the credential.
+            _ = closed.changed() => {
+                if *closed.borrow() {
+                    tracing::info!(
+                        machine_id = %handle.machine_id,
+                        "the session was closed by the hub"
+                    );
+                    return Ok(());
+                }
+            }
             frame = incoming.next() => {
                 let Some(frame) = frame else {
                     return Ok(());

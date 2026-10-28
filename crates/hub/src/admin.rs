@@ -67,6 +67,15 @@ pub enum Request {
         /// The job identifier.
         job: String,
     },
+    /// Close one machine's session and cancel its work.
+    ///
+    /// The command line revokes the machine in the store and then asks the
+    /// serving process to close the socket, because the registry lives there and
+    /// a revocation must not wait for the machine to disconnect.
+    MachineEvict {
+        /// The machine identifier.
+        machine: String,
+    },
     /// Cancel every running job and dispatch no new one.
     ///
     /// A stop carries no approval. Stopping is the safe direction, so it needs
@@ -761,6 +770,45 @@ async fn answer(context: &Arc<HubContext>, request: Request) -> Response {
             }
         }
         Request::JobStatus { job } => status(context, &job).await,
+        Request::MachineEvict { machine } => {
+            let cancelled =
+                match aerie_store::fleet::cancel_running_machine(context.store.pool(), &machine)
+                    .await
+                {
+                    Ok(count) => count,
+                    Err(error) => return from_error(&error),
+                };
+            // The agent will not report an exit, because its session is about to
+            // end. The hub owns the row, so it settles the running jobs itself.
+            let settled = match aerie_store::jobs::settle_machine_jobs(
+                context.store.pool(),
+                &machine,
+                "the machine was revoked while the job was running",
+            )
+            .await
+            {
+                Ok(ids) => ids,
+                Err(error) => return from_error(&error),
+            };
+            match context.registry.close(&machine) {
+                Ok(closed) => {
+                    tracing::warn!(
+                        machine = %machine,
+                        cancelled,
+                        settled = settled.len(),
+                        closed,
+                        "machine evicted"
+                    );
+                    Response::Accepted {
+                        job_id: format!(
+                            "{cancelled} cancelled, {} settled, session closed: {closed}",
+                            settled.len()
+                        ),
+                    }
+                }
+                Err(error) => from_error(&error),
+            }
+        }
         Request::FleetStop { reason, machine } => {
             match fleet_stop(context, &reason, machine.as_deref()).await {
                 Ok(stopped) => Response::Accepted {

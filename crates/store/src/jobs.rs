@@ -465,6 +465,35 @@ pub async fn failure_reason(pool: &SqlitePool, job_id: &str) -> Result<Option<St
     )
 }
 
+/// Settles every running job of one machine as cancelled.
+///
+/// A machine that has been revoked will not report an exit, so a job it was
+/// running would stay `running` for ever and a task would wait for it. The hub
+/// owns the row, so it settles the row and says why.
+///
+/// Returns the identifiers that were settled.
+///
+/// # Errors
+///
+/// Returns a storage error when the read or a write fails.
+pub async fn settle_machine_jobs(
+    pool: &SqlitePool,
+    machine_id: &str,
+    reason: &str,
+) -> Result<Vec<String>> {
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM jobs WHERE machine_id = ? AND status = 'running' ORDER BY created_at",
+    )
+    .bind(machine_id)
+    .fetch_all(pool)
+    .await?;
+    for id in &ids {
+        set_failure_reason(pool, id, reason).await?;
+        finish_job(pool, id, JobStatus::Cancelled, None, None).await?;
+    }
+    Ok(ids)
+}
+
 /// Returns true when a job status is final.
 #[must_use]
 pub fn is_terminal(status: &str) -> bool {
@@ -1220,6 +1249,33 @@ mod tests {
                 .await
                 .unwrap(),
             "err"
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_revoked_machine_leaves_no_job_running() {
+        let (store, _, machine) = store_with_machine().await;
+        let job = new_job(store.pool(), &machine).await;
+        mark_running(store.pool(), &job).await.unwrap();
+
+        let settled = settle_machine_jobs(store.pool(), &machine, "the machine was revoked")
+            .await
+            .unwrap();
+
+        assert_eq!(settled, vec![job.clone()]);
+        let (status, _) = job_status(store.pool(), &job).await.unwrap();
+        assert_eq!(status, "cancelled");
+        assert_eq!(
+            failure_reason(store.pool(), &job).await.unwrap().as_deref(),
+            Some("the machine was revoked")
+        );
+        // A second call settles nothing, so the row is not rewritten.
+        assert!(
+            settle_machine_jobs(store.pool(), &machine, "again")
+                .await
+                .unwrap()
+                .is_empty()
         );
         store.close().await;
     }
