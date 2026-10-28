@@ -72,13 +72,13 @@ def main() -> int:
     for sha, body in commits(git_range):
         if not DEFECT.search(body):
             continue
-        reference = REFERENCE.search(body)
-        if reference is None:
+        references = REFERENCE.findall(body)
+        if not references:
             problems.append(f"{sha}: reports a defect but names no plan row")
             continue
-        number = int(reference.group(1))
-        if number not in rows:
-            problems.append(f"{sha}: names 7.49.2 #{number}, which is not a row")
+        for number in references:
+            if int(number) not in rows:
+                problems.append(f"{sha}: names 7.49.2 #{number}, which is not a row")
     if problems:
         print("check-findings: a defect must have a row in plan 7.49.2")
         for problem in problems:

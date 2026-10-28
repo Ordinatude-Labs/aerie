@@ -1072,16 +1072,17 @@ Appendix A contains an ACL example.
 
 #### The approval key on a machine
 
-A grant is an HMAC-SHA256 over `(id, machine_id, action_hash, expiry)`, under a key derived from `master.key` with the label `aerie approval signature` and the info string `approval-grant-hmac-v1`. Both ends derive it the same way, which means **the agent that verifies a grant must hold the same `master.key` the hub signed it with**.
+A grant is an HMAC-SHA256 over `(id, machine_id, action_hash, expiry)`, under a key derived from `master.key` with the label `aerie approval signature` and the info string `approval-grant-hmac-v1`. Both ends derive it the same way, so the agent that verifies a grant must hold the same `master.key` the hub signed it with.
 
-That is a deployment requirement and not a convenience:
+What the build actually does, which is less than this section used to claim:
 
-- The installer copies the hub `master.key` to an agent that will receive approved jobs, at mode `0600`, and `aerie-agent check` reports whether the file verifies a known grant.
-- An agent whose `master.key` differs from the hub's refuses every R2 and R3 job with "this machine cannot verify a grant", which is the fail-closed answer and not a crash.
-- An agent with no `master.key` generates one, and then no hub grant verifies. That is the correct behaviour for an agent that only ever runs R0 and R1 work.
-- The terminal transport uses the same key, so the requirement has been live since Phase 4 and was never written down.
+- The agent loads `<data-dir>/master.key` at start when the file is there, installs the derived key, and refuses every R2 and R3 grant when it is not. That is fail-closed, and it is the behaviour `crates/agent/src/pty.rs::approval_key` and `crates/agent/src/main.rs` implement.
+- Nothing copies the file for an operator. There is no installer step and no `aerie-hub` command that ships a key to a machine; `scripts/smoke.sh` copies it with `cp`, and a real deployment is told to do the same.
+- `aerie-agent check` does not look at the approval key. It reports containers, images, isolation, and persistence.
 
-This is the weakest joint in the approval chain and it is stated here rather than implied: an operator who copies the wrong file sees every destructive job refused, and one who copies it to a host they do not trust has handed that host the ability to sign its own approvals. The second failure is worse, and the answer is that an agent which needs approvals is a machine that already runs the owner's code as the owner.
+The shared key is a defect, not a trade, and it is row 97. A host that holds `master.key` can sign a grant naming any machine; a test derives the key the way the agent does, signs a grant for a second machine, and the hub verifies it. The same file is the store key, so the compromise is not limited to approvals: it reads the provider keys and every sealed credential.
+
+The answer is Ed25519, story 7.49.72. The hub holds the private key and signs; the agent pins the public key it was given at enrolment and can verify but not sign. The `hub_keys` table exists for this (migration 0001) and is not yet written, and `aerie_policy::grant::ApprovalGrant` is the type the live path will use. Until that lands, the rule for an operator is unchanged and explicit: **an agent that receives approved work holds the hub's `master.key`, and a machine you would not trust with your provider keys must not receive approved work.**
 
 #### Agent capability set
 
@@ -1118,7 +1119,7 @@ These invariants must hold at every layer. A test must exist for each one.
 
 1. A destructive action requires a human approval that is bound to the exact action.
 2. The approval is single-use, short-lived, and cannot be replayed.
-3. The model, the agent, an MCP server, and an API key cannot create an approval.
+3. The model, the agent, an MCP server, and an API key cannot create an approval. **Not true of the agent today** — it holds the key that signs grants, which is row 97, fixed by 7.49.72.
 4. No policy mode, API key, or automation can disable approval for a destructive action.
 5. The agent enforces policy locally. A hub bug or a forged hub message cannot bypass it.
 6. A job cannot reach the network unless its network policy allows it.
@@ -4171,7 +4172,11 @@ when a build, a test, or a review teaches something the plan did not say.
 
 Every defect the build found gets a row here, in the order it was found, even
 when a later subsection tells the story in full. The table is the index; a defect
-that only lives in a commit message is lost on the next clone.
+that only lives in a commit message is lost on the next clone. The questions the code
+cannot settle — adversary ranking, whether a capture may exist at rest, the approval
+budget, the accepted blast radius, recovery after a theft, the compliance target, the
+notification channel, and where fuzzing runs — are decided in
+[docs/security/threat-model.md, Decisions](../security/threat-model.md#decisions).
 
 | # | Correction | Why | Where |
 |---|---|---|---|
@@ -4271,6 +4276,8 @@ that only lives in a commit message is lost on the next clone.
 | 94 | A machine-event trigger could not queue work: the hub context carried no data directory. | An event trigger queues through the admin socket, which lives in the data directory, and `HubContext` had the spill root but not the data directory. The first build of the feature therefore compiled only because the value was guessed from a path; the real fix is a field, set where the listener already has the path — which also means a test context can say "no directory, fire nothing" instead of reaching for a real socket. Found while wiring the session to the trigger: the function needs a path it did not have, and deriving it from `spill_root` would have been wrong the moment the two were configured apart. | 7.49.69 |
 | 95 | A trigger the hub drives could still be started by a signed request. | `--on machine.online` and `--poll-url` produce triggers with no URL: nothing prints a secret for them, and the operator never has one. But `/hooks/<name>` and `/ping/<name>` resolved a trigger by name and checked only that it was enabled, so a request could start work that was meant to follow the fleet or a poll — and the identity the hub recorded would be a secret nobody was given. Both request routes refuse a trigger with `on_event` or `poll_url` set, answering `404` so a scanner learns nothing, and a test signs a request for each kind and expects the refusal. Found while reading the `trigger add` output: a connector printed a secret it should not have had one for, which raised the question of what that secret would open. | 7.49.70 |
 | 96 | A key issued with the admin role could never authenticate. | `api_keys::issue_with` writes seven columns, and the admin flag was bound in the fifth position instead of the seventh, so `secret_hash` received `0` or `1` and the real hash landed in `created_at`. No test covered the round trip of `issue_with` and `verify`, so the suite stayed green. Found by creating an admin key and calling `/admin/status` with it: the answer was "the API key is not valid". A store test now issues one plain key and one admin key and verifies both, and the role has to survive the insert. | 7.49.71 |
+| 97 | An agent that holds `master.key` signs an approval for any machine, and decrypts every sealed row. | The grant is an HMAC under a key derived from `master.key`, so the hub and every agent that verifies a grant must hold the same file. Verified, not inferred: a test derives the key the way `crates/agent/src/main.rs` does, signs `(id, "m-2", action_hash, expiry)` for a machine the caller is not, and the hub's own verifier accepts it. The claim in 7.10 that "a grant for one machine does not verify on another" is true only for a grant the hub signed, and the reason a stolen agent secret was thought to be bounded — per-machine scope — does not hold. The same file is the store key, so one compromised agent reads the provider keys and every sealed credential on the fleet. The fix is 7.49.72: Ed25519, with the private key only in the hub. | 7.10, 7.49.72 |
+| 98 | The plan documents two approval-key controls that no code has. | 7.10 said "the installer copies the hub `master.key` to an agent ... and `aerie-agent check` reports whether the file verifies a known grant". No installer path copies the key — only `scripts/smoke.sh` does, with `cp` — and `aerie-agent check` runs the doctor over containers, images, isolation, and persistence and never opens the approval key. An operator follows the plan, gets no check, and learns the truth from a job refused on a machine they thought was ready. The text now says what exists, and 7.49.72 adds the check the Ed25519 key needs. | 7.10, 7.49.72 |
 #### 7.49.3 Rules a later phase must not undo
 
 1. A job is an argument vector. A shell string goes to the classifier as a string and is R3 by default.
@@ -8273,3 +8280,56 @@ The fix is one line, and the test is the point: issue a plain key and an admin k
 both, and assert the role survived. A column list and a bind list have to agree, and only
 a round trip can prove that they do.
 
+
+#### 7.49.72 The key every machine held
+
+The approval grant is an HMAC, so both ends need the same key, so every agent that
+receives approved work carries the hub's `master.key`. §7.10 had already written that
+down and had already called it "the weakest joint", and then reasoned the problem away:
+an agent that needs approvals is a machine that already runs the owner's code.
+
+The reasoning is wrong in two places. It treats a stolen laptop as the same event as a
+running job, and the owner of a laptop that is closed and in a bag has run no code. And
+it stops at approvals, when the file that signs them is also the file that decrypts the
+store: provider keys, connector credentials, sealed rows, the certificate authority. One
+machine, however it is lost, is the whole fleet.
+
+The proof took six lines. Derive the key the way `crates/agent/src/main.rs` derives it,
+sign `(id, "m-2", action_hash, expiry)` for a machine the caller is not, and hand the
+result to the hub's own verifier. It accepts. The sentence in this plan — a grant for one
+machine does not verify on another — was true only of grants the hub signed, which is
+exactly the case an attacker does not need.
+
+ADR 0004 said the grant is Ed25519-signed, so the build did not choose the HMAC against
+the design; it took the cheaper path past it and never went back. The shortcut then got
+written up as a deployment rule, which is how a defect becomes a feature nobody questions.
+
+The fix is asymmetric signing, and most of it already exists. `hub_keys` was created by
+migration 0001 and never written. `aerie_policy::grant::ApprovalGrant` is an Ed25519
+type with sign, verify, a nonce, and a `GrantLedger`, and no live path calls it: the
+fields for `FsWrite`, `FsPatch`, `FsPersistApply`, and capture were built ahead of the
+features that use them. What is missing is the wire-up.
+
+1. The hub generates a key pair at store creation, writes the public half to `hub_keys`,
+   and sends it in the welcome. Today that field carries 32 zero bytes; `transport.rs`
+   checks its shape and ignores it.
+2. `aerie-store::approvals::issue` signs with the private half, and `pty.rs::verify_grant`
+   verifies with the pinned public key. The HKDF derivation, the `SIGNING_KEY` global, and
+   the `master.key` load at agent start all go, and with them the container rule in
+   `container.rs` that exists only to keep the master key out of a mount.
+3. Protocol 1.4 carries the key identifier, so an old agent and a new hub refuse each
+   other with a version error rather than a signature that verifies against nothing.
+4. `aerie-agent check` gains the approval-key row that row 98 says the plan promised:
+   the pinned key, its identifier, and the machine identifier it is bound to.
+5. Revocation becomes a machine row and nothing else. There is no key to rotate on the
+   host that was stolen, because it never held one.
+
+The cost is an enrolment step that no longer needs a secret file, which is also the gain:
+`aerie-hub enroll` prints a token, the agent pins a public key, and no operator is ever
+told to copy `master.key` to a machine they do not fully trust.
+
+Keeping the HMAC for a while was the other option, with the key derived per agent so a
+stolen host could only sign for itself. It was rejected because it keeps the store key on
+every machine, which is the larger half of the finding, and because it needs the same
+enrolment plumbing to give each agent a distinct derivation. Half the work for none of
+the relief.

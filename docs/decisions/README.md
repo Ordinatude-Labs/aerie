@@ -19,6 +19,7 @@ An ADR records one decision, its context, and its consequences. A decision that 
 | [0009](0009-high-entropy-secrets-use-sha-256.md) | A high-entropy secret is hashed with SHA-256, a password with Argon2id | draft |
 | [0010](0010-agent-authentication-and-session-identity.md) | Agent authentication in a header, one session per machine | draft |
 | [0011](0011-enrolment-reclaim-and-machine-status.md) | A failed enrolment is reclaimed, and a machine starts pending | draft |
+| [0012](0012-only-the-hub-holds-the-approval-key.md) | Only the hub holds the approval signing key | draft |
 
 ## Format
 

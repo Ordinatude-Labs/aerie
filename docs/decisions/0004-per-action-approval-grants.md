@@ -12,7 +12,7 @@ A prompt-injected model, a compromised provider, or a malicious MCP server can a
 
 Every destructive action needs a signed, single-use grant.
 
-- The grant is Ed25519-signed and bound to the hash of the exact action.
+- The grant is Ed25519-signed and bound to the hash of the exact action. The build shipped HMAC instead; [0012](0012-only-the-hub-holds-the-approval-key.md) records the correction and plan row 97 records the defect.
 - The grant is single-use and short-lived.
 - The model, the agent, an API key, and an MCP server cannot approve.
 - R2 and R3 actions always need a per-action human approval, even in `allow_all`.

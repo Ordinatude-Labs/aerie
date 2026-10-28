@@ -145,7 +145,8 @@ an assumption, and none of them has been deferred by a decision.
 
 | Work package | State | Evidence |
 |---|---|---|
-| Signed single-use approval grants | done | migration 0011, `crates/store/src/approvals.rs`, HMAC over id, machine, action hash, and expiry |
+| Signed single-use approval grants | done | migration 0011, `crates/store/src/approvals.rs`, HMAC over id, machine, action hash, and expiry. The signature is shared-key: an agent that verifies a grant holds `master.key` and can sign its own. That is row 97 |
+| Ed25519 approval grants, with the private key only in the hub | pending | story [7.49.72](implementation-plan.md#74972-the-key-every-machine-held): write `hub_keys`, send the public half in the welcome, verify in `pty.rs` with the pinned key, protocol 1.4 carries the key identifier, `aerie-agent check` reports the pinned key, and `master.key` leaves the agent. Rows 97 and 98. Removes the container rule that exists only to keep the master key out of a mount |
 | Step-up approval for a fleet resume | done | `fleet release --approval <id>` |
 | File read and write over the session | done | `FileRead`, `FileWrite`, `FileResult`, `guard::check_path` first, 1 MiB read cap, locked atomic write, one audit row per operation |
 | Policy classification | done | `crates/policy`, R0 to R3, hard deny |
