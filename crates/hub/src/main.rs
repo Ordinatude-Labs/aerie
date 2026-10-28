@@ -19,6 +19,7 @@ mod cron;
 mod hooks;
 mod imap;
 mod planner;
+mod poll;
 mod prompt;
 mod provider;
 mod scheduler;

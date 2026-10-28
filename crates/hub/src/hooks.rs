@@ -102,7 +102,14 @@ pub async fn handle(
         return Ok(Outcome::Refused(Refusal::TooLarge));
     }
     let trigger = match aerie_store::triggers::get_by_name(pool, name).await {
-        Ok(trigger) if trigger.enabled => trigger,
+        // A trigger the hub drives has no URL. Answering a signed request for one
+        // would let a caller start work that was meant to follow a machine event or a
+        // poll, and its identity would be a secret nobody was ever given.
+        Ok(trigger)
+            if trigger.enabled && trigger.on_event.is_none() && trigger.poll_url.is_none() =>
+        {
+            trigger
+        }
         Ok(_) => return Ok(Outcome::Refused(Refusal::Unknown)),
         Err(AerieError::NotFound(_)) => return Ok(Outcome::Refused(Refusal::Unknown)),
         Err(error) => return Err(error),
@@ -335,6 +342,116 @@ pub async fn fire_event(
     }
 }
 
+/// Polls one connector and starts its work when the cursor moved.
+///
+/// The cursor is the identity of an event: a poll that returns the same cursor has
+/// nothing new, and a poll that returns a different one is one event, whatever the
+/// body held. That is why a connector cannot replay its own history after a restart —
+/// the stored cursor is where it stopped.
+///
+/// # Errors
+///
+/// Returns the store error when the trigger or the audit row cannot be written. A
+/// failed poll is recorded and returns `Ok`, because an endpoint that is down must not
+/// stop the next trigger from being polled.
+pub async fn poll_once(
+    data_dir: &Path,
+    pool: &sqlx::SqlitePool,
+    trigger: &aerie_store::triggers::Trigger,
+    now: i64,
+) -> Result<()> {
+    let Some(url) = trigger.poll_url.as_deref() else {
+        return Ok(());
+    };
+    let interval = trigger.poll_interval_secs.unwrap_or(60).max(1);
+    let header = trigger.poll_cursor_header.as_deref().unwrap_or("X-Cursor");
+    let path = trigger.poll_cursor_path.as_deref().unwrap_or("next");
+    // The stored cursor is read here rather than trusted from the caller's copy: a
+    // snapshot that predates the last poll would make every poll look like an event.
+    let current = aerie_store::triggers::get_by_name(pool, &trigger.name)
+        .await?
+        .poll_cursor;
+    match crate::poll::fetch(url, header, current.as_deref(), None).await {
+        Ok(body) => {
+            let cursor = cursor_of(&body, path);
+            let changed = cursor.is_some() && cursor != current;
+            aerie_store::triggers::record_poll(
+                pool,
+                &trigger.id,
+                cursor.as_deref(),
+                now + interval,
+            )
+            .await?;
+            if !changed {
+                tracing::debug!(trigger = %trigger.name, "a connector had nothing new");
+                return Ok(());
+            }
+            let event_id = cursor.unwrap_or_default();
+            aerie_store::append_audit(
+                pool,
+                None,
+                None,
+                "trigger.polled",
+                &serde_json::json!({
+                    "trigger": trigger.name,
+                    "trigger_id": trigger.id,
+                    "cursor": event_id,
+                }),
+            )
+            .await?;
+            match act(data_dir, pool, trigger, &event_id, now, Refusal::Gate).await {
+                Ok(Outcome::Accepted) => {
+                    tracing::info!(trigger = %trigger.name, cursor = %event_id, "a connector started work")
+                }
+                Ok(outcome) => {
+                    tracing::warn!(trigger = %trigger.name, ?outcome, "a connector did not start work")
+                }
+                Err(error) => {
+                    tracing::error!(%error, trigger = %trigger.name, "a connector failed")
+                }
+            }
+            Ok(())
+        }
+        Err(error) => {
+            // The endpoint is somebody else's system. Its failure is recorded and the
+            // next poll waits its interval, so a broken endpoint is not hammered.
+            aerie_store::triggers::record_poll(pool, &trigger.id, None, now + interval).await?;
+            aerie_store::append_audit(
+                pool,
+                None,
+                None,
+                "trigger.poll_failed",
+                &serde_json::json!({
+                    "trigger": trigger.name,
+                    "trigger_id": trigger.id,
+                    "reason": error.to_string(),
+                }),
+            )
+            .await?;
+            tracing::warn!(trigger = %trigger.name, %error, "a connector poll failed");
+            Ok(())
+        }
+    }
+}
+
+/// Reads the cursor from a JSON body at a dotted path.
+///
+/// A number is rendered as its digits, so an endpoint that sends `{"next": 42}` and one
+/// that sends `{"next": "42"}` are the same cursor.
+#[must_use]
+fn cursor_of(body: &serde_json::Value, path: &str) -> Option<String> {
+    let mut cursor = body;
+    for part in path.split('.') {
+        cursor = cursor.get(part)?;
+    }
+    match cursor {
+        serde_json::Value::String(text) => Some(text.clone()),
+        serde_json::Value::Number(number) => Some(number.to_string()),
+        serde_json::Value::Bool(value) => Some(value.to_string()),
+        _ => None,
+    }
+}
+
 /// How long one machine event is remembered, so a flapping machine is coalesced.
 pub const EVENT_WINDOW_SECS: i64 = 60;
 
@@ -372,7 +489,11 @@ pub async fn ping(
         return Ok(Outcome::Refused(Refusal::TooLarge));
     }
     let trigger = match aerie_store::triggers::get_by_name(pool, name).await {
-        Ok(trigger) if trigger.enabled => trigger,
+        Ok(trigger)
+            if trigger.enabled && trigger.on_event.is_none() && trigger.poll_url.is_none() =>
+        {
+            trigger
+        }
         Ok(_) => return Ok(Outcome::Refused(Refusal::Unknown)),
         Err(AerieError::NotFound(_)) => return Ok(Outcome::Refused(Refusal::Unknown)),
         Err(error) => return Err(error),
@@ -591,7 +712,16 @@ mod tests {
     }
 
     async fn headers(fixture: &Fixture, timestamp: i64, body: &[u8]) -> Vec<(String, String)> {
-        let trigger = get_by_name(&fixture.pool, "deploy").await.unwrap();
+        headers_named(fixture, "deploy", timestamp, body).await
+    }
+
+    async fn headers_named(
+        fixture: &Fixture,
+        name: &str,
+        timestamp: i64,
+        body: &[u8],
+    ) -> Vec<(String, String)> {
+        let trigger = get_by_name(&fixture.pool, name).await.unwrap();
         vec![
             ("x-aerie-timestamp".to_owned(), timestamp.to_string()),
             (
@@ -978,6 +1108,192 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(seen, 2);
+        fixture.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_hub_driven_trigger_cannot_be_started_by_a_request() {
+        // A trigger that follows a machine event or a poll has no URL, and its identity
+        // is not a secret the operator was given. Answering a signed request for one
+        // would let a caller start work that was meant to follow the fleet.
+        let fixture = fixture().await;
+        let argv = vec!["date".to_owned()];
+        for name in ["by-event", "by-poll"] {
+            aerie_store::triggers::create(
+                &fixture.pool,
+                &NewTrigger {
+                    name,
+                    machine_id: None,
+                    argv: &argv,
+                    cwd: "/tmp",
+                    container: None,
+                    require_keys: &[],
+                    filter: None,
+                    on_event: (name == "by-event").then_some("machine.online"),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        aerie_store::triggers::set_poll(
+            &fixture.pool,
+            "by-poll",
+            "http://127.0.0.1:9/items",
+            60,
+            "next",
+            "X-Cursor",
+            0,
+        )
+        .await
+        .unwrap();
+
+        for name in ["by-event", "by-poll"] {
+            let headers = headers_named(&fixture, name, now_unix(), b"{}").await;
+            let outcome = handle(
+                fixture.dir.path(),
+                &fixture.pool,
+                &fixture.master,
+                name,
+                &headers,
+                b"{}",
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                outcome,
+                Outcome::Refused(Refusal::Unknown),
+                "{name} must not answer a request"
+            );
+        }
+        fixture.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_connector_fires_once_per_cursor() {
+        // A real endpoint on loopback, answering the same cursor twice and then a new
+        // one: the first poll establishes the cursor, the second has nothing new, and
+        // the third is one event.
+        let fixture = fixture().await;
+        let argv = vec!["date".to_owned()];
+        let created = aerie_store::triggers::create(
+            &fixture.pool,
+            &NewTrigger {
+                name: "connector",
+                machine_id: None,
+                argv: &argv,
+                cwd: "/tmp",
+                container: None,
+                require_keys: &[],
+                filter: None,
+                on_event: None,
+            },
+        )
+        .await
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for cursor in ["1", "1", "2"] {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                let mut buffer = vec![0u8; 2048];
+                let _ = stream.read(&mut buffer).await;
+                let body = format!("{{\"next\":\"{cursor}\"}}");
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        let trigger = aerie_store::triggers::set_poll(
+            &fixture.pool,
+            "connector",
+            &format!("http://127.0.0.1:{}/items", address.port()),
+            60,
+            "next",
+            "X-Cursor",
+            0,
+        )
+        .await
+        .unwrap();
+
+        let context = event_context(&fixture).await;
+        // No machine is active, so the gate refuses every dispatch; what matters is
+        // how many times the poll produced an event.
+        for _ in 0..3 {
+            poll_once(fixture.dir.path(), &fixture.pool, &trigger, now_unix())
+                .await
+                .unwrap();
+        }
+        let polls: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM audit_events WHERE action = 'trigger.polled'")
+                .fetch_one(&fixture.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            polls, 2,
+            "the first cursor and the third poll, not the middle one"
+        );
+        let after = get_by_name(&fixture.pool, "connector").await.unwrap();
+        assert_eq!(after.poll_cursor.as_deref(), Some("2"));
+        assert!(after.poll_next_at.unwrap() > 0);
+        let _ = context;
+        let _ = created;
+        fixture.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_poll_is_recorded_and_waits_its_interval() {
+        let fixture = fixture().await;
+        let argv = vec!["date".to_owned()];
+        aerie_store::triggers::create(
+            &fixture.pool,
+            &NewTrigger {
+                name: "broken",
+                machine_id: None,
+                argv: &argv,
+                cwd: "/tmp",
+                container: None,
+                require_keys: &[],
+                filter: None,
+                on_event: None,
+            },
+        )
+        .await
+        .unwrap();
+        // A port nothing listens on.
+        let trigger = aerie_store::triggers::set_poll(
+            &fixture.pool,
+            "broken",
+            "http://127.0.0.1:9/items",
+            60,
+            "next",
+            "X-Cursor",
+            0,
+        )
+        .await
+        .unwrap();
+        let now = now_unix();
+        poll_once(fixture.dir.path(), &fixture.pool, &trigger, now)
+            .await
+            .unwrap();
+        let failed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_events WHERE action = 'trigger.poll_failed'",
+        )
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+        assert_eq!(failed, 1);
+        let after = get_by_name(&fixture.pool, "broken").await.unwrap();
+        assert_eq!(
+            after.poll_next_at,
+            Some(now + 60),
+            "the next poll waits its interval"
+        );
         fixture.store.close().await;
     }
 

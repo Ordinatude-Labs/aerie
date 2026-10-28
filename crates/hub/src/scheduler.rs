@@ -191,6 +191,27 @@ pub fn preview(
     Ok(times)
 }
 
+/// Polls the connector triggers that are due.
+///
+/// The poller runs on the same tick and under the same lease as the scheduler, so two
+/// hubs on one store do not poll two copies of the same endpoint.
+pub async fn poll_due(context: &Arc<HubContext>) {
+    let pool = context.store.pool();
+    let now = now_unix();
+    let due = match aerie_store::triggers::due_polls(pool, now).await {
+        Ok(due) => due,
+        Err(error) => {
+            tracing::error!(%error, "reading the due connectors failed");
+            return;
+        }
+    };
+    for trigger in due {
+        if let Err(error) = crate::hooks::poll_once(&context.data_dir, pool, &trigger, now).await {
+            tracing::error!(trigger = %trigger.name, %error, "a connector poll failed");
+        }
+    }
+}
+
 /// Runs one scheduler tick and returns the tasks it dispatched.
 ///
 /// # Errors
@@ -470,6 +491,7 @@ pub async fn run(context: Arc<HubContext>, period: std::time::Duration) {
         if let Err(error) = tick(&context).await {
             tracing::error!(error = %error, "the scheduler tick failed");
         }
+        poll_due(&context).await;
         if started.elapsed().as_millis() > SLOW_TICK_MS {
             tracing::warn!(
                 elapsed_ms = started.elapsed().as_millis(),

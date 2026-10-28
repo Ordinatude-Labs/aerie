@@ -2736,9 +2736,21 @@ arrived or gone — and coalesces per machine and event inside 60 seconds, so a 
 machine is not a storm. Rows: `trigger.event`, then `trigger.fired` or `trigger.refused`.
 The gate applies as everywhere: an event that needs an approval is refused.
 
-Not built: connector triggers, event sources beyond online and offline, a limit shaped
-by anything other than a rolling minute, and a body schema beyond required keys and one
-filter.
+**Connector polls are built.** `triggers.poll_*` (migration 0042),
+`crates/hub/src/poll.rs` (a `GET` under a size cap and a timeout, `https` only except
+loopback, no redirects), and `trigger add --poll-url --poll-every --poll-cursor`, polled
+on the scheduler tick under the same lease. The cursor is the event's identity: a cursor
+that did not move is not an event, so the endpoint may answer the same document every
+poll, and the stored cursor is where a restart resumes. Rows `trigger.polled` and
+`trigger.poll_failed`, and a failed poll waits its interval.
+
+A trigger the hub drives — an event or a poll — has no URL and no secret, and the
+request routes refuse it, so a caller cannot start work that was meant to follow the
+fleet.
+
+Not built: a connector that needs a credential, a connector response schema, event
+sources beyond online and offline, and a rate limit shaped by anything but a rolling
+minute.
 The table is narrower than the schema below: it holds no project, target kind,
 timezone, window, jitter, `max_runs`, `missed_run`, `overlap`, priority, budget, or
 latency class. Those columns arrive with the features that read them.
@@ -4248,6 +4260,7 @@ that only lives in a commit message is lost on the next clone.
 | 92 | Every documented webhook signature was refused. | The verifier reused the approval grant's HMAC helper, whose parts are joined with a NUL byte. The documentation said `HMAC(secret, "<timestamp>.<body>")`, and a shell cannot produce the NUL form, so the recipe in the docs could never authenticate. Every unit test passed because the test helper signed through the same helper, so both sides were wrong the same way. Found by driving a real `curl` request at a real listener for the first time. `hooks::sign` is its own scheme over `<timestamp>.<body>` with a dot, the tests sign through it, and a known-answer test pins the value against `openssl dgst -sha256 -hmac` so the docs and the code cannot drift again. | 7.49.67 |
 | 93 | The API listener refused to start without a model provider, so a hub could not serve its webhooks. | `aerie-hub api` built the provider configuration eagerly and exited with "missing provider settings". Hooks and the user interface live on that listener and need no model, so a fleet without a provider key could not accept a single webhook. The listener now starts with no provider and `/v1/chat/completions` answers that none is configured; a hub with provider settings behaves exactly as before. Found the same way, by starting the listener in a smoke step with no provider set. | 7.49.68 |
 | 94 | A machine-event trigger could not queue work: the hub context carried no data directory. | An event trigger queues through the admin socket, which lives in the data directory, and `HubContext` had the spill root but not the data directory. The first build of the feature therefore compiled only because the value was guessed from a path; the real fix is a field, set where the listener already has the path — which also means a test context can say "no directory, fire nothing" instead of reaching for a real socket. Found while wiring the session to the trigger: the function needs a path it did not have, and deriving it from `spill_root` would have been wrong the moment the two were configured apart. | 7.49.69 |
+| 95 | A trigger the hub drives could still be started by a signed request. | `--on machine.online` and `--poll-url` produce triggers with no URL: nothing prints a secret for them, and the operator never has one. But `/hooks/<name>` and `/ping/<name>` resolved a trigger by name and checked only that it was enabled, so a request could start work that was meant to follow the fleet or a poll — and the identity the hub recorded would be a secret nobody was given. Both request routes refuse a trigger with `on_event` or `poll_url` set, answering `404` so a scanner learns nothing, and a test signs a request for each kind and expects the refusal. Found while reading the `trigger add` output: a connector printed a secret it should not have had one for, which raised the question of what that secret would open. | 7.49.70 |
 #### 7.49.3 Rules a later phase must not undo
 
 1. A job is an argument vector. A shell string goes to the classifier as a string and is R3 by default.
@@ -8213,4 +8226,24 @@ event triggers would quietly stop working while everything else kept running.
 test context leaves it empty, and the field's own doc says what that means: no event
 fires. The smoke proves the real path by restarting the agent and watching a
 `machine.online` trigger start a job.
+
+#### 7.49.70 The secret that opened the wrong door
+
+`trigger add` printed a secret for a connector. It should not have — a connector is
+polled, not called — and the fix was one branch. But the printout raised the question the
+branch did not answer: if that trigger had a secret, what would it open?
+
+`/hooks/<name>` and `/ping/<name>` looked the trigger up by name, checked that it was
+enabled, and never asked whether a request was how this trigger was meant to start. A
+signed request to a `machine.online` trigger would have started its command, and the
+audit row would have said the work came from a signature — a signature for a secret the
+operator was never given, because none was printed for that kind.
+
+Neither route resolves a trigger the hub drives now: `on_event` or `poll_url` set means
+`404`, the same answer as a name that does not exist, so a scanner learns nothing. A test
+creates one of each kind and signs a request for it.
+
+The lesson is narrow and worth keeping: when a feature adds a new way to *start* a
+trigger, every existing way to start one has to be re-read. The set of doors is the
+authorisation surface, and a new kind of trigger quietly added a key to each of them.
 

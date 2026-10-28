@@ -502,37 +502,53 @@ pub struct ScheduleAdd {
     argv: Vec<String>,
 }
 
+/// The fields of `trigger add`.
+#[derive(Debug, clap::Args)]
+pub struct TriggerAdd {
+    /// The name, which is the last part of the URL path.
+    name: String,
+    /// The machine identifier. Without it, the first active machine is used.
+    #[arg(long)]
+    machine: Option<String>,
+    /// The working directory on the machine.
+    #[arg(long, default_value = ".")]
+    cwd: String,
+    /// Run the job in a container. Give an image, or no value for the
+    /// machine's default image.
+    #[arg(long, num_args = 0..=1, default_missing_value = "")]
+    container: Option<String>,
+    /// A JSON key the body must hold. Repeat for each key.
+    #[arg(long = "require-key")]
+    require_key: Vec<String>,
+    /// Act only when the body matches `path=value`, as in `ref=main`.
+    #[arg(long)]
+    filter: Option<String>,
+    /// Fire on a machine event instead of on a request: `machine.online` or
+    /// `machine.offline`. Such a trigger has no URL and no secret.
+    #[arg(long)]
+    on: Option<String>,
+    /// Poll this URL for events. The endpoint answers JSON that holds a cursor.
+    #[arg(long, requires_all = ["poll_every", "poll_cursor"])]
+    poll_url: Option<String>,
+    /// How often to poll, in seconds.
+    #[arg(long)]
+    poll_every: Option<i64>,
+    /// The dotted key in the response that holds the new cursor.
+    #[arg(long)]
+    poll_cursor: Option<String>,
+    /// The request header that carries the cursor. The default is X-Cursor.
+    #[arg(long, default_value = "X-Cursor")]
+    poll_header: String,
+    /// The command and its arguments.
+    #[arg(last = true, required = true)]
+    argv: Vec<String>,
+}
+
 /// Trigger actions.
 #[derive(Debug, Subcommand)]
 pub enum TriggerAction {
-    /// Add a webhook trigger and print its secret once.
-    Add {
-        /// The name, which is the last part of the URL path.
-        name: String,
-        /// The machine identifier. Without it, the first active machine is used.
-        #[arg(long)]
-        machine: Option<String>,
-        /// The working directory on the machine.
-        #[arg(long, default_value = ".")]
-        cwd: String,
-        /// Run the job in a container. Give an image, or no value for the
-        /// machine's default image.
-        #[arg(long, num_args = 0..=1, default_missing_value = "")]
-        container: Option<String>,
-        /// A JSON key the body must hold. Repeat for each key.
-        #[arg(long = "require-key")]
-        require_key: Vec<String>,
-        /// Act only when the body matches `path=value`, as in `ref=main`.
-        #[arg(long)]
-        filter: Option<String>,
-        /// Fire on a machine event instead of on a request: `machine.online` or
-        /// `machine.offline`. Such a trigger has no URL and no secret.
-        #[arg(long)]
-        on: Option<String>,
-        /// The command and its arguments.
-        #[arg(last = true, required = true)]
-        argv: Vec<String>,
-    },
+    /// Add a trigger: a webhook, an event watcher, or a connector poll.
+    Add(Box<TriggerAdd>),
     /// List the triggers.
     List {
         /// Print one JSON object per trigger, for a script.
@@ -4830,16 +4846,21 @@ async fn run_trigger(
     let owner = current_owner(pool).await?;
     let actor = owner.user_id.to_string();
     match action {
-        TriggerAction::Add {
-            name,
-            machine,
-            cwd,
-            container,
-            require_key,
-            filter,
-            on,
-            argv,
-        } => {
+        TriggerAction::Add(args) => {
+            let TriggerAdd {
+                name,
+                machine,
+                cwd,
+                container,
+                require_key,
+                filter,
+                on,
+                poll_url,
+                poll_every,
+                poll_cursor,
+                poll_header,
+                argv,
+            } = *args;
             let require_keys = require_key;
             if !std::path::Path::new(&cwd).is_absolute() {
                 return Err(AerieError::Invalid(format!(
@@ -4861,6 +4882,27 @@ async fn run_trigger(
                 },
             )
             .await?;
+            let trigger = match (poll_url.as_deref(), poll_every, poll_cursor.as_deref()) {
+                (Some(url), Some(every), Some(cursor_path)) => {
+                    aerie_store::triggers::set_poll(
+                        pool,
+                        &name,
+                        url,
+                        every,
+                        cursor_path,
+                        &poll_header,
+                        aerie_core::now_unix(),
+                    )
+                    .await?
+                }
+                (None, None, None) => trigger,
+                _ => {
+                    return Err(AerieError::Invalid(
+                        "a connector needs --poll-url, --poll-every, and --poll-cursor together"
+                            .to_owned(),
+                    ));
+                }
+            };
             let master = open_master_key(data_dir)?;
             let secret =
                 aerie_store::triggers::secret(&master, &trigger.id, trigger.secret_version);
@@ -4879,6 +4921,11 @@ async fn run_trigger(
                 println!(
                     "no secret: this trigger fires on {}",
                     trigger.on_event.as_deref().unwrap_or("")
+                );
+            } else if trigger.poll_url.is_some() {
+                println!(
+                    "no secret: this trigger polls {}",
+                    trigger.poll_url.as_deref().unwrap_or("")
                 );
             } else {
                 println!("{secret}");
@@ -4905,6 +4952,9 @@ async fn run_trigger(
                             "require_keys": trigger.require_keys,
                             "filter": trigger.filter,
                             "on_event": trigger.on_event,
+                            "poll_url": trigger.poll_url,
+                            "poll_every": trigger.poll_interval_secs,
+                            "poll_cursor": trigger.poll_cursor,
                         })
                     );
                 } else {

@@ -77,6 +77,34 @@ a storm, and another machine's arrival is still its own event. Audit rows:
 happened. A trigger cannot approve anything, so a machine event that needs an R2 action
 is refused unless an approval is already valid.
 
+## Connector polls
+
+A connector trigger polls a JSON endpoint and starts work when the endpoint says
+something changed:
+
+```
+aerie-hub trigger add from-api --cwd /srv -- \
+  --poll-url https://api.example.com/items --poll-every 60 --poll-cursor next
+```
+
+- The hub sends `GET <url>` with `X-Cursor: <last cursor>` once it has one.
+- The endpoint answers JSON, and the dotted `--poll-cursor` path names the new cursor:
+  `next`, or `data.cursor`. A number and the same number as a string are the same
+  cursor.
+- A cursor that did not move is **not** an event, so the endpoint can answer the same
+  document every poll. A cursor that moved is one event, whatever the body held.
+- The stored cursor is where the poller resumes after a restart, so a hub that was down
+  does not replay its history. Audit row `trigger.polled` with the cursor.
+- A failed poll is recorded as `trigger.poll_failed` and the next one waits the full
+  interval, so a broken endpoint is not hammered.
+
+The transport is deliberately narrow: `https` only, plaintext only on loopback (which is
+how a test stands a server up), no redirects, no request body, a 20-second timeout and a
+1 MiB response cap. A connector cannot be pointed at a host and then bounce to another.
+
+A connector has **no URL of its own and no secret** — `trigger add` says so — and the
+request routes refuse it, so a caller cannot start work that was meant to follow a poll.
+
 ## API ping
 
 A caller that already holds an API key and cannot compute an HMAC can start the same
@@ -154,6 +182,7 @@ before anything is read from the database except the trigger itself.
 | `trigger limit <name> <n>` | Allow `n` accepted events a rolling minute. `0` turns the limit off. |
 | `trigger enable <name> [--off]` | Switch it on or off. A disabled trigger answers `404`, so a scanner learns nothing. |
 | `trigger add ... --on machine.online` | Watch an event instead of a URL. |
+| `trigger add ... --poll-url <url> --poll-every <secs> --poll-cursor <path>` | Poll an endpoint for events. |
 | `trigger sign <name> <timestamp> <file>` | Print the signature for a body, so an integration can be checked by hand. `-` reads standard input. |
 | `trigger remove <name>` | Delete it and its replay history. |
 
@@ -191,9 +220,11 @@ configured.
 
 ## What is not built
 
-- Connector triggers: a poller with a cursor per connector (a new ticket, a new commit).
 - Event sources beyond online and offline: job failure, a file change in a root, a
   metric threshold.
+- A connector that needs a credential: the poller sends no authentication header, so it
+  reaches only an endpoint that is open to the hub or behind a network rule.
+- A connector response schema: the poller reads one cursor and ignores the rest.
 
 - A rate limit that is not a rolling minute: there is no per-hour or burst-shaped
   limit, and no separate budget for refused requests.

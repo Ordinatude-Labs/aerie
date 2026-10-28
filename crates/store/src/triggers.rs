@@ -50,6 +50,18 @@ pub struct Trigger {
     pub filter: Option<String>,
     /// The machine event that fires this trigger, when it is a hub-driven one.
     pub on_event: Option<String>,
+    /// The endpoint a connector trigger polls.
+    pub poll_url: Option<String>,
+    /// How often it polls, in seconds.
+    pub poll_interval_secs: Option<i64>,
+    /// The dotted key in the response that holds the new cursor.
+    pub poll_cursor_path: Option<String>,
+    /// The request header that carries the current cursor.
+    pub poll_cursor_header: Option<String>,
+    /// The last cursor the hub saw.
+    pub poll_cursor: Option<String>,
+    /// When the next poll is due.
+    pub poll_next_at: Option<i64>,
 }
 
 /// The values needed to add a trigger.
@@ -186,6 +198,12 @@ fn row_to_trigger(row: &sqlx::sqlite::SqliteRow) -> Result<Trigger> {
             .unwrap_or_default(),
         filter: row.try_get("filter")?,
         on_event: row.try_get("on_event")?,
+        poll_url: row.try_get("poll_url")?,
+        poll_interval_secs: row.try_get("poll_interval_secs")?,
+        poll_cursor_path: row.try_get("poll_cursor_path")?,
+        poll_cursor_header: row.try_get("poll_cursor_header")?,
+        poll_cursor: row.try_get("poll_cursor")?,
+        poll_next_at: row.try_get("poll_next_at")?,
         secret_version: row.try_get("secret_version")?,
         per_minute: row.try_get("per_minute")?,
     })
@@ -253,6 +271,97 @@ pub async fn recent_events(
     .fetch_one(pool)
     .await?;
     Ok(count)
+}
+
+/// Returns the enabled connector triggers that are due at `now`.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn due_polls(pool: &SqlitePool, now: i64) -> Result<Vec<Trigger>> {
+    let rows = sqlx::query(
+        "SELECT * FROM triggers WHERE enabled = 1 AND poll_url IS NOT NULL \
+         AND poll_next_at <= ? ORDER BY poll_next_at, name",
+    )
+    .bind(now)
+    .fetch_all(pool)
+    .await?;
+    rows.iter().map(row_to_trigger).collect()
+}
+
+/// Records the cursor a poll produced and when the next poll is due.
+///
+/// The cursor is written even when it did not move, so a poll that found nothing still
+/// counts as done and the next one waits its interval rather than hammering the
+/// endpoint.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the write fails.
+pub async fn record_poll(
+    pool: &SqlitePool,
+    id: &str,
+    cursor: Option<&str>,
+    next_at: i64,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE triggers SET poll_cursor = COALESCE(?, poll_cursor), poll_next_at = ? \
+         WHERE id = ?",
+    )
+    .bind(cursor)
+    .bind(next_at)
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Adds a connector poll to an existing trigger.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for an interval that is not positive, and
+/// [`AerieError::NotFound`] when no trigger has that name.
+pub async fn set_poll(
+    pool: &SqlitePool,
+    name: &str,
+    url: &str,
+    interval_secs: i64,
+    cursor_path: &str,
+    cursor_header: &str,
+    first_at: i64,
+) -> Result<Trigger> {
+    if interval_secs <= 0 {
+        return Err(AerieError::Invalid(
+            "a connector needs a positive poll interval".to_owned(),
+        ));
+    }
+    if cursor_path.trim().is_empty() {
+        return Err(AerieError::Invalid(
+            "a connector needs the key in the response that holds the cursor".to_owned(),
+        ));
+    }
+    if cursor_header.trim().is_empty() {
+        return Err(AerieError::Invalid(
+            "a connector needs the request header that carries the cursor".to_owned(),
+        ));
+    }
+    let result = sqlx::query(
+        "UPDATE triggers SET poll_url = ?, poll_interval_secs = ?, poll_cursor_path = ?, \
+         poll_cursor_header = ?, poll_next_at = ? WHERE name = ?",
+    )
+    .bind(url)
+    .bind(interval_secs)
+    .bind(cursor_path)
+    .bind(cursor_header)
+    .bind(first_at)
+    .bind(name)
+    .execute(pool)
+    .await?;
+    if result.rows_affected() != 1 {
+        return Err(AerieError::NotFound(format!("trigger {name}")));
+    }
+    get_by_name(pool, name).await
 }
 
 /// Returns the enabled triggers that fire on one machine event.
