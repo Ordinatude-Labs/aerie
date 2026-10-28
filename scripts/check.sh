@@ -54,7 +54,17 @@ echo "== test =="
 # --all-features is not used: the `tpm` feature needs the TSS 2.0 libraries and
 # a TPM. It has its own job in .github/workflows/tpm.yml and runs in
 # devcontainer/tpm.
-cargo test --workspace
+#
+# The full output goes to a file, because a failing test's message is the only
+# thing that makes a red gate useful: a run that fails and is rerun because the
+# name was cut off by a pipe is a run nobody learns from. On failure the log is
+# kept and its path printed.
+test_log="$(mktemp -t aerie-test-XXXXXX.log)"
+if ! cargo test --workspace 2>&1 | tee "$test_log"; then
+  echo "check: the test step failed; the full output is in $test_log" >&2
+  exit 1
+fi
+rm -f "$test_log"
 
 echo "== eval =="
 # The eval harness runs the planner's reply parser and the gate against fixed
