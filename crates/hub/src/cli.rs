@@ -4649,15 +4649,21 @@ async fn run_machine(pool: &sqlx::SqlitePool, action: MachineAction) -> Result<(
         MachineAction::Revoke { id } => {
             let machine_id = aerie_core::MachineId::parse(&id)?;
             enrolment::revoke_machine(pool, &machine_id).await?;
+            // A revocation means the machine is not trusted, so the work it is
+            // running stops with it. The cancel travels to the agent through the
+            // session that is still open, which is the only part of a revocation
+            // that reaches a machine already connected.
+            let cancelled =
+                aerie_store::fleet::cancel_running_machine(pool, &machine_id.to_string()).await?;
             append_audit(
                 pool,
                 Some(&actor),
                 None,
                 "machine.revoked",
-                &json!({"machine_id": id}),
+                &json!({"machine_id": id, "cancelled": cancelled}),
             )
             .await?;
-            tracing::info!(machine_id = %id, "machine revoked");
+            tracing::info!(machine_id = %id, cancelled, "machine revoked");
             Ok(())
         }
         MachineAction::Prune { older_than } => {

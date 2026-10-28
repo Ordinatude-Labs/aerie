@@ -628,6 +628,21 @@ fi
 # Revocation is the only way to take a machine out for good, so it has to bite at
 # the hub and at the agent, and it has to survive the session that is still open.
 step "revoke the machine and prove it takes no work and cannot come back"
+# A job is running when the revocation lands. Revoking a machine stops it: a
+# machine that is no longer trusted does not finish the work it started.
+revoke_approval=$("$hub" --data-dir "$dir" approve --machine "$machine" -- \
+  "$sleep_bin" 90 2>"$dir/approve-revoke.log" | tr -d '\r')
+if [ -z "$revoke_approval" ]; then
+  echo "$prog: the revoke approval was not issued" >&2
+  sed -n '1,20p' "$dir/approve-revoke.log" >&2
+  exit 1
+fi
+revoke_task=$("$hub" --data-dir "$dir" task add "a job the revocation stops" \
+  --machine "$machine" --cwd "$dir" -- "$sleep_bin" 90 2>"$dir/revoke-task.err" \
+  | tr -d '\r')
+_=$("$hub" --data-dir "$dir" task dispatch "$revoke_task" \
+  2>"$dir/revoke-dispatch.err" | head -1 | tr -d '\r')
+sleep 1
 "$hub" --data-dir "$dir" machine revoke "$machine" \
   >"$dir/revoke.out" 2>"$dir/revoke.err" || {
     echo "$prog: the machine could not be revoked" >&2
@@ -644,6 +659,22 @@ if ! grep -q "revoked" "$dir/revoked-run.err"; then
   sed -n '1,20p' "$dir/revoked-run.err" >&2
   exit 1
 fi
+revoked_stop=""
+for _ in $(seq 1 200); do
+  revoked_stop=$("$hub" --data-dir "$dir" task collect "$revoke_task" \
+    2>"$dir/revoked-collect.err" || true)
+  case "$revoked_stop" in
+    *cancelled*|*failed*) break ;;
+    *) sleep 0.1 ;;
+  esac
+done
+case "$revoked_stop" in
+  *cancelled*|*failed*) step "the job that was running stopped with the revocation" ;;
+  *)
+    echo "$prog: the revocation left a job running: $revoked_stop" >&2
+    exit 1
+    ;;
+esac
 # A revoked machine serves no file request either, even with its session still
 # open: a revocation that leaves the tools working is a label.
 if "$hub" --data-dir "$dir" file get --machine "$machine" --path "$dir/remote.txt" \
