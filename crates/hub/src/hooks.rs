@@ -133,8 +133,7 @@ pub async fn handle(
     // be reused with a different body inside the window, and the secret itself never
     // travels: it is the key, not the value.
     let secret = aerie_store::triggers::secret(master, &trigger.id, trigger.secret_version);
-    let body_text = String::from_utf8_lossy(body);
-    if !aerie_policy::grant::verify(secret.as_bytes(), &[timestamp, &body_text], signature) {
+    if !signed_by(&secret, timestamp, body, signature) {
         return refuse(pool, &trigger, Refusal::Signature).await;
     }
 
@@ -333,6 +332,25 @@ enum Body {
     Refused(Refusal),
 }
 
+/// Returns the signature of one request: `HMAC-SHA256(secret, "<timestamp>.<body>")`.
+///
+/// The separator is a literal dot, so a caller can produce the same value with
+/// `openssl dgst -sha256 -hmac "$secret"` over `printf '%s.%s' "$ts" "$body"`.
+/// `grant::sign` is reused with one part, which it hashes as-is: a single part has
+/// no separator of its own, and the grant's NUL-joined form is not this scheme.
+#[must_use]
+pub fn sign(secret: &str, timestamp: &str, body: &[u8]) -> String {
+    let message = format!("{timestamp}.{}", String::from_utf8_lossy(body));
+    aerie_policy::grant::sign(secret.as_bytes(), &[&message])
+}
+
+/// Returns true when `signature` is this request's signature.
+#[must_use]
+fn signed_by(secret: &str, timestamp: &str, body: &[u8], signature: &str) -> bool {
+    let message = format!("{timestamp}.{}", String::from_utf8_lossy(body));
+    aerie_policy::grant::verify(secret.as_bytes(), &[&message], signature)
+}
+
 /// Applies the body checks that every entry point shares.
 ///
 /// A filter that does not match is not a refusal: the caller sent a valid request
@@ -473,13 +491,10 @@ mod tests {
         body: &[u8],
     ) -> String {
         let secret = aerie_store::triggers::secret(master, id, version);
-        let body = String::from_utf8_lossy(body).into_owned();
-        let stamp = timestamp.to_string();
-        // What the operator's tool does: HMAC over `<timestamp>.<body>`, keyed with
-        // the hex secret.
+        // What the operator's tool does, through the same function the hub uses.
         format!(
             "sha256={}",
-            aerie_policy::grant::sign(secret.as_bytes(), &[&stamp, &body])
+            super::sign(&secret, &timestamp.to_string(), body)
         )
     }
 
@@ -670,6 +685,33 @@ mod tests {
         fixture.store.close().await;
     }
 
+    #[test]
+    fn the_documented_recipe_produces_the_signature_the_hub_checks() {
+        // The known answer is what `printf '%s.%s' "$ts" "$body" | openssl dgst
+        // -sha256 -hmac "$secret"` prints for this key, timestamp, and body. Pinning
+        // it keeps the documentation and the code from drifting: the first version
+        // joined the parts with a NUL byte, so no shell could ever produce a
+        // signature the hub accepted.
+        let secret = "a".repeat(64);
+        let signature = super::sign(&secret, "1793000000", b"{\"ref\":\"main\"}");
+        assert_eq!(
+            signature,
+            "e980b1418386df2e57e6282e2f745a447023e7d0598d1630148c6f3341b8b3f3"
+        );
+        assert!(signed_by(
+            &secret,
+            "1793000000",
+            b"{\"ref\":\"main\"}",
+            &signature
+        ));
+        assert!(!signed_by(
+            &secret,
+            "1793000000",
+            b"{\"ref\":\"other\"}",
+            &signature
+        ));
+    }
+
     #[tokio::test]
     async fn a_rotation_retires_the_old_secret_and_keeps_the_url() {
         let fixture = fixture().await;
@@ -816,17 +858,12 @@ mod tests {
             ("x-aerie-timestamp".to_owned(), now.to_string()),
             (
                 "x-aerie-signature".to_owned(),
-                format!(
-                    "sha256={}",
-                    aerie_policy::grant::sign(
-                        aerie_store::triggers::secret(
-                            &fixture.master,
-                            &trigger.id,
-                            trigger.secret_version
-                        )
-                        .as_bytes(),
-                        &[&now.to_string(), &String::from_utf8_lossy(body)]
-                    )
+                sign(
+                    &fixture.master,
+                    &trigger.id,
+                    trigger.secret_version,
+                    now,
+                    body,
                 ),
             ),
         ];
@@ -869,17 +906,12 @@ mod tests {
             ("x-aerie-timestamp".to_owned(), now.to_string()),
             (
                 "x-aerie-signature".to_owned(),
-                format!(
-                    "sha256={}",
-                    aerie_policy::grant::sign(
-                        aerie_store::triggers::secret(
-                            &fixture.master,
-                            &trigger.id,
-                            trigger.secret_version
-                        )
-                        .as_bytes(),
-                        &[&now.to_string(), &String::from_utf8_lossy(body)]
-                    )
+                sign(
+                    &fixture.master,
+                    &trigger.id,
+                    trigger.secret_version,
+                    now,
+                    body,
                 ),
             ),
         ];

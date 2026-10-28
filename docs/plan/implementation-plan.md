@@ -4235,6 +4235,8 @@ that only lives in a commit message is lost on the next clone.
 | 89 | An approved job lost the container it asked for and ran on the host instead. | `approvals::consume_and_queue` writes the job row itself, and it was not taught the two new columns, so a job that carried an approval was stored with `container = 0`. The agent then had no request to honour, and the job ran as a plain process — less isolated than the caller asked for, with nothing in the result to show the difference. Found by the manual container run: the R0 job logged "the job will run in a container" and the approved job did not, and the second one could read the host's `/etc`, which the image does not contain. The insert carries the request now, and a store test fails on the previous code. The same audit found a second path worth refusing: a working directory that holds the agent's data directory would be mounted writable into the container, so the container could read the master key and sign its own approvals; the agent refuses that directory now. | 7.49.64 |
 | 90 | A task refused after its claim stayed claimed, with no job and no way to collect it. | `dispatch` claims the task and then queues the job, because the claim is what stops two dispatches racing. A refusal from the gate inside the queue step — a missing approval, a hard deny, a failed artefact check — returned an error and left the task `claimed` with no job. `task collect` then answered "has no job to collect" for ever, and a schedule that retried every second added one stranded task per second: the kept smoke directory held 16 of them after 16 seconds. Found by the smoke's scheduled-write step, which could no longer prove that an R2 run is refused for its approval. `tasks::release` puts a claimed task back to pending, `dispatch` calls it on every refusal after the claim, and the scheduler's own refusal then ends the task `failed` with the reason. A hub test fails on the previous code. | 7.49.65 |
 | 91 | The audit chain failed with `database is locked` when two processes wrote at once. | `append_audit` read the chain head and then inserted, inside one deferred transaction. In WAL mode a transaction that reads first and upgrades to a write is refused the moment another writer commits in between, and the busy timeout does not retry that case — it is a snapshot conflict, not a lock wait. One writer hid it; the scheduler added a second writer inside the serving process, and the command line is a third. Found by a smoke run that failed at "the machine could not be revoked" with a storage error, and then by two more runs where a job was queued and never dispatched: those were the same failure on the dispatch write, and the caller waited for its timeout. `append_audit` takes the write lock with `BEGIN IMMEDIATE` first, so a second writer waits instead of failing. A store test spawns sixteen appends from two pools on one file and verifies one unbroken chain; it fails three runs out of three on the previous code. | 7.49.66 |
+| 92 | Every documented webhook signature was refused. | The verifier reused the approval grant's HMAC helper, whose parts are joined with a NUL byte. The documentation said `HMAC(secret, "<timestamp>.<body>")`, and a shell cannot produce the NUL form, so the recipe in the docs could never authenticate. Every unit test passed because the test helper signed through the same helper, so both sides were wrong the same way. Found by driving a real `curl` request at a real listener for the first time. `hooks::sign` is its own scheme over `<timestamp>.<body>` with a dot, the tests sign through it, and a known-answer test pins the value against `openssl dgst -sha256 -hmac` so the docs and the code cannot drift again. | 7.49.67 |
+| 93 | The API listener refused to start without a model provider, so a hub could not serve its webhooks. | `aerie-hub api` built the provider configuration eagerly and exited with "missing provider settings". Hooks and the user interface live on that listener and need no model, so a fleet without a provider key could not accept a single webhook. The listener now starts with no provider and `/v1/chat/completions` answers that none is configured; a hub with provider settings behaves exactly as before. Found the same way, by starting the listener in a smoke step with no provider set. | 7.49.68 |
 #### 7.49.3 Rules a later phase must not undo
 
 1. A job is an argument vector. A shell string goes to the classifier as a string and is R3 by default.
@@ -8146,3 +8148,41 @@ The test that proves it opens one file-backed store twice, spawns sixteen append
 across the two pools, and verifies a single unbroken chain with sixteen rows. On the
 previous code it fails every time; with the fix it passes, and four smoke runs in a row
 pass after it.
+
+#### 7.49.67 The signature nobody could compute
+
+The trigger verifier called `aerie_policy::grant::sign`, which is the approval
+grant's HMAC helper. That helper joins its parts with a **NUL byte**, so the value the
+hub accepted was `HMAC(secret, timestamp \0 body)`. The documentation said
+`HMAC(secret, "<timestamp>.<body>")` — a literal dot — because that is what a shell can
+produce and what every webhook convention uses.
+
+Thirteen unit tests passed. They passed because the test helper also called the grant
+helper, so both sides agreed on a form no caller could ever send. That is the same shape
+as row 54: a value the tests supply by hand and the installation does not have.
+
+The first real `curl` at a real listener was refused with "the signature does not
+match", and the reason was invisible from the tests. `hooks::sign` is its own scheme
+now, over `<timestamp>.<body>` with a dot, and there is a test that pins the hex against
+a value computed by `openssl dgst -sha256 -hmac` — so if the code and the documentation
+ever disagree again, one of them fails instead of the operator.
+
+The smoke step that found it also learned something worth writing down: signing a
+heredoc body and sending it with `-d` produces a trailing newline the signature did not
+cover. The step writes the body once and sends it with `--data-binary @file`, and the
+documentation says why.
+
+#### 7.49.68 The listener that would not start without a model
+
+`aerie-hub api` reads `AERIE_BASE_URL`, `AERIE_MODEL`, and a key, and returns a
+configuration error when any is missing. That is right for a hub that serves chat
+completions. It is wrong for a hub that serves the user interface, the health check, and
+the webhooks — none of which call a model — and it meant a fleet with no provider key
+could not accept a single webhook.
+
+The listener takes `Option<Config>` now. With one, nothing changes. Without one, it
+starts, serves the interface and the hooks, and answers `/v1/chat/completions` and
+`/v1/embeddings` with "this hub has no model provider". The smoke starts the listener
+with no provider set and drives a signed webhook through it, so the coupling cannot come
+back unnoticed.
+

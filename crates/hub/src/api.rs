@@ -199,12 +199,15 @@ pub trait Api: Send + Sync {
 struct Hub {
     pool: SqlitePool,
     broker: crate::broker::Broker,
-    config: Config,
+    /// The provider, when one is configured. A hub that serves only the user
+    /// interface and the webhooks has none, and every model request says so
+    /// instead of the listener refusing to start.
+    config: Option<Config>,
     limiter: Limiter,
 }
 
 impl Hub {
-    fn new(pool: SqlitePool, config: Config, requests_per_minute: u32) -> Self {
+    fn new(pool: SqlitePool, config: Option<Config>, requests_per_minute: u32) -> Self {
         Self {
             pool,
             broker: crate::broker::Broker::new(),
@@ -229,12 +232,18 @@ impl Api for Hub {
     }
 
     async fn ask(&self, user_id: &str, prompt: &str) -> Result<(String, aerie_llm::TokenUsage)> {
+        let Some(configured) = self.config.as_ref() else {
+            return Err(AerieError::Config(
+                "this hub has no model provider; set AERIE_BASE_URL, AERIE_MODEL, and a key"
+                    .to_owned(),
+            ));
+        };
         // The provider context owns its configuration, and a secret key is not
         // `Clone`, so each turn builds one from the configured values.
         let config = Config {
-            base_url: self.config.base_url.clone(),
-            api_key: aerie_llm::SecretKey::new(self.config.api_key.expose()),
-            model: self.config.model.clone(),
+            base_url: configured.base_url.clone(),
+            api_key: aerie_llm::SecretKey::new(configured.api_key.expose()),
+            model: configured.model.clone(),
         };
         let provider = crate::provider::Context {
             broker: &self.broker,
@@ -251,14 +260,21 @@ impl Api for Hub {
     }
 
     fn model(&self) -> &str {
-        &self.config.model
+        self.config
+            .as_ref()
+            .map_or("no-provider", |config| config.model.as_str())
     }
 
     async fn embed(&self, input: &[String]) -> Result<Vec<Vec<f32>>> {
+        let Some(configured) = self.config.as_ref() else {
+            return Err(AerieError::Config(
+                "this hub has no model provider, so it cannot embed; set AERIE_BASE_URL".to_owned(),
+            ));
+        };
         let config = Config {
-            base_url: self.config.base_url.clone(),
-            api_key: aerie_llm::SecretKey::new(self.config.api_key.expose()),
-            model: self.config.model.clone(),
+            base_url: configured.base_url.clone(),
+            api_key: aerie_llm::SecretKey::new(configured.api_key.expose()),
+            model: configured.model.clone(),
         };
         let provider = crate::provider::Context {
             broker: &self.broker,
@@ -299,7 +315,7 @@ struct Response {
 pub async fn serve(
     store: &Store,
     address: &str,
-    config: Config,
+    config: Option<Config>,
     tls: Option<crate::tls::Config>,
     options: Options,
 ) -> Result<()> {

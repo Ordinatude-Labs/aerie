@@ -48,9 +48,10 @@ done
 dir=$(mktemp -d)
 hub_pid=""
 agent_pid=""
+api_pid=""
 cleanup() {
   # A pid from a shell job is the child, and the child is what must stop.
-  for pid in $agent_pid $hub_pid; do
+  for pid in $api_pid $agent_pid $hub_pid; do
     if [ -n "$pid" ]; then
       kill "$pid" 2>/dev/null || true
       wait "$pid" 2>/dev/null || true
@@ -1135,6 +1136,132 @@ fi
 
 # Revocation is the only way to take a machine out for good, so it has to bite at
 # the hub and at the agent, and it has to survive the session that is still open.
+# A webhook is the one surface a stranger can reach, so it is driven end to end:
+# a signed request that starts work, a replay, a filtered body, and a bad signature.
+step "start the API listener for the webhook steps"
+api_port=$(python3 - <<'PY'
+import socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+s.close()
+PY
+)
+# No provider is configured, and the listener must still start: it serves the
+# interface, the health check, and the hooks.
+"$hub" --data-dir "$dir" api --bind "127.0.0.1:$api_port" >"$dir/api.log" 2>&1 &
+api_pid=$!
+api_ready=no
+for _ in $(seq 1 100); do
+  if [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$api_port/healthz" || true)" = 200 ]; then
+    api_ready=yes
+    break
+  fi
+  sleep 0.1
+done
+if [ "$api_ready" != yes ]; then
+  echo "$prog: the API listener did not start without a provider" >&2
+  sed -n '1,20p' "$dir/api.log" >&2
+  exit 1
+fi
+step "the API listener started with no model provider configured"
+
+step "send a signed webhook and see the work start"
+hook_secret=$("$hub" --data-dir "$dir" trigger add hook-smoke --machine "$machine" \
+  --cwd "$dir" --filter ref=main -- date +%s 2>"$dir/trigger.err" | tail -1)
+if [ -z "$hook_secret" ]; then
+  echo "$prog: the trigger was not created" >&2
+  sed -n '1,10p' "$dir/trigger.err" >&2
+  exit 1
+fi
+# The signature covers the exact bytes, so the body is written once and signed from
+# the file. A trailing newline from a heredoc is a different body.
+printf '%s' '{"ref":"main"}' >"$dir/hook-body.json"
+hook_ts=$(date +%s)
+hook_sig=$("$hub" --data-dir "$dir" trigger sign hook-smoke "$hook_ts" \
+  "$dir/hook-body.json" | tr -d '\r')
+hook_status=$(curl -s -o "$dir/hook.out" -w '%{http_code}' -X POST \
+  "http://127.0.0.1:$api_port/hooks/hook-smoke" \
+  -H "X-Aerie-Timestamp: $hook_ts" -H "X-Aerie-Signature: $hook_sig" \
+  -H "X-Aerie-Event: smoke-1" --data-binary "@$dir/hook-body.json" || true)
+if [ "$hook_status" != 202 ]; then
+  echo "$prog: the signed webhook answered $hook_status: $(cat "$dir/hook.out")" >&2
+  exit 1
+fi
+step "the signed webhook was accepted"
+replay_status=$(curl -s -o "$dir/hook-replay.out" -w '%{http_code}' -X POST \
+  "http://127.0.0.1:$api_port/hooks/hook-smoke" \
+  -H "X-Aerie-Timestamp: $hook_ts" -H "X-Aerie-Signature: $hook_sig" \
+  -H "X-Aerie-Event: smoke-1" --data-binary "@$dir/hook-body.json" || true)
+case "$(cat "$dir/hook-replay.out")" in
+  *"already accepted"*)
+    if [ "$replay_status" = 202 ]; then
+      echo "$prog: a replay was accepted" >&2
+      exit 1
+    fi
+    step "the same event again was refused as a replay"
+    ;;
+  *)
+    echo "$prog: the replay answered $replay_status: $(cat "$dir/hook-replay.out")" >&2
+    exit 1
+    ;;
+esac
+# A body the filter rejects starts nothing and is not an error.
+printf '%s' '{"ref":"dev"}' >"$dir/hook-dev.json"
+filtered_sig=$("$hub" --data-dir "$dir" trigger sign hook-smoke "$hook_ts" \
+  "$dir/hook-dev.json" | tr -d '\r')
+filtered_status=$(curl -s -o "$dir/hook-filtered.out" -w '%{http_code}' -X POST \
+  "http://127.0.0.1:$api_port/hooks/hook-smoke" \
+  -H "X-Aerie-Timestamp: $hook_ts" -H "X-Aerie-Signature: $filtered_sig" \
+  -H "X-Aerie-Event: smoke-2" --data-binary "@$dir/hook-dev.json" || true)
+case "$(cat "$dir/hook-filtered.out")" in
+  *filtered*)
+    if [ "$filtered_status" != 202 ]; then
+      echo "$prog: a filtered event was not answered 202" >&2
+      exit 1
+    fi
+    step "a body the filter rejected started nothing"
+    ;;
+  *)
+    echo "$prog: the filtered event answered $filtered_status: $(cat "$dir/hook-filtered.out")" >&2
+    exit 1
+    ;;
+esac
+# curl exits 0 for a 4xx, so the answer is read rather than trusted.
+bad_status=$(curl -s -o "$dir/hook-bad.out" -w '%{http_code}' -X POST \
+  "http://127.0.0.1:$api_port/hooks/hook-smoke" \
+  -H "X-Aerie-Timestamp: $hook_ts" -H "X-Aerie-Signature: sha256=$(printf '%064d' 0)" \
+  --data-binary "@$dir/hook-body.json" || true)
+case "$(cat "$dir/hook-bad.out")" in
+  *"signature does not match"*)
+    if [ "$bad_status" = 202 ] || [ "$bad_status" = 200 ]; then
+      echo "$prog: a bad signature was answered $bad_status" >&2
+      exit 1
+    fi
+    step "a bad signature was refused"
+    ;;
+  *)
+    echo "$prog: the bad signature answered $bad_status: $(cat "$dir/hook-bad.out")" >&2
+    exit 1
+    ;;
+esac
+# The work the accepted hook started is a real job on the machine.
+hook_jobs=$(python3 - "$dir" <<'PY'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1] + "/aerie.db")
+print(c.execute("SELECT COUNT(*) FROM jobs").fetchone()[0])
+PY
+)
+if [ "$hook_jobs" -lt 1 ]; then
+  echo "$prog: the accepted webhook queued no job" >&2
+  exit 1
+fi
+"$hub" --data-dir "$dir" trigger remove hook-smoke >/dev/null 2>&1 || true
+kill "$api_pid" 2>/dev/null || true
+wait "$api_pid" 2>/dev/null || true
+api_pid=""
+step "the accepted webhook queued a job on the machine"
+
 step "revoke the machine and prove it takes no work and cannot come back"
 # A job is running when the revocation lands. Revoking a machine stops it: a
 # machine that is no longer trusted does not finish the work it started.

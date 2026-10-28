@@ -540,6 +540,15 @@ pub enum TriggerAction {
         /// The trigger name.
         name: String,
     },
+    /// Print the signature for a body, so an integration can be checked by hand.
+    Sign {
+        /// The trigger name.
+        name: String,
+        /// The Unix timestamp that goes in the header.
+        timestamp: i64,
+        /// The file that holds the body. `-` reads standard input.
+        body: String,
+    },
     /// Retire the current secret and print the new one. The URL does not move.
     Rotate {
         /// The trigger name.
@@ -1973,7 +1982,7 @@ impl Cli {
                 crate::api::serve(
                     &store,
                     &bind,
-                    provider_config()?,
+                    provider_config_or_none()?,
                     tls,
                     crate::api::Options {
                         ui_dir,
@@ -2454,6 +2463,30 @@ fn print_step(step: &crate::planner::Step) {
             step.proposal.reason
         );
     }
+}
+
+/// Reads the provider settings for the listener, or returns none.
+///
+/// A hub also serves the user interface, the health check, and the webhooks, and
+/// none of those need a model. A listener therefore starts without one, and a model
+/// request answers that no provider is configured.
+fn provider_config_or_none() -> Result<Option<aerie_llm::Config>> {
+    let configured = !std::env::var("AERIE_BASE_URL")
+        .unwrap_or_default()
+        .trim()
+        .is_empty()
+        || !std::env::var("AERIE_MODEL")
+            .unwrap_or_default()
+            .trim()
+            .is_empty()
+        || !std::env::var("AERIE_API_KEY")
+            .unwrap_or_default()
+            .trim()
+            .is_empty();
+    if !configured {
+        return Ok(None);
+    }
+    provider_config().map(Some)
 }
 
 /// Reads the provider settings for one chat turn.
@@ -4877,6 +4910,32 @@ async fn run_trigger(
             println!(
                 "{}",
                 aerie_store::triggers::secret(&master, &trigger.id, trigger.secret_version)
+            );
+            Ok(())
+        }
+        TriggerAction::Sign {
+            name,
+            timestamp,
+            body,
+        } => {
+            let trigger = aerie_store::triggers::get_by_name(pool, &name).await?;
+            let master = open_master_key(data_dir)?;
+            let secret =
+                aerie_store::triggers::secret(&master, &trigger.id, trigger.secret_version);
+            let bytes = if body == "-" {
+                use std::io::Read as _;
+                let mut buffer = Vec::new();
+                std::io::stdin()
+                    .read_to_end(&mut buffer)
+                    .map_err(|e| AerieError::Storage(format!("read the body: {e}")))?;
+                buffer
+            } else {
+                std::fs::read(&body)
+                    .map_err(|e| AerieError::Storage(format!("read {body}: {e}")))?
+            };
+            println!(
+                "sha256={}",
+                crate::hooks::sign(&secret, &timestamp.to_string(), &bytes)
             );
             Ok(())
         }

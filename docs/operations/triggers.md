@@ -17,15 +17,28 @@ every request. A copy of the database without the master key cannot sign a reque
 ## Sending one
 
 ```
-body='{"ref":"main"}'
 timestamp=$(date +%s)
-signature=sha256=$(printf '%s.%s' "$timestamp" "$body" | openssl dgst -sha256 -hmac "$secret" -r | cut -d' ' -f1)
+signature=$(aerie-hub trigger sign deploy "$timestamp" body.json)
 curl -sS -X POST "https://hub.example.com/hooks/deploy" \
   -H "X-Aerie-Timestamp: $timestamp" \
   -H "X-Aerie-Signature: $signature" \
   -H "X-Aerie-Event: $ref" \
-  -d "$body"
+  --data-binary @body.json
 ```
+
+`trigger sign` prints `sha256=<hex>`, the value the header expects. Without the hub
+at hand the same value comes from the shell:
+
+```
+printf '%s.%s' "$timestamp" "$(cat body.json)" \
+  | openssl dgst -sha256 -hmac "$secret" -r | cut -d' ' -f1
+```
+
+The signature covers the **exact bytes**: `HMAC-SHA256(secret, "<timestamp>.<body>")`,
+where the secret is the hex string and the separator is a literal dot. Send the same
+bytes you signed — `--data-binary @file`, not `-d "$body"` with a trailing newline from
+a heredoc. A one-byte difference is a refused request, and the answer says only that
+the signature does not match.
 
 - `X-Aerie-Timestamp` is Unix seconds. A request more than **300 seconds** from the
   hub's clock is refused.
@@ -115,6 +128,7 @@ before anything is read from the database except the trigger itself.
 | `trigger rotate <name>` | Retire the current secret and print the new one. The URL does not move. |
 | `trigger limit <name> <n>` | Allow `n` accepted events a rolling minute. `0` turns the limit off. |
 | `trigger enable <name> [--off]` | Switch it on or off. A disabled trigger answers `404`, so a scanner learns nothing. |
+| `trigger sign <name> <timestamp> <file>` | Print the signature for a body, so an integration can be checked by hand. `-` reads standard input. |
 | `trigger remove <name>` | Delete it and its replay history. |
 
 ## Rotation
@@ -141,6 +155,13 @@ The count is durable, in the replay table, so it holds across a restart and acro
 processes rather than living in one process's memory. It is checked **after** the
 signature: a stranger who cannot sign cannot spend the trigger's budget or lock the
 real caller out.
+
+## The listener
+
+Hooks are served by `aerie-hub api`. That command no longer needs a model provider: a
+hub that serves only the interface, the health check, and the hooks starts without
+`AERIE_BASE_URL`, and a request to `/v1/chat/completions` answers that no provider is
+configured.
 
 ## What is not built
 
