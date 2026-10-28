@@ -48,6 +48,8 @@ pub struct Trigger {
     pub require_keys: Vec<String>,
     /// The `path=value` a body must match, when one is set.
     pub filter: Option<String>,
+    /// The machine event that fires this trigger, when it is a hub-driven one.
+    pub on_event: Option<String>,
 }
 
 /// The values needed to add a trigger.
@@ -66,6 +68,8 @@ pub struct NewTrigger<'a> {
     pub require_keys: &'a [String],
     /// The `path=value` a body must match.
     pub filter: Option<&'a str>,
+    /// The machine event that fires this trigger.
+    pub on_event: Option<&'a str>,
 }
 
 /// Derives the secret that signs a request for one trigger.
@@ -109,8 +113,8 @@ pub async fn create(pool: &SqlitePool, new: &NewTrigger<'_>) -> Result<Trigger> 
         .map_err(|e| AerieError::Storage(format!("trigger argv: {e}")))?;
     sqlx::query(
         "INSERT INTO triggers (id, name, machine_id, argv_json, cwd, container, \
-         container_image, created_at, require_keys, filter) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         container_image, created_at, require_keys, filter, on_event) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(new.name)
@@ -126,6 +130,7 @@ pub async fn create(pool: &SqlitePool, new: &NewTrigger<'_>) -> Result<Trigger> 
         Some(new.require_keys.join(","))
     })
     .bind(new.filter)
+    .bind(new.on_event)
     .execute(pool)
     .await
     .map_err(|e| match e {
@@ -180,6 +185,7 @@ fn row_to_trigger(row: &sqlx::sqlite::SqliteRow) -> Result<Trigger> {
             })
             .unwrap_or_default(),
         filter: row.try_get("filter")?,
+        on_event: row.try_get("on_event")?,
         secret_version: row.try_get("secret_version")?,
         per_minute: row.try_get("per_minute")?,
     })
@@ -247,6 +253,20 @@ pub async fn recent_events(
     .fetch_one(pool)
     .await?;
     Ok(count)
+}
+
+/// Returns the enabled triggers that fire on one machine event.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn for_event(pool: &SqlitePool, event: &str) -> Result<Vec<Trigger>> {
+    let rows =
+        sqlx::query("SELECT * FROM triggers WHERE on_event = ? AND enabled = 1 ORDER BY name")
+            .bind(event)
+            .fetch_all(pool)
+            .await?;
+    rows.iter().map(row_to_trigger).collect()
 }
 
 /// Returns every trigger, in name order.

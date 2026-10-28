@@ -525,6 +525,10 @@ pub enum TriggerAction {
         /// Act only when the body matches `path=value`, as in `ref=main`.
         #[arg(long)]
         filter: Option<String>,
+        /// Fire on a machine event instead of on a request: `machine.online` or
+        /// `machine.offline`. Such a trigger has no URL and no secret.
+        #[arg(long)]
+        on: Option<String>,
         /// The command and its arguments.
         #[arg(last = true, required = true)]
         argv: Vec<String>,
@@ -4701,6 +4705,7 @@ async fn serve(
         approval_public_key: approval_public_key(store.pool()).await?,
         heartbeat_interval_secs,
         spill_root: data_dir.join("job-output"),
+        data_dir: data_dir.to_path_buf(),
         allowed_subnets,
     });
     tracing::info!(address = %local, allow_remote, tls = tls.is_some(), "agent listener started");
@@ -4832,6 +4837,7 @@ async fn run_trigger(
             container,
             require_key,
             filter,
+            on,
             argv,
         } => {
             let require_keys = require_key;
@@ -4851,6 +4857,7 @@ async fn run_trigger(
                     container: container.as_deref(),
                     require_keys: &require_keys,
                     filter: filter.as_deref(),
+                    on_event: on.as_deref(),
                 },
             )
             .await?;
@@ -4866,9 +4873,16 @@ async fn run_trigger(
             )
             .await?;
             // The secret prints once and is never stored, so this is the only
-            // chance to keep it.
+            // chance to keep it. An event trigger has no URL, so it has no secret.
             println!("{}", trigger.name);
-            println!("{secret}");
+            if trigger.on_event.is_some() {
+                println!(
+                    "no secret: this trigger fires on {}",
+                    trigger.on_event.as_deref().unwrap_or("")
+                );
+            } else {
+                println!("{secret}");
+            }
             Ok(())
         }
         TriggerAction::List { json } => {
@@ -4890,6 +4904,7 @@ async fn run_trigger(
                             "per_minute": trigger.per_minute,
                             "require_keys": trigger.require_keys,
                             "filter": trigger.filter,
+                            "on_event": trigger.on_event,
                         })
                     );
                 } else {

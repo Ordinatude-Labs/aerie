@@ -52,6 +52,31 @@ the signature does not match.
 The body is a signal. It is never passed to the command, never reaches a shell, and
 never becomes an argument — the command is the one stored on the trigger.
 
+## Machine events
+
+A trigger can watch the fleet instead of a request:
+
+```
+aerie-hub trigger add on-arrival --on machine.online --machine <id> --cwd /srv -- \
+  /usr/local/bin/notify
+aerie-hub trigger add on-departure --on machine.offline --cwd /srv -- /usr/local/bin/rebalance
+```
+
+`--on machine.online` fires when an agent session opens; `--on machine.offline` fires
+when it closes. Such a trigger has **no URL and no secret** — `trigger add` says so
+instead of printing one — and nothing can call it from outside.
+
+The command runs on the trigger's `--machine`, or on the first active machine when none
+is named, because the machine the event is *about* is arriving or gone. That is the
+coordination case: when the laptop leaves, run the rebalance on the server.
+
+Coalescing is per machine and event: the event identifier is `<machine>:<event>`, and a
+second one inside 60 seconds is ignored. A machine that flaps therefore does not become
+a storm, and another machine's arrival is still its own event. Audit rows:
+`trigger.event` for the event, then `trigger.fired` or `trigger.refused` for what
+happened. A trigger cannot approve anything, so a machine event that needs an R2 action
+is refused unless an approval is already valid.
+
 ## API ping
 
 A caller that already holds an API key and cannot compute an HMAC can start the same
@@ -128,6 +153,7 @@ before anything is read from the database except the trigger itself.
 | `trigger rotate <name>` | Retire the current secret and print the new one. The URL does not move. |
 | `trigger limit <name> <n>` | Allow `n` accepted events a rolling minute. `0` turns the limit off. |
 | `trigger enable <name> [--off]` | Switch it on or off. A disabled trigger answers `404`, so a scanner learns nothing. |
+| `trigger add ... --on machine.online` | Watch an event instead of a URL. |
 | `trigger sign <name> <timestamp> <file>` | Print the signature for a body, so an integration can be checked by hand. `-` reads standard input. |
 | `trigger remove <name>` | Delete it and its replay history. |
 
@@ -164,6 +190,10 @@ hub that serves only the interface, the health check, and the hooks starts witho
 configured.
 
 ## What is not built
+
+- Connector triggers: a poller with a cursor per connector (a new ticket, a new commit).
+- Event sources beyond online and offline: job failure, a file change in a root, a
+  metric threshold.
 
 - A rate limit that is not a rolling minute: there is no per-hour or burst-shaped
   limit, and no separate budget for refused requests.

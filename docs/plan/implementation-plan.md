@@ -2727,8 +2727,18 @@ no signature — it is weaker than a webhook and documented as such. It shares t
 throttle, the body checks, the gate, and the audit rows, writes `trigger.pinged` with
 the key identifier, and obeys the key's own rate limit.
 
-Not built: a limit shaped by anything other than a rolling minute, the machine-event
-and connector sources, and a body schema beyond required keys and one filter.
+**Machine events are built.** `triggers.on_event` (migration 0041) holds
+`machine.online` or `machine.offline`; the session fires it when it opens and when it
+closes (`crates/hub/src/transport.rs::start_event`), in a task of its own so a slow
+trigger cannot hold a session. Such a trigger has no URL and no secret, runs on its
+named machine or the first active one — because the machine the event is about has
+arrived or gone — and coalesces per machine and event inside 60 seconds, so a flapping
+machine is not a storm. Rows: `trigger.event`, then `trigger.fired` or `trigger.refused`.
+The gate applies as everywhere: an event that needs an approval is refused.
+
+Not built: connector triggers, event sources beyond online and offline, a limit shaped
+by anything other than a rolling minute, and a body schema beyond required keys and one
+filter.
 The table is narrower than the schema below: it holds no project, target kind,
 timezone, window, jitter, `max_runs`, `missed_run`, `overlap`, priority, budget, or
 latency class. Those columns arrive with the features that read them.
@@ -4237,6 +4247,7 @@ that only lives in a commit message is lost on the next clone.
 | 91 | The audit chain failed with `database is locked` when two processes wrote at once. | `append_audit` read the chain head and then inserted, inside one deferred transaction. In WAL mode a transaction that reads first and upgrades to a write is refused the moment another writer commits in between, and the busy timeout does not retry that case — it is a snapshot conflict, not a lock wait. One writer hid it; the scheduler added a second writer inside the serving process, and the command line is a third. Found by a smoke run that failed at "the machine could not be revoked" with a storage error, and then by two more runs where a job was queued and never dispatched: those were the same failure on the dispatch write, and the caller waited for its timeout. `append_audit` takes the write lock with `BEGIN IMMEDIATE` first, so a second writer waits instead of failing. A store test spawns sixteen appends from two pools on one file and verifies one unbroken chain; it fails three runs out of three on the previous code. | 7.49.66 |
 | 92 | Every documented webhook signature was refused. | The verifier reused the approval grant's HMAC helper, whose parts are joined with a NUL byte. The documentation said `HMAC(secret, "<timestamp>.<body>")`, and a shell cannot produce the NUL form, so the recipe in the docs could never authenticate. Every unit test passed because the test helper signed through the same helper, so both sides were wrong the same way. Found by driving a real `curl` request at a real listener for the first time. `hooks::sign` is its own scheme over `<timestamp>.<body>` with a dot, the tests sign through it, and a known-answer test pins the value against `openssl dgst -sha256 -hmac` so the docs and the code cannot drift again. | 7.49.67 |
 | 93 | The API listener refused to start without a model provider, so a hub could not serve its webhooks. | `aerie-hub api` built the provider configuration eagerly and exited with "missing provider settings". Hooks and the user interface live on that listener and need no model, so a fleet without a provider key could not accept a single webhook. The listener now starts with no provider and `/v1/chat/completions` answers that none is configured; a hub with provider settings behaves exactly as before. Found the same way, by starting the listener in a smoke step with no provider set. | 7.49.68 |
+| 94 | A machine-event trigger could not queue work: the hub context carried no data directory. | An event trigger queues through the admin socket, which lives in the data directory, and `HubContext` had the spill root but not the data directory. The first build of the feature therefore compiled only because the value was guessed from a path; the real fix is a field, set where the listener already has the path — which also means a test context can say "no directory, fire nothing" instead of reaching for a real socket. Found while wiring the session to the trigger: the function needs a path it did not have, and deriving it from `spill_root` would have been wrong the moment the two were configured apart. | 7.49.69 |
 #### 7.49.3 Rules a later phase must not undo
 
 1. A job is an argument vector. A shell string goes to the classifier as a string and is R3 by default.
@@ -8185,4 +8196,21 @@ starts, serves the interface and the hooks, and answers `/v1/chat/completions` a
 `/v1/embeddings` with "this hub has no model provider". The smoke starts the listener
 with no provider set and drives a signed webhook through it, so the coupling cannot come
 back unnoticed.
+
+#### 7.49.69 The path the session did not have
+
+An event trigger queues its work through the admin socket, and the socket lives in the
+hub's data directory. `HubContext` carried the store, the registry, the approval key, the
+heartbeat, the spill root, and the subnet list — everything a session needs to run a
+job, and no path to the socket that queues one.
+
+The tempting fix is to derive it: `spill_root` is `data_dir/job-output`, so its parent is
+the answer. That is true today and would stop being true the first time an operator
+pointed the spill directory somewhere else on purpose — a large disk, a tmpfs — and the
+event triggers would quietly stop working while everything else kept running.
+
+`HubContext` has a `data_dir` field now, set by `serve` from the path it already had. A
+test context leaves it empty, and the field's own doc says what that means: no event
+fires. The smoke proves the real path by restarting the agent and watching a
+`machine.online` trigger start a job.
 

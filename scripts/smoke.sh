@@ -870,6 +870,14 @@ fi
 step "grant proc.pty and open a terminal on $machine"
 "$hub" --data-dir "$dir" machine capability grant "$machine" proc.pty \
   >>"$dir/hub.log" 2>&1
+# The agent is about to restart, which is a machine arriving: a trigger that watches
+# `machine.online` must start work on the machine without anyone asking.
+"$hub" --data-dir "$dir" trigger add on-arrival --on machine.online --machine "$machine" \
+  --cwd "$dir" -- date >"$dir/event-trigger.out" 2>"$dir/event-trigger.err" || {
+    echo "$prog: the event trigger was not created" >&2
+    sed -n '1,10p' "$dir/event-trigger.err" >&2
+    exit 1
+  }
 kill "$agent_pid" 2>/dev/null || true
 wait "$agent_pid" 2>/dev/null || true
 "$agent" --config "$config" connect >>"$dir/agent.log" 2>&1 &
@@ -888,6 +896,29 @@ date_bin=$(command -v date)
 touch_bin=$(command -v touch)
 # An R0 terminal needs the capability and no approval: the gate asks for a grant
 # only for a class that always needs one.
+step "the machine.online trigger fired when the agent came back"
+event_fired=""
+for _ in $(seq 1 100); do
+  event_fired=$("$hub" --data-dir "$dir" trigger list --json 2>/dev/null \
+    | python3 -c 'import json,sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    row = json.loads(line)
+    if row.get("name") == "on-arrival" and row.get("fired"):
+        print(row["fired"])
+        break' || true)
+  [ -n "$event_fired" ] && break
+  sleep 0.1
+done
+if [ -z "$event_fired" ]; then
+  echo "$prog: the machine.online trigger never fired" >&2
+  "$hub" --data-dir "$dir" trigger list >&2 || true
+  exit 1
+fi
+"$hub" --data-dir "$dir" trigger remove on-arrival >/dev/null 2>&1 || true
+
 step "an R0 terminal with no approval opens and prints"
 terminal_out=$(timeout 30 "$hub" --data-dir "$dir" pty --machine "$machine" \
   --cwd "$dir" -- "$date_bin" +%s </dev/null 2>"$dir/pty.err" || true)

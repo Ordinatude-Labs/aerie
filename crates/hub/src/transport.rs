@@ -480,6 +480,9 @@ pub struct HubContext {
     pub heartbeat_interval_secs: u32,
     /// The directory that holds spilled job output.
     pub spill_root: std::path::PathBuf,
+    /// The data directory, which holds the admin socket that a trigger queues work
+    /// through. An event trigger needs it; an empty value means no events fire.
+    pub data_dir: std::path::PathBuf,
     /// The subnets that may open a direct LAN connection. An empty list keeps
     /// the existing behaviour: loopback only for plaintext, any address for TLS.
     pub allowed_subnets: Vec<Subnet>,
@@ -815,6 +818,9 @@ where
         .await
         .map_err(|e| AerieError::Protocol(format!("send welcome: {e}")))?;
     tracing::info!(machine_id = %machine_id, epoch = handle.epoch, "agent session open");
+    // A machine arriving is an event a trigger can watch. The work it starts runs on
+    // another machine, and a failure to start it never fails this session.
+    start_event(&context, "machine.online", &machine_id);
 
     let quiet = Duration::from_secs(
         u64::from(context.heartbeat_interval_secs) * u64::from(MISSED_HEARTBEATS),
@@ -822,7 +828,22 @@ where
     let outcome = session_loop(socket, &context, &handle, quiet, &mut closed).await;
     context.registry.detach(&handle)?;
     tracing::info!(machine_id = %machine_id, epoch = handle.epoch, "agent session closed");
+    start_event(&context, "machine.offline", &machine_id);
     outcome
+}
+
+/// Starts the triggers that watch one machine event.
+///
+/// The work runs in its own task, because an event arrives on the session's own path
+/// and the session must not wait for a job to be queued — or for a job to fail. A
+/// trigger cannot approve anything, so this adds no authority to the session.
+fn start_event(context: &Arc<HubContext>, event: &'static str, machine_id: &aerie_core::MachineId) {
+    let context = Arc::clone(context);
+    let machine = machine_id.to_string();
+    let data_dir = context.data_dir.clone();
+    tokio::spawn(async move {
+        crate::hooks::fire_event(&data_dir, &context, event, &machine).await;
+    });
 }
 
 async fn session_loop<S>(
@@ -1630,6 +1651,7 @@ mod integration {
             approval_public_key: "00".repeat(32),
             heartbeat_interval_secs: 5,
             spill_root: std::env::temp_dir(),
+            data_dir: std::path::PathBuf::new(),
             allowed_subnets: Vec::new(),
         });
         (context, store, owner.user_id)

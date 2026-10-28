@@ -17,6 +17,7 @@
 //! The body is a signal, not a command: nothing in it reaches the command line.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use aerie_core::{AerieError, Result, now_unix};
 
@@ -247,6 +248,96 @@ async fn act(
     }
 }
 
+/// Fires the triggers that watch one machine event.
+///
+/// This is the hub's own source: the session knows when a machine arrives and when
+/// it leaves, and a trigger with `--on machine.online` or `machine.offline` runs its
+/// command on **another** machine, because the machine the event is about is arriving
+/// or gone. The command goes through the same gate as a request, so it cannot approve
+/// anything and cannot reach a held machine.
+///
+/// A flapping machine must not become a storm: the event identifier is
+/// `<machine>:<event>`, and the replay table refuses a second one inside
+/// [`EVENT_WINDOW_SECS`]. The coalescing is durable, so a restart does not clear it.
+///
+/// A failure here is logged and never fails the session: a trigger that cannot run
+/// must not take a machine's connection down with it.
+pub async fn fire_event(
+    data_dir: &Path,
+    context: &Arc<crate::transport::HubContext>,
+    event: &str,
+    machine: &str,
+) {
+    let pool = context.store.pool();
+    let by_event = match aerie_store::triggers::for_event(pool, event).await {
+        Ok(found) => found,
+        Err(error) => {
+            tracing::error!(%error, event, "reading the event triggers failed");
+            return;
+        }
+    };
+    if by_event.is_empty() {
+        return;
+    }
+    let now = now_unix();
+    for trigger in by_event {
+        // The event identifier carries the machine, so one machine's flapping is
+        // coalesced without silencing another machine's.
+        let event_id = format!("{machine}:{event}");
+        match aerie_store::triggers::accept_event(
+            pool,
+            &trigger.id,
+            &event_id,
+            now,
+            EVENT_WINDOW_SECS,
+        )
+        .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::debug!(
+                    trigger = %trigger.name,
+                    machine,
+                    event,
+                    "an event trigger fired recently and was not repeated"
+                );
+                continue;
+            }
+            Err(error) => {
+                tracing::error!(%error, trigger = %trigger.name, "recording an event failed");
+                continue;
+            }
+        }
+        let _ = aerie_store::append_audit(
+            pool,
+            None,
+            Some(machine),
+            "trigger.event",
+            &serde_json::json!({
+                "trigger": trigger.name,
+                "trigger_id": trigger.id,
+                "event": event,
+                "machine": machine,
+            }),
+        )
+        .await;
+        match act(data_dir, pool, &trigger, &event_id, now, Refusal::Gate).await {
+            Ok(Outcome::Accepted) => {
+                tracing::info!(trigger = %trigger.name, event, machine, "an event trigger started work")
+            }
+            Ok(outcome) => {
+                tracing::warn!(trigger = %trigger.name, event, ?outcome, "an event trigger did not start work")
+            }
+            Err(error) => {
+                tracing::error!(%error, trigger = %trigger.name, "an event trigger failed")
+            }
+        }
+    }
+}
+
+/// How long one machine event is remembered, so a flapping machine is coalesced.
+pub const EVENT_WINDOW_SECS: i64 = 60;
+
 /// Returns the identifier of the first active machine.
 async fn first_active(pool: &sqlx::SqlitePool) -> Result<Option<String>> {
     Ok(aerie_store::jobs::list_machines(pool)
@@ -471,6 +562,7 @@ mod tests {
                 container: None,
                 require_keys: &[],
                 filter: None,
+                on_event: None,
             },
         )
         .await
@@ -832,6 +924,95 @@ mod tests {
         fixture.store.close().await;
     }
 
+    async fn event_context(fixture: &Fixture) -> Arc<crate::transport::HubContext> {
+        Arc::new(crate::transport::HubContext {
+            store: fixture.store.clone(),
+            registry: crate::session::SessionRegistry::new(),
+            approval_public_key: "00".repeat(32),
+            heartbeat_interval_secs: 5,
+            spill_root: std::path::PathBuf::new(),
+            data_dir: fixture.dir.path().to_path_buf(),
+            allowed_subnets: Vec::new(),
+        })
+    }
+
+    #[tokio::test]
+    async fn an_event_trigger_fires_once_inside_its_window() {
+        // A machine that flaps reconnects repeatedly. The event is remembered by
+        // machine, so the second arrival inside the window starts nothing.
+        let fixture = fixture().await;
+        let argv = vec!["date".to_owned()];
+        let trigger = aerie_store::triggers::create(
+            &fixture.pool,
+            &NewTrigger {
+                name: "on-arrival",
+                machine_id: None,
+                argv: &argv,
+                cwd: "/tmp",
+                container: None,
+                require_keys: &[],
+                filter: None,
+                on_event: Some("machine.online"),
+            },
+        )
+        .await
+        .unwrap();
+        let context = event_context(&fixture).await;
+
+        fire_event(fixture.dir.path(), &context, "machine.online", "machine-1").await;
+        fire_event(fixture.dir.path(), &context, "machine.online", "machine-1").await;
+
+        let seen: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM trigger_events WHERE trigger_id = ?")
+                .bind(&trigger.id)
+                .fetch_one(&fixture.pool)
+                .await
+                .unwrap();
+        assert_eq!(seen, 1, "the second arrival inside the window is coalesced");
+        // Another machine's arrival is its own event.
+        fire_event(fixture.dir.path(), &context, "machine.online", "machine-2").await;
+        let seen: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM trigger_events WHERE trigger_id = ?")
+                .bind(&trigger.id)
+                .fetch_one(&fixture.pool)
+                .await
+                .unwrap();
+        assert_eq!(seen, 2);
+        fixture.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_disabled_event_trigger_does_not_fire() {
+        let fixture = fixture().await;
+        let argv = vec!["date".to_owned()];
+        aerie_store::triggers::create(
+            &fixture.pool,
+            &NewTrigger {
+                name: "on-arrival",
+                machine_id: None,
+                argv: &argv,
+                cwd: "/tmp",
+                container: None,
+                require_keys: &[],
+                filter: None,
+                on_event: Some("machine.online"),
+            },
+        )
+        .await
+        .unwrap();
+        aerie_store::triggers::set_enabled(&fixture.pool, "on-arrival", false)
+            .await
+            .unwrap();
+        let context = event_context(&fixture).await;
+        fire_event(fixture.dir.path(), &context, "machine.online", "m-1").await;
+        let seen: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM trigger_events")
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+        assert_eq!(seen, 0);
+        fixture.store.close().await;
+    }
+
     #[tokio::test]
     async fn a_body_without_a_required_key_is_refused() {
         let fixture = fixture().await;
@@ -847,6 +1028,7 @@ mod tests {
                 container: None,
                 require_keys: &keys,
                 filter: None,
+                on_event: None,
             },
         )
         .await
@@ -895,6 +1077,7 @@ mod tests {
                 container: None,
                 require_keys: &[],
                 filter: Some("ref=main"),
+                on_event: None,
             },
         )
         .await
