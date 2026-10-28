@@ -19,6 +19,7 @@ mod imap;
 mod planner;
 mod prompt;
 mod provider;
+mod scheduler;
 mod session;
 mod smtp;
 mod tasks;

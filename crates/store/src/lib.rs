@@ -44,6 +44,7 @@ pub mod plugins;
 pub mod pool;
 pub mod recovery;
 pub mod retrospective;
+pub mod schedules;
 pub mod secret_store;
 pub mod tasks;
 #[cfg(feature = "tpm")]

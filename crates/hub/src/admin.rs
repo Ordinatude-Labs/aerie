@@ -199,6 +199,8 @@ pub enum Response {
         exit_code: Option<i32>,
         /// Standard output, tail only.
         stdout_tail: String,
+        /// Why the task ended as it did, when a record says so.
+        reason: Option<String>,
     },
     /// The children of the task are dispatched.
     Released {
@@ -1166,6 +1168,18 @@ async fn collect_task(context: &Arc<HubContext>, task: &str) -> Response {
         Ok(stored) => stored,
         Err(error) => return from_error(&error),
     };
+    // A task that failed has to say why. Without this an operator reads
+    // "failed" for a refusal, a crash, and a timeout alike, and the reason sits
+    // in a row nobody prints.
+    let reason = result
+        .as_deref()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+        .and_then(|value| {
+            value
+                .get("reason")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        });
     let (exit_code, stdout_tail) = result
         .as_deref()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
@@ -1197,6 +1211,7 @@ async fn collect_task(context: &Arc<HubContext>, task: &str) -> Response {
         state,
         exit_code,
         stdout_tail,
+        reason,
     }
 }
 
@@ -1735,6 +1750,7 @@ mod tests {
             state: "done".to_owned(),
             exit_code: Some(0),
             stdout_tail: "ok\n".to_owned(),
+            reason: Some("the machine was revoked".to_owned()),
         };
         let text = serde_json::to_string(&response).unwrap();
         assert_eq!(serde_json::from_str::<Response>(&text).unwrap(), response);
@@ -1742,6 +1758,7 @@ mod tests {
             state: "running".to_owned(),
             exit_code: None,
             stdout_tail: String::new(),
+            reason: None,
         };
         let text = serde_json::to_string(&response).unwrap();
         assert_eq!(serde_json::from_str::<Response>(&text).unwrap(), response);
@@ -2260,6 +2277,7 @@ mod tests {
                     state: "done".to_owned(),
                     exit_code: Some(0),
                     stdout_tail: String::new(),
+                    reason: None,
                 }
             );
         }

@@ -104,6 +104,7 @@ This folder is the design source of record. A code change that alters behaviour 
 | [backup-and-restore.md](operations/backup-and-restore.md) | An encrypted, signed copy of the database, the restore path, and the drill the doctor reads. |
 | [upgrade-and-rollback.md](operations/upgrade-and-rollback.md) | Upgrade and rollback. |
 | [audit-export.md](operations/audit-export.md) | An immutable audit export with a signed manifest: how to write one, how to check one, and what it does not do. |
+| [schedules.md](operations/schedules.md) | Interval schedules: what fires, what the approval gate still stops, and what is not built. |
 | [connecting-a-client.md](operations/connecting-a-client.md) | The base URL, the key, the model, and the three places where the OpenAI-compatible surface is narrower than OpenAI's. |
 | [windows-installer.md](operations/windows-installer.md) | The Windows installer: what it does, how to build it in a container, and how to sign it. |
 | [linux-packages.md](operations/linux-packages.md) | The Debian package, the RPM, and the shell installer. |

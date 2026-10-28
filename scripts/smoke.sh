@@ -298,6 +298,114 @@ case "$collected" in
     ;;
 esac
 
+# A schedule has to reach a machine with nobody asking: no client, no command
+# line call, only the serving process and its own tick.
+step "add a schedule and watch it fire on its own"
+date_bin=$(command -v date)
+"$hub" --data-dir "$dir" schedule add every-second --every 1 --machine "$machine" \
+  --cwd "$dir" -- "$date_bin" +%s >"$dir/schedule.out" 2>"$dir/schedule.err" || {
+    echo "$prog: adding a schedule failed" >&2
+    sed -n '1,20p' "$dir/schedule.err" >&2
+    exit 1
+  }
+scheduled_task=""
+for _ in $(seq 1 100); do
+  scheduled_task=$("$hub" --data-dir "$dir" schedule list --json 2>/dev/null \
+    | python3 -c 'import json,sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    row = json.loads(line)
+    if row.get("name") == "every-second" and row.get("last_task"):
+        print(row["last_task"])
+        break' || true)
+  if [ -n "$scheduled_task" ]; then
+    break
+  fi
+  sleep 0.1
+done
+if [ -z "$scheduled_task" ]; then
+  echo "$prog: the schedule never fired" >&2
+  "$hub" --data-dir "$dir" schedule list >&2 || true
+  sed -n '1,40p' "$dir/hub.log" >&2 || true
+  exit 1
+fi
+step "the schedule fired a task on its own"
+scheduled_state=""
+for _ in $(seq 1 100); do
+  scheduled_state=$("$hub" --data-dir "$dir" task collect "$scheduled_task" \
+    2>"$dir/schedule-collect.err" || true)
+  case "$scheduled_state" in
+    *done*|*failed*|*cancelled*) break ;;
+    *) sleep 0.1 ;;
+  esac
+done
+case "$scheduled_state" in
+  *done*) step "the scheduled task ran and ended done" ;;
+  *)
+    echo "$prog: the scheduled task did not end as done: $scheduled_state" >&2
+    sed -n '1,20p' "$dir/schedule-collect.err" >&2
+    exit 1
+    ;;
+esac
+# A schedule must not approve anything. An R2 command with no approval is
+# refused at dispatch, and the run is recorded instead of being skipped in
+# silence.
+"$hub" --data-dir "$dir" schedule add every-write --every 1 --machine "$machine" \
+  --cwd "$dir" -- "$(command -v touch)" "$dir/schedule-probe.txt" \
+  >"$dir/schedule2.out" 2>"$dir/schedule2.err" || {
+    echo "$prog: adding the second schedule failed" >&2
+    sed -n '1,20p' "$dir/schedule2.err" >&2
+    exit 1
+  }
+refused_task=""
+for _ in $(seq 1 100); do
+  refused_task=$("$hub" --data-dir "$dir" schedule list --json 2>/dev/null \
+    | python3 -c 'import json,sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    row = json.loads(line)
+    if row.get("name") == "every-write" and row.get("last_task"):
+        print(row["last_task"])
+        break' || true)
+  if [ -n "$refused_task" ]; then
+    break
+  fi
+  sleep 0.1
+done
+if [ -z "$refused_task" ]; then
+  echo "$prog: the refusal schedule never fired" >&2
+  exit 1
+fi
+refused_state=$("$hub" --data-dir "$dir" task collect "$refused_task" \
+  2>"$dir/schedule-refused.err" || true)
+case "$refused_state" in
+  *failed*)
+    case "$refused_state" in
+      *approval*) step "the scheduled write was refused for the approval it needs" ;;
+      *)
+        echo "$prog: the scheduled write failed for another reason: $refused_state" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+  *)
+    echo "$prog: the scheduled write was not refused: $refused_state" >&2
+    exit 1
+    ;;
+esac
+if [ -e "$dir/schedule-probe.txt" ]; then
+  echo "$prog: a schedule ran an action that needed an approval" >&2
+  exit 1
+fi
+"$hub" --data-dir "$dir" schedule pause every-second >/dev/null 2>&1 || true
+"$hub" --data-dir "$dir" schedule remove every-second every-write >/dev/null 2>&1 || true
+"$hub" --data-dir "$dir" schedule remove every-second >/dev/null 2>&1 || true
+"$hub" --data-dir "$dir" schedule remove every-write >/dev/null 2>&1 || true
+
 # A job cancelled before it starts must not run when the machine comes back. The
 # queue is where "cancelled" used to turn into "ran anyway, later".
 step "cancel a job before it starts, and prove the machine never runs it"

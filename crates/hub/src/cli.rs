@@ -301,6 +301,12 @@ pub enum Command {
         #[command(subcommand)]
         action: CalendarAction,
     },
+    /// Interval schedule commands.
+    Schedule {
+        /// The schedule action.
+        #[command(subcommand)]
+        action: ScheduleAction,
+    },
     /// Machine commands.
     Machine {
         /// The machine action.
@@ -435,6 +441,54 @@ pub enum FleetAction {
         /// Report only this machine.
         #[arg(long)]
         machine: Option<String>,
+    },
+}
+
+/// Schedule actions.
+#[derive(Debug, Subcommand)]
+pub enum ScheduleAction {
+    /// Add a schedule that fires a command on a fixed interval.
+    Add {
+        /// The name, which is unique and is used by the other commands.
+        name: String,
+        /// Seconds between runs.
+        #[arg(long)]
+        every: i64,
+        /// The machine identifier. Without it, the first active machine is used.
+        #[arg(long)]
+        machine: Option<String>,
+        /// The working directory on the machine.
+        #[arg(long, default_value = ".")]
+        cwd: String,
+        /// The command and its arguments.
+        #[arg(last = true, required = true)]
+        argv: Vec<String>,
+    },
+    /// List the schedules.
+    List {
+        /// Print one JSON object per schedule, for a script.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Pause a schedule, so its window does not fire.
+    Pause {
+        /// The schedule name.
+        name: String,
+    },
+    /// Resume a paused schedule, due one interval from now.
+    Resume {
+        /// The schedule name.
+        name: String,
+    },
+    /// Make a schedule due now, at its next scheduler tick.
+    Run {
+        /// The schedule name.
+        name: String,
+    },
+    /// Remove a schedule.
+    Remove {
+        /// The schedule name.
+        name: String,
     },
 }
 
@@ -1692,6 +1746,7 @@ impl Cli {
             Command::Evidence { action } => run_evidence(store.pool(), action).await,
             Command::Unclassified { action } => run_unclassified(store.pool(), action).await,
             Command::Retrospective { action } => run_retrospective(store.pool(), action).await,
+            Command::Schedule { action } => run_schedule(store.pool(), action).await,
             Command::Machine { action } => run_machine(&data_dir, store.pool(), action).await,
             Command::Model { action } => run_model(store.pool(), action).await,
             Command::Plugin { action } => run_plugin(store.pool(), action).await,
@@ -2608,10 +2663,14 @@ async fn run_task(data_dir: &Path, pool: &sqlx::SqlitePool, action: TaskAction) 
                     state,
                     exit_code,
                     stdout_tail,
+                    reason,
                 } => {
                     println!("{state}");
                     if let Some(code) = exit_code {
                         println!("exit={code}");
+                    }
+                    if let Some(reason) = reason {
+                        println!("reason: {reason}");
                     }
                     print!("{stdout_tail}");
                     Ok(())
@@ -4413,6 +4472,12 @@ async fn doctor(data_dir: &std::path::Path, store: &Store, as_json: bool) -> Res
     Ok(())
 }
 
+/// How often the scheduler looks for a due schedule.
+///
+/// One second keeps a `--every 1` schedule close to its window and costs one
+/// indexed query, which returns nothing when nothing is due.
+const SCHEDULER_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Serves agent connections until the process stops.
 #[allow(clippy::too_many_arguments)]
 async fn serve(
@@ -4480,7 +4545,16 @@ async fn serve(
             }
         })
     };
+    // The scheduler runs beside the listener, so a schedule fires whether or not
+    // a person or a client is asking for anything.
+    let scheduler = {
+        let context = std::sync::Arc::clone(&context);
+        tokio::spawn(async move {
+            crate::scheduler::run(context, SCHEDULER_PERIOD).await;
+        })
+    };
     let result = crate::transport::serve(listener, context, tls).await;
+    scheduler.abort();
     admin.abort();
     let _ = crate::admin::remove_socket(data_dir);
     result
@@ -4572,6 +4646,148 @@ async fn run_model(pool: &sqlx::SqlitePool, action: ModelAction) -> Result<()> {
 }
 
 /// Runs a machine command and writes an audit row for each change.
+/// Adds, lists, pauses, resumes, and removes interval schedules.
+///
+/// The scheduler itself runs in the serving process; these commands only edit the
+/// rows it reads, and each change writes an audit row.
+async fn run_schedule(pool: &sqlx::SqlitePool, action: ScheduleAction) -> Result<()> {
+    let owner = current_owner(pool).await?;
+    let actor = owner.user_id.to_string();
+    match action {
+        ScheduleAction::Add {
+            name,
+            every,
+            machine,
+            cwd,
+            argv,
+        } => {
+            if !std::path::Path::new(&cwd).is_absolute() {
+                return Err(AerieError::Invalid(format!(
+                    "the working directory {cwd} is not absolute; a relative path would resolve \
+                     against the directory the agent happens to run in"
+                )));
+            }
+            let schedule = aerie_store::schedules::create(
+                pool,
+                &aerie_store::schedules::NewSchedule {
+                    name: &name,
+                    machine_id: machine.as_deref(),
+                    argv: &argv,
+                    cwd: &cwd,
+                    interval_secs: every,
+                },
+            )
+            .await?;
+            append_audit(
+                pool,
+                Some(&actor),
+                schedule.machine_id.as_deref(),
+                "schedule.created",
+                &serde_json::json!({
+                    "schedule": schedule.name,
+                    "schedule_id": schedule.id,
+                    "interval_secs": schedule.interval_secs,
+                    "next_run_at": schedule.next_run_at,
+                    "argv": schedule.argv,
+                }),
+            )
+            .await?;
+            println!("{} {}", schedule.name, schedule.next_run_at);
+            Ok(())
+        }
+        ScheduleAction::List { json } => {
+            let schedules = aerie_store::schedules::list(pool).await?;
+            for schedule in schedules {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "id": schedule.id,
+                            "name": schedule.name,
+                            "machine": schedule.machine_id,
+                            "argv": schedule.argv,
+                            "cwd": schedule.cwd,
+                            "interval_secs": schedule.interval_secs,
+                            "state": schedule.state,
+                            "next_run_at": schedule.next_run_at,
+                            "last_run_at": schedule.last_run_at,
+                            "runs": schedule.runs,
+                            "last_task": schedule.last_task_id,
+                        })
+                    );
+                } else {
+                    println!(
+                        "{}\t{}\t{}s\t{}\tnext {}\truns {}",
+                        schedule.name,
+                        schedule.state,
+                        schedule.interval_secs,
+                        schedule.machine_id.as_deref().unwrap_or("any machine"),
+                        schedule.next_run_at,
+                        schedule.runs
+                    );
+                }
+            }
+            Ok(())
+        }
+        ScheduleAction::Pause { name } => {
+            let schedule = aerie_store::schedules::set_state(pool, &name, "paused").await?;
+            append_audit(
+                pool,
+                Some(&actor),
+                None,
+                "schedule.paused",
+                &serde_json::json!({"schedule": schedule.name, "schedule_id": schedule.id}),
+            )
+            .await?;
+            println!("{} paused", schedule.name);
+            Ok(())
+        }
+        ScheduleAction::Resume { name } => {
+            let schedule = aerie_store::schedules::set_state(pool, &name, "active").await?;
+            append_audit(
+                pool,
+                Some(&actor),
+                None,
+                "schedule.resumed",
+                &serde_json::json!({
+                    "schedule": schedule.name,
+                    "schedule_id": schedule.id,
+                    "next_run_at": schedule.next_run_at,
+                }),
+            )
+            .await?;
+            println!("{} active, next {}", schedule.name, schedule.next_run_at);
+            Ok(())
+        }
+        ScheduleAction::Run { name } => {
+            let schedule = aerie_store::schedules::run_now(pool, &name).await?;
+            append_audit(
+                pool,
+                Some(&actor),
+                None,
+                "schedule.run_now",
+                &serde_json::json!({"schedule": schedule.name, "schedule_id": schedule.id}),
+            )
+            .await?;
+            println!("{} is due at the next tick", schedule.name);
+            Ok(())
+        }
+        ScheduleAction::Remove { name } => {
+            aerie_store::schedules::remove(pool, &name).await?;
+            append_audit(
+                pool,
+                Some(&actor),
+                None,
+                "schedule.removed",
+                &serde_json::json!({"schedule": name}),
+            )
+            .await?;
+            println!("{name} removed");
+            Ok(())
+        }
+    }
+}
+
 async fn run_machine(
     data_dir: &std::path::Path,
     pool: &sqlx::SqlitePool,

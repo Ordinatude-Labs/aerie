@@ -2622,6 +2622,19 @@ Rules:
 
 ### 7.27 Scheduling and event triggers
 
+**Status: partial.** An interval scheduler is built: `schedules` (migration 0029),
+the tick in the serving process, `aerie-hub schedule add|list|pause|resume|run|remove`,
+and `docs/operations/schedules.md`. A schedule creates a task and dispatches it
+through the same gate as the command line, so it never approves anything. Built:
+`every`, a named machine or any active machine, pause and resume, run now, one run
+at a time (an overlapping window is skipped), missed windows skipped rather than
+caught up, and audit rows `schedule.created|paused|resumed|run_now|removed|fired|
+refused|skipped`. Not built: cron and time zones, windows, jitter, `max_runs`, the
+catch-up policy, the failure pause, the scheduler lease, and every trigger source.
+The table is narrower than the schema below: it holds no project, target kind,
+timezone, window, jitter, `max_runs`, `missed_run`, `overlap`, priority, budget, or
+latency class. Those columns arrive with the features that read them.
+
 Agents and users can schedule work once, at a time, on an interval, or on a cron rule. Work can also start from an external ping or an internal event.
 
 #### Schedule definition
@@ -4120,6 +4133,7 @@ that only lives in a commit message is lost on the next clone.
 | 85 | `aerie-hub run` said a job had timed out and left it in the queue. | The wait gave up after the timeout plus thirty seconds and returned an error that read as a fact about the job. The job was still `queued`, so when the machine came back the dispatcher picked it up and the work ran with nobody waiting, no output collected, and no way for the caller to know. The deadline path now cancels the job over the admin channel and the message says whether the cancel succeeded, so a caller is never told "timed out" about work that will still run. Verified by hand against the real binaries: the run ends after 31 s, the message names the cancel, and the row is `cancelled` with a reason. | 7.49.60 |
 | 86 | A cancel on a job that had not started only set a request flag. | `request_cancel_with_reason` accepted `queued` and `running` alike and set `cancel_requested`, but only a running job has a process to ask a machine to stop. A queued job kept its status, `next_queued` did not look at the flag, and the job was dispatched when the machine returned — so a cancel that answered "accepted" produced a run later. A queued job is now settled `cancelled` in the same call, with a reason, and never reaches a machine. Found by a smoke step that cancels a job while the agent is stopped and then proves the command never ran. | 7.49.61 |
 | 87 | `task collect` reported a job that was waiting in the queue as `running`. | The command answered with the task state, and a task is `running` from the dispatch onwards, so a job held in the queue for an offline machine was indistinguishable from one that was executing. That is the same confusion that let row 86 hide: an operator who reads `running` does not look for a queue. An unfinished task now reports the status of its job, so `queued` and `running` are different answers; the task state still governs when the task ends. The smoke step asserts the queued answer before it cancels. | 7.49.62 |
+| 88 | A task that ended `failed` recorded no reason, so every failure read the same. Row 81 taught a *job* to carry the reason it was refused, and `aerie-hub run` prints it; a task is a different record. `task collect` printed the state, the exit code, and the output tail, and the result the store kept held no reason at all. An operator saw `failed` for a policy refusal, a fleet hold, a missing machine, and a crash alike, and the one thing that would tell them apart was nowhere. A task result carries a `reason` now, the admin answer returns it, and `task collect` prints it on its own line. Found while a smoke step tried to prove that a scheduled R2 write is refused for the approval it needs — the step could not tell one refusal from another. | 7.49.63 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -7934,4 +7948,24 @@ fleet rather than wait.
 
 The smoke asserts `queued` before it cancels, so a future change that collapses the
 two answers again fails on the way to the cancel rather than after it.
+
+#### 7.49.63 A failed task that would not say why
+
+Row 81 taught a job to carry the reason it was refused, and `aerie-hub run` prints
+it. A task is a different record. `task collect` printed its state, its exit code, and
+the tail of its output, and the result row the store kept held no reason at all — so
+every task that ended `failed` read the same, whether a machine had refused the
+command, the fleet was on hold, no machine was free, or the job had crashed.
+
+The new smoke step for schedules is what surfaced it. The step wanted to prove that a
+scheduled R2 write is refused *for the approval it needs*, and the only answer
+available was `failed`. A check that cannot tell one refusal from another is not a
+check.
+
+A task result carries a `reason` now, the admin answer returns it, and `task collect`
+prints it on its own line. The refusal in that path is written by the scheduler, which
+is why the store needed one more operation: `tasks::finish` refuses a task that no
+machine claimed, and a scheduled run that could not be dispatched has no machine.
+`tasks::refuse` ends a pending task as `failed` with its reason, so the run is
+recorded where the operator will look instead of staying pending for ever.
 

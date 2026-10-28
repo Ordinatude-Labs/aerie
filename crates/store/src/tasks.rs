@@ -367,6 +367,39 @@ pub async fn finish(
     )))
 }
 
+/// Ends a task that never reached a machine, and records why.
+///
+/// [`finish`] requires a claimed or running task, because a task that ended is
+/// ended by the machine that ran it. A task that could not be dispatched has no
+/// machine, so this is the only way to close it — and leaving it pending would
+/// promise a run that will never happen.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the result is not JSON, and
+/// [`AerieError::PolicyDenied`] when the task is not pending.
+pub async fn refuse(pool: &SqlitePool, id: &str, result_json: &str) -> Result<()> {
+    serde_json::from_str::<serde_json::Value>(result_json)
+        .map_err(|e| AerieError::Invalid(format!("task result: {e}")))?;
+    let result = sqlx::query(
+        "UPDATE tasks SET state = 'failed', result_json = ?, updated_at = ? \
+         WHERE id = ? AND state = 'pending'",
+    )
+    .bind(result_json)
+    .bind(now_unix())
+    .bind(id)
+    .execute(pool)
+    .await?;
+    if result.rows_affected() == 1 {
+        audit_state(pool, id, "failed", "scheduler").await;
+        return Ok(());
+    }
+    let stored = stored_state(pool, id).await?;
+    Err(AerieError::PolicyDenied(format!(
+        "task {id} is {stored}; only a pending task can be refused"
+    )))
+}
+
 /// Returns one task.
 ///
 /// # Errors
