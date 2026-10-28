@@ -41,6 +41,8 @@ tracing.workspace = true
 # The SMTP submission reaches a remote server over TLS with the public roots.
 webpki-roots = "0.26"
 tracing-subscriber.workspace = true
+chrono = { version = "0.4.45", default-features = false, features = ["std", "clock"] }
+chrono-tz = "0.10.4"
 
 # The terminal command reads and writes the local terminal attributes.
 [target.'cfg(unix)'.dependencies]

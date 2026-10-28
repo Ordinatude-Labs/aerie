@@ -15,6 +15,7 @@ mod audit_export;
 mod broker;
 mod caldav;
 mod cli;
+mod cron;
 mod imap;
 mod planner;
 mod prompt;

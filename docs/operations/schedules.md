@@ -13,10 +13,13 @@ what is designed and not built.
 ```
 aerie-hub schedule add nightly-copy --every 3600 --machine <id> --cwd /srv -- \
   /usr/bin/rsync -a /srv/data/ /srv/backup/
+
+aerie-hub schedule add mornings --cron "0 9 * * 1-5" --timezone Europe/Berlin \
+  --machine <id> --cwd /srv -- /usr/local/bin/report
 ```
 
-- `--every` is seconds. There is no cron expression, time zone, window, jitter,
-  or `max_runs` yet.
+- `--every` is seconds, or `--cron` is a five-field expression with `--timezone`
+  (an IANA name, UTC by default). Give one, not both.
 - `--cwd` must be absolute. A relative directory would resolve against whatever
   directory the agent happens to run in.
 - `--machine` names one machine. Without it the task goes to the first active
@@ -47,6 +50,27 @@ The consequence is worth stating plainly: a schedule is a way to run work nobody
 watching, and the approval gate still stops it. If you want unattended work, it has
 to be an R0 or R1 action.
 
+## Cron
+
+The five fields are minute, hour, day of month, month, and day of week. A field
+accepts `*`, a number, a range `a-b`, a step `*/n` or `a-b/n`, and a comma-separated
+list. `7` and `0` are both Sunday. A day of month and a day of week that are both
+restricted are combined with "or", as `cron(8)` does: `0 0 1 * 1` fires on the first
+of the month and on every Monday.
+
+The wall clock in the schedule's zone decides when a run is due, so:
+
+- A time the clock skipped — the hour that daylight saving removes — does not fire
+  that day. A run at 02:30 in a zone that jumps from 02:00 to 03:00 waits for the
+  next day.
+- A time the clock repeats runs once. The search starts after the previous run, so
+  the second 01:30 is not a second firing.
+
+`aerie-hub schedule next <name> --count 5` prints the next runs, formatted in the
+schedule's own zone, computed the way the scheduler computes them. A command that
+fires every minute is a fine way to check a new expression. An expression that can
+never fire — `0 0 30 2 *` — is refused when you add it, not at the first tick.
+
 ## Missed windows
 
 The next due time is set from the moment the run was attempted, not from the
@@ -62,7 +86,8 @@ catch-up policy is a later change.
 | `schedule list [--json]` | Show every schedule, its state, its next due time, and its run count. |
 | `schedule pause <name>` | Stop the window from firing. |
 | `schedule resume <name>` | Make it active again, due one interval from now. |
-| `schedule run <name>` | Make it due at the next tick, without changing the interval. |
+| `schedule run <name>` | Make it due at the next tick. The window after it is computed from the spec. |
+| `schedule next <name> [--count <n>]` | Print the next run times in the schedule's zone. |
 | `schedule remove <name>` | Delete the schedule. Tasks it already created stay. |
 
 Every change writes an audit row: `schedule.created`, `schedule.paused`,
@@ -83,7 +108,7 @@ recent attempt.
 
 ## What is not built
 
-- Cron, time zones, windows, jitter, and `max_runs`.
+- Windows (allowed hours and days), jitter, and `max_runs`.
 - A catch-up policy, and notification of a missed run.
 - A pause after three consecutive failures.
 - A scheduler lease, so two hubs on one store cannot both tick. The deployment is

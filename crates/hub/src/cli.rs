@@ -455,9 +455,16 @@ pub enum ScheduleAction {
     Add {
         /// The name, which is unique and is used by the other commands.
         name: String,
-        /// Seconds between runs.
+        /// Seconds between runs. Give this or `--cron`, not both.
+        #[arg(long, conflicts_with = "cron")]
+        every: Option<i64>,
+        /// A five-field cron expression: minute hour day-of-month month
+        /// day-of-week. Give this or `--every`, not both.
         #[arg(long)]
-        every: i64,
+        cron: Option<String>,
+        /// The IANA time zone the cron expression is read in. The default is UTC.
+        #[arg(long, default_value = "UTC")]
+        timezone: String,
         /// The machine identifier. Without it, the first active machine is used.
         #[arg(long)]
         machine: Option<String>,
@@ -487,6 +494,14 @@ pub enum ScheduleAction {
     Resume {
         /// The schedule name.
         name: String,
+    },
+    /// Print the next run times, computed the way the scheduler computes them.
+    Next {
+        /// The schedule name.
+        name: String,
+        /// How many times to print.
+        #[arg(long, default_value_t = 5)]
+        count: usize,
     },
     /// Make a schedule due now, at its next scheduler tick.
     Run {
@@ -4668,8 +4683,51 @@ async fn run_model(pool: &sqlx::SqlitePool, action: ModelAction) -> Result<()> {
     }
 }
 
-/// Runs a machine command and writes an audit row for each change.
-/// Adds, lists, pauses, resumes, and removes interval schedules.
+/// A value the store ignores, for the actions that do not move the window.
+fn default_next_run() -> i64 {
+    0
+}
+
+/// Builds the spec from the flags, refusing both and refusing neither.
+fn schedule_spec(
+    every: Option<i64>,
+    cron: Option<&str>,
+    timezone: &str,
+) -> Result<aerie_store::schedules::Spec> {
+    match (every, cron) {
+        (Some(interval_secs), None) => Ok(aerie_store::schedules::Spec::Every { interval_secs }),
+        (None, Some(text)) => {
+            // Parsed and named here, so a typo fails at the command line and not
+            // at the first tick.
+            let zone = crate::cron::time_zone(timezone)?;
+            let expression = crate::cron::parse(text)?;
+            let next = expression.next_after(aerie_core::now_unix(), zone)?;
+            tracing::info!(next, %zone, "the cron expression fires next");
+            Ok(aerie_store::schedules::Spec::Cron {
+                text: text.to_owned(),
+                timezone: timezone.to_owned(),
+            })
+        }
+        (Some(_), Some(_)) => Err(AerieError::Invalid(
+            "a schedule fires on an interval or on a cron expression, not both".to_owned(),
+        )),
+        (None, None) => Err(AerieError::Invalid(
+            "a schedule needs `--every <seconds>` or `--cron <expression>`".to_owned(),
+        )),
+    }
+}
+
+/// Returns the spec as one line a reader can scan.
+fn spec_display(spec: &aerie_store::schedules::Spec) -> String {
+    match spec {
+        aerie_store::schedules::Spec::Every { interval_secs } => format!("every {interval_secs}s"),
+        aerie_store::schedules::Spec::Cron { text, timezone } => {
+            format!("cron {text} ({timezone})")
+        }
+    }
+}
+
+/// Adds, lists, pauses, resumes, and removes schedules.
 ///
 /// The scheduler itself runs in the serving process; these commands only edit the
 /// rows it reads, and each change writes an audit row.
@@ -4680,17 +4738,22 @@ async fn run_schedule(pool: &sqlx::SqlitePool, action: ScheduleAction) -> Result
         ScheduleAction::Add {
             name,
             every,
+            cron,
+            timezone,
             machine,
             cwd,
             container,
             argv,
         } => {
+            let spec = schedule_spec(every, cron.as_deref(), &timezone)?;
             if !std::path::Path::new(&cwd).is_absolute() {
                 return Err(AerieError::Invalid(format!(
                     "the working directory {cwd} is not absolute; a relative path would resolve \
                      against the directory the agent happens to run in"
                 )));
             }
+            let now = aerie_core::now_unix();
+            let next_run_at = crate::scheduler::next_run(&spec, now)?;
             let schedule = aerie_store::schedules::create(
                 pool,
                 &aerie_store::schedules::NewSchedule {
@@ -4698,7 +4761,8 @@ async fn run_schedule(pool: &sqlx::SqlitePool, action: ScheduleAction) -> Result
                     machine_id: machine.as_deref(),
                     argv: &argv,
                     cwd: &cwd,
-                    interval_secs: every,
+                    spec: spec.clone(),
+                    next_run_at,
                     container: container.as_deref(),
                 },
             )
@@ -4711,7 +4775,7 @@ async fn run_schedule(pool: &sqlx::SqlitePool, action: ScheduleAction) -> Result
                 &serde_json::json!({
                     "schedule": schedule.name,
                     "schedule_id": schedule.id,
-                    "interval_secs": schedule.interval_secs,
+                    "spec": spec_display(&schedule.spec),
                     "next_run_at": schedule.next_run_at,
                     "argv": schedule.argv,
                     "container": schedule.container,
@@ -4733,7 +4797,7 @@ async fn run_schedule(pool: &sqlx::SqlitePool, action: ScheduleAction) -> Result
                             "machine": schedule.machine_id,
                             "argv": schedule.argv,
                             "cwd": schedule.cwd,
-                            "interval_secs": schedule.interval_secs,
+                            "spec": spec_display(&schedule.spec),
                             "state": schedule.state,
                             "next_run_at": schedule.next_run_at,
                             "last_run_at": schedule.last_run_at,
@@ -4744,10 +4808,10 @@ async fn run_schedule(pool: &sqlx::SqlitePool, action: ScheduleAction) -> Result
                     );
                 } else {
                     println!(
-                        "{}\t{}\t{}s\t{}\tnext {}\truns {}",
+                        "{}\t{}\t{}\t{}\tnext {}\truns {}",
                         schedule.name,
                         schedule.state,
-                        schedule.interval_secs,
+                        spec_display(&schedule.spec),
                         schedule.machine_id.as_deref().unwrap_or("any machine"),
                         schedule.next_run_at,
                         schedule.runs
@@ -4757,7 +4821,9 @@ async fn run_schedule(pool: &sqlx::SqlitePool, action: ScheduleAction) -> Result
             Ok(())
         }
         ScheduleAction::Pause { name } => {
-            let schedule = aerie_store::schedules::set_state(pool, &name, "paused").await?;
+            let schedule =
+                aerie_store::schedules::set_state(pool, &name, "paused", default_next_run())
+                    .await?;
             append_audit(
                 pool,
                 Some(&actor),
@@ -4770,7 +4836,9 @@ async fn run_schedule(pool: &sqlx::SqlitePool, action: ScheduleAction) -> Result
             Ok(())
         }
         ScheduleAction::Resume { name } => {
-            let schedule = aerie_store::schedules::set_state(pool, &name, "active").await?;
+            let current = aerie_store::schedules::get_by_name(pool, &name).await?;
+            let next = crate::scheduler::next_run(&current.spec, aerie_core::now_unix())?;
+            let schedule = aerie_store::schedules::set_state(pool, &name, "active", next).await?;
             append_audit(
                 pool,
                 Some(&actor),
@@ -4784,6 +4852,15 @@ async fn run_schedule(pool: &sqlx::SqlitePool, action: ScheduleAction) -> Result
             )
             .await?;
             println!("{} active, next {}", schedule.name, schedule.next_run_at);
+            Ok(())
+        }
+        ScheduleAction::Next { name, count } => {
+            let schedule = aerie_store::schedules::get_by_name(pool, &name).await?;
+            // From now, not from the stored window: an operator asking "when
+            // next" wants the answer the scheduler will act on.
+            for line in crate::scheduler::preview(&schedule.spec, aerie_core::now_unix(), count)? {
+                println!("{line}");
+            }
             Ok(())
         }
         ScheduleAction::Run { name } => {

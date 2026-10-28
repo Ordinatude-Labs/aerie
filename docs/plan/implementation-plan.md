@@ -2660,17 +2660,22 @@ Rules:
 
 ### 7.27 Scheduling and event triggers
 
-**Status: partial.** An interval scheduler is built: `schedules` (migration 0029),
+**Status: partial.** An interval and cron scheduler is built: `schedules` (migration 0029),
 the tick in the serving process, `aerie-hub schedule add|list|pause|resume|run|remove`,
 and `docs/operations/schedules.md`. A schedule creates a task and dispatches it
 through the same gate as the command line, so it never approves anything. Built:
 `every`, a named machine or any active machine, pause and resume, run now, one run
 at a time (an overlapping window is skipped), missed windows skipped rather than
 caught up, and audit rows `schedule.created|paused|resumed|run_now|removed|fired|
-refused|skipped`. A schedule carries a container request (`schedule add --container`),
+refused|skipped`. A cron rule is five fields evaluated in an IANA time zone
+(`crates/hub/src/cron.rs`, chrono-tz), with the daylight-saving rules stated and
+tested in both directions: a time the clock skips does not fire, and a time it
+repeats fires once. `schedule next` previews the next runs in the schedule's zone, and
+an expression that can never fire is refused when the schedule is added. A schedule
+carries a container request (`schedule add --container`),
 so the two features compose: a run in an image on a machine, fired by the hub with no
-client. Not built: cron and time zones, windows, jitter, `max_runs`, the
-catch-up policy, the failure pause, the scheduler lease, and every trigger source.
+client. Not built: windows, jitter, `max_runs`, the catch-up policy, the failure pause, the
+scheduler lease, and every trigger source.
 The table is narrower than the schema below: it holds no project, target kind,
 timezone, window, jitter, `max_runs`, `missed_run`, `overlap`, priority, budget, or
 latency class. Those columns arrive with the features that read them.
@@ -4176,6 +4181,7 @@ that only lives in a commit message is lost on the next clone.
 | 88 | A task that ended `failed` recorded no reason, so every failure read the same. Row 81 taught a *job* to carry the reason it was refused, and `aerie-hub run` prints it; a task is a different record. `task collect` printed the state, the exit code, and the output tail, and the result the store kept held no reason at all. An operator saw `failed` for a policy refusal, a fleet hold, a missing machine, and a crash alike, and the one thing that would tell them apart was nowhere. A task result carries a `reason` now, the admin answer returns it, and `task collect` prints it on its own line. Found while a smoke step tried to prove that a scheduled R2 write is refused for the approval it needs — the step could not tell one refusal from another. | 7.49.63 |
 | 89 | An approved job lost the container it asked for and ran on the host instead. | `approvals::consume_and_queue` writes the job row itself, and it was not taught the two new columns, so a job that carried an approval was stored with `container = 0`. The agent then had no request to honour, and the job ran as a plain process — less isolated than the caller asked for, with nothing in the result to show the difference. Found by the manual container run: the R0 job logged "the job will run in a container" and the approved job did not, and the second one could read the host's `/etc`, which the image does not contain. The insert carries the request now, and a store test fails on the previous code. The same audit found a second path worth refusing: a working directory that holds the agent's data directory would be mounted writable into the container, so the container could read the master key and sign its own approvals; the agent refuses that directory now. | 7.49.64 |
 | 90 | A task refused after its claim stayed claimed, with no job and no way to collect it. | `dispatch` claims the task and then queues the job, because the claim is what stops two dispatches racing. A refusal from the gate inside the queue step — a missing approval, a hard deny, a failed artefact check — returned an error and left the task `claimed` with no job. `task collect` then answered "has no job to collect" for ever, and a schedule that retried every second added one stranded task per second: the kept smoke directory held 16 of them after 16 seconds. Found by the smoke's scheduled-write step, which could no longer prove that an R2 run is refused for its approval. `tasks::release` puts a claimed task back to pending, `dispatch` calls it on every refusal after the claim, and the scheduler's own refusal then ends the task `failed` with the reason. A hub test fails on the previous code. | 7.49.65 |
+| 91 | The audit chain failed with `database is locked` when two processes wrote at once. | `append_audit` read the chain head and then inserted, inside one deferred transaction. In WAL mode a transaction that reads first and upgrades to a write is refused the moment another writer commits in between, and the busy timeout does not retry that case — it is a snapshot conflict, not a lock wait. One writer hid it; the scheduler added a second writer inside the serving process, and the command line is a third. Found by a smoke run that failed at "the machine could not be revoked" with a storage error, and then by two more runs where a job was queued and never dispatched: those were the same failure on the dispatch write, and the caller waited for its timeout. `append_audit` takes the write lock with `BEGIN IMMEDIATE` first, so a second writer waits instead of failing. A store test spawns sixteen appends from two pools on one file and verifies one unbroken chain; it fails three runs out of three on the previous code. | 7.49.66 |
 #### 7.49.3 Rules a later phase must not undo
 
 1. A job is an argument vector. A shell string goes to the classifier as a string and is R3 by default.
@@ -8058,3 +8064,32 @@ claim, and the refusal still reaches the caller unchanged. A test dispatches a t
 whose command needs an approval, asserts the refusal names the approval, and asserts
 the task is `pending` with no job and no machine; it fails on the previous code.
 
+#### 7.49.66 The chain that could not take two writers
+
+The scheduler runs inside the serving process, and it writes: a task row, an audit row
+for the firing, a new window, sometimes a refusal. The command line writes too, and so
+does the agent's session. Three writers on one SQLite file in WAL mode is normal and
+supported — until a transaction reads before it writes.
+
+`append_audit` does exactly that. It reads the head of the chain to know the previous
+hash, then inserts the next row. A deferred transaction takes a read snapshot at the
+first statement, and when it later tries to write, SQLite checks that no other writer
+committed in the meantime. If one did, the write is refused with `SQLITE_BUSY_SNAPSHOT`,
+which is reported as "database is locked". The busy timeout does not help: this is not
+a lock the process is waiting for, it is a snapshot that has gone stale.
+
+With one writer this never happens. With the scheduler in the process it happens
+whenever a tick commits between the CLI's read and its write — rare, and invisible
+until a smell: three smoke runs failed in three different places. One could not revoke
+a machine. One opened a terminal that printed nothing usable. One queued a job that
+was never dispatched, and the caller waited out its timeout. All three are writes that
+met a stale snapshot, and none of them named the cause.
+
+`append_audit` takes the write lock before it reads: `BEGIN IMMEDIATE`. A second writer
+now waits up to the busy timeout, which is what the timeout is for, and the chain keeps
+one writer at a time — which it needs, because the previous hash must be the last row.
+
+The test that proves it opens one file-backed store twice, spawns sixteen appends
+across the two pools, and verifies a single unbroken chain with sixteen rows. On the
+previous code it fails every time; with the fix it passes, and four smoke runs in a row
+pass after it.

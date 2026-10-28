@@ -15,11 +15,61 @@
 use std::sync::Arc;
 
 use aerie_core::now_unix;
+use aerie_store::schedules::Spec;
 
 use crate::transport::HubContext;
 
 /// How long the scheduler may run before it logs that it is behind.
 const SLOW_TICK_MS: u128 = 2_000;
+
+/// Returns the first time a spec is due after `after`.
+///
+/// The interval is counted from `after`, so a schedule that missed a window does
+/// not fire twice. A cron expression is evaluated in its own zone, so the wall
+/// clock decides what "the next run" means.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a cron expression that never fires or a
+/// zone that is not IANA.
+pub fn next_run(spec: &Spec, after: i64) -> aerie_core::Result<i64> {
+    match spec {
+        Spec::Every { interval_secs } => Ok(after.saturating_add(*interval_secs)),
+        Spec::Cron { text, timezone } => {
+            let zone = crate::cron::time_zone(timezone)?;
+            let expression = crate::cron::parse(text)?;
+            expression.next_after(after, zone)
+        }
+    }
+}
+
+/// Returns the next `count` run times, formatted in the schedule's own zone.
+///
+/// An interval schedule prints in UTC, because it has no zone.
+///
+/// # Errors
+///
+/// Returns the error from [`next_run`], and [`aerie_core::AerieError::Invalid`]
+/// when the count is zero.
+pub fn preview(spec: &Spec, after: i64, count: usize) -> aerie_core::Result<Vec<String>> {
+    if count == 0 {
+        return Err(aerie_core::AerieError::Invalid(
+            "ask for at least one run".to_owned(),
+        ));
+    }
+    let zone = match spec {
+        Spec::Every { .. } => crate::cron::time_zone("UTC")?,
+        Spec::Cron { timezone, .. } => crate::cron::time_zone(timezone)?,
+    };
+    let mut times = Vec::with_capacity(count);
+    let mut cursor = after;
+    for _ in 0..count {
+        let next = next_run(spec, cursor)?;
+        times.push(crate::cron::format(next, zone));
+        cursor = next;
+    }
+    Ok(times)
+}
 
 /// Runs one scheduler tick and returns the tasks it dispatched.
 ///
@@ -40,7 +90,8 @@ pub async fn tick(context: &Arc<HubContext>) -> aerie_core::Result<Vec<String>> 
         if let Some(previous) = schedule.last_task_id.as_deref() {
             let state = aerie_store::tasks::get(pool, previous).await?.state;
             if !matches!(state.as_str(), "done" | "failed" | "cancelled") {
-                aerie_store::schedules::advance(pool, &schedule.id, now, None).await?;
+                let skipped_to = next_run(&schedule.spec, now)?;
+                aerie_store::schedules::advance(pool, &schedule.id, now, skipped_to, None).await?;
                 aerie_store::append_audit(
                     pool,
                     None,
@@ -86,7 +137,23 @@ pub async fn tick(context: &Arc<HubContext>) -> aerie_core::Result<Vec<String>> 
             }),
         )
         .await?;
-        aerie_store::schedules::advance(pool, &schedule.id, now, Some(&task_id)).await?;
+        let next_due = match next_run(&schedule.spec, now) {
+            Ok(next) => next,
+            Err(error) => {
+                // A spec that cannot produce a next time is a configuration
+                // fault. The task is created either way, so it is ended here
+                // rather than left pending for ever.
+                let result = serde_json::json!({
+                    "status": "failed",
+                    "reason": error.to_string(),
+                })
+                .to_string();
+                aerie_store::tasks::refuse(pool, &task_id, &result).await?;
+                tracing::error!(schedule = %schedule.name, %error, "a schedule has no next run");
+                continue;
+            }
+        };
+        aerie_store::schedules::advance(pool, &schedule.id, now, next_due, Some(&task_id)).await?;
 
         match crate::tasks::dispatch(context, &task_id).await {
             Ok(job_id) => {
@@ -188,7 +255,8 @@ mod tests {
                 machine_id: None,
                 argv: &argv,
                 cwd: "/tmp",
-                interval_secs: 60,
+                spec: aerie_store::schedules::Spec::Every { interval_secs: 60 },
+                next_run_at: 0,
                 container: None,
             },
         )
@@ -288,7 +356,7 @@ mod tests {
         let (context, store) = context().await;
         aerie_store::test_support::insert_machine(store.pool(), "m-1").await;
         schedule(&store, "paused").await;
-        aerie_store::schedules::set_state(store.pool(), "paused", "paused")
+        aerie_store::schedules::set_state(store.pool(), "paused", "paused", 0)
             .await
             .unwrap();
         assert!(tick(&context).await.unwrap().is_empty());

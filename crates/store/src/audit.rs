@@ -148,7 +148,15 @@ pub async fn append_audit(
     if action.is_empty() {
         return Err(AerieError::Invalid("empty audit action".to_owned()));
     }
-    let mut tx = pool.begin().await?;
+    // The chain is read and then written, so the transaction takes the write lock
+    // first. A deferred transaction reads a snapshot and upgrades on the insert,
+    // and SQLite refuses that upgrade with "database is locked" the moment another
+    // process commits in between — a failure the busy timeout does not retry. The
+    // hub's serving process and its command line are two writers, so this is not a
+    // theoretical race.
+    use sqlx::Connection as _;
+    let mut conn = pool.acquire().await?;
+    let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
     let head: Option<(i64, String)> =
         sqlx::query_as("SELECT id, hash FROM audit_events ORDER BY id DESC LIMIT 1")
             .fetch_optional(&mut *tx)
@@ -268,6 +276,44 @@ fn row_hash(
 mod tests {
     use super::*;
     use crate::pool::Store;
+
+    #[tokio::test]
+    async fn concurrent_appends_from_two_pools_keep_one_chain() {
+        // The hub's serving process and its command line are two writers on one
+        // file. A deferred transaction reads the chain head and then upgrades to a
+        // write, and SQLite refuses that upgrade the moment the other writer
+        // commits in between — "database is locked", which the busy timeout does
+        // not retry. `BEGIN IMMEDIATE` takes the lock first, so the second writer
+        // waits instead of failing.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("aerie.db");
+        let first = Store::open(&path).await.unwrap();
+        let second = Store::open(&path).await.unwrap();
+
+        let mut tasks = Vec::new();
+        for writer in 0..2 {
+            let pool = if writer == 0 {
+                first.pool().clone()
+            } else {
+                second.pool().clone()
+            };
+            for index in 0..8 {
+                let pool = pool.clone();
+                tasks.push(tokio::spawn(async move {
+                    append_audit(&pool, None, None, "test.append", &json!({"n": index})).await
+                }));
+            }
+        }
+        for task in tasks {
+            task.await.unwrap().expect("every append must land");
+        }
+
+        let report = verify_chain(first.pool()).await.unwrap();
+        assert!(report.ok, "{report:?}");
+        assert_eq!(report.count, 16, "every row is in the chain");
+        first.close().await;
+        second.close().await;
+    }
 
     #[tokio::test]
     async fn appends_a_linked_chain() {

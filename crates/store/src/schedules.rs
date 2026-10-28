@@ -29,8 +29,8 @@ pub struct Schedule {
     pub container: Option<String>,
     /// The working directory.
     pub cwd: String,
-    /// Seconds between runs.
-    pub interval_secs: i64,
+    /// When it fires.
+    pub spec: Spec,
     /// `active` or `paused`.
     pub state: String,
     /// When the next run is due, in Unix seconds.
@@ -43,6 +43,23 @@ pub struct Schedule {
     pub last_task_id: Option<String>,
 }
 
+/// When a schedule fires.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Spec {
+    /// Every so many seconds.
+    Every {
+        /// The interval. It is positive.
+        interval_secs: i64,
+    },
+    /// On a five-field cron expression, in an IANA time zone.
+    Cron {
+        /// The expression, as the operator wrote it.
+        text: String,
+        /// The IANA zone the wall clock is read in.
+        timezone: String,
+    },
+}
+
 /// The values needed to add a schedule.
 pub struct NewSchedule<'a> {
     /// The name.
@@ -53,8 +70,11 @@ pub struct NewSchedule<'a> {
     pub argv: &'a [String],
     /// The working directory.
     pub cwd: &'a str,
-    /// Seconds between runs.
-    pub interval_secs: i64,
+    /// When it fires.
+    pub spec: Spec,
+    /// The first time it is due, in Unix seconds. The caller computes it, because
+    /// a cron expression needs the zone rules that live in the hub.
+    pub next_run_at: i64,
     /// The container request, on the same terms as a job's.
     pub container: Option<&'a str>,
 }
@@ -70,10 +90,24 @@ pub async fn create(pool: &SqlitePool, new: &NewSchedule<'_>) -> Result<Schedule
     if new.name.trim().is_empty() {
         return Err(AerieError::Invalid("a schedule needs a name".to_owned()));
     }
-    if new.interval_secs <= 0 {
+    if let Spec::Every { interval_secs } = &new.spec
+        && *interval_secs <= 0
+    {
         return Err(AerieError::Invalid(
             "a schedule needs a positive interval".to_owned(),
         ));
+    }
+    if let Spec::Cron { text, timezone } = &new.spec {
+        if text.trim().is_empty() {
+            return Err(AerieError::Invalid(
+                "a cron schedule needs an expression".to_owned(),
+            ));
+        }
+        if timezone.trim().is_empty() {
+            return Err(AerieError::Invalid(
+                "a cron schedule needs a time zone".to_owned(),
+            ));
+        }
     }
     if new.argv.is_empty() {
         return Err(AerieError::Invalid("a schedule needs a command".to_owned()));
@@ -83,17 +117,29 @@ pub async fn create(pool: &SqlitePool, new: &NewSchedule<'_>) -> Result<Schedule
     let argv_json = serde_json::to_string(new.argv)
         .map_err(|e| AerieError::Storage(format!("schedule argv: {e}")))?;
     sqlx::query(
-        "INSERT INTO schedules (id, name, machine_id, argv_json, cwd, interval_secs, \
-         next_run_at, created_at, container, container_image) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO schedules (id, name, machine_id, argv_json, cwd, spec_kind, interval_secs, \
+         cron, timezone, next_run_at, created_at, container, container_image) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(new.name)
     .bind(new.machine_id)
     .bind(&argv_json)
     .bind(new.cwd)
-    .bind(new.interval_secs)
-    .bind(now + new.interval_secs)
+    .bind(spec_kind(&new.spec))
+    .bind(match &new.spec {
+        Spec::Every { interval_secs } => Some(*interval_secs),
+        Spec::Cron { .. } => None,
+    })
+    .bind(match &new.spec {
+        Spec::Cron { text, .. } => Some(text.as_str()),
+        Spec::Every { .. } => None,
+    })
+    .bind(match &new.spec {
+        Spec::Cron { timezone, .. } => Some(timezone.as_str()),
+        Spec::Every { .. } => None,
+    })
+    .bind(new.next_run_at)
     .bind(now)
     .bind(i64::from(new.container.is_some()))
     .bind(new.container.unwrap_or(""))
@@ -108,12 +154,30 @@ pub async fn create(pool: &SqlitePool, new: &NewSchedule<'_>) -> Result<Schedule
     get_by_name(pool, new.name).await
 }
 
+/// The stored name of a spec kind.
+fn spec_kind(spec: &Spec) -> &'static str {
+    match spec {
+        Spec::Every { .. } => "every",
+        Spec::Cron { .. } => "cron",
+    }
+}
+
 /// Reads a row into a schedule.
 fn row_to_schedule(row: &sqlx::sqlite::SqliteRow) -> Result<Schedule> {
     let argv_json: String = row.try_get("argv_json")?;
     let argv: Vec<String> = serde_json::from_str(&argv_json)
         .map_err(|e| AerieError::Storage(format!("schedule argv: {e}")))?;
     let container: i64 = row.try_get("container")?;
+    let kind: String = row.try_get("spec_kind")?;
+    let spec = match kind.as_str() {
+        "cron" => Spec::Cron {
+            text: row.try_get("cron")?,
+            timezone: row.try_get("timezone")?,
+        },
+        _ => Spec::Every {
+            interval_secs: row.try_get("interval_secs")?,
+        },
+    };
     Ok(Schedule {
         id: row.try_get("id")?,
         name: row.try_get("name")?,
@@ -124,7 +188,7 @@ fn row_to_schedule(row: &sqlx::sqlite::SqliteRow) -> Result<Schedule> {
             .transpose()?
             .map(|image| image.unwrap_or_default()),
         cwd: row.try_get("cwd")?,
-        interval_secs: row.try_get("interval_secs")?,
+        spec,
         state: row.try_get("state")?,
         next_run_at: row.try_get("next_run_at")?,
         last_run_at: row.try_get("last_run_at")?,
@@ -191,19 +255,26 @@ pub async fn due(pool: &SqlitePool, now: i64) -> Result<Vec<Schedule>> {
 
 /// Records that a run was attempted now, and sets the next due time.
 ///
-/// The next time is `now + interval`, not the previous due time plus the
-/// interval: a schedule whose window was missed because no machine was connected
-/// does not fire twice to catch up. A catch-up policy is a later change.
+/// The next time comes from the caller, because a cron expression needs the zone
+/// rules that live in the hub. It is computed from the attempt, not from the
+/// previous due time: a schedule whose window was missed because no machine was
+/// connected does not fire twice to catch up. A catch-up policy is a later change.
 ///
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the write fails.
-pub async fn advance(pool: &SqlitePool, id: &str, now: i64, task_id: Option<&str>) -> Result<()> {
+pub async fn advance(
+    pool: &SqlitePool,
+    id: &str,
+    now: i64,
+    next_run_at: i64,
+    task_id: Option<&str>,
+) -> Result<()> {
     sqlx::query(
-        "UPDATE schedules SET next_run_at = ? + interval_secs, last_run_at = ?, \
+        "UPDATE schedules SET next_run_at = ?, last_run_at = ?, \
          runs = runs + 1, last_task_id = COALESCE(?, last_task_id) WHERE id = ?",
     )
-    .bind(now)
+    .bind(next_run_at)
     .bind(now)
     .bind(task_id)
     .bind(id)
@@ -221,21 +292,25 @@ pub async fn advance(pool: &SqlitePool, id: &str, now: i64, task_id: Option<&str
 ///
 /// Returns [`AerieError::Invalid`] when the state is unknown, and
 /// [`AerieError::NotFound`] when no schedule has that name.
-pub async fn set_state(pool: &SqlitePool, name: &str, state: &str) -> Result<Schedule> {
+pub async fn set_state(
+    pool: &SqlitePool,
+    name: &str,
+    state: &str,
+    next_run_at: i64,
+) -> Result<Schedule> {
     if !matches!(state, "active" | "paused") {
         return Err(AerieError::Invalid(format!(
             "{state} is not a schedule state; use active or paused"
         )));
     }
-    let now = now_unix();
     let result = sqlx::query(
         "UPDATE schedules SET state = ?, \
-         next_run_at = CASE WHEN ? = 'active' THEN ? + interval_secs ELSE next_run_at END \
+         next_run_at = CASE WHEN ? = 'active' THEN ? ELSE next_run_at END \
          WHERE name = ?",
     )
     .bind(state)
     .bind(state)
-    .bind(now)
+    .bind(next_run_at)
     .bind(name)
     .execute(pool)
     .await?;
@@ -288,111 +363,126 @@ mod tests {
         vec!["date".to_owned()]
     }
 
-    #[tokio::test]
-    async fn a_schedule_is_due_after_its_interval_and_not_before() {
-        let store = Store::open_memory().await.unwrap();
-        let created = create(
+    async fn add(store: &Store, name: &str, spec: Spec, next_run_at: i64) -> Schedule {
+        let argv = argv();
+        create(
             store.pool(),
             &NewSchedule {
-                name: "hourly",
+                name,
                 machine_id: None,
-                argv: &argv(),
+                argv: &argv,
                 cwd: "/tmp",
-                interval_secs: 3600,
+                spec,
+                next_run_at,
                 container: None,
             },
         )
         .await
-        .unwrap();
-        assert_eq!(created.state, "active");
-        assert!(
-            due(store.pool(), created.next_run_at - 1)
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        .unwrap()
+    }
+
+    fn every(seconds: i64) -> Spec {
+        Spec::Every {
+            interval_secs: seconds,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_schedule_keeps_the_spec_it_was_given() {
+        let store = Store::open_memory().await.unwrap();
+        let interval = add(&store, "hourly", every(3600), 1000).await;
+        assert_eq!(interval.spec, every(3600));
+        assert_eq!(interval.next_run_at, 1000);
+        assert_eq!(interval.state, "active");
+
+        let cron = add(
+            &store,
+            "mornings",
+            Spec::Cron {
+                text: "0 9 * * 1-5".to_owned(),
+                timezone: "Europe/Berlin".to_owned(),
+            },
+            2000,
+        )
+        .await;
         assert_eq!(
-            due(store.pool(), created.next_run_at + 1).await.unwrap(),
-            vec![created.clone()]
+            cron.spec,
+            Spec::Cron {
+                text: "0 9 * * 1-5".to_owned(),
+                timezone: "Europe/Berlin".to_owned(),
+            }
         );
+        // A row read back is the row written, including the kind.
+        let read = get(store.pool(), &cron.id).await.unwrap();
+        assert_eq!(read, cron);
         store.close().await;
     }
 
     #[tokio::test]
-    async fn advancing_sets_the_next_time_from_now_and_counts_the_run() {
+    async fn a_schedule_is_due_at_the_time_the_caller_computed() {
         let store = Store::open_memory().await.unwrap();
-        let created = create(
-            store.pool(),
-            &NewSchedule {
-                name: "often",
-                machine_id: None,
-                argv: &argv(),
-                cwd: "/tmp",
-                interval_secs: 60,
-                container: None,
-            },
-        )
-        .await
-        .unwrap();
-        let now = created.next_run_at + 600;
-        advance(store.pool(), &created.id, now, Some("task-1"))
+        let created = add(&store, "hourly", every(3600), 1000).await;
+        assert!(
+            due(store.pool(), 999).await.unwrap().is_empty(),
+            "a schedule is not due before its time"
+        );
+        assert_eq!(due(store.pool(), 1000).await.unwrap(), vec![created]);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn advancing_sets_the_next_time_from_the_caller_and_counts_the_run() {
+        let store = Store::open_memory().await.unwrap();
+        let created = add(&store, "often", every(60), 1000).await;
+        advance(store.pool(), &created.id, 5000, 5060, Some("task-1"))
             .await
             .unwrap();
         let after = get(store.pool(), &created.id).await.unwrap();
-        // A missed window does not fire twice: the next time is counted from now.
-        assert_eq!(after.next_run_at, now + 60);
-        assert_eq!(after.last_run_at, Some(now));
+        assert_eq!(after.next_run_at, 5060);
+        assert_eq!(after.last_run_at, Some(5000));
         assert_eq!(after.runs, 1);
         assert_eq!(after.last_task_id.as_deref(), Some("task-1"));
+        // A skip keeps the task it already had.
+        advance(store.pool(), &created.id, 5100, 5160, None)
+            .await
+            .unwrap();
+        let after = get(store.pool(), &created.id).await.unwrap();
+        assert_eq!(after.last_task_id.as_deref(), Some("task-1"));
+        assert_eq!(after.runs, 2);
         store.close().await;
     }
 
     #[tokio::test]
-    async fn a_paused_schedule_is_not_due_and_resuming_moves_its_window() {
+    async fn a_paused_schedule_is_not_due_and_resuming_sets_its_window() {
         let store = Store::open_memory().await.unwrap();
-        let created = create(
-            store.pool(),
-            &NewSchedule {
-                name: "paused one",
-                machine_id: None,
-                argv: &argv(),
-                cwd: "/tmp",
-                interval_secs: 60,
-                container: None,
-            },
-        )
-        .await
-        .unwrap();
-        let paused = set_state(store.pool(), "paused one", "paused")
+        let created = add(&store, "paused one", every(60), 1000).await;
+        let paused = set_state(store.pool(), "paused one", "paused", 0)
             .await
             .unwrap();
         assert_eq!(paused.state, "paused");
-        assert!(
-            due(store.pool(), created.next_run_at + 10_000)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        let resumed = set_state(store.pool(), "paused one", "active")
+        assert_eq!(paused.next_run_at, 1000, "a pause keeps the window");
+        assert!(due(store.pool(), 10_000).await.unwrap().is_empty());
+        let resumed = set_state(store.pool(), "paused one", "active", 20_000)
             .await
             .unwrap();
-        // The window moves to the resume time, not to the pause time. Both are
-        // the same second in a test, so the assertion is inclusive.
-        assert!(resumed.next_run_at >= created.next_run_at);
+        assert_eq!(resumed.next_run_at, 20_000);
+        assert!(resumed.next_run_at > created.next_run_at);
         store.close().await;
     }
 
     #[tokio::test]
-    async fn a_nameless_or_interval_less_schedule_is_refused() {
+    async fn a_nameless_or_specless_schedule_is_refused() {
         let store = Store::open_memory().await.unwrap();
+        let argv = argv();
         let nameless = create(
             store.pool(),
             &NewSchedule {
                 name: "  ",
                 machine_id: None,
-                argv: &argv(),
+                argv: &argv,
                 cwd: "/tmp",
-                interval_secs: 60,
+                spec: every(60),
+                next_run_at: 0,
                 container: None,
             },
         )
@@ -403,30 +493,54 @@ mod tests {
             &NewSchedule {
                 name: "zero",
                 machine_id: None,
-                argv: &argv(),
+                argv: &argv,
                 cwd: "/tmp",
-                interval_secs: 0,
+                spec: every(0),
+                next_run_at: 0,
                 container: None,
             },
         )
         .await;
         assert!(zero.is_err(), "a schedule needs a positive interval");
+        let no_zone = create(
+            store.pool(),
+            &NewSchedule {
+                name: "no zone",
+                machine_id: None,
+                argv: &argv,
+                cwd: "/tmp",
+                spec: Spec::Cron {
+                    text: "0 9 * * *".to_owned(),
+                    timezone: "  ".to_owned(),
+                },
+                next_run_at: 0,
+                container: None,
+            },
+        )
+        .await;
+        assert!(no_zone.is_err(), "a cron schedule needs a time zone");
         store.close().await;
     }
 
     #[tokio::test]
     async fn a_duplicate_name_is_refused_and_says_which_name() {
         let store = Store::open_memory().await.unwrap();
-        let new = NewSchedule {
-            name: "twice",
-            machine_id: None,
-            argv: &argv(),
-            cwd: "/tmp",
-            interval_secs: 60,
-            container: None,
-        };
-        create(store.pool(), &new).await.unwrap();
-        let error = create(store.pool(), &new).await.unwrap_err();
+        add(&store, "twice", every(60), 0).await;
+        let argv = argv();
+        let error = create(
+            store.pool(),
+            &NewSchedule {
+                name: "twice",
+                machine_id: None,
+                argv: &argv,
+                cwd: "/tmp",
+                spec: every(60),
+                next_run_at: 0,
+                container: None,
+            },
+        )
+        .await
+        .unwrap_err();
         assert!(
             format!("{error}").contains("twice"),
             "the refusal must name the schedule: {error}"

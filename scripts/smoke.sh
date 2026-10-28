@@ -211,7 +211,7 @@ fi
 # beyond the baseline. Its output is the machine's clock, which proves the bytes
 # crossed the session.
 step "run a command on $machine and read its output back"
-printed=$("$hub" --data-dir "$dir" run --machine "$machine" --cwd "$dir" -- date +%s 2>"$dir/run2.log" || true)
+printed=$("$hub" --data-dir "$dir" run --timeout 30 --machine "$machine" --cwd "$dir" -- date +%s 2>"$dir/run2.log" || true)
 case "$printed" in
   *[0-9][0-9][0-9][0-9]*)
     step "the job ran and printed $printed"
@@ -250,7 +250,7 @@ done
 
 probe="$dir/probe.txt"
 step "a write without an approval is refused"
-if "$hub" --data-dir "$dir" run --machine "$machine" --cwd "$dir" -- \
+if "$hub" --data-dir "$dir" run --timeout 30 --machine "$machine" --cwd "$dir" -- \
   touch "$probe" >"$dir/refused.out" 2>"$dir/refused.err"; then
   echo "$prog: an unapproved write ran" >&2
   exit 1
@@ -273,7 +273,7 @@ if [ -z "$approval" ]; then
   sed -n '1,20p' "$dir/approve.log" >&2
   exit 1
 fi
-"$hub" --data-dir "$dir" run --machine "$machine" --cwd "$dir" \
+"$hub" --data-dir "$dir" run --timeout 30 --machine "$machine" --cwd "$dir" \
   --approval "$approval" -- touch "$probe" >"$dir/ran.out" 2>"$dir/ran.err"
 if [ ! -e "$probe" ]; then
   echo "$prog: the approved command did not run" >&2
@@ -282,7 +282,7 @@ if [ ! -e "$probe" ]; then
 fi
 
 step "the same approval cannot be used again"
-if "$hub" --data-dir "$dir" run --machine "$machine" --cwd "$dir" \
+if "$hub" --data-dir "$dir" run --timeout 30 --machine "$machine" --cwd "$dir" \
   --approval "$approval" -- touch "$probe" >"$dir/reused.out" 2>"$dir/reused.err"; then
   echo "$prog: one approval ran two jobs" >&2
   exit 1
@@ -343,7 +343,7 @@ if [ -n "$container_image" ]; then
   step "run a job in a container on $machine"
   work="$dir/work"
   mkdir -p "$work"
-  container_out=$("$hub" --data-dir "$dir" run --machine "$machine" --cwd "$work" \
+  container_out=$("$hub" --data-dir "$dir" run --timeout 30 --machine "$machine" --cwd "$work" \
     --container -- date 2>"$dir/container.err") || {
       echo "$prog: a container job failed" >&2
       sed -n '1,20p' "$dir/container.err" >&2
@@ -359,7 +359,7 @@ if [ -n "$container_image" ]; then
       ;;
   esac
   # The image is a request, and the agent's allowlist is the answer.
-  if "$hub" --data-dir "$dir" run --machine "$machine" --cwd "$work" \
+  if "$hub" --data-dir "$dir" run --timeout 30 --machine "$machine" --cwd "$work" \
     --container example.invalid/nope:1 -- date >"$dir/container-refused.out" \
     2>"$dir/container-refused.err"; then
     echo "$prog: an image outside the allowlist was accepted" >&2
@@ -371,7 +371,7 @@ if [ -n "$container_image" ]; then
     exit 1
   fi
   step "an image outside the agent's allowlist was refused"
-  interfaces=$("$hub" --data-dir "$dir" run --machine "$machine" --cwd "$work" \
+  interfaces=$("$hub" --data-dir "$dir" run --timeout 30 --machine "$machine" --cwd "$work" \
     --container -- cat /proc/net/dev 2>"$dir/container-net.err") || {
       echo "$prog: the network probe in the container failed" >&2
       sed -n '1,20p' "$dir/container-net.err" >&2
@@ -386,7 +386,7 @@ if [ -n "$container_image" ]; then
   step "the container has no interface except the loopback"
   # A caller that names another digest is asking for another image, and the
   # allowlist entry is not it.
-  if "$hub" --data-dir "$dir" run --machine "$machine" --cwd "$work" \
+  if "$hub" --data-dir "$dir" run --timeout 30 --machine "$machine" --cwd "$work" \
     --container "$container_image@sha256:0000000000000000000000000000000000000000000000000000000000000000" \
     -- date >"$dir/container-pin.out" 2>"$dir/container-pin.err"; then
     echo "$prog: a digest that is not the pinned one was accepted" >&2
@@ -398,6 +398,94 @@ if [ -n "$container_image" ]; then
     exit 1
   fi
   step "a request that pinned another digest was refused"
+# A cron expression is a wall clock in a zone, and the scheduler has to read it
+# the same way the command line does.
+step "add a cron schedule and check the times it will fire"
+cron_out=$("$hub" --data-dir "$dir" schedule add cron-run --cron "* * * * *" \
+  --timezone UTC --machine "$machine" --cwd "$dir" -- date 2>"$dir/cron.err") || {
+    echo "$prog: adding a cron schedule failed" >&2
+    sed -n '1,20p' "$dir/cron.err" >&2
+    exit 1
+  }
+case "$cron_out" in
+  *[0-9]*) ;;
+  *)
+    echo "$prog: the cron schedule printed no first run: $cron_out" >&2
+    exit 1
+    ;;
+esac
+next_runs=$("$hub" --data-dir "$dir" schedule next cron-run --count 3 \
+  2>"$dir/cron-next.err") || {
+    echo "$prog: schedule next failed" >&2
+    sed -n '1,20p' "$dir/cron-next.err" >&2
+    exit 1
+  }
+count=$(printf '%s\n' "$next_runs" | grep -c "UTC" || true)
+if [ "$count" -ne 3 ]; then
+  echo "$prog: the preview printed $count run times, not 3:" >&2
+  printf '%s\n' "$next_runs" >&2
+  exit 1
+fi
+step "the preview printed three runs in the schedule's zone"
+# A cron schedule fires on its own. `schedule run` makes it due now, so the run
+# arrives at the next tick instead of at the next minute boundary, and the window
+# after it must be computed from the expression, not from an interval.
+"$hub" --data-dir "$dir" schedule run cron-run >/dev/null 2>&1 || {
+  echo "$prog: schedule run was refused" >&2
+  exit 1
+}
+cron_task=""
+for _ in $(seq 1 100); do
+  cron_task=$("$hub" --data-dir "$dir" schedule list --json 2>/dev/null \
+    | python3 -c 'import json,sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    row = json.loads(line)
+    if row.get("name") == "cron-run" and row.get("last_task"):
+        print(row["last_task"])
+        break' || true)
+  if [ -n "$cron_task" ]; then
+    break
+  fi
+  sleep 0.1
+done
+if [ -z "$cron_task" ]; then
+  echo "$prog: the cron schedule never fired" >&2
+  exit 1
+fi
+cron_state=""
+for _ in $(seq 1 100); do
+  cron_state=$("$hub" --data-dir "$dir" task collect "$cron_task" \
+    2>"$dir/cron-collect.err" || true)
+  case "$cron_state" in
+    *done*|*failed*|*cancelled*) break ;;
+    *) sleep 0.1 ;;
+  esac
+done
+case "$cron_state" in
+  *done*) step "the cron schedule fired and its task ended done" ;;
+  *)
+    echo "$prog: the cron task did not end as done: $cron_state" >&2
+    sed -n '1,20p' "$dir/cron-collect.err" >&2
+    exit 1
+    ;;
+esac
+if "$hub" --data-dir "$dir" schedule add never --cron "0 0 30 2 *" \
+  --machine "$machine" --cwd "$dir" -- date >"$dir/cron-never.out" \
+  2>"$dir/cron-never.err"; then
+  echo "$prog: a cron expression that never fires was accepted" >&2
+  exit 1
+fi
+if ! grep -q "never fires" "$dir/cron-never.err"; then
+  echo "$prog: the refusal did not say the expression never fires:" >&2
+  sed -n '1,10p' "$dir/cron-never.err" >&2
+  exit 1
+fi
+step "a cron expression that never fires was refused"
+"$hub" --data-dir "$dir" schedule remove cron-run >/dev/null 2>&1 || true
+
 # The two features together: a schedule that asks for a container, with nobody
 # connected. This is the case the owner asked for — work that runs on a machine
 # when no computer is open.
@@ -638,7 +726,7 @@ agent_pid=$!
 # a real command rather than for its row.
 connected=no
 for _ in $(seq 1 100); do
-  if "$hub" --data-dir "$dir" run --machine "$machine" --cwd "$dir" -- date \
+  if "$hub" --data-dir "$dir" run --timeout 30 --machine "$machine" --cwd "$dir" -- date \
     >/dev/null 2>&1; then
     connected=yes
     break
@@ -661,7 +749,7 @@ step "the cancelled job never reached the machine"
 step "quarantine the machine, prove a job is refused, and release it"
 "$hub" --data-dir "$dir" machine quarantine "$machine" --reason "smoke run" \
   >"$dir/quarantine.out" 2>"$dir/quarantine.err"
-if "$hub" --data-dir "$dir" run --machine "$machine" --cwd "$dir" -- date +%s \
+if "$hub" --data-dir "$dir" run --timeout 30 --machine "$machine" --cwd "$dir" -- date +%s \
   >"$dir/q.out" 2>"$dir/q.err"; then
   echo "$prog: a quarantined machine took a job" >&2
   exit 1
@@ -673,7 +761,7 @@ if ! grep -q "quarantined" "$dir/q.err"; then
 fi
 "$hub" --data-dir "$dir" machine unquarantine "$machine" \
   >"$dir/unquarantine.out" 2>"$dir/unquarantine.err"
-if ! "$hub" --data-dir "$dir" run --machine "$machine" --cwd "$dir" -- date +%s \
+if ! "$hub" --data-dir "$dir" run --timeout 30 --machine "$machine" --cwd "$dir" -- date +%s \
   >"$dir/qu.out" 2>"$dir/qu.err"; then
   echo "$prog: a released machine refused a job" >&2
   sed -n '1,20p' "$dir/qu.err" >&2
@@ -683,7 +771,7 @@ fi
 step "hold the fleet, prove a job is refused, and release it with an approval"
 "$hub" --data-dir "$dir" fleet stop --machine "$machine" --reason "smoke run" \
   >"$dir/stop.out" 2>"$dir/stop.err"
-if "$hub" --data-dir "$dir" run --machine "$machine" --cwd "$dir" -- date +%s \
+if "$hub" --data-dir "$dir" run --timeout 30 --machine "$machine" --cwd "$dir" -- date +%s \
   >"$dir/h.out" 2>"$dir/h.err"; then
   echo "$prog: a held fleet ran a job" >&2
   exit 1
@@ -706,7 +794,7 @@ fi
     sed -n '1,20p' "$dir/release.err" >&2
     exit 1
   }
-if ! "$hub" --data-dir "$dir" run --machine "$machine" --cwd "$dir" -- date +%s \
+if ! "$hub" --data-dir "$dir" run --timeout 30 --machine "$machine" --cwd "$dir" -- date +%s \
   >"$dir/r.out" 2>"$dir/r.err"; then
   echo "$prog: the released fleet refused a job" >&2
   sed -n '1,20p' "$dir/r.err" >&2
@@ -913,7 +1001,7 @@ case "$stopped" in
 esac
 
 step "the switch refuses a new job, and the resume lets one run again"
-if "$hub" --data-dir "$dir" run --machine "$machine" --cwd "$dir" -- date +%s \
+if "$hub" --data-dir "$dir" run --timeout 30 --machine "$machine" --cwd "$dir" -- date +%s \
   >"$dir/switch-run.out" 2>"$dir/switch-run.err"; then
   echo "$prog: a stopped machine took a job" >&2
   exit 1
@@ -928,7 +1016,7 @@ fi
   sed -n '1,20p' "$dir/resume.err" >&2
   exit 1
 }
-if ! "$hub" --data-dir "$dir" run --machine "$machine" --cwd "$dir" -- date +%s \
+if ! "$hub" --data-dir "$dir" run --timeout 30 --machine "$machine" --cwd "$dir" -- date +%s \
   >"$dir/resumed.out" 2>"$dir/resumed.err"; then
   echo "$prog: a resumed machine refused a job" >&2
   sed -n '1,20p' "$dir/resumed.err" >&2
@@ -1007,7 +1095,7 @@ sleep 1
     sed -n '1,20p' "$dir/revoke.err" >&2
     exit 1
   }
-if "$hub" --data-dir "$dir" run --machine "$machine" --cwd "$dir" -- date +%s \
+if "$hub" --data-dir "$dir" run --timeout 30 --machine "$machine" --cwd "$dir" -- date +%s \
   >"$dir/revoked-run.out" 2>"$dir/revoked-run.err"; then
   echo "$prog: a revoked machine took a job" >&2
   exit 1
