@@ -4266,6 +4266,7 @@ that only lives in a commit message is lost on the next clone.
 | 93 | The API listener refused to start without a model provider, so a hub could not serve its webhooks. | `aerie-hub api` built the provider configuration eagerly and exited with "missing provider settings". Hooks and the user interface live on that listener and need no model, so a fleet without a provider key could not accept a single webhook. The listener now starts with no provider and `/v1/chat/completions` answers that none is configured; a hub with provider settings behaves exactly as before. Found the same way, by starting the listener in a smoke step with no provider set. | 7.49.68 |
 | 94 | A machine-event trigger could not queue work: the hub context carried no data directory. | An event trigger queues through the admin socket, which lives in the data directory, and `HubContext` had the spill root but not the data directory. The first build of the feature therefore compiled only because the value was guessed from a path; the real fix is a field, set where the listener already has the path — which also means a test context can say "no directory, fire nothing" instead of reaching for a real socket. Found while wiring the session to the trigger: the function needs a path it did not have, and deriving it from `spill_root` would have been wrong the moment the two were configured apart. | 7.49.69 |
 | 95 | A trigger the hub drives could still be started by a signed request. | `--on machine.online` and `--poll-url` produce triggers with no URL: nothing prints a secret for them, and the operator never has one. But `/hooks/<name>` and `/ping/<name>` resolved a trigger by name and checked only that it was enabled, so a request could start work that was meant to follow the fleet or a poll — and the identity the hub recorded would be a secret nobody was given. Both request routes refuse a trigger with `on_event` or `poll_url` set, answering `404` so a scanner learns nothing, and a test signs a request for each kind and expects the refusal. Found while reading the `trigger add` output: a connector printed a secret it should not have had one for, which raised the question of what that secret would open. | 7.49.70 |
+| 96 | A key issued with the admin role could never authenticate. | `api_keys::issue_with` writes seven columns, and the admin flag was bound in the fifth position instead of the seventh, so `secret_hash` received `0` or `1` and the real hash landed in `created_at`. No test covered the round trip of `issue_with` and `verify`, so the suite stayed green. Found by creating an admin key and calling `/admin/status` with it: the answer was "the API key is not valid". A store test now issues one plain key and one admin key and verifies both, and the role has to survive the insert. | 7.49.71 |
 #### 7.49.3 Rules a later phase must not undo
 
 1. A job is an argument vector. A shell string goes to the classifier as a string and is R3 by default.
@@ -8251,4 +8252,20 @@ creates one of each kind and signs a request for it.
 The lesson is narrow and worth keeping: when a feature adds a new way to *start* a
 trigger, every existing way to start one has to be re-read. The set of doors is the
 authorisation surface, and a new kind of trigger quietly added a key to each of them.
+
+#### 7.49.71 The flag in the wrong column
+
+`api_keys::issue` gained a column and a bind, and the bind went in one position early.
+SQLite does not care: `admin` is an `INTEGER NOT NULL DEFAULT 0`, so a hash prefix was
+rejected there or truncated to a number, and `created_at` took the hash. Every key the
+function issued was unverifiable, and nothing said so.
+
+The suite stayed green because `issue` was tested and `issue_with` was not: the new
+function was exercised only through the command line, which prints a token and does not
+try to use it. The failure surfaced the first time an admin key was presented to the
+listener.
+
+The fix is one line, and the test is the point: issue a plain key and an admin key, verify
+both, and assert the role survived. A column list and a bind list have to agree, and only
+a round trip can prove that they do.
 

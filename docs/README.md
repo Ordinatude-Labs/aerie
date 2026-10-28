@@ -104,6 +104,7 @@ This folder is the design source of record. A code change that alters behaviour 
 | [backup-and-restore.md](operations/backup-and-restore.md) | An encrypted, signed copy of the database, the restore path, and the drill the doctor reads. |
 | [upgrade-and-rollback.md](operations/upgrade-and-rollback.md) | Upgrade and rollback. |
 | [audit-export.md](operations/audit-export.md) | An immutable audit export with a signed manifest: how to write one, how to check one, and what it does not do. |
+| [admin-api.md](operations/admin-api.md) | The read-only admin surface the interface calls: the admin key, the four routes, and what it refuses to do. |
 | [triggers.md](operations/triggers.md) | Webhook triggers: the signature, the replay window, the answers, and what a trigger cannot do. |
 | [containers.md](operations/containers.md) | Running a job in a container: the agent's image allowlist, the flags it sets, and what is not built. |
 | [schedules.md](operations/schedules.md) | Interval schedules: what fires, what the approval gate still stops, and what is not built. |

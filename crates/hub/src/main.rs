@@ -9,6 +9,7 @@
 )]
 
 mod admin;
+mod admin_api;
 mod api;
 mod ask;
 mod audit_export;

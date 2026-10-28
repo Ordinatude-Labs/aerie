@@ -99,6 +99,10 @@ pub struct Caller {
     pub models: Vec<String>,
     /// The machines a tool call from this key may target. Empty means any.
     pub machines: Vec<String>,
+    /// The project the key is bound to, when it is bound.
+    pub project: Option<String>,
+    /// True when the key may read the admin surface.
+    pub admin: bool,
 }
 
 /// A token bucket for one key.
@@ -223,14 +227,18 @@ impl Hub {
 
 impl Api for Hub {
     async fn caller_for_token(&self, token: &str) -> Result<Option<Caller>> {
-        Ok(aerie_store::api_keys::verify(&self.pool, token)
-            .await?
-            .map(|verified| Caller {
-                key_id: verified.key_id,
-                user_id: verified.user_id,
-                models: verified.models,
-                machines: verified.machines,
-            }))
+        let Some(verified) = aerie_store::api_keys::verify(&self.pool, token).await? else {
+            return Ok(None);
+        };
+        let project = aerie_store::projects::project_of_key(&self.pool, &verified.key_id).await?;
+        Ok(Some(Caller {
+            key_id: verified.key_id,
+            user_id: verified.user_id,
+            models: verified.models,
+            machines: verified.machines,
+            project,
+            admin: verified.admin,
+        }))
     }
 
     fn allow_request(&self, key_id: &str) -> bool {
@@ -531,6 +539,12 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAd
     let headers: Vec<&str> = lines.collect();
     let origin = allowed_origin(header_value(&headers, "origin"), &options.allow_origins);
 
+    if path.starts_with("/admin/") {
+        if method != "GET" {
+            return method_not_allowed("the admin surface is read only; use the command line");
+        }
+        return admin(state, path, &headers, peer).await;
+    }
     if let Some(name) = path.strip_prefix(crate::hooks::PING_PREFIX) {
         if method != "POST" {
             return method_not_allowed("use POST for a ping");
@@ -599,6 +613,33 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAd
 /// The row for a valid key is written after the work, because it holds the
 /// status that the listener returns. The row never holds the token, the body,
 /// or the prompt.
+/// Answers one admin read.
+///
+/// A key without the admin role is refused with `403` and no detail, so a chat key
+/// cannot enumerate the fleet by trying.
+async fn admin<A: Api>(state: &A, path: &str, headers: &[&str], peer: SocketAddr) -> Response {
+    let Some(pool) = state.pool() else {
+        return error_response(ApiErrorCode::NotFound, "this hub has no admin surface");
+    };
+    let caller = match authenticate(state, headers, peer, path).await {
+        Ok((_token, caller)) => caller,
+        Err(response) => return response,
+    };
+    if !caller.admin {
+        refuse(state, path, peer).await;
+        let answer = crate::admin_api::refused();
+        return json_response(answer.status, &answer.body);
+    }
+    match crate::admin_api::route(pool, path).await {
+        Ok(Some(answer)) => json_response(answer.status, &answer.body),
+        Ok(None) => error_response(ApiErrorCode::NotFound, "no such admin route"),
+        Err(error) => {
+            tracing::error!(%error, path, "an admin read failed");
+            error_response(ApiErrorCode::Internal, "the read failed")
+        }
+    }
+}
+
 /// Answers one API ping: a trigger started with an API key instead of a signature.
 async fn ping<A: Api>(
     state: &A,
@@ -746,6 +787,13 @@ async fn chat<A: Api>(
     if let Err(response) = machine_scope(&caller, headers) {
         return response;
     }
+    let project = match projects_known(state).await {
+        Ok(known) => match project_of(&caller, headers, &known) {
+            Ok(project) => project,
+            Err(response) => return response,
+        },
+        Err(_) => caller.project.clone(),
+    };
     let user_id = caller.user_id;
 
     let body = &raw[end..];
@@ -762,6 +810,7 @@ async fn chat<A: Api>(
             "route": CHAT_PATH,
             "api_key_id": token_hint(&token),
             "user_id": user_id,
+            "project": project,
             "status": response.status,
             "bytes_in": body.len(),
         }),
@@ -845,6 +894,54 @@ fn requested_model(body: &[u8]) -> Option<String> {
         .get("model")
         .and_then(serde_json::Value::as_str)
         .map(str::to_owned)
+}
+
+/// The header that names the project a request is for.
+const PROJECT_HEADER: &str = "x-project";
+
+/// Returns the names of every project, for a header check.
+///
+/// A hub without a store has no projects, so an `X-Project` header is refused there
+/// rather than accepted and forgotten.
+async fn projects_known<A: Api>(state: &A) -> Result<Vec<String>> {
+    let Some(pool) = state.pool() else {
+        return Ok(Vec::new());
+    };
+    Ok(aerie_store::projects::list(pool)
+        .await?
+        .into_iter()
+        .map(|project| project.name)
+        .collect())
+}
+
+/// Returns the project a request is attributed to, or a refusal.
+///
+/// A key bound to a project may not name another, and a name that no project holds is
+/// refused rather than silently ignored: an attribution that quietly vanishes is worse
+/// than none.
+fn project_of(
+    caller: &Caller,
+    headers: &[&str],
+    known: &[String],
+) -> std::result::Result<Option<String>, Response> {
+    let requested = header_value(headers, PROJECT_HEADER).map(str::to_owned);
+    match (caller.project.as_deref(), requested) {
+        (Some(bound), Some(named)) if bound != named => Err(error_response(
+            ApiErrorCode::PolicyDenied,
+            format!("this API key is bound to the project {bound}, not {named}"),
+        )),
+        (Some(bound), _) => Ok(Some(bound.to_owned())),
+        (None, Some(named)) => {
+            if !known.iter().any(|project| project == &named) {
+                return Err(error_response(
+                    ApiErrorCode::InvalidRequest,
+                    format!("no project is named {named}"),
+                ));
+            }
+            Ok(Some(named))
+        }
+        (None, None) => Ok(None),
+    }
 }
 
 /// The header that narrows which machines a request may target.
@@ -1542,6 +1639,8 @@ mod tests {
                     // had; a test that wants a scope builds one.
                     models: Vec::new(),
                     machines: Vec::new(),
+                    project: None,
+                    admin: false,
                 }))
             } else {
                 Ok(None)
@@ -1656,6 +1755,8 @@ mod tests {
             user_id: "u".to_owned(),
             models: vec!["aerie".to_owned()],
             machines: Vec::new(),
+            project: None,
+            admin: false,
         };
         assert!(model_allowed(&caller, "aerie").is_ok());
         let response = model_allowed(&caller, "gpt-4o").unwrap_err();
@@ -1678,6 +1779,8 @@ mod tests {
             user_id: "u".to_owned(),
             models: Vec::new(),
             machines: vec!["m-1".to_owned(), "m-2".to_owned()],
+            project: None,
+            admin: false,
         };
         // No header: the key's own list.
         assert_eq!(
@@ -1704,6 +1807,8 @@ mod tests {
             user_id: "u".to_owned(),
             models: Vec::new(),
             machines: Vec::new(),
+            project: None,
+            admin: false,
         };
         assert_eq!(
             machine_scope(&caller, &["X-Aerie-Machines: m-3"]).unwrap_or_default(),

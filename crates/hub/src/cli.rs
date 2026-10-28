@@ -56,6 +56,12 @@ pub enum Command {
         #[command(subcommand)]
         action: KeyAction,
     },
+    /// Project commands: the identifier a request is attributed to.
+    Project {
+        /// The project action.
+        #[command(subcommand)]
+        action: ProjectAction,
+    },
     /// API key commands for the OpenAI-compatible endpoint.
     #[command(name = "apikey")]
     ApiKey {
@@ -855,6 +861,29 @@ pub enum KeyAction {
     },
 }
 
+/// Project actions.
+#[derive(Debug, Subcommand)]
+pub enum ProjectAction {
+    /// Add a project and print its identifier.
+    Add {
+        /// The unique name, which is what `X-Project` carries.
+        name: String,
+    },
+    /// List the projects.
+    List,
+    /// Bind an API key to a project, or clear the binding with `--clear`.
+    Bind {
+        /// The key identifier.
+        key: String,
+        /// The project name.
+        #[arg(long)]
+        project: Option<String>,
+        /// Remove the binding.
+        #[arg(long)]
+        clear: bool,
+    },
+}
+
 /// API key actions.
 #[derive(Debug, Subcommand)]
 pub enum ApiKeyAction {
@@ -863,6 +892,9 @@ pub enum ApiKeyAction {
         /// A label, so a user can tell two keys apart.
         #[arg(long)]
         label: String,
+        /// Give the key the admin role, so it may read `/admin/*` for the interface.
+        #[arg(long)]
+        admin: bool,
     },
     /// List the keys. The list never holds a token.
     List,
@@ -1880,6 +1912,7 @@ impl Cli {
                 Ok(())
             }
             Command::Key { action } => run_key(&data_dir, action, &store).await,
+            Command::Project { action } => run_project(store.pool(), action).await,
             Command::ApiKey { action } => run_api_key(store.pool(), action).await,
             Command::Policy { action } => run_policy(store.pool(), action).await,
             Command::Artefact { action } => run_artefact(store.pool(), action).await,
@@ -5758,13 +5791,67 @@ async fn run_machine_capability(
     }
 }
 
+/// Runs a project action.
+async fn run_project(pool: &sqlx::SqlitePool, action: ProjectAction) -> Result<()> {
+    match action {
+        ProjectAction::Add { name } => {
+            let project = aerie_store::projects::create(pool, &name).await?;
+            append_audit(
+                pool,
+                None,
+                None,
+                "project.created",
+                &json!({"project": project.name, "project_id": project.id}),
+            )
+            .await?;
+            println!("{}\t{}", project.name, project.id);
+            Ok(())
+        }
+        ProjectAction::List => {
+            for project in aerie_store::projects::list(pool).await? {
+                println!("{}\t{}", project.name, project.id);
+            }
+            Ok(())
+        }
+        ProjectAction::Bind {
+            key,
+            project,
+            clear,
+        } => {
+            if clear && project.is_some() {
+                return Err(AerieError::Invalid(
+                    "give --project to bind or --clear to unbind, not both".to_owned(),
+                ));
+            }
+            if !clear && project.is_none() {
+                return Err(AerieError::Invalid(
+                    "give --project to bind or --clear to unbind".to_owned(),
+                ));
+            }
+            let bound = if clear { None } else { project.as_deref() };
+            aerie_store::projects::bind_key(pool, &key, bound).await?;
+            append_audit(
+                pool,
+                None,
+                None,
+                "project.bound",
+                &json!({"key_id": key, "project": bound}),
+            )
+            .await?;
+            println!("{key} is bound to {}", bound.unwrap_or("no project"));
+            Ok(())
+        }
+    }
+}
+
 /// Runs an API key action.
 async fn run_api_key(pool: &sqlx::SqlitePool, action: ApiKeyAction) -> Result<()> {
     match action {
-        ApiKeyAction::New { label } => {
+        ApiKeyAction::New { label, admin } => {
             let owner = current_owner(pool).await?;
             let issued =
-                aerie_store::api_keys::issue(pool, &owner.user_id.to_string(), &label).await?;
+                aerie_store::api_keys::issue_with(pool, &owner.user_id.to_string(), &label, admin)
+                    .await?;
             eprintln!("This token prints once. The hub keeps no copy of it.");
             println!("{}", issued.token);
             tracing::info!(key_id = %issued.id, hint = %issued.hint, "API key issued");

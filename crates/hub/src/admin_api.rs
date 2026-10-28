@@ -1,0 +1,183 @@
+//! The admin read surface the user interface calls.
+//!
+//! Every route here is a `GET` that reads. Nothing changes state: a pause, a kill
+//! switch, or a revocation stays on the command line, because a browser tab is the
+//! easiest thing in this system to leave open.
+//!
+//! Authentication is an API key with the admin role. A read key is not enough: the
+//! surface names machines, jobs, and audit rows, so it is a separate role on the same
+//! row rather than a scope on the chat keys.
+
+use aerie_core::Result;
+use serde_json::json;
+use sqlx::SqlitePool;
+
+/// The path of the status route.
+pub const STATUS: &str = "/admin/status";
+
+/// The path of the machine route.
+pub const MACHINES: &str = "/admin/machines";
+
+/// The path of the job route.
+pub const JOBS: &str = "/admin/jobs";
+
+/// The path of the audit route.
+pub const AUDIT: &str = "/admin/audit";
+
+/// How many rows a list route returns at most.
+pub const MAX_ROWS: i64 = 100;
+
+/// The answer to one admin request: a status and a body.
+pub struct Answer {
+    /// The HTTP status.
+    pub status: u16,
+    /// The JSON body.
+    pub body: serde_json::Value,
+}
+
+/// Answers one admin read, or reports that this path is not one.
+///
+/// Returns `None` for a path this module does not serve, so the caller can answer with
+/// its own not-found.
+///
+/// # Errors
+///
+/// Returns a storage error when a query fails. A refusal is an [`Answer`], not an error.
+pub async fn route(pool: &SqlitePool, path: &str) -> Result<Option<Answer>> {
+    match path {
+        STATUS => Ok(Some(status(pool).await?)),
+        MACHINES => Ok(Some(machines(pool).await?)),
+        JOBS => Ok(Some(jobs(pool).await?)),
+        AUDIT => Ok(Some(audit(pool).await?)),
+        _ => Ok(None),
+    }
+}
+
+/// Returns the refusal that a caller without the admin role receives.
+#[must_use]
+pub fn refused() -> Answer {
+    Answer {
+        status: 403,
+        body: json!({
+            "error": {
+                "message": "this API key is not an admin key",
+                "type": "aerie_error",
+                "code": "invalid_api_key",
+            }
+        }),
+    }
+}
+
+/// The hub's state in one answer.
+async fn status(pool: &SqlitePool) -> Result<Answer> {
+    let machines: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM machines")
+        .fetch_one(pool)
+        .await?;
+    let active: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM machines WHERE status = 'active'")
+        .fetch_one(pool)
+        .await?;
+    let jobs: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM jobs WHERE status IN ('queued', 'running')")
+            .fetch_one(pool)
+            .await?;
+    let audit: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_events")
+        .fetch_one(pool)
+        .await?;
+    let head: Option<String> =
+        sqlx::query_scalar("SELECT hash FROM audit_events ORDER BY id DESC LIMIT 1")
+            .fetch_optional(pool)
+            .await?;
+    let hold = aerie_store::fleet::hold(pool).await?;
+    Ok(Answer {
+        status: 200,
+        body: json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "protocol": aerie_protocol::PROTOCOL_VERSION.to_string(),
+            "machines": { "total": machines, "active": active },
+            "jobs": { "open": jobs },
+            "audit": { "rows": audit, "head_hash": head },
+            "fleet_hold": hold.map(|hold| json!({"reason": hold.reason, "since": hold.since})),
+        }),
+    })
+}
+
+/// The fleet, one row per machine.
+async fn machines(pool: &SqlitePool) -> Result<Answer> {
+    let rows = aerie_store::jobs::list_machines(pool).await?;
+    let machines: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|row| {
+            json!({
+                "id": row.id,
+                "hostname": row.hostname,
+                "os": row.os,
+                "arch": row.arch,
+                "status": row.status,
+            })
+        })
+        .collect();
+    Ok(Answer {
+        status: 200,
+        body: json!({ "machines": machines }),
+    })
+}
+
+/// The recent jobs.
+async fn jobs(pool: &SqlitePool) -> Result<Answer> {
+    let rows = sqlx::query(
+        "SELECT id, machine_id, status, risk_class, started_at, finished_at, failure_reason \
+         FROM jobs ORDER BY created_at DESC LIMIT ?",
+    )
+    .bind(MAX_ROWS)
+    .fetch_all(pool)
+    .await?;
+    let mut jobs = Vec::with_capacity(rows.len());
+    for row in rows {
+        use sqlx::Row as _;
+        jobs.push(json!({
+            "id": row.try_get::<String, _>("id")?,
+            "machine": row.try_get::<String, _>("machine_id")?,
+            "status": row.try_get::<String, _>("status")?,
+            "risk_class": row.try_get::<String, _>("risk_class")?,
+            "started_at": row.try_get::<Option<i64>, _>("started_at")?,
+            "finished_at": row.try_get::<Option<i64>, _>("finished_at")?,
+            // The argv is deliberately absent: it can hold a secret.
+            "reason": row.try_get::<Option<String>, _>("failure_reason")?,
+        }));
+    }
+    Ok(Answer {
+        status: 200,
+        body: json!({ "jobs": jobs }),
+    })
+}
+
+/// The recent audit rows.
+///
+/// The detail is included, and the detail is written by code that never puts a secret in
+/// it — a rule the audit module enforces by convention and the tests check by search.
+async fn audit(pool: &SqlitePool) -> Result<Answer> {
+    let rows = sqlx::query(
+        "SELECT id, ts, action, actor_user_id, machine_id, detail_json FROM audit_events \
+         ORDER BY id DESC LIMIT ?",
+    )
+    .bind(MAX_ROWS)
+    .fetch_all(pool)
+    .await?;
+    let mut events = Vec::with_capacity(rows.len());
+    for row in rows {
+        use sqlx::Row as _;
+        let detail: String = row.try_get("detail_json")?;
+        events.push(json!({
+            "id": row.try_get::<i64, _>("id")?,
+            "ts": row.try_get::<i64, _>("ts")?,
+            "action": row.try_get::<String, _>("action")?,
+            "actor": row.try_get::<Option<String>, _>("actor_user_id")?,
+            "machine": row.try_get::<Option<String>, _>("machine_id")?,
+            "detail": serde_json::from_str::<serde_json::Value>(&detail).unwrap_or(json!({})),
+        }));
+    }
+    Ok(Answer {
+        status: 200,
+        body: json!({ "events": events }),
+    })
+}

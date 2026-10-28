@@ -43,6 +43,7 @@ pub mod passkey;
 pub mod pki;
 pub mod plugins;
 pub mod pool;
+pub mod projects;
 pub mod recovery;
 pub mod retrospective;
 pub mod schedules;

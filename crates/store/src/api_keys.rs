@@ -82,6 +82,20 @@ pub fn hash_token(token: &str) -> String {
 /// Returns [`AerieError::Invalid`] when the label is empty, and
 /// [`AerieError::Storage`] when the insert fails.
 pub async fn issue(pool: &SqlitePool, user_id: &str, label: &str) -> Result<Issued> {
+    issue_with(pool, user_id, label, false).await
+}
+
+/// Issues a key, with the admin role when it is asked for.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the insert fails.
+pub async fn issue_with(
+    pool: &SqlitePool,
+    user_id: &str,
+    label: &str,
+    admin: bool,
+) -> Result<Issued> {
     let label = label.trim();
     if label.is_empty() {
         return Err(AerieError::Invalid("an API key needs a label".to_owned()));
@@ -90,8 +104,8 @@ pub async fn issue(pool: &SqlitePool, user_id: &str, label: &str) -> Result<Issu
     let id = uuid::Uuid::new_v4().to_string();
     let hint = token.chars().take(HINT_CHARS).collect::<String>();
     sqlx::query(
-        "INSERT INTO api_keys (id, user_id, label, hint, secret_hash, created_at) \
-         VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO api_keys (id, user_id, label, hint, secret_hash, created_at, admin) \
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(user_id)
@@ -99,6 +113,7 @@ pub async fn issue(pool: &SqlitePool, user_id: &str, label: &str) -> Result<Issu
     .bind(&hint)
     .bind(hash_token(&token))
     .bind(now_unix())
+    .bind(i64::from(admin))
     .execute(pool)
     .await?;
     Ok(Issued { id, token, hint })
@@ -115,6 +130,8 @@ pub struct Verified {
     pub models: Vec<String>,
     /// The machines a tool call from this key may target. Empty means any.
     pub machines: Vec<String>,
+    /// True when the key may read the admin surface.
+    pub admin: bool,
 }
 
 /// Returns the key and its user when the token matches a live key.
@@ -128,7 +145,7 @@ pub struct Verified {
 pub async fn verify(pool: &SqlitePool, token: &str) -> Result<Option<Verified>> {
     let computed = hash_token(token);
     let row = sqlx::query(
-        "SELECT id, user_id, secret_hash, models_json, machines_json FROM api_keys \
+        "SELECT id, user_id, secret_hash, models_json, machines_json, admin FROM api_keys \
          WHERE secret_hash = ? AND revoked_at IS NULL",
     )
     .bind(&computed)
@@ -155,6 +172,7 @@ pub async fn verify(pool: &SqlitePool, token: &str) -> Result<Option<Verified>> 
         user_id,
         models: parse_list(models.as_deref())?,
         machines: parse_list(machines.as_deref())?,
+        admin: row.try_get::<i64, _>("admin")? == 1,
     }))
 }
 
@@ -395,6 +413,27 @@ mod tests {
     async fn revoking_an_unknown_key_is_not_found() {
         let (store, _user_id) = store_with_owner().await;
         assert!(revoke(store.pool(), "missing").await.is_err());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_admin_key_verifies_and_carries_its_role() {
+        // The insert that gained the admin column put the flag in the wrong position
+        // first, so every key it issued failed to verify. A round trip is the only
+        // thing that catches that: the column list and the binds have to agree.
+        let (store, user_id) = store_with_owner().await;
+        let plain = issue(store.pool(), &user_id, "chat").await.unwrap();
+        let admin = issue_with(store.pool(), &user_id, "ui", true)
+            .await
+            .unwrap();
+
+        let verified = verify(store.pool(), &plain.token).await.unwrap().unwrap();
+        assert_eq!(verified.key_id, plain.id);
+        assert!(!verified.admin);
+
+        let verified = verify(store.pool(), &admin.token).await.unwrap().unwrap();
+        assert_eq!(verified.key_id, admin.id);
+        assert!(verified.admin, "the admin role has to survive the insert");
         store.close().await;
     }
 }
