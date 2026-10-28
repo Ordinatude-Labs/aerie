@@ -152,7 +152,15 @@ cat >"$config" <<JSON
 }
 JSON
 if [ -n "$container_image" ]; then
-  python3 - "$config" "$container_image" <<'ADDCONTAINERS'
+  # The allowlist holds a reference pinned to the local image's digest, which is
+  # what the operator is told to paste in. The steps below then ask for the tag,
+  # and the digest is what runs.
+  pinned_image=$("$agent" --config "$config" image "$container_image" 2>/dev/null || true)
+  if [ -z "$pinned_image" ]; then
+    echo "$prog: the agent did not print a pinned reference for $container_image" >&2
+    exit 1
+  fi
+  python3 - "$config" "$pinned_image" <<'ADDCONTAINERS'
 import json, sys
 path, image = sys.argv[1], sys.argv[2]
 with open(path) as handle:
@@ -376,6 +384,20 @@ if [ -n "$container_image" ]; then
     exit 1
   fi
   step "the container has no interface except the loopback"
+  # A caller that names another digest is asking for another image, and the
+  # allowlist entry is not it.
+  if "$hub" --data-dir "$dir" run --machine "$machine" --cwd "$work" \
+    --container "$container_image@sha256:0000000000000000000000000000000000000000000000000000000000000000" \
+    -- date >"$dir/container-pin.out" 2>"$dir/container-pin.err"; then
+    echo "$prog: a digest that is not the pinned one was accepted" >&2
+    exit 1
+  fi
+  if ! grep -q "not in this agent" "$dir/container-pin.err"; then
+    echo "$prog: the refusal of another digest did not name the allowlist:" >&2
+    sed -n '1,10p' "$dir/container-pin.err" >&2
+    exit 1
+  fi
+  step "a request that pinned another digest was refused"
 # The two features together: a schedule that asks for a container, with nobody
 # connected. This is the case the owner asked for — work that runs on a machine
 # when no computer is open.

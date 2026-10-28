@@ -25,7 +25,7 @@ Containers are off until the agent names an image. In the agent config:
 | Field | Meaning |
 | --- | --- |
 | `runtime` | `auto`, `podman`, or `docker`. `auto` prefers `podman`, because a rootless runtime needs no daemon and no `docker` group. |
-| `images` | The allowlist. A job that names another image is refused **by the agent**, before anything starts. |
+| `images` | The allowlist. A job that names another image is refused **by the agent**, before anything starts. Pin each entry to a digest — see below. |
 | `image` | The image a job gets when it asks for a container and names no image. It must be in `images`. |
 | `memory_mb`, `cpus`, `pids` | The limits passed to the runtime. The defaults are 512 MiB, one core, and 128 processes. |
 
@@ -35,6 +35,28 @@ or the reason it will refuse every container job.
 The image must already be on the machine. Aerie never pulls one for a job: a pull
 is a network fetch of unreviewed content, and it would happen while nobody is
 watching.
+
+## Pin the digest
+
+A tag is a name a registry may move. A digest is the image. Ask the agent for the
+local image's digest-qualified reference and paste it into `images`:
+
+```
+aerie-agent --config /etc/aerie/agent.json image docker.io/library/alpine:3.20
+docker.io/library/alpine:3.20@sha256:d9e853e8...
+```
+
+The allowlist entry is what runs, so:
+
+- A job that asks for `alpine:3.20` gets the pinned digest. The tag it typed is a
+  way to name the entry, not a way to reach another image.
+- A job that asks for a different digest is refused. Substituting the pinned one
+  would run an image the caller did not name.
+- `aerie-agent doctor` warns about every allowlist entry that is not pinned.
+
+Pinning by digest only helps if the image is already local. The agent does not
+check that the local image still matches the digest at run time — the runtime does,
+because it resolves the reference.
 
 ## What a container job gets
 
@@ -90,9 +112,8 @@ container running when its client is killed, so the removal is not optional.
 
 ## What is not built
 
-- An image pull, an image digest pin, or an image signature check. The allowlist
-  matches a name and a tag, so pin a digest in the list if the image can change
-  under you.
+- An image pull, and an image signature check. A pin is a digest in the allowlist;
+  nothing verifies who built the image behind it.
 - Per-job volume mounts beyond the working directory, a read-only root
   filesystem, or a custom seccomp profile.
 - A container per job on Windows. The flags are built from a Unix identity, and

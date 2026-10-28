@@ -1921,7 +1921,12 @@ the agent's data directory — the last because that mount is writable and the m
 key lives there. A cancel or a timeout kills the process group and then removes the
 container by the identifier the run wrote down.
 
-Not built: an image pull or digest pin, volumes beyond the working directory, a
+An allowlist entry may pin a digest: `aerie-agent image <reference>` prints the local
+image's `name:tag@sha256:...`, the run uses the allowlist entry rather than the request,
+a request that pins a different digest is refused, and the doctor warns about entries
+that are not pinned.
+
+Not built: an image pull or signature check, volumes beyond the working directory, a
 read-only root filesystem, a custom seccomp profile, container jobs on Windows, and a
 per-machine container queue. `docs/operations/containers.md` states the same list.
 

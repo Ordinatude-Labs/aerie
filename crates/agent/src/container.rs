@@ -48,12 +48,6 @@ pub fn cidfile(data_dir: &Path, job_id: &str) -> PathBuf {
 /// none configured, or when the configured runtime is not on the path.
 pub fn runtime(config: &AgentConfig) -> Result<(&'static str, ContainerRuntime)> {
     let containers = &config.containers;
-    if !containers.enabled() {
-        return Err(AerieError::Config(
-            "this agent runs no containers; set `containers.image` and `containers.images` in its config"
-                .to_owned(),
-        ));
-    }
     let chosen = match containers.runtime {
         ContainerRuntime::Auto => {
             if which("podman").is_some() {
@@ -103,12 +97,47 @@ pub fn image(containers: &ContainerConfig, requested: Option<&str>) -> Result<St
             )
         })?,
     };
-    if !containers.images.iter().any(|allowed| allowed == wanted) {
-        return Err(AerieError::PolicyDenied(format!(
-            "the image {wanted} is not in this agent's `containers.images` list, so the job was refused"
-        )));
+    // A request may name the reference the operator wrote, with or without its
+    // digest. The run uses the allowlist entry, so a pinned digest wins over a
+    // tag that a registry could have moved under it.
+    if let Some(allowed) = containers
+        .images
+        .iter()
+        .find(|allowed| allowed.as_str() == wanted)
+    {
+        return Ok(allowed.clone());
     }
-    Ok(wanted.to_owned())
+    // A request that pins a digest is asking for that exact image. Mapping it to
+    // another digest because the tag matches would run something the caller did
+    // not name.
+    if !is_pinned(wanted)
+        && let Some(allowed) = containers
+            .images
+            .iter()
+            .find(|allowed| reference_base(allowed) == reference_base(wanted))
+    {
+        return Ok(allowed.clone());
+    }
+    Err(AerieError::PolicyDenied(format!(
+        "the image {wanted} is not in this agent's `containers.images` list, so the job was refused"
+    )))
+}
+
+/// Returns the part of an image reference before an `@sha256:` digest.
+///
+/// `alpine:3.20@sha256:abc` and `alpine:3.20` name the same reference in two
+/// forms: one lets the tag move, the other does not.
+#[must_use]
+pub fn reference_base(reference: &str) -> &str {
+    reference
+        .split_once('@')
+        .map_or(reference, |(base, _)| base)
+}
+
+/// Returns true when an image reference pins a digest.
+#[must_use]
+pub fn is_pinned(reference: &str) -> bool {
+    reference.contains("@sha256:")
 }
 
 /// Builds the runtime arguments for one container job.
@@ -131,6 +160,12 @@ pub fn launch(
     if argv.is_empty() {
         return Err(AerieError::Invalid(
             "a container job names no command".to_owned(),
+        ));
+    }
+    if !config.containers.enabled() {
+        return Err(AerieError::Config(
+            "this agent runs no containers; set `containers.image` and `containers.images` in its config"
+                .to_owned(),
         ));
     }
     let (binary, runtime_kind) = runtime(config)?;
@@ -273,6 +308,32 @@ mod tests {
     }
 
     #[test]
+    fn a_pinned_allowlist_entry_is_used_when_a_job_asks_for_the_tag() {
+        // The operator pins a digest; a caller asks for the tag. The run must use
+        // the digest, or the pin means nothing.
+        let containers = ContainerConfig {
+            image: Some("alpine:3.20@sha256:aaaa".to_owned()),
+            images: vec!["alpine:3.20@sha256:aaaa".to_owned(), "debian:12".to_owned()],
+            ..ContainerConfig::default()
+        };
+        assert_eq!(
+            image(&containers, Some("alpine:3.20")).unwrap(),
+            "alpine:3.20@sha256:aaaa"
+        );
+        assert_eq!(
+            image(&containers, Some("alpine:3.20@sha256:aaaa")).unwrap(),
+            "alpine:3.20@sha256:aaaa"
+        );
+        assert_eq!(image(&containers, None).unwrap(), "alpine:3.20@sha256:aaaa");
+        // A digest that is not the pinned one is a different image.
+        let error = image(&containers, Some("alpine:3.20@sha256:bbbb")).unwrap_err();
+        assert!(error.to_string().contains("bbbb"), "{error}");
+        assert_eq!(reference_base("alpine:3.20@sha256:aaaa"), "alpine:3.20");
+        assert!(is_pinned("alpine@sha256:aaaa"));
+        assert!(!is_pinned("alpine:3.20"));
+    }
+
+    #[test]
     fn an_image_outside_the_allowlist_is_refused_by_name() {
         let error = image(&config().containers, Some("ubuntu:24.04")).unwrap_err();
         assert!(error.to_string().contains("ubuntu:24.04"), "{error}");
@@ -368,7 +429,8 @@ mod tests {
     fn containers_that_are_off_refuse_a_container_job() {
         let config = AgentConfig::default();
         assert!(!config.containers.enabled());
-        let error = runtime(&config).unwrap_err();
+        let argv = argv();
+        let error = launch(&config, None, "/etc", &argv, "job-1").unwrap_err();
         assert!(error.to_string().contains("runs no containers"), "{error}");
     }
 }

@@ -252,15 +252,37 @@ pub fn doctor(config_path: Option<&Path>) -> Result<Report> {
     // refused job with no hint about the machine.
     if config.containers.enabled() {
         match crate::container::runtime(&config) {
-            Ok((binary, kind)) => report.push(Finding::pass(
-                "containers",
-                &format!(
-                    "{binary} ({}) runs {}, with {} image(s) allowed",
-                    kind.as_str(),
-                    config.containers.image.as_deref().unwrap_or(""),
-                    config.containers.images.len()
-                ),
-            )),
+            Ok((binary, kind)) => {
+                let unpinned: Vec<&str> = config
+                    .containers
+                    .images
+                    .iter()
+                    .filter(|image| !crate::container::is_pinned(image))
+                    .map(String::as_str)
+                    .collect();
+                report.push(Finding::pass(
+                    "containers",
+                    &format!(
+                        "{binary} ({}) runs {}, with {} image(s) allowed",
+                        kind.as_str(),
+                        config.containers.image.as_deref().unwrap_or(""),
+                        config.containers.images.len()
+                    ),
+                ));
+                // A tag is a name a registry may move. The digest is the image.
+                if !unpinned.is_empty() {
+                    report.push(Finding::warn(
+                        "container-pins",
+                        &format!(
+                            "{} allowlist entr{} not pinned to a digest: {}",
+                            unpinned.len(),
+                            if unpinned.len() == 1 { "y is" } else { "ies are" },
+                            unpinned.join(", ")
+                        ),
+                        "run `aerie-agent image <reference>` and paste the result into containers.images",
+                    ));
+                }
+            }
             Err(error) => report.push(Finding::fail(
                 "containers",
                 error.message(),

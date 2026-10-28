@@ -96,6 +96,14 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Print an image reference that pins the local image's digest.
+    ///
+    /// Paste the result into `containers.images`. A tag can move; a digest
+    /// cannot, so a pinned entry runs the image the operator reviewed.
+    Image {
+        /// The image reference, for example `docker.io/library/alpine:3.20`.
+        reference: String,
+    },
     /// Explain the decision for one command without running it.
     Explain {
         /// The command and its arguments.
@@ -184,6 +192,7 @@ fn main() -> ExitCode {
         Command::Resume => agent_resume(cli.config.as_deref()),
         Command::Hold { action } => agent_hold(cli.config.as_deref(), action),
         Command::Persist { action } => agent_persist(cli.config.as_deref(), action),
+        Command::Image { reference } => agent_image(cli.config.as_deref(), &reference),
         Command::Explain { argv } => doctor::explain(cli.config.as_deref(), &argv),
         Command::Run { timeout, argv } => run_job(cli.config.as_deref(), &argv, timeout),
         Command::Enrol {
@@ -405,6 +414,37 @@ enum PersistAction {
     Check,
     /// List the baseline without touching a file.
     Status,
+}
+
+/// Prints the reference with the local image's digest.
+///
+/// The runtime is the authority: it reads the local store, so the digest printed
+/// here is the digest of the image that would run.
+fn agent_image(config_path: Option<&std::path::Path>, reference: &str) -> aerie_core::Result<()> {
+    let config = config::AgentConfig::load(config_path)?;
+    let (binary, _) = container::runtime(&config)?;
+    let output = std::process::Command::new(binary)
+        .args(["image", "inspect", "--format", "{{.Digest}}", reference])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| aerie_core::AerieError::Storage(format!("{binary} image inspect: {e}")))?;
+    if !output.status.success() {
+        let message = String::from_utf8_lossy(&output.stderr);
+        return Err(aerie_core::AerieError::NotFound(format!(
+            "the local {reference}: {}",
+            message.trim()
+        )));
+    }
+    let digest = String::from_utf8_lossy(&output.stdout);
+    let digest = digest.trim();
+    if !digest.starts_with("sha256:") {
+        return Err(aerie_core::AerieError::Invalid(format!(
+            "{reference} reports the digest {digest}, which is not a sha256 digest"
+        )));
+    }
+    let base = container::reference_base(reference);
+    println!("{base}@{digest}");
+    Ok(())
 }
 
 /// The actions of `aerie-agent hold`.
