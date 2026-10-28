@@ -866,6 +866,17 @@ pub enum ApiKeyAction {
     },
     /// List the keys. The list never holds a token.
     List,
+    /// Limit what a key may ask for. A list that is not given clears that limit.
+    Scope {
+        /// The key identifier from `apikey list`.
+        id: String,
+        /// A model the key may ask for. Repeat for each.
+        #[arg(long = "model")]
+        model: Vec<String>,
+        /// A machine the key may target. Repeat for each.
+        #[arg(long = "machine")]
+        machine: Vec<String>,
+    },
     /// Revoke one key.
     Revoke {
         /// The key identifier from `apikey list`.
@@ -5767,6 +5778,23 @@ async fn run_api_key(pool: &sqlx::SqlitePool, action: ApiKeyAction) -> Result<()
                 };
                 println!("{id}\t{label}\t{hint}\t{state}");
             }
+            Ok(())
+        }
+        ApiKeyAction::Scope { id, model, machine } => {
+            aerie_store::api_keys::set_scopes(pool, &id, &model, &machine).await?;
+            append_audit(
+                pool,
+                None,
+                None,
+                "api_key.scoped",
+                &json!({"key_id": id, "models": model, "machines": machine}),
+            )
+            .await?;
+            println!(
+                "{id}: {} model(s), {} machine(s)",
+                model.len(),
+                machine.len()
+            );
             Ok(())
         }
         ApiKeyAction::Revoke { id } => {

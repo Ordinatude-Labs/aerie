@@ -111,6 +111,10 @@ pub struct Verified {
     pub key_id: String,
     /// The user that the key belongs to.
     pub user_id: String,
+    /// The models this key may ask for. Empty means any.
+    pub models: Vec<String>,
+    /// The machines a tool call from this key may target. Empty means any.
+    pub machines: Vec<String>,
 }
 
 /// Returns the key and its user when the token matches a live key.
@@ -124,7 +128,7 @@ pub struct Verified {
 pub async fn verify(pool: &SqlitePool, token: &str) -> Result<Option<Verified>> {
     let computed = hash_token(token);
     let row = sqlx::query(
-        "SELECT id, user_id, secret_hash FROM api_keys \
+        "SELECT id, user_id, secret_hash, models_json, machines_json FROM api_keys \
          WHERE secret_hash = ? AND revoked_at IS NULL",
     )
     .bind(&computed)
@@ -144,10 +148,63 @@ pub async fn verify(pool: &SqlitePool, token: &str) -> Result<Option<Verified>> 
         .bind(&id)
         .execute(pool)
         .await?;
+    let models: Option<String> = row.try_get("models_json")?;
+    let machines: Option<String> = row.try_get("machines_json")?;
     Ok(Some(Verified {
         key_id: id,
         user_id,
+        models: parse_list(models.as_deref())?,
+        machines: parse_list(machines.as_deref())?,
     }))
+}
+
+/// Reads a stored list, which is either NULL or a JSON array of strings.
+fn parse_list(text: Option<&str>) -> Result<Vec<String>> {
+    let Some(text) = text else {
+        return Ok(Vec::new());
+    };
+    serde_json::from_str(text).map_err(|e| AerieError::Storage(format!("api key scope: {e}")))
+}
+
+/// Sets what one key may ask for.
+///
+/// An empty list clears that limit.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for an empty entry, and [`AerieError::NotFound`]
+/// for an unknown key.
+pub async fn set_scopes(
+    pool: &SqlitePool,
+    id: &str,
+    models: &[String],
+    machines: &[String],
+) -> Result<()> {
+    for entry in models.iter().chain(machines.iter()) {
+        if entry.trim().is_empty() {
+            return Err(AerieError::Invalid(
+                "a scope holds an empty entry".to_owned(),
+            ));
+        }
+    }
+    let models_json = (!models.is_empty())
+        .then(|| serde_json::to_string(models))
+        .transpose()
+        .map_err(|e| AerieError::Storage(format!("api key scope: {e}")))?;
+    let machines_json = (!machines.is_empty())
+        .then(|| serde_json::to_string(machines))
+        .transpose()
+        .map_err(|e| AerieError::Storage(format!("api key scope: {e}")))?;
+    let result = sqlx::query("UPDATE api_keys SET models_json = ?, machines_json = ? WHERE id = ?")
+        .bind(models_json)
+        .bind(machines_json)
+        .bind(id)
+        .execute(pool)
+        .await?;
+    if result.rows_affected() != 1 {
+        return Err(AerieError::NotFound(format!("api key {id}")));
+    }
+    Ok(())
 }
 
 /// Revokes one key.

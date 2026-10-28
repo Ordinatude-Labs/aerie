@@ -95,6 +95,10 @@ pub struct Caller {
     pub key_id: String,
     /// The user that the key belongs to.
     pub user_id: String,
+    /// The models this key may ask for. Empty means any.
+    pub models: Vec<String>,
+    /// The machines a tool call from this key may target. Empty means any.
+    pub machines: Vec<String>,
 }
 
 /// A token bucket for one key.
@@ -224,6 +228,8 @@ impl Api for Hub {
             .map(|verified| Caller {
                 key_id: verified.key_id,
                 user_id: verified.user_id,
+                models: verified.models,
+                machines: verified.machines,
             }))
     }
 
@@ -730,6 +736,16 @@ async fn chat<A: Api>(
         Ok(pair) => pair,
         Err(response) => return response,
     };
+    // The key's model scope and the machine header are checked before the provider is
+    // reached, so a key that may not use a model never spends a token on it.
+    if let Some(requested) = requested_model(&raw[end..])
+        && let Err(response) = model_allowed(&caller, &requested)
+    {
+        return response;
+    }
+    if let Err(response) = machine_scope(&caller, headers) {
+        return response;
+    }
     let user_id = caller.user_id;
 
     let body = &raw[end..];
@@ -818,6 +834,72 @@ async fn embeddings<A: Api>(
 ///
 /// A request without a valid key gets one refusal row and the reply for the
 /// caller.
+/// Returns the model name a chat request asked for, when it named one.
+///
+/// The hub ignores the name — it uses the configured provider model — but a key's
+/// scope is written in terms of the name a client sends, so the name is read before
+/// the request is answered.
+fn requested_model(body: &[u8]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    value
+        .get("model")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+}
+
+/// The header that narrows which machines a request may target.
+const MACHINES_HEADER: &str = "x-aerie-machines";
+
+/// Returns the machines a request may target, or a refusal.
+///
+/// The key's own scope and the header are both limits, so the answer is their
+/// intersection: a key limited to two machines cannot widen itself by sending a
+/// header, and a header cannot widen a key.
+fn machine_scope(caller: &Caller, headers: &[&str]) -> std::result::Result<Vec<String>, Response> {
+    let requested = match header_value(headers, MACHINES_HEADER) {
+        Some(value) => {
+            let list: Vec<String> = value
+                .split(',')
+                .map(|part| part.trim().to_owned())
+                .filter(|part| !part.is_empty())
+                .collect();
+            if list.is_empty() {
+                return Err(error_response(
+                    ApiErrorCode::InvalidRequest,
+                    "the machine header is empty; name a machine or omit it",
+                ));
+            }
+            list
+        }
+        None => return Ok(caller.machines.clone()),
+    };
+    if caller.machines.is_empty() {
+        return Ok(requested);
+    }
+    let allowed: Vec<String> = requested
+        .into_iter()
+        .filter(|machine| caller.machines.contains(machine))
+        .collect();
+    if allowed.is_empty() {
+        return Err(error_response(
+            ApiErrorCode::PolicyDenied,
+            "this API key may not target any of the machines in the header",
+        ));
+    }
+    Ok(allowed)
+}
+
+/// Returns a refusal when the key may not ask for this model.
+fn model_allowed(caller: &Caller, requested: &str) -> std::result::Result<(), Response> {
+    if caller.models.is_empty() || caller.models.iter().any(|model| model == requested) {
+        return Ok(());
+    }
+    Err(error_response(
+        ApiErrorCode::ModelNotFound,
+        format!("this API key may not use the model {requested}"),
+    ))
+}
+
 async fn authenticate<A: Api>(
     state: &A,
     headers: &[&str],
@@ -1456,6 +1538,10 @@ mod tests {
                 Ok(Some(Caller {
                     key_id: token.to_owned(),
                     user_id: "user-1".to_owned(),
+                    // The fake holds no scope, so every test keeps the behaviour it
+                    // had; a test that wants a scope builds one.
+                    models: Vec::new(),
+                    machines: Vec::new(),
                 }))
             } else {
                 Ok(None)
@@ -1562,6 +1648,69 @@ mod tests {
 
     const STREAM_BODY: &[u8] =
         br#"{"model":"ignored","messages":[{"role":"user","content":"hi"}],"stream":true}"#;
+
+    #[test]
+    fn a_model_scope_refuses_a_model_it_does_not_name() {
+        let caller = Caller {
+            key_id: "k".to_owned(),
+            user_id: "u".to_owned(),
+            models: vec!["aerie".to_owned()],
+            machines: Vec::new(),
+        };
+        assert!(model_allowed(&caller, "aerie").is_ok());
+        let response = model_allowed(&caller, "gpt-4o").unwrap_err();
+        assert_eq!(
+            response.status, 404,
+            "an unknown model is a 404 to a client"
+        );
+        // No scope means no limit.
+        let open = Caller {
+            models: Vec::new(),
+            ..caller.clone()
+        };
+        assert!(model_allowed(&open, "anything").is_ok());
+    }
+
+    #[test]
+    fn the_machine_header_and_the_key_scope_intersect() {
+        let caller = Caller {
+            key_id: "k".to_owned(),
+            user_id: "u".to_owned(),
+            models: Vec::new(),
+            machines: vec!["m-1".to_owned(), "m-2".to_owned()],
+        };
+        // No header: the key's own list.
+        assert_eq!(
+            machine_scope(&caller, &[]).unwrap_or_default(),
+            vec!["m-1".to_owned(), "m-2".to_owned()]
+        );
+        // A header narrows it.
+        assert_eq!(
+            machine_scope(&caller, &["X-Aerie-Machines: m-2"]).unwrap_or_default(),
+            vec!["m-2".to_owned()]
+        );
+        // A header cannot widen it.
+        let response = machine_scope(&caller, &["X-Aerie-Machines: m-9"]).unwrap_err();
+        assert_eq!(response.status, 403);
+        // An empty header is a mistake, not a wildcard.
+        let response = machine_scope(&caller, &["X-Aerie-Machines:  "]).unwrap_err();
+        assert_eq!(response.status, 400);
+    }
+
+    #[test]
+    fn an_unscoped_key_is_narrowed_by_the_header_alone() {
+        let caller = Caller {
+            key_id: "k".to_owned(),
+            user_id: "u".to_owned(),
+            models: Vec::new(),
+            machines: Vec::new(),
+        };
+        assert_eq!(
+            machine_scope(&caller, &["X-Aerie-Machines: m-3"]).unwrap_or_default(),
+            vec!["m-3".to_owned()]
+        );
+        assert!(machine_scope(&caller, &[]).unwrap_or_default().is_empty());
+    }
 
     fn chat_head(origin: Option<&str>, length: usize) -> String {
         let origin = origin
