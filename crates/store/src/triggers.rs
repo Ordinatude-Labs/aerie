@@ -40,6 +40,10 @@ pub struct Trigger {
     pub fired: i64,
     /// When it last fired.
     pub last_fired_at: Option<i64>,
+    /// The version of the secret. A rotation increments it.
+    pub secret_version: i64,
+    /// How many events a rolling minute allows. Zero is no limit.
+    pub per_minute: i64,
 }
 
 /// The values needed to add a trigger.
@@ -58,11 +62,13 @@ pub struct NewTrigger<'a> {
 
 /// Derives the secret that signs a request for one trigger.
 ///
-/// The value is stable for one master key and one identifier, so the operator
-/// prints it once and the hub recomputes it on every request.
+/// The value is stable for one master key, one identifier, and one version, so the
+/// operator prints it once and the hub recomputes it on every request. A rotation
+/// increments the version, which retires the old secret without moving the URL.
 #[must_use]
-pub fn secret(master: &MasterKey, trigger_id: &str) -> String {
-    let key = expand_sha256_32(SALT, trigger_id.as_bytes(), master.expose());
+pub fn secret(master: &MasterKey, trigger_id: &str, version: i64) -> String {
+    let info = format!("{trigger_id}:{version}");
+    let key = expand_sha256_32(SALT, info.as_bytes(), master.expose());
     aerie_core::hash::hex_encode(&key)
 }
 
@@ -149,7 +155,73 @@ fn row_to_trigger(row: &sqlx::sqlite::SqliteRow) -> Result<Trigger> {
             .map(|image| image.unwrap_or_default()),
         fired: row.try_get("fired")?,
         last_fired_at: row.try_get("last_fired_at")?,
+        secret_version: row.try_get("secret_version")?,
+        per_minute: row.try_get("per_minute")?,
     })
+}
+
+/// Retires the current secret and returns the trigger with a new version.
+///
+/// The old secret stops working at once: there is one live secret per trigger, so a
+/// rotation is a revocation and a reissue in one step.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when no trigger has that name.
+pub async fn rotate(pool: &SqlitePool, name: &str) -> Result<Trigger> {
+    let result =
+        sqlx::query("UPDATE triggers SET secret_version = secret_version + 1 WHERE name = ?")
+            .bind(name)
+            .execute(pool)
+            .await?;
+    if result.rows_affected() != 1 {
+        return Err(AerieError::NotFound(format!("trigger {name}")));
+    }
+    get_by_name(pool, name).await
+}
+
+/// Sets how many events a rolling minute allows. Zero turns the throttle off.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a negative limit, and
+/// [`AerieError::NotFound`] when no trigger has that name.
+pub async fn set_per_minute(pool: &SqlitePool, name: &str, per_minute: i64) -> Result<Trigger> {
+    if per_minute < 0 {
+        return Err(AerieError::Invalid(
+            "a trigger allows a count of events, not a negative one".to_owned(),
+        ));
+    }
+    let result = sqlx::query("UPDATE triggers SET per_minute = ? WHERE name = ?")
+        .bind(per_minute)
+        .bind(name)
+        .execute(pool)
+        .await?;
+    if result.rows_affected() != 1 {
+        return Err(AerieError::NotFound(format!("trigger {name}")));
+    }
+    get_by_name(pool, name).await
+}
+
+/// Returns how many events the trigger accepted in the last `window_secs`.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn recent_events(
+    pool: &SqlitePool,
+    trigger_id: &str,
+    now: i64,
+    window_secs: i64,
+) -> Result<i64> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM trigger_events WHERE trigger_id = ? AND seen_at > ?",
+    )
+    .bind(trigger_id)
+    .bind(now - window_secs)
+    .fetch_one(pool)
+    .await?;
+    Ok(count)
 }
 
 /// Returns every trigger, in name order.

@@ -2710,8 +2710,14 @@ state, the policy engine, and the approval rule — and a trigger can never appr
 unattended work must be R0 or R1. Every attempt writes `trigger.fired` or
 `trigger.refused`.
 
-Not built: rotation that keeps the trigger identifier, a per-trigger rate limit, a body
-schema or filter, and the API-ping, machine-event, and connector sources.
+A rotation keeps the URL: the derivation covers `<identifier>:<version>`, so
+`trigger rotate` retires the old secret at once and the identifier does not move. Each
+trigger allows 60 accepted events a rolling minute by default, counted from the replay
+table so the limit survives a restart and is shared by every process, and checked after
+the signature so an unsigned request cannot spend the budget.
+
+Not built: a body schema or filter, a limit shaped by anything other than a rolling
+minute, and the API-ping, machine-event, and connector sources.
 The table is narrower than the schema below: it holds no project, target kind,
 timezone, window, jitter, `max_runs`, `missed_run`, `overlap`, priority, budget, or
 latency class. Those columns arrive with the features that read them.

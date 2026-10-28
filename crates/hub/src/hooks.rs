@@ -51,6 +51,8 @@ pub enum Refusal {
     TooLarge,
     /// This event identifier was already accepted inside the window.
     Replay,
+    /// The trigger allows fewer events a minute than this caller is sending.
+    RateLimited,
     /// The trigger was accepted and the gate refused the work.
     Gate,
     /// The hub could not be reached.
@@ -64,6 +66,7 @@ impl Refusal {
         match self {
             Self::Unknown => 404,
             Self::Stale | Self::Signature | Self::Replay => 401,
+            Self::RateLimited => 429,
             Self::TooLarge => 413,
             Self::Gate => 409,
             Self::Unavailable => 503,
@@ -124,12 +127,20 @@ pub async fn handle(
     // The signature covers the timestamp and the body, so a captured header cannot
     // be reused with a different body inside the window, and the secret itself never
     // travels: it is the key, not the value.
-    let secret = aerie_store::triggers::secret(master, &trigger.id);
+    let secret = aerie_store::triggers::secret(master, &trigger.id, trigger.secret_version);
     let body_text = String::from_utf8_lossy(body);
     if !aerie_policy::grant::verify(secret.as_bytes(), &[timestamp, &body_text], signature) {
         return refuse(pool, &trigger, Refusal::Signature).await;
     }
 
+    // The throttle sits after the signature: a stranger who cannot sign must not be
+    // able to spend the trigger's budget.
+    if trigger.per_minute > 0 {
+        let recent = aerie_store::triggers::recent_events(pool, &trigger.id, now, 60).await?;
+        if recent >= trigger.per_minute {
+            return refuse(pool, &trigger, Refusal::RateLimited).await;
+        }
+    }
     // The event identifier is the caller's, so one delivery can be retried with the
     // same identifier and a second one is refused. Without a header the body is the
     // identity, which is enough to stop a replay of an identical request.
@@ -280,8 +291,14 @@ mod tests {
         }
     }
 
-    fn sign(master: &aerie_store::MasterKey, id: &str, timestamp: i64, body: &[u8]) -> String {
-        let secret = aerie_store::triggers::secret(master, id);
+    fn sign(
+        master: &aerie_store::MasterKey,
+        id: &str,
+        version: i64,
+        timestamp: i64,
+        body: &[u8],
+    ) -> String {
+        let secret = aerie_store::triggers::secret(master, id, version);
         let body = String::from_utf8_lossy(body).into_owned();
         let stamp = timestamp.to_string();
         // What the operator's tool does: HMAC over `<timestamp>.<body>`, keyed with
@@ -298,7 +315,13 @@ mod tests {
             ("x-aerie-timestamp".to_owned(), timestamp.to_string()),
             (
                 "x-aerie-signature".to_owned(),
-                sign(&fixture.master, &trigger.id, timestamp, body),
+                sign(
+                    &fixture.master,
+                    &trigger.id,
+                    trigger.secret_version,
+                    timestamp,
+                    body,
+                ),
             ),
         ]
     }
@@ -369,7 +392,8 @@ mod tests {
         let fixture = fixture().await;
         let now = now_unix();
         let trigger = get_by_name(&fixture.pool, "deploy").await.unwrap();
-        let bare = aerie_store::triggers::secret(&fixture.master, &trigger.id);
+        let bare =
+            aerie_store::triggers::secret(&fixture.master, &trigger.id, trigger.secret_version);
         let headers = vec![
             ("x-aerie-timestamp".to_owned(), now.to_string()),
             ("x-aerie-signature".to_owned(), bare),
@@ -469,6 +493,126 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(outcome, Outcome::Refused(Refusal::TooLarge));
+        fixture.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_rotation_retires_the_old_secret_and_keeps_the_url() {
+        let fixture = fixture().await;
+        let now = now_unix();
+        let old_headers = headers(&fixture, now, b"{}").await;
+
+        let rotated = aerie_store::triggers::rotate(&fixture.pool, "deploy")
+            .await
+            .unwrap();
+        assert_eq!(rotated.secret_version, 2);
+        assert_eq!(rotated.name, "deploy", "the URL does not move");
+
+        // The old signature is refused.
+        let old = handle(
+            fixture.dir.path(),
+            &fixture.pool,
+            &fixture.master,
+            "deploy",
+            &old_headers,
+            b"{}",
+        )
+        .await
+        .unwrap();
+        assert_eq!(old, Outcome::Refused(Refusal::Signature));
+
+        // The new one passes verification.
+        let fresh = headers(&fixture, now, b"{}").await;
+        let new = handle(
+            fixture.dir.path(),
+            &fixture.pool,
+            &fixture.master,
+            "deploy",
+            &fresh,
+            b"{}",
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                new,
+                Outcome::Refused(Refusal::Gate) | Outcome::Refused(Refusal::Unavailable)
+            ),
+            "{new:?}"
+        );
+        fixture.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_trigger_over_its_limit_is_refused_after_the_signature() {
+        let fixture = fixture().await;
+        aerie_store::triggers::set_per_minute(&fixture.pool, "deploy", 1)
+            .await
+            .unwrap();
+        let now = now_unix();
+        // One accepted event, then a second in the same minute.
+        assert!(
+            aerie_store::triggers::accept_event(&fixture.pool, "t", "e1", now, 600)
+                .await
+                .unwrap()
+        );
+        let trigger = get_by_name(&fixture.pool, "deploy").await.unwrap();
+        assert!(
+            aerie_store::triggers::accept_event(&fixture.pool, &trigger.id, "e1", now, 600)
+                .await
+                .unwrap()
+        );
+
+        let headers = headers(&fixture, now, b"{}").await;
+        let outcome = handle(
+            fixture.dir.path(),
+            &fixture.pool,
+            &fixture.master,
+            "deploy",
+            &headers,
+            b"{}",
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, Outcome::Refused(Refusal::RateLimited));
+        fixture.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_unsigned_request_does_not_spend_the_limit() {
+        // The throttle is checked after the signature, so a stranger cannot use it
+        // to lock the real caller out.
+        let fixture = fixture().await;
+        aerie_store::triggers::set_per_minute(&fixture.pool, "deploy", 1)
+            .await
+            .unwrap();
+        let now = now_unix();
+        let trigger = get_by_name(&fixture.pool, "deploy").await.unwrap();
+        aerie_store::triggers::accept_event(&fixture.pool, &trigger.id, "e1", now, 600)
+            .await
+            .unwrap();
+        let bad = vec![
+            ("x-aerie-timestamp".to_owned(), now.to_string()),
+            (
+                "x-aerie-signature".to_owned(),
+                format!("sha256={}", "0".repeat(64)),
+            ),
+        ];
+        let outcome = handle(
+            fixture.dir.path(),
+            &fixture.pool,
+            &fixture.master,
+            "deploy",
+            &bad,
+            b"{}",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome,
+            Outcome::Refused(Refusal::Signature),
+            "the signature is checked first"
+        );
         fixture.store.close().await;
     }
 

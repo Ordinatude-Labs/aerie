@@ -613,6 +613,7 @@ async fn hook<A: Api>(
                 crate::hooks::Refusal::Signature => "the signature does not match",
                 crate::hooks::Refusal::TooLarge => "the body is too large",
                 crate::hooks::Refusal::Replay => "this event was already accepted",
+                crate::hooks::Refusal::RateLimited => "this trigger is over its rate limit",
                 crate::hooks::Refusal::Gate => "the hub refused the work",
                 crate::hooks::Refusal::Unavailable => "the hub is not serving",
             };

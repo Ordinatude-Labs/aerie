@@ -61,6 +61,7 @@ before anything is read from the database except the trigger itself.
 | `401` | Stale timestamp, wrong signature, or a replay. |
 | `404` | No such trigger, or it is switched off. |
 | `409` | The hub's gate refused the work. The audit row says why. |
+| `429` | The trigger is over its rate limit. |
 | `413` | The body is larger than 64 KiB. |
 | `503` | The hub is not serving, so nothing can be queued. Retry. |
 
@@ -71,15 +72,39 @@ before anything is read from the database except the trigger itself.
 | `trigger add <name> [--machine <id>] [--cwd <dir>] [--container [IMAGE]] -- <argv>` | Add one, and print its secret. |
 | `trigger list [--json]` | Show every trigger, its state, and how many times it fired. |
 | `trigger secret <name>` | Print the signing secret again. |
+| `trigger rotate <name>` | Retire the current secret and print the new one. The URL does not move. |
+| `trigger limit <name> <n>` | Allow `n` accepted events a rolling minute. `0` turns the limit off. |
 | `trigger enable <name> [--off]` | Switch it on or off. A disabled trigger answers `404`, so a scanner learns nothing. |
 | `trigger remove <name>` | Delete it and its replay history. |
 
-A weaker secret is not an option: there is no `rotate` that keeps the trigger,
-because the identifier is part of the derivation. Remove and add it again — the old
-secret stops working the moment the row is gone.
+## Rotation
+
+```
+aerie-hub trigger rotate deploy
+deploy
+d2509339…
+```
+
+The secret is derived from the master key and `<identifier>:<version>`, so a rotation
+increments the version and the old secret stops working **at once**. The identifier,
+and therefore the URL, does not move, so a CI job keeps its configuration. There is
+one live secret per trigger — rotation is a revocation and a reissue in one step, and
+nothing accepts the old secret "for a while". Audit row: `trigger.rotated`.
+
+## Rate limit
+
+Every trigger allows **60 accepted events a rolling minute** by default.
+`trigger limit <name> <n>` changes it and `0` turns it off. Over the limit the answer
+is `429`, recorded as `trigger.refused` with the reason.
+
+The count is durable, in the replay table, so it holds across a restart and across
+processes rather than living in one process's memory. It is checked **after** the
+signature: a stranger who cannot sign cannot spend the trigger's budget or lock the
+real caller out.
 
 ## What is not built
 
-- Rotation that preserves the trigger identifier and its URL.
-- A per-trigger rate limit, a payload schema, and a filter on the body.
+- A payload schema, and a filter on the body.
+- A rate limit that is not a rolling minute: there is no per-hour or burst-shaped
+  limit, and no separate budget for refused requests.
 - API-ping, machine-event, and connector triggers.

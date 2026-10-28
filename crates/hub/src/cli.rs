@@ -534,6 +534,18 @@ pub enum TriggerAction {
         /// The trigger name.
         name: String,
     },
+    /// Retire the current secret and print the new one. The URL does not move.
+    Rotate {
+        /// The trigger name.
+        name: String,
+    },
+    /// Set how many events a rolling minute allows. Zero turns the limit off.
+    Limit {
+        /// The trigger name.
+        name: String,
+        /// The number of accepted events a minute.
+        per_minute: i64,
+    },
     /// Switch a trigger on or off.
     Enable {
         /// The trigger name.
@@ -4799,7 +4811,8 @@ async fn run_trigger(
             )
             .await?;
             let master = open_master_key(data_dir)?;
-            let secret = aerie_store::triggers::secret(&master, &trigger.id);
+            let secret =
+                aerie_store::triggers::secret(&master, &trigger.id, trigger.secret_version);
             append_audit(
                 pool,
                 Some(&actor),
@@ -4829,6 +4842,8 @@ async fn run_trigger(
                             "container": trigger.container,
                             "fired": trigger.fired,
                             "last_fired_at": trigger.last_fired_at,
+                            "secret_version": trigger.secret_version,
+                            "per_minute": trigger.per_minute,
                         })
                     );
                 } else {
@@ -4846,7 +4861,63 @@ async fn run_trigger(
         TriggerAction::Secret { name } => {
             let trigger = aerie_store::triggers::get_by_name(pool, &name).await?;
             let master = open_master_key(data_dir)?;
-            println!("{}", aerie_store::triggers::secret(&master, &trigger.id));
+            println!(
+                "{}",
+                aerie_store::triggers::secret(&master, &trigger.id, trigger.secret_version)
+            );
+            Ok(())
+        }
+        TriggerAction::Rotate { name } => {
+            let trigger = aerie_store::triggers::rotate(pool, &name).await?;
+            let master = open_master_key(data_dir)?;
+            let secret =
+                aerie_store::triggers::secret(&master, &trigger.id, trigger.secret_version);
+            append_audit(
+                pool,
+                Some(&actor),
+                trigger.machine_id.as_deref(),
+                "trigger.rotated",
+                &json!({
+                    "trigger": trigger.name,
+                    "trigger_id": trigger.id,
+                    "secret_version": trigger.secret_version,
+                }),
+            )
+            .await?;
+            // The old secret stops working now, so this is the only chance to keep
+            // the new one.
+            println!("{}", trigger.name);
+            println!("{secret}");
+            Ok(())
+        }
+        TriggerAction::Limit { name, per_minute } => {
+            let trigger = aerie_store::triggers::set_per_minute(pool, &name, per_minute).await?;
+            append_audit(
+                pool,
+                Some(&actor),
+                None,
+                "trigger.limit",
+                &json!({
+                    "trigger": trigger.name,
+                    "trigger_id": trigger.id,
+                    "per_minute": trigger.per_minute,
+                }),
+            )
+            .await?;
+            println!(
+                "{} {}{}",
+                trigger.name,
+                if trigger.per_minute == 0 {
+                    "no limit".to_owned()
+                } else {
+                    trigger.per_minute.to_string()
+                },
+                if trigger.per_minute == 0 {
+                    ""
+                } else {
+                    " events a minute"
+                }
+            );
             Ok(())
         }
         TriggerAction::Enable { name, off } => {
