@@ -24,6 +24,9 @@ pub struct Schedule {
     pub machine_id: Option<String>,
     /// The command.
     pub argv: Vec<String>,
+    /// The container request: `None`, `Some("")` for the agent's default image,
+    /// or `Some(image)`.
+    pub container: Option<String>,
     /// The working directory.
     pub cwd: String,
     /// Seconds between runs.
@@ -52,6 +55,8 @@ pub struct NewSchedule<'a> {
     pub cwd: &'a str,
     /// Seconds between runs.
     pub interval_secs: i64,
+    /// The container request, on the same terms as a job's.
+    pub container: Option<&'a str>,
 }
 
 /// Adds one schedule, due one interval from now.
@@ -79,7 +84,8 @@ pub async fn create(pool: &SqlitePool, new: &NewSchedule<'_>) -> Result<Schedule
         .map_err(|e| AerieError::Storage(format!("schedule argv: {e}")))?;
     sqlx::query(
         "INSERT INTO schedules (id, name, machine_id, argv_json, cwd, interval_secs, \
-         next_run_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+         next_run_at, created_at, container, container_image) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(new.name)
@@ -89,6 +95,8 @@ pub async fn create(pool: &SqlitePool, new: &NewSchedule<'_>) -> Result<Schedule
     .bind(new.interval_secs)
     .bind(now + new.interval_secs)
     .bind(now)
+    .bind(i64::from(new.container.is_some()))
+    .bind(new.container.unwrap_or(""))
     .execute(pool)
     .await
     .map_err(|e| match e {
@@ -105,11 +113,16 @@ fn row_to_schedule(row: &sqlx::sqlite::SqliteRow) -> Result<Schedule> {
     let argv_json: String = row.try_get("argv_json")?;
     let argv: Vec<String> = serde_json::from_str(&argv_json)
         .map_err(|e| AerieError::Storage(format!("schedule argv: {e}")))?;
+    let container: i64 = row.try_get("container")?;
     Ok(Schedule {
         id: row.try_get("id")?,
         name: row.try_get("name")?,
         machine_id: row.try_get("machine_id")?,
         argv,
+        container: (container == 1)
+            .then(|| row.try_get::<Option<String>, _>("container_image"))
+            .transpose()?
+            .map(|image| image.unwrap_or_default()),
         cwd: row.try_get("cwd")?,
         interval_secs: row.try_get("interval_secs")?,
         state: row.try_get("state")?,
@@ -286,6 +299,7 @@ mod tests {
                 argv: &argv(),
                 cwd: "/tmp",
                 interval_secs: 3600,
+                container: None,
             },
         )
         .await
@@ -315,6 +329,7 @@ mod tests {
                 argv: &argv(),
                 cwd: "/tmp",
                 interval_secs: 60,
+                container: None,
             },
         )
         .await
@@ -343,6 +358,7 @@ mod tests {
                 argv: &argv(),
                 cwd: "/tmp",
                 interval_secs: 60,
+                container: None,
             },
         )
         .await
@@ -377,6 +393,7 @@ mod tests {
                 argv: &argv(),
                 cwd: "/tmp",
                 interval_secs: 60,
+                container: None,
             },
         )
         .await;
@@ -389,6 +406,7 @@ mod tests {
                 argv: &argv(),
                 cwd: "/tmp",
                 interval_secs: 0,
+                container: None,
             },
         )
         .await;
@@ -405,6 +423,7 @@ mod tests {
             argv: &argv(),
             cwd: "/tmp",
             interval_secs: 60,
+            container: None,
         };
         create(store.pool(), &new).await.unwrap();
         let error = create(store.pool(), &new).await.unwrap_err();

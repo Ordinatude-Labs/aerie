@@ -1904,8 +1904,9 @@ Rules:
 owns the runtime and the image allowlist, so the hub asks and the machine decides:
 `containers` in the agent config (`runtime`, `images`, `image`, `memory_mb`, `cpus`,
 `pids`), the request on the wire as `ContainerJob` (protocol 1.3), `jobs.container`
-and `jobs.container_image` (migration 0030), `aerie-hub run --container [IMAGE]` and
-`task add --container [IMAGE]`.
+and `jobs.container_image` (migration 0030), `aerie-hub run --container [IMAGE]`,
+`task add --container [IMAGE]`, and `schedule add --container [IMAGE]` (migration
+0031), so a schedule can fire a container job with no client connected.
 
 The container replaces the process wrappers rather than stacking on them, because
 `unshare`, `setpriv`, Landlock, and `bash` do not exist inside an arbitrary image. It
@@ -2661,7 +2662,9 @@ through the same gate as the command line, so it never approves anything. Built:
 `every`, a named machine or any active machine, pause and resume, run now, one run
 at a time (an overlapping window is skipped), missed windows skipped rather than
 caught up, and audit rows `schedule.created|paused|resumed|run_now|removed|fired|
-refused|skipped`. Not built: cron and time zones, windows, jitter, `max_runs`, the
+refused|skipped`. A schedule carries a container request (`schedule add --container`),
+so the two features compose: a run in an image on a machine, fired by the hub with no
+client. Not built: cron and time zones, windows, jitter, `max_runs`, the
 catch-up policy, the failure pause, the scheduler lease, and every trigger source.
 The table is narrower than the schema below: it holds no project, target kind,
 timezone, window, jitter, `max_runs`, `missed_run`, `overlap`, priority, budget, or

@@ -57,6 +57,22 @@ The risk class and the approval still apply. The classifier sees the argument
 vector before the container runs, so an R2 or R3 action still needs its
 per-action approval, and the approval is bound to the exact command.
 
+## Asking for one
+
+```
+aerie-hub run --machine <id> --cwd /srv/work --container -- date
+aerie-hub run --machine <id> --cwd /srv/work --container docker.io/library/debian:12 -- date
+aerie-hub task add "nightly" --machine <id> --cwd /srv/work --container -- /usr/bin/make
+aerie-hub schedule add nightly --every 3600 --machine <id> --cwd /srv/work \
+  --container -- /usr/bin/make check
+```
+
+`--container` with no value asks for the agent's default image. With a value it asks
+for that image, and the agent refuses it unless the value is in `images`.
+
+A scheduled container job is the case this exists for: the hub's serving process fires
+the schedule, the agent runs the image, and no computer has to be open.
+
 ## Refusals
 
 | Situation | What happens |
@@ -83,3 +99,5 @@ container running when its client is killed, so the removal is not optional.
   the removal path assumes a Unix runtime.
 - A queue of container jobs per machine. Two jobs that ask for a container run at
   the same time, and the runtime's own limits are the only bound.
+- A container per job on a machine that has to pull the image first: the image must
+  already be there.

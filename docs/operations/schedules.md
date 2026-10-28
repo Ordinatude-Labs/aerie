@@ -22,6 +22,9 @@ aerie-hub schedule add nightly-copy --every 3600 --machine <id> --cwd /srv -- \
 - `--machine` names one machine. Without it the task goes to the first active
   machine, which is the same rule `task dispatch` uses.
 - The command is the arguments after `--`.
+- `--container [IMAGE]` runs each firing in a container, on the same terms as
+  `aerie-hub run --container`: the agent owns the runtime and the image allowlist. See
+  [containers.md](containers.md).
 
 The command prints the name and the first due time.
 

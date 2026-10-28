@@ -67,6 +67,7 @@ pub async fn tick(context: &Arc<HubContext>) -> aerie_core::Result<Vec<String>> 
             "machine": schedule.machine_id,
             "argv": schedule.argv,
             "cwd": schedule.cwd,
+            "container": schedule.container,
         })
         .to_string();
         let title = format!("schedule {}", schedule.name);
@@ -188,6 +189,7 @@ mod tests {
                 argv: &argv,
                 cwd: "/tmp",
                 interval_secs: 60,
+                container: None,
             },
         )
         .await

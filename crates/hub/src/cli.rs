@@ -464,6 +464,10 @@ pub enum ScheduleAction {
         /// The working directory on the machine.
         #[arg(long, default_value = ".")]
         cwd: String,
+        /// Run each run in a container. Give an image, or no value for the
+        /// machine's default image. The agent decides whether it may.
+        #[arg(long, num_args = 0..=1, default_missing_value = "")]
+        container: Option<String>,
         /// The command and its arguments.
         #[arg(last = true, required = true)]
         argv: Vec<String>,
@@ -4678,6 +4682,7 @@ async fn run_schedule(pool: &sqlx::SqlitePool, action: ScheduleAction) -> Result
             every,
             machine,
             cwd,
+            container,
             argv,
         } => {
             if !std::path::Path::new(&cwd).is_absolute() {
@@ -4694,6 +4699,7 @@ async fn run_schedule(pool: &sqlx::SqlitePool, action: ScheduleAction) -> Result
                     argv: &argv,
                     cwd: &cwd,
                     interval_secs: every,
+                    container: container.as_deref(),
                 },
             )
             .await?;
@@ -4708,6 +4714,7 @@ async fn run_schedule(pool: &sqlx::SqlitePool, action: ScheduleAction) -> Result
                     "interval_secs": schedule.interval_secs,
                     "next_run_at": schedule.next_run_at,
                     "argv": schedule.argv,
+                    "container": schedule.container,
                 }),
             )
             .await?;
@@ -4731,6 +4738,7 @@ async fn run_schedule(pool: &sqlx::SqlitePool, action: ScheduleAction) -> Result
                             "next_run_at": schedule.next_run_at,
                             "last_run_at": schedule.last_run_at,
                             "runs": schedule.runs,
+                            "container": schedule.container,
                             "last_task": schedule.last_task_id,
                         })
                     );

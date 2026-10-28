@@ -376,6 +376,68 @@ if [ -n "$container_image" ]; then
     exit 1
   fi
   step "the container has no interface except the loopback"
+# The two features together: a schedule that asks for a container, with nobody
+# connected. This is the case the owner asked for — work that runs on a machine
+# when no computer is open.
+if [ -n "$container_image" ]; then
+  step "schedule a container job and let it fire on its own"
+  "$hub" --data-dir "$dir" schedule add container-run --every 1 --machine "$machine" \
+    --cwd "$dir/work" --container -- date >"$dir/schedule-container.out" \
+    2>"$dir/schedule-container.err" || {
+      echo "$prog: adding a container schedule failed" >&2
+      sed -n '1,20p' "$dir/schedule-container.err" >&2
+      exit 1
+    }
+  container_task=""
+  for _ in $(seq 1 100); do
+    container_task=$("$hub" --data-dir "$dir" schedule list --json 2>/dev/null \
+      | python3 -c 'import json,sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    row = json.loads(line)
+    if row.get("name") == "container-run" and row.get("last_task"):
+        print(row["last_task"])
+        break' || true)
+    if [ -n "$container_task" ]; then
+      break
+    fi
+    sleep 0.1
+  done
+  if [ -z "$container_task" ]; then
+    echo "$prog: the container schedule never fired" >&2
+    exit 1
+  fi
+  container_state=""
+  for _ in $(seq 1 100); do
+    container_state=$("$hub" --data-dir "$dir" task collect "$container_task" \
+      2>"$dir/schedule-container-collect.err" || true)
+    case "$container_state" in
+      *done*|*failed*|*cancelled*) break ;;
+      *) sleep 0.1 ;;
+    esac
+  done
+  case "$container_state" in
+    *done*)
+      case "$container_state" in
+        *[0-9][0-9]:[0-9][0-9]*)
+          step "the scheduled container job ran and printed a time"
+          ;;
+        *)
+          echo "$prog: the scheduled container job printed no time: $container_state" >&2
+          exit 1
+          ;;
+      esac
+      ;;
+    *)
+      echo "$prog: the scheduled container job did not end as done: $container_state" >&2
+      sed -n '1,20p' "$dir/schedule-container-collect.err" >&2
+      exit 1
+      ;;
+  esac
+  "$hub" --data-dir "$dir" schedule remove container-run >/dev/null 2>&1 || true
+fi
 else
   step "no container runtime and image on this host, so the container steps did not run"
 fi
