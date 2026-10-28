@@ -2748,7 +2748,12 @@ A trigger the hub drives — an event or a poll — has no URL and no secret, an
 request routes refuse it, so a caller cannot start work that was meant to follow the
 fleet.
 
-Not built: a connector that needs a credential, a connector response schema, event
+A connector credential is sealed with the store's data key (`trigger credential <name>
+<header> --stdin`, migration 0043), sent on every poll, and never printed, audited, or
+placed in a job. A credential that cannot be opened records `trigger.poll_failed` and
+the poll is not sent.
+
+Not built: a credential that refreshes itself, a connector response schema, event
 sources beyond online and offline, and a rate limit shaped by anything but a rolling
 minute.
 The table is narrower than the schema below: it holds no project, target kind,

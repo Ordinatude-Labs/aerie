@@ -102,6 +102,22 @@ The transport is deliberately narrow: `https` only, plaintext only on loopback (
 how a test stands a server up), no redirects, no request body, a 20-second timeout and a
 1 MiB response cap. A connector cannot be pointed at a host and then bounce to another.
 
+A connector that needs a credential gets one from standard input:
+
+```
+printf '%s' "Bearer $TOKEN" | aerie-hub trigger credential from-api Authorization --stdin
+```
+
+The value is sealed with the store's data key and sent as `Authorization: <value>` with
+every poll. It is never printed, never written to the audit chain, and never placed in a
+job. The audit row `trigger.credential` records that a credential exists and which header
+carries it, and nothing else.
+
+`--stdin` is required: a credential on the command line is in the process list. A
+credential that cannot be opened — a hub without the master key, or a bad seal — records
+`trigger.poll_failed` and the poll is **not sent**, so a connector never asks for data it
+is not entitled to.
+
 A connector has **no URL of its own and no secret** — `trigger add` says so — and the
 request routes refuse it, so a caller cannot start work that was meant to follow a poll.
 
@@ -183,6 +199,7 @@ before anything is read from the database except the trigger itself.
 | `trigger enable <name> [--off]` | Switch it on or off. A disabled trigger answers `404`, so a scanner learns nothing. |
 | `trigger add ... --on machine.online` | Watch an event instead of a URL. |
 | `trigger add ... --poll-url <url> --poll-every <secs> --poll-cursor <path>` | Poll an endpoint for events. |
+| `trigger credential <name> <header> --stdin` | Seal a credential the connector sends with every poll. |
 | `trigger sign <name> <timestamp> <file>` | Print the signature for a body, so an integration can be checked by hand. `-` reads standard input. |
 | `trigger remove <name>` | Delete it and its replay history. |
 
@@ -222,8 +239,7 @@ configured.
 
 - Event sources beyond online and offline: job failure, a file change in a root, a
   metric threshold.
-- A connector that needs a credential: the poller sends no authentication header, so it
-  reaches only an endpoint that is open to the hub or behind a network rule.
+- A credential that expires: there is no refresh, so a rotated token is replaced by hand.
 - A connector response schema: the poller reads one cursor and ignores the rest.
 
 - A rate limit that is not a rolling minute: there is no per-hour or burst-shaped

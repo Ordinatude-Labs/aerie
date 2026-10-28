@@ -62,6 +62,11 @@ pub struct Trigger {
     pub poll_cursor: Option<String>,
     /// When the next poll is due.
     pub poll_next_at: Option<i64>,
+    /// The header that carries the credential, when one is set. The sealed value is
+    /// not part of this row: a reader of a trigger does not need it.
+    pub poll_credential_header: Option<String>,
+    /// True when a credential is stored. A reader can say so without opening it.
+    pub has_credential: bool,
 }
 
 /// The values needed to add a trigger.
@@ -204,6 +209,10 @@ fn row_to_trigger(row: &sqlx::sqlite::SqliteRow) -> Result<Trigger> {
         poll_cursor_header: row.try_get("poll_cursor_header")?,
         poll_cursor: row.try_get("poll_cursor")?,
         poll_next_at: row.try_get("poll_next_at")?,
+        poll_credential_header: row.try_get("poll_credential_header")?,
+        has_credential: row
+            .try_get::<Option<String>, _>("poll_credential")?
+            .is_some(),
         secret_version: row.try_get("secret_version")?,
         per_minute: row.try_get("per_minute")?,
     })
@@ -314,6 +323,65 @@ pub async fn record_poll(
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// Stores a sealed credential for a connector.
+///
+/// The caller seals the value; this function never sees the plaintext. A credential is
+/// only useful with the header that carries it, so both are written together.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for an empty header or value, and
+/// [`AerieError::NotFound`] when no trigger has that name.
+pub async fn set_credential(
+    pool: &SqlitePool,
+    name: &str,
+    header: &str,
+    sealed: &str,
+) -> Result<Trigger> {
+    if header.trim().is_empty() {
+        return Err(AerieError::Invalid(
+            "a credential needs the header that carries it".to_owned(),
+        ));
+    }
+    if sealed.trim().is_empty() {
+        return Err(AerieError::Invalid("the sealed value is empty".to_owned()));
+    }
+    let result = sqlx::query(
+        "UPDATE triggers SET poll_credential = ?, poll_credential_header = ? WHERE name = ?",
+    )
+    .bind(sealed)
+    .bind(header)
+    .bind(name)
+    .execute(pool)
+    .await?;
+    if result.rows_affected() != 1 {
+        return Err(AerieError::NotFound(format!("trigger {name}")));
+    }
+    get_by_name(pool, name).await
+}
+
+/// Returns the sealed credential of one trigger, with the header that carries it.
+///
+/// The value is sealed; the caller opens it with the store's key.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when no trigger has that name.
+pub async fn sealed_credential(pool: &SqlitePool, id: &str) -> Result<Option<(String, String)>> {
+    let row: Option<(Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT poll_credential, poll_credential_header FROM triggers WHERE id = ?")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?;
+    let Some((sealed, header)) = row else {
+        return Err(AerieError::NotFound(format!("trigger {id}")));
+    };
+    Ok(match (sealed, header) {
+        (Some(sealed), Some(header)) => Some((sealed, header)),
+        _ => None,
+    })
 }
 
 /// Adds a connector poll to an existing trigger.

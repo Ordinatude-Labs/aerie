@@ -111,6 +111,7 @@ pub async fn fetch(
     cursor_header: &str,
     cursor: Option<&str>,
     accept: Option<&str>,
+    credential: Option<(&str, &str)>,
 ) -> Result<serde_json::Value> {
     let endpoint = Endpoint::parse(url)?;
     let mut request = format!(
@@ -120,6 +121,14 @@ pub async fn fetch(
         accept.unwrap_or("application/json"),
         env!("CARGO_PKG_VERSION")
     );
+    // The credential goes to the host the operator wrote and nowhere else: there is no
+    // redirect handling here, so a 302 is a failed poll rather than a new destination.
+    if let Some((header, value)) = credential {
+        request.push_str(header);
+        request.push_str(": ");
+        request.push_str(value);
+        request.push_str("\r\n");
+    }
     if let Some(cursor) = cursor
         && !cursor.is_empty()
     {
@@ -298,7 +307,7 @@ mod tests {
     #[tokio::test]
     async fn a_json_body_with_a_length_is_read() {
         let url = serve_once("HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n{\"next\":\"2\"}");
-        let value = fetch(&url, "X-Cursor", None, None).await.unwrap();
+        let value = fetch(&url, "X-Cursor", None, None, None).await.unwrap();
         assert_eq!(value["next"], "2");
     }
 
@@ -307,35 +316,35 @@ mod tests {
         let url = serve_once(
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7\r\n{\"a\":1}\r\n0\r\n\r\n",
         );
-        let value = fetch(&url, "X-Cursor", None, None).await.unwrap();
+        let value = fetch(&url, "X-Cursor", None, None, None).await.unwrap();
         assert_eq!(value["a"], 1);
     }
 
     #[tokio::test]
     async fn a_body_with_no_length_runs_to_the_end() {
         let url = serve_once("HTTP/1.1 200 OK\r\n\r\n{\"ok\":true}");
-        let value = fetch(&url, "X-Cursor", None, None).await.unwrap();
+        let value = fetch(&url, "X-Cursor", None, None, None).await.unwrap();
         assert_eq!(value["ok"], true);
     }
 
     #[tokio::test]
     async fn a_status_other_than_200_is_refused() {
         let url = serve_once("HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\n{}");
-        let error = fetch(&url, "X-Cursor", None, None).await.unwrap_err();
+        let error = fetch(&url, "X-Cursor", None, None, None).await.unwrap_err();
         assert!(error.to_string().contains("404"), "{error}");
     }
 
     #[tokio::test]
     async fn a_short_body_is_refused() {
         let url = serve_once("HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n{}");
-        let error = fetch(&url, "X-Cursor", None, None).await.unwrap_err();
+        let error = fetch(&url, "X-Cursor", None, None, None).await.unwrap_err();
         assert!(error.to_string().contains("promised"), "{error}");
     }
 
     #[tokio::test]
     async fn a_body_that_is_not_json_is_refused() {
         let url = serve_once("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello");
-        let error = fetch(&url, "X-Cursor", None, None).await.unwrap_err();
+        let error = fetch(&url, "X-Cursor", None, None, None).await.unwrap_err();
         assert!(error.to_string().contains("did not answer JSON"), "{error}");
     }
 
@@ -383,7 +392,9 @@ mod tests {
             stream.write_all(response.as_bytes()).await.unwrap();
         });
         let url = format!("http://127.0.0.1:{}/items", address.port());
-        let value = fetch(&url, "X-Cursor", Some("41"), None).await.unwrap();
+        let value = fetch(&url, "X-Cursor", Some("41"), None, None)
+            .await
+            .unwrap();
         assert_eq!(value["next"], "42");
         handle.await.unwrap();
     }

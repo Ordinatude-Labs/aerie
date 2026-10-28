@@ -560,6 +560,19 @@ pub enum TriggerAction {
         /// The trigger name.
         name: String,
     },
+    /// Give a connector the credential it sends with every poll.
+    ///
+    /// The value is read from standard input, sealed with the master key, and never
+    /// printed or audited.
+    Credential {
+        /// The trigger name.
+        name: String,
+        /// The request header that carries it, as in `Authorization`.
+        header: String,
+        /// Read the credential from standard input.
+        #[arg(long)]
+        stdin: bool,
+    },
     /// Print the signature for a body, so an integration can be checked by hand.
     Sign {
         /// The trigger name.
@@ -2247,7 +2260,7 @@ async fn restore(
 ///
 /// A missing key is an error, never a fresh key, because a new key would
 /// invalidate every approval that the hub already signed.
-fn open_master_key(data_dir: &Path) -> Result<MasterKey> {
+pub(crate) fn open_master_key(data_dir: &Path) -> Result<MasterKey> {
     let path = data_dir.join("master.key");
     if !path.is_file() {
         return Err(AerieError::NotFound(format!(
@@ -4955,6 +4968,7 @@ async fn run_trigger(
                             "poll_url": trigger.poll_url,
                             "poll_every": trigger.poll_interval_secs,
                             "poll_cursor": trigger.poll_cursor,
+                            "credential": trigger.has_credential,
                         })
                     );
                 } else {
@@ -5002,6 +5016,45 @@ async fn run_trigger(
                 "sha256={}",
                 crate::hooks::sign(&secret, &timestamp.to_string(), &bytes)
             );
+            Ok(())
+        }
+        TriggerAction::Credential {
+            name,
+            header,
+            stdin,
+        } => {
+            if !stdin {
+                return Err(AerieError::Invalid(
+                    "give --stdin: a credential on the command line is in the process list"
+                        .to_owned(),
+                ));
+            }
+            use std::io::Read as _;
+            let mut value = String::new();
+            std::io::stdin()
+                .read_to_string(&mut value)
+                .map_err(|e| AerieError::Storage(format!("read the credential: {e}")))?;
+            let value = value.trim_end_matches(['\r', '\n']).to_owned();
+            if value.is_empty() {
+                return Err(AerieError::Invalid(
+                    "the credential read from standard input is empty".to_owned(),
+                ));
+            }
+            let master = open_master_key(data_dir)?;
+            let sealed = aerie_store::SecretStore::new(&master)?.seal(&value)?;
+            let trigger =
+                aerie_store::triggers::set_credential(pool, &name, &header, &sealed).await?;
+            // The audit row records that a credential exists and which header carries
+            // it, never the value.
+            append_audit(
+                pool,
+                Some(&actor),
+                trigger.machine_id.as_deref(),
+                "trigger.credential",
+                &json!({"trigger": trigger.name, "trigger_id": trigger.id, "header": header}),
+            )
+            .await?;
+            println!("{} sends {} from a sealed credential", trigger.name, header);
             Ok(())
         }
         TriggerAction::Rotate { name } => {

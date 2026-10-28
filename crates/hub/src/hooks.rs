@@ -371,7 +371,42 @@ pub async fn poll_once(
     let current = aerie_store::triggers::get_by_name(pool, &trigger.name)
         .await?
         .poll_cursor;
-    match crate::poll::fetch(url, header, current.as_deref(), None).await {
+    // A credential is opened here, used for this request, and dropped. It is never
+    // logged, audited, or placed in a job.
+    let credential = match aerie_store::triggers::sealed_credential(pool, &trigger.id).await? {
+        Some((sealed, header)) => match open_credential(data_dir, &sealed, &header) {
+            Some(pair) => Some(pair),
+            None => {
+                // A credential that cannot be opened is a fault, not a poll with no
+                // credential: sending the request without it would ask the endpoint
+                // for data the connector is not entitled to, and the failure would be
+                // invisible.
+                aerie_store::triggers::record_poll(pool, &trigger.id, None, now + interval).await?;
+                aerie_store::append_audit(
+                    pool,
+                    None,
+                    None,
+                    "trigger.poll_failed",
+                    &serde_json::json!({
+                        "trigger": trigger.name,
+                        "trigger_id": trigger.id,
+                        "reason": "the connector credential cannot be opened",
+                    }),
+                )
+                .await?;
+                tracing::error!(
+                    trigger = %trigger.name,
+                    "a connector credential cannot be opened; the poll was not sent"
+                );
+                return Ok(());
+            }
+        },
+        None => None,
+    };
+    let credential_ref = credential
+        .as_ref()
+        .map(|(header, value)| (header.as_str(), value.as_str()));
+    match crate::poll::fetch(url, header, current.as_deref(), None, credential_ref).await {
         Ok(body) => {
             let cursor = cursor_of(&body, path);
             let changed = cursor.is_some() && cursor != current;
@@ -432,6 +467,19 @@ pub async fn poll_once(
             Ok(())
         }
     }
+}
+
+/// Opens one sealed credential, returning the header and value.
+///
+/// The store's key comes from the master key, which the serving process holds. A hub
+/// without it cannot poll a connector that needs a credential, and says so rather than
+/// sending an empty header.
+#[must_use]
+fn open_credential(data_dir: &Path, sealed: &str, header: &str) -> Option<(String, String)> {
+    let master = crate::cli::open_master_key(data_dir).ok()?;
+    let store = aerie_store::SecretStore::new(&master).ok()?;
+    let value = store.open(sealed).ok()?;
+    Some((header.to_owned(), value.expose().to_owned()))
 }
 
 /// Reads the cursor from a JSON body at a dotted path.
@@ -671,7 +719,7 @@ mod tests {
             .await
             .unwrap();
         let master = aerie_store::MasterKey::from_bytes([7u8; 32]);
-        std::fs::write(dir.path().join("master.key"), master.expose()).unwrap();
+        master.write_new(&dir.path().join("master.key")).unwrap();
         let argv = vec!["date".to_owned()];
         aerie_store::triggers::create(
             store.pool(),
@@ -1243,6 +1291,92 @@ mod tests {
         assert!(after.poll_next_at.unwrap() > 0);
         let _ = context;
         let _ = created;
+        fixture.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_connector_sends_its_credential_and_never_the_plaintext_in_the_audit() {
+        let fixture = fixture().await;
+        let argv = vec!["date".to_owned()];
+        aerie_store::triggers::create(
+            &fixture.pool,
+            &NewTrigger {
+                name: "guarded",
+                machine_id: None,
+                argv: &argv,
+                cwd: "/tmp",
+                container: None,
+                require_keys: &[],
+                filter: None,
+                on_event: None,
+            },
+        )
+        .await
+        .unwrap();
+        // The endpoint answers a cursor only when it sees the credential header.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let mut buffer = vec![0u8; 4096];
+            let read = stream.read(&mut buffer).await.unwrap_or(0);
+            let request = String::from_utf8_lossy(&buffer[..read]).into_owned();
+            let body = if request.contains("Authorization: Bearer s3cret") {
+                r#"{"next":"9"}"#
+            } else {
+                r#"{"next":""}"#
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        });
+        let trigger = aerie_store::triggers::set_poll(
+            &fixture.pool,
+            "guarded",
+            &format!("http://127.0.0.1:{}/items", address.port()),
+            60,
+            "next",
+            "X-Cursor",
+            0,
+        )
+        .await
+        .unwrap();
+        let master = aerie_store::MasterKey::from_bytes([7u8; 32]);
+        let sealed = aerie_store::SecretStore::new(&master)
+            .unwrap()
+            .seal("Bearer s3cret")
+            .unwrap();
+        aerie_store::triggers::set_credential(&fixture.pool, "guarded", "Authorization", &sealed)
+            .await
+            .unwrap();
+
+        let now = now_unix();
+        poll_once(fixture.dir.path(), &fixture.pool, &trigger, now)
+            .await
+            .unwrap();
+        let after = get_by_name(&fixture.pool, "guarded").await.unwrap();
+        assert_eq!(after.poll_cursor.as_deref(), Some("9"));
+        // Nothing in the audit chain holds the plaintext or the sealed value.
+        let rows: Vec<String> = sqlx::query_scalar("SELECT detail_json FROM audit_events")
+            .fetch_all(&fixture.pool)
+            .await
+            .unwrap();
+        for row in rows {
+            assert!(
+                !row.contains("s3cret"),
+                "the credential reached the audit chain: {row}"
+            );
+            assert!(
+                !row.contains("v1:"),
+                "the sealed value reached the audit chain: {row}"
+            );
+        }
         fixture.store.close().await;
     }
 
