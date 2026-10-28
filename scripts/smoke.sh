@@ -398,6 +398,68 @@ if [ -n "$container_image" ]; then
     exit 1
   fi
   step "a request that pinned another digest was refused"
+# A window is a wall-clock rule, and a jitter delays a run without moving it out
+# of the window. Both are checked through the preview, which the scheduler and the
+# command line compute with the same code.
+step "a window keeps a schedule inside its hours"
+window_out=$("$hub" --data-dir "$dir" schedule add office --cron "0 * * * *" \
+  --timezone UTC --window 09:00-17:00 --days mon-fri --jitter 60 \
+  --machine "$machine" --cwd "$dir" -- date 2>"$dir/window.err") || {
+    echo "$prog: adding a windowed schedule failed" >&2
+    sed -n '1,20p' "$dir/window.err" >&2
+    exit 1
+  }
+case "$window_out" in
+  *[0-9]*) ;;
+  *)
+    echo "$prog: the windowed schedule printed no first run: $window_out" >&2
+    exit 1
+    ;;
+esac
+window_runs=$("$hub" --data-dir "$dir" schedule next office --count 8 \
+  2>"$dir/window-next.err") || {
+    echo "$prog: the window preview failed" >&2
+    sed -n '1,20p' "$dir/window-next.err" >&2
+    exit 1
+  }
+if [ "$(printf '%s\n' "$window_runs" | grep -c UTC)" -ne 8 ]; then
+  echo "$prog: the window preview printed the wrong number of runs:" >&2
+  printf '%s\n' "$window_runs" >&2
+  exit 1
+fi
+outside=$(printf '%s\n' "$window_runs" | awk '{print $2}' | \
+  awk -F: '{ if ($1 < "09" || $1 >= "17") print }' || true)
+if [ -n "$outside" ]; then
+  echo "$prog: a run was previewed outside the window:" >&2
+  printf '%s\n' "$outside" >&2
+  exit 1
+fi
+weekend=$(printf '%s\n' "$window_runs" | cut -c1-10 | sort -u | \
+  while read -r day; do
+    case "$(date -d "$day" +%u 2>/dev/null)" in
+      6|7) echo "$day" ;;
+    esac
+  done)
+if [ -n "$weekend" ]; then
+  echo "$prog: a run was previewed on a weekend:" >&2
+  printf '%s\n' "$weekend" >&2
+  exit 1
+fi
+step "every previewed run is inside the hours and on a weekday"
+if "$hub" --data-dir "$dir" schedule add backwards --cron "0 9 * * *" \
+  --window 17:00-09:00 --machine "$machine" --cwd "$dir" -- date \
+  >"$dir/window-bad.out" 2>"$dir/window-bad.err"; then
+  echo "$prog: a window that ends before it starts was accepted" >&2
+  exit 1
+fi
+if ! grep -q "ends before it starts" "$dir/window-bad.err"; then
+  echo "$prog: the refusal did not name the ordering:" >&2
+  sed -n '1,10p' "$dir/window-bad.err" >&2
+  exit 1
+fi
+"$hub" --data-dir "$dir" schedule remove office >/dev/null 2>&1 || true
+step "a window that ends before it starts was refused"
+
 # A cron expression is a wall clock in a zone, and the scheduler has to read it
 # the same way the command line does.
 step "add a cron schedule and check the times it will fire"

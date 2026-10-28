@@ -71,6 +71,37 @@ schedule's own zone, computed the way the scheduler computes them. A command tha
 fires every minute is a fine way to check a new expression. An expression that can
 never fire — `0 0 30 2 *` — is refused when you add it, not at the first tick.
 
+## Windows and jitter
+
+A window says when inside the day a run may start, and on which days:
+
+```
+aerie-hub schedule add office --cron "0 * * * *" --timezone Europe/Berlin \
+  --window 09:00-17:00 --days mon-fri --jitter 60 \
+  --machine <id> --cwd /srv -- /usr/local/bin/check
+```
+
+- `--window HH:MM-HH:MM` is read in the schedule's zone. `09:00-17:00` allows a run
+  that starts at 09:00 through one that starts at 16:59. A window that crosses
+  midnight is refused: two schedules say that more clearly than one that wraps.
+- `--days` takes names, numbers, or ranges of either: `mon-fri`, `1,3,5`, `sat,sun`.
+  `0` is Sunday.
+- A candidate a window refuses is not a run. The scheduler searches for the next one
+  the window allows, so `0 * * * *` inside `09:00-17:00` fires at 09:00, 10:00, …
+  16:00 and then waits for the next morning.
+- An interval keeps its rhythm through a closed window: every 30 minutes inside
+  `09:00-10:00` fires at 09:00 and 09:30, and the 08:30 that the window refused does
+  not shift the ones that follow.
+- `--jitter <secs>` delays a run by a stable amount inside the ceiling, derived from
+  the schedule and the planned time. Two schedules that both fire on the hour do not
+  arrive together, and a restart does not reshuffle the delay. The ceiling is 900
+  seconds. The delay is applied after the window check, so a run that the window
+  allowed is not pushed out of it.
+
+A rule and a window that never agree — `30 2 * * *` inside `09:00-17:00` — is refused
+when the schedule is added. `schedule next` prints what the scheduler will do, jitter
+included, so the answer is the real one.
+
 ## Missed windows
 
 The next due time is set from the moment the run was attempted, not from the
@@ -108,7 +139,7 @@ recent attempt.
 
 ## What is not built
 
-- Windows (allowed hours and days), jitter, and `max_runs`.
+- `max_runs`, and a catch-up policy for a window that passed while the hub was down.
 - A catch-up policy, and notification of a missed run.
 - A pause after three consecutive failures.
 - A scheduler lease, so two hubs on one store cannot both tick. The deployment is

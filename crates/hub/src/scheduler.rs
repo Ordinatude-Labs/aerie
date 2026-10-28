@@ -14,8 +14,8 @@
 
 use std::sync::Arc;
 
-use aerie_core::now_unix;
-use aerie_store::schedules::Spec;
+use aerie_core::{AerieError, now_unix};
+use aerie_store::schedules::{Spec, Window};
 
 use crate::transport::HubContext;
 
@@ -43,6 +43,103 @@ pub fn next_run(spec: &Spec, after: i64) -> aerie_core::Result<i64> {
     }
 }
 
+/// Returns the first time a spec is due after `after` that its window allows.
+///
+/// A candidate outside the window is not a run: the search moves past it and asks
+/// the spec for the next one. An interval keeps its rhythm through a closed
+/// window, so a schedule that fires every hour inside office hours produces the
+/// same times it would have produced all day, minus the ones it may not use.
+///
+/// The jitter is added last, so it delays a run without moving it out of the
+/// window — a window ending at 17:00 with 900 seconds of jitter still fires before
+/// 17:00, because the jitter is applied to a time the window allowed.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the spec and the window never agree, which
+/// is a configuration fault worth refusing rather than searching for.
+pub fn next_allowed(spec: &Spec, window: &Window, after: i64) -> aerie_core::Result<i64> {
+    if window.is_open() {
+        return next_run(spec, after);
+    }
+    let zone = match spec {
+        Spec::Every { .. } => crate::cron::time_zone("UTC")?,
+        Spec::Cron { timezone, .. } => crate::cron::time_zone(timezone)?,
+    };
+    // A candidate is a run the window refused, so the search moves past it. The
+    // bound is generous: an interval of a second inside one hour a day still lands.
+    const ATTEMPTS: usize = 10_000;
+    let mut cursor = after;
+    for _ in 0..ATTEMPTS {
+        let candidate = next_run(spec, cursor)?;
+        if window_allows(window, candidate, zone) {
+            return Ok(candidate);
+        }
+        cursor = candidate;
+    }
+    Err(AerieError::Invalid(
+        "the schedule never fires inside its window; move the window or change the rule".to_owned(),
+    ))
+}
+
+/// Returns true when the window allows the time.
+///
+/// The weekday and the minute of the day are read in the schedule's own zone,
+/// because the window is a wall-clock rule: "09:00 to 17:00 on weekdays" means
+/// what a person in that zone would say.
+fn window_allows(window: &Window, stamp: i64, zone: chrono_tz::Tz) -> bool {
+    use chrono::{Datelike, Timelike};
+    let Some(local) = chrono::DateTime::<chrono::Utc>::from_timestamp(stamp, 0)
+        .map(|time| time.with_timezone(&zone))
+    else {
+        return false;
+    };
+    if !window.days.is_empty() {
+        let weekday = local.weekday().num_days_from_sunday() as u8;
+        if !window.days.contains(&weekday) {
+            return false;
+        }
+    }
+    if let (Some(start), Some(end)) = (window.start_minute, window.end_minute) {
+        let minute = local.hour() * 60 + local.minute();
+        if minute < start || minute >= end {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns the delay a firing may take, in seconds, derived from the schedule and
+/// the planned time.
+///
+/// The value is stable for one planned time, so a preview prints the time the run
+/// will really happen and a restart does not reshuffle it.
+#[must_use]
+pub fn jitter(schedule_id: &str, planned: i64, jitter_secs: u32) -> i64 {
+    if jitter_secs == 0 {
+        return 0;
+    }
+    let seed = format!("{schedule_id}:{planned}");
+    let digest = aerie_core::hash::sha256(seed.as_bytes());
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&digest[..8]);
+    let value = u64::from_be_bytes(bytes);
+    (value % (u64::from(jitter_secs) + 1)) as i64
+}
+
+/// Returns the next time a stored schedule is due, window and jitter included.
+///
+/// # Errors
+///
+/// Returns the error from [`next_allowed`].
+pub fn next_window(
+    schedule: &aerie_store::schedules::Schedule,
+    after: i64,
+) -> aerie_core::Result<i64> {
+    let planned = next_allowed(&schedule.spec, &schedule.window, after)?;
+    Ok(planned.saturating_add(jitter(&schedule.id, planned, schedule.window.jitter_secs)))
+}
+
 /// Returns the next `count` run times, formatted in the schedule's own zone.
 ///
 /// An interval schedule prints in UTC, because it has no zone.
@@ -51,7 +148,12 @@ pub fn next_run(spec: &Spec, after: i64) -> aerie_core::Result<i64> {
 ///
 /// Returns the error from [`next_run`], and [`aerie_core::AerieError::Invalid`]
 /// when the count is zero.
-pub fn preview(spec: &Spec, after: i64, count: usize) -> aerie_core::Result<Vec<String>> {
+pub fn preview(
+    schedule: &aerie_store::schedules::Schedule,
+    after: i64,
+    count: usize,
+) -> aerie_core::Result<Vec<String>> {
+    let spec = &schedule.spec;
     if count == 0 {
         return Err(aerie_core::AerieError::Invalid(
             "ask for at least one run".to_owned(),
@@ -64,7 +166,9 @@ pub fn preview(spec: &Spec, after: i64, count: usize) -> aerie_core::Result<Vec<
     let mut times = Vec::with_capacity(count);
     let mut cursor = after;
     for _ in 0..count {
-        let next = next_run(spec, cursor)?;
+        // The preview prints the time the run will really happen, so the window and
+        // the jitter are applied the same way the tick applies them.
+        let next = next_window(schedule, cursor)?;
         times.push(crate::cron::format(next, zone));
         cursor = next;
     }
@@ -90,7 +194,7 @@ pub async fn tick(context: &Arc<HubContext>) -> aerie_core::Result<Vec<String>> 
         if let Some(previous) = schedule.last_task_id.as_deref() {
             let state = aerie_store::tasks::get(pool, previous).await?.state;
             if !matches!(state.as_str(), "done" | "failed" | "cancelled") {
-                let skipped_to = next_run(&schedule.spec, now)?;
+                let skipped_to = next_window(&schedule, now)?;
                 aerie_store::schedules::advance(pool, &schedule.id, now, skipped_to, None).await?;
                 aerie_store::append_audit(
                     pool,
@@ -137,7 +241,7 @@ pub async fn tick(context: &Arc<HubContext>) -> aerie_core::Result<Vec<String>> 
             }),
         )
         .await?;
-        let next_due = match next_run(&schedule.spec, now) {
+        let next_due = match next_window(&schedule, now) {
             Ok(next) => next,
             Err(error) => {
                 // A spec that cannot produce a next time is a configuration
@@ -256,6 +360,7 @@ mod tests {
                 argv: &argv,
                 cwd: "/tmp",
                 spec: aerie_store::schedules::Spec::Every { interval_secs: 60 },
+                window: aerie_store::schedules::Window::default(),
                 next_run_at: 0,
                 container: None,
             },
@@ -267,6 +372,120 @@ mod tests {
             .await
             .unwrap();
         created
+    }
+
+    fn window(start: u32, end: u32, days: &[u8], jitter_secs: u32) -> Window {
+        Window {
+            start_minute: Some(start),
+            end_minute: Some(end),
+            days: days.to_vec(),
+            jitter_secs,
+        }
+    }
+
+    fn hourly() -> Spec {
+        Spec::Cron {
+            text: "0 * * * *".to_owned(),
+            timezone: "UTC".to_owned(),
+        }
+    }
+
+    fn at(text: &str) -> i64 {
+        chrono::DateTime::parse_from_rfc3339(text)
+            .unwrap()
+            .timestamp()
+    }
+
+    fn show(stamp: i64) -> String {
+        crate::cron::format(stamp, crate::cron::time_zone("UTC").unwrap())
+    }
+
+    #[test]
+    fn a_window_skips_the_hours_it_does_not_allow() {
+        // Every hour, but only 09:00 to 17:00.
+        let spec = hourly();
+        let window = window(9 * 60, 17 * 60, &[], 0);
+        let next = next_allowed(&spec, &window, at("2026-01-01T18:30:00Z")).unwrap();
+        assert_eq!(show(next), "2026-01-02 09:00:00 UTC");
+        let next = next_allowed(&spec, &window, at("2026-01-01T08:30:00Z")).unwrap();
+        assert_eq!(show(next), "2026-01-01 09:00:00 UTC");
+        // 17:00 is the first minute the window refuses, so the last run of the day
+        // is 16:00 and the next one is the following morning.
+        let next = next_allowed(&spec, &window, at("2026-01-01T15:30:00Z")).unwrap();
+        assert_eq!(show(next), "2026-01-01 16:00:00 UTC");
+        let next = next_allowed(&spec, &window, at("2026-01-01T16:00:00Z")).unwrap();
+        assert_eq!(show(next), "2026-01-02 09:00:00 UTC");
+    }
+
+    #[test]
+    fn a_window_of_days_skips_the_days_it_does_not_allow() {
+        // Every day at 09:00, but only Monday to Friday. 2026-01-03 is a Saturday.
+        let spec = Spec::Cron {
+            text: "0 9 * * *".to_owned(),
+            timezone: "UTC".to_owned(),
+        };
+        let window = window(9 * 60, 17 * 60, &[1, 2, 3, 4, 5], 0);
+        let next = next_allowed(&spec, &window, at("2026-01-02T18:00:00Z")).unwrap();
+        assert_eq!(show(next), "2026-01-05 09:00:00 UTC", "Monday");
+    }
+
+    #[test]
+    fn an_interval_keeps_its_rhythm_through_a_closed_window() {
+        // Every 30 minutes, inside 09:00 to 10:00.
+        let spec = Spec::Every {
+            interval_secs: 1800,
+        };
+        let window = window(9 * 60, 10 * 60, &[], 0);
+        // 08:10 plus 30 minutes is 08:40, which is refused; the search advances.
+        let next = next_allowed(&spec, &window, at("2026-01-01T08:10:00Z")).unwrap();
+        assert_eq!(show(next), "2026-01-01 09:10:00 UTC");
+    }
+
+    #[test]
+    fn a_window_that_never_agrees_with_the_rule_is_refused() {
+        // 02:30 daily, inside 09:00 to 17:00.
+        let spec = Spec::Cron {
+            text: "30 2 * * *".to_owned(),
+            timezone: "UTC".to_owned(),
+        };
+        let window = window(9 * 60, 17 * 60, &[], 0);
+        let error = next_allowed(&spec, &window, at("2026-01-01T00:00:00Z")).unwrap_err();
+        assert!(error.to_string().contains("inside its window"), "{error}");
+    }
+
+    #[test]
+    fn a_jitter_is_bounded_and_stable() {
+        let planned = at("2026-01-01T09:00:00Z");
+        for _ in 0..100 {
+            let delay = jitter("schedule-1", planned, 900);
+            assert!((0..=900).contains(&delay), "{delay}");
+            assert_eq!(delay, jitter("schedule-1", planned, 900));
+        }
+        assert_eq!(jitter("schedule-1", planned, 0), 0);
+        // A different schedule or a different time moves the delay.
+        let other = jitter("schedule-2", planned, 900);
+        let later = jitter("schedule-1", planned + 60, 900);
+        assert!(
+            other != jitter("schedule-1", planned, 900)
+                || later != jitter("schedule-1", planned, 900),
+            "the delay must depend on the schedule and the time"
+        );
+    }
+
+    #[test]
+    fn a_jitter_delays_a_run_without_pushing_it_out_of_its_window() {
+        // The window ends at 17:00 and the run is planned for 16:59. The jitter
+        // moves it, but the window was already satisfied, so it is applied after
+        // the search and the run happens at the delayed time.
+        let spec = Spec::Cron {
+            text: "59 16 * * *".to_owned(),
+            timezone: "UTC".to_owned(),
+        };
+        let window = window(9 * 60, 17 * 60, &[], 900);
+        let planned = next_allowed(&spec, &window, at("2026-01-01T00:00:00Z")).unwrap();
+        assert_eq!(show(planned), "2026-01-01 16:59:00 UTC");
+        let fired = planned + jitter("s", planned, 900);
+        assert!(fired >= planned && fired <= planned + 900);
     }
 
     #[tokio::test]

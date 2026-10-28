@@ -448,37 +448,52 @@ pub enum FleetAction {
     },
 }
 
+/// The fields of `schedule add`.
+#[derive(Debug, clap::Args)]
+pub struct ScheduleAdd {
+    /// The name, which is unique and is used by the other commands.
+    name: String,
+    /// Seconds between runs. Give this or `--cron`, not both.
+    #[arg(long, conflicts_with = "cron")]
+    every: Option<i64>,
+    /// A five-field cron expression: minute hour day-of-month month
+    /// day-of-week. Give this or `--every`, not both.
+    #[arg(long)]
+    cron: Option<String>,
+    /// The IANA time zone the cron expression is read in. The default is UTC.
+    #[arg(long, default_value = "UTC")]
+    timezone: String,
+    /// The hours a run may start in, as `09:00-17:00`, in the schedule's zone.
+    /// A run outside them is skipped.
+    #[arg(long)]
+    window: Option<String>,
+    /// The days a run may start on: `mon-fri`, `1,3,5`, or `sat,sun`.
+    #[arg(long)]
+    days: Option<String>,
+    /// Delay a run by up to this many seconds, so schedules on one hub do not
+    /// all arrive at once. The ceiling is 900.
+    #[arg(long, default_value_t = 0)]
+    jitter: u32,
+    /// The machine identifier. Without it, the first active machine is used.
+    #[arg(long)]
+    machine: Option<String>,
+    /// The working directory on the machine.
+    #[arg(long, default_value = ".")]
+    cwd: String,
+    /// Run each run in a container. Give an image, or no value for the
+    /// machine's default image. The agent decides whether it may.
+    #[arg(long, num_args = 0..=1, default_missing_value = "")]
+    container: Option<String>,
+    /// The command and its arguments.
+    #[arg(last = true, required = true)]
+    argv: Vec<String>,
+}
+
 /// Schedule actions.
 #[derive(Debug, Subcommand)]
 pub enum ScheduleAction {
-    /// Add a schedule that fires a command on a fixed interval.
-    Add {
-        /// The name, which is unique and is used by the other commands.
-        name: String,
-        /// Seconds between runs. Give this or `--cron`, not both.
-        #[arg(long, conflicts_with = "cron")]
-        every: Option<i64>,
-        /// A five-field cron expression: minute hour day-of-month month
-        /// day-of-week. Give this or `--every`, not both.
-        #[arg(long)]
-        cron: Option<String>,
-        /// The IANA time zone the cron expression is read in. The default is UTC.
-        #[arg(long, default_value = "UTC")]
-        timezone: String,
-        /// The machine identifier. Without it, the first active machine is used.
-        #[arg(long)]
-        machine: Option<String>,
-        /// The working directory on the machine.
-        #[arg(long, default_value = ".")]
-        cwd: String,
-        /// Run each run in a container. Give an image, or no value for the
-        /// machine's default image. The agent decides whether it may.
-        #[arg(long, num_args = 0..=1, default_missing_value = "")]
-        container: Option<String>,
-        /// The command and its arguments.
-        #[arg(last = true, required = true)]
-        argv: Vec<String>,
-    },
+    /// Add a schedule that fires on an interval or on a cron rule.
+    Add(Box<ScheduleAdd>),
     /// List the schedules.
     List {
         /// Print one JSON object per schedule, for a script.
@@ -4717,6 +4732,163 @@ fn schedule_spec(
     }
 }
 
+/// Parses the window, the days, and the jitter.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a window that does not read as
+/// `HH:MM-HH:MM`, a day name that is not a weekday, or a jitter above the ceiling.
+fn schedule_window(
+    window: Option<&str>,
+    days: Option<&str>,
+    jitter: u32,
+) -> Result<aerie_store::schedules::Window> {
+    let (start_minute, end_minute) = match window {
+        Some(text) => {
+            let (start, end) = text.split_once('-').ok_or_else(|| {
+                AerieError::Invalid(format!("the window {text} is not written as 09:00-17:00"))
+            })?;
+            (
+                Some(parse_minute(start, text)?),
+                Some(parse_minute(end, text)?),
+            )
+        }
+        None => (None, None),
+    };
+    let days = match days {
+        Some(text) => parse_days(text)?,
+        None => Vec::new(),
+    };
+    if let (Some(start), Some(end)) = (start_minute, end_minute)
+        && start >= end
+    {
+        return Err(AerieError::Invalid(
+            "the window ends before it starts; a window that crosses midnight needs two \
+             schedules, because a run has to be inside one of them"
+                .to_owned(),
+        ));
+    }
+    if jitter > 900 {
+        return Err(AerieError::Invalid(format!(
+            "a jitter of {jitter} seconds is more than the 900 a schedule allows"
+        )));
+    }
+    Ok(aerie_store::schedules::Window {
+        start_minute,
+        end_minute,
+        days,
+        jitter_secs: jitter,
+    })
+}
+
+/// Parses `HH:MM` into a minute of the day.
+fn parse_minute(text: &str, whole: &str) -> Result<u32> {
+    let (hour, minute) = text.split_once(':').ok_or_else(|| {
+        AerieError::Invalid(format!(
+            "{whole} holds {text}, which is not written as 09:00"
+        ))
+    })?;
+    let hour: u32 = hour
+        .parse()
+        .map_err(|_| AerieError::Invalid(format!("{text} is not an hour")))?;
+    let minute: u32 = minute
+        .parse()
+        .map_err(|_| AerieError::Invalid(format!("{text} is not a minute")))?;
+    // 24:00 is the end of the day, and only the end.
+    if hour > 24 || minute > 59 || (hour == 24 && minute != 0) {
+        return Err(AerieError::Invalid(format!(
+            "{text} is not a time between 00:00 and 24:00"
+        )));
+    }
+    Ok(hour * 60 + minute)
+}
+
+/// Parses a weekday list: names, numbers, and ranges of either.
+fn parse_days(text: &str) -> Result<Vec<u8>> {
+    let mut days = Vec::new();
+    for part in text.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            return Err(AerieError::Invalid(format!(
+                "the day list {text} holds an empty entry"
+            )));
+        }
+        match part.split_once('-') {
+            Some((first, last)) => {
+                let first = day_number(first)?;
+                let last = day_number(last)?;
+                if first > last {
+                    return Err(AerieError::Invalid(format!(
+                        "the day range {part} runs backwards"
+                    )));
+                }
+                for day in first..=last {
+                    days.push(day);
+                }
+            }
+            None => days.push(day_number(part)?),
+        }
+    }
+    days.sort_unstable();
+    days.dedup();
+    Ok(days)
+}
+
+/// Returns the number of one weekday, from a name or a digit.
+fn day_number(text: &str) -> Result<u8> {
+    let lower = text.to_ascii_lowercase();
+    let day = match lower.as_str() {
+        "sun" | "sunday" => 0,
+        "mon" | "monday" => 1,
+        "tue" | "tues" | "tuesday" => 2,
+        "wed" | "weds" | "wednesday" => 3,
+        "thu" | "thur" | "thurs" | "thursday" => 4,
+        "fri" | "friday" => 5,
+        "sat" | "saturday" => 6,
+        other => other.parse::<u8>().map_err(|_| {
+            AerieError::Invalid(format!(
+                "{text} is not a weekday; use mon, tue, wed, thu, fri, sat, sun, or 0 to 6"
+            ))
+        })?,
+    };
+    if day > 6 {
+        return Err(AerieError::Invalid(format!(
+            "{text} is not a weekday; use 0 to 6, where 0 is Sunday"
+        )));
+    }
+    Ok(day)
+}
+
+/// Returns the window as one line, or `always`.
+fn window_display(window: &aerie_store::schedules::Window) -> String {
+    if window.is_open() {
+        return "always".to_owned();
+    }
+    let mut parts = Vec::new();
+    if let (Some(start), Some(end)) = (window.start_minute, window.end_minute) {
+        parts.push(format!(
+            "{:02}:{:02}-{:02}:{:02}",
+            start / 60,
+            start % 60,
+            end / 60,
+            end % 60
+        ));
+    }
+    if !window.days.is_empty() {
+        const NAMES: [&str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
+        let names: Vec<&str> = window
+            .days
+            .iter()
+            .filter_map(|day| NAMES.get(usize::from(*day)).copied())
+            .collect();
+        parts.push(names.join(","));
+    }
+    if window.jitter_secs > 0 {
+        parts.push(format!("jitter {}s", window.jitter_secs));
+    }
+    parts.join(" ")
+}
+
 /// Returns the spec as one line a reader can scan.
 fn spec_display(spec: &aerie_store::schedules::Spec) -> String {
     match spec {
@@ -4735,17 +4907,22 @@ async fn run_schedule(pool: &sqlx::SqlitePool, action: ScheduleAction) -> Result
     let owner = current_owner(pool).await?;
     let actor = owner.user_id.to_string();
     match action {
-        ScheduleAction::Add {
-            name,
-            every,
-            cron,
-            timezone,
-            machine,
-            cwd,
-            container,
-            argv,
-        } => {
+        ScheduleAction::Add(args) => {
+            let ScheduleAdd {
+                name,
+                every,
+                cron,
+                timezone,
+                machine,
+                cwd,
+                window,
+                days,
+                jitter,
+                container,
+                argv,
+            } = *args;
             let spec = schedule_spec(every, cron.as_deref(), &timezone)?;
+            let window = schedule_window(window.as_deref(), days.as_deref(), jitter)?;
             if !std::path::Path::new(&cwd).is_absolute() {
                 return Err(AerieError::Invalid(format!(
                     "the working directory {cwd} is not absolute; a relative path would resolve \
@@ -4753,7 +4930,9 @@ async fn run_schedule(pool: &sqlx::SqlitePool, action: ScheduleAction) -> Result
                 )));
             }
             let now = aerie_core::now_unix();
-            let next_run_at = crate::scheduler::next_run(&spec, now)?;
+            let planned = crate::scheduler::next_allowed(&spec, &window, now)?;
+            let next_run_at =
+                planned.saturating_add(crate::scheduler::jitter("", planned, window.jitter_secs));
             let schedule = aerie_store::schedules::create(
                 pool,
                 &aerie_store::schedules::NewSchedule {
@@ -4762,6 +4941,7 @@ async fn run_schedule(pool: &sqlx::SqlitePool, action: ScheduleAction) -> Result
                     argv: &argv,
                     cwd: &cwd,
                     spec: spec.clone(),
+                    window: window.clone(),
                     next_run_at,
                     container: container.as_deref(),
                 },
@@ -4776,6 +4956,7 @@ async fn run_schedule(pool: &sqlx::SqlitePool, action: ScheduleAction) -> Result
                     "schedule": schedule.name,
                     "schedule_id": schedule.id,
                     "spec": spec_display(&schedule.spec),
+                    "window": window_display(&schedule.window),
                     "next_run_at": schedule.next_run_at,
                     "argv": schedule.argv,
                     "container": schedule.container,
@@ -4798,6 +4979,8 @@ async fn run_schedule(pool: &sqlx::SqlitePool, action: ScheduleAction) -> Result
                             "argv": schedule.argv,
                             "cwd": schedule.cwd,
                             "spec": spec_display(&schedule.spec),
+                            "window": window_display(&schedule.window),
+                            "jitter_secs": schedule.window.jitter_secs,
                             "state": schedule.state,
                             "next_run_at": schedule.next_run_at,
                             "last_run_at": schedule.last_run_at,
@@ -4837,7 +5020,13 @@ async fn run_schedule(pool: &sqlx::SqlitePool, action: ScheduleAction) -> Result
         }
         ScheduleAction::Resume { name } => {
             let current = aerie_store::schedules::get_by_name(pool, &name).await?;
-            let next = crate::scheduler::next_run(&current.spec, aerie_core::now_unix())?;
+            let now = aerie_core::now_unix();
+            let planned = crate::scheduler::next_allowed(&current.spec, &current.window, now)?;
+            let next = planned.saturating_add(crate::scheduler::jitter(
+                "",
+                planned,
+                current.window.jitter_secs,
+            ));
             let schedule = aerie_store::schedules::set_state(pool, &name, "active", next).await?;
             append_audit(
                 pool,
@@ -4858,7 +5047,7 @@ async fn run_schedule(pool: &sqlx::SqlitePool, action: ScheduleAction) -> Result
             let schedule = aerie_store::schedules::get_by_name(pool, &name).await?;
             // From now, not from the stored window: an operator asking "when
             // next" wants the answer the scheduler will act on.
-            for line in crate::scheduler::preview(&schedule.spec, aerie_core::now_unix(), count)? {
+            for line in crate::scheduler::preview(&schedule, aerie_core::now_unix(), count)? {
                 println!("{line}");
             }
             Ok(())

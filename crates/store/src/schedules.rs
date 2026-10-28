@@ -31,6 +31,8 @@ pub struct Schedule {
     pub cwd: String,
     /// When it fires.
     pub spec: Spec,
+    /// The hours and days it may fire in, and the jitter.
+    pub window: Window,
     /// `active` or `paused`.
     pub state: String,
     /// When the next run is due, in Unix seconds.
@@ -41,6 +43,29 @@ pub struct Schedule {
     pub runs: i64,
     /// The task of the last attempt.
     pub last_task_id: Option<String>,
+}
+
+/// When inside the day a schedule may fire, and on which days.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Window {
+    /// The first allowed minute of the day, from midnight. `None` means the whole
+    /// day.
+    pub start_minute: Option<u32>,
+    /// The first minute that is no longer allowed. `None` means the whole day.
+    pub end_minute: Option<u32>,
+    /// Allowed weekdays, 0 for Sunday. Empty means every day.
+    pub days: Vec<u8>,
+    /// How many seconds a firing may be delayed, from zero.
+    pub jitter_secs: u32,
+}
+
+impl Window {
+    /// Returns true when the window allows every hour of every day, which is the
+    /// default and needs no check.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        self.start_minute.is_none() && self.end_minute.is_none() && self.days.is_empty()
+    }
 }
 
 /// When a schedule fires.
@@ -72,6 +97,8 @@ pub struct NewSchedule<'a> {
     pub cwd: &'a str,
     /// When it fires.
     pub spec: Spec,
+    /// The hours and days it may fire in, and the jitter.
+    pub window: Window,
     /// The first time it is due, in Unix seconds. The caller computes it, because
     /// a cron expression needs the zone rules that live in the hub.
     pub next_run_at: i64,
@@ -112,14 +139,34 @@ pub async fn create(pool: &SqlitePool, new: &NewSchedule<'_>) -> Result<Schedule
     if new.argv.is_empty() {
         return Err(AerieError::Invalid("a schedule needs a command".to_owned()));
     }
+    if let (Some(start), Some(end)) = (new.window.start_minute, new.window.end_minute) {
+        if start >= end {
+            return Err(AerieError::Invalid(format!(
+                "the window ends at minute {end}, which is not after its start at {start}; \
+                 a window that crosses midnight would need two schedules"
+            )));
+        }
+        if end > 1440 {
+            return Err(AerieError::Invalid(format!(
+                "the window ends at minute {end}, which is past the end of the day"
+            )));
+        }
+    }
+    if new.window.jitter_secs > 900 {
+        return Err(AerieError::Invalid(format!(
+            "a jitter of {} seconds is more than the 900 a schedule allows",
+            new.window.jitter_secs
+        )));
+    }
     let id = uuid::Uuid::new_v4().to_string();
     let now = now_unix();
     let argv_json = serde_json::to_string(new.argv)
         .map_err(|e| AerieError::Storage(format!("schedule argv: {e}")))?;
     sqlx::query(
         "INSERT INTO schedules (id, name, machine_id, argv_json, cwd, spec_kind, interval_secs, \
-         cron, timezone, next_run_at, created_at, container, container_image) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         cron, timezone, next_run_at, created_at, container, container_image, \
+         window_start, window_end, days, jitter_secs) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(new.name)
@@ -143,6 +190,10 @@ pub async fn create(pool: &SqlitePool, new: &NewSchedule<'_>) -> Result<Schedule
     .bind(now)
     .bind(i64::from(new.container.is_some()))
     .bind(new.container.unwrap_or(""))
+    .bind(new.window.start_minute)
+    .bind(new.window.end_minute)
+    .bind(days_to_text(&new.window.days))
+    .bind(i64::from(new.window.jitter_secs))
     .execute(pool)
     .await
     .map_err(|e| match e {
@@ -152,6 +203,30 @@ pub async fn create(pool: &SqlitePool, new: &NewSchedule<'_>) -> Result<Schedule
         other => AerieError::Storage(format!("schedule: {other}")),
     })?;
     get_by_name(pool, new.name).await
+}
+
+/// Writes the weekday list as a comma-separated string.
+fn days_to_text(days: &[u8]) -> Option<String> {
+    if days.is_empty() {
+        return None;
+    }
+    Some(
+        days.iter()
+            .map(u8::to_string)
+            .collect::<Vec<String>>()
+            .join(","),
+    )
+}
+
+/// Reads the weekday list back.
+fn days_from_text(text: Option<&str>) -> Vec<u8> {
+    let Some(text) = text else {
+        return Vec::new();
+    };
+    text.split(',')
+        .filter_map(|part| part.trim().parse::<u8>().ok())
+        .filter(|day| *day <= 6)
+        .collect()
 }
 
 /// The stored name of a spec kind.
@@ -178,6 +253,8 @@ fn row_to_schedule(row: &sqlx::sqlite::SqliteRow) -> Result<Schedule> {
             interval_secs: row.try_get("interval_secs")?,
         },
     };
+    let days: Option<String> = row.try_get("days")?;
+    let jitter: i64 = row.try_get("jitter_secs")?;
     Ok(Schedule {
         id: row.try_get("id")?,
         name: row.try_get("name")?,
@@ -189,6 +266,16 @@ fn row_to_schedule(row: &sqlx::sqlite::SqliteRow) -> Result<Schedule> {
             .map(|image| image.unwrap_or_default()),
         cwd: row.try_get("cwd")?,
         spec,
+        window: Window {
+            start_minute: row
+                .try_get::<Option<i64>, _>("window_start")?
+                .map(|v| v as u32),
+            end_minute: row
+                .try_get::<Option<i64>, _>("window_end")?
+                .map(|v| v as u32),
+            days: days_from_text(days.as_deref()),
+            jitter_secs: jitter as u32,
+        },
         state: row.try_get("state")?,
         next_run_at: row.try_get("next_run_at")?,
         last_run_at: row.try_get("last_run_at")?,
@@ -373,6 +460,7 @@ mod tests {
                 argv: &argv,
                 cwd: "/tmp",
                 spec,
+                window: Window::default(),
                 next_run_at,
                 container: None,
             },
@@ -482,6 +570,7 @@ mod tests {
                 argv: &argv,
                 cwd: "/tmp",
                 spec: every(60),
+                window: Window::default(),
                 next_run_at: 0,
                 container: None,
             },
@@ -496,6 +585,7 @@ mod tests {
                 argv: &argv,
                 cwd: "/tmp",
                 spec: every(0),
+                window: Window::default(),
                 next_run_at: 0,
                 container: None,
             },
@@ -513,6 +603,7 @@ mod tests {
                     text: "0 9 * * *".to_owned(),
                     timezone: "  ".to_owned(),
                 },
+                window: Window::default(),
                 next_run_at: 0,
                 container: None,
             },
@@ -535,6 +626,7 @@ mod tests {
                 argv: &argv,
                 cwd: "/tmp",
                 spec: every(60),
+                window: Window::default(),
                 next_run_at: 0,
                 container: None,
             },

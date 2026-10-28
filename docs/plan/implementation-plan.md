@@ -2674,8 +2674,13 @@ repeats fires once. `schedule next` previews the next runs in the schedule's zon
 an expression that can never fire is refused when the schedule is added. A schedule
 carries a container request (`schedule add --container`),
 so the two features compose: a run in an image on a machine, fired by the hub with no
-client. Not built: windows, jitter, `max_runs`, the catch-up policy, the failure pause, the
-scheduler lease, and every trigger source.
+client. A window (`--window 09:00-17:00` in the schedule's zone) and a day list
+(`--days mon-fri`) skip a candidate the rule produced but the wall clock refuses, and
+`--jitter` delays a run by a stable amount inside a 900-second ceiling, applied after
+the window check. A rule and a window that never agree is refused at add time.
+
+Not built: `max_runs`, the catch-up policy, the failure pause, the scheduler lease,
+and every trigger source.
 The table is narrower than the schema below: it holds no project, target kind,
 timezone, window, jitter, `max_runs`, `missed_run`, `overlap`, priority, budget, or
 latency class. Those columns arrive with the features that read them.
