@@ -474,6 +474,9 @@ pub struct ScheduleAdd {
     /// all arrive at once. The ceiling is 900.
     #[arg(long, default_value_t = 0)]
     jitter: u32,
+    /// Stop after this many runs. The schedule pauses itself and records why.
+    #[arg(long)]
+    max_runs: Option<i64>,
     /// The machine identifier. Without it, the first active machine is used.
     #[arg(long)]
     machine: Option<String>,
@@ -4918,6 +4921,7 @@ async fn run_schedule(pool: &sqlx::SqlitePool, action: ScheduleAction) -> Result
                 window,
                 days,
                 jitter,
+                max_runs,
                 container,
                 argv,
             } = *args;
@@ -4944,6 +4948,7 @@ async fn run_schedule(pool: &sqlx::SqlitePool, action: ScheduleAction) -> Result
                     window: window.clone(),
                     next_run_at,
                     container: container.as_deref(),
+                    max_runs,
                 },
             )
             .await?;
@@ -4958,6 +4963,7 @@ async fn run_schedule(pool: &sqlx::SqlitePool, action: ScheduleAction) -> Result
                     "spec": spec_display(&schedule.spec),
                     "window": window_display(&schedule.window),
                     "next_run_at": schedule.next_run_at,
+                    "max_runs": schedule.max_runs,
                     "argv": schedule.argv,
                     "container": schedule.container,
                 }),
@@ -4985,6 +4991,7 @@ async fn run_schedule(pool: &sqlx::SqlitePool, action: ScheduleAction) -> Result
                             "next_run_at": schedule.next_run_at,
                             "last_run_at": schedule.last_run_at,
                             "runs": schedule.runs,
+                            "max_runs": schedule.max_runs,
                             "container": schedule.container,
                             "last_task": schedule.last_task_id,
                         })

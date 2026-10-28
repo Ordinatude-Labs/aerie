@@ -98,6 +98,11 @@ aerie-hub schedule add office --cron "0 * * * *" --timezone Europe/Berlin \
   seconds. The delay is applied after the window check, so a run that the window
   allowed is not pushed out of it.
 
+`--max-runs <n>` stops a schedule after `n` firings: it pauses itself, records
+`schedule.completed` with the count, and waits for a person. A run the gate refused
+does not count, because nothing fired. A one-off job is easier to watch as "every
+minute, once" than as a manual stop.
+
 A rule and a window that never agree — `30 2 * * *` inside `09:00-17:00` — is refused
 when the schedule is added. `schedule next` prints what the scheduler will do, jitter
 included, so the answer is the real one.
@@ -139,7 +144,8 @@ recent attempt.
 
 ## What is not built
 
-- `max_runs`, and a catch-up policy for a window that passed while the hub was down.
+- A catch-up policy for a window that passed while the hub was down: the current
+  behaviour fires once and moves on.
 - A catch-up policy, and notification of a missed run.
 - A pause after three consecutive failures.
 - A scheduler lease, so two hubs on one store cannot both tick. The deployment is

@@ -268,6 +268,38 @@ pub async fn tick(context: &Arc<HubContext>) -> aerie_core::Result<Vec<String>> 
                     "a schedule fired"
                 );
                 created.push(task_id);
+                // A limit that is reached pauses the schedule. Pausing rather than
+                // deleting keeps the record, and a pause is a state the operator already
+                // knows how to read.
+                if let Some(limit) = schedule.max_runs
+                    && schedule.runs + 1 >= limit
+                {
+                    aerie_store::schedules::set_state(
+                        pool,
+                        &schedule.name,
+                        "paused",
+                        schedule.next_run_at,
+                    )
+                    .await?;
+                    aerie_store::append_audit(
+                        pool,
+                        Some(&owner),
+                        None,
+                        "schedule.completed",
+                        &serde_json::json!({
+                            "schedule": schedule.name,
+                            "schedule_id": schedule.id,
+                            "runs": schedule.runs + 1,
+                            "max_runs": limit,
+                        }),
+                    )
+                    .await?;
+                    tracing::info!(
+                        schedule = %schedule.name,
+                        runs = schedule.runs + 1,
+                        "the schedule reached its run limit and paused"
+                    );
+                }
             }
             Err(error) => {
                 // A refusal is a fact about this run, not about the schedule, so
@@ -363,6 +395,7 @@ mod tests {
                 window: aerie_store::schedules::Window::default(),
                 next_run_at: 0,
                 container: None,
+                max_runs: None,
             },
         )
         .await
@@ -507,6 +540,90 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(task.state, "running");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_schedule_pauses_itself_at_its_run_limit() {
+        let (context, store) = context().await;
+        aerie_store::test_support::insert_machine(store.pool(), "m-1").await;
+        let argv = vec!["date".to_owned()];
+        let created = aerie_store::schedules::create(
+            store.pool(),
+            &aerie_store::schedules::NewSchedule {
+                name: "twice",
+                machine_id: None,
+                argv: &argv,
+                cwd: "/tmp",
+                spec: aerie_store::schedules::Spec::Every { interval_secs: 60 },
+                window: aerie_store::schedules::Window::default(),
+                next_run_at: 0,
+                container: None,
+                max_runs: Some(2),
+            },
+        )
+        .await
+        .unwrap();
+
+        // Two runs, each made due first, because a limit counts firing not ticks.
+        for _ in 0..2 {
+            aerie_store::schedules::run_now(store.pool(), "twice")
+                .await
+                .unwrap();
+            assert_eq!(tick(&context).await.unwrap().len(), 1);
+            // End the task, so the next window is not skipped as an overlap.
+            let schedule = aerie_store::schedules::get(store.pool(), &created.id)
+                .await
+                .unwrap();
+            if let Some(task) = schedule.last_task_id.as_deref() {
+                let stored = aerie_store::tasks::get(store.pool(), task).await.unwrap();
+                if !matches!(stored.state.as_str(), "done" | "failed" | "cancelled") {
+                    aerie_store::tasks::finish(store.pool(), task, "done", None)
+                        .await
+                        .unwrap();
+                }
+            }
+        }
+
+        let after = aerie_store::schedules::get(store.pool(), &created.id)
+            .await
+            .unwrap();
+        assert_eq!(after.runs, 2);
+        assert_eq!(after.state, "paused", "the limit pauses the schedule");
+        // A paused schedule does not fire again, even when it is due.
+        assert!(tick(&context).await.unwrap().is_empty());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_run_does_not_count_toward_the_limit() {
+        // No machine, so the dispatch is refused. An attempt is not a firing.
+        let (context, store) = context().await;
+        let argv = vec!["date".to_owned()];
+        let created = aerie_store::schedules::create(
+            store.pool(),
+            &aerie_store::schedules::NewSchedule {
+                name: "never runs",
+                machine_id: None,
+                argv: &argv,
+                cwd: "/tmp",
+                spec: aerie_store::schedules::Spec::Every { interval_secs: 60 },
+                window: aerie_store::schedules::Window::default(),
+                next_run_at: 0,
+                container: None,
+                max_runs: Some(1),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(tick(&context).await.unwrap().is_empty());
+        let after = aerie_store::schedules::get(store.pool(), &created.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            after.state, "active",
+            "a refusal must not pause the schedule"
+        );
         store.close().await;
     }
 

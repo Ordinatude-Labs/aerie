@@ -41,6 +41,8 @@ pub struct Schedule {
     pub last_run_at: Option<i64>,
     /// How many runs were attempted.
     pub runs: i64,
+    /// How many runs it may attempt, when the operator set a limit.
+    pub max_runs: Option<i64>,
     /// The task of the last attempt.
     pub last_task_id: Option<String>,
 }
@@ -104,6 +106,8 @@ pub struct NewSchedule<'a> {
     pub next_run_at: i64,
     /// The container request, on the same terms as a job's.
     pub container: Option<&'a str>,
+    /// How many runs it may attempt, when the operator set a limit.
+    pub max_runs: Option<i64>,
 }
 
 /// Adds one schedule, due one interval from now.
@@ -152,6 +156,13 @@ pub async fn create(pool: &SqlitePool, new: &NewSchedule<'_>) -> Result<Schedule
             )));
         }
     }
+    if let Some(limit) = new.max_runs
+        && limit <= 0
+    {
+        return Err(AerieError::Invalid(format!(
+            "a max_runs of {limit} would stop the schedule before its first run"
+        )));
+    }
     if new.window.jitter_secs > 900 {
         return Err(AerieError::Invalid(format!(
             "a jitter of {} seconds is more than the 900 a schedule allows",
@@ -165,8 +176,8 @@ pub async fn create(pool: &SqlitePool, new: &NewSchedule<'_>) -> Result<Schedule
     sqlx::query(
         "INSERT INTO schedules (id, name, machine_id, argv_json, cwd, spec_kind, interval_secs, \
          cron, timezone, next_run_at, created_at, container, container_image, \
-         window_start, window_end, days, jitter_secs) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         window_start, window_end, days, jitter_secs, max_runs) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(new.name)
@@ -194,6 +205,7 @@ pub async fn create(pool: &SqlitePool, new: &NewSchedule<'_>) -> Result<Schedule
     .bind(new.window.end_minute)
     .bind(days_to_text(&new.window.days))
     .bind(i64::from(new.window.jitter_secs))
+    .bind(new.max_runs)
     .execute(pool)
     .await
     .map_err(|e| match e {
@@ -280,6 +292,7 @@ fn row_to_schedule(row: &sqlx::sqlite::SqliteRow) -> Result<Schedule> {
         next_run_at: row.try_get("next_run_at")?,
         last_run_at: row.try_get("last_run_at")?,
         runs: row.try_get("runs")?,
+        max_runs: row.try_get("max_runs")?,
         last_task_id: row.try_get("last_task_id")?,
     })
 }
@@ -463,6 +476,7 @@ mod tests {
                 window: Window::default(),
                 next_run_at,
                 container: None,
+                max_runs: None,
             },
         )
         .await
@@ -573,6 +587,7 @@ mod tests {
                 window: Window::default(),
                 next_run_at: 0,
                 container: None,
+                max_runs: None,
             },
         )
         .await;
@@ -588,6 +603,7 @@ mod tests {
                 window: Window::default(),
                 next_run_at: 0,
                 container: None,
+                max_runs: None,
             },
         )
         .await;
@@ -606,6 +622,7 @@ mod tests {
                 window: Window::default(),
                 next_run_at: 0,
                 container: None,
+                max_runs: None,
             },
         )
         .await;
@@ -629,6 +646,7 @@ mod tests {
                 window: Window::default(),
                 next_run_at: 0,
                 container: None,
+                max_runs: None,
             },
         )
         .await

@@ -2679,8 +2679,13 @@ client. A window (`--window 09:00-17:00` in the schedule's zone) and a day list
 `--jitter` delays a run by a stable amount inside a 900-second ceiling, applied after
 the window check. A rule and a window that never agree is refused at add time.
 
-Not built: `max_runs`, the catch-up policy, the failure pause, the scheduler lease,
-and every trigger source.
+`--max-runs` pauses a schedule after that many firings and records
+`schedule.completed`; a refused run does not count. The state is `paused` rather than
+the `completed` the design names, because the state set has no such value and a pause
+is what an operator already reads.
+
+Not built: the catch-up policy, the failure pause, the scheduler lease, and every
+trigger source.
 The table is narrower than the schema below: it holds no project, target kind,
 timezone, window, jitter, `max_runs`, `missed_run`, `overlap`, priority, budget, or
 latency class. Those columns arrive with the features that read them.
