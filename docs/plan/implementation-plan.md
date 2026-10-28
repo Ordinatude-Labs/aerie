@@ -2684,8 +2684,12 @@ the window check. A rule and a window that never agree is refused at add time.
 the `completed` the design names, because the state set has no such value and a pause
 is what an operator already reads.
 
-Not built: the catch-up policy, the failure pause, the scheduler lease, and every
-trigger source.
+`--missed-run skip` drops a window that passed while no tick ran and records how late
+it was; `run_once` (the default) fires it when the hub is back. The grace is one
+minute.
+
+Not built: the failure pause (a schedule that fails three times in a row), the
+scheduler lease, and every trigger source.
 The table is narrower than the schema below: it holds no project, target kind,
 timezone, window, jitter, `max_runs`, `missed_run`, `overlap`, priority, budget, or
 latency class. Those columns arrive with the features that read them.

@@ -19,6 +19,12 @@ use aerie_store::schedules::{Spec, Window};
 
 use crate::transport::HubContext;
 
+/// How late a window may be before it counts as missed.
+///
+/// A tick runs once a second, so a window a minute old means the scheduler was not
+/// running: the hub was stopped, restarted, or blocked past any reasonable delay.
+pub const MISSED_GRACE_SECS: i64 = 60;
+
 /// How long the scheduler may run before it logs that it is behind.
 const SLOW_TICK_MS: u128 = 2_000;
 
@@ -188,6 +194,33 @@ pub async fn tick(context: &Arc<HubContext>) -> aerie_core::Result<Vec<String>> 
     let due = aerie_store::schedules::due(pool, now).await?;
     let mut created = Vec::new();
     for schedule in due {
+        // A window that passed while no tick was running is late. `skip` drops it
+        // and waits for the next one; `run_once` fires it now, which is the older
+        // behaviour and still the default.
+        if schedule.missed_run == "skip" && now - schedule.next_run_at > MISSED_GRACE_SECS {
+            let skipped_to = next_window(&schedule, now)?;
+            aerie_store::schedules::advance(pool, &schedule.id, now, skipped_to, None).await?;
+            aerie_store::append_audit(
+                pool,
+                None,
+                None,
+                "schedule.skipped",
+                &serde_json::json!({
+                    "schedule": schedule.name,
+                    "schedule_id": schedule.id,
+                    "reason": "the window passed before a tick could fire it",
+                    "planned_at": schedule.next_run_at,
+                    "missed_by_secs": now - schedule.next_run_at,
+                }),
+            )
+            .await?;
+            tracing::info!(
+                schedule = %schedule.name,
+                missed_by_secs = now - schedule.next_run_at,
+                "a missed window was skipped"
+            );
+            continue;
+        }
         // One run at a time, which is the default overlap policy: a schedule
         // that fires every second must not pile up tasks behind a job that takes
         // a minute.
@@ -396,6 +429,7 @@ mod tests {
                 next_run_at: 0,
                 container: None,
                 max_runs: None,
+                missed_run: "run_once",
             },
         )
         .await
@@ -544,6 +578,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_missed_window_is_skipped_when_the_policy_says_so() {
+        let (context, store) = context().await;
+        aerie_store::test_support::insert_machine(store.pool(), "m-1").await;
+        let argv = vec!["date".to_owned()];
+        let created = aerie_store::schedules::create(
+            store.pool(),
+            &aerie_store::schedules::NewSchedule {
+                name: "six hours late",
+                machine_id: None,
+                argv: &argv,
+                cwd: "/tmp",
+                spec: aerie_store::schedules::Spec::Every {
+                    interval_secs: 3600,
+                },
+                window: aerie_store::schedules::Window::default(),
+                // Due an hour ago, which is past the grace.
+                next_run_at: now_unix() - 3600,
+                container: None,
+                max_runs: None,
+                missed_run: "skip",
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(tick(&context).await.unwrap().is_empty(), "nothing fires");
+        let after = aerie_store::schedules::get(store.pool(), &created.id)
+            .await
+            .unwrap();
+        assert_eq!(after.runs, 1, "the window counts as attempted");
+        assert_eq!(after.last_task_id, None, "but it produced no task");
+        assert!(
+            after.next_run_at > now_unix(),
+            "the next window is in the future"
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_late_window_fires_when_the_policy_is_run_once() {
+        // The default: the hub was down, so the run happens as soon as it is back.
+        let (context, store) = context().await;
+        aerie_store::test_support::insert_machine(store.pool(), "m-1").await;
+        let argv = vec!["date".to_owned()];
+        let created = aerie_store::schedules::create(
+            store.pool(),
+            &aerie_store::schedules::NewSchedule {
+                name: "an hour late",
+                machine_id: None,
+                argv: &argv,
+                cwd: "/tmp",
+                spec: aerie_store::schedules::Spec::Every {
+                    interval_secs: 3600,
+                },
+                window: aerie_store::schedules::Window::default(),
+                next_run_at: now_unix() - 3600,
+                container: None,
+                max_runs: None,
+                missed_run: "run_once",
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(tick(&context).await.unwrap().len(), 1, "the run happens");
+        let after = aerie_store::schedules::get(store.pool(), &created.id)
+            .await
+            .unwrap();
+        assert!(after.last_task_id.is_some());
+        store.close().await;
+    }
+
+    #[tokio::test]
     async fn a_schedule_pauses_itself_at_its_run_limit() {
         let (context, store) = context().await;
         aerie_store::test_support::insert_machine(store.pool(), "m-1").await;
@@ -560,6 +667,7 @@ mod tests {
                 next_run_at: 0,
                 container: None,
                 max_runs: Some(2),
+                missed_run: "run_once",
             },
         )
         .await
@@ -612,6 +720,7 @@ mod tests {
                 next_run_at: 0,
                 container: None,
                 max_runs: Some(1),
+                missed_run: "run_once",
             },
         )
         .await

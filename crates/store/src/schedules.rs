@@ -43,6 +43,8 @@ pub struct Schedule {
     pub runs: i64,
     /// How many runs it may attempt, when the operator set a limit.
     pub max_runs: Option<i64>,
+    /// What to do with a window that passed: `run_once` or `skip`.
+    pub missed_run: String,
     /// The task of the last attempt.
     pub last_task_id: Option<String>,
 }
@@ -108,6 +110,8 @@ pub struct NewSchedule<'a> {
     pub container: Option<&'a str>,
     /// How many runs it may attempt, when the operator set a limit.
     pub max_runs: Option<i64>,
+    /// What to do with a window that passed: `run_once` or `skip`.
+    pub missed_run: &'a str,
 }
 
 /// Adds one schedule, due one interval from now.
@@ -156,6 +160,12 @@ pub async fn create(pool: &SqlitePool, new: &NewSchedule<'_>) -> Result<Schedule
             )));
         }
     }
+    if !matches!(new.missed_run, "run_once" | "skip") {
+        return Err(AerieError::Invalid(format!(
+            "{} is not a missed-run policy; use run_once or skip",
+            new.missed_run
+        )));
+    }
     if let Some(limit) = new.max_runs
         && limit <= 0
     {
@@ -176,8 +186,8 @@ pub async fn create(pool: &SqlitePool, new: &NewSchedule<'_>) -> Result<Schedule
     sqlx::query(
         "INSERT INTO schedules (id, name, machine_id, argv_json, cwd, spec_kind, interval_secs, \
          cron, timezone, next_run_at, created_at, container, container_image, \
-         window_start, window_end, days, jitter_secs, max_runs) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         window_start, window_end, days, jitter_secs, max_runs, missed_run) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(new.name)
@@ -206,6 +216,7 @@ pub async fn create(pool: &SqlitePool, new: &NewSchedule<'_>) -> Result<Schedule
     .bind(days_to_text(&new.window.days))
     .bind(i64::from(new.window.jitter_secs))
     .bind(new.max_runs)
+    .bind(new.missed_run)
     .execute(pool)
     .await
     .map_err(|e| match e {
@@ -293,6 +304,7 @@ fn row_to_schedule(row: &sqlx::sqlite::SqliteRow) -> Result<Schedule> {
         last_run_at: row.try_get("last_run_at")?,
         runs: row.try_get("runs")?,
         max_runs: row.try_get("max_runs")?,
+        missed_run: row.try_get("missed_run")?,
         last_task_id: row.try_get("last_task_id")?,
     })
 }
@@ -477,6 +489,7 @@ mod tests {
                 next_run_at,
                 container: None,
                 max_runs: None,
+                missed_run: "run_once",
             },
         )
         .await
@@ -588,6 +601,7 @@ mod tests {
                 next_run_at: 0,
                 container: None,
                 max_runs: None,
+                missed_run: "run_once",
             },
         )
         .await;
@@ -604,6 +618,7 @@ mod tests {
                 next_run_at: 0,
                 container: None,
                 max_runs: None,
+                missed_run: "run_once",
             },
         )
         .await;
@@ -623,6 +638,7 @@ mod tests {
                 next_run_at: 0,
                 container: None,
                 max_runs: None,
+                missed_run: "run_once",
             },
         )
         .await;
@@ -647,6 +663,7 @@ mod tests {
                 next_run_at: 0,
                 container: None,
                 max_runs: None,
+                missed_run: "run_once",
             },
         )
         .await
