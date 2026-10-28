@@ -19,6 +19,16 @@ use aerie_store::schedules::{Spec, Window};
 
 use crate::transport::HubContext;
 
+/// The lease that only one scheduler may hold.
+pub const LEASE_NAME: &str = "scheduler";
+
+/// How long the lease lasts before another process may take it. A tick renews it
+/// every second, so three missed renewals means the holder is gone.
+pub const LEASE_SECS: i64 = 3;
+
+/// How many runs in a row may fail before the schedule pauses itself.
+pub const FAILURES_BEFORE_PAUSE: i64 = 3;
+
 /// How late a window may be before it counts as missed.
 ///
 /// A tick runs once a second, so a window a minute old means the scheduler was not
@@ -194,6 +204,46 @@ pub async fn tick(context: &Arc<HubContext>) -> aerie_core::Result<Vec<String>> 
     let due = aerie_store::schedules::due(pool, now).await?;
     let mut created = Vec::new();
     for schedule in due {
+        // The outcome of the last run decides whether the schedule is still
+        // working. Three failures in a row pause it: a broken rule must not spend
+        // the night retrying into a log nobody reads.
+        if let Some(previous) = schedule.last_task_id.as_deref() {
+            let state = aerie_store::tasks::get(pool, previous).await?.state;
+            if matches!(state.as_str(), "done" | "cancelled") {
+                aerie_store::schedules::clear_failures(pool, &schedule.id, previous).await?;
+            } else if state == "failed" {
+                let failures =
+                    aerie_store::schedules::record_failure(pool, &schedule.id, previous).await?;
+                if failures >= FAILURES_BEFORE_PAUSE {
+                    aerie_store::schedules::set_state(
+                        pool,
+                        &schedule.name,
+                        "paused",
+                        schedule.next_run_at,
+                    )
+                    .await?;
+                    aerie_store::append_audit(
+                        pool,
+                        None,
+                        None,
+                        "schedule.paused_after_failures",
+                        &serde_json::json!({
+                            "schedule": schedule.name,
+                            "schedule_id": schedule.id,
+                            "failures": failures,
+                            "last_task": previous,
+                        }),
+                    )
+                    .await?;
+                    tracing::warn!(
+                        schedule = %schedule.name,
+                        failures,
+                        "the schedule failed three runs in a row and paused"
+                    );
+                    continue;
+                }
+            }
+        }
         // A window that passed while no tick was running is late. `skip` drops it
         // and waits for the next one; `run_once` fires it now, which is the older
         // behaviour and still the default.
@@ -379,9 +429,44 @@ pub async fn tick(context: &Arc<HubContext>) -> aerie_core::Result<Vec<String>> 
 pub async fn run(context: Arc<HubContext>, period: std::time::Duration) {
     let mut ticker = tokio::time::interval(period);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // One hub per store is the deployment, but two would both fire every schedule.
+    // The lease makes the second one a follower, and takes over if the first stops.
+    let holder = format!(
+        "{}:{}",
+        std::process::id(),
+        aerie_core::hash::sha256_hex(format!("{:?}", std::time::SystemTime::now()).as_bytes())
+    );
+    let mut holding = false;
     loop {
         ticker.tick().await;
         let started = std::time::Instant::now();
+        match aerie_store::leases::acquire(
+            context.store.pool(),
+            LEASE_NAME,
+            &holder,
+            aerie_core::now_unix(),
+            LEASE_SECS,
+        )
+        .await
+        {
+            Ok(true) => {
+                if !holding {
+                    tracing::info!(holder = %holder, "the scheduler holds the lease");
+                    holding = true;
+                }
+            }
+            Ok(false) => {
+                if holding {
+                    tracing::warn!(holder = %holder, "the scheduler lost the lease");
+                    holding = false;
+                }
+                continue;
+            }
+            Err(error) => {
+                tracing::error!(error = %error, "the scheduler lease failed");
+                continue;
+            }
+        }
         if let Err(error) = tick(&context).await {
             tracing::error!(error = %error, "the scheduler tick failed");
         }
@@ -574,6 +659,132 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(task.state, "running");
+        store.close().await;
+    }
+
+    /// A schedule whose previous task ended as `state`, so the next tick judges it.
+    async fn schedule_after(
+        store: &Store,
+        name: &str,
+        state: &str,
+    ) -> aerie_store::schedules::Schedule {
+        let argv = vec!["date".to_owned()];
+        let created = aerie_store::schedules::create(
+            store.pool(),
+            &aerie_store::schedules::NewSchedule {
+                name,
+                machine_id: None,
+                argv: &argv,
+                cwd: "/tmp",
+                spec: aerie_store::schedules::Spec::Every { interval_secs: 60 },
+                window: aerie_store::schedules::Window::default(),
+                next_run_at: 0,
+                container: None,
+                max_runs: None,
+                missed_run: "run_once",
+            },
+        )
+        .await
+        .unwrap();
+        let task = format!("task-{name}");
+        aerie_store::tasks::create(
+            store.pool(),
+            "a run",
+            None,
+            &aerie_store::current_owner(store.pool())
+                .await
+                .unwrap()
+                .user_id
+                .to_string(),
+            "{}",
+        )
+        .await
+        .unwrap();
+        // Point the schedule at a task in the given state.
+        sqlx::query("UPDATE tasks SET state = ?")
+            .bind(state)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let task_id: String = sqlx::query_scalar("SELECT id FROM tasks LIMIT 1")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE schedules SET last_task_id = ? WHERE name = ?")
+            .bind(&task_id)
+            .bind(name)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let _ = task;
+        created
+    }
+
+    #[tokio::test]
+    async fn three_failures_in_a_row_pause_the_schedule() {
+        let (context, store) = context().await;
+        aerie_store::test_support::insert_machine(store.pool(), "m-1").await;
+        let created = schedule_after(&store, "broken", "failed").await;
+
+        // Each tick sees a failed task; the same task is not counted twice, so the
+        // loop uses a fresh one per round.
+        let mut failures = 0;
+        for round in 0..3 {
+            let task = aerie_store::tasks::create(
+                store.pool(),
+                "a run",
+                None,
+                &aerie_store::current_owner(store.pool())
+                    .await
+                    .unwrap()
+                    .user_id
+                    .to_string(),
+                "{}",
+            )
+            .await
+            .unwrap();
+            aerie_store::tasks::claim(store.pool(), &task, "m-1")
+                .await
+                .unwrap();
+            aerie_store::tasks::finish(store.pool(), &task, "failed", None)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE schedules SET last_task_id = ?, next_run_at = 0 WHERE id = ?")
+                .bind(&task)
+                .bind(&created.id)
+                .execute(store.pool())
+                .await
+                .unwrap();
+            let _ = tick(&context).await.unwrap();
+            let row = aerie_store::schedules::get(store.pool(), &created.id)
+                .await
+                .unwrap();
+            failures = row.failures;
+            if round == 2 {
+                assert_eq!(row.state, "paused", "three failures pause the schedule");
+            }
+        }
+        assert_eq!(failures, 3);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_success_clears_the_failure_count() {
+        let (context, store) = context().await;
+        aerie_store::test_support::insert_machine(store.pool(), "m-1").await;
+        let created = schedule_after(&store, "recovering", "done").await;
+        sqlx::query("UPDATE schedules SET failures = 2 WHERE id = ?")
+            .bind(&created.id)
+            .execute(store.pool())
+            .await
+            .unwrap();
+
+        let _ = tick(&context).await.unwrap();
+
+        let row = aerie_store::schedules::get(store.pool(), &created.id)
+            .await
+            .unwrap();
+        assert_eq!(row.failures, 0, "a done run clears the count");
         store.close().await;
     }
 

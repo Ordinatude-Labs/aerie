@@ -131,6 +131,18 @@ previous due time. A hub that was stopped for an hour does not fire twelve catch
 runs when it starts: it fires once and waits for the next interval. A `run_once`
 catch-up policy is a later change.
 
+## Failures and the lease
+
+A schedule that fails three runs in a row pauses itself and records
+`schedule.paused_after_failures` with the count and the task. A `done` run clears the
+count, and the same failed task is counted once however many ticks see it. A schedule
+that pauses itself waits for a person: `schedule resume <name>` starts it again.
+
+The scheduler holds a lease for three seconds and renews it on every tick, so two hubs
+reading one database do not both fire every schedule. The second process follows and
+takes over within three seconds if the first stops. `aerie-hub serve` logs which holder
+it is when it takes the lease and when it loses it.
+
 ## Commands
 
 | Command | What it does |

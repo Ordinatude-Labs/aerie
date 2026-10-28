@@ -2688,8 +2688,15 @@ is what an operator already reads.
 it was; `run_once` (the default) fires it when the hub is back. The grace is one
 minute.
 
-Not built: the failure pause (a schedule that fails three times in a row), the
-scheduler lease, and every trigger source.
+A schedule that fails three runs in a row pauses itself and records
+`schedule.paused_after_failures`; the count is kept per schedule and the same task
+counts once, and a `done` run clears it.
+
+The scheduler holds a lease (`crates/store/src/leases.rs`, migration 0037) for three
+seconds and renews it every tick, so a second hub on one store follows instead of
+double-firing, and takes over when the first stops.
+
+Not built: every trigger source.
 The table is narrower than the schema below: it holds no project, target kind,
 timezone, window, jitter, `max_runs`, `missed_run`, `overlap`, priority, budget, or
 latency class. Those columns arrive with the features that read them.

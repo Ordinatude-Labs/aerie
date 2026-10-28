@@ -45,6 +45,8 @@ pub struct Schedule {
     pub max_runs: Option<i64>,
     /// What to do with a window that passed: `run_once` or `skip`.
     pub missed_run: String,
+    /// How many runs in a row have failed.
+    pub failures: i64,
     /// The task of the last attempt.
     pub last_task_id: Option<String>,
 }
@@ -305,6 +307,7 @@ fn row_to_schedule(row: &sqlx::sqlite::SqliteRow) -> Result<Schedule> {
         runs: row.try_get("runs")?,
         max_runs: row.try_get("max_runs")?,
         missed_run: row.try_get("missed_run")?,
+        failures: row.try_get("failures")?,
         last_task_id: row.try_get("last_task_id")?,
     })
 }
@@ -430,6 +433,61 @@ pub async fn set_state(
         return Err(AerieError::NotFound(format!("schedule {name}")));
     }
     get_by_name(pool, name).await
+}
+
+/// Counts one failed run against a schedule, unless that task was counted before.
+///
+/// Returns the number of consecutive failures after the count. The task identifier
+/// is recorded so the same task, which is visible on more than one tick, counts
+/// once.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the read or the write fails.
+pub async fn record_failure(pool: &SqlitePool, id: &str, task_id: &str) -> Result<i64> {
+    let counted: Option<Option<String>> =
+        sqlx::query_scalar("SELECT last_counted_task FROM schedules WHERE id = ?")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?;
+    let Some(counted) = counted else {
+        return Err(AerieError::NotFound(format!("schedule {id}")));
+    };
+    if counted.as_deref() == Some(task_id) {
+        let failures: i64 = sqlx::query_scalar("SELECT failures FROM schedules WHERE id = ?")
+            .bind(id)
+            .fetch_one(pool)
+            .await?;
+        return Ok(failures);
+    }
+    sqlx::query("UPDATE schedules SET failures = failures + 1, last_counted_task = ? WHERE id = ?")
+        .bind(task_id)
+        .bind(id)
+        .execute(pool)
+        .await?;
+    let failures: i64 = sqlx::query_scalar("SELECT failures FROM schedules WHERE id = ?")
+        .bind(id)
+        .fetch_one(pool)
+        .await?;
+    Ok(failures)
+}
+
+/// Clears the failure count, because a run succeeded.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the write fails.
+pub async fn clear_failures(pool: &SqlitePool, id: &str, task_id: &str) -> Result<()> {
+    sqlx::query(
+        "UPDATE schedules SET failures = 0, last_counted_task = ? WHERE id = ? \
+         AND (last_counted_task IS NULL OR last_counted_task != ?)",
+    )
+    .bind(task_id)
+    .bind(id)
+    .bind(task_id)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// Makes one schedule due now, without touching its interval.
