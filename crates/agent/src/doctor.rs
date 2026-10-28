@@ -247,6 +247,34 @@ pub fn doctor(config_path: Option<&Path>) -> Result<Report> {
         )),
     }
 
+    // A container job needs a runtime on the path and an image the operator has
+    // allowed. Both are checked here, because the failure otherwise arrives as a
+    // refused job with no hint about the machine.
+    if config.containers.enabled() {
+        match crate::container::runtime(&config) {
+            Ok((binary, kind)) => report.push(Finding::pass(
+                "containers",
+                &format!(
+                    "{binary} ({}) runs {}, with {} image(s) allowed",
+                    kind.as_str(),
+                    config.containers.image.as_deref().unwrap_or(""),
+                    config.containers.images.len()
+                ),
+            )),
+            Err(error) => report.push(Finding::fail(
+                "containers",
+                error.message(),
+                "install podman or docker, or remove `containers.image` to leave containers off",
+            )),
+        }
+    } else {
+        report.push(Finding::warn(
+            "containers",
+            "this agent runs no containers",
+            "set containers.image and containers.images to let the hub ask for one",
+        ));
+    }
+
     if config.allowed_roots.is_empty() {
         report.push(Finding::warn(
             "roots",

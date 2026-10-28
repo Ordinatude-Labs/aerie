@@ -1,0 +1,85 @@
+# Containers
+
+A job can run inside a container instead of as a process on the machine. The hub
+asks; the agent decides. That order matters: the agent owns the runtime and the
+image allowlist, so a hub that has been talked into asking for a strange image
+still gets a refusal.
+
+## Turning it on
+
+Containers are off until the agent names an image. In the agent config:
+
+```json
+{
+  "containers": {
+    "runtime": "podman",
+    "image": "docker.io/library/alpine:3.20",
+    "images": ["docker.io/library/alpine:3.20", "docker.io/library/debian:12"],
+    "memory_mb": 512,
+    "cpus": 1.0,
+    "pids": 128
+  }
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `runtime` | `auto`, `podman`, or `docker`. `auto` prefers `podman`, because a rootless runtime needs no daemon and no `docker` group. |
+| `images` | The allowlist. A job that names another image is refused **by the agent**, before anything starts. |
+| `image` | The image a job gets when it asks for a container and names no image. It must be in `images`. |
+| `memory_mb`, `cpus`, `pids` | The limits passed to the runtime. The defaults are 512 MiB, one core, and 128 processes. |
+
+`aerie-agent doctor` reports which runtime it found and which image it will use,
+or the reason it will refuse every container job.
+
+The image must already be on the machine. Aerie never pulls one for a job: a pull
+is a network fetch of unreviewed content, and it would happen while nobody is
+watching.
+
+## What a container job gets
+
+- `--network none`: a private network namespace with no interface and no route
+  out. The only interface inside is the loopback.
+- `--cap-drop ALL` and `--security-opt no-new-privileges`.
+- `--memory`, `--cpus`, and `--pids-limit` from the config.
+- One writable bind mount: the job's own working directory, at the same path, so
+  the command's arguments keep their meaning. No other host path is visible.
+- `--userns=keep-id` on podman, or `--user <uid>:<gid>` on docker, so files the
+  job writes stay owned by the agent's user instead of root.
+
+The process wrappers that a normal job gets — the egress namespace, `setpriv`,
+Landlock, the `ulimit` script — are **not** applied. The container is the
+boundary, and those tools do not exist inside an arbitrary image. The agent's
+`egress` setting therefore does not affect a container job: the container has no
+network whatever the setting says.
+
+The risk class and the approval still apply. The classifier sees the argument
+vector before the container runs, so an R2 or R3 action still needs its
+per-action approval, and the approval is bound to the exact command.
+
+## Refusals
+
+| Situation | What happens |
+| --- | --- |
+| The agent has no `containers.image` or an empty `images` list | The job fails with "this agent runs no containers". |
+| The runtime named in the config is not on the path | The job fails and names the binary. |
+| The requested image is not in `images` | The job fails, and the message names the image and the config key. |
+| The working directory would expose the agent's data directory | The job is refused, because the container would be able to read the master key and sign its own approvals. |
+
+## Stopping one
+
+A cancel or a timeout kills the process group as usual, and then removes the
+container by the identifier the run wrote down. A rootless runtime can leave a
+container running when its client is killed, so the removal is not optional.
+
+## What is not built
+
+- An image pull, an image digest pin, or an image signature check. The allowlist
+  matches a name and a tag, so pin a digest in the list if the image can change
+  under you.
+- Per-job volume mounts beyond the working directory, a read-only root
+  filesystem, or a custom seccomp profile.
+- A container per job on Windows. The flags are built from a Unix identity, and
+  the removal path assumes a Unix runtime.
+- A queue of container jobs per machine. Two jobs that ask for a container run at
+  the same time, and the runtime's own limits are the only bound.

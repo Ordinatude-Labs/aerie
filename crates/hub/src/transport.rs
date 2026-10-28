@@ -29,8 +29,9 @@ use aerie_core::{AerieError, MachineId, RequestId, Result};
 use aerie_policy::{Capability, CapabilitySet};
 use aerie_protocol::enrolment::EnrolmentReceipt;
 use aerie_protocol::messages::{
-    CertIssued, CertRenew, FileResult, Grant, Heartbeat, JobCancel, JobStart, Payload, PtyClose,
-    PtyError, PtyInput, PtyOpen, PtyOpened, PtyOutput, PtyResize, RejectReason, Rejected, Welcome,
+    CertIssued, CertRenew, ContainerJob, FileResult, Grant, Heartbeat, JobCancel, JobStart,
+    Payload, PtyClose, PtyError, PtyInput, PtyOpen, PtyOpened, PtyOutput, PtyResize, RejectReason,
+    Rejected, Welcome,
 };
 use aerie_protocol::{Envelope, PROTOCOL_VERSION};
 use aerie_store::Store;
@@ -1079,6 +1080,11 @@ where
         network_policy: network,
         risk_class: risk,
         grant,
+        // The hub asks; the agent decides. An empty image means "the image this
+        // agent is configured with".
+        container: job.container.as_ref().map(|image| ContainerJob {
+            image: (!image.is_empty()).then(|| image.clone()),
+        }),
     }));
     let bytes = start.to_bytes()?;
     sink.send(Message::Text(
@@ -2193,6 +2199,7 @@ mod integration {
                 risk_class: "R0",
                 network_policy: "none",
                 requested_by: None,
+                container: None,
             },
             &job_id,
         )
@@ -2267,6 +2274,7 @@ mod integration {
                     risk_class: "R2",
                     network_policy: "none",
                     requested_by: None,
+                    container: None,
                 },
                 &job_id,
             )
@@ -2321,6 +2329,7 @@ mod integration {
                 risk_class: "R0",
                 network_policy: "none",
                 requested_by: None,
+                container: None,
             },
             &job_id,
         )
@@ -2400,6 +2409,7 @@ mod integration {
                 risk_class: "R0",
                 network_policy: "none",
                 requested_by: None,
+                container: None,
             },
             &job_id,
         )
@@ -2459,6 +2469,7 @@ mod integration {
                 risk_class: "R0",
                 network_policy: "none",
                 requested_by: None,
+                container: None,
             },
             &job_id.to_string(),
         )
@@ -2544,6 +2555,7 @@ mod integration {
                 risk_class: "R0",
                 network_policy: "none",
                 requested_by: None,
+                container: None,
             },
             &job_id,
         )
@@ -2618,6 +2630,7 @@ mod integration {
                 risk_class: "R0",
                 network_policy: "none",
                 requested_by: None,
+                container: None,
             },
             &job_id.to_string(),
         )
@@ -2709,6 +2722,7 @@ mod integration {
                 risk_class: "R0",
                 network_policy: "none",
                 requested_by: None,
+                container: None,
             },
             &job_id,
         )

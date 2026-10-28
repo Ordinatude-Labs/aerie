@@ -292,6 +292,7 @@ mod tests {
                 risk_class: "R1",
                 network_policy: "none",
                 requested_by: None,
+                container: None,
             },
             &id,
         )

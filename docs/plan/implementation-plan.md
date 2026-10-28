@@ -1897,6 +1897,38 @@ Rules:
 - A per-machine drift view and a "why was this blocked" lookup.
 - A sandbox test console for a single command, with no side effects.
 
+
+#### Container execution
+
+**Status: built.** A job can run in a container instead of as a process. The agent
+owns the runtime and the image allowlist, so the hub asks and the machine decides:
+`containers` in the agent config (`runtime`, `images`, `image`, `memory_mb`, `cpus`,
+`pids`), the request on the wire as `ContainerJob` (protocol 1.3), `jobs.container`
+and `jobs.container_image` (migration 0030), `aerie-hub run --container [IMAGE]` and
+`task add --container [IMAGE]`.
+
+The container replaces the process wrappers rather than stacking on them, because
+`unshare`, `setpriv`, Landlock, and `bash` do not exist inside an arbitrary image. It
+runs with `--network none`, `--cap-drop ALL`, `--security-opt no-new-privileges`, the
+configured memory, CPU, and process limits, one writable bind mount for the working
+directory, and `--userns=keep-id` (podman) or `--user <uid>:<gid>` (docker) so written
+files stay owned by the agent's user.
+
+Three refusals protect the machine: no runtime or no image configured, a runtime that
+is not on the path, an image outside the allowlist, and a working directory that holds
+the agent's data directory — the last because that mount is writable and the master
+key lives there. A cancel or a timeout kills the process group and then removes the
+container by the identifier the run wrote down.
+
+Not built: an image pull or digest pin, volumes beyond the working directory, a
+read-only root filesystem, a custom seccomp profile, container jobs on Windows, and a
+per-machine container queue. `docs/operations/containers.md` states the same list.
+
+Proven against a real rootless podman: an R0 command runs in the image, an approved
+write lands owned by the caller's user, `/proc/net/dev` shows only the loopback, an
+image outside the allowlist is refused with the image named, and no container survives
+a stopped job. `scripts/smoke.sh` runs those steps when the host has a runtime and a
+local image, and says so when it does not.
 ### 7.17 Signed file transfer between machines
 
 Files move between machines through the hub. Every transfer is signed by the sender and verified by the receiver before any write.
@@ -4134,7 +4166,8 @@ that only lives in a commit message is lost on the next clone.
 | 86 | A cancel on a job that had not started only set a request flag. | `request_cancel_with_reason` accepted `queued` and `running` alike and set `cancel_requested`, but only a running job has a process to ask a machine to stop. A queued job kept its status, `next_queued` did not look at the flag, and the job was dispatched when the machine returned — so a cancel that answered "accepted" produced a run later. A queued job is now settled `cancelled` in the same call, with a reason, and never reaches a machine. Found by a smoke step that cancels a job while the agent is stopped and then proves the command never ran. | 7.49.61 |
 | 87 | `task collect` reported a job that was waiting in the queue as `running`. | The command answered with the task state, and a task is `running` from the dispatch onwards, so a job held in the queue for an offline machine was indistinguishable from one that was executing. That is the same confusion that let row 86 hide: an operator who reads `running` does not look for a queue. An unfinished task now reports the status of its job, so `queued` and `running` are different answers; the task state still governs when the task ends. The smoke step asserts the queued answer before it cancels. | 7.49.62 |
 | 88 | A task that ended `failed` recorded no reason, so every failure read the same. Row 81 taught a *job* to carry the reason it was refused, and `aerie-hub run` prints it; a task is a different record. `task collect` printed the state, the exit code, and the output tail, and the result the store kept held no reason at all. An operator saw `failed` for a policy refusal, a fleet hold, a missing machine, and a crash alike, and the one thing that would tell them apart was nowhere. A task result carries a `reason` now, the admin answer returns it, and `task collect` prints it on its own line. Found while a smoke step tried to prove that a scheduled R2 write is refused for the approval it needs — the step could not tell one refusal from another. | 7.49.63 |
-
+| 89 | An approved job lost the container it asked for and ran on the host instead. | `approvals::consume_and_queue` writes the job row itself, and it was not taught the two new columns, so a job that carried an approval was stored with `container = 0`. The agent then had no request to honour, and the job ran as a plain process — less isolated than the caller asked for, with nothing in the result to show the difference. Found by the manual container run: the R0 job logged "the job will run in a container" and the approved job did not, and the second one could read the host's `/etc`, which the image does not contain. The insert carries the request now, and a store test fails on the previous code. The same audit found a second path worth refusing: a working directory that holds the agent's data directory would be mounted writable into the container, so the container could read the master key and sign its own approvals; the agent refuses that directory now. | 7.49.64 |
+| 90 | A task refused after its claim stayed claimed, with no job and no way to collect it. | `dispatch` claims the task and then queues the job, because the claim is what stops two dispatches racing. A refusal from the gate inside the queue step — a missing approval, a hard deny, a failed artefact check — returned an error and left the task `claimed` with no job. `task collect` then answered "has no job to collect" for ever, and a schedule that retried every second added one stranded task per second: the kept smoke directory held 16 of them after 16 seconds. Found by the smoke's scheduled-write step, which could no longer prove that an R2 run is refused for its approval. `tasks::release` puts a claimed task back to pending, `dispatch` calls it on every refusal after the claim, and the scheduler's own refusal then ends the task `failed` with the reason. A hub test fails on the previous code. | 7.49.65 |
 #### 7.49.3 Rules a later phase must not undo
 
 1. A job is an argument vector. A shell string goes to the classifier as a string and is R3 by default.
@@ -7968,4 +8001,52 @@ is why the store needed one more operation: `tasks::finish` refuses a task that 
 machine claimed, and a scheduled run that could not be dispatched has no machine.
 `tasks::refuse` ends a pending task as `failed` with its reason, so the run is
 recorded where the operator will look instead of staying pending for ever.
+
+#### 7.49.64 The approval that changed where the job ran
+
+The container work has two ways to write a job row. One is `jobs::create_job`, which
+every path uses; the other is `approvals::consume_and_queue`, which is the path an
+approved R2 job takes, because spending the grant and queuing the job must happen in
+one transaction. Two new columns went into the first and not the second.
+
+The result was quiet and wrong in the worst way. A container job with no approval ran
+in the container. The same job with an approval ran on the host. The caller was told
+nothing in either case: the exit code was real, the output was real, and the only way
+to notice was to ask the container something the host cannot answer — `/etc/alpine-release`
+— or to read the agent log for the line that says the job will run in a container.
+
+A store test now queues an approved job with a container request and reads the row
+back. It fails on the previous code. The rule it protects is worth stating: a value the
+caller sent must survive every path that writes the row, and there were two such paths
+because one of them has to be a transaction.
+
+The same run surfaced a hazard in the design rather than in a line of code. The working
+directory is the one writable mount a container gets, and an agent whose data directory
+sits inside it would hand the container `/var/lib/aerie/master.key` — the key that signs
+approval grants. A job could then sign its own. The agent refuses a working directory
+that contains its own data directory, and says why.
+
+#### 7.49.65 The task that was claimed by nobody
+
+`dispatch` does two things in an order that matters. It claims the task for a
+machine, so two dispatch attempts cannot both win, and then it queues the job. The
+gate — the fleet hold, the machine status, the policy engine, the approval record,
+the artefact check — sits inside the second step.
+
+Every refusal from that gate returned an error and left the task `claimed`. A claimed
+task is one that a machine is working on, as far as the state machine is concerned, so
+nothing looked wrong: the row was consistent, the audit chain was intact, and
+`task collect` said `has no job to collect` because there was no job. The task was
+simply gone from the operator's point of view.
+
+The schedule work made it visible and made it compound. A schedule that fires every
+second retried the same refused action every second, and each attempt stranded another
+task. Sixteen seconds produced sixteen stranded tasks, and the smoke step that proves
+an R2 run is refused for its approval could not find the task it had just created.
+
+`tasks::release` puts a claimed task back to `pending`, clears the machine, and leaves
+the state honest: the work has not started. `dispatch` calls it on a refusal after the
+claim, and the refusal still reaches the caller unchanged. A test dispatches a task
+whose command needs an approval, asserts the refusal names the approval, and asserts
+the task is `pending` with no job and no machine; it fails on the previous code.
 

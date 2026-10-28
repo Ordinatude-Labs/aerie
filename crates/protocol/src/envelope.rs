@@ -126,7 +126,7 @@ mod tests {
     #[test]
     fn shape_is_documented() {
         let text = String::from_utf8(Envelope::new(heartbeat()).to_bytes().unwrap()).unwrap();
-        assert!(text.starts_with(r#"{"protocol":{"major":1,"minor":2},"request_id":""#));
+        assert!(text.starts_with(r#"{"protocol":{"major":1,"minor":3},"request_id":""#));
         assert!(text.contains(r#""message":{"type":"heartbeat","data":"#));
     }
 

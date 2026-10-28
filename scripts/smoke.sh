@@ -124,6 +124,19 @@ if [ -z "$token" ]; then
   exit 1
 fi
 
+# A container job needs a runtime and an image that is already on the machine.
+# The gate must run without a network, so the step is skipped, loudly, when the
+# host has neither — and the smoke says so in its own output.
+container_image=""
+if command -v podman >/dev/null 2>&1; then
+  for candidate in docker.io/library/alpine:3.20 alpine:3.20; do
+    if podman image exists "$candidate" >/dev/null 2>&1; then
+      container_image=$candidate
+      break
+    fi
+  done
+fi
+
 step "enrol an agent"
 config="$dir/agent.json"
 # `egress: off` keeps the job out of a network namespace, which an unprivileged
@@ -138,6 +151,24 @@ cat >"$config" <<JSON
   "clients": { "pty": true }
 }
 JSON
+if [ -n "$container_image" ]; then
+  python3 - "$config" "$container_image" <<'ADDCONTAINERS'
+import json, sys
+path, image = sys.argv[1], sys.argv[2]
+with open(path) as handle:
+    config = json.load(handle)
+config["containers"] = {
+    "runtime": "podman",
+    "image": image,
+    "images": [image],
+    "memory_mb": 256,
+    "cpus": 1.0,
+    "pids": 64,
+}
+with open(path, "w") as handle:
+    json.dump(config, handle)
+ADDCONTAINERS
+fi
 mkdir -p "$dir/agent"
 "$agent" --config "$config" enrol --hub "ws://127.0.0.1:$port" --token "$token" >"$dir/agent-enrol.log" 2>&1
 
@@ -298,6 +329,57 @@ case "$collected" in
     ;;
 esac
 
+# A container is the other way to run a job on a machine. The runtime and the
+# image belong to the agent, so the hub can ask and the agent decides.
+if [ -n "$container_image" ]; then
+  step "run a job in a container on $machine"
+  work="$dir/work"
+  mkdir -p "$work"
+  container_out=$("$hub" --data-dir "$dir" run --machine "$machine" --cwd "$work" \
+    --container -- date 2>"$dir/container.err") || {
+      echo "$prog: a container job failed" >&2
+      sed -n '1,20p' "$dir/container.err" >&2
+      exit 1
+    }
+  case "$container_out" in
+    *[0-9][0-9]:[0-9][0-9]*)
+      step "the container ran and printed $(printf '%s' "$container_out" | head -1)"
+      ;;
+    *)
+      echo "$prog: the container job printed no time: $container_out" >&2
+      exit 1
+      ;;
+  esac
+  # The image is a request, and the agent's allowlist is the answer.
+  if "$hub" --data-dir "$dir" run --machine "$machine" --cwd "$work" \
+    --container example.invalid/nope:1 -- date >"$dir/container-refused.out" \
+    2>"$dir/container-refused.err"; then
+    echo "$prog: an image outside the allowlist was accepted" >&2
+    exit 1
+  fi
+  if ! grep -q "not in this agent" "$dir/container-refused.err"; then
+    echo "$prog: the refusal did not name the allowlist:" >&2
+    sed -n '1,10p' "$dir/container-refused.err" >&2
+    exit 1
+  fi
+  step "an image outside the agent's allowlist was refused"
+  interfaces=$("$hub" --data-dir "$dir" run --machine "$machine" --cwd "$work" \
+    --container -- cat /proc/net/dev 2>"$dir/container-net.err") || {
+      echo "$prog: the network probe in the container failed" >&2
+      sed -n '1,20p' "$dir/container-net.err" >&2
+      exit 1
+    }
+  others=$(printf '%s' "$interfaces" | grep -E '^[[:space:]]+[a-z0-9]+:' | grep -v 'lo:' || true)
+  if [ -n "$others" ]; then
+    echo "$prog: the container has an interface besides the loopback:" >&2
+    printf '%s\n' "$others" >&2
+    exit 1
+  fi
+  step "the container has no interface except the loopback"
+else
+  step "no container runtime and image on this host, so the container steps did not run"
+fi
+
 # A schedule has to reach a machine with nobody asking: no client, no command
 # line call, only the serving process and its own tick.
 step "add a schedule and watch it fire on its own"
@@ -380,8 +462,17 @@ if [ -z "$refused_task" ]; then
   echo "$prog: the refusal schedule never fired" >&2
   exit 1
 fi
-refused_state=$("$hub" --data-dir "$dir" task collect "$refused_task" \
-  2>"$dir/schedule-refused.err" || true)
+# The window is recorded before the dispatch is attempted, so the task can still
+# be pending when it is first read.
+refused_state=""
+for _ in $(seq 1 100); do
+  refused_state=$("$hub" --data-dir "$dir" task collect "$refused_task" \
+    2>"$dir/schedule-refused.err" || true)
+  case "$refused_state" in
+    *failed*|*done*|*cancelled*) break ;;
+    *) sleep 0.1 ;;
+  esac
+done
 case "$refused_state" in
   *failed*)
     case "$refused_state" in

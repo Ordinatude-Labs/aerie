@@ -178,6 +178,7 @@ async fn step_with(
 /// Queues one command over the admin channel and returns the job identifier.
 async fn queue(context: &Context<'_>, machine: &str, argv: &[String]) -> Result<String> {
     let request = crate::admin::Request::Run {
+        container: None,
         machine: machine.to_owned(),
         argv: argv.to_vec(),
         cwd: ".".to_owned(),

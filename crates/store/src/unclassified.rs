@@ -730,6 +730,7 @@ mod tests {
                 risk_class: "R0",
                 network_policy: "none",
                 requested_by: None,
+                container: None,
             },
             &job,
         )
@@ -774,6 +775,7 @@ mod tests {
                 risk_class: "R0",
                 network_policy: "none",
                 requested_by: None,
+                container: None,
             },
             &job,
         )

@@ -12,6 +12,7 @@
 
 mod clients;
 mod config;
+mod container;
 mod doctor;
 mod egress;
 // The freeze stage of the unknown-failure lane stops a job group with signals,
@@ -474,6 +475,7 @@ fn run_job(
             &capabilities,
             &store,
             &runner::JobSpec {
+                container: None,
                 machine_id: &machine_id,
                 cwd: None,
                 spill_root: &spill_root,

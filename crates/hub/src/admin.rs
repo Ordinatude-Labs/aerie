@@ -56,6 +56,10 @@ pub enum Request {
         /// The approval identifier for an action that needs one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         approval: Option<String>,
+        /// Run the job in a container. An empty string asks for the machine's
+        /// default image; the agent decides whether it may.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        container: Option<String>,
     },
     /// Ask a job to stop.
     Cancel {
@@ -752,6 +756,7 @@ async fn answer(context: &Arc<HubContext>, request: Request) -> Response {
             cwd,
             timeout_secs,
             approval,
+            container,
         } => match queue(
             context,
             &machine,
@@ -759,6 +764,7 @@ async fn answer(context: &Arc<HubContext>, request: Request) -> Response {
             cwd,
             timeout_secs,
             approval.as_deref(),
+            container.as_deref(),
         )
         .await
         {
@@ -1254,6 +1260,7 @@ async fn queue(
     cwd: String,
     timeout_secs: u64,
     approval: Option<&str>,
+    container: Option<&str>,
 ) -> Result<String> {
     if argv.is_empty() {
         return Err(AerieError::Invalid("the command is empty".to_owned()));
@@ -1339,6 +1346,7 @@ async fn queue(
         risk_class: risk.as_str(),
         network_policy: "none",
         requested_by: None,
+        container,
     };
     match &approval_id {
         Some(id) => {
@@ -1361,6 +1369,7 @@ async fn queue(
             "risk_class": risk.as_str(),
             "timeout_secs": timeout_secs,
             "approval_id": approval_id,
+            "container": container,
         }),
     )
     .await?;
@@ -1544,6 +1553,7 @@ mod tests {
             cwd: "/tmp".to_owned(),
             timeout_secs: 30,
             approval: None,
+            container: None,
         });
         request_round_trips(Request::Run {
             machine: "m-1".to_owned(),
@@ -1551,6 +1561,7 @@ mod tests {
             cwd: "/tmp".to_owned(),
             timeout_secs: 30,
             approval: Some("a-1".to_owned()),
+            container: None,
         });
     }
 
@@ -1562,6 +1573,7 @@ mod tests {
             cwd: "/tmp".to_owned(),
             timeout_secs: 30,
             approval: None,
+            container: None,
         })
         .unwrap();
         assert!(!text.contains("approval"));
@@ -1866,9 +1878,17 @@ mod tests {
         #[tokio::test]
         async fn an_r2_job_without_a_grant_is_refused_and_writes_no_row() {
             let (context, store) = context().await;
-            let error = queue(&context, MACHINE, &r2_argv(), ".".to_owned(), 30, None)
-                .await
-                .unwrap_err();
+            let error = queue(
+                &context,
+                MACHINE,
+                &r2_argv(),
+                ".".to_owned(),
+                30,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
             assert!(
                 matches!(error, AerieError::PolicyDenied(_)),
                 "unexpected error: {error:?}"
@@ -1880,9 +1900,17 @@ mod tests {
         async fn an_r2_job_with_a_grant_runs_once() {
             let (context, store) = context().await;
             let id = grant(&store).await;
-            let job_id = queue(&context, MACHINE, &r2_argv(), ".".to_owned(), 30, Some(&id))
-                .await
-                .unwrap();
+            let job_id = queue(
+                &context,
+                MACHINE,
+                &r2_argv(),
+                ".".to_owned(),
+                30,
+                Some(&id),
+                None,
+            )
+            .await
+            .unwrap();
             assert!(!job_id.is_empty());
             assert_eq!(aerie_store::test_support::job_count(store.pool()).await, 1);
             assert!(
@@ -1891,9 +1919,17 @@ mod tests {
                     .unwrap()
             );
 
-            let error = queue(&context, MACHINE, &r2_argv(), ".".to_owned(), 30, Some(&id))
-                .await
-                .unwrap_err();
+            let error = queue(
+                &context,
+                MACHINE,
+                &r2_argv(),
+                ".".to_owned(),
+                30,
+                Some(&id),
+                None,
+            )
+            .await
+            .unwrap_err();
             assert!(
                 matches!(error, AerieError::PolicyDenied(_)),
                 "unexpected error: {error:?}"
@@ -1910,9 +1946,17 @@ mod tests {
                 .execute(store.pool())
                 .await
                 .unwrap();
-            let error = queue(&context, MACHINE, &r2_argv(), ".".to_owned(), 30, Some(&id))
-                .await
-                .unwrap_err();
+            let error = queue(
+                &context,
+                MACHINE,
+                &r2_argv(),
+                ".".to_owned(),
+                30,
+                Some(&id),
+                None,
+            )
+            .await
+            .unwrap_err();
             assert!(
                 matches!(&error, AerieError::PolicyDenied(message) if message == "the approval is not signed by this hub"),
                 "unexpected error: {error:?}"
@@ -1929,9 +1973,17 @@ mod tests {
                 "-rf".to_owned(),
                 "/opt/data/other".to_owned(),
             ];
-            let error = queue(&context, MACHINE, &other, ".".to_owned(), 30, Some(&id))
-                .await
-                .unwrap_err();
+            let error = queue(
+                &context,
+                MACHINE,
+                &other,
+                ".".to_owned(),
+                30,
+                Some(&id),
+                None,
+            )
+            .await
+            .unwrap_err();
             assert!(
                 matches!(error, AerieError::PolicyDenied(_)),
                 "unexpected error: {error:?}"
@@ -2122,7 +2174,7 @@ mod tests {
             let file = dir.path().join("aerie.deb");
             std::fs::write(&file, b"payload").unwrap();
             let argv = installer_argv(&file);
-            let error = queue(&context, MACHINE, &argv, ".".to_owned(), 30, None)
+            let error = queue(&context, MACHINE, &argv, ".".to_owned(), 30, None, None)
                 .await
                 .unwrap_err();
             assert!(
@@ -2144,9 +2196,17 @@ mod tests {
                 .unwrap();
             let argv = installer_argv(&file);
             let id = grant_for(&store, &argv).await;
-            let job_id = queue(&context, MACHINE, &argv, ".".to_owned(), 30, Some(&id))
-                .await
-                .unwrap();
+            let job_id = queue(
+                &context,
+                MACHINE,
+                &argv,
+                ".".to_owned(),
+                30,
+                Some(&id),
+                None,
+            )
+            .await
+            .unwrap();
             assert!(!job_id.is_empty());
             assert_eq!(aerie_store::test_support::job_count(store.pool()).await, 1);
         }
@@ -2163,7 +2223,7 @@ mod tests {
                 .unwrap();
             std::fs::write(&file, b"tampered payload").unwrap();
             let argv = installer_argv(&file);
-            let error = queue(&context, MACHINE, &argv, ".".to_owned(), 30, None)
+            let error = queue(&context, MACHINE, &argv, ".".to_owned(), 30, None, None)
                 .await
                 .unwrap_err();
             assert!(

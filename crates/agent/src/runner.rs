@@ -224,6 +224,10 @@ pub struct JobSpec<'a> {
     pub grant: Option<&'a aerie_protocol::messages::Grant>,
     /// Where the events go, when a caller is watching.
     pub sink: Option<&'a EventSink>,
+    /// The container request: `None` runs the job as a process, `Some("")` asks
+    /// for the agent's default image, and `Some(image)` asks for that image. The
+    /// agent decides; an image its allowlist does not name is refused.
+    pub container: Option<&'a str>,
     /// The cancel signal, with the reason when one arrives.
     ///
     /// The runner kills the process group for every reason. An
@@ -364,6 +368,7 @@ pub async fn run(
         network_policy,
         allowlist,
         cwd: spec_cwd,
+        container,
     } = spec;
     // The identifier is resolved first, so a refusal can name the job even
     // though no job row exists.
@@ -393,29 +398,6 @@ pub async fn run(
 
     jobs::ensure_local_machine(store.pool(), machine_id).await?;
 
-    // The classifier saw `argv`. The limit script and the egress wrapper are
-    // added after the decision, so a job can never hide behind `sh` or
-    // `unshare`.
-    let limited = with_limits(&config.sandbox, argv);
-    let launch = crate::egress::wrap_policy(*egress, *network_policy, *allowlist, &limited)?;
-    // Landlock sits inside the namespace and `setpriv` chain, so the ruleset
-    // covers the job and its children and nothing else. Without Landlock the
-    // vector is unchanged. A wrapper that cannot be built refuses the job,
-    // because the caller asked for a control that the agent cannot give.
-    let launch = if crate::sandbox::available() {
-        let (read, write) = crate::sandbox::job_paths(&config.allowed_roots);
-        crate::sandbox::landlock_launch(&read, &write, &launch)?
-    } else {
-        launch
-    };
-    // `setpriv` sits outside the namespace wrapper, so the flag covers the
-    // whole tree. A missing tool refuses the job rather than let it run with no
-    // control.
-    let launch = with_no_new_privs(
-        &config.sandbox,
-        crate::sandbox::setpriv_available(),
-        &launch,
-    )?;
     // A remote job names its directory and the guard has already approved it.
     // A local run has no directory to honour, so the first allowed root is the
     // default, and an agent with no root runs where the service started.
@@ -431,6 +413,58 @@ pub async fn run(
             &owned
         }
     };
+
+    // The classifier saw `argv`. The limit script and the egress wrapper are
+    // added after the decision, so a job can never hide behind `sh` or
+    // `unshare`.
+    //
+    // A container job gets none of those wrappers: the container is the boundary,
+    // and `unshare`, `setpriv`, Landlock, and `bash` do not exist inside an
+    // arbitrary image. The container's own flags carry the same controls, and the
+    // image is checked against this agent's allowlist before anything starts —
+    // here, before a job row says the work began.
+    let (launch, container_binary) = match container {
+        Some(requested) => {
+            let requested = if requested.is_empty() {
+                None
+            } else {
+                Some(*requested)
+            };
+            let launch = crate::container::launch(config, requested, cwd, argv, &job_id)?;
+            let (binary, _) = crate::container::runtime(config)?;
+            tracing::info!(
+                job_id = %job_id,
+                argv_len = argv.len(),
+                "the job will run in a container"
+            );
+            (launch, Some(binary))
+        }
+        None => {
+            let limited = with_limits(&config.sandbox, argv);
+            let launch =
+                crate::egress::wrap_policy(*egress, *network_policy, *allowlist, &limited)?;
+            // Landlock sits inside the namespace and `setpriv` chain, so the
+            // ruleset covers the job and its children and nothing else. Without
+            // Landlock the vector is unchanged. A wrapper that cannot be built
+            // refuses the job, because the caller asked for a control that the
+            // agent cannot give.
+            let launch = if crate::sandbox::available() {
+                let (read, write) = crate::sandbox::job_paths(&config.allowed_roots);
+                crate::sandbox::landlock_launch(&read, &write, &launch)?
+            } else {
+                launch
+            };
+            // `setpriv` sits outside the namespace wrapper, so the flag covers
+            // the whole tree. A missing tool refuses the job rather than let it
+            // run with no control.
+            let launch = with_no_new_privs(
+                &config.sandbox,
+                crate::sandbox::setpriv_available(),
+                &launch,
+            )?;
+            (launch, None)
+        }
+    };
     jobs::create_job(
         store.pool(),
         &jobs::NewJob {
@@ -442,6 +476,7 @@ pub async fn run(
             risk_class: risk.as_str(),
             network_policy: "none",
             requested_by: None,
+            container: None,
         },
         &job_id,
     )
@@ -539,6 +574,19 @@ pub async fn run(
             }
         }
         let _ = kill_group(&child);
+        // Killing the group kills the client. A rootless runtime can leave the
+        // container running, so the container is removed by the identifier the
+        // run wrote down.
+        if let Some(binary) = container_binary {
+            let path = crate::container::cidfile(
+                config
+                    .data_dir
+                    .as_deref()
+                    .unwrap_or_else(|| std::path::Path::new(".")),
+                &job_id,
+            );
+            crate::container::remove(binary, &path).await;
+        }
     }
     let timed_out = matches!(stopped, Some(Stop::Timeout));
     let cancelled = matches!(stopped, Some(Stop::Cancel(_)));
@@ -1465,6 +1513,7 @@ mod tests {
                 allowlist: None,
                 job_id: None,
                 grant: None,
+                container: None,
                 sink: None,
                 cancel: None,
             },
@@ -1501,6 +1550,7 @@ mod tests {
                 allowlist: None,
                 job_id: None,
                 grant: None,
+                container: None,
                 sink: None,
                 cancel: None,
             },
@@ -1557,6 +1607,7 @@ mod tests {
                 allowlist: None,
                 job_id: None,
                 grant: None,
+                container: None,
                 sink: None,
                 cancel: None,
             },
@@ -1603,6 +1654,7 @@ mod tests {
                 allowlist: None,
                 job_id: None,
                 grant: None,
+                container: None,
                 sink: None,
                 cancel: None,
             },
@@ -1638,6 +1690,7 @@ mod tests {
             allowlist: None,
             job_id: None,
             grant: None,
+            container: None,
             sink: None,
             cancel: Some(&receiver),
         };
@@ -1783,6 +1836,7 @@ mod tests {
             allowlist: None,
             job_id: None,
             grant: None,
+            container: None,
             sink: None,
             cancel: Some(&receiver),
         };
@@ -1834,6 +1888,7 @@ mod tests {
                 allowlist: None,
                 job_id: None,
                 grant: None,
+                container: None,
                 sink: None,
                 cancel: None,
             },
@@ -1872,6 +1927,7 @@ mod tests {
                 allowlist: None,
                 job_id: None,
                 grant: None,
+                container: None,
                 sink: None,
                 cancel: None,
             },
@@ -1937,6 +1993,7 @@ mod tests {
                 allowlist: None,
                 job_id: None,
                 grant: None,
+                container: None,
                 sink: None,
                 cancel: None,
             },
@@ -1990,6 +2047,7 @@ mod tests {
                 allowlist: None,
                 job_id: None,
                 grant: None,
+                container: None,
                 sink: None,
                 cancel: None,
             },
@@ -2031,6 +2089,7 @@ mod tests {
                 allowlist: None,
                 job_id: None,
                 grant: None,
+                container: None,
                 sink: None,
                 cancel: None,
             },
@@ -2091,6 +2150,7 @@ mod tests {
             allowlist: None,
             job_id: None,
             grant: None,
+            container: None,
             sink: None,
             cancel: None,
         };
@@ -2146,6 +2206,7 @@ mod tests {
                 allowlist: None,
                 job_id: None,
                 grant: None,
+                container: None,
                 sink: None,
                 cancel: None,
             },
@@ -2218,6 +2279,7 @@ mod tests {
                 allowlist: None,
                 job_id: None,
                 grant: None,
+                container: None,
                 sink: None,
                 cancel: None,
             },
@@ -2252,6 +2314,7 @@ mod tests {
                 allowlist: None,
                 job_id: None,
                 grant: None,
+                container: None,
                 sink: None,
                 cancel: None,
             },

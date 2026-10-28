@@ -402,8 +402,8 @@ pub async fn consume_and_queue(
     }
     sqlx::query(
         "INSERT INTO jobs (id, machine_id, conversation_id, kind, argv_json, cwd, env_json, \
-         risk_class, network_policy, status, requested_by, approval_id, created_at) \
-         VALUES (?, ?, ?, 'exec', ?, ?, ?, ?, ?, 'queued', ?, ?, ?) \
+         risk_class, network_policy, status, requested_by, approval_id, created_at, container, \
+         container_image) VALUES (?, ?, ?, 'exec', ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?) \
          ON CONFLICT (id) DO NOTHING",
     )
     .bind(job_id)
@@ -417,6 +417,11 @@ pub async fn consume_and_queue(
     .bind(job.requested_by)
     .bind(approval_id)
     .bind(now)
+    // The container request is part of the job. A path that writes the row
+    // without it runs the job less isolated than the caller asked for, and
+    // nothing downstream can tell the difference.
+    .bind(i64::from(job.container.is_some()))
+    .bind(job.container.unwrap_or(""))
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -451,6 +456,7 @@ mod tests {
             risk_class: "R2",
             network_policy: "none",
             requested_by: None,
+            container: None,
         }
     }
 
@@ -479,6 +485,34 @@ mod tests {
             .unwrap();
         assert!(!consume(&pool, &id).await.unwrap());
         assert_eq!(prune_expired(&pool).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_approved_job_keeps_the_container_it_asked_for() {
+        let pool = pool().await;
+        let owner = crate::current_owner(&pool).await.unwrap();
+        let id = issue(&pool, "m-1", "abc", &owner.user_id.to_string(), 300)
+            .await
+            .unwrap();
+        let argv = vec!["/bin/touch".to_owned(), "/tmp/x".to_owned()];
+        let mut queued = job("m-1", &argv);
+        queued.container = Some("alpine:3.20");
+        let job_id = "job-1";
+        assert!(
+            consume_and_queue(&pool, &id, &queued, job_id)
+                .await
+                .unwrap()
+        );
+
+        let next = crate::jobs::next_queued(&pool, "m-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            next.container.as_deref(),
+            Some("alpine:3.20"),
+            "an approval must not drop the container the caller asked for"
+        );
     }
 
     #[tokio::test]

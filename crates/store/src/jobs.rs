@@ -138,6 +138,12 @@ pub struct NewJob<'a> {
     pub network_policy: &'a str,
     /// Who asked.
     pub requested_by: Option<&'a str>,
+    /// The container request.
+    ///
+    /// `None` runs the job as a process. `Some("")` asks for a container in the
+    /// image the agent is configured with, and `Some(image)` asks for that image.
+    /// The agent decides: an image its allowlist does not name is refused there.
+    pub container: Option<&'a str>,
 }
 
 /// One enrolled machine, as the fleet view shows it.
@@ -168,6 +174,9 @@ pub struct QueuedJob {
     pub risk_class: String,
     /// The network policy name.
     pub network_policy: String,
+    /// The container request: `None`, `Some("")` for the agent's default image,
+    /// or `Some(image)`.
+    pub container: Option<String>,
 }
 
 /// Returns the oldest queued job for a machine.
@@ -177,8 +186,8 @@ pub struct QueuedJob {
 /// Returns [`AerieError::Storage`] when the query fails.
 pub async fn next_queued(pool: &SqlitePool, machine_id: &str) -> Result<Option<QueuedJob>> {
     let row = sqlx::query(
-        "SELECT id, argv_json, cwd, risk_class, network_policy FROM jobs \
-         WHERE machine_id = ? AND status = 'queued' ORDER BY created_at, id LIMIT 1",
+        "SELECT id, argv_json, cwd, risk_class, network_policy, container, container_image \
+         FROM jobs WHERE machine_id = ? AND status = 'queued' ORDER BY created_at, id LIMIT 1",
     )
     .bind(machine_id)
     .fetch_optional(pool)
@@ -189,12 +198,19 @@ pub async fn next_queued(pool: &SqlitePool, machine_id: &str) -> Result<Option<Q
     let argv_json: String = row.try_get("argv_json")?;
     let argv: Vec<String> = serde_json::from_str(&argv_json)
         .map_err(|e| AerieError::Storage(format!("job argv: {e}")))?;
+    let container: i64 = row.try_get("container")?;
     Ok(Some(QueuedJob {
         id: row.try_get("id")?,
         argv,
         cwd: row.try_get("cwd")?,
         risk_class: row.try_get("risk_class")?,
         network_policy: row.try_get("network_policy")?,
+        // A request without an image is the agent's default image, which is the
+        // empty string on the wire of this struct.
+        container: (container == 1)
+            .then(|| row.try_get::<Option<String>, _>("container_image"))
+            .transpose()?
+            .map(|image| image.unwrap_or_default()),
     }))
 }
 
@@ -680,8 +696,8 @@ pub async fn create_job(pool: &SqlitePool, job: &NewJob<'_>, job_id: &str) -> Re
         serde_json::to_string(job.argv).map_err(|e| AerieError::Invalid(format!("argv: {e}")))?;
     sqlx::query(
         "INSERT INTO jobs (id, machine_id, conversation_id, kind, argv_json, cwd, env_json, \
-         risk_class, network_policy, status, requested_by, created_at) \
-         VALUES (?, ?, ?, 'exec', ?, ?, ?, ?, ?, 'queued', ?, ?) \
+         risk_class, network_policy, status, requested_by, created_at, container, \
+         container_image) VALUES (?, ?, ?, 'exec', ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?) \
          ON CONFLICT (id) DO NOTHING",
     )
     .bind(job_id)
@@ -694,6 +710,8 @@ pub async fn create_job(pool: &SqlitePool, job: &NewJob<'_>, job_id: &str) -> Re
     .bind(job.network_policy)
     .bind(job.requested_by)
     .bind(now_unix())
+    .bind(i64::from(job.container.is_some()))
+    .bind(job.container.unwrap_or(""))
     .execute(pool)
     .await?;
     Ok(())
@@ -1088,6 +1106,7 @@ mod tests {
                 risk_class: "R0",
                 network_policy: "none",
                 requested_by: None,
+                container: None,
             },
             &id,
         )
@@ -1359,6 +1378,7 @@ mod tests {
                     risk_class: "R0",
                     network_policy: "none",
                     requested_by: None,
+                    container: None,
                 },
                 id,
             )
@@ -1392,6 +1412,7 @@ mod tests {
                 risk_class: "R0",
                 network_policy: "none",
                 requested_by: None,
+                container: None,
             },
             "job-1",
         )

@@ -216,6 +216,10 @@ pub enum Command {
         /// The approval identifier for an action that needs one.
         #[arg(long)]
         approval: Option<String>,
+        /// Run the job in a container. Give an image, or no value for the
+        /// machine's default image. The agent decides whether it may.
+        #[arg(long, num_args = 0..=1, default_missing_value = "")]
+        container: Option<String>,
         /// The command and its arguments. No shell is involved.
         #[arg(required = true, trailing_var_arg = true)]
         argv: Vec<String>,
@@ -783,6 +787,10 @@ pub enum TaskAction {
         /// relative one resolves against the agent's own directory.
         #[arg(long)]
         cwd: Option<String>,
+        /// Run the job in a container. Give an image, or no value for the
+        /// machine's default image. The agent decides whether it may.
+        #[arg(long, num_args = 0..=1, default_missing_value = "")]
+        container: Option<String>,
         /// The command and its arguments. No shell is involved.
         #[arg(trailing_var_arg = true)]
         argv: Vec<String>,
@@ -1734,8 +1742,14 @@ impl Cli {
                 cwd,
                 timeout,
                 approval,
+                container,
                 argv,
-            } => run_job(&data_dir, &machine, cwd, timeout, approval, &argv).await,
+            } => {
+                run_job(
+                    &data_dir, &machine, cwd, timeout, approval, container, &argv,
+                )
+                .await
+            }
             Command::Approve { machine, ttl, argv } => {
                 approve(&data_dir, store.pool(), &machine, ttl, &argv).await
             }
@@ -2569,6 +2583,7 @@ async fn run_task(data_dir: &Path, pool: &sqlx::SqlitePool, action: TaskAction) 
             parent,
             machine,
             cwd,
+            container,
             argv,
         } => {
             let owner = current_owner(pool).await?;
@@ -2578,7 +2593,9 @@ async fn run_task(data_dir: &Path, pool: &sqlx::SqlitePool, action: TaskAction) 
                     "note: this task names no command, so `task dispatch` will refuse it until one is set"
                 );
             }
-            let payload = json!({ "machine": machine, "argv": argv, "cwd": cwd }).to_string();
+            let payload =
+                json!({ "machine": machine, "argv": argv, "cwd": cwd, "container": container })
+                    .to_string();
             let id = aerie_store::tasks::create(
                 pool,
                 &title,
@@ -3617,6 +3634,7 @@ async fn run_job(
     cwd: Option<String>,
     timeout_secs: u64,
     approval: Option<String>,
+    container: Option<String>,
     argv: &[String],
 ) -> Result<()> {
     let job_id = match crate::admin::call(
@@ -3627,6 +3645,7 @@ async fn run_job(
             cwd: cwd.unwrap_or_else(|| ".".to_owned()),
             timeout_secs,
             approval,
+            container,
         },
     )
     .await?
@@ -6155,6 +6174,7 @@ mod tests {
                 risk_class: "R0",
                 network_policy: "none",
                 requested_by: None,
+                container: None,
             },
             "00000000-0000-4000-8000-0000000000bb",
         )

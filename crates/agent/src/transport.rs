@@ -670,6 +670,12 @@ async fn run_remote_job(job: RemoteJob) {
             },
             job_id: Some(&job_id),
             grant: start.grant.as_ref(),
+            // The hub asks for a container; the runner checks it against this
+            // agent's allowlist and refuses an image the operator has not named.
+            container: start
+                .container
+                .as_ref()
+                .map(|request| request.image.as_deref().unwrap_or("")),
             sink: Some(&events_ref),
             cancel: Some(&cancel),
         },

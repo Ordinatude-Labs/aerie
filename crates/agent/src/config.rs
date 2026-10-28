@@ -53,7 +53,7 @@ pub struct ClientsConfig {
 const FORBIDDEN_ROOTS: [&str; 3] = ["/", "/root", "/home"];
 
 /// The agent config file.
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentConfig {
     /// The machine identifier after enrolment.
@@ -91,6 +91,151 @@ pub struct AgentConfig {
     /// The persistence files that this machine protects.
     #[serde(default)]
     pub persist: PersistConfig,
+    /// The container runtime and the images this machine will run.
+    #[serde(default)]
+    pub containers: ContainerConfig,
+}
+
+/// Which container runtime to use.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ContainerRuntime {
+    /// Prefer `podman`, then `docker`. A rootless runtime needs no daemon and no
+    /// `docker` group, which is why it is preferred.
+    #[default]
+    Auto,
+    /// Rootless `podman`.
+    Podman,
+    /// `docker`, rootful or rootless.
+    Docker,
+}
+
+impl ContainerRuntime {
+    /// Returns the binary name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Podman => "podman",
+            Self::Docker => "docker",
+        }
+    }
+}
+
+/// The container settings.
+///
+/// Containers are off until the operator names an image. Two lists of images are
+/// in play: `images` is the allowlist, and `image` is the default that a job gets
+/// when it asks for a container and names no image. A default that is not in the
+/// allowlist is a configuration error, because it would refuse every job that
+/// asked for it.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContainerConfig {
+    /// Which runtime to use.
+    #[serde(default)]
+    pub runtime: ContainerRuntime,
+    /// The image a container job gets when it names none.
+    #[serde(default)]
+    pub image: Option<String>,
+    /// The images this machine will run. A job that names another is refused.
+    #[serde(default)]
+    pub images: Vec<String>,
+    /// The memory limit in mebibytes.
+    #[serde(default = "default_memory_mb")]
+    pub memory_mb: u32,
+    /// The CPU limit, as a fraction of one core.
+    #[serde(default = "default_cpus")]
+    pub cpus: f64,
+    /// The process limit inside the container.
+    #[serde(default = "default_pids")]
+    pub pids: u32,
+}
+
+// The default is written out rather than derived, because a derive would give
+// zero to every number and the validation would refuse the file that the
+// documentation tells an operator to write.
+impl Default for ContainerConfig {
+    fn default() -> Self {
+        Self {
+            runtime: ContainerRuntime::default(),
+            image: None,
+            images: Vec::new(),
+            memory_mb: default_memory_mb(),
+            cpus: default_cpus(),
+            pids: default_pids(),
+        }
+    }
+}
+
+/// The default memory limit: half a gibibyte.
+fn default_memory_mb() -> u32 {
+    512
+}
+
+/// The default CPU limit: one core.
+fn default_cpus() -> f64 {
+    1.0
+}
+
+/// The default process limit.
+fn default_pids() -> u32 {
+    128
+}
+
+impl ContainerConfig {
+    /// Returns true when this machine runs containers at all.
+    #[must_use]
+    pub fn enabled(&self) -> bool {
+        !self.images.is_empty() && self.image.is_some()
+    }
+
+    /// Checks the values that cannot work.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AerieError::Config`] for a limit outside its range, a default
+    /// image that the allowlist does not name, or a list with an empty entry.
+    pub fn validate(&self) -> Result<()> {
+        if self.memory_mb < 16 {
+            return Err(AerieError::Config(format!(
+                "containers.memory_mb is {}; the smallest usable limit is 16",
+                self.memory_mb
+            )));
+        }
+        if !(self.cpus.is_finite() && self.cpus > 0.0 && self.cpus <= 256.0) {
+            return Err(AerieError::Config(format!(
+                "containers.cpus is {}; name a limit above zero",
+                self.cpus
+            )));
+        }
+        if self.pids == 0 {
+            return Err(AerieError::Config(
+                "containers.pids is 0, which refuses every process".to_owned(),
+            ));
+        }
+        for image in &self.images {
+            if image.trim().is_empty() {
+                return Err(AerieError::Config(
+                    "containers.images holds an empty entry".to_owned(),
+                ));
+            }
+        }
+        if let Some(default) = &self.image {
+            if default.trim().is_empty() {
+                return Err(AerieError::Config(
+                    "containers.image is empty; remove it to leave containers off".to_owned(),
+                ));
+            }
+            if !self.images.iter().any(|allowed| allowed == default) {
+                return Err(AerieError::Config(format!(
+                    "containers.image {default} is not in containers.images, so every container job \
+                     that asked for the default would be refused"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The files whose unapproved changes the agent reverts.
@@ -141,6 +286,7 @@ impl AgentConfig {
         }
         self.network_allowlist.validate()?;
         crate::sandbox::validate(&self.sandbox)?;
+        self.containers.validate()?;
         if self.mode == AgentMode::Hardened {
             self.validate_hardened()?;
         }
@@ -333,6 +479,14 @@ mod tests {
             sandbox: crate::sandbox::Rules::hardened(),
             persist: PersistConfig {
                 paths: vec!["/etc/ssh/sshd_config".to_owned()],
+            },
+            containers: ContainerConfig {
+                runtime: ContainerRuntime::Podman,
+                image: Some("alpine:3.20".to_owned()),
+                images: vec!["alpine:3.20".to_owned()],
+                memory_mb: 512,
+                cpus: 1.0,
+                pids: 128,
             },
         };
         std::fs::write(&path, serde_json::to_string(&config).unwrap()).unwrap();

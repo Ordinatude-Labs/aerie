@@ -282,6 +282,25 @@ pub struct JobStart {
     /// vector. The field is absent for R0 and R1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant: Option<Grant>,
+    /// Run the job in a container, when the hub asked for one.
+    ///
+    /// The agent decides whether it can: it owns the runtime and the image
+    /// allowlist, and it refuses a job whose image it has not allowed. The field
+    /// is absent for a job that runs as a process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<ContainerJob>,
+}
+
+/// A request to run one job in a container.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContainerJob {
+    /// The image to run, or `None` for the image the agent is configured with.
+    ///
+    /// The agent refuses an image that its own allowlist does not name, so this
+    /// value is a request and not an instruction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
 }
 
 /// The job started.
@@ -868,6 +887,7 @@ mod tests {
             network_policy: NetworkPolicy::None,
             risk_class: RiskClass::R0,
             grant: Some(signed),
+            container: None,
         }));
         round_trip(Payload::JobOutput(JobOutput {
             job_id,

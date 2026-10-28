@@ -38,6 +38,10 @@ struct Payload {
     /// mean a different place on every machine. Name an absolute path.
     #[serde(default)]
     cwd: Option<String>,
+    /// Run the job in a container. An empty value asks for the machine's
+    /// default image; the agent decides whether it may.
+    #[serde(default)]
+    container: Option<String>,
 }
 
 /// Hands one pending task to one machine, and returns the job identifier.
@@ -87,7 +91,31 @@ pub async fn dispatch(context: &Arc<HubContext>, task_id: &str) -> Result<String
     }
     aerie_store::tasks::claim(pool, task_id, &machine).await?;
     let cwd = payload.cwd.as_deref().unwrap_or(".");
-    let job_id = queue_job(pool, task_id, &machine, &payload.argv, cwd).await?;
+    let job_id = match queue_job(
+        pool,
+        task_id,
+        &machine,
+        &payload.argv,
+        cwd,
+        payload.container.as_deref(),
+    )
+    .await
+    {
+        Ok(job_id) => job_id,
+        Err(error) => {
+            // The claim came before the gate. A refusal that left the task
+            // claimed would strand it, and a schedule that retries would strand
+            // one task per window.
+            if let Err(released) = aerie_store::tasks::release(pool, task_id).await {
+                tracing::warn!(
+                    task_id,
+                    error = %released,
+                    "the refused task could not be released"
+                );
+            }
+            return Err(error);
+        }
+    };
     aerie_store::tasks::start(pool, task_id).await?;
     set_result(
         pool,
@@ -285,6 +313,7 @@ async fn queue_job(
     machine: &str,
     argv: &[String],
     cwd: &str,
+    container: Option<&str>,
 ) -> Result<String> {
     if let Some(error) = unavailable(pool, task_id, machine).await? {
         return Err(error);
@@ -330,6 +359,7 @@ async fn queue_job(
         risk_class: risk.as_str(),
         network_policy: "none",
         requested_by: None,
+        container,
     };
     match &approval_id {
         Some(id) => {
@@ -462,6 +492,32 @@ mod tests {
         );
         let stored = aerie_store::tasks::get(store.pool(), &id).await.unwrap();
         assert_eq!(stored.state, "pending");
+    }
+
+    #[tokio::test]
+    async fn a_task_refused_for_its_approval_goes_back_to_pending() {
+        // The gate runs after the claim. A refusal that left the task claimed
+        // stranded it with no job, and a schedule that retried every second
+        // added one stranded task per second.
+        let (context, store) = context().await;
+        active_machine(&store).await;
+        let id = task(
+            &store,
+            serde_json::json!({
+                "machine": MACHINE,
+                "argv": ["touch", "/tmp/aerie-needs-an-approval"],
+                "cwd": "/tmp",
+            }),
+        )
+        .await;
+
+        let error = dispatch(&context, &id).await.unwrap_err();
+
+        assert!(error.message().contains("approval"), "{}", error.message());
+        let stored = aerie_store::tasks::get(store.pool(), &id).await.unwrap();
+        assert_eq!(stored.state, "pending");
+        assert_eq!(stored.machine, None);
+        assert_eq!(aerie_store::test_support::job_count(store.pool()).await, 0);
     }
 
     #[tokio::test]

@@ -259,6 +259,32 @@ The order is fixed:
 
 The agent never passes its own secret or a provider key to a job.
 
+## Containers
+
+`crates/agent/src/container.rs` runs a job inside a container when the hub asks for
+one. The agent owns the runtime (`podman` preferred, `docker` accepted) and the image
+allowlist, so a request for an image the operator has not named is refused on the
+machine, with the image and the config key in the message.
+
+The container replaces the process wrappers rather than stacking on them: `unshare`,
+`setpriv`, Landlock, and the `ulimit` script do not exist inside an arbitrary image,
+and the container's own flags carry the controls — `--network none`, `--cap-drop ALL`,
+`--security-opt no-new-privileges`, `--memory`, `--cpus`, `--pids-limit`, one bind
+mount for the working directory, and `--userns=keep-id` so files stay owned by the
+agent's user.
+
+Two refusals protect the agent itself. A working directory that holds the agent's data
+directory is refused, because the mount is writable and the master key lives there. An
+image outside the allowlist is refused before a job row says the work began. The
+classifier still sees the argument vector, so the risk class and the approval are
+unchanged; the agent's `egress` setting has no effect on a container job, which never
+has a network.
+
+A cancel or a timeout kills the process group and then removes the container by
+identifier, because a rootless runtime can outlive its client.
+
+See [containers.md](../operations/containers.md).
+
 ## Output storage
 
 The first 256 KiB of each stream stays in the row. Beyond that, the bytes go to

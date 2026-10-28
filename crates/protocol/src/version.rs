@@ -4,10 +4,11 @@ use serde::{Deserialize, Serialize};
 
 /// The protocol version that this build speaks.
 ///
-/// Version 1.1 adds the optional approval grant to `JobStart`, and 1.2 adds the
-/// optional reason to `JobExit`. Both fields are additive, so a newer hub works
-/// with an older agent, and the older side never sees a field it rejects.
-pub const PROTOCOL_VERSION: Version = Version::new(1, 2);
+/// Version 1.1 adds the optional approval grant to `JobStart`, 1.2 adds the
+/// optional reason to `JobExit`, and 1.3 adds the optional container request to
+/// `JobStart`. Every field is additive, so a newer hub works with an older agent,
+/// and the older side never sees a field it rejects.
+pub const PROTOCOL_VERSION: Version = Version::new(1, 3);
 
 /// A protocol version.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -48,7 +49,7 @@ mod tests {
 
     #[test]
     fn the_build_speaks_the_version_it_documents() {
-        assert_eq!(PROTOCOL_VERSION, Version::new(1, 2));
+        assert_eq!(PROTOCOL_VERSION, Version::new(1, 3));
     }
 
     #[test]

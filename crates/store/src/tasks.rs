@@ -367,6 +367,28 @@ pub async fn finish(
     )))
 }
 
+/// Puts a claimed task back to pending, because no job was queued for it.
+///
+/// [`claim`] happens before the job is queued, so a refusal from the gate —
+/// a missing approval, a hold, a quarantined machine — would otherwise leave the
+/// task claimed with no job. A caller that retries a schedule would then add one
+/// stranded task per attempt.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the write fails.
+pub async fn release(pool: &SqlitePool, id: &str) -> Result<()> {
+    sqlx::query(
+        "UPDATE tasks SET state = 'pending', machine_id = NULL, updated_at = ? \
+         WHERE id = ? AND state = 'claimed'",
+    )
+    .bind(now_unix())
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Ends a task that never reached a machine, and records why.
 ///
 /// [`finish`] requires a claimed or running task, because a task that ended is
