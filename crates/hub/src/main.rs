@@ -16,6 +16,7 @@ mod broker;
 mod caldav;
 mod cli;
 mod cron;
+mod hooks;
 mod imap;
 mod planner;
 mod prompt;

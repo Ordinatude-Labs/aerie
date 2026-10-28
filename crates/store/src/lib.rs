@@ -50,6 +50,7 @@ pub mod secret_store;
 pub mod tasks;
 #[cfg(feature = "tpm")]
 pub mod tpm;
+pub mod triggers;
 pub mod unclassified;
 pub mod workflow;
 

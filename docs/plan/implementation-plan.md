@@ -2696,7 +2696,22 @@ The scheduler holds a lease (`crates/store/src/leases.rs`, migration 0037) for t
 seconds and renews it every tick, so a second hub on one store follows instead of
 double-firing, and takes over when the first stops.
 
-Not built: every trigger source.
+**Inbound webhooks are built.** `triggers` and `trigger_events` (migration 0038),
+`crates/store/src/triggers.rs`, `crates/hub/src/hooks.rs`, the `/hooks/<name>` route in
+the API listener, and `aerie-hub trigger add|list|secret|enable|remove`.
+
+The secret is derived from the master key and the trigger identifier and is never
+stored, so a database copy cannot sign a request. A request carries a timestamp within
+300 seconds, an HMAC-SHA256 of `<timestamp>.<body>` in constant-time comparison, and an
+optional event identifier that a replay table refuses inside the window. The body is a
+signal: it never reaches the command, the machine, or the directory. The request then
+queues work through the admin channel, so it inherits the fleet hold, the machine
+state, the policy engine, and the approval rule — and a trigger can never approve, so
+unattended work must be R0 or R1. Every attempt writes `trigger.fired` or
+`trigger.refused`.
+
+Not built: rotation that keeps the trigger identifier, a per-trigger rate limit, a body
+schema or filter, and the API-ping, machine-event, and connector sources.
 The table is narrower than the schema below: it holds no project, target kind,
 timezone, window, jitter, `max_runs`, `missed_run`, `overlap`, priority, budget, or
 latency class. Those columns arrive with the features that read them.

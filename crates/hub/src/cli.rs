@@ -305,6 +305,12 @@ pub enum Command {
         #[command(subcommand)]
         action: CalendarAction,
     },
+    /// Webhook trigger commands.
+    Trigger {
+        /// The trigger action.
+        #[command(subcommand)]
+        action: TriggerAction,
+    },
     /// Interval schedule commands.
     Schedule {
         /// The schedule action.
@@ -494,6 +500,53 @@ pub struct ScheduleAdd {
     /// The command and its arguments.
     #[arg(last = true, required = true)]
     argv: Vec<String>,
+}
+
+/// Trigger actions.
+#[derive(Debug, Subcommand)]
+pub enum TriggerAction {
+    /// Add a webhook trigger and print its secret once.
+    Add {
+        /// The name, which is the last part of the URL path.
+        name: String,
+        /// The machine identifier. Without it, the first active machine is used.
+        #[arg(long)]
+        machine: Option<String>,
+        /// The working directory on the machine.
+        #[arg(long, default_value = ".")]
+        cwd: String,
+        /// Run the job in a container. Give an image, or no value for the
+        /// machine's default image.
+        #[arg(long, num_args = 0..=1, default_missing_value = "")]
+        container: Option<String>,
+        /// The command and its arguments.
+        #[arg(last = true, required = true)]
+        argv: Vec<String>,
+    },
+    /// List the triggers.
+    List {
+        /// Print one JSON object per trigger, for a script.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the secret that signs a request to one trigger.
+    Secret {
+        /// The trigger name.
+        name: String,
+    },
+    /// Switch a trigger on or off.
+    Enable {
+        /// The trigger name.
+        name: String,
+        /// Switch it off instead of on.
+        #[arg(long)]
+        off: bool,
+    },
+    /// Remove a trigger.
+    Remove {
+        /// The trigger name.
+        name: String,
+    },
 }
 
 /// Schedule actions.
@@ -1801,6 +1854,7 @@ impl Cli {
             Command::Evidence { action } => run_evidence(store.pool(), action).await,
             Command::Unclassified { action } => run_unclassified(store.pool(), action).await,
             Command::Retrospective { action } => run_retrospective(store.pool(), action).await,
+            Command::Trigger { action } => run_trigger(&data_dir, store.pool(), action).await,
             Command::Schedule { action } => run_schedule(store.pool(), action).await,
             Command::Machine { action } => run_machine(&data_dir, store.pool(), action).await,
             Command::Model { action } => run_model(store.pool(), action).await,
@@ -1907,6 +1961,9 @@ impl Cli {
                         ui_dir,
                         allow_origins,
                         requests_per_minute,
+                        // A webhook queues work through the admin socket, which
+                        // lives in the data directory.
+                        data_dir: Some(data_dir.clone()),
                     },
                 )
                 .await
@@ -4702,6 +4759,130 @@ async fn run_model(pool: &sqlx::SqlitePool, action: ModelAction) -> Result<()> {
                 Ok(())
             }
         },
+    }
+}
+
+/// Adds, lists, and removes webhook triggers.
+///
+/// The secret is derived from the master key, so this command prints it and stores
+/// nothing: a database copy without the master key cannot sign a request.
+async fn run_trigger(
+    data_dir: &std::path::Path,
+    pool: &sqlx::SqlitePool,
+    action: TriggerAction,
+) -> Result<()> {
+    let owner = current_owner(pool).await?;
+    let actor = owner.user_id.to_string();
+    match action {
+        TriggerAction::Add {
+            name,
+            machine,
+            cwd,
+            container,
+            argv,
+        } => {
+            if !std::path::Path::new(&cwd).is_absolute() {
+                return Err(AerieError::Invalid(format!(
+                    "the working directory {cwd} is not absolute; a relative path would resolve \
+                     against the directory the agent happens to run in"
+                )));
+            }
+            let trigger = aerie_store::triggers::create(
+                pool,
+                &aerie_store::triggers::NewTrigger {
+                    name: &name,
+                    machine_id: machine.as_deref(),
+                    argv: &argv,
+                    cwd: &cwd,
+                    container: container.as_deref(),
+                },
+            )
+            .await?;
+            let master = open_master_key(data_dir)?;
+            let secret = aerie_store::triggers::secret(&master, &trigger.id);
+            append_audit(
+                pool,
+                Some(&actor),
+                trigger.machine_id.as_deref(),
+                "trigger.created",
+                &json!({"trigger": trigger.name, "trigger_id": trigger.id}),
+            )
+            .await?;
+            // The secret prints once and is never stored, so this is the only
+            // chance to keep it.
+            println!("{}", trigger.name);
+            println!("{secret}");
+            Ok(())
+        }
+        TriggerAction::List { json } => {
+            for trigger in aerie_store::triggers::list(pool).await? {
+                if json {
+                    println!(
+                        "{}",
+                        json!({
+                            "id": trigger.id,
+                            "name": trigger.name,
+                            "enabled": trigger.enabled,
+                            "machine": trigger.machine_id,
+                            "argv": trigger.argv,
+                            "cwd": trigger.cwd,
+                            "container": trigger.container,
+                            "fired": trigger.fired,
+                            "last_fired_at": trigger.last_fired_at,
+                        })
+                    );
+                } else {
+                    println!(
+                        "{}\t{}\t{}\tfired {}",
+                        trigger.name,
+                        if trigger.enabled { "on" } else { "off" },
+                        trigger.machine_id.as_deref().unwrap_or("any machine"),
+                        trigger.fired
+                    );
+                }
+            }
+            Ok(())
+        }
+        TriggerAction::Secret { name } => {
+            let trigger = aerie_store::triggers::get_by_name(pool, &name).await?;
+            let master = open_master_key(data_dir)?;
+            println!("{}", aerie_store::triggers::secret(&master, &trigger.id));
+            Ok(())
+        }
+        TriggerAction::Enable { name, off } => {
+            let trigger = aerie_store::triggers::set_enabled(pool, &name, !off).await?;
+            append_audit(
+                pool,
+                Some(&actor),
+                None,
+                if off {
+                    "trigger.disabled"
+                } else {
+                    "trigger.enabled"
+                },
+                &json!({"trigger": trigger.name, "trigger_id": trigger.id}),
+            )
+            .await?;
+            println!(
+                "{} {}",
+                trigger.name,
+                if trigger.enabled { "on" } else { "off" }
+            );
+            Ok(())
+        }
+        TriggerAction::Remove { name } => {
+            aerie_store::triggers::remove(pool, &name).await?;
+            append_audit(
+                pool,
+                Some(&actor),
+                None,
+                "trigger.removed",
+                &json!({"trigger": name}),
+            )
+            .await?;
+            println!("{name} removed");
+            Ok(())
+        }
     }
 }
 

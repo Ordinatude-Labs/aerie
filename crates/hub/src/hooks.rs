@@ -1,0 +1,495 @@
+//! Inbound webhook triggers.
+//!
+//! A request to `/hooks/<name>` starts the command stored on the trigger, on its
+//! machine, through the same admin channel as a job typed at the command line. A
+//! trigger can start work and nothing else: it cannot approve, change policy, or
+//! name an action the gate would refuse.
+//!
+//! Three checks happen before the work is queued, and all three are cheap:
+//!
+//! 1. The timestamp is within [`WINDOW_SECS`], so a captured request cannot be
+//!    replayed tomorrow.
+//! 2. The HMAC over `<timestamp>.<body>` matches the secret derived from the master
+//!    key, in constant time.
+//! 3. The event identifier was not seen inside the window, which stops a replay of a
+//!    request that is still fresh.
+//!
+//! The body is a signal, not a command: nothing in it reaches the command line.
+
+use std::path::Path;
+
+use aerie_core::{AerieError, Result, now_unix};
+
+/// The path prefix of a hook.
+pub const PATH_PREFIX: &str = "/hooks/";
+
+/// How far from the clock a signed request may be.
+pub const WINDOW_SECS: i64 = 300;
+
+/// The largest body a hook accepts.
+pub const MAX_BODY_BYTES: usize = 64 * 1024;
+
+/// What the hub tells a caller.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Outcome {
+    /// The work was queued.
+    Accepted,
+    /// The request was refused, and why.
+    Refused(Refusal),
+}
+
+/// Why a request was refused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Refusal {
+    /// No trigger has that name, or it is switched off.
+    Unknown,
+    /// The timestamp is missing, unreadable, or outside the window.
+    Stale,
+    /// The signature is missing or does not match.
+    Signature,
+    /// The body is larger than a hook accepts.
+    TooLarge,
+    /// This event identifier was already accepted inside the window.
+    Replay,
+    /// The trigger was accepted and the gate refused the work.
+    Gate,
+    /// The hub could not be reached.
+    Unavailable,
+}
+
+impl Refusal {
+    /// The HTTP status that answers it.
+    #[must_use]
+    pub fn status(self) -> u16 {
+        match self {
+            Self::Unknown => 404,
+            Self::Stale | Self::Signature | Self::Replay => 401,
+            Self::TooLarge => 413,
+            Self::Gate => 409,
+            Self::Unavailable => 503,
+        }
+    }
+}
+
+/// Verifies one hook request and queues its work.
+///
+/// `data_dir` is the hub's, because the admin channel that queues the job lives
+/// there; `master` is the key the trigger secret is derived from.
+///
+/// # Errors
+///
+/// Returns a storage error when the trigger cannot be read or the audit row cannot
+/// be written. A refusal is an [`Outcome`], not an error, because every refusal is
+/// a normal answer to a caller.
+pub async fn handle(
+    data_dir: &Path,
+    pool: &sqlx::SqlitePool,
+    master: &aerie_store::MasterKey,
+    name: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Result<Outcome> {
+    if body.len() > MAX_BODY_BYTES {
+        return Ok(Outcome::Refused(Refusal::TooLarge));
+    }
+    let trigger = match aerie_store::triggers::get_by_name(pool, name).await {
+        Ok(trigger) if trigger.enabled => trigger,
+        Ok(_) => return Ok(Outcome::Refused(Refusal::Unknown)),
+        Err(AerieError::NotFound(_)) => return Ok(Outcome::Refused(Refusal::Unknown)),
+        Err(error) => return Err(error),
+    };
+
+    let header = |wanted: &str| {
+        headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(wanted))
+            .map(|(_, value)| value.as_str())
+    };
+    let Some(timestamp) = header("x-aerie-timestamp") else {
+        return refuse(pool, &trigger, Refusal::Stale).await;
+    };
+    let Ok(stamp) = timestamp.parse::<i64>() else {
+        return refuse(pool, &trigger, Refusal::Stale).await;
+    };
+    let now = now_unix();
+    if (now - stamp).abs() > WINDOW_SECS {
+        return refuse(pool, &trigger, Refusal::Stale).await;
+    }
+    let Some(signature) = header("x-aerie-signature") else {
+        return refuse(pool, &trigger, Refusal::Signature).await;
+    };
+    let Some(signature) = signature.strip_prefix("sha256=") else {
+        return refuse(pool, &trigger, Refusal::Signature).await;
+    };
+    // The signature covers the timestamp and the body, so a captured header cannot
+    // be reused with a different body inside the window, and the secret itself never
+    // travels: it is the key, not the value.
+    let secret = aerie_store::triggers::secret(master, &trigger.id);
+    let body_text = String::from_utf8_lossy(body);
+    if !aerie_policy::grant::verify(secret.as_bytes(), &[timestamp, &body_text], signature) {
+        return refuse(pool, &trigger, Refusal::Signature).await;
+    }
+
+    // The event identifier is the caller's, so one delivery can be retried with the
+    // same identifier and a second one is refused. Without a header the body is the
+    // identity, which is enough to stop a replay of an identical request.
+    let event_id =
+        header("x-aerie-event").map_or_else(|| aerie_core::hash::sha256_hex(body), str::to_owned);
+    if !aerie_store::triggers::accept_event(pool, &trigger.id, &event_id, now, WINDOW_SECS * 2)
+        .await?
+    {
+        return refuse(pool, &trigger, Refusal::Replay).await;
+    }
+
+    // The trigger may name no machine, and `queue` needs one. The first active
+    // machine stands in, which is the rule `task dispatch` uses.
+    let machine = match trigger.machine_id.clone() {
+        Some(machine) => Some(machine),
+        None => first_active(pool).await?,
+    };
+    let Some(machine) = machine else {
+        return refuse(pool, &trigger, Refusal::Gate).await;
+    };
+    let request = crate::admin::Request::Run {
+        machine,
+        argv: trigger.argv.clone(),
+        cwd: trigger.cwd.clone(),
+        timeout_secs: 300,
+        approval: None,
+        container: trigger.container.clone(),
+    };
+    let outcome = crate::admin::call(data_dir, &request).await;
+
+    match outcome {
+        Ok(crate::admin::Response::Accepted { job_id }) => {
+            aerie_store::triggers::mark_fired(pool, &trigger.id, now).await?;
+            aerie_store::append_audit(
+                pool,
+                None,
+                trigger.machine_id.as_deref(),
+                "trigger.fired",
+                &serde_json::json!({
+                    "trigger": trigger.name,
+                    "trigger_id": trigger.id,
+                    "job_id": job_id,
+                    "event_id": event_id,
+                }),
+            )
+            .await?;
+            tracing::info!(trigger = %trigger.name, job_id, "a trigger started work");
+            Ok(Outcome::Accepted)
+        }
+        Ok(crate::admin::Response::Rejected { code, message }) => {
+            tracing::warn!(trigger = %trigger.name, code, %message, "a trigger was refused");
+            aerie_store::append_audit(
+                pool,
+                None,
+                None,
+                "trigger.refused",
+                &serde_json::json!({
+                    "trigger": trigger.name,
+                    "trigger_id": trigger.id,
+                    "code": code,
+                    "reason": message,
+                }),
+            )
+            .await?;
+            Ok(Outcome::Refused(Refusal::Gate))
+        }
+        Ok(_) => Ok(Outcome::Refused(Refusal::Gate)),
+        Err(error) => {
+            // The admin socket is the serving process. A hub that is not serving
+            // cannot queue work, and the caller is told to try again rather than
+            // told the trigger is broken.
+            tracing::warn!(trigger = %trigger.name, %error, "a trigger could not reach the hub");
+            Ok(Outcome::Refused(Refusal::Unavailable))
+        }
+    }
+}
+
+/// Returns the identifier of the first active machine.
+async fn first_active(pool: &sqlx::SqlitePool) -> Result<Option<String>> {
+    Ok(aerie_store::jobs::list_machines(pool)
+        .await?
+        .into_iter()
+        .find(|row| row.status == "active")
+        .map(|row| row.id))
+}
+
+/// Records a refusal and answers it.
+async fn refuse(
+    pool: &sqlx::SqlitePool,
+    trigger: &aerie_store::triggers::Trigger,
+    refusal: Refusal,
+) -> Result<Outcome> {
+    aerie_store::append_audit(
+        pool,
+        None,
+        None,
+        "trigger.refused",
+        &serde_json::json!({
+            "trigger": trigger.name,
+            "trigger_id": trigger.id,
+            "reason": format!("{refusal:?}"),
+        }),
+    )
+    .await?;
+    Ok(Outcome::Refused(refusal))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aerie_store::triggers::{NewTrigger, get_by_name};
+
+    struct Fixture {
+        pool: sqlx::SqlitePool,
+        dir: tempfile::TempDir,
+        master: aerie_store::MasterKey,
+        store: aerie_store::Store,
+    }
+
+    async fn fixture() -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let store = aerie_store::Store::open(&dir.path().join("aerie.db"))
+            .await
+            .unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let master = aerie_store::MasterKey::from_bytes([7u8; 32]);
+        std::fs::write(dir.path().join("master.key"), master.expose()).unwrap();
+        let argv = vec!["date".to_owned()];
+        aerie_store::triggers::create(
+            store.pool(),
+            &NewTrigger {
+                name: "deploy",
+                machine_id: None,
+                argv: &argv,
+                cwd: "/tmp",
+                container: None,
+            },
+        )
+        .await
+        .unwrap();
+        Fixture {
+            pool: store.pool().clone(),
+            dir,
+            master,
+            store,
+        }
+    }
+
+    fn sign(master: &aerie_store::MasterKey, id: &str, timestamp: i64, body: &[u8]) -> String {
+        let secret = aerie_store::triggers::secret(master, id);
+        let body = String::from_utf8_lossy(body).into_owned();
+        let stamp = timestamp.to_string();
+        // What the operator's tool does: HMAC over `<timestamp>.<body>`, keyed with
+        // the hex secret.
+        format!(
+            "sha256={}",
+            aerie_policy::grant::sign(secret.as_bytes(), &[&stamp, &body])
+        )
+    }
+
+    async fn headers(fixture: &Fixture, timestamp: i64, body: &[u8]) -> Vec<(String, String)> {
+        let trigger = get_by_name(&fixture.pool, "deploy").await.unwrap();
+        vec![
+            ("x-aerie-timestamp".to_owned(), timestamp.to_string()),
+            (
+                "x-aerie-signature".to_owned(),
+                sign(&fixture.master, &trigger.id, timestamp, body),
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn an_unknown_trigger_is_refused() {
+        let fixture = fixture().await;
+        let outcome = handle(
+            fixture.dir.path(),
+            &fixture.pool,
+            &fixture.master,
+            "nope",
+            &[],
+            b"{}",
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, Outcome::Refused(Refusal::Unknown));
+        fixture.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_stale_timestamp_is_refused() {
+        let fixture = fixture().await;
+        let old = now_unix() - WINDOW_SECS - 1;
+        let headers = headers(&fixture, old, b"{}").await;
+        let outcome = handle(
+            fixture.dir.path(),
+            &fixture.pool,
+            &fixture.master,
+            "deploy",
+            &headers,
+            b"{}",
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, Outcome::Refused(Refusal::Stale));
+        fixture.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_wrong_signature_is_refused() {
+        let fixture = fixture().await;
+        let now = now_unix();
+        let headers = vec![
+            ("x-aerie-timestamp".to_owned(), now.to_string()),
+            (
+                "x-aerie-signature".to_owned(),
+                format!("sha256={}", "0".repeat(64)),
+            ),
+        ];
+        let outcome = handle(
+            fixture.dir.path(),
+            &fixture.pool,
+            &fixture.master,
+            "deploy",
+            &headers,
+            b"{}",
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, Outcome::Refused(Refusal::Signature));
+        fixture.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_signature_without_the_prefix_is_refused() {
+        let fixture = fixture().await;
+        let now = now_unix();
+        let trigger = get_by_name(&fixture.pool, "deploy").await.unwrap();
+        let bare = aerie_store::triggers::secret(&fixture.master, &trigger.id);
+        let headers = vec![
+            ("x-aerie-timestamp".to_owned(), now.to_string()),
+            ("x-aerie-signature".to_owned(), bare),
+        ];
+        let outcome = handle(
+            fixture.dir.path(),
+            &fixture.pool,
+            &fixture.master,
+            "deploy",
+            &headers,
+            b"{}",
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, Outcome::Refused(Refusal::Signature));
+        fixture.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_signature_for_another_body_is_refused() {
+        // The signature covers the body. Without that, a captured request could be
+        // replayed with a different body inside the window.
+        let fixture = fixture().await;
+        let now = now_unix();
+        let headers = headers(&fixture, now, b"{\"ref\":\"main\"}").await;
+        let outcome = handle(
+            fixture.dir.path(),
+            &fixture.pool,
+            &fixture.master,
+            "deploy",
+            &headers,
+            b"{\"ref\":\"other\"}",
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, Outcome::Refused(Refusal::Signature));
+        fixture.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_replayed_event_is_refused() {
+        let fixture = fixture().await;
+        let now = now_unix();
+        let headers = headers(&fixture, now, b"{\"id\":1}").await;
+        // The first request passes verification and then fails to reach the hub,
+        // because no hub is serving in a test. The event is still recorded.
+        let first = handle(
+            fixture.dir.path(),
+            &fixture.pool,
+            &fixture.master,
+            "deploy",
+            &headers,
+            b"{\"id\":1}",
+        )
+        .await
+        .unwrap();
+        // There is no machine and no serving process in a test, so the first
+        // request passes every check and then fails at the last step. What matters
+        // is that it was not refused on its signature.
+        assert!(
+            matches!(
+                first,
+                Outcome::Refused(Refusal::Gate) | Outcome::Refused(Refusal::Unavailable)
+            ),
+            "{first:?}"
+        );
+        let second = handle(
+            fixture.dir.path(),
+            &fixture.pool,
+            &fixture.master,
+            "deploy",
+            &headers,
+            b"{\"id\":1}",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            second,
+            Outcome::Refused(Refusal::Replay),
+            "the same body inside the window is a replay"
+        );
+        fixture.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_body_above_the_cap_is_refused_before_any_work() {
+        let fixture = fixture().await;
+        let big = vec![b'x'; MAX_BODY_BYTES + 1];
+        let outcome = handle(
+            fixture.dir.path(),
+            &fixture.pool,
+            &fixture.master,
+            "deploy",
+            &[],
+            &big,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, Outcome::Refused(Refusal::TooLarge));
+        fixture.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_disabled_trigger_is_refused() {
+        let fixture = fixture().await;
+        aerie_store::triggers::set_enabled(&fixture.pool, "deploy", false)
+            .await
+            .unwrap();
+        let headers = headers(&fixture, now_unix(), b"{}").await;
+        let outcome = handle(
+            fixture.dir.path(),
+            &fixture.pool,
+            &fixture.master,
+            "deploy",
+            &headers,
+            b"{}",
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, Outcome::Refused(Refusal::Unknown));
+        fixture.store.close().await;
+    }
+}

@@ -1,0 +1,85 @@
+# Webhook triggers
+
+A trigger is a URL that starts a command on a machine. It is how something outside
+Aerie — CI, a monitoring system, a script on another box — asks for work.
+
+```
+aerie-hub trigger add deploy --machine <id> --cwd /srv/app -- /usr/local/bin/deploy
+deploy
+3ebc2c19a298a0f2b9decdcad07fd0a15924650e59d508184dc10c3af65688f1
+```
+
+The second line is the **secret**. It prints once, and nothing stores it: it is
+derived from the master key and the trigger identifier, so the hub recomputes it on
+every request. A copy of the database without the master key cannot sign a request.
+`aerie-hub trigger secret <name>` prints it again for the operator who holds the hub.
+
+## Sending one
+
+```
+body='{"ref":"main"}'
+timestamp=$(date +%s)
+signature=sha256=$(printf '%s.%s' "$timestamp" "$body" | openssl dgst -sha256 -hmac "$secret" -r | cut -d' ' -f1)
+curl -sS -X POST "https://hub.example.com/hooks/deploy" \
+  -H "X-Aerie-Timestamp: $timestamp" \
+  -H "X-Aerie-Signature: $signature" \
+  -H "X-Aerie-Event: $ref" \
+  -d "$body"
+```
+
+- `X-Aerie-Timestamp` is Unix seconds. A request more than **300 seconds** from the
+  hub's clock is refused.
+- `X-Aerie-Signature` is `sha256=` followed by the HMAC-SHA256, in hex, of
+  `<timestamp>.<body>` keyed with the secret.
+- `X-Aerie-Event` is optional. It is the identity of the delivery: two requests with
+  the same identifier inside the window are the same event, and the second is
+  refused. Without it the SHA-256 of the body is used, which stops a resend of an
+  identical request.
+
+The body is a signal. It is never passed to the command, never reaches a shell, and
+never becomes an argument — the command is the one stored on the trigger.
+
+## What a trigger cannot do
+
+A trigger starts work and nothing else. The request goes through the same admin
+channel as a job typed at the command line, so:
+
+- A held fleet, a quarantined machine, or a revoked machine refuses it.
+- An R2 or R3 command needs a per-action approval that is already valid. **A trigger
+  can never approve**, so unattended work has to be R0 or R1.
+- The body cannot change the command, the machine, or the directory.
+
+Every attempt writes an audit row: `trigger.fired` with the job, `trigger.refused`
+with the reason. A signature failure, a stale timestamp, and a replay are refused
+before anything is read from the database except the trigger itself.
+
+## Answers
+
+| Status | Meaning |
+| --- | --- |
+| `202` | The work was queued. The reply does not wait for it. |
+| `401` | Stale timestamp, wrong signature, or a replay. |
+| `404` | No such trigger, or it is switched off. |
+| `409` | The hub's gate refused the work. The audit row says why. |
+| `413` | The body is larger than 64 KiB. |
+| `503` | The hub is not serving, so nothing can be queued. Retry. |
+
+## Managing them
+
+| Command | Effect |
+| --- | --- |
+| `trigger add <name> [--machine <id>] [--cwd <dir>] [--container [IMAGE]] -- <argv>` | Add one, and print its secret. |
+| `trigger list [--json]` | Show every trigger, its state, and how many times it fired. |
+| `trigger secret <name>` | Print the signing secret again. |
+| `trigger enable <name> [--off]` | Switch it on or off. A disabled trigger answers `404`, so a scanner learns nothing. |
+| `trigger remove <name>` | Delete it and its replay history. |
+
+A weaker secret is not an option: there is no `rotate` that keeps the trigger,
+because the identifier is part of the derivation. Remove and add it again — the old
+secret stops working the moment the row is gone.
+
+## What is not built
+
+- Rotation that preserves the trigger identifier and its URL.
+- A per-trigger rate limit, a payload schema, and a filter on the body.
+- API-ping, machine-event, and connector triggers.

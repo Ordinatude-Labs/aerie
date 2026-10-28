@@ -83,6 +83,9 @@ pub struct Options {
     pub allow_origins: Vec<String>,
     /// The requests that one key may make in a minute. Zero turns the limit off.
     pub requests_per_minute: u32,
+    /// The hub data directory, which a webhook needs: it queues work through the
+    /// admin channel, and the socket lives there. `None` refuses every hook.
+    pub data_dir: Option<PathBuf>,
 }
 
 /// A caller that presented a valid key.
@@ -506,6 +509,12 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAd
     let headers: Vec<&str> = lines.collect();
     let origin = allowed_origin(header_value(&headers, "origin"), &options.allow_origins);
 
+    if let Some(name) = path.strip_prefix(crate::hooks::PATH_PREFIX) {
+        if method != "POST" {
+            return method_not_allowed("use POST for a hook");
+        }
+        return hook(state, name, &headers, raw, end, options).await;
+    }
     if path == HEALTH_PATH {
         if method != "GET" {
             return method_not_allowed("use GET for the health check");
@@ -562,6 +571,65 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAd
 /// The row for a valid key is written after the work, because it holds the
 /// status that the listener returns. The row never holds the token, the body,
 /// or the prompt.
+/// Answers one webhook request.
+///
+/// A hook takes no API key: its signature is the credential, and the secret that
+/// makes it is derived from the master key. It writes no chat history and reaches
+/// no provider, so it is not part of the OpenAI surface.
+async fn hook<A: Api>(
+    state: &A,
+    name: &str,
+    headers: &[&str],
+    raw: &[u8],
+    end: usize,
+    options: &Options,
+) -> Response {
+    let Some(pool) = state.pool() else {
+        return error_response(ApiErrorCode::NotFound, "this hub serves no hooks");
+    };
+    let Some(data_dir) = options.data_dir.as_deref() else {
+        return error_response(ApiErrorCode::NotFound, "this hub serves no hooks");
+    };
+    let body = &raw[end..];
+    let key_path = data_dir.join("master.key");
+    let master = match aerie_store::MasterKey::load_or_create(&key_path) {
+        Ok(master) => master,
+        Err(error) => {
+            tracing::error!(%error, "a hook cannot be verified without the master key");
+            return error_response(ApiErrorCode::Internal, "the hook secret is unavailable");
+        }
+    };
+    let pairs: Vec<(String, String)> = headers
+        .iter()
+        .filter_map(|line| line.split_once(':'))
+        .map(|(key, value)| (key.trim().to_owned(), value.trim().to_owned()))
+        .collect();
+    match crate::hooks::handle(data_dir, pool, &master, name, &pairs, body).await {
+        Ok(crate::hooks::Outcome::Accepted) => json_response(202, &json!({"status": "accepted"})),
+        Ok(crate::hooks::Outcome::Refused(refusal)) => {
+            let message = match refusal {
+                crate::hooks::Refusal::Unknown => "no such hook",
+                crate::hooks::Refusal::Stale => "the timestamp is missing or outside the window",
+                crate::hooks::Refusal::Signature => "the signature does not match",
+                crate::hooks::Refusal::TooLarge => "the body is too large",
+                crate::hooks::Refusal::Replay => "this event was already accepted",
+                crate::hooks::Refusal::Gate => "the hub refused the work",
+                crate::hooks::Refusal::Unavailable => "the hub is not serving",
+            };
+            let code = if refusal.status() >= 500 {
+                ApiErrorCode::Internal
+            } else {
+                ApiErrorCode::InvalidRequest
+            };
+            error_response(code, message)
+        }
+        Err(error) => {
+            tracing::error!(%error, "a hook failed");
+            error_response(ApiErrorCode::Internal, "the hook failed")
+        }
+    }
+}
+
 async fn chat<A: Api>(
     state: &A,
     method: &str,
@@ -1478,6 +1546,7 @@ mod tests {
             ui_dir: Some(ui),
             allow_origins: Vec::new(),
             requests_per_minute: 0,
+            data_dir: None,
         })
         .await;
         (address, dir)
@@ -1892,6 +1961,7 @@ mod tests {
             ui_dir: None,
             allow_origins: vec!["http://127.0.0.1:5173".to_owned()],
             requests_per_minute: 0,
+            data_dir: None,
         })
         .await;
         let (status, head, _) =
@@ -2195,6 +2265,7 @@ mod tests {
             ui_dir: None,
             allow_origins: vec!["http://127.0.0.1:5173".to_owned()],
             requests_per_minute: 0,
+            data_dir: None,
         })
         .await;
         let request = "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: test\r\nOrigin: http://127.0.0.1:5173\r\n\r\n";
@@ -2224,6 +2295,7 @@ mod tests {
             ui_dir: None,
             allow_origins: vec!["http://127.0.0.1:5173".to_owned()],
             requests_per_minute: 0,
+            data_dir: None,
         })
         .await;
         let request = "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: test\r\nOrigin: http://evil.example\r\n\r\n";
@@ -2243,6 +2315,7 @@ mod tests {
             ui_dir: None,
             allow_origins: vec!["http://127.0.0.1:5173".to_owned()],
             requests_per_minute: 0,
+            data_dir: None,
         })
         .await;
         let request = "POST /v1/chat/completions HTTP/1.1\r\nHost: test\r\nOrigin: http://127.0.0.1:5173\r\nAuthorization: Bearer test-token\r\nContent-Type: application/json\r\nContent-Length: 69\r\n\r\n{\"model\":\"ignored\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
@@ -2318,6 +2391,7 @@ mod tests {
             ui_dir: None,
             allow_origins: vec!["http://127.0.0.1:5173".to_owned()],
             requests_per_minute: 0,
+            data_dir: None,
         })
         .await;
         let (status, head, _) = raw(
