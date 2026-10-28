@@ -285,7 +285,7 @@ Status: started. Last update 2026-10-26.
 | Cross-platform acceptance on Windows and FreeBSD | pending | this host is Linux only; the Windows build exists and has never run |
 | Parser robustness under generated input | done | `crates/protocol/tests/robustness.rs`; 4,000 generated inputs in three shapes, the property that a refusal is fine and a panic is not, a round-trip check on every accepted document, and an assertion that both outcomes happened so a generator that only produces garbage cannot pass |
 | The fuzz targets compile | done | `cargo check --manifest-path fuzz/Cargo.toml` in `scripts/check.sh`; the crate is outside the workspace, so nothing else compiles it, and it had already gone stale |
-| Fuzzing with coverage guidance | pending | no nightly toolchain is installed on this host, so a fuzz run has never happened here. The generated-input test is a stand-in and says so |
+| Fuzzing with coverage guidance | done, one run | the nightly toolchain and `cargo-fuzz` are installed on this host, and `scripts/fuzz.sh envelope 120` ran **3,687,730 executions in 121 seconds with no crash**, on 2026-10-28. The script now adds `~/.cargo/bin` to `PATH`, because a non-login shell does not have it and reported the tool as missing. The `classifier` target has not been run. A run is not a campaign: the gate runs `cargo check` on the targets, and a long campaign belongs on a machine left alone for it |
 
 ## Phase 5 status
 

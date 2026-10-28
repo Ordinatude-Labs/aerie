@@ -2756,6 +2756,10 @@ the poll is not sent.
 Not built: a credential that refreshes itself, a connector response schema, event
 sources beyond online and offline, and a rate limit shaped by anything but a rolling
 minute.
+
+`scripts/fuzz.sh envelope 120` ran 3,687,730 executions with no crash on 2026-10-28, with
+nightly and `cargo-fuzz` installed on the development host. That is one run and not a
+campaign, and the phase table says so.
 The table is narrower than the schema below: it holds no project, target kind,
 timezone, window, jitter, `max_runs`, `missed_run`, `overlap`, priority, budget, or
 latency class. Those columns arrive with the features that read them.
