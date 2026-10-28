@@ -44,6 +44,10 @@ pub struct Trigger {
     pub secret_version: i64,
     /// How many events a rolling minute allows. Zero is no limit.
     pub per_minute: i64,
+    /// The JSON keys the body must hold.
+    pub require_keys: Vec<String>,
+    /// The `path=value` a body must match, when one is set.
+    pub filter: Option<String>,
 }
 
 /// The values needed to add a trigger.
@@ -58,6 +62,10 @@ pub struct NewTrigger<'a> {
     pub cwd: &'a str,
     /// The container request.
     pub container: Option<&'a str>,
+    /// The JSON keys the body must hold.
+    pub require_keys: &'a [String],
+    /// The `path=value` a body must match.
+    pub filter: Option<&'a str>,
 }
 
 /// Derives the secret that signs a request for one trigger.
@@ -101,7 +109,8 @@ pub async fn create(pool: &SqlitePool, new: &NewTrigger<'_>) -> Result<Trigger> 
         .map_err(|e| AerieError::Storage(format!("trigger argv: {e}")))?;
     sqlx::query(
         "INSERT INTO triggers (id, name, machine_id, argv_json, cwd, container, \
-         container_image, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+         container_image, created_at, require_keys, filter) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(new.name)
@@ -111,6 +120,12 @@ pub async fn create(pool: &SqlitePool, new: &NewTrigger<'_>) -> Result<Trigger> 
     .bind(i64::from(new.container.is_some()))
     .bind(new.container.unwrap_or(""))
     .bind(now_unix())
+    .bind(if new.require_keys.is_empty() {
+        None
+    } else {
+        Some(new.require_keys.join(","))
+    })
+    .bind(new.filter)
     .execute(pool)
     .await
     .map_err(|e| match e {
@@ -155,6 +170,16 @@ fn row_to_trigger(row: &sqlx::sqlite::SqliteRow) -> Result<Trigger> {
             .map(|image| image.unwrap_or_default()),
         fired: row.try_get("fired")?,
         last_fired_at: row.try_get("last_fired_at")?,
+        require_keys: row
+            .try_get::<Option<String>, _>("require_keys")?
+            .map(|text| {
+                text.split(',')
+                    .filter(|part| !part.trim().is_empty())
+                    .map(|part| part.trim().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default(),
+        filter: row.try_get("filter")?,
         secret_version: row.try_get("secret_version")?,
         per_minute: row.try_get("per_minute")?,
     })

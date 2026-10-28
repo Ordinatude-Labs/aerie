@@ -519,6 +519,12 @@ pub enum TriggerAction {
         /// machine's default image.
         #[arg(long, num_args = 0..=1, default_missing_value = "")]
         container: Option<String>,
+        /// A JSON key the body must hold. Repeat for each key.
+        #[arg(long = "require-key")]
+        require_key: Vec<String>,
+        /// Act only when the body matches `path=value`, as in `ref=main`.
+        #[arg(long)]
+        filter: Option<String>,
         /// The command and its arguments.
         #[arg(last = true, required = true)]
         argv: Vec<String>,
@@ -4791,8 +4797,11 @@ async fn run_trigger(
             machine,
             cwd,
             container,
+            require_key,
+            filter,
             argv,
         } => {
+            let require_keys = require_key;
             if !std::path::Path::new(&cwd).is_absolute() {
                 return Err(AerieError::Invalid(format!(
                     "the working directory {cwd} is not absolute; a relative path would resolve \
@@ -4807,6 +4816,8 @@ async fn run_trigger(
                     argv: &argv,
                     cwd: &cwd,
                     container: container.as_deref(),
+                    require_keys: &require_keys,
+                    filter: filter.as_deref(),
                 },
             )
             .await?;
@@ -4844,6 +4855,8 @@ async fn run_trigger(
                             "last_fired_at": trigger.last_fired_at,
                             "secret_version": trigger.secret_version,
                             "per_minute": trigger.per_minute,
+                            "require_keys": trigger.require_keys,
+                            "filter": trigger.filter,
                         })
                     );
                 } else {

@@ -606,6 +606,7 @@ async fn hook<A: Api>(
         .collect();
     match crate::hooks::handle(data_dir, pool, &master, name, &pairs, body).await {
         Ok(crate::hooks::Outcome::Accepted) => json_response(202, &json!({"status": "accepted"})),
+        Ok(crate::hooks::Outcome::Filtered) => json_response(202, &json!({"status": "filtered"})),
         Ok(crate::hooks::Outcome::Refused(refusal)) => {
             let message = match refusal {
                 crate::hooks::Refusal::Unknown => "no such hook",
@@ -614,6 +615,9 @@ async fn hook<A: Api>(
                 crate::hooks::Refusal::TooLarge => "the body is too large",
                 crate::hooks::Refusal::Replay => "this event was already accepted",
                 crate::hooks::Refusal::RateLimited => "this trigger is over its rate limit",
+                crate::hooks::Refusal::Schema => {
+                    "the body does not hold the keys this trigger requires"
+                }
                 crate::hooks::Refusal::Gate => "the hub refused the work",
                 crate::hooks::Refusal::Unavailable => "the hub is not serving",
             };

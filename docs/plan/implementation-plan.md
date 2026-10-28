@@ -2716,8 +2716,13 @@ trigger allows 60 accepted events a rolling minute by default, counted from the 
 table so the limit survives a restart and is shared by every process, and checked after
 the signature so an unsigned request cannot spend the budget.
 
-Not built: a body schema or filter, a limit shaped by anything other than a rolling
-minute, and the API-ping, machine-event, and connector sources.
+A body is validated before it is used: `--require-key` refuses a body that is not a JSON
+object or lacks a key (`422`), and `--filter path=value` acts only on a match, answering
+`202` with `{"status":"filtered"}` and writing `trigger.filtered`. The path is a dotted
+key path, not JMESPath: no expression language evaluates untrusted input here.
+
+Not built: a limit shaped by anything other than a rolling minute, and the API-ping,
+machine-event, and connector sources.
 The table is narrower than the schema below: it holds no project, target kind,
 timezone, window, jitter, `max_runs`, `missed_run`, `overlap`, priority, budget, or
 latency class. Those columns arrive with the features that read them.

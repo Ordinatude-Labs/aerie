@@ -39,6 +39,27 @@ curl -sS -X POST "https://hub.example.com/hooks/deploy" \
 The body is a signal. It is never passed to the command, never reaches a shell, and
 never becomes an argument — the command is the one stored on the trigger.
 
+## What the body must be
+
+A body is untrusted input, and it never reaches the command. Two checks decide
+whether the trigger acts on it:
+
+```
+aerie-hub trigger add deploy --require-key ref --filter ref=main \
+  --cwd /srv/app -- /usr/local/bin/deploy
+```
+
+- `--require-key <key>` (repeatable) refuses a body that is not a JSON object, or one
+  that does not hold the key. The answer is `422`.
+- `--filter path=value` acts only when the body matches. The path is a dotted key path
+  with no expression language (`ref`, `pull_request.draft`), and a JSON string is
+  compared without its quotes, so `ref=main` matches `{"ref":"main"}`.
+
+An event the filter does not match is **not an error**: the answer is `202` with
+`{"status":"filtered"}`, and an audit row `trigger.filtered` records it. That
+distinguishes "your event was understood and not for me" from "you are not allowed",
+which is what a caller needs to tell a retry from a bug.
+
 ## What a trigger cannot do
 
 A trigger starts work and nothing else. The request goes through the same admin
@@ -63,6 +84,7 @@ before anything is read from the database except the trigger itself.
 | `409` | The hub's gate refused the work. The audit row says why. |
 | `429` | The trigger is over its rate limit. |
 | `413` | The body is larger than 64 KiB. |
+| `422` | The body does not hold the keys the trigger requires. |
 | `503` | The hub is not serving, so nothing can be queued. Retry. |
 
 ## Managing them
@@ -104,7 +126,6 @@ real caller out.
 
 ## What is not built
 
-- A payload schema, and a filter on the body.
 - A rate limit that is not a rolling minute: there is no per-hour or burst-shaped
   limit, and no separate budget for refused requests.
 - API-ping, machine-event, and connector triggers.

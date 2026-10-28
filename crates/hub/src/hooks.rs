@@ -34,6 +34,8 @@ pub const MAX_BODY_BYTES: usize = 64 * 1024;
 pub enum Outcome {
     /// The work was queued.
     Accepted,
+    /// The body was processed and the trigger's filter did not match it.
+    Filtered,
     /// The request was refused, and why.
     Refused(Refusal),
 }
@@ -53,6 +55,8 @@ pub enum Refusal {
     Replay,
     /// The trigger allows fewer events a minute than this caller is sending.
     RateLimited,
+    /// The body does not hold the keys the trigger requires.
+    Schema,
     /// The trigger was accepted and the gate refused the work.
     Gate,
     /// The hub could not be reached.
@@ -67,6 +71,7 @@ impl Refusal {
             Self::Unknown => 404,
             Self::Stale | Self::Signature | Self::Replay => 401,
             Self::RateLimited => 429,
+            Self::Schema => 422,
             Self::TooLarge => 413,
             Self::Gate => 409,
             Self::Unavailable => 503,
@@ -133,6 +138,37 @@ pub async fn handle(
         return refuse(pool, &trigger, Refusal::Signature).await;
     }
 
+    // A body is untrusted input. The keys are checked before the throttle, because a
+    // malformed body is a caller's mistake and not something to spend budget on, and
+    // the filter decides whether the work happens at all.
+    let parsed: Option<serde_json::Value> = serde_json::from_slice(body).ok();
+    if !trigger.require_keys.is_empty() {
+        let Some(object) = parsed.as_ref().and_then(serde_json::Value::as_object) else {
+            return refuse(pool, &trigger, Refusal::Schema).await;
+        };
+        for key in &trigger.require_keys {
+            if !object.contains_key(key) {
+                return refuse(pool, &trigger, Refusal::Schema).await;
+            }
+        }
+    }
+    if let Some(filter) = trigger.filter.as_deref()
+        && !matches_filter(parsed.as_ref(), filter)
+    {
+        aerie_store::append_audit(
+            pool,
+            None,
+            None,
+            "trigger.filtered",
+            &serde_json::json!({
+                "trigger": trigger.name,
+                "trigger_id": trigger.id,
+                "filter": filter,
+            }),
+        )
+        .await?;
+        return Ok(Outcome::Filtered);
+    }
     // The throttle sits after the signature: a stranger who cannot sign must not be
     // able to spend the trigger's budget.
     if trigger.per_minute > 0 {
@@ -227,6 +263,31 @@ async fn first_active(pool: &sqlx::SqlitePool) -> Result<Option<String>> {
         .map(|row| row.id))
 }
 
+/// Returns true when the body matches `path=value`.
+///
+/// The path is a dotted key path with no expression language: `ref`, or
+/// `pull_request.draft`. The value is compared as text, and a JSON string is
+/// compared without its quotes, so `ref=main` matches `{"ref":"main"}`. A path the
+/// body does not hold does not match, which is what a filter is for.
+#[must_use]
+fn matches_filter(body: Option<&serde_json::Value>, filter: &str) -> bool {
+    let Some((path, wanted)) = filter.split_once('=') else {
+        return false;
+    };
+    let mut cursor = body;
+    for part in path.split('.') {
+        cursor = cursor.and_then(|value| value.get(part));
+    }
+    let Some(found) = cursor else {
+        return false;
+    };
+    let found = match found {
+        serde_json::Value::String(text) => text.clone(),
+        other => other.to_string(),
+    };
+    found == wanted.trim()
+}
+
 /// Records a refusal and answers it.
 async fn refuse(
     pool: &sqlx::SqlitePool,
@@ -279,6 +340,8 @@ mod tests {
                 argv: &argv,
                 cwd: "/tmp",
                 container: None,
+                require_keys: &[],
+                filter: None,
             },
         )
         .await
@@ -613,6 +676,113 @@ mod tests {
             Outcome::Refused(Refusal::Signature),
             "the signature is checked first"
         );
+        fixture.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_body_without_a_required_key_is_refused() {
+        let fixture = fixture().await;
+        let keys = vec!["ref".to_owned()];
+        let argv = vec!["date".to_owned()];
+        aerie_store::triggers::create(
+            &fixture.pool,
+            &NewTrigger {
+                name: "needs-ref",
+                machine_id: None,
+                argv: &argv,
+                cwd: "/tmp",
+                container: None,
+                require_keys: &keys,
+                filter: None,
+            },
+        )
+        .await
+        .unwrap();
+        let now = now_unix();
+        let trigger = get_by_name(&fixture.pool, "needs-ref").await.unwrap();
+        let body = b"{\"other\":1}";
+        let headers = vec![
+            ("x-aerie-timestamp".to_owned(), now.to_string()),
+            (
+                "x-aerie-signature".to_owned(),
+                format!(
+                    "sha256={}",
+                    aerie_policy::grant::sign(
+                        aerie_store::triggers::secret(
+                            &fixture.master,
+                            &trigger.id,
+                            trigger.secret_version
+                        )
+                        .as_bytes(),
+                        &[&now.to_string(), &String::from_utf8_lossy(body)]
+                    )
+                ),
+            ),
+        ];
+        let outcome = handle(
+            fixture.dir.path(),
+            &fixture.pool,
+            &fixture.master,
+            "needs-ref",
+            &headers,
+            body,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, Outcome::Refused(Refusal::Schema));
+        fixture.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_filter_that_does_not_match_starts_no_work() {
+        let fixture = fixture().await;
+        let argv = vec!["date".to_owned()];
+        aerie_store::triggers::create(
+            &fixture.pool,
+            &NewTrigger {
+                name: "only-main",
+                machine_id: None,
+                argv: &argv,
+                cwd: "/tmp",
+                container: None,
+                require_keys: &[],
+                filter: Some("ref=main"),
+            },
+        )
+        .await
+        .unwrap();
+        let now = now_unix();
+        let trigger = get_by_name(&fixture.pool, "only-main").await.unwrap();
+        let body = b"{\"ref\":\"other\"}";
+        let headers = vec![
+            ("x-aerie-timestamp".to_owned(), now.to_string()),
+            (
+                "x-aerie-signature".to_owned(),
+                format!(
+                    "sha256={}",
+                    aerie_policy::grant::sign(
+                        aerie_store::triggers::secret(
+                            &fixture.master,
+                            &trigger.id,
+                            trigger.secret_version
+                        )
+                        .as_bytes(),
+                        &[&now.to_string(), &String::from_utf8_lossy(body)]
+                    )
+                ),
+            ),
+        ];
+        let outcome = handle(
+            fixture.dir.path(),
+            &fixture.pool,
+            &fixture.master,
+            "only-main",
+            &headers,
+            body,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, Outcome::Filtered);
         fixture.store.close().await;
     }
 
