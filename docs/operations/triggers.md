@@ -39,6 +39,23 @@ curl -sS -X POST "https://hub.example.com/hooks/deploy" \
 The body is a signal. It is never passed to the command, never reaches a shell, and
 never becomes an argument — the command is the one stored on the trigger.
 
+## API ping
+
+A caller that already holds an API key and cannot compute an HMAC can start the same
+trigger at `/ping/<name>`:
+
+```
+curl -sS -X POST "https://hub.example.com/ping/deploy" \
+  -H "Authorization: Bearer $AERIE_KEY" -d '{"ref":"main"}'
+```
+
+The key is the credential: there is no timestamp and no signature, so a ping is
+weaker than a webhook and the webhook is the one to prefer. Everything else is the
+same — the same throttle, the same `--require-key` and `--filter` checks, the same
+gate, the same audit rows, and the same body that never reaches the command. It
+writes `trigger.pinged` with the key identifier, so a key that pings is visible in the
+audit chain. The key's own rate limit applies as well.
+
 ## What the body must be
 
 A body is untrusted input, and it never reaches the command. Two checks decide
@@ -83,6 +100,7 @@ before anything is read from the database except the trigger itself.
 | `404` | No such trigger, or it is switched off. |
 | `409` | The hub's gate refused the work. The audit row says why. |
 | `429` | The trigger is over its rate limit. |
+| `401` | A ping with no valid API key. |
 | `413` | The body is larger than 64 KiB. |
 | `422` | The body does not hold the keys the trigger requires. |
 | `503` | The hub is not serving, so nothing can be queued. Retry. |

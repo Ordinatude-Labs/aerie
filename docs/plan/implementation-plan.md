@@ -2721,8 +2721,14 @@ object or lacks a key (`422`), and `--filter path=value` acts only on a match, a
 `202` with `{"status":"filtered"}` and writing `trigger.filtered`. The path is a dotted
 key path, not JMESPath: no expression language evaluates untrusted input here.
 
-Not built: a limit shaped by anything other than a rolling minute, and the API-ping,
-machine-event, and connector sources.
+**An API ping is built**: `POST /ping/<name>` with an `Authorization: Bearer` key
+starts the same trigger. The key is the credential, so a ping carries no timestamp and
+no signature — it is weaker than a webhook and documented as such. It shares the
+throttle, the body checks, the gate, and the audit rows, writes `trigger.pinged` with
+the key identifier, and obeys the key's own rate limit.
+
+Not built: a limit shaped by anything other than a rolling minute, the machine-event
+and connector sources, and a body schema beyond required keys and one filter.
 The table is narrower than the schema below: it holds no project, target kind,
 timezone, window, jitter, `max_runs`, `missed_run`, `overlap`, priority, budget, or
 latency class. Those columns arrive with the features that read them.

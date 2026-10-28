@@ -509,6 +509,12 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAd
     let headers: Vec<&str> = lines.collect();
     let origin = allowed_origin(header_value(&headers, "origin"), &options.allow_origins);
 
+    if let Some(name) = path.strip_prefix(crate::hooks::PING_PREFIX) {
+        if method != "POST" {
+            return method_not_allowed("use POST for a ping");
+        }
+        return ping(state, name, &headers, raw, end, options, peer).await;
+    }
     if let Some(name) = path.strip_prefix(crate::hooks::PATH_PREFIX) {
         if method != "POST" {
             return method_not_allowed("use POST for a hook");
@@ -571,6 +577,64 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAd
 /// The row for a valid key is written after the work, because it holds the
 /// status that the listener returns. The row never holds the token, the body,
 /// or the prompt.
+/// Answers one API ping: a trigger started with an API key instead of a signature.
+async fn ping<A: Api>(
+    state: &A,
+    name: &str,
+    headers: &[&str],
+    raw: &[u8],
+    end: usize,
+    options: &Options,
+    peer: SocketAddr,
+) -> Response {
+    let Some(pool) = state.pool() else {
+        return error_response(ApiErrorCode::NotFound, "this hub serves no pings");
+    };
+    let Some(data_dir) = options.data_dir.as_deref() else {
+        return error_response(ApiErrorCode::NotFound, "this hub serves no pings");
+    };
+    // The key is the credential. It carries the same rate limit as a chat request,
+    // so a ping cannot be used to escape it.
+    let (token, caller) = match authenticate(state, headers, peer, "/ping").await {
+        Ok(pair) => pair,
+        Err(response) => return response,
+    };
+    if !state.allow_request(&caller.key_id) {
+        return error_response(ApiErrorCode::RateLimitExceeded, "the key is over its limit");
+    }
+    let _ = token;
+    let body = &raw[end..];
+    match crate::hooks::ping(data_dir, pool, name, &caller.key_id, body).await {
+        Ok(crate::hooks::Outcome::Accepted) => json_response(202, &json!({"status": "accepted"})),
+        Ok(crate::hooks::Outcome::Filtered) => json_response(202, &json!({"status": "filtered"})),
+        Ok(crate::hooks::Outcome::Refused(refusal)) => {
+            let message = match refusal {
+                crate::hooks::Refusal::Unknown => "no such trigger",
+                crate::hooks::Refusal::Stale => "the timestamp is missing or outside the window",
+                crate::hooks::Refusal::Signature => "a ping needs no signature",
+                crate::hooks::Refusal::TooLarge => "the body is too large",
+                crate::hooks::Refusal::Replay => "this event was already accepted",
+                crate::hooks::Refusal::RateLimited => "this trigger is over its rate limit",
+                crate::hooks::Refusal::Schema => {
+                    "the body does not hold the keys this trigger requires"
+                }
+                crate::hooks::Refusal::Gate => "the hub refused the work",
+                crate::hooks::Refusal::Unavailable => "the hub is not serving",
+            };
+            let code = if refusal.status() >= 500 {
+                ApiErrorCode::Internal
+            } else {
+                ApiErrorCode::InvalidRequest
+            };
+            error_response(code, message)
+        }
+        Err(error) => {
+            tracing::error!(%error, "a ping failed");
+            error_response(ApiErrorCode::Internal, "the ping failed")
+        }
+    }
+}
+
 /// Answers one webhook request.
 ///
 /// A hook takes no API key: its signature is the credential, and the secret that

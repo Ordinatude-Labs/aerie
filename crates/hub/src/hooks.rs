@@ -141,33 +141,10 @@ pub async fn handle(
     // A body is untrusted input. The keys are checked before the throttle, because a
     // malformed body is a caller's mistake and not something to spend budget on, and
     // the filter decides whether the work happens at all.
-    let parsed: Option<serde_json::Value> = serde_json::from_slice(body).ok();
-    if !trigger.require_keys.is_empty() {
-        let Some(object) = parsed.as_ref().and_then(serde_json::Value::as_object) else {
-            return refuse(pool, &trigger, Refusal::Schema).await;
-        };
-        for key in &trigger.require_keys {
-            if !object.contains_key(key) {
-                return refuse(pool, &trigger, Refusal::Schema).await;
-            }
-        }
-    }
-    if let Some(filter) = trigger.filter.as_deref()
-        && !matches_filter(parsed.as_ref(), filter)
-    {
-        aerie_store::append_audit(
-            pool,
-            None,
-            None,
-            "trigger.filtered",
-            &serde_json::json!({
-                "trigger": trigger.name,
-                "trigger_id": trigger.id,
-                "filter": filter,
-            }),
-        )
-        .await?;
-        return Ok(Outcome::Filtered);
+    match check_body(pool, &trigger, body).await? {
+        Body::Ok => {}
+        Body::Filtered => return Ok(Outcome::Filtered),
+        Body::Refused(refusal) => return refuse(pool, &trigger, refusal).await,
     }
     // The throttle sits after the signature: a stranger who cannot sign must not be
     // able to spend the trigger's budget.
@@ -188,6 +165,23 @@ pub async fn handle(
         return refuse(pool, &trigger, Refusal::Replay).await;
     }
 
+    act(data_dir, pool, &trigger, &event_id, now, Refusal::Gate).await
+}
+
+/// Queues the trigger's command and records what happened.
+///
+/// Both a signed webhook and an API ping end here, so the gate, the audit rows, and
+/// the answers are one implementation. `when_no_machine` is the refusal a caller
+/// gets when there is no machine to run on: the two entry points name it
+/// differently, because a webhook is signed and a ping is authenticated.
+async fn act(
+    data_dir: &Path,
+    pool: &sqlx::SqlitePool,
+    trigger: &aerie_store::triggers::Trigger,
+    event_id: &str,
+    now: i64,
+    when_no_machine: Refusal,
+) -> Result<Outcome> {
     // The trigger may name no machine, and `queue` needs one. The first active
     // machine stands in, which is the rule `task dispatch` uses.
     let machine = match trigger.machine_id.clone() {
@@ -195,7 +189,7 @@ pub async fn handle(
         None => first_active(pool).await?,
     };
     let Some(machine) = machine else {
-        return refuse(pool, &trigger, Refusal::Gate).await;
+        return Ok(Outcome::Refused(when_no_machine));
     };
     let request = crate::admin::Request::Run {
         machine,
@@ -261,6 +255,123 @@ async fn first_active(pool: &sqlx::SqlitePool) -> Result<Option<String>> {
         .into_iter()
         .find(|row| row.status == "active")
         .map(|row| row.id))
+}
+
+/// The path prefix of an API ping.
+pub const PING_PREFIX: &str = "/ping/";
+
+/// Handles one API ping: a trigger started with an API key instead of a signature.
+///
+/// The caller has already authenticated the key and knows the trigger's name. A ping
+/// carries no timestamp and no signature — the key is the credential — so it is
+/// subject to the same throttle, the same body checks, and the same gate, and it
+/// records the same rows. It is offered for a caller that already holds a key and
+/// cannot compute an HMAC; a webhook is the stronger option and the one to prefer.
+///
+/// # Errors
+///
+/// Returns a storage error when the trigger or the audit row cannot be written.
+pub async fn ping(
+    data_dir: &Path,
+    pool: &sqlx::SqlitePool,
+    name: &str,
+    key_id: &str,
+    body: &[u8],
+) -> Result<Outcome> {
+    if body.len() > MAX_BODY_BYTES {
+        return Ok(Outcome::Refused(Refusal::TooLarge));
+    }
+    let trigger = match aerie_store::triggers::get_by_name(pool, name).await {
+        Ok(trigger) if trigger.enabled => trigger,
+        Ok(_) => return Ok(Outcome::Refused(Refusal::Unknown)),
+        Err(AerieError::NotFound(_)) => return Ok(Outcome::Refused(Refusal::Unknown)),
+        Err(error) => return Err(error),
+    };
+    let now = now_unix();
+    match check_body(pool, &trigger, body).await? {
+        Body::Ok => {}
+        Body::Filtered => return Ok(Outcome::Filtered),
+        Body::Refused(refusal) => return Ok(Outcome::Refused(refusal)),
+    }
+    if trigger.per_minute > 0
+        && aerie_store::triggers::recent_events(pool, &trigger.id, now, 60).await?
+            >= trigger.per_minute
+    {
+        return refuse(pool, &trigger, Refusal::RateLimited).await;
+    }
+    // The body is the identity here, so the throttle counts this request and a
+    // resend of the same body inside the window is refused as a replay.
+    let event_id = aerie_core::hash::sha256_hex(body);
+    if !aerie_store::triggers::accept_event(pool, &trigger.id, &event_id, now, WINDOW_SECS * 2)
+        .await?
+    {
+        return refuse(pool, &trigger, Refusal::Replay).await;
+    }
+    aerie_store::append_audit(
+        pool,
+        None,
+        None,
+        "trigger.pinged",
+        &serde_json::json!({
+            "trigger": trigger.name,
+            "trigger_id": trigger.id,
+            "key_id": key_id,
+            "event_id": event_id,
+        }),
+    )
+    .await?;
+    act(data_dir, pool, &trigger, &event_id, now, Refusal::Gate).await
+}
+
+/// What the shared body checks decided.
+enum Body {
+    /// The body may start work.
+    Ok,
+    /// The body must not start work, and no answer is an error.
+    Filtered,
+    /// The body is not acceptable, and the caller is told why.
+    Refused(Refusal),
+}
+
+/// Applies the body checks that every entry point shares.
+///
+/// A filter that does not match is not a refusal: the caller sent a valid request
+/// for something this trigger was not asked to act on. It is told apart from a
+/// refusal so both entry points can answer `202` with `filtered` instead of a 4xx.
+async fn check_body(
+    pool: &sqlx::SqlitePool,
+    trigger: &aerie_store::triggers::Trigger,
+    body: &[u8],
+) -> Result<Body> {
+    let parsed: Option<serde_json::Value> = serde_json::from_slice(body).ok();
+    if !trigger.require_keys.is_empty() {
+        let Some(object) = parsed.as_ref().and_then(serde_json::Value::as_object) else {
+            return Ok(Body::Refused(Refusal::Schema));
+        };
+        for key in &trigger.require_keys {
+            if !object.contains_key(key) {
+                return Ok(Body::Refused(Refusal::Schema));
+            }
+        }
+    }
+    if let Some(filter) = trigger.filter.as_deref()
+        && !matches_filter(parsed.as_ref(), filter)
+    {
+        aerie_store::append_audit(
+            pool,
+            None,
+            None,
+            "trigger.filtered",
+            &serde_json::json!({
+                "trigger": trigger.name,
+                "trigger_id": trigger.id,
+                "filter": filter,
+            }),
+        )
+        .await?;
+        return Ok(Body::Filtered);
+    }
+    Ok(Body::Ok)
 }
 
 /// Returns true when the body matches `path=value`.
