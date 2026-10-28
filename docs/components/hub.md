@@ -32,7 +32,7 @@ The data directory defaults to `./data` and can be set with `--data-dir` or
 | `machine prune --older-than <secs>` | Revokes machines that enrolled and never connected. |
 | `serve --bind <addr> [--allow-remote]` | Serves agent connections. The default is loopback. |
 | `run --machine <id> -- <argv>` | Queues a job, waits, prints the output, and exits with the status. |
-| `cancel <job>` | Asks a running or queued job to stop. |
+| `cancel <job>` | Ends a queued job, or asks a running one to stop. |
 
 Standard output holds data only: a token, a secret, or a challenge. The log
 goes to standard error, so a caller can pipe the data into another command.
@@ -140,7 +140,9 @@ fleet hold apply unchanged and a worker gains nothing it did not have.
 `task dispatch <id>` claims the task for a machine and queues the job; it prints
 the job id and the new state, and a task that is not pending prints its state and
 exits 1 rather than doing nothing. `task collect <id>` reports the state, the exit
-code, and the tail of the output. Both go through the admin socket, and a refusal
+code, and the tail of the output; while the task is unfinished the state is the
+job's, so `queued` (no machine has it yet) and `running` are different answers.
+Both go through the admin socket, and a refusal
 names the task and the reason.
 
 Work flows forward only when the step before it succeeded. `task release
@@ -277,13 +279,23 @@ as a second check.
 
 ## Cancellation
 
-`cancel` sets `jobs.cancel_requested`. The listener sends one `job.cancel` per
-request and clears the flag. The agent kills the process group and reports the
-exit, so the job ends as `cancelled` and a waiting `run` exits with the
-`cancelled` code.
+A job that has not started ends inside `cancel`: the hub has the row, there is no
+process to stop, and a request flag alone would leave it in the queue for the
+dispatcher to hand over when the machine came back. It becomes `cancelled` with a
+reason and never reaches a machine.
 
-A timeout is not a cancel: the agent records `failed`, because a hung job and a
-deliberate stop are different facts.
+A running job is a request. `cancel` sets `jobs.cancel_requested`, the listener
+sends one `job.cancel` and clears the flag, and the agent kills the process group
+and reports the exit. The job ends as `cancelled` and a waiting `run` exits with
+the `cancelled` code.
+
+`aerie-hub run` waits for the job's own timeout plus thirty seconds. When that
+deadline passes, it cancels the job before it returns, and the message says
+whether the cancel succeeded — a caller told "timed out" must not leave work that
+will still run.
+
+A job timeout is not a cancel: when the agent's own deadline stops the process it
+records `failed`, because a hung job and a deliberate stop are different facts.
 
 ## Provider request broker
 

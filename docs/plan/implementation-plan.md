@@ -4117,6 +4117,9 @@ that only lives in a commit message is lost on the next clone.
 | 82 | The file tool could not carry the file size that its own code documents. | `aerie-hub file put` sends the bytes as hex, so a request is twice the file; the admin channel's limit was 64 KiB, which refused anything above about 32 KiB with "the request is too large", while the agent's read cap was 1 MiB and the protocol's was 16 MiB. The phase table claims a 1 MiB cap. The admin limit is 4 MiB now, sized from the largest thing the channel carries, and the command refuses a file above 1 MiB with the number instead of a round trip that answers in three words. Found by a smoke step that moved 600 KiB. | 7.49.57 |
 | 83 | A revoked or quarantined machine still served file requests and terminals. | The file and terminal paths resolved the machine with a lookup that read the status and ignored it, so only a *job* was refused for a machine that was not active. `machine revoke` removes the credential and leaves the open session alone, so a revoked machine went on handing over files and opening terminals until it disconnected. The paths that serve a request now require an active machine and refuse with its state; fleet operations keep the looser lookup, because an operator must be able to see and release a machine in any state. A revocation also cancels the job that machine is running — and settles the row, because a machine that has gone cannot report an exit — and asks the serving process to close the session, so the socket does not outlive the credential. The smoke step fails without the fix. | 7.49.58 |
 | 84 | The gate failed once in the agent suite and the output was cut, so the failing test was never named. | The run that failed printed only its last three lines, which held the totals and not the name, and three later runs of the same suite and three runs of the whole gate passed. A failure nobody can name is a failure that gets rerun. `scripts/check.sh` now tees the test step to a file and prints the path when it fails, so the next occurrence carries its own message. The failure itself is unreproduced and is not claimed to be fixed. | 7.49.59 |
+| 85 | `aerie-hub run` said a job had timed out and left it in the queue. | The wait gave up after the timeout plus thirty seconds and returned an error that read as a fact about the job. The job was still `queued`, so when the machine came back the dispatcher picked it up and the work ran with nobody waiting, no output collected, and no way for the caller to know. The deadline path now cancels the job over the admin channel and the message says whether the cancel succeeded, so a caller is never told "timed out" about work that will still run. Verified by hand against the real binaries: the run ends after 31 s, the message names the cancel, and the row is `cancelled` with a reason. | 7.49.60 |
+| 86 | A cancel on a job that had not started only set a request flag. | `request_cancel_with_reason` accepted `queued` and `running` alike and set `cancel_requested`, but only a running job has a process to ask a machine to stop. A queued job kept its status, `next_queued` did not look at the flag, and the job was dispatched when the machine returned — so a cancel that answered "accepted" produced a run later. A queued job is now settled `cancelled` in the same call, with a reason, and never reaches a machine. Found by a smoke step that cancels a job while the agent is stopped and then proves the command never ran. | 7.49.61 |
+| 87 | `task collect` reported a job that was waiting in the queue as `running`. | The command answered with the task state, and a task is `running` from the dispatch onwards, so a job held in the queue for an offline machine was indistinguishable from one that was executing. That is the same confusion that let row 86 hide: an operator who reads `running` does not look for a queue. An unfinished task now reports the status of its job, so `queued` and `running` are different answers; the task state still governs when the task ends. The smoke step asserts the queued answer before it cancels. | 7.49.62 |
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -7866,3 +7869,69 @@ the terminal.
 The failure is unreproduced. It is not claimed to be fixed, and the row says so,
 because the alternative is a note that reads like a fix and leaves the next person
 with the same rerun.
+
+#### 7.49.60 The timeout that cancelled nothing
+
+`aerie-hub run` queues a job and waits for it, with a deadline of the job's own
+timeout plus thirty seconds. When the deadline passed, the command printed an error
+and returned — and nothing else happened. The job was still in the queue. A machine
+that was offline stayed offline for a minute and came back, and the dispatcher gave
+it the job, because from the hub's side nothing had changed.
+
+The operator saw a failure. The work ran anyway, later, with no output read and
+nobody watching. That is worse than a timeout, because a timeout is at least honest
+about what happened.
+
+The deadline now sends `Request::Cancel` before it returns, and the error says which
+of the two happened: `it was cancelled`, or `it could not be cancelled, so it may
+still run`. The second wording is deliberate. A cancel can be refused — a job that
+ended between the last poll and the request — and a message that always claims success
+would be the same fault in a smaller place.
+
+The path takes thirty-one seconds to reach, which is too long for a smoke step, so it
+was verified by hand against the real binaries with an agent that had been stopped:
+the command ended after thirty-one seconds, the message named the cancel, and the
+stored row was `cancelled` with a reason. The smoke covers the half that keeps it
+true — see the next story.
+
+#### 7.49.61 The cancel that only asked
+
+Writing the row above exposed a second fault, and it was the one that made the first
+one cost anything. `request_cancel_with_reason` ran one `UPDATE` over
+`status IN ('queued', 'running')` and set `cancel_requested`. For a running job that
+is right: the hub cannot stop a process, so it asks the machine that holds it. For a
+queued job there is no process and no machine holding anything, and the flag was
+read by nobody: `next_queued` selected on status alone. The row stayed `queued`, so
+the job went out on the machine's next connection and ran.
+
+A cancel is now two cases that do different things. A queued job ends inside the
+call — a reason, then `finish_job` with `Cancelled` — and never becomes dispatchable.
+A running job keeps the flag and the machine stops it. `pending_cancels` still returns
+only real work to stop, which the store test now asserts, because a cancel sent for a
+queued job would name a job the machine has never seen.
+
+The smoke proves it end to end: it stops the agent, queues a task whose command would
+leave a marker file, cancels it, collects `cancelled`, starts the agent again, waits
+for it to take a real command, and then checks that the marker does not exist. Run
+against the previous code the step fails twice over — the collect reports `running`,
+and the cancelled job runs.
+
+That second observation is the next story.
+
+#### 7.49.62 Queued and running are two different answers
+
+`task collect` printed the task state. A task becomes `running` when it is dispatched,
+which happens when the job is queued, so every job in the queue was reported as
+`running` — including one on a machine that had been off for an hour. The state that
+matters to an operator is the job's, and the store has it: `queued` until a machine
+takes it, `running` while it does.
+
+An unfinished task now reports the status of its job. The task state still decides
+when a task has ended and `done`/`failed`/`cancelled` still come from the job status
+at that point; only the waiting case changed. The queued answer is not cosmetic. It
+tells the operator that no machine has the work, which is the moment to look at the
+fleet rather than wait.
+
+The smoke asserts `queued` before it cancels, so a future change that collapses the
+two answers again fails on the way to the cancel rather than after it.
+

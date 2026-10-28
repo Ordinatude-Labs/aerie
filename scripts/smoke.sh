@@ -298,6 +298,81 @@ case "$collected" in
     ;;
 esac
 
+# A job cancelled before it starts must not run when the machine comes back. The
+# queue is where "cancelled" used to turn into "ran anyway, later".
+step "cancel a job before it starts, and prove the machine never runs it"
+kill "$agent_pid" 2>/dev/null || true
+wait "$agent_pid" 2>/dev/null || true
+marker="$dir/never-ran.marker"
+rm -f "$marker"
+touch_bin=$(command -v touch)
+"$hub" --data-dir "$dir" approve --machine "$machine" -- "$touch_bin" "$marker" \
+  >"$dir/queued-approval.out" 2>"$dir/queued-approval.err" || {
+    echo "$prog: the approval for the queued job was not issued" >&2
+    sed -n '1,20p' "$dir/queued-approval.err" >&2
+    exit 1
+  }
+queued_task=$("$hub" --data-dir "$dir" task add "a job to cancel in the queue" \
+  --machine "$machine" --cwd "$dir" -- "$touch_bin" "$marker" 2>"$dir/queued-task.err" \
+  | tr -d '\r')
+queued_job=$("$hub" --data-dir "$dir" task dispatch "$queued_task" \
+  2>"$dir/queued-dispatch.err" | head -1 | tr -d '\r')
+if [ -z "$queued_job" ]; then
+  echo "$prog: the queued task was not dispatched" >&2
+  sed -n '1,20p' "$dir/queued-dispatch.err" >&2
+  exit 1
+fi
+# The job has not started, so it is in the queue. Calling it "running" hides the
+# difference between work that is happening and work that is waiting.
+waiting=$("$hub" --data-dir "$dir" task collect "$queued_task" \
+  2>"$dir/queued-waiting.err" || true)
+case "$waiting" in
+  queued*) ;;
+  *)
+    echo "$prog: a job waiting in the queue is reported as: $waiting" >&2
+    exit 1
+    ;;
+esac
+"$hub" --data-dir "$dir" cancel "$queued_job" >"$dir/queued-cancel.out" \
+  2>"$dir/queued-cancel.err" || {
+    echo "$prog: cancelling a queued job was refused" >&2
+    sed -n '1,20p' "$dir/queued-cancel.err" >&2
+    exit 1
+  }
+queued_state=$("$hub" --data-dir "$dir" task collect "$queued_task" \
+  2>"$dir/queued-collect.err" || true)
+case "$queued_state" in
+  *cancelled*) step "the queued job ended cancelled" ;;
+  *)
+    echo "$prog: the queued job did not end cancelled: $queued_state" >&2
+    sed -n '1,20p' "$dir/queued-collect.err" >&2
+    exit 1
+    ;;
+esac
+"$agent" --config "$config" connect >>"$dir/agent.log" 2>&1 &
+agent_pid=$!
+# `status: active` stays set while the agent is away, so the machine is asked for
+# a real command rather than for its row.
+connected=no
+for _ in $(seq 1 100); do
+  if "$hub" --data-dir "$dir" run --machine "$machine" --cwd "$dir" -- date \
+    >/dev/null 2>&1; then
+    connected=yes
+    break
+  fi
+  sleep 0.1
+done
+if [ "$connected" != yes ]; then
+  echo "$prog: the agent did not take work again after its restart" >&2
+  exit 1
+fi
+sleep 1
+if [ -e "$marker" ]; then
+  echo "$prog: a cancelled job ran when the machine came back" >&2
+  exit 1
+fi
+step "the cancelled job never reached the machine"
+
 # Two controls that stop work, and the way back from each. A stop with no way back
 # is worse than no stop, so both are driven to completion here.
 step "quarantine the machine, prove a job is refused, and release it"

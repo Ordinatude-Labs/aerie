@@ -121,21 +121,7 @@ pub async fn collect(context: &Arc<HubContext>, task_id: &str) -> Result<Option<
     if matches!(task.state.as_str(), "done" | "failed" | "cancelled") {
         return Ok(task.result);
     }
-    let Some(job_id) = task
-        .result
-        .as_deref()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
-        .and_then(|value| {
-            value
-                .get("job_id")
-                .and_then(|id| id.as_str())
-                .map(str::to_owned)
-        })
-    else {
-        return Err(AerieError::Invalid(format!(
-            "task {task_id} has no job to collect"
-        )));
-    };
+    let job_id = job_id_of(task_id, task.result.as_deref())?;
     let (status, exit_code) = jobs::job_status(pool, &job_id).await?;
     if !jobs::is_terminal(&status) {
         return Ok(None);
@@ -157,6 +143,40 @@ pub async fn collect(context: &Arc<HubContext>, task_id: &str) -> Result<Option<
     };
     aerie_store::tasks::finish(pool, task_id, state, Some(&result)).await?;
     Ok(Some(result))
+}
+
+/// Reads the job identifier a dispatched task records in its result.
+fn job_id_of(task_id: &str, result: Option<&str>) -> Result<String> {
+    result
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+        .and_then(|value| {
+            value
+                .get("job_id")
+                .and_then(|id| id.as_str())
+                .map(str::to_owned)
+        })
+        .ok_or_else(|| AerieError::Invalid(format!("task {task_id} has no job to collect")))
+}
+
+/// Returns the status of the job a task is waiting on.
+///
+/// Returns `None` when the task has ended. A caller that shows the task state
+/// alone cannot tell a job that is waiting in the queue for a machine from one
+/// that is running, and those two need different answers from the operator.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the task holds no job, and the store
+/// error when the read fails.
+pub async fn live_status(context: &Arc<HubContext>, task_id: &str) -> Result<Option<String>> {
+    let pool = context.store.pool();
+    let task = aerie_store::tasks::get(pool, task_id).await?;
+    if matches!(task.state.as_str(), "done" | "failed" | "cancelled") {
+        return Ok(None);
+    }
+    let job_id = job_id_of(task_id, task.result.as_deref())?;
+    let (status, _) = jobs::job_status(pool, &job_id).await?;
+    Ok(Some(status))
 }
 
 /// Dispatches every pending child of one task that is done.

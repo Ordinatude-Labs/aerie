@@ -238,9 +238,27 @@ pub async fn request_cancel_with_reason(
     job_id: &str,
     reason: CancelReason,
 ) -> Result<()> {
+    // A job that has not started ends here. There is no process to stop, and a
+    // request flag alone would leave it in the queue for the dispatcher to pick up
+    // when the machine came back — so a caller that was told "cancelled" would see
+    // the work run later anyway.
+    let queued = sqlx::query(
+        "UPDATE jobs SET cancel_requested = 1, cancel_reason = ? \
+         WHERE id = ? AND status = 'queued'",
+    )
+    .bind(reason.as_str())
+    .bind(job_id)
+    .execute(pool)
+    .await?;
+    if queued.rows_affected() == 1 {
+        set_failure_reason(pool, job_id, "the job was cancelled before it started").await?;
+        finish_job(pool, job_id, JobStatus::Cancelled, None, None).await?;
+        return Ok(());
+    }
+
     let result = sqlx::query(
         "UPDATE jobs SET cancel_requested = 1, cancel_reason = ? \
-         WHERE id = ? AND status IN ('queued', 'running')",
+         WHERE id = ? AND status = 'running'",
     )
     .bind(reason.as_str())
     .bind(job_id)
@@ -1394,6 +1412,7 @@ mod tests {
     async fn a_cancel_records_the_reason_and_clears_it() {
         let (store, dir, machine) = store_with_machine().await;
         let job = new_job(store.pool(), &machine).await;
+        mark_running(store.pool(), &job).await.unwrap();
         request_cancel_with_reason(store.pool(), &job, CancelReason::Unclassified)
             .await
             .unwrap();
@@ -1438,6 +1457,7 @@ mod tests {
     async fn an_unknown_stored_reason_is_an_integrity_error() {
         let (store, dir, machine) = store_with_machine().await;
         let job = new_job(store.pool(), &machine).await;
+        mark_running(store.pool(), &job).await.unwrap();
         request_cancel(store.pool(), &job).await.unwrap();
         // The CHECK refuses an unknown code on the normal path.
         let refused = sqlx::query("UPDATE jobs SET cancel_reason = 'mystery' WHERE id = ?")
@@ -1474,6 +1494,7 @@ mod tests {
     async fn a_cancel_is_delivered_once_and_only_to_a_live_job() {
         let (store, dir, machine) = store_with_machine().await;
         let job = new_job(store.pool(), &machine).await;
+        mark_running(store.pool(), &job).await.unwrap();
         request_cancel(store.pool(), &job).await.unwrap();
         let pending = pending_cancels(store.pool(), &machine).await.unwrap();
         assert_eq!(pending, vec![job.clone()]);
@@ -1490,6 +1511,29 @@ mod tests {
             .unwrap();
         let error = request_cancel(store.pool(), &job).await;
         assert!(error.is_err(), "a finished job cannot be cancelled");
+        let _ = dir;
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_queued_job_that_is_cancelled_never_reaches_a_machine() {
+        let (store, dir, machine) = store_with_machine().await;
+        let job = new_job(store.pool(), &machine).await;
+        request_cancel(store.pool(), &job).await.unwrap();
+
+        let (status, _) = job_status(store.pool(), &job).await.unwrap();
+        assert_eq!(status, "cancelled");
+        assert!(
+            next_queued(store.pool(), &machine).await.unwrap().is_none(),
+            "a cancelled job must not stay in the queue"
+        );
+        assert!(
+            pending_cancels(store.pool(), &machine)
+                .await
+                .unwrap()
+                .is_empty(),
+            "there is no process, so nothing to ask a machine to stop"
+        );
         let _ = dir;
         store.close().await;
     }

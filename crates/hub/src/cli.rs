@@ -3632,8 +3632,21 @@ async fn run_job(
             };
         }
         if started.elapsed() > deadline {
+            // Leaving the job in the queue after telling the operator it did not
+            // finish would run the work anyway, later, with nobody waiting.
+            let cancelled = crate::admin::call(
+                data_dir,
+                &crate::admin::Request::Cancel {
+                    job: job_id.clone(),
+                },
+            )
+            .await;
+            let outcome = match cancelled {
+                Ok(_) => "it was cancelled",
+                Err(_) => "it could not be cancelled, so it may still run",
+            };
             return Err(AerieError::Internal(format!(
-                "the job did not finish within {timeout_secs}s"
+                "the job did not finish within {timeout_secs}s, and {outcome}: job {job_id}"
             )));
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;

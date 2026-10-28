@@ -1181,8 +1181,20 @@ async fn collect_task(context: &Arc<HubContext>, task: &str) -> Response {
                 .to_owned();
             (exit_code, stdout_tail)
         });
+    // A task that has not ended reports the status of its job. Its own state is
+    // "running" from the dispatch onwards, which would call a job waiting in the
+    // queue for an offline machine "running".
+    let state = if result.is_some() {
+        stored.state
+    } else {
+        match crate::tasks::live_status(context, task).await {
+            Ok(Some(status)) => status,
+            Ok(None) => stored.state,
+            Err(error) => return from_error(&error),
+        }
+    };
     Response::Task {
-        state: stored.state,
+        state,
         exit_code,
         stdout_tail,
     }
