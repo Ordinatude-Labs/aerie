@@ -214,7 +214,7 @@ fn require_stage(id: &str, current: Stage, expected: Stage) -> Result<()> {
 /// Reads the stage of one case inside a transaction.
 async fn stage_of(tx: &mut Transaction<'_, Sqlite>, id: &str) -> Result<Stage> {
     let stored: Option<String> =
-        sqlx::query_scalar("SELECT stage FROM unclassified_case WHERE id = ?")
+        sqlx::query_scalar("SELECT stage FROM unclassified_case WHERE id = $1")
             .bind(id)
             .fetch_optional(&mut **tx)
             .await?;
@@ -288,7 +288,7 @@ pub async fn enter(
     sqlx::query(
         "INSERT INTO unclassified_case \
              (id, project, subject, reason, detail, stage, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
     )
     .bind(&id)
     .bind(project)
@@ -370,8 +370,8 @@ pub async fn snapshot(pool: &SqlitePool, id: &str, bundle_hash: &str) -> Result<
         return Err(error);
     }
     let updated = sqlx::query(
-        "UPDATE unclassified_case SET stage = ?, bundle_hash = ?, updated_at = ? \
-         WHERE id = ? AND stage = ?",
+        "UPDATE unclassified_case SET stage = $1, bundle_hash = $2, updated_at = $3 \
+         WHERE id = $4 AND stage = $5",
     )
     .bind(Stage::Snapshotted.as_str())
     .bind(bundle_hash)
@@ -427,9 +427,9 @@ pub async fn triage(
         return Err(error);
     }
     let updated = sqlx::query(
-        "UPDATE unclassified_case SET stage = ?, triage_cause = ?, triage_remedy = ?, \
-             triage_family = ?, updated_at = ? \
-         WHERE id = ? AND stage = ?",
+        "UPDATE unclassified_case SET stage = $1, triage_cause = $2, triage_remedy = $3, \
+             triage_family = $4, updated_at = $5 \
+         WHERE id = $6 AND stage = $7",
     )
     .bind(Stage::Triaged.as_str())
     .bind(cause)
@@ -498,7 +498,7 @@ pub async fn promote(
         return Err(error);
     }
     let known: Option<String> =
-        sqlx::query_scalar("SELECT code FROM failure_catalog WHERE code = ?")
+        sqlx::query_scalar("SELECT code FROM failure_catalog WHERE code = $1")
             .bind(code)
             .fetch_optional(&mut *tx)
             .await?;
@@ -512,7 +512,7 @@ pub async fn promote(
     sqlx::query(
         "INSERT INTO failure_catalog \
              (code, postmortem, recovery, detector, promoted_at, case_id) \
-         VALUES (?, ?, ?, ?, ?, ?)",
+         VALUES ($1, $2, $3, $4, $5, $6)",
     )
     .bind(code)
     .bind(postmortem)
@@ -523,7 +523,7 @@ pub async fn promote(
     .execute(&mut *tx)
     .await?;
     let updated = sqlx::query(
-        "UPDATE unclassified_case SET stage = ?, updated_at = ? WHERE id = ? AND stage = ?",
+        "UPDATE unclassified_case SET stage = $1, updated_at = $2 WHERE id = $3 AND stage = $4",
     )
     .bind(Stage::Promoted.as_str())
     .bind(now)
@@ -557,7 +557,7 @@ pub async fn promote(
 /// that the schema allows, and [`AerieError::Storage`] when the query fails.
 pub async fn get(pool: &SqlitePool, id: &str) -> Result<Option<Case>> {
     let row = sqlx::query(&format!(
-        "SELECT {COLUMNS} FROM unclassified_case WHERE id = ?"
+        "SELECT {COLUMNS} FROM unclassified_case WHERE id = $1"
     ))
     .bind(id)
     .fetch_optional(pool)
@@ -741,7 +741,7 @@ mod tests {
         let _case = frozen_case(store.pool()).await;
 
         let reason: Option<String> =
-            sqlx::query_scalar("SELECT cancel_reason FROM jobs WHERE id = ?")
+            sqlx::query_scalar("SELECT cancel_reason FROM jobs WHERE id = $1")
                 .bind(&job)
                 .fetch_one(store.pool())
                 .await
@@ -795,7 +795,7 @@ mod tests {
         .unwrap();
 
         let flagged: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM jobs WHERE id = ? AND cancel_requested = 1")
+            sqlx::query_scalar("SELECT COUNT(*) FROM jobs WHERE id = $1 AND cancel_requested = 1")
                 .bind(&job)
                 .fetch_one(store.pool())
                 .await
@@ -914,7 +914,7 @@ mod tests {
     async fn a_case_row_cannot_be_deleted() {
         let store = store().await;
         let case = frozen_case(store.pool()).await;
-        let result = sqlx::query("DELETE FROM unclassified_case WHERE id = ?")
+        let result = sqlx::query("DELETE FROM unclassified_case WHERE id = $1")
             .bind(&case.id)
             .execute(store.pool())
             .await;

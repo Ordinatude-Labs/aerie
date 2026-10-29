@@ -25,7 +25,7 @@ pub async fn create(pool: &SqlitePool, owner_user_id: &str, title: &str) -> Resu
     }
     let id = ConversationId::new().to_string();
     sqlx::query(
-        "INSERT INTO conversations (id, owner_user_id, title, created_at) VALUES (?, ?, ?, ?)",
+        "INSERT INTO conversations (id, owner_user_id, title, created_at) VALUES ($1, $2, $3, $4)",
     )
     .bind(&id)
     .bind(owner_user_id)
@@ -60,7 +60,7 @@ pub async fn append(
     }
     sqlx::query(
         "INSERT INTO messages (conversation_id, role, content, tokens, created_at) \
-         VALUES (?, ?, ?, ?, ?)",
+         VALUES ($1, $2, $3, $4, $5)",
     )
     .bind(conversation_id)
     .bind(role)
@@ -90,7 +90,7 @@ pub async fn history(
     let rows = sqlx::query(
         "SELECT role, content FROM ( \
              SELECT id, role, content, created_at FROM messages \
-             WHERE conversation_id = ? ORDER BY created_at DESC, id DESC LIMIT ? \
+             WHERE conversation_id = $1 ORDER BY created_at DESC, id DESC LIMIT $2 \
          ) ORDER BY created_at ASC, id ASC",
     )
     .bind(conversation_id)
@@ -114,7 +114,7 @@ mod tests {
         let owner = "owner-1";
         sqlx::query(
             "INSERT INTO users (id, username, password_hash, role, created_at) \
-             VALUES (?, 'owner', 'x', 'owner', 0)",
+             VALUES ($1, 'owner', 'x', 'owner', 0)",
         )
         .bind(owner)
         .execute(store.pool())
@@ -128,7 +128,7 @@ mod tests {
         let (store, owner) = store_with_owner().await;
         let id = create(store.pool(), &owner, "First chat").await.unwrap();
         assert!(!id.is_empty());
-        let title: String = sqlx::query_scalar("SELECT title FROM conversations WHERE id = ?")
+        let title: String = sqlx::query_scalar("SELECT title FROM conversations WHERE id = $1")
             .bind(&id)
             .fetch_one(store.pool())
             .await

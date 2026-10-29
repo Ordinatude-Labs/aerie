@@ -608,7 +608,7 @@ pub async fn enrol_passkey(
     sqlx::query(
         "INSERT INTO passkey_credentials \
          (credential_id, label, rp_id, cose_key_hex, alg, sign_count, backup_eligible, created_at) \
-         VALUES (?, ?, ?, ?, ?, 0, 0, ?)",
+         VALUES ($1, $2, $3, $4, $5, 0, 0, $6)",
     )
     .bind(credential_id_hex)
     .bind(label)
@@ -621,7 +621,7 @@ pub async fn enrol_passkey(
     let result = sqlx::query(
         "INSERT INTO key_envelopes \
          (method, label, kdf, kdf_params, salt_hex, wrapped_key, verifier, created_at) \
-         VALUES ('passkey', ?, 'hkdf-sha256', 'sha256', ?, ?, ?, ?)",
+         VALUES ('passkey', $1, 'hkdf-sha256', 'sha256', $2, $3, $4, $5)",
     )
     .bind(label)
     .bind(hex_encode(prf_salt))
@@ -646,7 +646,7 @@ pub async fn credential_by_id(
 ) -> Result<PasskeyCredential> {
     let row = sqlx::query(
         "SELECT id, credential_id, label, rp_id, cose_key_hex, sign_count \
-         FROM passkey_credentials WHERE credential_id = ? AND revoked_at IS NULL",
+         FROM passkey_credentials WHERE credential_id = $1 AND revoked_at IS NULL",
     )
     .bind(credential_id_hex)
     .fetch_optional(pool)
@@ -683,7 +683,7 @@ pub async fn issue_challenge(pool: &SqlitePool, purpose: &str, ttl_secs: i64) ->
     let now = now_unix();
     sqlx::query(
         "INSERT INTO passkey_challenges (challenge_hex, purpose, issued_at, expires_at) \
-         VALUES (?, ?, ?, ?)",
+         VALUES ($1, $2, $3, $4)",
     )
     .bind(&challenge)
     .bind(purpose)
@@ -707,8 +707,8 @@ pub async fn consume_challenge(
 ) -> Result<()> {
     let now = now_unix();
     let result = sqlx::query(
-        "UPDATE passkey_challenges SET consumed_at = ? \
-         WHERE challenge_hex = ? AND purpose = ? AND consumed_at IS NULL AND expires_at > ?",
+        "UPDATE passkey_challenges SET consumed_at = $1 \
+         WHERE challenge_hex = $2 AND purpose = $3 AND consumed_at IS NULL AND expires_at > $4",
     )
     .bind(now)
     .bind(challenge_hex)
@@ -745,7 +745,7 @@ pub async fn unlock_with_passkey(
 
     let row = sqlx::query(
         "SELECT salt_hex, wrapped_key, verifier FROM key_envelopes \
-         WHERE method = 'passkey' AND label = ? AND revoked_at IS NULL \
+         WHERE method = 'passkey' AND label = $1 AND revoked_at IS NULL \
          ORDER BY id DESC LIMIT 1",
     )
     .bind(&credential.label)
@@ -763,17 +763,19 @@ pub async fn unlock_with_passkey(
     )?;
 
     let mut tx = pool.begin().await?;
-    sqlx::query("UPDATE passkey_credentials SET sign_count = ?, last_used_at = ? WHERE id = ?")
+    sqlx::query("UPDATE passkey_credentials SET sign_count = $1, last_used_at = $2 WHERE id = $3")
         .bind(i64::from(facts.sign_count))
         .bind(now_unix())
         .bind(credential.id)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("UPDATE key_envelopes SET last_used_at = ? WHERE method = 'passkey' AND label = ?")
-        .bind(now_unix())
-        .bind(&credential.label)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "UPDATE key_envelopes SET last_used_at = $1 WHERE method = 'passkey' AND label = $2",
+    )
+    .bind(now_unix())
+    .bind(&credential.label)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(master)
 }

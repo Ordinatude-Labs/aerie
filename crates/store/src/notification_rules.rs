@@ -239,7 +239,7 @@ pub async fn add(pool: &SqlitePool, rule: &NewRule<'_>) -> Result<String> {
     sqlx::query(
         "INSERT INTO notification_rules (id, name, action, filter, severity, target, \
          secret_encrypted, cooldown_secs, last_sent_at, enabled, created_at, quiet_start, \
-         quiet_end, timezone, digest_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, ?, ?, ?, ?, ?)",
+         quiet_end, timezone, digest_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, 1, $9, $10, $11, $12, $13)",
     )
     .bind(&id)
     .bind(name)
@@ -316,7 +316,7 @@ pub async fn get(pool: &SqlitePool, name: &str) -> Result<Option<Rule>> {
     let row = sqlx::query(
         "SELECT id, name, action, filter, severity, target, cooldown_secs, last_sent_at, \
          enabled, quiet_start, quiet_end, timezone, attempts, retry_after, digest_at \
-         FROM notification_rules WHERE name = ?",
+         FROM notification_rules WHERE name = $1",
     )
     .bind(name)
     .fetch_optional(pool)
@@ -331,7 +331,7 @@ pub async fn get(pool: &SqlitePool, name: &str) -> Result<Option<Rule>> {
 /// Returns [`AerieError::Invalid`] when no rule has that name, and
 /// [`AerieError::Storage`] when the update fails.
 pub async fn set_enabled(pool: &SqlitePool, name: &str, enabled: bool) -> Result<()> {
-    let result = sqlx::query("UPDATE notification_rules SET enabled = ? WHERE name = ?")
+    let result = sqlx::query("UPDATE notification_rules SET enabled = $1 WHERE name = $2")
         .bind(i64::from(enabled))
         .bind(name)
         .execute(pool)
@@ -349,7 +349,7 @@ pub async fn set_enabled(pool: &SqlitePool, name: &str, enabled: bool) -> Result
 /// Returns [`AerieError::Invalid`] when no rule has that name, and
 /// [`AerieError::Storage`] when the delete fails.
 pub async fn remove(pool: &SqlitePool, name: &str) -> Result<()> {
-    let result = sqlx::query("DELETE FROM notification_rules WHERE name = ?")
+    let result = sqlx::query("DELETE FROM notification_rules WHERE name = $1")
         .bind(name)
         .execute(pool)
         .await?;
@@ -366,8 +366,8 @@ pub async fn remove(pool: &SqlitePool, name: &str) -> Result<()> {
 /// Returns [`AerieError::Storage`] when the update fails.
 pub async fn mark_delivered(pool: &SqlitePool, id: &str, now: i64) -> Result<()> {
     sqlx::query(
-        "UPDATE notification_rules SET last_sent_at = ?, attempts = 0, retry_after = NULL \
-         WHERE id = ?",
+        "UPDATE notification_rules SET last_sent_at = $1, attempts = 0, retry_after = NULL \
+         WHERE id = $2",
     )
     .bind(now)
     .bind(id)
@@ -382,14 +382,14 @@ pub async fn mark_delivered(pool: &SqlitePool, id: &str, now: i64) -> Result<()>
 ///
 /// Returns [`AerieError::Storage`] when the update fails.
 pub async fn mark_failed(pool: &SqlitePool, id: &str, now: i64) -> Result<i64> {
-    let attempts: i64 = sqlx::query_scalar("SELECT attempts FROM notification_rules WHERE id = ?")
+    let attempts: i64 = sqlx::query_scalar("SELECT attempts FROM notification_rules WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await?
         .unwrap_or(0);
     let attempts = attempts.saturating_add(1);
     let delay = Rule::backoff_secs(attempts);
-    sqlx::query("UPDATE notification_rules SET attempts = ?, retry_after = ? WHERE id = ?")
+    sqlx::query("UPDATE notification_rules SET attempts = $1, retry_after = $2 WHERE id = $3")
         .bind(attempts)
         .bind(now.saturating_add(delay))
         .bind(id)
@@ -404,7 +404,7 @@ pub async fn mark_failed(pool: &SqlitePool, id: &str, now: i64) -> Result<i64> {
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
 pub async fn secret_of(pool: &SqlitePool, id: &str) -> Result<Option<String>> {
-    let row = sqlx::query("SELECT secret_encrypted FROM notification_rules WHERE id = ?")
+    let row = sqlx::query("SELECT secret_encrypted FROM notification_rules WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await?;
@@ -429,7 +429,7 @@ pub async fn hold(
 ) -> Result<()> {
     sqlx::query(
         "INSERT INTO notification_pending (rule_id, event, severity, summary, ts) \
-         VALUES (?, ?, ?, ?, ?)",
+         VALUES ($1, $2, $3, $4, $5)",
     )
     .bind(rule_id)
     .bind(event)
@@ -448,7 +448,7 @@ pub async fn hold(
 /// Returns [`AerieError::Storage`] when the query fails.
 pub async fn held(pool: &SqlitePool, rule_id: &str) -> Result<Vec<(String, String, String, i64)>> {
     let rows = sqlx::query(
-        "SELECT event, severity, summary, ts FROM notification_pending WHERE rule_id = ? \
+        "SELECT event, severity, summary, ts FROM notification_pending WHERE rule_id = $1 \
          ORDER BY id",
     )
     .bind(rule_id)
@@ -472,7 +472,7 @@ pub async fn held(pool: &SqlitePool, rule_id: &str) -> Result<Vec<(String, Strin
 ///
 /// Returns [`AerieError::Storage`] when the delete fails.
 pub async fn clear_held(pool: &SqlitePool, rule_id: &str) -> Result<()> {
-    sqlx::query("DELETE FROM notification_pending WHERE rule_id = ?")
+    sqlx::query("DELETE FROM notification_pending WHERE rule_id = $1")
         .bind(rule_id)
         .execute(pool)
         .await?;
@@ -514,7 +514,7 @@ pub async fn cursor(pool: &SqlitePool) -> Result<i64> {
 /// Returns [`AerieError::Storage`] when the write fails.
 pub async fn advance_cursor(pool: &SqlitePool, to: i64) -> Result<()> {
     sqlx::query(
-        "INSERT INTO notification_cursor (name, last_id) VALUES ('audit', ?) \
+        "INSERT INTO notification_cursor (name, last_id) VALUES ('audit', $1) \
          ON CONFLICT (name) DO UPDATE SET last_id = excluded.last_id \
          WHERE excluded.last_id > notification_cursor.last_id",
     )

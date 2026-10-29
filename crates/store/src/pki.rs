@@ -27,7 +27,7 @@ pub struct MachineCert {
 /// Writes one settings value.
 async fn put_setting(conn: &mut sqlx::SqliteConnection, key: &str, value: &str) -> Result<()> {
     sqlx::query(
-        "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) \
+        "INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, $3) \
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
     )
     .bind(key)
@@ -40,7 +40,7 @@ async fn put_setting(conn: &mut sqlx::SqliteConnection, key: &str, value: &str) 
 
 /// Returns one settings value.
 async fn get_setting(pool: &SqlitePool, key: &str) -> Result<Option<String>> {
-    let row = sqlx::query("SELECT value FROM settings WHERE key = ?")
+    let row = sqlx::query("SELECT value FROM settings WHERE key = $1")
         .bind(key)
         .fetch_optional(pool)
         .await?;
@@ -112,7 +112,7 @@ pub async fn save_machine_cert(
         ));
     }
     sqlx::query(
-        "INSERT INTO machine_certs (machine_id, cert_pem, not_after, revoked) VALUES (?, ?, ?, 0) \
+        "INSERT INTO machine_certs (machine_id, cert_pem, not_after, revoked) VALUES ($1, $2, $3, 0) \
          ON CONFLICT(machine_id) DO UPDATE SET \
          cert_pem = excluded.cert_pem, not_after = excluded.not_after",
     )
@@ -131,7 +131,7 @@ pub async fn save_machine_cert(
 /// Returns [`AerieError::Storage`] when the query fails.
 pub async fn machine_cert(pool: &SqlitePool, machine_id: &str) -> Result<Option<MachineCert>> {
     let row =
-        sqlx::query("SELECT cert_pem, not_after, revoked FROM machine_certs WHERE machine_id = ?")
+        sqlx::query("SELECT cert_pem, not_after, revoked FROM machine_certs WHERE machine_id = $1")
             .bind(machine_id.trim())
             .fetch_optional(pool)
             .await?;
@@ -153,7 +153,7 @@ pub async fn machine_cert(pool: &SqlitePool, machine_id: &str) -> Result<Option<
 ///
 /// Returns [`AerieError::Storage`] when the write fails.
 pub async fn revoke_machine_cert(pool: &SqlitePool, machine_id: &str) -> Result<bool> {
-    let result = sqlx::query("UPDATE machine_certs SET revoked = 1 WHERE machine_id = ?")
+    let result = sqlx::query("UPDATE machine_certs SET revoked = 1 WHERE machine_id = $1")
         .bind(machine_id.trim())
         .execute(pool)
         .await?;

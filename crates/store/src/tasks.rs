@@ -60,7 +60,7 @@ fn task_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Task> {
 /// Returns [`AerieError::NotFound`] when the task does not exist, and
 /// [`AerieError::Storage`] when the query fails.
 async fn stored_state(pool: &SqlitePool, id: &str) -> Result<String> {
-    sqlx::query_scalar("SELECT state FROM tasks WHERE id = ?")
+    sqlx::query_scalar("SELECT state FROM tasks WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await?
@@ -133,7 +133,7 @@ pub async fn reconcile(pool: &SqlitePool) -> Result<Reconcile> {
         if found == audited || reachable(&audited).contains(&found.as_str()) {
             continue;
         }
-        sqlx::query("UPDATE tasks SET state = ?, updated_at = ? WHERE id = ? AND state = ?")
+        sqlx::query("UPDATE tasks SET state = $1, updated_at = $2 WHERE id = $3 AND state = $4")
             .bind(&audited)
             .bind(now_unix())
             .bind(&id)
@@ -158,7 +158,7 @@ pub async fn reconcile(pool: &SqlitePool) -> Result<Reconcile> {
 async fn last_audited_state(pool: &SqlitePool, id: &str) -> Result<Option<String>> {
     let row: Option<String> = sqlx::query_scalar(
         "SELECT detail_json FROM audit_events \
-         WHERE action = 'task.state' AND detail_json LIKE ? \
+         WHERE action = 'task.state' AND detail_json LIKE $1 \
          ORDER BY id DESC LIMIT 1",
     )
     .bind(format!("%\"task_id\":\"{id}\"%"))
@@ -234,7 +234,7 @@ pub async fn create(
     sqlx::query(
         "INSERT INTO tasks (id, parent_id, title, state, machine_id, requested_by, payload_json, \
          result_json, created_at, updated_at) \
-         VALUES (?, ?, ?, 'pending', NULL, ?, ?, NULL, ?, ?)",
+         VALUES ($1, $2, $3, 'pending', NULL, $4, $5, NULL, $6, $7)",
     )
     .bind(&id)
     .bind(parent)
@@ -264,7 +264,7 @@ pub async fn create(
 /// [`AerieError::PolicyDenied`] when the machine is not active or the task is
 /// not pending, and [`AerieError::Storage`] when the query fails.
 pub async fn claim(pool: &SqlitePool, id: &str, machine_id: &str) -> Result<()> {
-    let status: Option<String> = sqlx::query_scalar("SELECT status FROM machines WHERE id = ?")
+    let status: Option<String> = sqlx::query_scalar("SELECT status FROM machines WHERE id = $1")
         .bind(machine_id)
         .fetch_optional(pool)
         .await?;
@@ -277,8 +277,8 @@ pub async fn claim(pool: &SqlitePool, id: &str, machine_id: &str) -> Result<()> 
         )));
     }
     let result = sqlx::query(
-        "UPDATE tasks SET state = 'claimed', machine_id = ?, updated_at = ? \
-         WHERE id = ? AND state = 'pending'",
+        "UPDATE tasks SET state = 'claimed', machine_id = $1, updated_at = $2 \
+         WHERE id = $3 AND state = 'pending'",
     )
     .bind(machine_id)
     .bind(now_unix())
@@ -307,8 +307,8 @@ pub async fn claim(pool: &SqlitePool, id: &str, machine_id: &str) -> Result<()> 
 /// [`AerieError::Storage`] when the query fails.
 pub async fn start(pool: &SqlitePool, id: &str) -> Result<()> {
     let result = sqlx::query(
-        "UPDATE tasks SET state = 'running', updated_at = ? \
-         WHERE id = ? AND state IN ('claimed', 'running')",
+        "UPDATE tasks SET state = 'running', updated_at = $1 \
+         WHERE id = $2 AND state IN ('claimed', 'running')",
     )
     .bind(now_unix())
     .bind(id)
@@ -348,8 +348,8 @@ pub async fn finish(
             .map_err(|e| AerieError::Invalid(format!("task result: {e}")))?;
     }
     let result = sqlx::query(
-        "UPDATE tasks SET state = ?, result_json = ?, updated_at = ? \
-         WHERE id = ? AND state IN ('claimed', 'running')",
+        "UPDATE tasks SET state = $1, result_json = $2, updated_at = $3 \
+         WHERE id = $4 AND state IN ('claimed', 'running')",
     )
     .bind(state)
     .bind(result_json)
@@ -379,8 +379,8 @@ pub async fn finish(
 /// Returns [`AerieError::Storage`] when the write fails.
 pub async fn release(pool: &SqlitePool, id: &str) -> Result<()> {
     sqlx::query(
-        "UPDATE tasks SET state = 'pending', machine_id = NULL, updated_at = ? \
-         WHERE id = ? AND state = 'claimed'",
+        "UPDATE tasks SET state = 'pending', machine_id = NULL, updated_at = $1 \
+         WHERE id = $2 AND state = 'claimed'",
     )
     .bind(now_unix())
     .bind(id)
@@ -404,8 +404,8 @@ pub async fn refuse(pool: &SqlitePool, id: &str, result_json: &str) -> Result<()
     serde_json::from_str::<serde_json::Value>(result_json)
         .map_err(|e| AerieError::Invalid(format!("task result: {e}")))?;
     let result = sqlx::query(
-        "UPDATE tasks SET state = 'failed', result_json = ?, updated_at = ? \
-         WHERE id = ? AND state = 'pending'",
+        "UPDATE tasks SET state = 'failed', result_json = $1, updated_at = $2 \
+         WHERE id = $3 AND state = 'pending'",
     )
     .bind(result_json)
     .bind(now_unix())
@@ -429,7 +429,7 @@ pub async fn refuse(pool: &SqlitePool, id: &str, result_json: &str) -> Result<()
 /// Returns [`AerieError::NotFound`] when the task does not exist, and
 /// [`AerieError::Storage`] when the query fails.
 pub async fn get(pool: &SqlitePool, id: &str) -> Result<Task> {
-    let row = sqlx::query(&format!("SELECT {COLUMNS} FROM tasks WHERE id = ?"))
+    let row = sqlx::query(&format!("SELECT {COLUMNS} FROM tasks WHERE id = $1"))
         .bind(id)
         .fetch_optional(pool)
         .await?
@@ -452,7 +452,7 @@ pub async fn list(
 ) -> Result<Vec<Task>> {
     let rows = sqlx::query(&format!(
         "SELECT {COLUMNS} FROM tasks \
-         WHERE (? IS NULL OR parent_id = ?) AND (? IS NULL OR state = ?) \
+         WHERE ($1 IS NULL OR parent_id = $2) AND ($3 IS NULL OR state = $4) \
          ORDER BY created_at ASC, id ASC"
     ))
     .bind(parent)
@@ -471,7 +471,7 @@ pub async fn list(
 /// Returns [`AerieError::Storage`] when the query fails.
 pub async fn children(pool: &SqlitePool, id: &str) -> Result<Vec<Task>> {
     let rows = sqlx::query(&format!(
-        "SELECT {COLUMNS} FROM tasks WHERE parent_id = ? ORDER BY created_at ASC, id ASC"
+        "SELECT {COLUMNS} FROM tasks WHERE parent_id = $1 ORDER BY created_at ASC, id ASC"
     ))
     .bind(id)
     .fetch_all(pool)
@@ -491,11 +491,11 @@ pub async fn children(pool: &SqlitePool, id: &str) -> Result<Vec<Task>> {
 pub async fn cascade_cancel(pool: &SqlitePool, id: &str) -> Result<u64> {
     let result = sqlx::query(
         "WITH RECURSIVE sub (id) AS ( \
-             SELECT id FROM tasks WHERE id = ? \
+             SELECT id FROM tasks WHERE id = $1 \
              UNION \
              SELECT child.id FROM tasks child JOIN sub ON child.parent_id = sub.id \
          ) \
-         UPDATE tasks SET state = 'cancelled', updated_at = ? \
+         UPDATE tasks SET state = 'cancelled', updated_at = $2 \
          WHERE id IN (SELECT id FROM sub) \
          AND state NOT IN ('done', 'failed', 'cancelled')",
     )
@@ -528,7 +528,7 @@ mod tests {
     async fn insert_machine_with_status(pool: &SqlitePool, id: &str, status: &str) {
         sqlx::query(
             "INSERT INTO machines (id, name, hostname, os, arch, agent_version, status, created_at) \
-             VALUES (?, 'm', 'h', 'linux', 'x86_64', '0', ?, 0)",
+             VALUES ($1, 'm', 'h', 'linux', 'x86_64', '0', $2, 0)",
         )
         .bind(id)
         .bind(status)
@@ -665,7 +665,7 @@ mod tests {
         claim(store.pool(), &id, "m-1").await.unwrap();
         start(store.pool(), &id).await.unwrap();
         // A task that is running cannot go back to pending by any transition.
-        sqlx::query("UPDATE tasks SET state = 'pending' WHERE id = ?")
+        sqlx::query("UPDATE tasks SET state = 'pending' WHERE id = $1")
             .bind(&id)
             .execute(store.pool())
             .await
@@ -738,7 +738,7 @@ mod tests {
         sqlx::query(
             "INSERT INTO tasks (id, parent_id, title, state, machine_id, requested_by, \
              payload_json, result_json, created_at, updated_at) \
-             VALUES (?, NULL, 'build', 'done', NULL, ?, '{}', NULL, 0, 0)",
+             VALUES ($1, NULL, 'build', 'done', NULL, $2, '{}', NULL, 0, 0)",
         )
         .bind(id)
         .bind(&owner)
@@ -761,7 +761,7 @@ mod tests {
         let report = reconcile(store.pool()).await.unwrap();
         assert!(report.is_clean(), "{report:?}");
 
-        sqlx::query("UPDATE tasks SET state = 'done' WHERE id = ?")
+        sqlx::query("UPDATE tasks SET state = 'done' WHERE id = $1")
             .bind(&id)
             .execute(store.pool())
             .await

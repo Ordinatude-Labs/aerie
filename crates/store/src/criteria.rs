@@ -124,7 +124,7 @@ pub async fn add_criterion(
     let result = sqlx::query(
         "INSERT INTO acceptance_criteria \
              (id, project, text, positive_case, negative_case, created_at) \
-         VALUES (?, ?, ?, ?, ?, ?) \
+         VALUES ($1, $2, $3, $4, $5, $6) \
          ON CONFLICT (id) DO NOTHING",
     )
     .bind(id)
@@ -150,7 +150,7 @@ pub async fn add_criterion(
 /// Returns [`AerieError::Storage`] when the query fails.
 pub async fn list_criteria(pool: &SqlitePool, project: &str) -> Result<Vec<Criterion>> {
     let rows = sqlx::query(&format!(
-        "SELECT {COLUMNS} FROM acceptance_criteria WHERE project = ? ORDER BY id ASC"
+        "SELECT {COLUMNS} FROM acceptance_criteria WHERE project = $1 ORDER BY id ASC"
     ))
     .bind(project)
     .fetch_all(pool)
@@ -172,7 +172,7 @@ pub async fn list_criteria(pool: &SqlitePool, project: &str) -> Result<Vec<Crite
 pub async fn criteria_hash(pool: &SqlitePool, project: &str) -> Result<String> {
     let rows = sqlx::query(
         "SELECT id, text, positive_case, negative_case FROM acceptance_criteria \
-         WHERE project = ? ORDER BY id ASC",
+         WHERE project = $1 ORDER BY id ASC",
     )
     .bind(project)
     .fetch_all(pool)
@@ -223,7 +223,7 @@ pub async fn sign_criteria(
     let signer = current_owner(pool).await?.user_id.to_string();
     sqlx::query(
         "INSERT INTO criteria_sets (project, criteria_hash, signature, signer, signed_at) \
-         VALUES (?, ?, ?, ?, ?) \
+         VALUES ($1, $2, $3, $4, $5) \
          ON CONFLICT (project) DO UPDATE SET \
              criteria_hash = excluded.criteria_hash, \
              signature = excluded.signature, \
@@ -258,7 +258,7 @@ pub async fn verify_criteria(
 ) -> Result<Option<CriteriaSet>> {
     let row = sqlx::query(
         "SELECT project, criteria_hash, signature, signer, signed_at FROM criteria_sets \
-         WHERE project = ?",
+         WHERE project = $1",
     )
     .bind(project)
     .fetch_optional(pool)

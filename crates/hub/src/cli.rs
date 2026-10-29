@@ -8110,11 +8110,12 @@ mod tests {
                 .unwrap(),
             "alpha"
         );
-        let audited: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_events WHERE action = ?")
-            .bind("model.family_recorded")
-            .fetch_one(store.pool())
-            .await
-            .unwrap();
+        let audited: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM audit_events WHERE action = $1")
+                .bind("model.family_recorded")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
         assert_eq!(audited, 1);
         store.close().await;
     }
@@ -9135,7 +9136,7 @@ mod tests {
         .unwrap();
 
         let receipt: String = sqlx::query_scalar(
-            "SELECT message_id_remote FROM outbound_receipt WHERE message_id = ?",
+            "SELECT message_id_remote FROM outbound_receipt WHERE message_id = $1",
         )
         .bind(&id)
         .fetch_one(store.pool())

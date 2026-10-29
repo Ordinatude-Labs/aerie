@@ -189,7 +189,7 @@ pub async fn create(pool: &SqlitePool, new: &NewSchedule<'_>) -> Result<Schedule
         "INSERT INTO schedules (id, name, machine_id, argv_json, cwd, spec_kind, interval_secs, \
          cron, timezone, next_run_at, created_at, container, container_image, \
          window_start, window_end, days, jitter_secs, max_runs, missed_run) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)",
     )
     .bind(&id)
     .bind(new.name)
@@ -318,7 +318,7 @@ fn row_to_schedule(row: &sqlx::sqlite::SqliteRow) -> Result<Schedule> {
 ///
 /// Returns [`AerieError::NotFound`] when no schedule has that name.
 pub async fn get_by_name(pool: &SqlitePool, name: &str) -> Result<Schedule> {
-    let row = sqlx::query("SELECT * FROM schedules WHERE name = ?")
+    let row = sqlx::query("SELECT * FROM schedules WHERE name = $1")
         .bind(name)
         .fetch_optional(pool)
         .await?
@@ -332,7 +332,7 @@ pub async fn get_by_name(pool: &SqlitePool, name: &str) -> Result<Schedule> {
 ///
 /// Returns [`AerieError::NotFound`] when no schedule has that identifier.
 pub async fn get(pool: &SqlitePool, id: &str) -> Result<Schedule> {
-    let row = sqlx::query("SELECT * FROM schedules WHERE id = ?")
+    let row = sqlx::query("SELECT * FROM schedules WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await?
@@ -359,7 +359,7 @@ pub async fn list(pool: &SqlitePool) -> Result<Vec<Schedule>> {
 /// Returns [`AerieError::Storage`] when the query fails.
 pub async fn due(pool: &SqlitePool, now: i64) -> Result<Vec<Schedule>> {
     let rows = sqlx::query(
-        "SELECT * FROM schedules WHERE state = 'active' AND next_run_at <= ? \
+        "SELECT * FROM schedules WHERE state = 'active' AND next_run_at <= $1 \
          ORDER BY next_run_at, name",
     )
     .bind(now)
@@ -386,8 +386,8 @@ pub async fn advance(
     task_id: Option<&str>,
 ) -> Result<()> {
     sqlx::query(
-        "UPDATE schedules SET next_run_at = ?, last_run_at = ?, \
-         runs = runs + 1, last_task_id = COALESCE(?, last_task_id) WHERE id = ?",
+        "UPDATE schedules SET next_run_at = $1, last_run_at = $2, \
+         runs = runs + 1, last_task_id = COALESCE($3, last_task_id) WHERE id = $4",
     )
     .bind(next_run_at)
     .bind(now)
@@ -419,9 +419,9 @@ pub async fn set_state(
         )));
     }
     let result = sqlx::query(
-        "UPDATE schedules SET state = ?, \
-         next_run_at = CASE WHEN ? = 'active' THEN ? ELSE next_run_at END \
-         WHERE name = ?",
+        "UPDATE schedules SET state = $1, \
+         next_run_at = CASE WHEN $2 = 'active' THEN $3 ELSE next_run_at END \
+         WHERE name = $4",
     )
     .bind(state)
     .bind(state)
@@ -446,7 +446,7 @@ pub async fn set_state(
 /// Returns [`AerieError::Storage`] when the read or the write fails.
 pub async fn record_failure(pool: &SqlitePool, id: &str, task_id: &str) -> Result<i64> {
     let counted: Option<Option<String>> =
-        sqlx::query_scalar("SELECT last_counted_task FROM schedules WHERE id = ?")
+        sqlx::query_scalar("SELECT last_counted_task FROM schedules WHERE id = $1")
             .bind(id)
             .fetch_optional(pool)
             .await?;
@@ -454,18 +454,20 @@ pub async fn record_failure(pool: &SqlitePool, id: &str, task_id: &str) -> Resul
         return Err(AerieError::NotFound(format!("schedule {id}")));
     };
     if counted.as_deref() == Some(task_id) {
-        let failures: i64 = sqlx::query_scalar("SELECT failures FROM schedules WHERE id = ?")
+        let failures: i64 = sqlx::query_scalar("SELECT failures FROM schedules WHERE id = $1")
             .bind(id)
             .fetch_one(pool)
             .await?;
         return Ok(failures);
     }
-    sqlx::query("UPDATE schedules SET failures = failures + 1, last_counted_task = ? WHERE id = ?")
-        .bind(task_id)
-        .bind(id)
-        .execute(pool)
-        .await?;
-    let failures: i64 = sqlx::query_scalar("SELECT failures FROM schedules WHERE id = ?")
+    sqlx::query(
+        "UPDATE schedules SET failures = failures + 1, last_counted_task = $1 WHERE id = $2",
+    )
+    .bind(task_id)
+    .bind(id)
+    .execute(pool)
+    .await?;
+    let failures: i64 = sqlx::query_scalar("SELECT failures FROM schedules WHERE id = $1")
         .bind(id)
         .fetch_one(pool)
         .await?;
@@ -479,8 +481,8 @@ pub async fn record_failure(pool: &SqlitePool, id: &str, task_id: &str) -> Resul
 /// Returns [`AerieError::Storage`] when the write fails.
 pub async fn clear_failures(pool: &SqlitePool, id: &str, task_id: &str) -> Result<()> {
     sqlx::query(
-        "UPDATE schedules SET failures = 0, last_counted_task = ? WHERE id = ? \
-         AND (last_counted_task IS NULL OR last_counted_task != ?)",
+        "UPDATE schedules SET failures = 0, last_counted_task = $1 WHERE id = $2 \
+         AND (last_counted_task IS NULL OR last_counted_task != $3)",
     )
     .bind(task_id)
     .bind(id)
@@ -497,7 +499,7 @@ pub async fn clear_failures(pool: &SqlitePool, id: &str, task_id: &str) -> Resul
 /// Returns [`AerieError::NotFound`] when no schedule has that name.
 pub async fn run_now(pool: &SqlitePool, name: &str) -> Result<Schedule> {
     let now = now_unix();
-    let result = sqlx::query("UPDATE schedules SET next_run_at = ? WHERE name = ?")
+    let result = sqlx::query("UPDATE schedules SET next_run_at = $1 WHERE name = $2")
         .bind(now)
         .bind(name)
         .execute(pool)
@@ -514,7 +516,7 @@ pub async fn run_now(pool: &SqlitePool, name: &str) -> Result<Schedule> {
 ///
 /// Returns [`AerieError::NotFound`] when no schedule has that name.
 pub async fn remove(pool: &SqlitePool, name: &str) -> Result<()> {
-    let result = sqlx::query("DELETE FROM schedules WHERE name = ?")
+    let result = sqlx::query("DELETE FROM schedules WHERE name = $1")
         .bind(name)
         .execute(pool)
         .await?;

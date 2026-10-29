@@ -249,7 +249,7 @@ pub async fn dispatch_children(context: &Arc<HubContext>, parent_id: &str) -> Re
 /// [`aerie_store::tasks::Task`] does not carry the payload, so this reads the
 /// row that [`aerie_store::tasks::create`] wrote.
 async fn payload_text(pool: &SqlitePool, task_id: &str) -> Result<String> {
-    sqlx::query_scalar("SELECT payload_json FROM tasks WHERE id = ?")
+    sqlx::query_scalar("SELECT payload_json FROM tasks WHERE id = $1")
         .bind(task_id)
         .fetch_optional(pool)
         .await?
@@ -261,7 +261,7 @@ async fn payload_text(pool: &SqlitePool, task_id: &str) -> Result<String> {
 /// The store writes a result only when a task ends, so a running task needs
 /// this direct write.
 async fn set_result(pool: &SqlitePool, task_id: &str, result: &str) -> Result<()> {
-    sqlx::query("UPDATE tasks SET result_json = ?, updated_at = ? WHERE id = ?")
+    sqlx::query("UPDATE tasks SET result_json = $1, updated_at = $2 WHERE id = $3")
         .bind(result)
         .bind(now_unix())
         .bind(task_id)
@@ -555,7 +555,7 @@ mod tests {
         )
         .await;
         let job_id = dispatch(&context, &id).await.unwrap();
-        let cwd: String = sqlx::query_scalar("SELECT cwd FROM jobs WHERE id = ?")
+        let cwd: String = sqlx::query_scalar("SELECT cwd FROM jobs WHERE id = $1")
             .bind(&job_id)
             .fetch_one(store.pool())
             .await

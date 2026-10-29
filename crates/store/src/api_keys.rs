@@ -105,7 +105,7 @@ pub async fn issue_with(
     let hint = token.chars().take(HINT_CHARS).collect::<String>();
     sqlx::query(
         "INSERT INTO api_keys (id, user_id, label, hint, secret_hash, created_at, admin) \
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
     )
     .bind(&id)
     .bind(user_id)
@@ -146,7 +146,7 @@ pub async fn verify(pool: &SqlitePool, token: &str) -> Result<Option<Verified>> 
     let computed = hash_token(token);
     let row = sqlx::query(
         "SELECT id, user_id, secret_hash, models_json, machines_json, admin FROM api_keys \
-         WHERE secret_hash = ? AND revoked_at IS NULL",
+         WHERE secret_hash = $1 AND revoked_at IS NULL",
     )
     .bind(&computed)
     .fetch_optional(pool)
@@ -160,7 +160,7 @@ pub async fn verify(pool: &SqlitePool, token: &str) -> Result<Option<Verified>> 
     if !constant_time_eq(stored.as_bytes(), computed.as_bytes()) {
         return Ok(None);
     }
-    sqlx::query("UPDATE api_keys SET last_used_at = ? WHERE id = ?")
+    sqlx::query("UPDATE api_keys SET last_used_at = $1 WHERE id = $2")
         .bind(now_unix())
         .bind(&id)
         .execute(pool)
@@ -213,12 +213,13 @@ pub async fn set_scopes(
         .then(|| serde_json::to_string(machines))
         .transpose()
         .map_err(|e| AerieError::Storage(format!("api key scope: {e}")))?;
-    let result = sqlx::query("UPDATE api_keys SET models_json = ?, machines_json = ? WHERE id = ?")
-        .bind(models_json)
-        .bind(machines_json)
-        .bind(id)
-        .execute(pool)
-        .await?;
+    let result =
+        sqlx::query("UPDATE api_keys SET models_json = $1, machines_json = $2 WHERE id = $3")
+            .bind(models_json)
+            .bind(machines_json)
+            .bind(id)
+            .execute(pool)
+            .await?;
     if result.rows_affected() != 1 {
         return Err(AerieError::NotFound(format!("api key {id}")));
     }
@@ -236,7 +237,7 @@ pub async fn set_scopes(
 /// [`AerieError::Storage`] when the update fails.
 pub async fn revoke(pool: &SqlitePool, id: &str) -> Result<()> {
     let result =
-        sqlx::query("UPDATE api_keys SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?")
+        sqlx::query("UPDATE api_keys SET revoked_at = COALESCE(revoked_at, $1) WHERE id = $2")
             .bind(now_unix())
             .bind(id)
             .execute(pool)
@@ -332,7 +333,7 @@ mod tests {
         assert_eq!(first.user_id, user_id);
         assert_eq!(first.key_id, issued.id);
         let used: Option<i64> =
-            sqlx::query_scalar("SELECT last_used_at FROM api_keys WHERE id = ?")
+            sqlx::query_scalar("SELECT last_used_at FROM api_keys WHERE id = $1")
                 .bind(&issued.id)
                 .fetch_one(store.pool())
                 .await
@@ -372,7 +373,7 @@ mod tests {
     async fn the_stored_value_is_a_hash_not_the_token() {
         let (store, user_id) = store_with_owner().await;
         let issued = issue(store.pool(), &user_id, "CI").await.unwrap();
-        let stored: String = sqlx::query_scalar("SELECT secret_hash FROM api_keys WHERE id = ?")
+        let stored: String = sqlx::query_scalar("SELECT secret_hash FROM api_keys WHERE id = $1")
             .bind(&issued.id)
             .fetch_one(store.pool())
             .await

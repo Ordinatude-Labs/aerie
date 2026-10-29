@@ -57,7 +57,7 @@ pub async fn tick(context: &HubContext, data_dir: &Path) -> Result<usize> {
     let from = notification_rules::cursor(pool).await?;
     let rows = sqlx::query(
         "SELECT id, ts, machine_id, action, detail_json FROM audit_events \
-         WHERE id > ? ORDER BY id LIMIT ?",
+         WHERE id > $1 ORDER BY id LIMIT $2",
     )
     .bind(from)
     .bind(BATCH)

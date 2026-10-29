@@ -38,7 +38,7 @@ fn is_set(value: &str) -> bool {
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
 pub async fn hold(pool: &SqlitePool) -> Result<Option<Hold>> {
-    let row = sqlx::query("SELECT value, updated_at FROM settings WHERE key = ?")
+    let row = sqlx::query("SELECT value, updated_at FROM settings WHERE key = $1")
         .bind(KEY)
         .fetch_optional(pool)
         .await?;
@@ -68,7 +68,7 @@ pub async fn set_hold(pool: &SqlitePool, reason: &str) -> Result<()> {
             "a hold needs a reason, so the next person knows why the fleet stopped".to_owned(),
         ));
     }
-    sqlx::query("INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at")
+    sqlx::query("INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, $3) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at")
         .bind(KEY)
         .bind(reason)
         .bind(now_unix())
@@ -83,12 +83,13 @@ pub async fn set_hold(pool: &SqlitePool, reason: &str) -> Result<()> {
 ///
 /// Returns [`AerieError::Storage`] when the write fails.
 pub async fn clear_hold(pool: &SqlitePool) -> Result<bool> {
-    let result =
-        sqlx::query("UPDATE settings SET value = '', updated_at = ? WHERE key = ? AND value <> ''")
-            .bind(now_unix())
-            .bind(KEY)
-            .execute(pool)
-            .await?;
+    let result = sqlx::query(
+        "UPDATE settings SET value = '', updated_at = $1 WHERE key = $2 AND value <> ''",
+    )
+    .bind(now_unix())
+    .bind(KEY)
+    .execute(pool)
+    .await?;
     Ok(result.rows_affected() == 1)
 }
 
@@ -110,7 +111,7 @@ pub async fn machine_hold(pool: &SqlitePool, machine_id: &str) -> Result<Option<
             "a machine hold needs a machine identifier".to_owned(),
         ));
     }
-    let row = sqlx::query("SELECT value, updated_at FROM settings WHERE key = ?")
+    let row = sqlx::query("SELECT value, updated_at FROM settings WHERE key = $1")
         .bind(machine_key(machine_id))
         .fetch_optional(pool)
         .await?;
@@ -147,7 +148,7 @@ pub async fn hold_machine(pool: &SqlitePool, machine_id: &str, reason: &str) -> 
             "a hold needs a reason, so the next person knows why the machine stopped".to_owned(),
         ));
     }
-    sqlx::query("INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at")
+    sqlx::query("INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, $3) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at")
         .bind(machine_key(machine_id))
         .bind(reason)
         .bind(now_unix())
@@ -171,12 +172,13 @@ pub async fn clear_machine_hold(pool: &SqlitePool, machine_id: &str) -> Result<b
             "a machine hold needs a machine identifier".to_owned(),
         ));
     }
-    let result =
-        sqlx::query("UPDATE settings SET value = '', updated_at = ? WHERE key = ? AND value <> ''")
-            .bind(now_unix())
-            .bind(machine_key(machine_id))
-            .execute(pool)
-            .await?;
+    let result = sqlx::query(
+        "UPDATE settings SET value = '', updated_at = $1 WHERE key = $2 AND value <> ''",
+    )
+    .bind(now_unix())
+    .bind(machine_key(machine_id))
+    .execute(pool)
+    .await?;
     Ok(result.rows_affected() == 1)
 }
 
@@ -214,8 +216,8 @@ pub async fn cancel_running_machine_with_reason(
         ));
     }
     let result = sqlx::query(
-        "UPDATE jobs SET cancel_requested = 1, cancel_reason = ? \
-         WHERE machine_id = ? AND status = 'running' AND cancel_requested = 0",
+        "UPDATE jobs SET cancel_requested = 1, cancel_reason = $1 \
+         WHERE machine_id = $2 AND status = 'running' AND cancel_requested = 0",
     )
     .bind(reason.as_str())
     .bind(machine_id)
@@ -288,7 +290,7 @@ mod tests {
     async fn machine(pool: &SqlitePool, id: &str) {
         sqlx::query(
             "INSERT INTO machines (id, name, hostname, os, arch, agent_version, status, created_at) \
-             VALUES (?, 'm', 'h', 'linux', 'x86_64', '0', 'active', 0)",
+             VALUES ($1, 'm', 'h', 'linux', 'x86_64', '0', 'active', 0)",
         )
         .bind(id)
         .execute(pool)

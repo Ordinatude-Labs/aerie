@@ -51,7 +51,7 @@ pub async fn rows_after(pool: &SqlitePool, after: i64, limit: i64) -> Result<Vec
     }
     let rows = sqlx::query(
         "SELECT id, ts, actor_user_id, machine_id, action, detail_json, prev_hash, hash \
-         FROM audit_events WHERE id > ? ORDER BY id ASC LIMIT ?",
+         FROM audit_events WHERE id > $1 ORDER BY id ASC LIMIT $2",
     )
     .bind(after)
     .bind(limit)
@@ -179,7 +179,7 @@ pub async fn append_audit(
     )?;
     sqlx::query(
         "INSERT INTO audit_events (id, ts, actor_user_id, machine_id, action, detail_json, prev_hash, hash) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
     )
     .bind(next_id)
     .bind(ts)

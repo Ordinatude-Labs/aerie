@@ -28,10 +28,10 @@ pub async fn acquire(
         ));
     }
     let result = sqlx::query(
-        "INSERT INTO leases (name, holder, expires_at) VALUES (?, ?, ?) \
+        "INSERT INTO leases (name, holder, expires_at) VALUES ($1, $2, $3) \
          ON CONFLICT (name) DO UPDATE SET holder = excluded.holder, \
          expires_at = excluded.expires_at \
-         WHERE leases.expires_at <= ? OR leases.holder = excluded.holder",
+         WHERE leases.expires_at <= $4 OR leases.holder = excluded.holder",
     )
     .bind(name)
     .bind(holder)
@@ -49,7 +49,7 @@ pub async fn acquire(
 /// Returns [`AerieError::Storage`] when the query fails.
 pub async fn holder(pool: &SqlitePool, name: &str) -> Result<Option<(String, i64)>> {
     let row: Option<(String, i64)> =
-        sqlx::query_as("SELECT holder, expires_at FROM leases WHERE name = ?")
+        sqlx::query_as("SELECT holder, expires_at FROM leases WHERE name = $1")
             .bind(name)
             .fetch_optional(pool)
             .await?;
@@ -62,7 +62,7 @@ pub async fn holder(pool: &SqlitePool, name: &str) -> Result<Option<(String, i64
 ///
 /// Returns [`AerieError::Storage`] when the delete fails.
 pub async fn release(pool: &SqlitePool, name: &str, holder: &str) -> Result<()> {
-    sqlx::query("DELETE FROM leases WHERE name = ? AND holder = ?")
+    sqlx::query("DELETE FROM leases WHERE name = $1 AND holder = $2")
         .bind(name)
         .bind(holder)
         .execute(pool)

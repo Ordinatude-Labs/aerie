@@ -370,7 +370,7 @@ pub async fn draft(
         .map_err(|error| AerieError::Internal(format!("the attachment list: {error}")))?;
     let now = now_unix();
     sqlx::query(&format!(
-        "INSERT INTO outbound_message ({COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        "INSERT INTO outbound_message ({COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)"
     ))
     .bind(&id)
     .bind(account)
@@ -418,7 +418,7 @@ pub async fn draft(
 /// Reads one message inside a transaction.
 async fn draft_in_tx(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, id: &str) -> Result<Draft> {
     let row = sqlx::query(&format!(
-        "SELECT {COLUMNS} FROM outbound_message WHERE id = ?"
+        "SELECT {COLUMNS} FROM outbound_message WHERE id = $1"
     ))
     .bind(id)
     .fetch_optional(&mut **tx)
@@ -468,7 +468,7 @@ pub async fn confirm(pool: &SqlitePool, id: &str, confirmed_by: &str) -> Result<
     let mut tx = pool.begin().await?;
     let draft = draft_in_tx(&mut tx, id.trim()).await?;
     let existing: Option<String> =
-        sqlx::query_scalar("SELECT id FROM outbound_confirmation WHERE message_id = ?")
+        sqlx::query_scalar("SELECT id FROM outbound_confirmation WHERE message_id = $1")
             .bind(&draft.id)
             .fetch_optional(&mut *tx)
             .await?;
@@ -492,7 +492,7 @@ pub async fn confirm(pool: &SqlitePool, id: &str, confirmed_by: &str) -> Result<
     sqlx::query(
         "INSERT INTO outbound_confirmation \
              (id, message_id, body_sha256, confirmed_by, confirmed_at, used_at) \
-         VALUES (?, ?, ?, ?, ?, NULL)",
+         VALUES ($1, $2, $3, $4, $5, NULL)",
     )
     .bind(&confirmation_id)
     .bind(&draft.id)
@@ -501,13 +501,15 @@ pub async fn confirm(pool: &SqlitePool, id: &str, confirmed_by: &str) -> Result<
     .bind(now)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("UPDATE outbound_message SET state = ?, updated_at = ? WHERE id = ? AND state = ?")
-        .bind(State::Confirmed.as_str())
-        .bind(now)
-        .bind(&draft.id)
-        .bind(State::Draft.as_str())
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "UPDATE outbound_message SET state = $1, updated_at = $2 WHERE id = $3 AND state = $4",
+    )
+    .bind(State::Confirmed.as_str())
+    .bind(now)
+    .bind(&draft.id)
+    .bind(State::Draft.as_str())
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     append_audit(
         pool,
@@ -533,7 +535,7 @@ async fn duplicate_before(
     let rows = sqlx::query(
         "SELECT m.id, m.recipients_json FROM outbound_message m \
          JOIN outbound_receipt r ON r.message_id = m.id \
-         WHERE m.body_sha256 = ? AND m.subject = ? AND r.sent_at >= ? \
+         WHERE m.body_sha256 = $1 AND m.subject = $2 AND r.sent_at >= $3 \
          ORDER BY r.sent_at ASC, m.id ASC",
     )
     .bind(&draft.body_sha256)
@@ -598,7 +600,7 @@ pub async fn mark_sent(
     };
     let now = now_unix();
     let used = sqlx::query(
-        "UPDATE outbound_confirmation SET used_at = ? WHERE id = ? AND used_at IS NULL",
+        "UPDATE outbound_confirmation SET used_at = $1 WHERE id = $2 AND used_at IS NULL",
     )
     .bind(now)
     .bind(&confirmation_id)
@@ -610,7 +612,7 @@ pub async fn mark_sent(
             "confirmation {confirmation_id} was used while the send was written"
         )));
     }
-    sqlx::query("UPDATE outbound_message SET state = ?, updated_at = ? WHERE id = ?")
+    sqlx::query("UPDATE outbound_message SET state = $1, updated_at = $2 WHERE id = $3")
         .bind(State::Sent.as_str())
         .bind(now)
         .bind(&draft.id)
@@ -619,7 +621,7 @@ pub async fn mark_sent(
     sqlx::query(
         "INSERT INTO outbound_receipt \
              (message_id, message_id_remote, sent_at, duplicate_override) \
-         VALUES (?, ?, ?, ?)",
+         VALUES ($1, $2, $3, $4)",
     )
     .bind(&draft.id)
     .bind(remote_id)
@@ -679,7 +681,7 @@ async fn readiness(
     }
     let confirmation: Option<(String, String)> = sqlx::query_as(
         "SELECT id, body_sha256 FROM outbound_confirmation \
-         WHERE message_id = ? AND used_at IS NULL",
+         WHERE message_id = $1 AND used_at IS NULL",
     )
     .bind(&draft.id)
     .fetch_optional(&mut **tx)
@@ -768,13 +770,15 @@ pub async fn refuse(pool: &SqlitePool, id: &str, reason: &str) -> Result<()> {
             draft.id
         )));
     }
-    sqlx::query("UPDATE outbound_message SET state = ?, refusal = ?, updated_at = ? WHERE id = ?")
-        .bind(State::Refused.as_str())
-        .bind(reason)
-        .bind(now_unix())
-        .bind(&draft.id)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "UPDATE outbound_message SET state = $1, refusal = $2, updated_at = $3 WHERE id = $4",
+    )
+    .bind(State::Refused.as_str())
+    .bind(reason)
+    .bind(now_unix())
+    .bind(&draft.id)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     append_audit(
         pool,
@@ -797,7 +801,7 @@ pub async fn messages(pool: &SqlitePool, state: Option<State>) -> Result<Vec<Dra
     let rows = match state {
         Some(state) => {
             sqlx::query(&format!(
-                "SELECT {COLUMNS} FROM outbound_message WHERE state = ? \
+                "SELECT {COLUMNS} FROM outbound_message WHERE state = $1 \
                  ORDER BY created_at ASC, id ASC"
             ))
             .bind(state.as_str())
@@ -823,7 +827,7 @@ pub async fn messages(pool: &SqlitePool, state: Option<State>) -> Result<Vec<Dra
 /// that the schema allows, and [`AerieError::Storage`] when the query fails.
 pub async fn get(pool: &SqlitePool, id: &str) -> Result<Option<Draft>> {
     let row = sqlx::query(&format!(
-        "SELECT {COLUMNS} FROM outbound_message WHERE id = ?"
+        "SELECT {COLUMNS} FROM outbound_message WHERE id = $1"
     ))
     .bind(id)
     .fetch_optional(pool)
@@ -876,7 +880,7 @@ mod tests {
     }
 
     async fn audit_details(pool: &SqlitePool, action: &str) -> Vec<String> {
-        sqlx::query_scalar("SELECT detail_json FROM audit_events WHERE action = ?")
+        sqlx::query_scalar("SELECT detail_json FROM audit_events WHERE action = $1")
             .bind(action)
             .fetch_all(pool)
             .await
@@ -1002,7 +1006,7 @@ mod tests {
         let draft = draft_one(pool).await;
 
         let row = sqlx::query(&format!(
-            "SELECT {COLUMNS} FROM outbound_message WHERE id = ?"
+            "SELECT {COLUMNS} FROM outbound_message WHERE id = $1"
         ))
         .bind(&draft.id)
         .fetch_one(pool)
@@ -1059,7 +1063,7 @@ mod tests {
         assert_eq!(review(pool, &draft.id).await.unwrap(), card);
 
         // A hand edit of the stored row changes the warnings that the card shows.
-        sqlx::query("UPDATE outbound_message SET recipients_json = ? WHERE id = ?")
+        sqlx::query("UPDATE outbound_message SET recipients_json = $1 WHERE id = $2")
             .bind(r#"["alice@example.invalid"]"#)
             .bind(&draft.id)
             .execute(pool)
@@ -1103,7 +1107,7 @@ mod tests {
         let store = store().await;
         let pool = store.pool();
         let draft = draft_one(pool).await;
-        sqlx::query("UPDATE outbound_message SET state = 'refused' WHERE id = ?")
+        sqlx::query("UPDATE outbound_message SET state = 'refused' WHERE id = $1")
             .bind(&draft.id)
             .execute(pool)
             .await
@@ -1120,7 +1124,7 @@ mod tests {
         let draft = draft_one(pool).await;
         let confirmation = confirm(pool, &draft.id, "owner-1").await.unwrap();
         // A hand edit of the state does not turn the confirmation into a second one.
-        sqlx::query("UPDATE outbound_message SET state = 'draft' WHERE id = ?")
+        sqlx::query("UPDATE outbound_message SET state = 'draft' WHERE id = $1")
             .bind(&draft.id)
             .execute(pool)
             .await
@@ -1159,7 +1163,7 @@ mod tests {
         confirm(pool, &draft.id, "owner-1").await.unwrap();
 
         // An edit of the draft after the confirmation changes the stored hash.
-        sqlx::query("UPDATE outbound_message SET body_sha256 = ? WHERE id = ?")
+        sqlx::query("UPDATE outbound_message SET body_sha256 = $1 WHERE id = $2")
             .bind("cd".repeat(32))
             .bind(&draft.id)
             .execute(pool)
@@ -1268,7 +1272,7 @@ mod tests {
         let first = draft_one(pool).await;
         confirm(pool, &first.id, "owner-1").await.unwrap();
         mark_sent(pool, &first.id, "remote-1", false).await.unwrap();
-        sqlx::query("UPDATE outbound_receipt SET sent_at = ? WHERE message_id = ?")
+        sqlx::query("UPDATE outbound_receipt SET sent_at = $1 WHERE message_id = $2")
             .bind(now_unix() - DUPLICATE_WINDOW_SECS - 1)
             .bind(&first.id)
             .execute(pool)
@@ -1293,7 +1297,7 @@ mod tests {
 
         let receipt: (String, String) = sqlx::query_as(
             "SELECT message_id_remote, CAST(duplicate_override AS TEXT) FROM outbound_receipt \
-             WHERE message_id = ?",
+             WHERE message_id = $1",
         )
         .bind(&draft.id)
         .fetch_one(pool)
@@ -1318,12 +1322,12 @@ mod tests {
         confirm(pool, &draft.id, "owner-1").await.unwrap();
         mark_sent(pool, &draft.id, "remote-1", false).await.unwrap();
 
-        let delete = sqlx::query("DELETE FROM outbound_receipt WHERE message_id = ?")
+        let delete = sqlx::query("DELETE FROM outbound_receipt WHERE message_id = $1")
             .bind(&draft.id)
             .execute(pool)
             .await;
         assert!(delete.is_err());
-        let delete = sqlx::query("DELETE FROM outbound_message WHERE id = ?")
+        let delete = sqlx::query("DELETE FROM outbound_message WHERE id = $1")
             .bind(&draft.id)
             .execute(pool)
             .await;

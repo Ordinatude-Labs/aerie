@@ -725,7 +725,7 @@ mod tests {
         .await
         .unwrap();
         // Point the schedule at a task in the given state.
-        sqlx::query("UPDATE tasks SET state = ?")
+        sqlx::query("UPDATE tasks SET state = $1")
             .bind(state)
             .execute(store.pool())
             .await
@@ -734,7 +734,7 @@ mod tests {
             .fetch_one(store.pool())
             .await
             .unwrap();
-        sqlx::query("UPDATE schedules SET last_task_id = ? WHERE name = ?")
+        sqlx::query("UPDATE schedules SET last_task_id = $1 WHERE name = $2")
             .bind(&task_id)
             .bind(name)
             .execute(store.pool())
@@ -773,7 +773,7 @@ mod tests {
             aerie_store::tasks::finish(store.pool(), &task, "failed", None)
                 .await
                 .unwrap();
-            sqlx::query("UPDATE schedules SET last_task_id = ?, next_run_at = 0 WHERE id = ?")
+            sqlx::query("UPDATE schedules SET last_task_id = $1, next_run_at = 0 WHERE id = $2")
                 .bind(&task)
                 .bind(&created.id)
                 .execute(store.pool())
@@ -797,7 +797,7 @@ mod tests {
         let (context, store) = context().await;
         aerie_store::test_support::insert_machine(store.pool(), "m-1").await;
         let created = schedule_after(&store, "recovering", "done").await;
-        sqlx::query("UPDATE schedules SET failures = 2 WHERE id = ?")
+        sqlx::query("UPDATE schedules SET failures = 2 WHERE id = $1")
             .bind(&created.id)
             .execute(store.pool())
             .await

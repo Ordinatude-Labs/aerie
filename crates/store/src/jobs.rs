@@ -187,7 +187,7 @@ pub struct QueuedJob {
 pub async fn next_queued(pool: &SqlitePool, machine_id: &str) -> Result<Option<QueuedJob>> {
     let row = sqlx::query(
         "SELECT id, argv_json, cwd, risk_class, network_policy, container, container_image \
-         FROM jobs WHERE machine_id = ? AND status = 'queued' ORDER BY created_at, id LIMIT 1",
+         FROM jobs WHERE machine_id = $1 AND status = 'queued' ORDER BY created_at, id LIMIT 1",
     )
     .bind(machine_id)
     .fetch_optional(pool)
@@ -224,7 +224,7 @@ pub async fn next_queued(pool: &SqlitePool, machine_id: &str) -> Result<Option<Q
 /// Returns [`AerieError::NotFound`] when the job does not exist, and
 /// [`AerieError::Storage`] when the query fails.
 pub async fn approval_id(pool: &SqlitePool, job_id: &str) -> Result<Option<String>> {
-    let row = sqlx::query("SELECT approval_id FROM jobs WHERE id = ?")
+    let row = sqlx::query("SELECT approval_id FROM jobs WHERE id = $1")
         .bind(job_id)
         .fetch_optional(pool)
         .await?;
@@ -259,8 +259,8 @@ pub async fn request_cancel_with_reason(
     // when the machine came back — so a caller that was told "cancelled" would see
     // the work run later anyway.
     let queued = sqlx::query(
-        "UPDATE jobs SET cancel_requested = 1, cancel_reason = ? \
-         WHERE id = ? AND status = 'queued'",
+        "UPDATE jobs SET cancel_requested = 1, cancel_reason = $1 \
+         WHERE id = $2 AND status = 'queued'",
     )
     .bind(reason.as_str())
     .bind(job_id)
@@ -273,8 +273,8 @@ pub async fn request_cancel_with_reason(
     }
 
     let result = sqlx::query(
-        "UPDATE jobs SET cancel_requested = 1, cancel_reason = ? \
-         WHERE id = ? AND status = 'running'",
+        "UPDATE jobs SET cancel_requested = 1, cancel_reason = $1 \
+         WHERE id = $2 AND status = 'running'",
     )
     .bind(reason.as_str())
     .bind(job_id)
@@ -296,7 +296,7 @@ pub async fn request_cancel_with_reason(
 /// Returns [`AerieError::Storage`] when the query fails.
 pub async fn pending_cancels(pool: &SqlitePool, machine_id: &str) -> Result<Vec<String>> {
     let rows = sqlx::query(
-        "SELECT id FROM jobs WHERE machine_id = ? AND cancel_requested = 1 \
+        "SELECT id FROM jobs WHERE machine_id = $1 AND cancel_requested = 1 \
          AND status IN ('queued', 'running')",
     )
     .bind(machine_id)
@@ -325,7 +325,7 @@ pub async fn pending_cancel_reasons(
     machine_id: &str,
 ) -> Result<Vec<(String, CancelReason)>> {
     let rows = sqlx::query(
-        "SELECT id, cancel_reason FROM jobs WHERE machine_id = ? AND cancel_requested = 1 \
+        "SELECT id, cancel_reason FROM jobs WHERE machine_id = $1 AND cancel_requested = 1 \
          AND status IN ('queued', 'running')",
     )
     .bind(machine_id)
@@ -350,7 +350,7 @@ pub async fn pending_cancel_reasons(
 ///
 /// Returns [`AerieError::Storage`] when the update fails.
 pub async fn clear_cancel(pool: &SqlitePool, job_id: &str) -> Result<()> {
-    sqlx::query("UPDATE jobs SET cancel_requested = 0, cancel_reason = NULL WHERE id = ?")
+    sqlx::query("UPDATE jobs SET cancel_requested = 0, cancel_reason = NULL WHERE id = $1")
         .bind(job_id)
         .execute(pool)
         .await?;
@@ -368,7 +368,7 @@ pub async fn clear_cancel(pool: &SqlitePool, job_id: &str) -> Result<()> {
 /// Returns [`AerieError::Storage`] when the query fails.
 pub async fn missing_seqs(pool: &SqlitePool, job_id: &str, stream: Stream) -> Result<Vec<i64>> {
     let rows =
-        sqlx::query("SELECT seq FROM job_outputs WHERE job_id = ? AND stream = ? ORDER BY seq")
+        sqlx::query("SELECT seq FROM job_outputs WHERE job_id = $1 AND stream = $2 ORDER BY seq")
             .bind(job_id)
             .bind(stream.as_str())
             .fetch_all(pool)
@@ -401,7 +401,7 @@ pub async fn missing_seqs(pool: &SqlitePool, job_id: &str, stream: Stream) -> Re
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
 pub async fn output_gap(pool: &SqlitePool, job_id: &str) -> Result<bool> {
-    let gap: Option<i64> = sqlx::query_scalar("SELECT output_gap FROM jobs WHERE id = ?")
+    let gap: Option<i64> = sqlx::query_scalar("SELECT output_gap FROM jobs WHERE id = $1")
         .bind(job_id)
         .fetch_optional(pool)
         .await?;
@@ -414,7 +414,7 @@ pub async fn output_gap(pool: &SqlitePool, job_id: &str) -> Result<bool> {
 ///
 /// Returns [`AerieError::Storage`] when the update fails.
 pub async fn mark_output_gap(pool: &SqlitePool, job_id: &str) -> Result<()> {
-    sqlx::query("UPDATE jobs SET output_gap = 1 WHERE id = ?")
+    sqlx::query("UPDATE jobs SET output_gap = 1 WHERE id = $1")
         .bind(job_id)
         .execute(pool)
         .await?;
@@ -427,7 +427,7 @@ pub async fn mark_output_gap(pool: &SqlitePool, job_id: &str) -> Result<()> {
 ///
 /// Returns [`AerieError::NotFound`] when the job does not exist.
 pub async fn job_status(pool: &SqlitePool, job_id: &str) -> Result<(String, Option<i32>)> {
-    let row = sqlx::query("SELECT status, exit_code FROM jobs WHERE id = ?")
+    let row = sqlx::query("SELECT status, exit_code FROM jobs WHERE id = $1")
         .bind(job_id)
         .fetch_optional(pool)
         .await?;
@@ -443,7 +443,7 @@ pub async fn job_status(pool: &SqlitePool, job_id: &str) -> Result<(String, Opti
 /// message that names a job of a different machine must not write output or
 /// settle the job, even though both halves are authenticated.
 pub async fn require_owner(pool: &SqlitePool, job_id: &str, machine_id: &str) -> Result<()> {
-    let owner: Option<String> = sqlx::query_scalar("SELECT machine_id FROM jobs WHERE id = ?")
+    let owner: Option<String> = sqlx::query_scalar("SELECT machine_id FROM jobs WHERE id = $1")
         .bind(job_id)
         .fetch_optional(pool)
         .await?;
@@ -472,7 +472,7 @@ pub async fn set_failure_reason(pool: &SqlitePool, job_id: &str, reason: &str) -
     // One line, bounded, because this text reaches an audit row and a terminal.
     let line = reason.lines().next().unwrap_or_default();
     let text: String = line.chars().take(500).collect();
-    let changed = sqlx::query("UPDATE jobs SET failure_reason = ? WHERE id = ?")
+    let changed = sqlx::query("UPDATE jobs SET failure_reason = $1 WHERE id = $2")
         .bind(&text)
         .bind(job_id)
         .execute(pool)
@@ -491,7 +491,7 @@ pub async fn set_failure_reason(pool: &SqlitePool, job_id: &str, reason: &str) -
 /// Returns a storage error when the read fails.
 pub async fn failure_reason(pool: &SqlitePool, job_id: &str) -> Result<Option<String>> {
     Ok(
-        sqlx::query_scalar("SELECT failure_reason FROM jobs WHERE id = ?")
+        sqlx::query_scalar("SELECT failure_reason FROM jobs WHERE id = $1")
             .bind(job_id)
             .fetch_optional(pool)
             .await?
@@ -516,7 +516,7 @@ pub async fn settle_machine_jobs(
     reason: &str,
 ) -> Result<Vec<String>> {
     let ids: Vec<String> = sqlx::query_scalar(
-        "SELECT id FROM jobs WHERE machine_id = ? AND status = 'running' ORDER BY created_at",
+        "SELECT id FROM jobs WHERE machine_id = $1 AND status = 'running' ORDER BY created_at",
     )
     .bind(machine_id)
     .fetch_all(pool)
@@ -541,8 +541,8 @@ pub fn is_terminal(status: &str) -> bool {
 /// Returns [`AerieError::Storage`] when the update fails.
 pub async fn touch_machine(pool: &SqlitePool, machine_id: &aerie_core::MachineId) -> Result<()> {
     sqlx::query(
-        "UPDATE machines SET last_seen = ?, status = 'active' \
-         WHERE id = ? AND status IN ('pending', 'active')",
+        "UPDATE machines SET last_seen = $1, status = 'active' \
+         WHERE id = $2 AND status IN ('pending', 'active')",
     )
     .bind(now_unix())
     .bind(machine_id.to_string())
@@ -581,7 +581,7 @@ pub async fn list_machines(pool: &SqlitePool) -> Result<Vec<MachineRow>> {
 ///
 /// Returns [`AerieError::NotFound`] when the machine is not enrolled.
 pub async fn machine_status(pool: &SqlitePool, machine_id: &str) -> Result<String> {
-    let row = sqlx::query("SELECT status FROM machines WHERE id = ?")
+    let row = sqlx::query("SELECT status FROM machines WHERE id = $1")
         .bind(machine_id)
         .fetch_optional(pool)
         .await?;
@@ -608,7 +608,7 @@ pub async fn set_machine_status(
         )));
     }
     let previous = machine_status(pool, machine_id).await?;
-    sqlx::query("UPDATE machines SET status = ? WHERE id = ?")
+    sqlx::query("UPDATE machines SET status = $1 WHERE id = $2")
         .bind(status)
         .bind(machine_id)
         .execute(pool)
@@ -625,7 +625,7 @@ pub async fn set_machine_status(
 /// Returns [`AerieError::NotFound`] when the machine is not enrolled.
 pub async fn machine_integrity(pool: &SqlitePool, machine_id: &str) -> Result<String> {
     let row = sqlx::query(
-        "SELECT COALESCE(integrity_hash, '') AS integrity_hash FROM machines WHERE id = ?",
+        "SELECT COALESCE(integrity_hash, '') AS integrity_hash FROM machines WHERE id = $1",
     )
     .bind(machine_id)
     .fetch_optional(pool)
@@ -646,8 +646,8 @@ pub async fn machine_integrity(pool: &SqlitePool, machine_id: &str) -> Result<St
 /// Returns [`AerieError::Storage`] when the update fails.
 pub async fn record_integrity(pool: &SqlitePool, machine_id: &str, hash: &str) -> Result<()> {
     sqlx::query(
-        "UPDATE machines SET integrity_hash = ? \
-         WHERE id = ? AND (integrity_hash IS NULL OR integrity_hash = '')",
+        "UPDATE machines SET integrity_hash = $1 \
+         WHERE id = $2 AND (integrity_hash IS NULL OR integrity_hash = '')",
     )
     .bind(hash)
     .bind(machine_id)
@@ -668,7 +668,7 @@ pub async fn record_integrity(pool: &SqlitePool, machine_id: &str, hash: &str) -
 pub async fn ensure_local_machine(pool: &SqlitePool, machine_id: &str) -> Result<()> {
     sqlx::query(
         "INSERT INTO machines (id, name, hostname, os, arch, agent_version, status, created_at) \
-         VALUES (?, ?, ?, ?, ?, ?, 'active', ?) ON CONFLICT (id) DO NOTHING",
+         VALUES ($1, $2, $3, $4, $5, $6, 'active', $7) ON CONFLICT (id) DO NOTHING",
     )
     .bind(machine_id)
     .bind(machine_id)
@@ -697,7 +697,7 @@ pub async fn create_job(pool: &SqlitePool, job: &NewJob<'_>, job_id: &str) -> Re
     sqlx::query(
         "INSERT INTO jobs (id, machine_id, conversation_id, kind, argv_json, cwd, env_json, \
          risk_class, network_policy, status, requested_by, created_at, container, \
-         container_image) VALUES (?, ?, ?, 'exec', ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?) \
+         container_image) VALUES ($1, $2, $3, 'exec', $4, $5, $6, $7, $8, 'queued', $9, $10, $11, $12) \
          ON CONFLICT (id) DO NOTHING",
     )
     .bind(job_id)
@@ -724,7 +724,7 @@ pub async fn create_job(pool: &SqlitePool, job: &NewJob<'_>, job_id: &str) -> Re
 /// Returns [`AerieError::NotFound`] when the job does not exist.
 pub async fn mark_running(pool: &SqlitePool, job_id: &str) -> Result<()> {
     let result = sqlx::query(
-        "UPDATE jobs SET status = 'running', started_at = ? WHERE id = ? AND status = 'queued'",
+        "UPDATE jobs SET status = 'running', started_at = $1 WHERE id = $2 AND status = 'queued'",
     )
     .bind(now_unix())
     .bind(job_id)
@@ -754,7 +754,7 @@ pub async fn append_output(
     bytes: &[u8],
 ) -> Result<()> {
     let previous: Option<i64> =
-        sqlx::query_scalar("SELECT MAX(seq) FROM job_outputs WHERE job_id = ? AND stream = ?")
+        sqlx::query_scalar("SELECT MAX(seq) FROM job_outputs WHERE job_id = $1 AND stream = $2")
             .bind(job_id)
             .bind(stream.as_str())
             .fetch_one(pool)
@@ -768,7 +768,7 @@ pub async fn append_output(
     }
 
     let inline_total: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(data_len), 0) FROM job_outputs WHERE job_id = ? AND stream = ?",
+        "SELECT COALESCE(SUM(data_len), 0) FROM job_outputs WHERE job_id = $1 AND stream = $2",
     )
     .bind(job_id)
     .bind(stream.as_str())
@@ -840,7 +840,7 @@ async fn insert_row(pool: &SqlitePool, row: ChunkRow<'_>) -> Result<()> {
     let text = String::from_utf8_lossy(data).into_owned();
     sqlx::query(
         "INSERT INTO job_outputs (job_id, seq, stream, data, data_len, spill_path, spill_offset, \
-         chunk_sha256, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         chunk_sha256, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     )
     .bind(job_id)
     .bind(seq)
@@ -928,7 +928,7 @@ pub async fn read_tail(
     max_bytes: usize,
 ) -> Result<String> {
     let spill: Option<String> = sqlx::query_scalar(
-        "SELECT spill_path FROM job_outputs WHERE job_id = ? AND stream = ? \
+        "SELECT spill_path FROM job_outputs WHERE job_id = $1 AND stream = $2 \
          AND spill_path IS NOT NULL ORDER BY seq DESC LIMIT 1",
     )
     .bind(job_id)
@@ -946,7 +946,7 @@ pub async fn read_tail(
     }
     if out.len() < max_bytes {
         let rows = sqlx::query(
-            "SELECT data FROM job_outputs WHERE job_id = ? AND stream = ? AND data_len > 0 \
+            "SELECT data FROM job_outputs WHERE job_id = $1 AND stream = $2 AND data_len > 0 \
              ORDER BY seq ASC",
         )
         .bind(job_id)
@@ -980,7 +980,7 @@ pub async fn finish_job(
     signal: Option<i32>,
 ) -> Result<()> {
     sqlx::query(
-        "UPDATE jobs SET status = ?, exit_code = ?, signal = ?, finished_at = ? WHERE id = ?",
+        "UPDATE jobs SET status = $1, exit_code = $2, signal = $3, finished_at = $4 WHERE id = $5",
     )
     .bind(status.as_str())
     .bind(exit_code)
@@ -991,7 +991,7 @@ pub async fn finish_job(
     .await?;
 
     let rows = sqlx::query(
-        "SELECT stream, chunk_sha256 FROM job_outputs WHERE job_id = ? ORDER BY stream, seq",
+        "SELECT stream, chunk_sha256 FROM job_outputs WHERE job_id = $1 ORDER BY stream, seq",
     )
     .bind(job_id)
     .fetch_all(pool)
@@ -1005,7 +1005,7 @@ pub async fn finish_job(
         let chunk: String = row.try_get("chunk_sha256")?;
         chain = sha256_hex(format!("{chain}{chunk}").as_bytes());
         let len: i64 = sqlx::query_scalar(
-            "SELECT data_len FROM job_outputs WHERE job_id = ? AND stream = ? AND chunk_sha256 = ?",
+            "SELECT data_len FROM job_outputs WHERE job_id = $1 AND stream = $2 AND chunk_sha256 = $3",
         )
         .bind(job_id)
         .bind(&stream)
@@ -1020,7 +1020,7 @@ pub async fn finish_job(
         }
     }
     let spilled: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM job_outputs WHERE job_id = ? AND spill_path IS NOT NULL",
+        "SELECT COUNT(*) FROM job_outputs WHERE job_id = $1 AND spill_path IS NOT NULL",
     )
     .bind(job_id)
     .fetch_one(pool)
@@ -1028,7 +1028,7 @@ pub async fn finish_job(
 
     sqlx::query(
         "INSERT INTO job_summaries (job_id, output_chain_sha256, stdout_bytes, stderr_bytes, \
-         spilled, truncated, created_at) VALUES (?, ?, ?, ?, ?, 0, ?) \
+         spilled, truncated, created_at) VALUES ($1, $2, $3, $4, $5, 0, $6) \
          ON CONFLICT (job_id) DO UPDATE SET output_chain_sha256 = excluded.output_chain_sha256, \
          stdout_bytes = excluded.stdout_bytes, stderr_bytes = excluded.stderr_bytes, \
          spilled = excluded.spilled",
@@ -1069,7 +1069,7 @@ mod tests {
         let machine_id = "machine-1";
         sqlx::query(
             "INSERT INTO machines (id, name, hostname, os, arch, agent_version, status, created_at) \
-             VALUES (?, 'm', 'h', 'linux', 'x86_64', '0', 'active', 0)",
+             VALUES ($1, 'm', 'h', 'linux', 'x86_64', '0', 'active', 0)",
         )
         .bind(machine_id)
         .execute(store.pool())
@@ -1085,7 +1085,7 @@ mod tests {
     async fn insert_machine(store: &Store, id: &str) {
         sqlx::query(
             "INSERT INTO machines (id, name, hostname, os, arch, agent_version, status, created_at) \
-             VALUES (?, 'm', 'h', 'linux', 'x86_64', '0', 'active', 0)",
+             VALUES ($1, 'm', 'h', 'linux', 'x86_64', '0', 'active', 0)",
         )
         .bind(id)
         .execute(store.pool())
@@ -1182,7 +1182,7 @@ mod tests {
         .await
         .unwrap();
         let (data, len, spill): (String, i64, Option<String>) =
-            sqlx::query_as("SELECT data, data_len, spill_path FROM job_outputs WHERE job_id = ?")
+            sqlx::query_as("SELECT data, data_len, spill_path FROM job_outputs WHERE job_id = $1")
                 .bind(&job)
                 .fetch_one(store.pool())
                 .await
@@ -1202,7 +1202,7 @@ mod tests {
             .await
             .unwrap();
         let rows: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM job_outputs WHERE job_id = ? AND spill_path IS NOT NULL",
+            "SELECT COUNT(*) FROM job_outputs WHERE job_id = $1 AND spill_path IS NOT NULL",
         )
         .bind(&job)
         .fetch_one(store.pool())
@@ -1225,7 +1225,7 @@ mod tests {
              a zero length with a full chunk means the write did not land"
         );
         let inline: i64 = sqlx::query_scalar(
-            "SELECT data_len FROM job_outputs WHERE job_id = ? AND spill_path IS NOT NULL",
+            "SELECT data_len FROM job_outputs WHERE job_id = $1 AND spill_path IS NOT NULL",
         )
         .bind(&job)
         .fetch_one(store.pool())
@@ -1348,7 +1348,7 @@ mod tests {
             .await
             .unwrap();
         let (chain, out_bytes, spilled): (String, i64, i64) = sqlx::query_as(
-            "SELECT output_chain_sha256, stdout_bytes, spilled FROM job_summaries WHERE job_id = ?",
+            "SELECT output_chain_sha256, stdout_bytes, spilled FROM job_summaries WHERE job_id = $1",
         )
         .bind(&job)
         .fetch_one(store.pool())
@@ -1455,7 +1455,7 @@ mod tests {
                 .is_empty()
         );
         let stored: Option<String> =
-            sqlx::query_scalar("SELECT cancel_reason FROM jobs WHERE id = ?")
+            sqlx::query_scalar("SELECT cancel_reason FROM jobs WHERE id = $1")
                 .bind(&job)
                 .fetch_one(store.pool())
                 .await
@@ -1481,7 +1481,7 @@ mod tests {
         mark_running(store.pool(), &job).await.unwrap();
         request_cancel(store.pool(), &job).await.unwrap();
         // The CHECK refuses an unknown code on the normal path.
-        let refused = sqlx::query("UPDATE jobs SET cancel_reason = 'mystery' WHERE id = ?")
+        let refused = sqlx::query("UPDATE jobs SET cancel_reason = 'mystery' WHERE id = $1")
             .bind(&job)
             .execute(store.pool())
             .await;
@@ -1494,7 +1494,7 @@ mod tests {
             .execute(&mut *conn)
             .await
             .unwrap();
-        sqlx::query("UPDATE jobs SET cancel_reason = 'mystery' WHERE id = ?")
+        sqlx::query("UPDATE jobs SET cancel_reason = 'mystery' WHERE id = $1")
             .bind(&job)
             .execute(&mut *conn)
             .await
@@ -1583,7 +1583,7 @@ mod tests {
         // The audit query still finds a gap that reached the table another way.
         sqlx::query(
             "INSERT INTO job_outputs (job_id, seq, stream, data, data_len, chunk_sha256, created_at) \
-             VALUES (?, 3, 'stdout', 'd', 1, 'x', 0)",
+             VALUES ($1, 3, 'stdout', 'd', 1, 'x', 0)",
         )
         .bind(&job)
         .execute(store.pool())
@@ -1602,7 +1602,7 @@ mod tests {
                 .is_empty()
         );
         mark_output_gap(store.pool(), &job).await.unwrap();
-        let gap: i64 = sqlx::query_scalar("SELECT output_gap FROM jobs WHERE id = ?")
+        let gap: i64 = sqlx::query_scalar("SELECT output_gap FROM jobs WHERE id = $1")
             .bind(&job)
             .fetch_one(store.pool())
             .await
@@ -1624,7 +1624,7 @@ mod tests {
     async fn a_plaintext_machine_secret_is_refused() {
         let (store, _dir, machine) = store_with_machine().await;
         let result = sqlx::query(
-            "INSERT INTO machine_secrets (machine_id, secret_hash, created_at) VALUES (?, 'short', 0)",
+            "INSERT INTO machine_secrets (machine_id, secret_hash, created_at) VALUES ($1, 'short', 0)",
         )
         .bind(&machine)
         .execute(store.pool())

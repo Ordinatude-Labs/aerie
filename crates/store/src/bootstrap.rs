@@ -61,7 +61,7 @@ pub async fn bootstrap_owner(
     let now = now_unix();
     sqlx::query(
         "INSERT INTO users (id, username, password_hash, role, disabled, created_at) \
-         VALUES (?, ?, ?, 'owner', 0, ?)",
+         VALUES ($1, $2, $3, 'owner', 0, $4)",
     )
     .bind(user_id.to_string())
     .bind(username)
@@ -69,14 +69,14 @@ pub async fn bootstrap_owner(
     .bind(now)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("INSERT INTO workspaces (id, name, is_default, created_at) VALUES (?, ?, 1, ?)")
+    sqlx::query("INSERT INTO workspaces (id, name, is_default, created_at) VALUES ($1, $2, 1, $3)")
         .bind(workspace_id.to_string())
         .bind(workspace_name)
         .bind(now)
         .execute(&mut *tx)
         .await?;
     sqlx::query(
-        "INSERT INTO setup_state (id, step, completed_at, completed_by) VALUES (1, 'owner', ?, ?)",
+        "INSERT INTO setup_state (id, step, completed_at, completed_by) VALUES (1, 'owner', $1, $2)",
     )
     .bind(now)
     .bind(user_id.to_string())

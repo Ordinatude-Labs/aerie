@@ -201,7 +201,7 @@ fn plugin_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Plugin> {
 /// [`AerieError::Invalid`] when the row holds no document.
 pub async fn manifest(pool: &SqlitePool, plugin: &str) -> Result<Manifest> {
     let text: Option<Option<String>> =
-        sqlx::query_scalar("SELECT manifest_json FROM plugins WHERE id = ?")
+        sqlx::query_scalar("SELECT manifest_json FROM plugins WHERE id = $1")
             .bind(plugin)
             .fetch_optional(pool)
             .await?;
@@ -270,7 +270,7 @@ pub async fn install(
     let now = now_unix();
     let mut tx = pool.begin().await?;
     let duplicate: Option<String> =
-        sqlx::query_scalar("SELECT id FROM plugins WHERE plugin_id = ? AND version = ?")
+        sqlx::query_scalar("SELECT id FROM plugins WHERE plugin_id = $1 AND version = $2")
             .bind(&manifest.id)
             .bind(&manifest.version)
             .fetch_optional(&mut *tx)
@@ -287,7 +287,7 @@ pub async fn install(
         .map_err(|error| AerieError::Internal(format!("plugin manifest to json: {error}")))?;
     sqlx::query(&format!(
         "INSERT INTO plugins ({COLUMNS}) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)"
     ))
     .bind(&id)
     .bind(&manifest.id)
@@ -306,7 +306,7 @@ pub async fn install(
     .bind(now)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("UPDATE plugins SET manifest_json = ? WHERE id = ?")
+    sqlx::query("UPDATE plugins SET manifest_json = $1 WHERE id = $2")
         .bind(&manifest_json)
         .bind(&id)
         .execute(&mut *tx)
@@ -314,7 +314,7 @@ pub async fn install(
     for (kind, value) in declared_permissions(manifest) {
         sqlx::query(
             "INSERT INTO plugin_permissions (plugin_id, permission_type, value) \
-             VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+             VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
         )
         .bind(&id)
         .bind(kind.as_str())
@@ -378,7 +378,7 @@ pub async fn record_tools(
         ToolName::parse(tool_name)?;
     }
     let mut tx = pool.begin().await?;
-    let existing: Option<String> = sqlx::query_scalar("SELECT id FROM plugins WHERE id = ?")
+    let existing: Option<String> = sqlx::query_scalar("SELECT id FROM plugins WHERE id = $1")
         .bind(plugin)
         .fetch_optional(&mut *tx)
         .await?;
@@ -386,14 +386,14 @@ pub async fn record_tools(
         tx.rollback().await?;
         return Err(AerieError::NotFound(format!("plugin {plugin}")));
     }
-    sqlx::query("DELETE FROM plugin_tools WHERE plugin_id = ?")
+    sqlx::query("DELETE FROM plugin_tools WHERE plugin_id = $1")
         .bind(plugin)
         .execute(&mut *tx)
         .await?;
     for (tool_name, schema_json) in tools {
         sqlx::query(
             "INSERT INTO plugin_tools (plugin_id, tool_name, schema_json, enabled) \
-             VALUES (?, ?, ?, ?) \
+             VALUES ($1, $2, $3, $4) \
              ON CONFLICT (plugin_id, tool_name) DO UPDATE SET \
                  schema_json = excluded.schema_json, \
                  enabled = excluded.enabled",
@@ -405,7 +405,7 @@ pub async fn record_tools(
         .execute(&mut *tx)
         .await?;
     }
-    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM plugin_tools WHERE plugin_id = ?")
+    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM plugin_tools WHERE plugin_id = $1")
         .bind(plugin)
         .fetch_one(&mut *tx)
         .await?;
@@ -433,7 +433,7 @@ pub async fn record_tools(
 /// a query or a write fails.
 pub async fn set_state(pool: &SqlitePool, plugin: &str, state: State) -> Result<Plugin> {
     let mut tx = pool.begin().await?;
-    let row = sqlx::query(&format!("SELECT {COLUMNS} FROM plugins WHERE id = ?"))
+    let row = sqlx::query(&format!("SELECT {COLUMNS} FROM plugins WHERE id = $1"))
         .bind(plugin)
         .fetch_optional(&mut *tx)
         .await?;
@@ -447,7 +447,7 @@ pub async fn set_state(pool: &SqlitePool, plugin: &str, state: State) -> Result<
         )));
     }
     let now = now_unix();
-    sqlx::query("UPDATE plugins SET state = ?, updated_at = ? WHERE id = ?")
+    sqlx::query("UPDATE plugins SET state = $1, updated_at = $2 WHERE id = $3")
         .bind(state.as_str())
         .bind(now)
         .bind(plugin)
@@ -488,7 +488,7 @@ pub async fn tools(pool: &SqlitePool) -> Result<Vec<(String, Tool)>> {
     let rows = sqlx::query(
         "SELECT p.name AS plugin_name, t.plugin_id, t.tool_name, t.schema_json, t.enabled \
          FROM plugin_tools t JOIN plugins p ON p.id = t.plugin_id \
-         WHERE p.state = ? AND p.enabled = 1 AND t.enabled = 1 \
+         WHERE p.state = $1 AND p.enabled = 1 AND t.enabled = 1 \
          ORDER BY p.name ASC, t.tool_name ASC",
     )
     .bind(State::Installed.as_str())
@@ -517,7 +517,7 @@ pub async fn tools(pool: &SqlitePool) -> Result<Vec<(String, Tool)>> {
 /// [`AerieError::Integrity`] when a stored state is not one that the schema
 /// allows.
 pub async fn get(pool: &SqlitePool, plugin: &str) -> Result<Option<Plugin>> {
-    let row = sqlx::query(&format!("SELECT {COLUMNS} FROM plugins WHERE id = ?"))
+    let row = sqlx::query(&format!("SELECT {COLUMNS} FROM plugins WHERE id = $1"))
         .bind(plugin)
         .fetch_optional(pool)
         .await?;
@@ -555,7 +555,7 @@ pub async fn list(pool: &SqlitePool) -> Result<Vec<Plugin>> {
 pub async fn permissions(pool: &SqlitePool, plugin: &str) -> Result<Vec<(PermissionKind, String)>> {
     let rows = sqlx::query(
         "SELECT permission_type, value FROM plugin_permissions \
-         WHERE plugin_id = ? ORDER BY permission_type ASC, value ASC",
+         WHERE plugin_id = $1 ORDER BY permission_type ASC, value ASC",
     )
     .bind(plugin)
     .fetch_all(pool)
@@ -631,7 +631,7 @@ mod tests {
         assert_eq!(stored.version, PLUGIN_VERSION);
 
         // A hand edit of the stored document stops the plugin from starting.
-        sqlx::query("UPDATE plugins SET manifest_json = ? WHERE id = ?")
+        sqlx::query("UPDATE plugins SET manifest_json = $1 WHERE id = $2")
             .bind(r#"{"id":"tampered"}"#)
             .bind(&plugin.id)
             .execute(store.pool())
@@ -650,7 +650,7 @@ mod tests {
     async fn a_row_without_a_manifest_is_refused_with_the_reason() {
         let store = store().await;
         let plugin = installed(store.pool()).await;
-        sqlx::query("UPDATE plugins SET manifest_json = NULL WHERE id = ?")
+        sqlx::query("UPDATE plugins SET manifest_json = NULL WHERE id = $1")
             .bind(&plugin.id)
             .execute(store.pool())
             .await
@@ -723,7 +723,7 @@ mod tests {
 
         let undeclared: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM plugin_permissions \
-             WHERE plugin_id = ? AND value = 'other.invalid'",
+             WHERE plugin_id = $1 AND value = 'other.invalid'",
         )
         .bind(&plugin.id)
         .fetch_one(pool)
@@ -791,7 +791,7 @@ mod tests {
         let pool = store.pool();
         let plugin = installed(pool).await;
 
-        let error = sqlx::query("DELETE FROM plugins WHERE id = ?")
+        let error = sqlx::query("DELETE FROM plugins WHERE id = $1")
             .bind(&plugin.id)
             .execute(pool)
             .await

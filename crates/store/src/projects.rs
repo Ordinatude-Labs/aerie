@@ -52,7 +52,7 @@ pub async fn create(pool: &SqlitePool, name: &str) -> Result<Project> {
         )));
     }
     let id = uuid::Uuid::new_v4().to_string();
-    sqlx::query("INSERT INTO projects (id, name, created_at) VALUES (?, ?, ?)")
+    sqlx::query("INSERT INTO projects (id, name, created_at) VALUES ($1, $2, $3)")
         .bind(&id)
         .bind(name)
         .bind(now_unix())
@@ -88,7 +88,7 @@ pub async fn get(pool: &SqlitePool, name: &str) -> Result<Project> {
 }
 
 /// The columns every read of a project shares.
-const SELECT: &str = "SELECT id, name, repository, daily_call_budget, daily_token_budget FROM projects WHERE name =?";
+const SELECT: &str = "SELECT id, name, repository, daily_call_budget, daily_token_budget FROM projects WHERE name =$1";
 
 /// Turns one row into a project.
 fn project_of_row(row: &sqlx::sqlite::SqliteRow) -> Result<Project> {
@@ -161,8 +161,8 @@ pub async fn set_scope(
     }
     let project = get(pool, name).await?;
     sqlx::query(
-        "UPDATE projects SET repository = ?, daily_call_budget = ?, daily_token_budget = ? \
-         WHERE id = ?",
+        "UPDATE projects SET repository = $1, daily_call_budget = $2, daily_token_budget = $3 \
+         WHERE id = $4",
     )
     .bind(&repository)
     .bind(daily_call_budget)
@@ -179,12 +179,13 @@ pub async fn set_scope(
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
 pub async fn spend_on(pool: &SqlitePool, project_id: &str, day: &str) -> Result<Spend> {
-    let row: Option<(i64, i64)> =
-        sqlx::query_as("SELECT calls, tokens FROM project_usage WHERE project_id = ? AND day = ?")
-            .bind(project_id)
-            .bind(day)
-            .fetch_optional(pool)
-            .await?;
+    let row: Option<(i64, i64)> = sqlx::query_as(
+        "SELECT calls, tokens FROM project_usage WHERE project_id = $1 AND day = $2",
+    )
+    .bind(project_id)
+    .bind(day)
+    .fetch_optional(pool)
+    .await?;
     Ok(match row {
         Some((calls, tokens)) => Spend { calls, tokens },
         None => Spend::default(),
@@ -204,7 +205,7 @@ pub async fn record_spend(
     tokens: i64,
 ) -> Result<()> {
     sqlx::query(
-        "INSERT INTO project_usage (project_id, day, calls, tokens) VALUES (?, ?, ?, ?) \
+        "INSERT INTO project_usage (project_id, day, calls, tokens) VALUES ($1, $2, $3, $4) \
          ON CONFLICT (project_id, day) DO UPDATE SET calls = calls + excluded.calls, \
          tokens = tokens + excluded.tokens",
     )
@@ -261,7 +262,7 @@ pub async fn bind_key(pool: &SqlitePool, key_id: &str, project: Option<&str>) ->
         Some(name) => Some(get(pool, name).await?.id),
         None => None,
     };
-    let result = sqlx::query("UPDATE api_keys SET project_id = ? WHERE id = ?")
+    let result = sqlx::query("UPDATE api_keys SET project_id = $1 WHERE id = $2")
         .bind(project_id)
         .bind(key_id)
         .execute(pool)
@@ -280,7 +281,7 @@ pub async fn bind_key(pool: &SqlitePool, key_id: &str, project: Option<&str>) ->
 pub async fn project_of_key(pool: &SqlitePool, key_id: &str) -> Result<Option<String>> {
     let name: Option<Option<String>> = sqlx::query_scalar(
         "SELECT projects.name FROM api_keys LEFT JOIN projects ON projects.id = api_keys.project_id \
-         WHERE api_keys.id = ?",
+         WHERE api_keys.id = $1",
     )
     .bind(key_id)
     .fetch_optional(pool)

@@ -340,7 +340,7 @@ pub async fn enrol_tpm(pool: &SqlitePool, master: &[u8; 32], label: &str) -> Res
     let result = sqlx::query(
         "INSERT INTO key_envelopes \
          (method, label, kdf, kdf_params, salt_hex, wrapped_key, verifier, created_at) \
-         VALUES ('tpm', ?, 'none', '', '', ?, '', ?)",
+         VALUES ('tpm', $1, 'none', '', '', $2, '', $3)",
     )
     .bind(label)
     .bind(format!("{}|{}", blob.private_hex, blob.public_hex))
@@ -388,7 +388,7 @@ pub async fn unlock_tpm(pool: &SqlitePool) -> Result<[u8; 32]> {
         public_hex: public_hex.to_owned(),
     })?;
     sqlx::query(
-        "UPDATE key_envelopes SET last_used_at = ? WHERE method = 'tpm' AND revoked_at IS NULL",
+        "UPDATE key_envelopes SET last_used_at = $1 WHERE method = 'tpm' AND revoked_at IS NULL",
     )
     .bind(now_unix())
     .execute(pool)

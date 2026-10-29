@@ -120,7 +120,7 @@ fn proposal_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Proposal> {
 /// Reads one proposal inside a transaction.
 async fn proposal_in_tx(tx: &mut Transaction<'_, Sqlite>, id: &str) -> Result<Proposal> {
     let row = sqlx::query(&format!(
-        "SELECT {COLUMNS} FROM ac_gap_proposal WHERE id = ?"
+        "SELECT {COLUMNS} FROM ac_gap_proposal WHERE id = $1"
     ))
     .bind(id)
     .fetch_optional(&mut **tx)
@@ -191,7 +191,7 @@ pub async fn propose(
     }
     let mut tx = pool.begin().await?;
     let existing: Option<String> =
-        sqlx::query_scalar("SELECT id FROM acceptance_criteria WHERE id = ? AND project = ?")
+        sqlx::query_scalar("SELECT id FROM acceptance_criteria WHERE id = $1 AND project = $2")
             .bind(proposed_id)
             .bind(project)
             .fetch_optional(&mut *tx)
@@ -204,7 +204,7 @@ pub async fn propose(
     }
     let duplicate: Option<String> = sqlx::query_scalar(
         "SELECT id FROM ac_gap_proposal \
-         WHERE project = ? AND proposed_id = ? AND state = 'open'",
+         WHERE project = $1 AND proposed_id = $2 AND state = 'open'",
     )
     .bind(project)
     .bind(proposed_id)
@@ -222,7 +222,7 @@ pub async fn propose(
         "INSERT INTO ac_gap_proposal \
              (id, project, proposed_id, text, reason, positive_case, negative_case, \
               reporter, state, created_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
     )
     .bind(&id)
     .bind(project)
@@ -292,7 +292,7 @@ async fn decide(
     }
     if target == State::Accepted {
         let existing: Option<String> =
-            sqlx::query_scalar("SELECT id FROM acceptance_criteria WHERE id = ? AND project = ?")
+            sqlx::query_scalar("SELECT id FROM acceptance_criteria WHERE id = $1 AND project = $2")
                 .bind(&proposal.proposed_id)
                 .bind(&proposal.project)
                 .fetch_optional(&mut *tx)
@@ -307,8 +307,8 @@ async fn decide(
     }
     let now = now_unix();
     let updated = sqlx::query(
-        "UPDATE ac_gap_proposal SET state = ?, decided_by = ?, decided_at = ? \
-         WHERE id = ? AND state = ?",
+        "UPDATE ac_gap_proposal SET state = $1, decided_by = $2, decided_at = $3 \
+         WHERE id = $4 AND state = $5",
     )
     .bind(target.as_str())
     .bind(decided_by)
@@ -327,7 +327,7 @@ async fn decide(
         sqlx::query(
             "INSERT INTO acceptance_criteria \
                  (id, project, text, positive_case, negative_case, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?)",
+             VALUES ($1, $2, $3, $4, $5, $6)",
         )
         .bind(&proposal.proposed_id)
         .bind(&proposal.project)
@@ -406,7 +406,7 @@ fn decide_by<'a>(proposal_id: &str, decided_by: &'a str) -> Result<&'a str> {
 /// Returns [`AerieError::Storage`] when the query fails.
 pub async fn open_proposals(pool: &SqlitePool, project: &str) -> Result<Vec<Proposal>> {
     let rows = sqlx::query(&format!(
-        "SELECT {COLUMNS} FROM ac_gap_proposal WHERE project = ? AND state = ? \
+        "SELECT {COLUMNS} FROM ac_gap_proposal WHERE project = $1 AND state = $2 \
          ORDER BY created_at ASC, id ASC"
     ))
     .bind(project)
@@ -425,7 +425,7 @@ pub async fn open_proposals(pool: &SqlitePool, project: &str) -> Result<Vec<Prop
 /// allows.
 pub async fn get(pool: &SqlitePool, id: &str) -> Result<Option<Proposal>> {
     let row = sqlx::query(&format!(
-        "SELECT {COLUMNS} FROM ac_gap_proposal WHERE id = ?"
+        "SELECT {COLUMNS} FROM ac_gap_proposal WHERE id = $1"
     ))
     .bind(id)
     .fetch_optional(pool)
@@ -662,7 +662,7 @@ mod tests {
         let pool = store.pool();
         let proposal = file(pool, "AC-LOBBY-001").await;
 
-        let error = sqlx::query("DELETE FROM ac_gap_proposal WHERE id = ?")
+        let error = sqlx::query("DELETE FROM ac_gap_proposal WHERE id = $1")
             .bind(&proposal.id)
             .execute(pool)
             .await
@@ -689,7 +689,7 @@ mod tests {
         let proposal = file(pool, "AC-LOBBY-001").await;
 
         let detail: String =
-            sqlx::query_scalar("SELECT detail_json FROM audit_events WHERE action = ?")
+            sqlx::query_scalar("SELECT detail_json FROM audit_events WHERE action = $1")
                 .bind("criteria.gap_proposed")
                 .fetch_one(pool)
                 .await

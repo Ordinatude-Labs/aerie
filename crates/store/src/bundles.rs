@@ -89,7 +89,7 @@ async fn record(
     }
     let id = uuid::Uuid::new_v4().to_string();
     let sql = format!(
-        "INSERT INTO {table} (id, name, version, manifest_sha256, status) VALUES (?, ?, ?, ?, ?)"
+        "INSERT INTO {table} (id, name, version, manifest_sha256, status) VALUES ($1, $2, $3, $4, $5)"
     );
     sqlx::query(&sql)
         .bind(&id)
@@ -122,7 +122,7 @@ pub async fn applied_prompt_bundle(pool: &SqlitePool, name: &str) -> Result<Bund
 
 async fn applied(pool: &SqlitePool, table: &str, name: &str) -> Result<BundleRef> {
     let sql = format!(
-        "SELECT id, name, version, manifest_sha256 FROM {table} WHERE name = ? AND status = 'applied' ORDER BY applied_at DESC LIMIT 1"
+        "SELECT id, name, version, manifest_sha256 FROM {table} WHERE name = $1 AND status = 'applied' ORDER BY applied_at DESC LIMIT 1"
     );
     let row = sqlx::query(&sql)
         .bind(name)
@@ -170,7 +170,7 @@ pub async fn start_run(
     sqlx::query(
         "INSERT INTO runs (id, conversation_id, policy_bundle_id, policy_bundle_version, \
          policy_bundle_sha256, prompt_bundle_id, prompt_bundle_version, prompt_bundle_sha256, created_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     )
     .bind(&id)
     .bind(conversation_id)
@@ -226,7 +226,7 @@ mod tests {
         .unwrap();
         let row = sqlx::query(
             "SELECT policy_bundle_version, prompt_bundle_version, policy_bundle_sha256 \
-             FROM runs WHERE id = ?",
+             FROM runs WHERE id = $1",
         )
         .bind(&run)
         .fetch_one(store.pool())

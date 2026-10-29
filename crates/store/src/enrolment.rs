@@ -117,7 +117,7 @@ pub async fn issue_token(
     let expires_at = now.saturating_add(lifetime_secs);
     sqlx::query(
         "INSERT INTO enrollment_tokens (id, token_hash, hint, uses_left, expires_at, created_by, \
-         created_at) VALUES (?, ?, ?, 1, ?, ?, ?)",
+         created_at) VALUES ($1, $2, $3, 1, $4, $5, $6)",
     )
     .bind(&id)
     .bind(hash_secret(&token))
@@ -143,8 +143,8 @@ async fn spend_token(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, token: &str) 
     check_token_shape(token)?;
     let now = now_unix();
     let result = sqlx::query(
-        "UPDATE enrollment_tokens SET uses_left = uses_left - 1, used_at = ? \
-         WHERE token_hash = ? AND uses_left > 0 AND expires_at > ?",
+        "UPDATE enrollment_tokens SET uses_left = uses_left - 1, used_at = $1 \
+         WHERE token_hash = $2 AND uses_left > 0 AND expires_at > $3",
     )
     .bind(now)
     .bind(hash_secret(token))
@@ -193,7 +193,7 @@ pub async fn enrol_machine(
     }
     sqlx::query(
         "INSERT INTO machines (id, name, hostname, os, arch, agent_version, integrity_hash, status, \
-         enrolment_attempt, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
+         enrolment_attempt, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', $8, $9)",
     )
     .bind(machine_id.to_string())
     .bind(&request.hostname)
@@ -207,14 +207,14 @@ pub async fn enrol_machine(
     .execute(&mut *tx)
     .await?;
     sqlx::query(
-        "INSERT INTO machine_secrets (machine_id, secret_hash, created_at) VALUES (?, ?, ?)",
+        "INSERT INTO machine_secrets (machine_id, secret_hash, created_at) VALUES ($1, $2, $3)",
     )
     .bind(machine_id.to_string())
     .bind(hash_secret(&secret))
     .bind(now_unix())
     .execute(&mut *tx)
     .await?;
-    sqlx::query("UPDATE enrollment_tokens SET machine_id = ? WHERE token_hash = ?")
+    sqlx::query("UPDATE enrollment_tokens SET machine_id = $1 WHERE token_hash = $2")
         .bind(machine_id.to_string())
         .bind(hash_secret(token))
         .execute(&mut *tx)
@@ -233,7 +233,7 @@ async fn reclaim(pool: &SqlitePool, token: &str, attempt: &str) -> Result<Enroll
     let row = sqlx::query(
         "SELECT t.machine_id, t.used_at, m.status, m.last_seen, m.enrolment_attempt \
          FROM enrollment_tokens t JOIN machines m ON m.id = t.machine_id \
-         WHERE t.token_hash = ?",
+         WHERE t.token_hash = $1",
     )
     .bind(hash_secret(token))
     .fetch_optional(pool)
@@ -282,7 +282,7 @@ pub async fn verify_machine_secret(
 ) -> Result<bool> {
     let row = sqlx::query(
         "SELECT s.secret_hash FROM machine_secrets s JOIN machines m ON m.id = s.machine_id \
-         WHERE s.machine_id = ? AND m.status IN ('pending', 'active')",
+         WHERE s.machine_id = $1 AND m.status IN ('pending', 'active')",
     )
     .bind(machine_id.to_string())
     .fetch_optional(pool)
@@ -306,7 +306,7 @@ pub async fn verify_machine_secret(
 pub async fn rotate_secret(pool: &SqlitePool, machine_id: &MachineId) -> Result<String> {
     let secret = random_secret();
     let result = sqlx::query(
-        "UPDATE machine_secrets SET secret_hash = ?, rotated_at = ? WHERE machine_id = ?",
+        "UPDATE machine_secrets SET secret_hash = $1, rotated_at = $2 WHERE machine_id = $3",
     )
     .bind(hash_secret(&secret))
     .bind(now_unix())
@@ -326,15 +326,16 @@ pub async fn rotate_secret(pool: &SqlitePool, machine_id: &MachineId) -> Result<
 /// Returns [`AerieError::NotFound`] for an unknown machine.
 pub async fn revoke_machine(pool: &SqlitePool, machine_id: &MachineId) -> Result<()> {
     let mut tx = pool.begin().await?;
-    let result = sqlx::query("UPDATE machines SET status = 'revoked', revoked_at = ? WHERE id = ?")
-        .bind(now_unix())
-        .bind(machine_id.to_string())
-        .execute(&mut *tx)
-        .await?;
+    let result =
+        sqlx::query("UPDATE machines SET status = 'revoked', revoked_at = $1 WHERE id = $2")
+            .bind(now_unix())
+            .bind(machine_id.to_string())
+            .execute(&mut *tx)
+            .await?;
     if result.rows_affected() != 1 {
         return Err(AerieError::NotFound(format!("machine {machine_id}")));
     }
-    sqlx::query("DELETE FROM machine_secrets WHERE machine_id = ?")
+    sqlx::query("DELETE FROM machine_secrets WHERE machine_id = $1")
         .bind(machine_id.to_string())
         .execute(&mut *tx)
         .await?;
@@ -360,7 +361,7 @@ pub async fn prune_pending(pool: &SqlitePool, older_than_secs: i64) -> Result<u6
     let cutoff = now_unix().saturating_sub(older_than_secs);
     let mut tx = pool.begin().await?;
     let rows = sqlx::query(
-        "SELECT id FROM machines WHERE status = 'pending' AND last_seen IS NULL AND created_at <= ?",
+        "SELECT id FROM machines WHERE status = 'pending' AND last_seen IS NULL AND created_at <= $1",
     )
     .bind(cutoff)
     .fetch_all(&mut *tx)
@@ -368,11 +369,11 @@ pub async fn prune_pending(pool: &SqlitePool, older_than_secs: i64) -> Result<u6
     let mut pruned = 0u64;
     for row in rows {
         let id: String = row.try_get("id")?;
-        sqlx::query("DELETE FROM machine_secrets WHERE machine_id = ?")
+        sqlx::query("DELETE FROM machine_secrets WHERE machine_id = $1")
             .bind(&id)
             .execute(&mut *tx)
             .await?;
-        sqlx::query("UPDATE machines SET status = 'revoked', revoked_at = ? WHERE id = ?")
+        sqlx::query("UPDATE machines SET status = 'revoked', revoked_at = $1 WHERE id = $2")
             .bind(now_unix())
             .bind(&id)
             .execute(&mut *tx)
@@ -455,7 +456,7 @@ mod tests {
     async fn an_expired_token_is_refused() {
         let (store, owner) = store_with_owner().await;
         let issued = issue_token(store.pool(), &owner, 600).await.unwrap();
-        sqlx::query("UPDATE enrollment_tokens SET expires_at = 0 WHERE id = ?")
+        sqlx::query("UPDATE enrollment_tokens SET expires_at = 0 WHERE id = $1")
             .bind(&issued.id)
             .execute(store.pool())
             .await
@@ -613,7 +614,7 @@ mod tests {
         enrol_machine(store.pool(), &issued.token, "attempt-a", &request())
             .await
             .unwrap();
-        sqlx::query("UPDATE enrollment_tokens SET used_at = ? WHERE id = ?")
+        sqlx::query("UPDATE enrollment_tokens SET used_at = $1 WHERE id = $2")
             .bind(now_unix() - RECLAIM_WINDOW_SECS - 1)
             .bind(&issued.id)
             .execute(store.pool())
@@ -634,7 +635,7 @@ mod tests {
         let enrolled = enrol_machine(store.pool(), &issued.token, "attempt-a", &request())
             .await
             .unwrap();
-        let status: String = sqlx::query_scalar("SELECT status FROM machines WHERE id = ?")
+        let status: String = sqlx::query_scalar("SELECT status FROM machines WHERE id = $1")
             .bind(enrolled.machine_id.to_string())
             .fetch_one(store.pool())
             .await
@@ -648,7 +649,7 @@ mod tests {
         crate::jobs::touch_machine(store.pool(), &enrolled.machine_id)
             .await
             .unwrap();
-        let status: String = sqlx::query_scalar("SELECT status FROM machines WHERE id = ?")
+        let status: String = sqlx::query_scalar("SELECT status FROM machines WHERE id = $1")
             .bind(enrolled.machine_id.to_string())
             .fetch_one(store.pool())
             .await
@@ -674,13 +675,13 @@ mod tests {
 
         let pruned = prune_pending(store.pool(), 0).await.unwrap();
         assert_eq!(pruned, 1);
-        let status: String = sqlx::query_scalar("SELECT status FROM machines WHERE id = ?")
+        let status: String = sqlx::query_scalar("SELECT status FROM machines WHERE id = $1")
             .bind(abandoned.machine_id.to_string())
             .fetch_one(store.pool())
             .await
             .unwrap();
         assert_eq!(status, "revoked");
-        let status: String = sqlx::query_scalar("SELECT status FROM machines WHERE id = ?")
+        let status: String = sqlx::query_scalar("SELECT status FROM machines WHERE id = $1")
             .bind(live.machine_id.to_string())
             .fetch_one(store.pool())
             .await

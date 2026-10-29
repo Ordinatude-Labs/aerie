@@ -131,7 +131,7 @@ pub async fn create(pool: &SqlitePool, new: &NewTrigger<'_>) -> Result<Trigger> 
     sqlx::query(
         "INSERT INTO triggers (id, name, machine_id, argv_json, cwd, container, \
          container_image, created_at, require_keys, filter, on_event) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
     )
     .bind(&id)
     .bind(new.name)
@@ -165,7 +165,7 @@ pub async fn create(pool: &SqlitePool, new: &NewTrigger<'_>) -> Result<Trigger> 
 ///
 /// Returns [`AerieError::NotFound`] when no trigger has that name.
 pub async fn get_by_name(pool: &SqlitePool, name: &str) -> Result<Trigger> {
-    let row = sqlx::query("SELECT * FROM triggers WHERE name = ?")
+    let row = sqlx::query("SELECT * FROM triggers WHERE name = $1")
         .bind(name)
         .fetch_optional(pool)
         .await?
@@ -228,7 +228,7 @@ fn row_to_trigger(row: &sqlx::sqlite::SqliteRow) -> Result<Trigger> {
 /// Returns [`AerieError::NotFound`] when no trigger has that name.
 pub async fn rotate(pool: &SqlitePool, name: &str) -> Result<Trigger> {
     let result =
-        sqlx::query("UPDATE triggers SET secret_version = secret_version + 1 WHERE name = ?")
+        sqlx::query("UPDATE triggers SET secret_version = secret_version + 1 WHERE name = $1")
             .bind(name)
             .execute(pool)
             .await?;
@@ -250,7 +250,7 @@ pub async fn set_per_minute(pool: &SqlitePool, name: &str, per_minute: i64) -> R
             "a trigger allows a count of events, not a negative one".to_owned(),
         ));
     }
-    let result = sqlx::query("UPDATE triggers SET per_minute = ? WHERE name = ?")
+    let result = sqlx::query("UPDATE triggers SET per_minute = $1 WHERE name = $2")
         .bind(per_minute)
         .bind(name)
         .execute(pool)
@@ -273,7 +273,7 @@ pub async fn recent_events(
     window_secs: i64,
 ) -> Result<i64> {
     let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM trigger_events WHERE trigger_id = ? AND seen_at > ?",
+        "SELECT COUNT(*) FROM trigger_events WHERE trigger_id = $1 AND seen_at > $2",
     )
     .bind(trigger_id)
     .bind(now - window_secs)
@@ -290,7 +290,7 @@ pub async fn recent_events(
 pub async fn due_polls(pool: &SqlitePool, now: i64) -> Result<Vec<Trigger>> {
     let rows = sqlx::query(
         "SELECT * FROM triggers WHERE enabled = 1 AND poll_url IS NOT NULL \
-         AND poll_next_at <= ? ORDER BY poll_next_at, name",
+         AND poll_next_at <= $1 ORDER BY poll_next_at, name",
     )
     .bind(now)
     .fetch_all(pool)
@@ -314,8 +314,8 @@ pub async fn record_poll(
     next_at: i64,
 ) -> Result<()> {
     sqlx::query(
-        "UPDATE triggers SET poll_cursor = COALESCE(?, poll_cursor), poll_next_at = ? \
-         WHERE id = ?",
+        "UPDATE triggers SET poll_cursor = COALESCE($1, poll_cursor), poll_next_at = $2 \
+         WHERE id = $3",
     )
     .bind(cursor)
     .bind(next_at)
@@ -349,7 +349,7 @@ pub async fn set_credential(
         return Err(AerieError::Invalid("the sealed value is empty".to_owned()));
     }
     let result = sqlx::query(
-        "UPDATE triggers SET poll_credential = ?, poll_credential_header = ? WHERE name = ?",
+        "UPDATE triggers SET poll_credential = $1, poll_credential_header = $2 WHERE name = $3",
     )
     .bind(sealed)
     .bind(header)
@@ -370,11 +370,12 @@ pub async fn set_credential(
 ///
 /// Returns [`AerieError::NotFound`] when no trigger has that name.
 pub async fn sealed_credential(pool: &SqlitePool, id: &str) -> Result<Option<(String, String)>> {
-    let row: Option<(Option<String>, Option<String>)> =
-        sqlx::query_as("SELECT poll_credential, poll_credential_header FROM triggers WHERE id = ?")
-            .bind(id)
-            .fetch_optional(pool)
-            .await?;
+    let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT poll_credential, poll_credential_header FROM triggers WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
     let Some((sealed, header)) = row else {
         return Err(AerieError::NotFound(format!("trigger {id}")));
     };
@@ -415,7 +416,7 @@ pub async fn credential_state(pool: &SqlitePool, id: &str) -> Result<Option<Cred
     );
     let row: Option<Row> = sqlx::query_as(
         "SELECT poll_credential, poll_credential_header, poll_credential_expires_at, \
-             poll_refresh_url, poll_refresh_token FROM triggers WHERE id = ?",
+             poll_refresh_url, poll_refresh_token FROM triggers WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -468,8 +469,8 @@ pub async fn set_refresh(
         }
     }
     let result = sqlx::query(
-        "UPDATE triggers SET poll_refresh_url = ?, poll_refresh_token = ?, \
-         poll_credential_expires_at = ? WHERE name = ?",
+        "UPDATE triggers SET poll_refresh_url = $1, poll_refresh_token = $2, \
+         poll_credential_expires_at = $3 WHERE name = $4",
     )
     .bind(refresh_url)
     .bind(sealed_refresh_token)
@@ -496,8 +497,8 @@ pub async fn renew_credential(
     expires_at: Option<i64>,
 ) -> Result<()> {
     sqlx::query(
-        "UPDATE triggers SET poll_credential = ?, poll_credential_expires_at = ?, \
-         poll_refresh_token = COALESCE(?, poll_refresh_token) WHERE id = ?",
+        "UPDATE triggers SET poll_credential = $1, poll_credential_expires_at = $2, \
+         poll_refresh_token = COALESCE($3, poll_refresh_token) WHERE id = $4",
     )
     .bind(sealed)
     .bind(expires_at)
@@ -539,8 +540,8 @@ pub async fn set_poll(
         ));
     }
     let result = sqlx::query(
-        "UPDATE triggers SET poll_url = ?, poll_interval_secs = ?, poll_cursor_path = ?, \
-         poll_cursor_header = ?, poll_next_at = ? WHERE name = ?",
+        "UPDATE triggers SET poll_url = $1, poll_interval_secs = $2, poll_cursor_path = $3, \
+         poll_cursor_header = $4, poll_next_at = $5 WHERE name = $6",
     )
     .bind(url)
     .bind(interval_secs)
@@ -563,7 +564,7 @@ pub async fn set_poll(
 /// Returns [`AerieError::Storage`] when the query fails.
 pub async fn for_event(pool: &SqlitePool, event: &str) -> Result<Vec<Trigger>> {
     let rows =
-        sqlx::query("SELECT * FROM triggers WHERE on_event = ? AND enabled = 1 ORDER BY name")
+        sqlx::query("SELECT * FROM triggers WHERE on_event = $1 AND enabled = 1 ORDER BY name")
             .bind(event)
             .fetch_all(pool)
             .await?;
@@ -588,7 +589,7 @@ pub async fn list(pool: &SqlitePool) -> Result<Vec<Trigger>> {
 ///
 /// Returns [`AerieError::NotFound`] when no trigger has that name.
 pub async fn set_enabled(pool: &SqlitePool, name: &str, enabled: bool) -> Result<Trigger> {
-    let result = sqlx::query("UPDATE triggers SET enabled = ? WHERE name = ?")
+    let result = sqlx::query("UPDATE triggers SET enabled = $1 WHERE name = $2")
         .bind(i64::from(enabled))
         .bind(name)
         .execute(pool)
@@ -606,11 +607,11 @@ pub async fn set_enabled(pool: &SqlitePool, name: &str, enabled: bool) -> Result
 /// Returns [`AerieError::NotFound`] when no trigger has that name.
 pub async fn remove(pool: &SqlitePool, name: &str) -> Result<()> {
     let trigger = get_by_name(pool, name).await?;
-    sqlx::query("DELETE FROM trigger_events WHERE trigger_id = ?")
+    sqlx::query("DELETE FROM trigger_events WHERE trigger_id = $1")
         .bind(&trigger.id)
         .execute(pool)
         .await?;
-    sqlx::query("DELETE FROM triggers WHERE id = ?")
+    sqlx::query("DELETE FROM triggers WHERE id = $1")
         .bind(&trigger.id)
         .execute(pool)
         .await?;
@@ -632,12 +633,12 @@ pub async fn accept_event(
     now: i64,
     window_secs: i64,
 ) -> Result<bool> {
-    sqlx::query("DELETE FROM trigger_events WHERE seen_at < ?")
+    sqlx::query("DELETE FROM trigger_events WHERE seen_at < $1")
         .bind(now - window_secs)
         .execute(pool)
         .await?;
     let result = sqlx::query(
-        "INSERT INTO trigger_events (trigger_id, event_id, seen_at) VALUES (?, ?, ?) \
+        "INSERT INTO trigger_events (trigger_id, event_id, seen_at) VALUES ($1, $2, $3) \
          ON CONFLICT (trigger_id, event_id) DO NOTHING",
     )
     .bind(trigger_id)
@@ -654,7 +655,7 @@ pub async fn accept_event(
 ///
 /// Returns [`AerieError::Storage`] when the write fails.
 pub async fn mark_fired(pool: &SqlitePool, trigger_id: &str, now: i64) -> Result<()> {
-    sqlx::query("UPDATE triggers SET fired = fired + 1, last_fired_at = ? WHERE id = ?")
+    sqlx::query("UPDATE triggers SET fired = fired + 1, last_fired_at = $1 WHERE id = $2")
         .bind(now)
         .bind(trigger_id)
         .execute(pool)

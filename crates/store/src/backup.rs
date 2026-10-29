@@ -510,7 +510,7 @@ async fn record(pool: &SqlitePool, target: &Path) -> Result<()> {
 }
 
 async fn record_kind(pool: &SqlitePool, key: &str, value: &str) -> Result<()> {
-    sqlx::query("INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at")
+    sqlx::query("INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, $3) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at")
         .bind(key)
         .bind(value)
         .bind(now_unix())
@@ -538,7 +538,7 @@ pub async fn last_restore(pool: &SqlitePool) -> Result<Option<(i64, String)>> {
 }
 
 async fn read_setting(pool: &SqlitePool, key: &str) -> Result<Option<(i64, String)>> {
-    let row = sqlx::query("SELECT value, updated_at FROM settings WHERE key = ?")
+    let row = sqlx::query("SELECT value, updated_at FROM settings WHERE key = $1")
         .bind(key)
         .fetch_optional(pool)
         .await?;

@@ -148,7 +148,7 @@ pub async fn enrol_keystore(pool: &sqlx::SqlitePool, user: &str, master: &[u8; 3
     let result = sqlx::query(
         "INSERT INTO key_envelopes \
          (method, label, kdf, kdf_params, salt_hex, wrapped_key, verifier, created_at) \
-         VALUES ('keystore', ?, 'none', '', '', '', '', ?)",
+         VALUES ('keystore', $1, 'none', '', '', '', '', $2)",
     )
     .bind(user)
     .bind(aerie_core::now_unix())
@@ -173,7 +173,7 @@ pub async fn unlock_keystore(pool: &sqlx::SqlitePool) -> Result<[u8; 32]> {
     .ok_or_else(|| AerieError::NotFound("keystore envelope".to_owned()))?;
     let master = load_master(&user)?;
     sqlx::query(
-        "UPDATE key_envelopes SET last_used_at = ? \
+        "UPDATE key_envelopes SET last_used_at = $1 \
          WHERE method = 'keystore' AND revoked_at IS NULL",
     )
     .bind(aerie_core::now_unix())

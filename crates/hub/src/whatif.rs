@@ -199,8 +199,8 @@ pub async fn replay(
 async fn read(pool: &SqlitePool, limit: i64, machine: Option<&str>) -> Result<Vec<Recorded>> {
     let rows = sqlx::query(
         "SELECT id, machine_id, argv_json, risk_class, status FROM jobs \
-         WHERE (?1 IS NULL OR machine_id = ?1) \
-         ORDER BY created_at DESC, rowid DESC LIMIT ?2",
+         WHERE ($1 IS NULL OR machine_id = $1) \
+         ORDER BY created_at DESC, rowid DESC LIMIT $2",
     )
     .bind(machine)
     .bind(limit)

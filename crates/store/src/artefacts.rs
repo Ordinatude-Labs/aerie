@@ -58,7 +58,7 @@ pub async fn record(
     sqlx::query(
         "INSERT INTO verified_artefacts \
              (path, sha256, signature_hex, public_key_hex, verified_at) \
-         VALUES (?, ?, ?, ?, ?) \
+         VALUES ($1, $2, $3, $4, $5) \
          ON CONFLICT(path) DO UPDATE SET \
              sha256 = excluded.sha256, \
              signature_hex = excluded.signature_hex, \
@@ -83,7 +83,7 @@ pub async fn record(
 pub async fn verified(pool: &SqlitePool, path: &Path) -> Result<Option<Record>> {
     let row = sqlx::query(
         "SELECT path, sha256, signature_hex, public_key_hex, verified_at \
-         FROM verified_artefacts WHERE path = ?",
+         FROM verified_artefacts WHERE path = $1",
     )
     .bind(path.to_string_lossy().as_ref())
     .fetch_optional(pool)
@@ -133,7 +133,7 @@ pub async fn list(pool: &SqlitePool) -> Result<Vec<Record>> {
 ///
 /// Returns [`AerieError::Storage`] when the delete fails.
 pub async fn forget(pool: &SqlitePool, path: &Path) -> Result<bool> {
-    let result = sqlx::query("DELETE FROM verified_artefacts WHERE path = ?")
+    let result = sqlx::query("DELETE FROM verified_artefacts WHERE path = $1")
         .bind(path.to_string_lossy().as_ref())
         .execute(pool)
         .await?;

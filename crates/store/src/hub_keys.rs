@@ -53,7 +53,7 @@ pub async fn ensure(pool: &SqlitePool, master: &MasterKey) -> Result<HubKey> {
     // reads the winner's key rather than writing a second active one.
     sqlx::query(
         "INSERT INTO hub_keys (key_id, role, public_key, private_key_encrypted, valid_from, \
-         valid_until, revoked) VALUES (?, ?, ?, ?, ?, NULL, 0) \
+         valid_until, revoked) VALUES ($1, $2, $3, $4, $5, NULL, 0) \
          ON CONFLICT (key_id) DO NOTHING",
     )
     .bind(&key_id)
@@ -76,7 +76,7 @@ pub async fn ensure(pool: &SqlitePool, master: &MasterKey) -> Result<HubKey> {
 pub async fn active(pool: &SqlitePool) -> Result<Option<HubKey>> {
     let row = sqlx::query(
         "SELECT key_id, public_key FROM hub_keys \
-         WHERE role = ? AND revoked = 0 AND (valid_until IS NULL OR valid_until > ?) \
+         WHERE role = $1 AND revoked = 0 AND (valid_until IS NULL OR valid_until > $2) \
          ORDER BY valid_from DESC, key_id DESC LIMIT 1",
     )
     .bind(APPROVAL_ROLE)
@@ -102,7 +102,7 @@ pub async fn active(pool: &SqlitePool) -> Result<Option<HubKey>> {
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
 pub async fn public_key(pool: &SqlitePool, key_id: &str) -> Result<Option<String>> {
-    let row = sqlx::query("SELECT public_key FROM hub_keys WHERE key_id = ? AND role = ?")
+    let row = sqlx::query("SELECT public_key FROM hub_keys WHERE key_id = $1 AND role = $2")
         .bind(key_id)
         .bind(APPROVAL_ROLE)
         .fetch_optional(pool)
@@ -140,7 +140,7 @@ pub async fn sign_grant(
 /// does not open, and [`AerieError::Storage`] when the query fails.
 async fn signing_key(pool: &SqlitePool, master: &MasterKey, key_id: &str) -> Result<SigningKey> {
     let row =
-        sqlx::query("SELECT private_key_encrypted FROM hub_keys WHERE key_id = ? AND role = ?")
+        sqlx::query("SELECT private_key_encrypted FROM hub_keys WHERE key_id = $1 AND role = $2")
             .bind(key_id)
             .bind(APPROVAL_ROLE)
             .fetch_optional(pool)
@@ -168,7 +168,7 @@ async fn signing_key(pool: &SqlitePool, master: &MasterKey, key_id: &str) -> Res
 /// [`AerieError::Storage`] when the update fails.
 pub async fn retire(pool: &SqlitePool, key_id: &str) -> Result<()> {
     let result = sqlx::query(
-        "UPDATE hub_keys SET valid_until = ?, revoked = 1 WHERE key_id = ? AND role = ? \
+        "UPDATE hub_keys SET valid_until = $1, revoked = 1 WHERE key_id = $2 AND role = $3 \
          AND revoked = 0",
     )
     .bind(aerie_core::now_unix())
@@ -191,7 +191,7 @@ pub async fn retire(pool: &SqlitePool, key_id: &str) -> Result<()> {
 /// Returns [`AerieError::Storage`] when the query fails.
 pub async fn list(pool: &SqlitePool) -> Result<Vec<(HubKey, bool)>> {
     let rows = sqlx::query(
-        "SELECT key_id, public_key, revoked FROM hub_keys WHERE role = ? \
+        "SELECT key_id, public_key, revoked FROM hub_keys WHERE role = $1 \
          ORDER BY valid_from DESC, key_id DESC",
     )
     .bind(APPROVAL_ROLE)

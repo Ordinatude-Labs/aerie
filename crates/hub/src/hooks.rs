@@ -1365,7 +1365,7 @@ mod tests {
         fire_event(fixture.dir.path(), &context, "machine.online", "machine-1").await;
 
         let seen: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM trigger_events WHERE trigger_id = ?")
+            sqlx::query_scalar("SELECT COUNT(*) FROM trigger_events WHERE trigger_id = $1")
                 .bind(&trigger.id)
                 .fetch_one(&fixture.pool)
                 .await
@@ -1374,7 +1374,7 @@ mod tests {
         // Another machine's arrival is its own event.
         fire_event(fixture.dir.path(), &context, "machine.online", "machine-2").await;
         let seen: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM trigger_events WHERE trigger_id = ?")
+            sqlx::query_scalar("SELECT COUNT(*) FROM trigger_events WHERE trigger_id = $1")
                 .bind(&trigger.id)
                 .fetch_one(&fixture.pool)
                 .await

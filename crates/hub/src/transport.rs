@@ -2725,7 +2725,7 @@ mod integration {
             "a clean exit with lost output is a failure"
         );
         assert_eq!(code, Some(0));
-        let gap: i64 = sqlx::query_scalar("SELECT output_gap FROM jobs WHERE id = ?")
+        let gap: i64 = sqlx::query_scalar("SELECT output_gap FROM jobs WHERE id = $1")
             .bind(job_id.to_string())
             .fetch_one(store.pool())
             .await
@@ -3099,7 +3099,7 @@ mod integration {
         machines[1].1.send(text(&exit)).await.unwrap();
         tokio::time::sleep(Duration::from_millis(300)).await;
 
-        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM job_outputs WHERE job_id = ?")
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM job_outputs WHERE job_id = $1")
             .bind(&job_id)
             .fetch_one(store.pool())
             .await
@@ -3123,7 +3123,7 @@ mod integration {
         machines[0].1.send(text(&exit)).await.unwrap();
         tokio::time::sleep(Duration::from_millis(300)).await;
 
-        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM job_outputs WHERE job_id = ?")
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM job_outputs WHERE job_id = $1")
             .bind(&job_id)
             .fetch_one(store.pool())
             .await
@@ -3206,7 +3206,7 @@ mod integration {
             .await
             .unwrap();
         let (machine_id, secret) = enrolled(address, &token.token).await;
-        let status: String = sqlx::query_scalar("SELECT status FROM machines WHERE id = ?")
+        let status: String = sqlx::query_scalar("SELECT status FROM machines WHERE id = $1")
             .bind(machine_id.to_string())
             .fetch_one(store.pool())
             .await
@@ -3217,7 +3217,7 @@ mod integration {
         socket.send(text(&hello())).await.unwrap();
         let _ = next_text(&mut socket).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let status: String = sqlx::query_scalar("SELECT status FROM machines WHERE id = ?")
+        let status: String = sqlx::query_scalar("SELECT status FROM machines WHERE id = $1")
             .bind(machine_id.to_string())
             .fetch_one(store.pool())
             .await

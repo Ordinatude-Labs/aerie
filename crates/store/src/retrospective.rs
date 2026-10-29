@@ -291,7 +291,7 @@ pub async fn open(
     sqlx::query(
         "INSERT INTO retrospective \
              (id, project, subject, trigger, case_id, budget_tokens, spent_tokens, created_at) \
-         VALUES (?, ?, ?, ?, ?, ?, 0, ?)",
+         VALUES ($1, $2, $3, $4, $5, $6, 0, $7)",
     )
     .bind(&id)
     .bind(project.trim())
@@ -359,7 +359,7 @@ pub async fn record_finding(
     let note = note.trim();
     let mut tx = pool.begin().await?;
     let (budget, spent): (i64, i64) =
-        sqlx::query_as("SELECT budget_tokens, spent_tokens FROM retrospective WHERE id = ?")
+        sqlx::query_as("SELECT budget_tokens, spent_tokens FROM retrospective WHERE id = $1")
             .bind(retrospective_id)
             .fetch_optional(&mut *tx)
             .await?
@@ -375,7 +375,7 @@ pub async fn record_finding(
     let now = now_unix();
     sqlx::query(
         "INSERT INTO finding (id, retrospective_id, mechanism, class, note, created_at) \
-         VALUES (?, ?, ?, ?, ?, ?)",
+         VALUES ($1, $2, $3, $4, $5, $6)",
     )
     .bind(uuid::Uuid::new_v4().to_string())
     .bind(retrospective_id)
@@ -385,14 +385,14 @@ pub async fn record_finding(
     .bind(now)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("UPDATE retrospective SET spent_tokens = ? WHERE id = ?")
+    sqlx::query("UPDATE retrospective SET spent_tokens = $1 WHERE id = $2")
         .bind(total)
         .bind(retrospective_id)
         .execute(&mut *tx)
         .await?;
 
     let stored: Vec<String> = sqlx::query_scalar(
-        "SELECT class FROM finding WHERE mechanism = ? ORDER BY created_at ASC, rowid ASC",
+        "SELECT class FROM finding WHERE mechanism = $1 ORDER BY created_at ASC, rowid ASC",
     )
     .bind(mechanism)
     .fetch_all(&mut *tx)
@@ -412,7 +412,7 @@ pub async fn record_finding(
         sqlx::query(
             "INSERT INTO guardrail_candidate \
                  (mechanism, class, occurrences, threshold, raised_at, retrospective_id) \
-             VALUES (?, ?, ?, ?, ?, ?) \
+             VALUES ($1, $2, $3, $4, $5, $6) \
              ON CONFLICT (mechanism) DO UPDATE SET \
                  class = excluded.class, \
                  occurrences = excluded.occurrences, \
@@ -487,7 +487,7 @@ pub async fn candidates(pool: &SqlitePool) -> Result<Vec<Candidate>> {
 pub async fn retrospective(pool: &SqlitePool, id: &str) -> Result<Option<(Record, Vec<Finding>)>> {
     require(id, "retrospective identifier")?;
     let row = sqlx::query(&format!(
-        "SELECT {RECORD_COLUMNS} FROM retrospective WHERE id = ?"
+        "SELECT {RECORD_COLUMNS} FROM retrospective WHERE id = $1"
     ))
     .bind(id)
     .fetch_optional(pool)
@@ -497,7 +497,7 @@ pub async fn retrospective(pool: &SqlitePool, id: &str) -> Result<Option<(Record
     };
     let record = record_from_row(&row)?;
     let rows = sqlx::query(&format!(
-        "SELECT {FINDING_COLUMNS} FROM finding WHERE retrospective_id = ? \
+        "SELECT {FINDING_COLUMNS} FROM finding WHERE retrospective_id = $1 \
          ORDER BY created_at ASC, rowid ASC"
     ))
     .bind(id)

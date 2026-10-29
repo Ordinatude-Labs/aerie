@@ -932,7 +932,7 @@ pub(crate) fn release_action(machine: Option<&str>) -> Vec<String> {
 pub(crate) async fn hub_machine_id(pool: &sqlx::SqlitePool) -> Result<Option<String>> {
     let hostname = aerie_core::host::host_name_or_unknown();
     let id: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM machines WHERE hostname = ? AND status = 'active' \
+        "SELECT id FROM machines WHERE hostname = $1 AND status = 'active' \
          ORDER BY created_at ASC, id ASC LIMIT 1",
     )
     .bind(hostname)
@@ -1093,7 +1093,7 @@ async fn running(context: &Arc<HubContext>) -> Result<u64> {
 #[cfg(unix)]
 async fn running_machine(context: &Arc<HubContext>, machine_id: &str) -> Result<u64> {
     let row: (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM jobs WHERE status = 'running' AND machine_id = ?")
+        sqlx::query_as("SELECT COUNT(*) FROM jobs WHERE status = 'running' AND machine_id = $1")
             .bind(machine_id)
             .fetch_one(context.store.pool())
             .await?;
@@ -1943,7 +1943,7 @@ mod tests {
         async fn an_edited_approval_row_is_refused_by_the_gate() {
             let (context, store) = context().await;
             let id = grant(&store).await;
-            sqlx::query("UPDATE approvals SET expires_at = expires_at + 1000 WHERE id = ?")
+            sqlx::query("UPDATE approvals SET expires_at = expires_at + 1000 WHERE id = $1")
                 .bind(&id)
                 .execute(store.pool())
                 .await

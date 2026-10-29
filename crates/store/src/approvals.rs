@@ -114,7 +114,7 @@ pub async fn issue(
     let grant = hub_keys::sign_grant(pool, master, body).await?;
     sqlx::query(
         "INSERT INTO approvals (id, machine_id, action_hash, approver, issued_at, expires_at, \
-         consumed_at, signature, nonce, key_id) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)",
+         consumed_at, signature, nonce, key_id) VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, $8, $9)",
     )
     .bind(&id)
     .bind(machine_id)
@@ -160,7 +160,7 @@ pub const BUDGET_PER_HOUR: i64 = 6;
 /// Returns [`AerieError::Storage`] when the query fails.
 pub async fn issued_since(pool: &SqlitePool, since: i64) -> Result<i64> {
     let row: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM audit_events WHERE action = 'approval.issued' AND ts >= ?",
+        "SELECT COUNT(*) FROM audit_events WHERE action = 'approval.issued' AND ts >= $1",
     )
     .bind(since)
     .fetch_one(pool)
@@ -190,7 +190,7 @@ async fn count_for(pool: &SqlitePool, action: &str, action_hash: &str, since: i6
     // The hash is lower-case hex, so a LIKE pattern cannot be steered by it.
     let pattern = format!("%\"action_hash\":\"{action_hash}\"%");
     let row: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM audit_events WHERE action = ? AND ts >= ? AND detail_json LIKE ?",
+        "SELECT COUNT(*) FROM audit_events WHERE action = $1 AND ts >= $2 AND detail_json LIKE $3",
     )
     .bind(action)
     .bind(since)
@@ -242,8 +242,8 @@ pub async fn record_denial(
 /// Returns [`AerieError::Storage`] when the update fails.
 pub async fn consume(pool: &SqlitePool, id: &str) -> Result<bool> {
     let result = sqlx::query(
-        "UPDATE approvals SET consumed_at = ? \
-         WHERE id = ? AND consumed_at IS NULL AND expires_at > ?",
+        "UPDATE approvals SET consumed_at = $1 \
+         WHERE id = $2 AND consumed_at IS NULL AND expires_at > $3",
     )
     .bind(now_unix())
     .bind(id)
@@ -270,7 +270,7 @@ pub async fn find_unconsumed(
     let rows = sqlx::query(
         "SELECT id, machine_id, action_hash, approver, issued_at, expires_at, consumed_at, \
          signature, nonce, key_id FROM approvals \
-         WHERE machine_id = ? AND action_hash = ? AND consumed_at IS NULL AND expires_at > ? \
+         WHERE machine_id = $1 AND action_hash = $2 AND consumed_at IS NULL AND expires_at > $3 \
          ORDER BY expires_at DESC, issued_at DESC",
     )
     .bind(machine_id)
@@ -299,7 +299,7 @@ pub async fn find_unconsumed(
 ///
 /// Returns [`AerieError::Storage`] when the delete fails.
 pub async fn prune_expired(pool: &SqlitePool) -> Result<u64> {
-    let result = sqlx::query("DELETE FROM approvals WHERE expires_at <= ?")
+    let result = sqlx::query("DELETE FROM approvals WHERE expires_at <= $1")
         .bind(now_unix())
         .execute(pool)
         .await?;
@@ -340,7 +340,7 @@ fn row_from_sql(row: &sqlx::sqlite::SqliteRow, now: i64) -> Result<ApprovalRow> 
 pub async fn list(pool: &SqlitePool, machine_id: Option<&str>) -> Result<Vec<ApprovalRow>> {
     let rows = sqlx::query(
         "SELECT id, machine_id, action_hash, approver, issued_at, expires_at, consumed_at, \
-         signature, nonce, key_id FROM approvals WHERE (? IS NULL OR machine_id = ?) \
+         signature, nonce, key_id FROM approvals WHERE ($1 IS NULL OR machine_id = $2) \
          ORDER BY issued_at DESC, id DESC",
     )
     .bind(machine_id)
@@ -363,7 +363,7 @@ pub async fn list(pool: &SqlitePool, machine_id: Option<&str>) -> Result<Vec<App
 pub async fn get(pool: &SqlitePool, id: &str) -> Result<Option<ApprovalRow>> {
     let row = sqlx::query(
         "SELECT id, machine_id, action_hash, approver, issued_at, expires_at, consumed_at, \
-         signature, nonce, key_id FROM approvals WHERE id = ?",
+         signature, nonce, key_id FROM approvals WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -472,8 +472,8 @@ pub async fn consume_and_queue(
     let now = now_unix();
     let mut tx = pool.begin().await?;
     let consumed = sqlx::query(
-        "UPDATE approvals SET consumed_at = ? \
-         WHERE id = ? AND consumed_at IS NULL AND expires_at > ?",
+        "UPDATE approvals SET consumed_at = $1 \
+         WHERE id = $2 AND consumed_at IS NULL AND expires_at > $3",
     )
     .bind(now)
     .bind(approval_id)
@@ -487,7 +487,7 @@ pub async fn consume_and_queue(
     sqlx::query(
         "INSERT INTO jobs (id, machine_id, conversation_id, kind, argv_json, cwd, env_json, \
          risk_class, network_policy, status, requested_by, approval_id, created_at, container, \
-         container_image) VALUES (?, ?, ?, 'exec', ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?) \
+         container_image) VALUES ($1, $2, $3, 'exec', $4, $5, $6, $7, $8, 'queued', $9, $10, $11, $12, $13) \
          ON CONFLICT (id) DO NOTHING",
     )
     .bind(job_id)
@@ -601,7 +601,7 @@ mod tests {
         )
         .await
         .unwrap();
-        sqlx::query("UPDATE approvals SET expires_at = 1 WHERE id = ?")
+        sqlx::query("UPDATE approvals SET expires_at = 1 WHERE id = $1")
             .bind(&id)
             .execute(&pool)
             .await
@@ -685,7 +685,7 @@ mod tests {
             find_unconsumed(&pool, "m-1", "abc").await.unwrap(),
             Some(id.clone())
         );
-        sqlx::query("UPDATE approvals SET expires_at = expires_at + 1000 WHERE id = ?")
+        sqlx::query("UPDATE approvals SET expires_at = expires_at + 1000 WHERE id = $1")
             .bind(&id)
             .execute(&pool)
             .await
@@ -708,7 +708,7 @@ mod tests {
         )
         .await
         .unwrap();
-        sqlx::query("UPDATE approvals SET action_hash = 'def' WHERE id = ?")
+        sqlx::query("UPDATE approvals SET action_hash = 'def' WHERE id = $1")
             .bind(&id)
             .execute(&pool)
             .await
@@ -770,7 +770,7 @@ mod tests {
         )
         .await
         .unwrap();
-        sqlx::query("UPDATE approvals SET expires_at = 1 WHERE id = ?")
+        sqlx::query("UPDATE approvals SET expires_at = 1 WHERE id = $1")
             .bind(&expired)
             .execute(&pool)
             .await

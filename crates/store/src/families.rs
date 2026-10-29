@@ -131,7 +131,7 @@ pub async fn record(
     }
     let (family, source) = normalise(family, source);
     sqlx::query(
-        "INSERT INTO model_family (model, family, source, created_at) VALUES (?, ?, ?, ?) \
+        "INSERT INTO model_family (model, family, source, created_at) VALUES ($1, $2, $3, $4) \
          ON CONFLICT (model) DO UPDATE SET \
              family = excluded.family, \
              source = excluded.source \
@@ -156,7 +156,7 @@ pub async fn record(
 /// Returns [`AerieError::Storage`] when the query fails.
 pub async fn family_of(pool: &SqlitePool, model: &str) -> Result<String> {
     let family: Option<String> =
-        sqlx::query_scalar("SELECT family FROM model_family WHERE model = ?")
+        sqlx::query_scalar("SELECT family FROM model_family WHERE model = $1")
             .bind(model.trim())
             .fetch_optional(pool)
             .await?;

@@ -389,7 +389,7 @@ pub async fn create(pool: &SqlitePool, project: &str, definition: &Definition) -
     sqlx::query(
         "INSERT INTO workflow_instance \
              (id, project, state, definition_hash, definition_json, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
     )
     .bind(&id)
     .bind(project)
@@ -411,7 +411,7 @@ async fn recorded_outcome(
 ) -> Result<Option<Outcome>> {
     let row = sqlx::query(
         "SELECT to_state, event, reason FROM workflow_event \
-         WHERE workflow_id = ? AND transition_number = ?",
+         WHERE workflow_id = $1 AND transition_number = $2",
     )
     .bind(workflow_id)
     .bind(transition_number)
@@ -468,7 +468,7 @@ pub async fn advance(
         return Ok(outcome);
     }
     let row = sqlx::query(
-        "SELECT state, definition_hash, definition_json FROM workflow_instance WHERE id = ?",
+        "SELECT state, definition_hash, definition_json FROM workflow_instance WHERE id = $1",
     )
     .bind(workflow_id)
     .fetch_optional(&mut *tx)
@@ -517,7 +517,7 @@ pub async fn advance(
         "INSERT INTO workflow_event \
              (workflow_id, transition_number, from_state, to_state, event, actor, reason, \
               created_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
     )
     .bind(workflow_id)
     .bind(transition_number)
@@ -529,7 +529,7 @@ pub async fn advance(
     .bind(now)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("UPDATE workflow_instance SET state = ?, updated_at = ? WHERE id = ?")
+    sqlx::query("UPDATE workflow_instance SET state = $1, updated_at = $2 WHERE id = $3")
         .bind(&to_state)
         .bind(now)
         .bind(workflow_id)
@@ -551,7 +551,7 @@ pub async fn advance(
 /// [`AerieError::Storage`] when the query fails.
 pub async fn events(pool: &SqlitePool, workflow_id: &str) -> Result<Vec<Event>> {
     let exists: Option<String> =
-        sqlx::query_scalar("SELECT id FROM workflow_instance WHERE id = ?")
+        sqlx::query_scalar("SELECT id FROM workflow_instance WHERE id = $1")
             .bind(workflow_id)
             .fetch_optional(pool)
             .await?;
@@ -559,7 +559,7 @@ pub async fn events(pool: &SqlitePool, workflow_id: &str) -> Result<Vec<Event>> 
         return Err(AerieError::NotFound(format!("workflow {workflow_id}")));
     }
     let rows = sqlx::query(&format!(
-        "SELECT {COLUMNS} FROM workflow_event WHERE workflow_id = ? \
+        "SELECT {COLUMNS} FROM workflow_event WHERE workflow_id = $1 \
          ORDER BY transition_number ASC"
     ))
     .bind(workflow_id)
@@ -628,7 +628,7 @@ mod tests {
     }
 
     async fn state_of(pool: &SqlitePool, id: &str) -> String {
-        sqlx::query_scalar("SELECT state FROM workflow_instance WHERE id = ?")
+        sqlx::query_scalar("SELECT state FROM workflow_instance WHERE id = $1")
             .bind(id)
             .fetch_one(pool)
             .await
@@ -636,7 +636,7 @@ mod tests {
     }
 
     async fn journal_count(pool: &SqlitePool, id: &str) -> i64 {
-        sqlx::query_scalar("SELECT COUNT(*) FROM workflow_event WHERE workflow_id = ?")
+        sqlx::query_scalar("SELECT COUNT(*) FROM workflow_event WHERE workflow_id = $1")
             .bind(id)
             .fetch_one(pool)
             .await

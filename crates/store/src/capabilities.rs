@@ -39,7 +39,7 @@ fn parse(value: &str) -> Result<Vec<String>> {
 
 /// Reads the stored names for one machine.
 async fn read(conn: &mut SqliteConnection, machine_id: &str) -> Result<Vec<String>> {
-    let row = sqlx::query("SELECT value FROM settings WHERE key = ?")
+    let row = sqlx::query("SELECT value FROM settings WHERE key = $1")
         .bind(key(machine_id))
         .fetch_optional(&mut *conn)
         .await?;
@@ -54,7 +54,7 @@ async fn write(conn: &mut SqliteConnection, machine_id: &str, names: &[String]) 
     let value = serde_json::to_string(names)
         .map_err(|e| AerieError::Invalid(format!("machine capabilities: {e}")))?;
     sqlx::query(
-        "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) \
+        "INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, $3) \
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
     )
     .bind(key(machine_id))

@@ -56,7 +56,7 @@ pub async fn create(pool: &SqlitePool, machine_id: &str, argv: &[String]) -> Res
         .map_err(|e| AerieError::Internal(format!("encode the command: {e}")))?;
     sqlx::query(
         "INSERT INTO api_approvals (id, machine_id, action_hash, argv_json, created_at, \
-         expires_at, notified_at) VALUES (?, ?, ?, ?, ?, ?, NULL)",
+         expires_at, notified_at) VALUES ($1, $2, $3, $4, $5, $6, NULL)",
     )
     .bind(&id)
     .bind(machine_id)
@@ -91,7 +91,7 @@ pub async fn get(pool: &SqlitePool, id: &str) -> Result<Option<ApiApproval>> {
     use sqlx::Row as _;
     let row = sqlx::query(
         "SELECT id, machine_id, action_hash, argv_json, created_at, expires_at \
-         FROM api_approvals WHERE id = ?",
+         FROM api_approvals WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -118,7 +118,7 @@ pub async fn get(pool: &SqlitePool, id: &str) -> Result<Option<ApiApproval>> {
 ///
 /// Returns [`AerieError::Storage`] when the update fails.
 pub async fn note_poll(pool: &SqlitePool, id: &str) -> Result<()> {
-    sqlx::query("UPDATE api_approvals SET notified_at = ? WHERE id = ? AND notified_at IS NULL")
+    sqlx::query("UPDATE api_approvals SET notified_at = $1 WHERE id = $2 AND notified_at IS NULL")
         .bind(aerie_core::now_unix())
         .bind(id)
         .execute(pool)
@@ -132,7 +132,7 @@ pub async fn note_poll(pool: &SqlitePool, id: &str) -> Result<()> {
 ///
 /// Returns [`AerieError::Storage`] when the delete fails.
 pub async fn prune_expired(pool: &SqlitePool) -> Result<u64> {
-    let result = sqlx::query("DELETE FROM api_approvals WHERE expires_at <= ?")
+    let result = sqlx::query("DELETE FROM api_approvals WHERE expires_at <= $1")
         .bind(aerie_core::now_unix())
         .execute(pool)
         .await?;
@@ -176,7 +176,7 @@ mod tests {
     async fn an_expired_request_goes() {
         let pool = pool().await;
         let id = create(&pool, "m-1", &["ls".to_owned()]).await.unwrap();
-        sqlx::query("UPDATE api_approvals SET expires_at = 1 WHERE id = ?")
+        sqlx::query("UPDATE api_approvals SET expires_at = 1 WHERE id = $1")
             .bind(&id)
             .execute(&pool)
             .await

@@ -138,7 +138,7 @@ impl<'a> ClassKeyring<'a> {
         let wrapped = self.master.seal(&hex_encode(&raw))?;
         let result = sqlx::query(
             "INSERT INTO key_versions (key_class, version, wrapped_key, state, created_at) \
-             VALUES (?, COALESCE((SELECT MAX(version) FROM key_versions WHERE key_class = ?), 0) + 1, ?, 'active', ?)",
+             VALUES ($1, COALESCE((SELECT MAX(version) FROM key_versions WHERE key_class = $2), 0) + 1, $3, 'active', $4)",
         )
         .bind(self.class.as_str())
         .bind(self.class.as_str())
@@ -240,8 +240,8 @@ impl<'a> ClassKeyring<'a> {
     pub async fn rotate(&self) -> Result<i64> {
         let mut tx = self.pool.begin().await?;
         sqlx::query(
-            "UPDATE key_versions SET state = 'retired', retired_at = ? \
-             WHERE key_class = ? AND state = 'active'",
+            "UPDATE key_versions SET state = 'retired', retired_at = $1 \
+             WHERE key_class = $2 AND state = 'active'",
         )
         .bind(now_unix())
         .bind(self.class.as_str())
@@ -258,8 +258,8 @@ impl<'a> ClassKeyring<'a> {
     /// Returns [`AerieError::Storage`] when the update fails.
     pub async fn revoke(&self, version: i64) -> Result<()> {
         sqlx::query(
-            "UPDATE key_versions SET state = 'revoked', revoked_at = ? \
-             WHERE key_class = ? AND version = ?",
+            "UPDATE key_versions SET state = 'revoked', revoked_at = $1 \
+             WHERE key_class = $2 AND version = $3",
         )
         .bind(now_unix())
         .bind(self.class.as_str())
@@ -276,7 +276,7 @@ impl<'a> ClassKeyring<'a> {
     /// Returns [`AerieError::Storage`] when the query fails.
     pub async fn versions(&self) -> Result<Vec<(i64, KeyState)>> {
         let rows = sqlx::query(
-            "SELECT version, state FROM key_versions WHERE key_class = ? ORDER BY version ASC",
+            "SELECT version, state FROM key_versions WHERE key_class = $1 ORDER BY version ASC",
         )
         .bind(self.class.as_str())
         .fetch_all(self.pool)
@@ -293,7 +293,7 @@ impl<'a> ClassKeyring<'a> {
 
     async fn active_version(&self) -> Result<Option<i64>> {
         let row: Option<i64> = sqlx::query_scalar(
-            "SELECT version FROM key_versions WHERE key_class = ? AND state = 'active' LIMIT 1",
+            "SELECT version FROM key_versions WHERE key_class = $1 AND state = 'active' LIMIT 1",
         )
         .bind(self.class.as_str())
         .fetch_optional(self.pool)
@@ -309,7 +309,7 @@ impl<'a> ClassKeyring<'a> {
 
     async fn key_at(&self, version: i64) -> Result<(KeyState, [u8; 32])> {
         let row = sqlx::query(
-            "SELECT state, wrapped_key FROM key_versions WHERE key_class = ? AND version = ?",
+            "SELECT state, wrapped_key FROM key_versions WHERE key_class = $1 AND version = $2",
         )
         .bind(self.class.as_str())
         .bind(version)

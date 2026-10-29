@@ -99,7 +99,7 @@ pub mod test_support {
     pub async fn insert_machine(pool: &SqlitePool, machine_id: &str) {
         let _ = sqlx::query(
             "INSERT INTO machines (id, name, hostname, os, arch, agent_version, status, created_at) \
-             VALUES (?, 'test', 'host', 'linux', 'x86_64', '0', 'active', 0)",
+             VALUES ($1, 'test', 'host', 'linux', 'x86_64', '0', 'active', 0)",
         )
         .bind(machine_id)
         .execute(pool)

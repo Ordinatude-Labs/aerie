@@ -126,7 +126,7 @@ async fn machines(pool: &SqlitePool) -> Result<Answer> {
 async fn jobs(pool: &SqlitePool) -> Result<Answer> {
     let rows = sqlx::query(
         "SELECT id, machine_id, status, risk_class, started_at, finished_at, failure_reason \
-         FROM jobs ORDER BY created_at DESC LIMIT ?",
+         FROM jobs ORDER BY created_at DESC LIMIT $1",
     )
     .bind(MAX_ROWS)
     .fetch_all(pool)
@@ -158,7 +158,7 @@ async fn jobs(pool: &SqlitePool) -> Result<Answer> {
 async fn audit(pool: &SqlitePool) -> Result<Answer> {
     let rows = sqlx::query(
         "SELECT id, ts, action, actor_user_id, machine_id, detail_json FROM audit_events \
-         ORDER BY id DESC LIMIT ?",
+         ORDER BY id DESC LIMIT $1",
     )
     .bind(MAX_ROWS)
     .fetch_all(pool)

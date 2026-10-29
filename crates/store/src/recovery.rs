@@ -136,7 +136,7 @@ pub async fn enrol_recovery(
     let result = sqlx::query(
         "INSERT INTO key_envelopes \
          (method, label, kdf, kdf_params, salt_hex, wrapped_key, verifier, created_at) \
-         VALUES ('recovery', 'offline recovery key', 'argon2id', ?, ?, ?, ?, ?)",
+         VALUES ('recovery', 'offline recovery key', 'argon2id', $1, $2, $3, $4, $5)",
     )
     .bind(DEFAULT_KDF_PARAMS)
     .bind(hex_encode(&salt))
@@ -193,7 +193,7 @@ pub async fn recover_master(pool: &SqlitePool, text: &str) -> Result<[u8; 32]> {
         .try_into()
         .map_err(|_| AerieError::Crypto("the master key is not 32 bytes".to_owned()))?;
     sqlx::query(
-        "UPDATE key_envelopes SET last_used_at = ? WHERE method = 'recovery' AND revoked_at IS NULL",
+        "UPDATE key_envelopes SET last_used_at = $1 WHERE method = 'recovery' AND revoked_at IS NULL",
     )
     .bind(now_unix())
     .execute(pool)

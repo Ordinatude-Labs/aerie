@@ -46,7 +46,7 @@ pub async fn resolve(
         return conversations::create(pool, owner_user_id, &title_for(prompt)).await;
     };
     let owner: Option<String> =
-        sqlx::query_scalar("SELECT owner_user_id FROM conversations WHERE id = ?")
+        sqlx::query_scalar("SELECT owner_user_id FROM conversations WHERE id = $1")
             .bind(id)
             .fetch_optional(pool)
             .await?;

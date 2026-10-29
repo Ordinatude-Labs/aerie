@@ -257,7 +257,7 @@ async fn busy(conn: &mut SqliteConnection, calendar: &str, now: i64) -> Result<V
     let mut rows = Vec::new();
     let events = sqlx::query(
         "SELECT id, title, starts_at, ends_at, zone FROM calendar_event \
-         WHERE calendar = ? ORDER BY starts_at ASC",
+         WHERE calendar = $1 ORDER BY starts_at ASC",
     )
     .bind(calendar)
     .fetch_all(&mut *conn)
@@ -274,7 +274,7 @@ async fn busy(conn: &mut SqliteConnection, calendar: &str, now: i64) -> Result<V
     }
     let holds = sqlx::query(
         "SELECT id, reason, starts_at, ends_at, zone FROM calendar_hold \
-         WHERE calendar = ? AND released_at IS NULL AND expires_at > ? \
+         WHERE calendar = $1 AND released_at IS NULL AND expires_at > $2 \
          ORDER BY starts_at ASC",
     )
     .bind(calendar)
@@ -379,7 +379,7 @@ fn event_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Event> {
 /// Returns [`AerieError::Storage`] when the query fails.
 pub async fn has_uid(pool: &SqlitePool, calendar: &str, uid: &str) -> Result<bool> {
     let found: Option<i64> =
-        sqlx::query_scalar("SELECT 1 FROM calendar_event WHERE calendar = ? AND uid = ?")
+        sqlx::query_scalar("SELECT 1 FROM calendar_event WHERE calendar = $1 AND uid = $2")
             .bind(calendar.trim())
             .bind(uid.trim())
             .fetch_optional(pool)
@@ -397,7 +397,7 @@ pub async fn events(pool: &SqlitePool, calendar: &str) -> Result<Vec<Event>> {
     let rows = sqlx::query(
         "SELECT id, calendar, title, starts_at, ends_at, zone, attendees_json, created_by, \
                 external, series_id, created_at, updated_at \
-         FROM calendar_event WHERE calendar = ? ORDER BY starts_at ASC, id ASC",
+         FROM calendar_event WHERE calendar = $1 ORDER BY starts_at ASC, id ASC",
     )
     .bind(calendar)
     .fetch_all(pool)
@@ -507,7 +507,7 @@ pub async fn add_event_from(
         "INSERT INTO calendar_event \
              (id, calendar, title, starts_at, ends_at, zone, attendees_json, created_by, \
               external, series_id, uid, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
          ON CONFLICT DO NOTHING",
     )
     .bind(&id)
@@ -705,7 +705,7 @@ pub async fn propose(
     let created_at = now_unix();
     sqlx::query(
         "INSERT INTO calendar_proposal (id, request_json, slots_json, created_at, chosen_hold) \
-         VALUES (?, ?, ?, ?, NULL)",
+         VALUES ($1, $2, $3, $4, NULL)",
     )
     .bind(&id)
     .bind(&request_json)
@@ -745,7 +745,7 @@ pub async fn hold(
     let reason = reason.trim();
     let mut tx = pool.begin().await?;
     let row = sqlx::query(
-        "SELECT request_json, slots_json, chosen_hold FROM calendar_proposal WHERE id = ?",
+        "SELECT request_json, slots_json, chosen_hold FROM calendar_proposal WHERE id = $1",
     )
     .bind(proposal_id)
     .fetch_optional(&mut *tx)
@@ -798,7 +798,7 @@ pub async fn hold(
     sqlx::query(
         "INSERT INTO calendar_hold \
              (id, calendar, starts_at, ends_at, zone, expires_at, released_at, reason) \
-         VALUES (?, ?, ?, ?, ?, ?, NULL, ?)",
+         VALUES ($1, $2, $3, $4, $5, $6, NULL, $7)",
     )
     .bind(&id)
     .bind(&request.calendar)
@@ -809,7 +809,7 @@ pub async fn hold(
     .bind(reason)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("UPDATE calendar_proposal SET chosen_hold = ? WHERE id = ?")
+    sqlx::query("UPDATE calendar_proposal SET chosen_hold = $1 WHERE id = $2")
         .bind(&id)
         .bind(proposal_id)
         .execute(&mut *tx)
@@ -840,7 +840,7 @@ pub async fn hold(
 pub async fn expire(pool: &SqlitePool) -> Result<u64> {
     let now = now_unix();
     let changed = sqlx::query(
-        "UPDATE calendar_hold SET released_at = ? WHERE released_at IS NULL AND expires_at <= ?",
+        "UPDATE calendar_hold SET released_at = $1 WHERE released_at IS NULL AND expires_at <= $2",
     )
     .bind(now)
     .bind(now)
@@ -863,7 +863,7 @@ pub async fn live_holds(pool: &SqlitePool, calendar: &str) -> Result<Vec<Hold>> 
     let rows = sqlx::query(
         "SELECT id, calendar, starts_at, ends_at, zone, expires_at, released_at, reason \
          FROM calendar_hold \
-         WHERE calendar = ? AND released_at IS NULL AND expires_at > ? \
+         WHERE calendar = $1 AND released_at IS NULL AND expires_at > $2 \
          ORDER BY starts_at ASC",
     )
     .bind(calendar)
@@ -1071,7 +1071,7 @@ mod tests {
         sqlx::query(
             "INSERT INTO calendar_hold \
                  (id, calendar, starts_at, ends_at, zone, expires_at, released_at, reason) \
-             VALUES ('expired', ?, ?, ?, ?, ?, NULL, 'stale')",
+             VALUES ('expired', $1, $2, $3, $4, $5, NULL, 'stale')",
         )
         .bind(CALENDAR)
         .bind(DAY)
@@ -1086,7 +1086,7 @@ mod tests {
         sqlx::query(
             "INSERT INTO calendar_hold \
                  (id, calendar, starts_at, ends_at, zone, expires_at, released_at, reason) \
-             VALUES ('live', ?, ?, ?, ?, ?, NULL, 'team slot')",
+             VALUES ('live', $1, $2, $3, $4, $5, NULL, 'team slot')",
         )
         .bind(CALENDAR)
         .bind(DAY + HOUR)
@@ -1336,7 +1336,7 @@ mod tests {
             sqlx::query(
                 "INSERT INTO calendar_hold \
                      (id, calendar, starts_at, ends_at, zone, expires_at, released_at, reason) \
-                 VALUES (?, ?, ?, ?, ?, ?, NULL, 'test')",
+                 VALUES ($1, $2, $3, $4, $5, $6, NULL, 'test')",
             )
             .bind(id)
             .bind(CALENDAR)

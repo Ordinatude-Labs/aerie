@@ -315,7 +315,7 @@ pub async fn receive(
         "INSERT INTO evidence_bundle \
              (id, commit_sha, criteria_hash, manifest_hash, bundle_hash, status, reason, source, \
               received_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     )
     .bind(&id)
     .bind(&bundle.commit_sha)
@@ -330,7 +330,7 @@ pub async fn receive(
     .await?;
     if status == Status::Verified {
         for (name, value) in bundle.metrics() {
-            sqlx::query("INSERT INTO evidence_metric (bundle_id, name, value) VALUES (?, ?, ?)")
+            sqlx::query("INSERT INTO evidence_metric (bundle_id, name, value) VALUES ($1, $2, $3)")
                 .bind(&id)
                 .bind(name)
                 .bind(&value)
@@ -404,7 +404,7 @@ async fn quarantine_reason(
 /// module writes, and [`AerieError::Storage`] when a query fails.
 pub async fn facts(pool: &SqlitePool, bundle_id: &str) -> Result<Option<Facts>> {
     let row =
-        sqlx::query("SELECT commit_sha, criteria_hash, status FROM evidence_bundle WHERE id = ?")
+        sqlx::query("SELECT commit_sha, criteria_hash, status FROM evidence_bundle WHERE id = $1")
             .bind(bundle_id)
             .fetch_optional(pool)
             .await?;
@@ -428,7 +428,7 @@ pub async fn facts(pool: &SqlitePool, bundle_id: &str) -> Result<Option<Facts>> 
         holdout_run: String::new(),
     };
     let metrics = sqlx::query(
-        "SELECT name, value FROM evidence_metric WHERE bundle_id = ? ORDER BY name ASC",
+        "SELECT name, value FROM evidence_metric WHERE bundle_id = $1 ORDER BY name ASC",
     )
     .bind(bundle_id)
     .fetch_all(pool)
@@ -496,7 +496,7 @@ fn record_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Record> {
 /// schema allows, and [`AerieError::Storage`] when the query fails.
 pub async fn get(pool: &SqlitePool, id: &str) -> Result<Option<Record>> {
     let row = sqlx::query(&format!(
-        "SELECT {COLUMNS} FROM evidence_bundle WHERE id = ?"
+        "SELECT {COLUMNS} FROM evidence_bundle WHERE id = $1"
     ))
     .bind(id)
     .fetch_optional(pool)
@@ -512,7 +512,7 @@ pub async fn get(pool: &SqlitePool, id: &str) -> Result<Option<Record>> {
 /// schema allows, and [`AerieError::Storage`] when the query fails.
 pub async fn list(pool: &SqlitePool, commit_sha: &str) -> Result<Vec<Record>> {
     let rows = sqlx::query(&format!(
-        "SELECT {COLUMNS} FROM evidence_bundle WHERE commit_sha = ? \
+        "SELECT {COLUMNS} FROM evidence_bundle WHERE commit_sha = $1 \
          ORDER BY received_at ASC, id ASC"
     ))
     .bind(commit_sha)
@@ -630,7 +630,7 @@ mod tests {
         assert_eq!(record.status, Status::Quarantined);
         assert!(record.reason.is_some());
         let count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM evidence_metric WHERE bundle_id = ?")
+            sqlx::query_scalar("SELECT COUNT(*) FROM evidence_metric WHERE bundle_id = $1")
                 .bind(&id)
                 .fetch_one(store.pool())
                 .await

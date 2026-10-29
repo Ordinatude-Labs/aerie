@@ -187,6 +187,15 @@ if [[ $full -eq 1 ]]; then
   scripts/tpm-dev.sh pcr-check
 fi
 
+echo "== sql placeholders =="
+# Postgres rejects `?`. The store's SQL writes `$1`, `$2`, ... so that one code path
+# serves both dialects, and this keeps a new query from going back to `?`.
+if command -v python3 >/dev/null 2>&1; then
+  python3 scripts/sql-placeholders.py --enforce
+else
+  echo "python3 is not installed; skipping the SQL placeholder check"
+fi
+
 echo "== findings =="
 # A defect must have a row in plan 7.49.2. The range is the commits on this branch
 # that are not on origin/main; a checkout without that history is skipped.
