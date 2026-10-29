@@ -22,13 +22,13 @@
 //!
 //! # The grant
 //!
-//! The grant signature covers `(id, machine_id, action_hash, expiry)`. The
-//! agent builds the action hash from the vector that it receives, so a grant
-//! for one command never allows another. The machine identifier comes from the
-//! session. The approval key is the key in `<data-dir>/master.key`, which the
-//! installer also gives to the hub. A grant identifier is written once to
-//! `<data-dir>/used-grants`, mode `0600`, so this machine refuses a replay even
-//! when the hub cannot see the second attempt.
+//! The grant signature covers the body, which names the machine, the action
+//! hash, the nonce, and the expiry. The agent builds the action hash from the
+//! vector that it receives, so a grant for one command never allows another.
+//! The verifying key is the public key in `<data-dir>/approval-key.json`, pinned
+//! on the first welcome; this machine holds no private key. A grant identifier
+//! is written once to `<data-dir>/used-grants`, mode `0600`, so this machine
+//! refuses a replay even when the hub cannot see the second attempt.
 //!
 //! The build does not use `unsafe` code. A session with a controlling terminal
 //! needs `setsid(2)` after the fork, and `std` has no safe hook for that. The
@@ -99,7 +99,7 @@ pub struct PtySpec {
     /// True when the caller may not send input.
     pub read_only: bool,
     /// The signed grant for a command that needs an approval.
-    pub grant: Option<aerie_protocol::messages::Grant>,
+    pub grant: Option<aerie_policy::grant::ApprovalGrant>,
 }
 
 /// One step of the terminal loop.
@@ -220,33 +220,33 @@ fn data_dir(config: &AgentConfig) -> Result<&Path> {
     })
 }
 
-/// Returns the approval key that this agent holds.
+/// Returns the approval key that this agent pinned at enrolment.
 ///
-/// The key is derived from `<data-dir>/master.key`, the same derivation that
-/// the hub uses. Without the file no grant verifies, so the check fails
-/// closed.
-fn approval_key(config: &AgentConfig) -> Result<[u8; 32]> {
-    let path = data_dir(config)?.join("master.key");
-    if !path.is_file() {
-        return Err(AerieError::PolicyDenied(
-            "this agent holds no approval key, so it cannot verify a grant".to_owned(),
-        ));
-    }
-    let master = aerie_store::secret_store::MasterKey::load_or_create(&path)?;
-    Ok(aerie_store::approvals::derive_signing_key(&master))
+/// There is no private key on this machine. Without a pinned public key no
+/// grant verifies, so the check fails closed.
+fn pinned_key(config: &AgentConfig) -> Result<crate::pinned::PinnedKey> {
+    crate::pinned::load(data_dir(config)?)?.ok_or_else(|| {
+        AerieError::PolicyDenied(
+            "this machine has pinned no approval key, so it cannot verify a grant; \
+             connect it to its hub once"
+                .to_owned(),
+        )
+    })
 }
 
 /// Checks one grant against this machine, this command, and this time.
 ///
-/// The signature covers `(id, machine_id, action_hash, expiry)`. A grant for
-/// another machine or another command therefore fails the same check.
+/// The signature covers the grant body, which names the machine, the action
+/// hash, the nonce, and the expiry. A grant for another machine or another
+/// command therefore fails, and a grant signed by a key this machine has not
+/// pinned fails before its facts are read.
 pub(crate) fn verify_grant(
     config: &AgentConfig,
     machine_id: &str,
     argv: &[String],
-    grant: &aerie_protocol::messages::Grant,
+    grant: &aerie_policy::grant::ApprovalGrant,
 ) -> Result<()> {
-    if grant.id.is_empty() || grant.id.chars().any(char::is_control) {
+    if grant.body.approval_id.is_empty() || grant.body.approval_id.chars().any(char::is_control) {
         return Err(AerieError::PolicyDenied(
             "the grant identifier is not valid".to_owned(),
         ));
@@ -259,27 +259,34 @@ pub(crate) fn verify_grant(
             "this job carries no machine identifier, so no approval can name it".to_owned(),
         ));
     }
-    let key = approval_key(config)?;
+    if grant.body.machine_id != machine_id {
+        return Err(AerieError::PolicyDenied(
+            "the approval was issued for another machine".to_owned(),
+        ));
+    }
+    let pinned = pinned_key(config)?;
+    if pinned.key_id != grant.key_id {
+        return Err(AerieError::PolicyDenied(format!(
+            "the approval was signed by key {}, and this machine pinned {}",
+            grant.key_id, pinned.key_id
+        )));
+    }
+    let verifying = pinned.verifying_key()?;
     let action_hash = aerie_policy::grant::action_hash(argv);
-    let parts = [
-        grant.id.as_str(),
-        machine_id,
-        action_hash.as_str(),
-        grant.expiry.as_str(),
-    ];
-    if !aerie_policy::grant::verify(&key, &parts, &grant.signature) {
-        return Err(AerieError::PolicyDenied(
-            "the approval is not signed by this hub".to_owned(),
-        ));
-    }
-    let expiry: i64 = grant.expiry.parse().map_err(|_| {
-        AerieError::PolicyDenied("the approval expiry is not a Unix time".to_owned())
-    })?;
-    if expiry <= aerie_core::now_unix() {
-        return Err(AerieError::PolicyDenied(
-            "the approval expired; run `aerie-hub approve` to issue a new one".to_owned(),
-        ));
-    }
+    grant
+        .verify(&verifying, &action_hash, aerie_core::now_unix())
+        .map_err(|error| {
+            let text = match error {
+                aerie_policy::grant::GrantError::Expired => {
+                    "the approval expired; run `aerie-hub approve` to issue a new one".to_owned()
+                }
+                aerie_policy::grant::GrantError::ActionMismatch => {
+                    "the approval is for another command".to_owned()
+                }
+                other => format!("the approval is not signed by this hub: {other}"),
+            };
+            AerieError::PolicyDenied(text)
+        })?;
     Ok(())
 }
 
@@ -440,14 +447,14 @@ pub async fn gate(
         )));
     };
     verify_grant(config, machine_id, argv, grant)?;
-    if grant_used(config, &grant.id)? {
+    if grant_used(config, &grant.body.approval_id)? {
         return Err(AerieError::PolicyDenied(
             "the approval was already used on this machine".to_owned(),
         ));
     }
     Ok(GateAllowance {
         risk,
-        grant_id: Some(grant.id.clone()),
+        grant_id: Some(grant.body.approval_id.clone()),
     })
 }
 
@@ -984,13 +991,20 @@ mod tests {
         set
     }
 
-    const MASTER: [u8; 32] = [9u8; 32];
+    const GRANT_SEED: [u8; 32] = [9u8; 32];
 
-    /// Returns the approval key that the fixture master key derives.
-    fn signing_key() -> [u8; 32] {
-        aerie_store::approvals::derive_signing_key(
-            &aerie_store::secret_store::MasterKey::from_bytes(MASTER),
-        )
+    /// The hub key that the fixture signs with. The agent never has this.
+    fn signing_key() -> ed25519_dalek::SigningKey {
+        ed25519_dalek::SigningKey::from_bytes(&GRANT_SEED)
+    }
+
+    /// Returns the public half, in hex, that the fixture machine pins.
+    fn pinned_public() -> String {
+        aerie_core::hash::hex_encode(signing_key().verifying_key().as_bytes())
+    }
+
+    fn pinned_id() -> String {
+        aerie_store::hub_keys::identifier(&pinned_public())
     }
 
     async fn fixture() -> (aerie_store::Store, tempfile::TempDir, AgentConfig, String) {
@@ -999,9 +1013,15 @@ mod tests {
             .await
             .unwrap();
         let dir = tempfile::tempdir().unwrap();
-        aerie_store::secret_store::MasterKey::from_bytes(MASTER)
-            .write_new(&dir.path().join("master.key"))
-            .unwrap();
+        // The machine pins the public key and holds no private one.
+        crate::pinned::save(
+            dir.path(),
+            &crate::pinned::PinnedKey {
+                key_id: pinned_id(),
+                public_key: pinned_public(),
+            },
+        )
+        .unwrap();
         let machine = "machine-1".to_owned();
         aerie_store::test_support::insert_machine(store.pool(), &machine).await;
         let config = AgentConfig {
@@ -1058,21 +1078,23 @@ mod tests {
         machine: &str,
         argv: &[&str],
         expiry: i64,
-        key: &[u8],
-    ) -> aerie_protocol::messages::Grant {
+        key: &ed25519_dalek::SigningKey,
+    ) -> aerie_policy::grant::ApprovalGrant {
         let argv: Vec<String> = argv.iter().map(|part| (*part).to_owned()).collect();
-        let action_hash = aerie_policy::grant::action_hash(&argv);
-        let expiry = expiry.to_string();
-        let signature = aerie_policy::grant::sign(key, &[id, machine, &action_hash, &expiry]);
-        aerie_protocol::messages::Grant {
-            id: id.to_owned(),
-            expiry,
-            signature,
-        }
+        let body = aerie_policy::grant::GrantBody {
+            approval_id: id.to_owned(),
+            machine_id: machine.to_owned(),
+            action_hash: aerie_policy::grant::action_hash(&argv),
+            approver_user_id: aerie_core::UserId::new(),
+            nonce: aerie_core::Nonce::new(),
+            expires_at: expiry,
+            single_use: true,
+        };
+        aerie_policy::grant::ApprovalGrant::sign(key, &pinned_id(), body).unwrap()
     }
 
     /// Builds one valid grant that expires in five minutes.
-    fn valid_grant(machine: &str, argv: &[&str]) -> aerie_protocol::messages::Grant {
+    fn valid_grant(machine: &str, argv: &[&str]) -> aerie_policy::grant::ApprovalGrant {
         signed_grant(
             "grant-1",
             machine,
@@ -1186,7 +1208,10 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code(), "policy_denied");
-        assert_eq!(error.message(), "the approval is not signed by this hub");
+        assert_eq!(
+            error.message(),
+            "the approval was issued for another machine"
+        );
         store.close().await;
     }
 
@@ -1199,7 +1224,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code(), "policy_denied");
-        assert_eq!(error.message(), "the approval is not signed by this hub");
+        assert_eq!(error.message(), "the approval is for another command");
         store.close().await;
     }
 
@@ -1235,13 +1260,19 @@ mod tests {
             &machine,
             &["/bin/sh"],
             aerie_core::now_unix() + 300,
-            b"another key",
+            // A key this machine never pinned. The agent has no private key of
+            // its own, so this is the most it could ever do.
+            &ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]),
         ));
         let error = gate(&config, &bundle(), &caps(), &store, &machine, &request)
             .await
             .unwrap_err();
         assert_eq!(error.code(), "policy_denied");
-        assert_eq!(error.message(), "the approval is not signed by this hub");
+        assert!(
+            error.message().contains("not signed by this hub"),
+            "{}",
+            error.message()
+        );
         store.close().await;
     }
 

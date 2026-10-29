@@ -191,13 +191,15 @@ pub struct Welcome {
     pub heartbeat_interval_secs: u32,
     /// The Ed25519 approval public key, in hex.
     ///
-    /// This field names a scheme that the build does not use. An approval here
-    /// is an HMAC-SHA256 over `(id, machine_id, action_hash, expiry)` under a key
-    /// derived from `master.key`, and both the terminal path and the job path
-    /// verify it that way. The hub fills this field and the agent checks its
-    /// shape and otherwise ignores it, so nothing depends on it and no reader
-    /// should treat it as the key that verifies a grant.
+    /// This is the key that verifies a grant. The agent pins it on first
+    /// contact and refuses a later welcome that offers a different one, so a
+    /// hub that is replaced cannot sign for the machines an old hub enrolled.
     pub approval_public_key: String,
+    /// The identifier of that key.
+    ///
+    /// A grant names the key that signed it, so an agent reports which key it
+    /// used and refuses a grant from a key it has not pinned.
+    pub approval_key_id: String,
     /// The effective capability names for this machine.
     pub capabilities: Vec<String>,
 }
@@ -279,9 +281,12 @@ pub struct JobStart {
     /// The signed approval for an R2 or R3 action.
     ///
     /// The hub signs the grant for this machine and this exact argument
-    /// vector. The field is absent for R0 and R1.
+    /// vector. The field is absent for R0 and R1. The agent checks the
+    /// signature against the public key it pinned at enrolment, then compares
+    /// the machine identifier and the action hash that the body carries with
+    /// the ones it is about to use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub grant: Option<Grant>,
+    pub grant: Option<ApprovalGrant>,
     /// Run the job in a container, when the hub asked for one.
     ///
     /// The agent decides whether it can: it owns the runtime and the image
@@ -379,27 +384,6 @@ pub struct JobCancel {
     pub reason: String,
 }
 
-/// A signed approval grant that travels with a terminal open.
-///
-/// The hub signs `(id, machine_id, action_hash, expiry)` with the approval
-/// key. The agent already holds that key, so a terminal can open on a machine
-/// that never sees the hub approval table.
-///
-/// The grant does not carry the machine identifier or the action hash. The
-/// machine identifier comes from the authenticated session, and the agent
-/// computes the action hash from the argument vector that it receives. The
-/// agent therefore checks the grant against the command that it will run.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Grant {
-    /// The approval identifier in the hub database.
-    pub id: String,
-    /// When the grant stops being valid, as decimal Unix seconds.
-    pub expiry: String,
-    /// The hex HMAC-SHA256 of `(id, machine_id, action_hash, expiry)`.
-    pub signature: String,
-}
-
 /// Open an interactive terminal.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -418,9 +402,9 @@ pub struct PtyOpen {
     pub read_only: bool,
     /// The signed grant for a command that needs an approval.
     ///
-    /// An older hub sends no grant, and an R2 command is then refused.
+    /// The agent refuses an R2 command that carries none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub grant: Option<Grant>,
+    pub grant: Option<ApprovalGrant>,
 }
 
 /// The terminal is ready.
@@ -863,12 +847,7 @@ mod tests {
 
     #[test]
     fn all_families_round_trip() {
-        let grant = ApprovalGrant::unsigned_for_test("hash", 1);
-        let signed = Grant {
-            id: "a1".to_owned(),
-            expiry: "10".to_owned(),
-            signature: "00".repeat(32),
-        };
+        let signed = ApprovalGrant::unsigned_for_test("hash", 10);
         let job_id = JobId::new();
         round_trip(Payload::Stats(Stats {
             cpu_percent: 1.0,
@@ -915,11 +894,7 @@ mod tests {
             cols: 80,
             rows: 24,
             read_only: true,
-            grant: Some(Grant {
-                id: "a1".to_owned(),
-                expiry: "1700000000".to_owned(),
-                signature: "00".to_owned(),
-            }),
+            grant: Some(ApprovalGrant::unsigned_for_test("hash", 1_700_000_000)),
         }));
         round_trip(Payload::PtyOpened(PtyOpened {
             terminal_id: "t1".to_owned(),
@@ -1029,7 +1004,7 @@ mod tests {
         round_trip(Payload::ApprovalDecision(ApprovalDecision {
             approval_id: "a1".to_owned(),
             outcome: ApprovalOutcome::AllowOnce,
-            grant: Some(grant),
+            grant: Some(ApprovalGrant::unsigned_for_test("hash", 1)),
         }));
         round_trip(Payload::AgentRestart(AgentRestart {
             reason: "config".to_owned(),

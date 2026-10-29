@@ -38,6 +38,28 @@ pub fn check(config_path: Option<&Path>) -> Result<()> {
             "a job will be refused on this machine"
         );
     }
+    // The approval key is the whole answer to "may this machine start an R2
+    // job". A machine with none refuses every approval, so the check says which
+    // key it holds instead of leaving that to a refused job.
+    let pinned = match config.data_dir.as_deref() {
+        Some(dir) => crate::pinned::load(dir)?,
+        None => None,
+    };
+    match &pinned {
+        Some(key) => {
+            let fingerprint = key.verifying_key()?.to_bytes();
+            tracing::info!(
+                approval_key = %key.key_id,
+                approval_fingerprint = %aerie_core::hash::hex_encode(&fingerprint[..8]),
+                approval_scheme = "ed25519",
+                "this machine verifies an approval with a pinned public key and holds no private key"
+            );
+        }
+        None => tracing::warn!(
+            "this machine has pinned no approval key; it will refuse every R2 and R3 job until it \
+             connects to its hub once"
+        ),
+    }
     tracing::info!(
         bundle = %bundle.bundle,
         version = %bundle.version,

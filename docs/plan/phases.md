@@ -145,8 +145,8 @@ an assumption, and none of them has been deferred by a decision.
 
 | Work package | State | Evidence |
 |---|---|---|
-| Signed single-use approval grants | done | migration 0011, `crates/store/src/approvals.rs`, HMAC over id, machine, action hash, and expiry. The signature is shared-key: an agent that verifies a grant holds `master.key` and can sign its own. That is row 97 |
-| Ed25519 approval grants, with the private key only in the hub | pending | story [7.49.72](implementation-plan.md#74972-the-key-every-machine-held): write `hub_keys`, send the public half in the welcome, verify in `pty.rs` with the pinned key, protocol 1.4 carries the key identifier, `aerie-agent check` reports the pinned key, and `master.key` leaves the agent. Rows 97 and 98. Removes the container rule that exists only to keep the master key out of a mount |
+| Signed single-use approval grants | done | migration 0011, `crates/store/src/approvals.rs`; the scheme moved to Ed25519 in the row below (row 97 was the shared key) |
+| Ed25519 approval grants, with the private key only in the hub | done | [7.49.72](implementation-plan.md#74972-the-key-every-machine-held): `crates/store/src/hub_keys.rs` seals the private half and retires a key without deleting it; migration 0047 adds `nonce` and `key_id`; the welcome carries the public half and its identifier; `crates/agent/src/pinned.rs` pins it and refuses a different one; `verify_grant` checks the key, the machine, the action hash, and the expiry; `aerie-agent check` reports the pinned key; the agent no longer loads `master.key`. Protocol 2.0. 10 new tests, and `scripts/smoke.sh` proves the agent holds no master key while an approval still runs. Rows 97, 98, and 99 |
 | Step-up approval for a fleet resume | done | `fleet release --approval <id>` |
 | File read and write over the session | done | `FileRead`, `FileWrite`, `FileResult`, `guard::check_path` first, 1 MiB read cap, locked atomic write, one audit row per operation |
 | Policy classification | done | `crates/policy`, R0 to R3, hard deny |

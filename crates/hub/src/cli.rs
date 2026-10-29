@@ -248,6 +248,15 @@ pub enum Command {
         #[arg(long)]
         machine: Option<String>,
     },
+    /// Approval signing keys: the hub's Ed25519 key pair.
+    ///
+    /// The private half never leaves the store. An agent pins the public half,
+    /// so this is what an operator compares against `aerie-agent check`.
+    ApprovalKey {
+        /// The key action.
+        #[command(subcommand)]
+        action: ApprovalKeyAction,
+    },
     /// Task graph commands for multi-machine work.
     Task {
         /// The task action.
@@ -705,6 +714,18 @@ pub enum MachineAction {
         /// The capability action.
         #[command(subcommand)]
         action: MachineCapabilityAction,
+    },
+}
+
+/// Approval key actions.
+#[derive(Debug, Subcommand)]
+pub enum ApprovalKeyAction {
+    /// List the keys, newest first.
+    List,
+    /// Stop a key from signing a new grant, keeping it for verification.
+    Retire {
+        /// The key identifier.
+        id: String,
     },
 }
 
@@ -1952,6 +1973,9 @@ impl Cli {
                 approve(&data_dir, store.pool(), &machine, ttl, &argv).await
             }
             Command::Approvals { machine } => list_approvals(store.pool(), machine).await,
+            Command::ApprovalKey { action } => {
+                run_approval_key(&data_dir, store.pool(), action).await
+            }
             Command::Task { action } => run_task(&data_dir, store.pool(), action).await,
             Command::Criteria { action } => run_criteria(&data_dir, store.pool(), action).await,
             Command::Workflow { action } => run_workflow(store.pool(), action).await,
@@ -2740,11 +2764,9 @@ async fn approve(
     let owner = current_owner(pool).await?;
     let action_hash = aerie_policy::grant::action_hash(argv);
     let master = open_master_key(data_dir)?;
-    aerie_store::approvals::install_signing_key(aerie_store::approvals::derive_signing_key(
-        &master,
-    ));
     let id = aerie_store::approvals::issue(
         pool,
+        &master,
         &machine_id,
         &action_hash,
         &owner.user_id.to_string(),
@@ -2800,6 +2822,71 @@ async fn list_approvals(pool: &sqlx::SqlitePool, machine: Option<String>) -> Res
         );
     }
     Ok(())
+}
+
+/// Runs one approval-key action.
+///
+/// The public half is printed so an operator can compare it with the key that a
+/// machine pinned. The private half is never read here: retiring a key is an
+/// update, and the sealed value is only opened when a grant is signed.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when a query fails, and
+/// [`AerieError::Invalid`] when the identifier names no active key.
+async fn run_approval_key(
+    data_dir: &Path,
+    pool: &sqlx::SqlitePool,
+    action: ApprovalKeyAction,
+) -> Result<()> {
+    match action {
+        ApprovalKeyAction::List => {
+            let keys = aerie_store::hub_keys::list(pool).await?;
+            if keys.is_empty() {
+                // A hub with no master key never creates one.
+                let _ = data_dir;
+                tracing::info!("no approval key; this hub signs no grant");
+                return Ok(());
+            }
+            for (key, revoked) in keys {
+                println!(
+                    "{} {} {}",
+                    key.key_id,
+                    if revoked { "retired" } else { "active" },
+                    key.public_key
+                );
+            }
+            Ok(())
+        }
+        ApprovalKeyAction::Retire { id } => {
+            let is_active = aerie_store::hub_keys::active(pool)
+                .await?
+                .is_some_and(|key| key.key_id == id);
+            if !is_active {
+                return Err(AerieError::Invalid(format!(
+                    "{id} is not the active approval key"
+                )));
+            }
+            aerie_store::hub_keys::retire(pool, &id).await?;
+            let owner = current_owner(pool).await?;
+            append_audit(
+                pool,
+                Some(&owner.user_id.to_string()),
+                None,
+                "approval_key.retired",
+                &json!({ "key_id": id }),
+            )
+            .await?;
+            let next = aerie_store::hub_keys::ensure(pool, &open_master_key(data_dir)?).await?;
+            println!("{}", next.key_id);
+            tracing::info!(
+                retired = %id,
+                next = %next.key_id,
+                "a new approval key signs the next grant; agents pin it on their next welcome"
+            );
+            Ok(())
+        }
+    }
 }
 
 async fn run_task(data_dir: &Path, pool: &sqlx::SqlitePool, action: TaskAction) -> Result<()> {
@@ -4757,17 +4844,26 @@ async fn serve(
             ));
         }
     };
-    // Every approval check runs in this process, so the key is installed once
-    // here. Without a master key no row verifies, and the checks fail closed.
-    match open_master_key(data_dir) {
-        Ok(master) => aerie_store::approvals::install_signing_key(
-            aerie_store::approvals::derive_signing_key(&master),
-        ),
-        Err(error) => tracing::warn!(
-            error = %error,
-            "approvals cannot be verified until a master key exists"
-        ),
-    }
+    // The approval key is created once, sealed with the master key, and its
+    // public half goes to every agent in the welcome. Without a master key the
+    // hub cannot name a key, so the welcome carries none and every R2 and R3
+    // job is refused; the listener still starts, because the checks fail closed.
+    let approval = match open_master_key(data_dir) {
+        Ok(master) => match aerie_store::hub_keys::ensure(store.pool(), &master).await {
+            Ok(key) => Some(key),
+            Err(error) => {
+                tracing::error!(error = %error, "the approval key could not be created");
+                None
+            }
+        },
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                "this hub has no master key, so it cannot sign an approval"
+            );
+            None
+        }
+    };
     let listener = crate::transport::bind(address, allow_remote || tls.is_some()).await?;
     let local = listener
         .local_addr()
@@ -4775,7 +4871,14 @@ async fn serve(
     let context = std::sync::Arc::new(crate::transport::HubContext {
         store: store.clone(),
         registry: crate::session::SessionRegistry::new(),
-        approval_public_key: approval_public_key(store.pool()).await?,
+        approval_public_key: approval
+            .as_ref()
+            .map(|key| key.public_key.clone())
+            .unwrap_or_default(),
+        approval_key_id: approval
+            .as_ref()
+            .map(|key| key.key_id.clone())
+            .unwrap_or_default(),
         heartbeat_interval_secs,
         spill_root: data_dir.join("job-output"),
         data_dir: data_dir.to_path_buf(),
@@ -4804,23 +4907,6 @@ async fn serve(
     admin.abort();
     let _ = crate::admin::remove_socket(data_dir);
     result
-}
-
-/// Returns the pinned approval public key, or a zero key when none is set.
-///
-/// A hub with no approval key cannot accept an approval, and the agent refuses
-/// an R2 or R3 action anyway, so a zero key fails closed.
-async fn approval_public_key(pool: &sqlx::SqlitePool) -> Result<String> {
-    // The approval key pair is generated with the approval flow. Until then the
-    // key is all zeros, which no signature can match, so an approval fails
-    // closed instead of being accepted.
-    let row: Option<String> = sqlx::query_scalar(
-        "SELECT public_key FROM hub_keys WHERE role = 'approval' AND revoked = 0 \
-         ORDER BY valid_from DESC LIMIT 1",
-    )
-    .fetch_optional(pool)
-    .await?;
-    Ok(row.unwrap_or_else(|| "00".repeat(32)))
 }
 
 /// Runs a model command and writes an audit row for each change.

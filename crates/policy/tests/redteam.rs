@@ -796,6 +796,7 @@ fn replay_cases_hold() {
     let key = SigningKey::generate(&mut OsRng);
     let body = GrantBody {
         approval_id: "approval-a".to_owned(),
+        machine_id: "m-1".to_owned(),
         action_hash: hash.clone(),
         approver_user_id: UserId::new(),
         nonce: Nonce::new(),
@@ -1024,6 +1025,7 @@ fn a_single_use_grant_is_spent_once() {
     let hash = action_hash(&to_argv(&["rm", "-rf", "/opt/data"]));
     let body = GrantBody {
         approval_id: "approval-a".to_owned(),
+        machine_id: "m-1".to_owned(),
         action_hash: hash.clone(),
         approver_user_id: UserId::new(),
         nonce: Nonce::new(),

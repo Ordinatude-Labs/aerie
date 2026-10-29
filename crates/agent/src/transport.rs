@@ -1142,6 +1142,7 @@ pub async fn session(
         machine_id: assigned_machine_id,
         heartbeat_interval_secs,
         approval_public_key,
+        approval_key_id,
         capabilities,
         ..
     }) = welcome.message
@@ -1167,23 +1168,20 @@ pub async fn session(
             identity.machine_id
         )));
     }
-    // The field carries the key for an approval scheme that this build does not
-    // use: a grant here is an HMAC derived from `master.key`, not an Ed25519
-    // signature. The value is checked for shape so a hub that sends nonsense is
-    // visible, and it is otherwise ignored. The terminal and job paths both
-    // verify with the derived key, so nothing depends on this field.
-    if !approval_public_key.is_empty()
-        && (approval_public_key.len() != 64
-            || !approval_public_key.chars().all(|c| c.is_ascii_hexdigit()))
-    {
+    // The key that verifies every grant this machine will accept. The first
+    // welcome pins it; a later welcome that offers a different key is refused,
+    // because an agent that accepted one would accept a new signature for the
+    // same machine and the pin would mean nothing.
+    let pinned = crate::pinned::pin_or_verify(data_dir, &approval_public_key, &approval_key_id)?;
+    if pinned.is_none() {
         tracing::warn!(
-            length = approval_public_key.len(),
-            "the hub sent an approval key that is not 32 bytes of hex; this build does not use it"
+            "this hub sent no approval key, so this machine will refuse every R2 and R3 job"
         );
     }
     tracing::info!(
         machine_id = %identity.machine_id,
         heartbeat_interval_secs,
+        approval_key = %pinned.as_ref().map_or("none", |key| key.key_id.as_str()),
         capabilities = ?capabilities.names(),
         "session open"
     );

@@ -1072,17 +1072,30 @@ Appendix A contains an ACL example.
 
 #### The approval key on a machine
 
-A grant is an HMAC-SHA256 over `(id, machine_id, action_hash, expiry)`, under a key derived from `master.key` with the label `aerie approval signature` and the info string `approval-grant-hmac-v1`. Both ends derive it the same way, so the agent that verifies a grant must hold the same `master.key` the hub signed it with.
+A grant is signed with Ed25519 over its body: the approval identifier, the machine, the
+action hash, the approver, the nonce, and the expiry. The private half is generated once
+and sealed with the master key in `hub_keys`; the public half goes to every agent in its
+welcome, and the agent pins it in `<data-dir>/approval-key.json` on first contact.
 
-What the build actually does, which is less than this section used to claim:
+That shape is the control, and not a detail of the algorithm:
 
-- The agent loads `<data-dir>/master.key` at start when the file is there, installs the derived key, and refuses every R2 and R3 grant when it is not. That is fail-closed, and it is the behaviour `crates/agent/src/pty.rs::approval_key` and `crates/agent/src/main.rs` implement.
-- Nothing copies the file for an operator. There is no installer step and no `aerie-hub` command that ships a key to a machine; `scripts/smoke.sh` copies it with `cp`, and a real deployment is told to do the same.
-- `aerie-agent check` does not look at the approval key. It reports containers, images, isolation, and persistence.
+- **The agent cannot sign.** It holds a public key, so the model, the agent, an API key,
+  and a plugin cannot create an approval even with the whole data directory in hand. Row 97
+  is what the shared-key version cost, and 7.49.72 is the change that removed it.
+- **The machine is inside the signature.** A grant for one machine does not verify on
+  another, even though every agent verifies with the same key.
+- **A second hub cannot take the fleet.** A welcome that offers a different key is refused
+  with `re-enrol the machine to trust a new hub`, so replacing the hub is an explicit act
+  per machine.
+- **A hub with no key sends none.** The welcome carries two empty strings, the agent pins
+  nothing, and every R2 and R3 job is refused. A fake key would be worse than no key: row
+  99 is the build where a welcome carried `00..00`, which parses as a small-order point.
+- **Retirement keeps verification working.** `hub_keys.valid_until` stops a key from signing
+  a new grant and leaves the public half in place, so a grant signed before a rotation
+  still verifies until it expires.
 
-The shared key is a defect, not a trade, and it is row 97. A host that holds `master.key` can sign a grant naming any machine; a test derives the key the way the agent does, signs a grant for a second machine, and the hub verifies it. The same file is the store key, so the compromise is not limited to approvals: it reads the provider keys and every sealed credential.
-
-The answer is Ed25519, story 7.49.72. The hub holds the private key and signs; the agent pins the public key it was given at enrolment and can verify but not sign. The `hub_keys` table exists for this (migration 0001) and is not yet written, and `aerie_policy::grant::ApprovalGrant` is the type the live path will use. Until that lands, the rule for an operator is unchanged and explicit: **an agent that receives approved work holds the hub's `master.key`, and a machine you would not trust with your provider keys must not receive approved work.**
+An agent whose pinned key differs from the hub's refuses every R2 and R3 job with `the
+approval was signed by key <a>, and this machine pinned <b>`, which names both values.
 
 #### Agent capability set
 
@@ -1119,7 +1132,7 @@ These invariants must hold at every layer. A test must exist for each one.
 
 1. A destructive action requires a human approval that is bound to the exact action.
 2. The approval is single-use, short-lived, and cannot be replayed.
-3. The model, the agent, an MCP server, and an API key cannot create an approval. **Not true of the agent today** — it holds the key that signs grants, which is row 97, fixed by 7.49.72.
+3. The model, the agent, an MCP server, and an API key cannot create an approval. The agent holds a public key and no private one, so it can verify a grant and not mint one (7.49.72).
 4. No policy mode, API key, or automation can disable approval for a destructive action.
 5. The agent enforces policy locally. A hub bug or a forged hub message cannot bypass it.
 6. A job cannot reach the network unless its network policy allows it.
@@ -4278,6 +4291,7 @@ notification channel, and where fuzzing runs — are decided in
 | 96 | A key issued with the admin role could never authenticate. | `api_keys::issue_with` writes seven columns, and the admin flag was bound in the fifth position instead of the seventh, so `secret_hash` received `0` or `1` and the real hash landed in `created_at`. No test covered the round trip of `issue_with` and `verify`, so the suite stayed green. Found by creating an admin key and calling `/admin/status` with it: the answer was "the API key is not valid". A store test now issues one plain key and one admin key and verifies both, and the role has to survive the insert. | 7.49.71 |
 | 97 | An agent that holds `master.key` signs an approval for any machine, and decrypts every sealed row. | The grant is an HMAC under a key derived from `master.key`, so the hub and every agent that verifies a grant must hold the same file. Verified, not inferred: a test derives the key the way `crates/agent/src/main.rs` does, signs `(id, "m-2", action_hash, expiry)` for a machine the caller is not, and the hub's own verifier accepts it. The claim in 7.10 that "a grant for one machine does not verify on another" is true only for a grant the hub signed, and the reason a stolen agent secret was thought to be bounded — per-machine scope — does not hold. The same file is the store key, so one compromised agent reads the provider keys and every sealed credential on the fleet. The fix is 7.49.72: Ed25519, with the private key only in the hub. | 7.10, 7.49.72 |
 | 98 | The plan documents two approval-key controls that no code has. | 7.10 said "the installer copies the hub `master.key` to an agent ... and `aerie-agent check` reports whether the file verifies a known grant". No installer path copies the key — only `scripts/smoke.sh` does, with `cp` — and `aerie-agent check` runs the doctor over containers, images, isolation, and persistence and never opens the approval key. An operator follows the plan, gets no check, and learns the truth from a job refused on a machine they thought was ready. The text now says what exists, and 7.49.72 adds the check the Ed25519 key needs. | 7.10, 7.49.72 |
+| 99 | The approval key in a welcome was all zeros, which is a valid small-order point. | The field carried `"00"` repeated 32 times and the comment said a zero key "fails closed". It does not: `VerifyingKey::from_bytes` accepts it, and the point is small-order, so a build that had trusted the field would have verified a signature anybody could produce. Nothing trusted it — the HMAC path did the work — so this was latent, and 7.49.72 is what would have made it live. The agent now refuses a key that is weak, and the hub sends no key at all rather than a decoy one; a welcome with no key pins nothing and every grant is refused. Found while pinning the real key: the first version of the pin test asserted that `00..00` is refused and failed. | 7.49.72 |
 #### 7.49.3 Rules a later phase must not undo
 
 1. A job is an argument vector. A shell string goes to the classifier as a string and is R3 by default.
@@ -8317,10 +8331,13 @@ features that use them. What is missing is the wire-up.
    verifies with the pinned public key. The HKDF derivation, the `SIGNING_KEY` global, and
    the `master.key` load at agent start all go, and with them the container rule in
    `container.rs` that exists only to keep the master key out of a mount.
-3. Protocol 1.4 carries the key identifier, so an old agent and a new hub refuse each
-   other with a version error rather than a signature that verifies against nothing.
-4. `aerie-agent check` gains the approval-key row that row 98 says the plan promised:
-   the pinned key, its identifier, and the machine identifier it is bound to.
+3. The protocol carries the key identifier, so an old agent and a new hub refuse each
+   other with a version error rather than a signature that verifies against nothing. The
+   version is **2.0** and not 1.4: replacing the grant payload with the Ed25519 type is not
+   an addition, and a major bump makes both sides refuse at the hello instead of failing
+   mid-session on a frame neither can parse.
+4. `aerie-agent check` gains the approval-key row that row 98 says the plan promised: the
+   pinned key identifier and a fingerprint of the key.
 5. Revocation becomes a machine row and nothing else. There is no key to rotate on the
    host that was stolen, because it never held one.
 
@@ -8333,3 +8350,15 @@ stolen host could only sign for itself. It was rejected because it keeps the sto
 every machine, which is the larger half of the finding, and because it needs the same
 enrolment plumbing to give each agent a distinct derivation. Half the work for none of
 the relief.
+
+**Built.** `crates/store/src/hub_keys.rs` generates the pair once, seals the private half
+with the master key, and retires a key without deleting it. `crates/store/src/approvals.rs`
+signs the body at issue time and rebuilds the grant from the stored signature, so the
+delivery path never opens the private key. Migration 0047 adds `nonce` and `key_id` to
+`approvals`. `crates/agent/src/pinned.rs` pins the public key on the first welcome and
+refuses a later welcome that offers another one. `verify_grant` compares the key
+identifier, the machine, the action hash, and the expiry, and records the nonce. The agent
+no longer loads `master.key` at start, and `scripts/smoke.sh` proves the file is not in
+its data directory while a real approval still runs. Six tests in `hub_keys`, four in
+`pinned`, and the existing approval, terminal, and job tests now verify with a public key
+only. Row 99 came out of writing the pin test.

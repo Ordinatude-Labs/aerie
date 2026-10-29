@@ -25,6 +25,8 @@ The data directory defaults to `./data` and can be set with `--data-dir` or
 | `audit verify` | Checks the audit hash chain. A break is an error. |
 | `key status` | Shows the unlock method and the key state. |
 | `key recover --replace` | Restores the master key from the recovery key, read from standard input. |
+| `approval-key list` | Lists the approval signing keys with their state and public half. |
+| `approval-key retire <id>` | Stops a key from signing a new grant and prints the identifier of its replacement. Agents pin the new key on their next welcome. |
 | `machine token --lifetime <secs>` | Issues a one-time enrolment token. |
 | `machine list` | Lists the enrolled machines. |
 | `machine revoke <id>` | Revokes a machine and removes its secret. |
@@ -161,10 +163,12 @@ its id, `run --approval <id>` spends it, and `approvals` lists the state of each
 The grant and the job row are written in one transaction, so a second attempt is
 refused. Without a grant the hub refuses before it queues and writes no row.
 
-Each grant is signed with HMAC-SHA256 over its id, machine, action hash, and
-expiry under a key derived from the master key. The store verifies the signature
-when it looks up a grant, so a row that somebody edits by hand is refused with
-`the approval is not signed by this hub`.
+Each grant is signed with Ed25519 over its body — approval id, machine, action
+hash, approver, nonce, and expiry — under a key whose private half is sealed with
+the master key in `hub_keys`. The public half goes to every agent in its welcome
+and is what the agent pins. The store verifies a stored signature before it sends
+a grant, so a row that somebody edits by hand is refused with `the approval is
+not signed by this hub`, and an agent holds no key that could sign one.
 
 ## The fleet hold
 

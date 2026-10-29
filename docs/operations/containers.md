@@ -102,7 +102,7 @@ the schedule, the agent runs the image, and no computer has to be open.
 | The agent has no `containers.image` or an empty `images` list | The job fails with "this agent runs no containers". |
 | The runtime named in the config is not on the path | The job fails and names the binary. |
 | The requested image is not in `images` | The job fails, and the message names the image and the config key. |
-| The working directory would expose the agent's data directory | The job is refused, because the container would be able to read the master key and sign its own approvals. |
+| The working directory would expose the agent's data directory | The job is refused, because the container would be able to read the machine identity, the pinned approval key, and the local store. |
 
 ## Stopping one
 

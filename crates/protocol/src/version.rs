@@ -8,7 +8,13 @@ use serde::{Deserialize, Serialize};
 /// optional reason to `JobExit`, and 1.3 adds the optional container request to
 /// `JobStart`. Every field is additive, so a newer hub works with an older agent,
 /// and the older side never sees a field it rejects.
-pub const PROTOCOL_VERSION: Version = Version::new(1, 3);
+///
+/// Version 2.0 replaces the grant payload with the Ed25519 `ApprovalGrant` and
+/// adds the approval key identifier to `Welcome`. A replacement is not an
+/// addition: a 1.x agent rejects the new grant, so the major number moves and
+/// both sides refuse each other at the hello instead of failing mid-session on
+/// a frame neither can parse.
+pub const PROTOCOL_VERSION: Version = Version::new(2, 0);
 
 /// A protocol version.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -49,7 +55,7 @@ mod tests {
 
     #[test]
     fn the_build_speaks_the_version_it_documents() {
-        assert_eq!(PROTOCOL_VERSION, Version::new(1, 3));
+        assert_eq!(PROTOCOL_VERSION, Version::new(2, 0));
     }
 
     #[test]

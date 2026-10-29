@@ -118,6 +118,11 @@ pub fn approval_permits(
 pub struct GrantBody {
     /// The approval identifier in the hub database.
     pub approval_id: String,
+    /// The machine that may run the action.
+    ///
+    /// The value is inside the signature, so a grant for one machine does not
+    /// verify on another even though every agent holds the same public key.
+    pub machine_id: String,
     /// The SHA-256 of the action descriptor, in hex.
     pub action_hash: String,
     /// The user who allowed the action.
@@ -219,6 +224,22 @@ impl ApprovalGrant {
         if self.body.expires_at <= now {
             return Err(GrantError::Expired);
         }
+        self.verify_signature(verifying_key)
+    }
+
+    /// Verifies the signature alone, without checking the expiry or the action.
+    ///
+    /// A caller that holds a stored row rather than a live request uses this to
+    /// prove that the facts it is about to send were not edited. Everything else
+    /// a grant promises is checked by [`Self::verify`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GrantError::BadSignature`] or [`GrantError::Malformed`].
+    pub fn verify_signature(
+        &self,
+        verifying_key: &VerifyingKey,
+    ) -> std::result::Result<(), GrantError> {
         let bytes = canonical_body(&self.body).map_err(|_| GrantError::Malformed)?;
         let signature_bytes = decode_hex(&self.signature).ok_or(GrantError::BadSignature)?;
         let signature =
@@ -246,6 +267,7 @@ impl ApprovalGrant {
         Self {
             body: GrantBody {
                 approval_id: "test".to_owned(),
+                machine_id: "test".to_owned(),
                 action_hash: action_hash.to_owned(),
                 approver_user_id: UserId::new(),
                 nonce: Nonce::new(),
@@ -306,6 +328,7 @@ mod tests {
     fn body(action_hash: &str, expires_at: i64) -> GrantBody {
         GrantBody {
             approval_id: "a1".to_owned(),
+            machine_id: "m-1".to_owned(),
             action_hash: action_hash.to_owned(),
             approver_user_id: UserId::new(),
             nonce: Nonce::new(),

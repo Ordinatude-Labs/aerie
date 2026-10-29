@@ -1106,7 +1106,8 @@ mod tests {
         Arc::new(crate::transport::HubContext {
             store: fixture.store.clone(),
             registry: crate::session::SessionRegistry::new(),
-            approval_public_key: "00".repeat(32),
+            approval_public_key: String::new(),
+            approval_key_id: String::new(),
             heartbeat_interval_secs: 5,
             spill_root: std::path::PathBuf::new(),
             data_dir: fixture.dir.path().to_path_buf(),

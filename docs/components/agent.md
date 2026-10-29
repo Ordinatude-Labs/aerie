@@ -274,8 +274,9 @@ mount for the working directory, and `--userns=keep-id` so files stay owned by t
 agent's user.
 
 Two refusals protect the agent itself. A working directory that holds the agent's data
-directory is refused, because the mount is writable and the master key lives there. An
-image outside the allowlist is refused before a job row says the work began. The
+directory is refused, because the mount is writable and the machine's identity, its
+pinned approval key, and its local store live there. An image outside the allowlist is
+refused before a job row says the work began. The
 classifier still sees the argument vector, so the risk class and the approval are
 unchanged; the agent's `egress` setting has no effect on a container job, which never
 has a network.

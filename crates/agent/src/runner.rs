@@ -55,7 +55,7 @@ pub fn authorise(
     bundle: &PolicyBundle,
     capabilities: &aerie_policy::CapabilitySet,
     argv: &[String],
-    grant: Option<&aerie_protocol::messages::Grant>,
+    grant: Option<&aerie_policy::grant::ApprovalGrant>,
 ) -> Result<(Decision, RiskClass)> {
     let engine = PolicyEngine::new(bundle, capabilities);
     let classified = engine.classify(argv)?;
@@ -150,10 +150,10 @@ fn spend_grant(
     config: &AgentConfig,
     machine_id: &str,
     argv: &[String],
-    grant: &aerie_protocol::messages::Grant,
+    grant: &aerie_policy::grant::ApprovalGrant,
 ) -> Result<()> {
     crate::transport::pty::verify_grant(config, machine_id, argv, grant)?;
-    crate::transport::pty::record_grant(config, &grant.id)
+    crate::transport::pty::record_grant(config, &grant.body.approval_id)
 }
 
 /// Refuses a grant on a platform that does not build the terminal transport.
@@ -221,7 +221,7 @@ pub struct JobSpec<'a> {
     /// The job identifier. The hub assigns one; a local run gets a new one.
     pub job_id: Option<&'a str>,
     /// The signed approval for an R2 or R3 action. A local run has none.
-    pub grant: Option<&'a aerie_protocol::messages::Grant>,
+    pub grant: Option<&'a aerie_policy::grant::ApprovalGrant>,
     /// Where the events go, when a caller is watching.
     pub sink: Option<&'a EventSink>,
     /// The container request: `None` runs the job as a process, `Some("")` asks
@@ -1101,7 +1101,7 @@ mod tests {
     /// Checks one vector with no grant, against the fixture machine.
     fn check(
         argv: &[String],
-        grant: Option<&aerie_protocol::messages::Grant>,
+        grant: Option<&aerie_policy::grant::ApprovalGrant>,
     ) -> (Decision, RiskClass) {
         authorise(
             &AgentConfig::default(),
@@ -1114,20 +1114,31 @@ mod tests {
         .unwrap()
     }
 
-    const GRANT_MASTER: [u8; 32] = [9u8; 32];
+    const GRANT_SEED: [u8; 32] = [9u8; 32];
 
-    /// Returns the approval key that the test master key derives.
-    fn grant_key() -> [u8; 32] {
-        aerie_store::approvals::derive_signing_key(
-            &aerie_store::secret_store::MasterKey::from_bytes(GRANT_MASTER),
-        )
+    /// The hub key that the fixture signs with. The agent never has this.
+    fn grant_key() -> ed25519_dalek::SigningKey {
+        ed25519_dalek::SigningKey::from_bytes(&GRANT_SEED)
     }
 
-    /// Writes a master key and returns a config that points at it.
+    fn pinned_public() -> String {
+        aerie_core::hash::hex_encode(grant_key().verifying_key().as_bytes())
+    }
+
+    fn pinned_id() -> String {
+        aerie_store::hub_keys::identifier(&pinned_public())
+    }
+
+    /// Pins the public key and returns a config that points at the directory.
     fn grant_config(dir: &std::path::Path) -> AgentConfig {
-        aerie_store::secret_store::MasterKey::from_bytes(GRANT_MASTER)
-            .write_new(&dir.join("master.key"))
-            .unwrap();
+        crate::pinned::save(
+            dir,
+            &crate::pinned::PinnedKey {
+                key_id: pinned_id(),
+                public_key: pinned_public(),
+            },
+        )
+        .unwrap();
         AgentConfig {
             data_dir: Some(dir.to_path_buf()),
             ..AgentConfig::default()
@@ -1140,16 +1151,17 @@ mod tests {
         machine: &str,
         argv: &[String],
         expiry: i64,
-    ) -> aerie_protocol::messages::Grant {
-        let action_hash = aerie_policy::grant::action_hash(argv);
-        let expiry = expiry.to_string();
-        let signature =
-            aerie_policy::grant::sign(&grant_key(), &[id, machine, &action_hash, &expiry]);
-        aerie_protocol::messages::Grant {
-            id: id.to_owned(),
-            expiry,
-            signature,
-        }
+    ) -> aerie_policy::grant::ApprovalGrant {
+        let body = aerie_policy::grant::GrantBody {
+            approval_id: id.to_owned(),
+            machine_id: machine.to_owned(),
+            action_hash: aerie_policy::grant::action_hash(argv),
+            approver_user_id: aerie_core::UserId::new(),
+            nonce: aerie_core::Nonce::new(),
+            expires_at: expiry,
+            single_use: true,
+        };
+        aerie_policy::grant::ApprovalGrant::sign(&grant_key(), &pinned_id(), body).unwrap()
     }
 
     #[test]
@@ -1302,7 +1314,7 @@ mod tests {
         .unwrap();
         assert!(!decision.is_allowed());
         assert!(
-            decision.reason().contains("not signed"),
+            decision.reason().contains("another machine"),
             "{}",
             decision.reason()
         );
@@ -1326,7 +1338,7 @@ mod tests {
         .unwrap();
         assert!(!decision.is_allowed());
         assert!(
-            decision.reason().contains("not signed"),
+            decision.reason().contains("another command"),
             "{}",
             decision.reason()
         );

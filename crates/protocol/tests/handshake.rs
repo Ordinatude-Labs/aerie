@@ -34,6 +34,7 @@ fn hub_welcome(agent: &Envelope) -> Envelope {
             machine_id: MachineId::new(),
             heartbeat_interval_secs: 30,
             approval_public_key: "00".repeat(32),
+            approval_key_id: "0123456789abcdef".to_owned(),
             capabilities: vec!["fs.read".to_owned()],
         }),
     }
@@ -65,12 +66,12 @@ fn the_agent_sends_hello_then_the_hub_sends_welcome() {
 #[test]
 fn an_incompatible_agent_gets_a_rejection() {
     let mut hello = agent_hello();
-    hello.protocol = aerie_protocol::Version::new(2, 0);
+    hello.protocol = aerie_protocol::Version::new(3, 0);
     assert!(Envelope::from_bytes(&hello.to_bytes().unwrap()).is_err());
 
     let rejected = Envelope::new(Payload::Rejected(Rejected {
         reason: RejectReason::VersionIncompatible,
-        message: "the hub speaks 1.0".to_owned(),
+        message: "the hub speaks 2.0".to_owned(),
     }));
     let parsed = Envelope::from_bytes(&rejected.to_bytes().unwrap()).unwrap();
     assert!(matches!(parsed.message, Payload::Rejected(_)));

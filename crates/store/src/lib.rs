@@ -31,6 +31,7 @@ pub mod enrolment;
 pub mod evidence;
 pub mod families;
 pub mod fleet;
+pub mod hub_keys;
 pub mod jobs;
 pub mod kdf;
 pub mod keys;

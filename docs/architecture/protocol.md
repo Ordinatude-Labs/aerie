@@ -129,7 +129,7 @@ Every output and terminal chunk carries a sequence number. The receiver stops th
 - A change that removes or renames a field needs a new major number.
 - An agent and a hub exchange the version in `hello` and `welcome` before any work.
 
-The current version is **1.3**. Version 1.1 added the optional approval grant to
+The current version is **2.0**. Version 1.1 added the optional approval grant to
 `job.start`, 1.2 added the optional reason to `job.exit`, and 1.3 added the optional
 container request to `job.start`. Every field is additive: an older peer never reads
 a field it does not know, and a newer peer treats a missing one as absent.
@@ -138,6 +138,12 @@ A container request is a request, not an instruction. The agent owns the runtime
 the image allowlist, so an image it has not allowed is refused on the machine. A hub
 that speaks 1.3 and an agent that speaks 1.2 exchange the rest of the job normally and
 the job runs as a process.
+
+Version 2.0 replaces the `grant` field of `job.start` and `pty.open` with the Ed25519
+`ApprovalGrant`, and adds `approval_key_id` to `welcome`. That is a replacement and not
+an addition, so the major number moved: a 1.x agent and a 2.x hub refuse each other at
+the hello, which is a clear error, instead of failing mid-session on a frame neither can
+parse. See [docs/security/approvals.md](../security/approvals.md).
 
 ## Fuzz targets
 

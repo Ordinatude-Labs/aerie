@@ -55,6 +55,7 @@ tpm = ["aerie-store/tpm"]
 keystore = ["aerie-store/keystore"]
 
 [dev-dependencies]
+ed25519-dalek = { version = "2", features = ["serde"] }
 tempfile = "3"
 
 [lints]

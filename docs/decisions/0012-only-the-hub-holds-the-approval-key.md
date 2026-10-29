@@ -1,6 +1,6 @@
 # 0012: Only the hub holds the approval signing key
 
-Status: draft. 2026-10-28. Corrects the implementation of [0004](0004-per-action-approval-grants.md), which said Ed25519 and was built as an HMAC.
+Status: accepted, built 2026-10-29. Corrects the implementation of [0004](0004-per-action-approval-grants.md), which said Ed25519 and was built as an HMAC.
 
 Parent: [docs/README.md](../README.md).
 
@@ -25,8 +25,9 @@ lost machine the whole fleet. Both costs were paid for a shortcut, not for a pro
   old public half stays until its last grant has expired.
 - The welcome carries the public half. The agent pins it at enrolment and verifies with
   it. The agent has no signing capability and no `master.key`.
-- Protocol 1.4 carries the signing key identifier, so a mismatch is a version refusal and
-  not a signature that verifies against nothing.
+- The protocol carries the signing key identifier. The version is 2.0 rather than 1.4,
+  because replacing the grant payload is not an addition: both sides refuse at the hello
+  instead of failing mid-session on a frame neither can parse.
 - `aerie-agent check` reports the pinned key and its identifier.
 - Revocation is the machine row. Nothing on the host has to be rotated, because nothing on
   the host could sign.

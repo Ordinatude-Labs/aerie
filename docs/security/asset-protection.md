@@ -33,8 +33,7 @@ flowchart TD
 | Recovery key | Paper or hardware token, offline | Years |
 | Master key | `master.key`, mode `0600`, or OS keystore or TPM | Life of the install |
 | Data key, per class | `key_versions` row, ciphertext only | 90 days |
-| Approval MAC key | Derived from the master key; no row | Life of the master key |
-| Ed25519 approval key | `hub_keys`, created by migration 0001 and never written in this build | Not used |
+| Approval signing key | `hub_keys`: the private half sealed with the master key, the public half in the clear because it is public | Life of the install, retired by rotation |
 | TLS key | Tailscale Serve, or a `0600` file | 90 days |
 | Backup key | Offline, never with the backup | Per backup set |
 
@@ -225,7 +224,7 @@ A row with an old `key_version` still opens, because the old data key stays in `
 |---|---|
 | Provider keys | Data key, class `provider` |
 | Secret broker values | Data key, class `secret` |
-| Hub approval key | Data key, class `signing` |
+| Hub approval key (private half) | Sealed with the master key, `hub_keys.private_key_encrypted` |
 | Screenshots and media | Data key, class `capture` |
 | Evidence artifacts | Data key, class `artifact` |
 | Owner password | Argon2id hash, not encryption |

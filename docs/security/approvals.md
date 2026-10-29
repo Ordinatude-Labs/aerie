@@ -13,21 +13,16 @@ Design source: [7.10 Capabilities, destructive actions, and anti-rogue controls]
 2. The hub writes the approval row and shows the full action in the UI.
 3. The owner answers: allow once, or deny. R1 also allows a pattern. R2 and R3 do not.
 4. R3 needs step-up authentication and the machine name typed by hand.
-5. The hub signs a grant. Today the signature is HMAC-SHA256 under a key derived from the master key; the target is an Ed25519 signature under a key only the hub holds ([7.49.72](../plan/implementation-plan.md#74972-the-key-every-machine-held)).
-6. The agent verifies the signature, the action hash, the expiry, and the single-use flag. Today it derives the same key from `master.key`; the target is a public key pinned at enrolment.
+5. The hub signs the grant body with its Ed25519 approval key, whose private half is sealed with the master key in `hub_keys`.
+6. The agent verifies the signature with the public key it pinned at enrolment, then the machine, the action hash, the expiry, and the single-use flag.
 7. The agent appends the identifier to `used-grants` on its own disk, mode `0600`, before the action starts, so a replay fails on that machine even when the hub cannot see the attempt.
 8. The hub and the agent both audit the request, the decision, and the result.
 
-Today the agent must hold the same `master.key` as the hub, because that is
-where the MAC key comes from. That is a defect and not a deployment rule: a host that
-holds the file signs a grant naming any machine, and the same file opens the store, so
-one lost laptop is the whole fleet. It is plan row 97, and the fix is tracked as
-[7.49.72](../plan/implementation-plan.md#74972-the-key-every-machine-held). Until that
-lands, the rule is: a machine you would not trust with your provider keys must not
-receive approved work.
-
-The evidence for row 97: derive the key the way `crates/agent/src/main.rs` does, sign
-`(id, "m-2", action_hash, expiry)`, and the hub's `approvals::verify_row` accepts it.
+The agent holds **no private key**. It used to hold `master.key`, and with it the ability
+to sign a grant for any machine and to open every sealed row on the fleet; that was plan
+row 97, and [7.49.72](../plan/implementation-plan.md#74972-the-key-every-machine-held) is
+the change that removed it. A machine that receives approved work now holds one public key
+and one store, and losing it costs that machine.
 
 A timeout is a deny. The default is 5 minutes for R2 and 2 minutes for R3.
 
@@ -52,28 +47,35 @@ The hash is the SHA-256 of the canonical JSON. Canonical JSON sorts object keys,
 
 ## Grant
 
-What travels on the fleet link is `aerie_protocol::messages::Grant`:
+What travels on the fleet link is `aerie_policy::grant::ApprovalGrant`:
 
 ```text
-Grant {
-  id,        // the approval row in the hub database
-  expiry,    // decimal Unix seconds
-  signature, // hex HMAC-SHA256 over (id, machine_id, action_hash, expiry)
+ApprovalGrant {
+  body: GrantBody {
+    approval_id, machine_id, action_hash, approver_user_id, nonce, expires_at, single_use
+  },
+  signature, // hex Ed25519 over the SHA-256 of the canonical body
+  key_id,    // the hub key that signed it
 }
 ```
 
-The MAC key is derived with HKDF from `master.key`, salt `aerie approval
-signature`, info `approval-grant-hmac-v1` (`crates/store/src/approvals.rs` and
-`crates/store/src/kdf.rs`). The machine identifier is inside the MAC, so a grant the
-hub signed for one machine does not verify on another. The qualifier is row 97: a
-holder of the derived key signs whatever it likes, and every agent is such a holder.
+The canonical body sorts object keys, removes whitespace, and writes numbers in one form.
+Test: `action::tests::argument_key_order_does_not_change_the_hash` and
+`grant::tests::valid_grant_verifies`.
 
-`aerie_policy::grant::ApprovalGrant` is a separate Ed25519 type. It is built for
-`FsWrite`, `FsPatch`, `FsPersistApply`, `FsPersistRevert`, and capture, and no live
-path signs or verifies one yet. The `hub_keys` table it needs is created by migration
-0001 and never written, so the approval public key the hub sends in a welcome is all
-zeros and `crates/agent/src/transport.rs` checks its shape and ignores it. Story
-7.49.72 makes this type the live path.
+The key pair is created on first use by `crates/store/src/hub_keys.rs`. The private half is
+sealed with the master key before it is written, so a copy of the database alone cannot
+sign. The public half is what the welcome carries and what the agent pins in
+`<data-dir>/approval-key.json`. The machine identifier is inside the body, so a grant for
+one machine does not verify on another even though every agent verifies with the same key.
+
+`hub_keys.valid_until` retires a key: it signs nothing new and its public half stays, so a
+grant issued before a rotation verifies until it expires. `key_id` is the first 16 hex
+characters of the SHA-256 of the public key. `aerie-hub approval-key list` prints each key
+with its state and public half, `aerie-hub approval-key retire <id>` stops a key from
+signing and prints the identifier of its replacement, and `aerie-agent check` prints the
+identifier a machine pinned. Those two lines are what an operator compares after a
+rotation.
 
 ### Target: the agent verifies and cannot sign
 
@@ -81,16 +83,22 @@ zeros and `crates/agent/src/transport.rs` checks its shape and ignores it. Story
 |---|---|---|
 | Hub | Ed25519 private key, sealed with the master key in `hub_keys` | Sign a grant for one action on one machine |
 | Agent | The public key, pinned at enrolment | Verify a grant, and nothing else |
-| Store | One `hub_keys` row per signing key: identifier, public half, created and retired times | Keep an old public half after a rotation until its last grant expires |
+| Store | One `hub_keys` row per key: identifier, public half, created and retired times | Keep an old public half after a rotation until its last grant expires |
 
-Two consequences follow, and both remove work rather than add it. A stolen machine has
-no key to rotate, because it never held one: revocation is the machine row. And the
-agent no longer needs `master.key`, so `crates/agent/src/container.rs` no longer has to
-refuse a working directory that contains the data directory to keep the key out of a
-container — it still refuses that mount, for the data directory's own sake.
+Two consequences follow, and both remove work rather than add it. A stolen machine has no
+key to rotate, because it never held one: revocation is the machine row. And the agent no
+longer needs `master.key`, so `crates/agent/src/container.rs` no longer has to refuse a
+working directory that contains the data directory to keep the key out of a container — it
+still refuses that mount, for the data directory's own sake.
 
-Protocol 1.4 carries the signing key identifier, so a mismatch is a version refusal and
-not a signature that verifies against nothing.
+A welcome that offers a different key is refused with `re-enrol the machine to trust a new
+hub`, so replacing the hub is one explicit act per machine. A hub with no key sends two
+empty strings; the agent pins nothing and refuses every R2 and R3 job. A key that is a
+small-order point is refused, because a signature under one can be produced by anybody —
+plan row 99.
+
+The protocol version is 2.0. The grant payload changed type rather than growing a field, so
+the major number moved and the two sides refuse each other at the hello.
 
 ## Verification rules
 
@@ -123,5 +131,4 @@ Only the authenticated UI or the desktop app approves, with a POST and a CSRF to
 - Nonce consumption is a Phase 1 storage item. Phase 0 has the signed type and the checks that do not need storage.
 - Step-up authentication is Phase 4.
 - WebAuthn signature over the action hash for high-assurance machines is Phase 4.
-- Key rotation with an old-key signature is Phase 10, and 7.49.72 is what makes it possible: a key identifier on the grant is the first prerequisite.
-- Ed25519 grants are 7.49.72. The HMAC grant is the live mechanism until then, and row 97 is why it has to go.
+- Key rotation with an old-key signature is Phase 10. `hub_keys::retire` and the `key_id` on the grant are the first two pieces, and both are built.

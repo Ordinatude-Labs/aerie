@@ -29,9 +29,9 @@ use aerie_core::{AerieError, MachineId, RequestId, Result};
 use aerie_policy::{Capability, CapabilitySet};
 use aerie_protocol::enrolment::EnrolmentReceipt;
 use aerie_protocol::messages::{
-    CertIssued, CertRenew, ContainerJob, FileResult, Grant, Heartbeat, JobCancel, JobStart,
-    Payload, PtyClose, PtyError, PtyInput, PtyOpen, PtyOpened, PtyOutput, PtyResize, RejectReason,
-    Rejected, Welcome,
+    CertIssued, CertRenew, ContainerJob, FileResult, Heartbeat, JobCancel, JobStart, Payload,
+    PtyClose, PtyError, PtyInput, PtyOpen, PtyOpened, PtyOutput, PtyResize, RejectReason, Rejected,
+    Welcome,
 };
 use aerie_protocol::{Envelope, PROTOCOL_VERSION};
 use aerie_store::Store;
@@ -476,6 +476,8 @@ pub struct HubContext {
     pub registry: SessionRegistry,
     /// The Ed25519 approval public key, in hex, that the agent pins.
     pub approval_public_key: String,
+    /// The identifier of that key, which every grant carries.
+    pub approval_key_id: String,
     /// The heartbeat interval that the hub asks for.
     pub heartbeat_interval_secs: u32,
     /// The directory that holds spilled job output.
@@ -806,6 +808,7 @@ where
             machine_id,
             heartbeat_interval_secs: context.heartbeat_interval_secs,
             approval_public_key: context.approval_public_key.clone(),
+            approval_key_id: context.approval_key_id.clone(),
             capabilities: machine_capabilities(context.store.pool(), &machine_id).await,
         }),
     };
@@ -1066,17 +1069,7 @@ where
                     && row.action_hash == action_hash
                     && aerie_store::approvals::row_is_signed(&row) =>
             {
-                let signature = aerie_store::approvals::sign_grant(
-                    &row.id,
-                    &row.machine_id,
-                    &row.action_hash,
-                    row.expires_at,
-                )?;
-                Some(Grant {
-                    id: row.id,
-                    expiry: row.expires_at.to_string(),
-                    signature,
-                })
+                Some(aerie_store::approvals::grant_for(&row)?)
             }
             Some(_) => {
                 tracing::warn!(
@@ -1648,7 +1641,8 @@ mod integration {
         let context = Arc::new(HubContext {
             store: store.clone(),
             registry: SessionRegistry::new(),
-            approval_public_key: "00".repeat(32),
+            approval_public_key: String::new(),
+            approval_key_id: String::new(),
             heartbeat_interval_secs: 5,
             spill_root: std::env::temp_dir(),
             data_dir: std::path::PathBuf::new(),
@@ -2257,7 +2251,7 @@ mod integration {
     #[tokio::test]
     async fn an_approved_job_start_carries_a_grant() {
         let (context, store, owner) = context().await;
-        aerie_store::approvals::install_signing_key([9u8; 32]);
+        let master = aerie_store::secret_store::MasterKey::from_bytes([9u8; 32]);
         let listener = bind("127.0.0.1:0", false).await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(serve(listener, Arc::clone(&context), None));
@@ -2275,6 +2269,7 @@ mod integration {
         let action_hash = aerie_policy::grant::action_hash(&argv);
         let approval = aerie_store::approvals::issue(
             store.pool(),
+            &master,
             &machine,
             &action_hash,
             &owner.to_string(),
@@ -2308,13 +2303,29 @@ mod integration {
         assert_eq!(start.job_id.to_string(), job_id);
         assert_eq!(start.risk_class, aerie_policy::RiskClass::R2);
         let grant = start.grant.expect("the approved job carries a grant");
-        assert_eq!(grant.id, approval);
+        assert_eq!(grant.body.approval_id, approval);
         let row = aerie_store::approvals::get(store.pool(), &approval)
             .await
             .unwrap()
             .expect("the approval row exists");
-        assert_eq!(grant.expiry, row.expires_at.to_string());
+        assert_eq!(grant.body.expires_at, row.expires_at);
+        assert_eq!(grant.body.machine_id, machine);
+        assert_eq!(grant.body.action_hash, action_hash);
         assert!(!grant.signature.is_empty());
+        // The grant verifies under the public half, which is all an agent has.
+        let key = aerie_store::hub_keys::active(store.pool())
+            .await
+            .unwrap()
+            .unwrap();
+        let public: [u8; 32] = aerie_core::hash::hex_decode(&key.public_key)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let verifying = ed25519_dalek::VerifyingKey::from_bytes(&public).unwrap();
+        grant
+            .verify(&verifying, &action_hash, aerie_core::now_unix())
+            .unwrap();
+        assert_eq!(grant.key_id, key.key_id);
 
         server.abort();
         store.close().await;

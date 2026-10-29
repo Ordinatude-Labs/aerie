@@ -20,6 +20,9 @@ aerie-policy.workspace = true
 aerie-protocol.workspace = true
 aerie-store.workspace = true
 clap.workspace = true
+# The agent verifies an approval grant with the public key it pinned. It holds
+# no private key, so the crate that provides verification is all it needs.
+ed25519-dalek = { version = "2", features = ["serde"] }
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true

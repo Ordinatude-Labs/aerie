@@ -412,7 +412,8 @@ mod tests {
         let context = Arc::new(HubContext {
             store: store.clone(),
             registry: crate::session::SessionRegistry::new(),
-            approval_public_key: "00".repeat(32),
+            approval_public_key: String::new(),
+            approval_key_id: String::new(),
             heartbeat_interval_secs: 5,
             spill_root: std::path::PathBuf::new(),
             data_dir: std::path::PathBuf::new(),

@@ -126,7 +126,7 @@ mod tests {
     #[test]
     fn shape_is_documented() {
         let text = String::from_utf8(Envelope::new(heartbeat()).to_bytes().unwrap()).unwrap();
-        assert!(text.starts_with(r#"{"protocol":{"major":1,"minor":3},"request_id":""#));
+        assert!(text.starts_with(r#"{"protocol":{"major":2,"minor":0},"request_id":""#));
         assert!(text.contains(r#""message":{"type":"heartbeat","data":"#));
     }
 
@@ -160,7 +160,7 @@ mod tests {
     #[test]
     fn incompatible_version_is_refused() {
         let text = format!(
-            r#"{{"protocol":{{"major":2,"minor":0}},"request_id":"{}","message":{{"type":"heartbeat","data":{{"sent_at":1,"integrity_hash":"00","load1":0.1}}}}}}"#,
+            r#"{{"protocol":{{"major":3,"minor":0}},"request_id":"{}","message":{{"type":"heartbeat","data":{{"sent_at":1,"integrity_hash":"00","load1":0.1}}}}}}"#,
             RequestId::new()
         );
         assert!(Envelope::from_bytes(&frame(&text)).is_err());

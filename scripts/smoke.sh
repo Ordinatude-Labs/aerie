@@ -20,7 +20,7 @@
 set -eu
 
 prog=smoke.sh
-keep=0
+keep=${KEEP:-0}
 case "${1:-}" in
   --keep) keep=1 ;;
   -h|--help)
@@ -178,7 +178,11 @@ with open(path, "w") as handle:
     json.dump(config, handle)
 ADDCONTAINERS
 fi
+# The agent refuses a data directory that another user can reach, because the
+# identity and the pinned approval key live there. Create it the way a real
+# install does.
 mkdir -p "$dir/agent"
+chmod 700 "$dir/agent"
 "$agent" --config "$config" enrol --hub "ws://127.0.0.1:$port" --token "$token" >"$dir/agent-enrol.log" 2>&1
 
 step "connect the agent"
@@ -231,12 +235,18 @@ step "grant proc.exec.write so an R2 command can be considered at all"
 "$hub" --data-dir "$dir" machine capability grant "$machine" proc.exec.write \
   >>"$dir/hub.log" 2>&1
 
-# The agent verifies a grant with a key derived from the master key, so the two
-# data directories must hold the same file. That rule is in the plan; this run
-# depends on it, so it copies the key rather than assuming it.
-cp "$dir/master.key" "$dir/agent/master.key"
-chmod 600 "$dir/agent/master.key"
-step "restart the agent so it derives the approval key"
+# The agent verifies a grant with the hub's public key, which it pins from the
+# welcome. It must hold no master key: that file would let this machine sign its
+# own approvals and open every sealed row on the fleet.
+step "the agent holds no master key"
+if [ -e "$dir/agent/master.key" ]; then
+  echo "$prog: the agent data directory holds a master key" >&2
+  exit 1
+fi
+
+# A capability reaches a machine in its welcome, so the agent has to reconnect
+# after the grant above. It repins the same approval key and keeps it.
+step "reconnect the agent so its welcome carries proc.exec.write"
 kill "$agent_pid" 2>/dev/null || true
 wait "$agent_pid" 2>/dev/null || true
 "$agent" --config "$config" connect >>"$dir/agent.log" 2>&1 &
@@ -248,6 +258,31 @@ for _ in $(seq 1 100); do
   fi
   sleep 0.1
 done
+
+step "the agent pinned the approval key from its welcome"
+if ! "$agent" --config "$config" check 2>&1 | grep -q '"approval_key":"'; then
+  "$agent" --config "$config" check >&2 2>&1 || true
+  echo "$prog: the agent check did not report a pinned approval key" >&2
+  exit 1
+fi
+pinned=$("$agent" --config "$config" check 2>&1 \
+  | python3 -c 'import json,sys
+for line in sys.stdin:
+    try:
+        row = json.loads(line)
+    except ValueError:
+        continue
+    key = row.get("fields", {}).get("approval_key")
+    if key:
+        print(key)
+        break' | head -1)
+hub_key=$("$hub" --data-dir "$dir" approval-key list 2>/dev/null \
+  | awk '$2 == "active" { print $1; exit }')
+if [ -n "$hub_key" ] && [ "$pinned" != "$hub_key" ]; then
+  echo "$prog: the agent pinned $pinned and the hub signs with $hub_key" >&2
+  exit 1
+fi
+step "the pinned key is the hub's: $pinned"
 
 probe="$dir/probe.txt"
 step "a write without an approval is refused"
