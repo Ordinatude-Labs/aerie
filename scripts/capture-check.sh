@@ -12,8 +12,8 @@ if ! command -v xvfb-run >/dev/null 2>&1; then
   exit 0
 fi
 AERIE_CAPTURE_TEST=1 xvfb-run -a -s "-screen 0 320x240x24" \
-  cargo test -p aerie-agent --bin aerie-agent capture::tests::the_x11_backend_reads_the_screen \
-  -- --exact --nocapture
+  cargo test -p aerie-agent --bin aerie-agent capture::tests::the_x11_backend \
+  -- --nocapture --test-threads=1
 
 # The command has to work as well as the backend, and the frame it keeps has to be
 # sealed: the file on disk must not hold the PNG, and `--show` must give it back. The
@@ -68,3 +68,34 @@ if [ "$sha_back" != "$sha" ]; then
   exit 1
 fi
 echo "capture-check: a kept frame is sealed and comes back unchanged"
+
+# A frame that is marked sensitive goes to quarantine, not to the capture directory,
+# and a purge removes it without a second command.
+sensitive=$(xvfb-run -a -s "-screen 0 320x240x24" \
+  "$binary" --config "$dir/agent.json" capture --sensitive)
+case "$sensitive" in
+  *"quarantined at"*) ;;
+  *)
+    echo "capture-check: a sensitive frame did not go to quarantine: $sensitive" >&2
+    exit 1
+    ;;
+esac
+held=$(find "$dir/data/captures/quarantine" -type f | wc -l)
+if [ "$held" != 1 ]; then
+  echo "capture-check: the quarantine holds $held frames and should hold one" >&2
+  exit 1
+fi
+purged=$(xvfb-run -a -s "-screen 0 320x240x24" \
+  "$binary" --config "$dir/agent.json" capture --purge)
+case "$purged" in
+  "1 quarantined frames removed") ;;
+  *)
+    echo "capture-check: the purge said $purged" >&2
+    exit 1
+    ;;
+esac
+if [ -n "$(find "$dir/data/captures/quarantine" -type f)" ]; then
+  echo "capture-check: the quarantine is not empty after a purge" >&2
+  exit 1
+fi
+echo "capture-check: a sensitive frame is quarantined and purged"

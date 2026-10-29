@@ -115,6 +115,15 @@ enum Command {
         /// Write the frame into the data directory, sealed, mode 0600, for up to a day.
         #[arg(long)]
         keep: bool,
+        /// Read one window instead of the whole screen, by X identifier, or `active`.
+        #[arg(long, value_name = "ID|active")]
+        window: Option<String>,
+        /// Mark the frame as holding something sensitive: it goes to quarantine.
+        #[arg(long)]
+        sensitive: bool,
+        /// Remove every quarantined frame now, and take no frame.
+        #[arg(long)]
+        purge: bool,
         /// Open one kept frame and write its PNG to standard output.
         #[arg(long, value_name = "SHA256")]
         show: Option<String>,
@@ -205,9 +214,17 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
         Command::Check => doctor::check(cli.config.as_deref()),
-        Command::Capture { keep, show, out } => match show {
+        Command::Capture {
+            keep,
+            window,
+            sensitive,
+            purge,
+            show,
+            out,
+        } => match show {
             Some(frame) => agent_capture_show(cli.config.as_deref(), &frame, out.as_deref()),
-            None => agent_capture(cli.config.as_deref(), keep),
+            None if purge => agent_capture_purge(cli.config.as_deref()),
+            None => agent_capture(cli.config.as_deref(), keep, window.as_deref(), sensitive),
         },
         Command::Doctor { json } => agent_doctor(cli.config.as_deref(), json),
         Command::Panic { reason } => agent_panic(cli.config.as_deref(), &reason),
@@ -638,23 +655,38 @@ fn enrol(
 ///
 /// The audit row names the hash, the size, and the dimensions, and never the
 /// pixels: a screenshot is the one artefact whose contents the log must not hold.
-fn agent_capture(config_path: Option<&std::path::Path>, keep: bool) -> Result<()> {
+fn agent_capture(
+    config_path: Option<&std::path::Path>,
+    keep: bool,
+    window: Option<&str>,
+    sensitive: bool,
+) -> Result<()> {
     let config = AgentConfig::load(config_path)?;
     config.validate()?;
     let dir = data_dir(&config)?;
     // The key a kept frame is sealed with comes from this machine's identity, so the
     // frame can be opened here and nowhere else.
     let key = capture_key(&dir)?;
-    let taken = capture::take(
-        &capture::X11Capture,
-        &dir,
-        keep,
-        if keep { key.as_ref() } else { None },
-    )?;
-    let action = if taken.path.is_some() {
-        "capture.taken"
+    let target = match window {
+        Some(text) => capture::Target::parse(text)?,
+        None => capture::Target::Screen,
+    };
+    let backend = match target {
+        capture::Target::Screen => capture::X11Capture::screen(),
+        target => capture::X11Capture { target },
+    };
+    let retention = if sensitive {
+        capture::Retention::Quarantine
+    } else if keep {
+        capture::Retention::Keep
     } else {
-        "capture.discarded"
+        capture::Retention::Discard
+    };
+    let taken = capture::take(&backend, &dir, retention, key.as_ref())?;
+    let action = match retention {
+        capture::Retention::Discard => "capture.discarded",
+        capture::Retention::Keep => "capture.taken",
+        capture::Retention::Quarantine => "capture.quarantined",
     };
     if let Ok(store) = runtime()?.block_on(aerie_store::Store::open(&dir.join("aerie.db"))) {
         let detail = serde_json::json!({
@@ -663,6 +695,8 @@ fn agent_capture(config_path: Option<&std::path::Path>, keep: bool) -> Result<()
             "width": taken.width,
             "height": taken.height,
             "kept": taken.path.is_some(),
+            "quarantined": retention == capture::Retention::Quarantine,
+            "window": window,
             "pruned": taken.pruned,
         });
         if let Err(error) = runtime()?.block_on(aerie_store::append_audit(
@@ -679,10 +713,37 @@ fn agent_capture(config_path: Option<&std::path::Path>, keep: bool) -> Result<()
     println!("{}", taken.sha256);
     println!("{}x{}", taken.width, taken.height);
     println!("{} bytes", taken.bytes);
-    match &taken.path {
-        Some(path) => println!("sealed at {}", path.display()),
-        None => println!("not kept"),
+    match (&taken.path, retention) {
+        (Some(path), capture::Retention::Quarantine) => {
+            println!("quarantined at {} for fifteen minutes", path.display());
+            println!("release it with --show, or remove it now with capture --purge");
+        }
+        (Some(path), _) => println!("sealed at {}", path.display()),
+        (None, _) => println!("not kept"),
     }
+    Ok(())
+}
+
+/// Removes every quarantined frame and audits how many went.
+fn agent_capture_purge(config_path: Option<&std::path::Path>) -> Result<()> {
+    let config = AgentConfig::load(config_path)?;
+    config.validate()?;
+    let dir = data_dir(&config)?;
+    let removed = capture::purge(&dir.join("captures"))?;
+    if let Ok(store) = runtime()?.block_on(aerie_store::Store::open(&dir.join("aerie.db"))) {
+        let detail = serde_json::json!({ "removed": removed });
+        if let Err(error) = runtime()?.block_on(aerie_store::append_audit(
+            store.pool(),
+            None,
+            None,
+            "capture.purged",
+            &detail,
+        )) {
+            tracing::warn!(%error, "the audit row for a purge failed");
+        }
+        runtime()?.block_on(store.close());
+    }
+    println!("{removed} quarantined frames removed");
     Ok(())
 }
 

@@ -37,6 +37,9 @@ nothing. See [threat-model.md, Decisions](threat-model.md#decisions).
 | Nothing kept by default | The frame is encoded, hashed, and dropped |
 | `--keep` | Seals one frame into `<data-dir>/captures` as `<sha256>.sealed`, mode `0600`, and prunes anything older than 24 hours on each run |
 | `aerie-agent capture --show <sha256>` | Opens one sealed frame and writes the PNG to standard output or `--out`, with an audit row `capture.exported` that names the frame |
+| `--window <id>` or `--window active` | Reads one window instead of the screen. `active` asks the window manager, and a display without one refuses with the reason rather than capturing the root and calling it focused |
+| `--sensitive` | Quarantines the frame instead of keeping it: sealed into `<data-dir>/captures/quarantine`, deleted after fifteen minutes, audited as `capture.quarantined` |
+| `capture --purge` | Removes every quarantined frame now and audits `capture.purged` with the count |
 | Wayland | Not built. The command refuses with the reason instead of returning a black frame |
 
 ## Encryption at rest, and the key that is used
@@ -63,8 +66,12 @@ brought back.
 
 ## Open items
 
-- The Wayland backend, which needs a portal over D-Bus and a session that has one.
+- The Wayland backend, which needs a portal over D-Bus and a session that has one. The X11
+  backend refuses a Wayland session with that reason rather than returning a black frame.
 - Sealing the frame to the hub instead of to the machine: that needs a transfer path, and the
   file tool is the one that exists.
+- Holding a sensitive frame until a task ends. `capture` is a command and has no task, so the
+  hold is a fifteen-minute life plus an explicit purge. A frame that a job takes would need the
+  job to own the quarantine.
 - A window-only capture, and a quarantine path for a frame that holds a secret.
 - Sending a kept frame to the hub, which is what makes the encrypted case real.
