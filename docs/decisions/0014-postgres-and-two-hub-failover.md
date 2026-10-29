@@ -1,0 +1,116 @@
+# 0014: Postgres, two hubs, and a failover that is a lease
+
+Status: accepted 2026-10-29. Step 1 of six is built: the Postgres server the work will be
+tested against, and the inventory in `scripts/postgres-readiness.py`.
+
+Parent: [docs/README.md](../README.md).
+Supersedes nothing. Amends [0001](0001-single-owner-deployment.md) only in that a
+deployment may now run two hubs against one database.
+
+## Context
+
+Every deployment so far is one hub and one SQLite file, and the plan's §7.31 asks for a
+second hub and a Postgres store. The inventory says what that costs:
+
+- **432 `SqlitePool` mentions in 51 files.** The pool type is in every function signature in
+  the store and in the hub that passes it around.
+- **18 of 54 migrations hold a construct only SQLite accepts**: 24 `STRICT` tables, 6
+  `AUTOINCREMENT` columns, and 15 triggers whose bodies are SQLite's `RAISE(ABORT, …)`.
+- The SQL in the store is written for SQLite: `INSERT OR REPLACE`, `INSERT OR IGNORE`,
+  `datetime()`, and `?` placeholders.
+- Thirteen of the fifteen triggers are append-only guards — `audit_events_no_update`,
+  `key_envelopes_no_delete`, `outbound_receipt_no_delete`, and their siblings — which are
+  integrity guarantees, not conveniences. Two more are single-row invariants
+  (`users_single_owner`, `workspaces_single_default`); the first is the one that Teams
+  removes.
+
+A second hub changes a different thing: today the hub *is* the state. Sessions, the admin
+socket, the dead-man switch, the scheduler lease, and the in-process rate-limit buckets all
+live in one process, and a second process with the same database would double-fire every
+schedule and answer the same job twice.
+
+## Decision
+
+**One store API, two dialects, and a lease that is the only thing that grants a hub the
+right to act.**
+
+1. **Dialect-separated migrations.** `crates/store/migrations/sqlite/` keeps today's files
+   byte for byte; `crates/store/migrations/postgres/` holds the same sequence in Postgres
+   DDL. A migration is identified by the same number in both, and a test applies both sets
+   to their servers and compares the resulting catalogue: table names, column names, and
+   column types mapped through one table. A migration that exists in one directory and not
+   the other fails that test.
+2. **One pool type: `sqlx::Any`.** `SqlitePool` becomes `AnyPool` throughout, and the places
+   that need a concrete type get accessor helpers (`row_i64`, `row_text`, `row_opt_i64`)
+   instead of `try_get::<i64, _>`, because SQLite's INTEGER and Postgres's BIGINT are not the
+   same type to `Any`. Queries are written in the common subset; the readiness script lists
+   every construct that is not in it, and the list is worked down to zero.
+3. **`STRICT` is not replaced.** Postgres columns are typed, which is what `STRICT` was
+   buying in SQLite. The Postgres DDL names real types; the SQLite DDL keeps `STRICT` and
+   nothing changes there.
+4. **The thirteen append-only triggers become one function.** Postgres gets a single
+   `aerie_no_write()` returning `trigger` that raises unless `TG_OP = 'INSERT'`, bound with
+   `BEFORE UPDATE OR DELETE` to each of the thirteen tables. That is fewer lines than
+   thirteen copies and the same guarantee. The two single-row invariants move into the store
+   functions that write them, because a trigger cannot see a role change's intent:
+   `users_single_owner` is removed by the Teams work anyway, and `workspaces_single_default`
+   becomes a function that updates the previous default in the same transaction.
+5. **Failover is a lease row, not a heartbeat between hubs.** `hub_lease` holds one row with
+   the holder's identifier, the epoch, and the expiry. A hub that wants to serve takes the
+   row with `SELECT … FOR UPDATE SKIP LOCKED`, sets `expires_at = now + 15s`, and renews it
+   every five seconds. A hub that cannot renew stops serving: it closes the listener, ends
+   the sessions, and drops its admin socket, because a hub that keeps answering with a stale
+   view of the queue is worse than a hub that is down. The epoch increments on every
+   takeover, and every row a hub writes carries the epoch it acted under, so a takeover can
+   be told from a split brain in the audit chain.
+6. **SQLite stays, with one hub.** A SQLite deployment refuses a second hub at startup with
+   the reason: the file is a single-writer store and a lease in it that two processes cannot
+   both reach is not a lease. The doctor says which mode a deployment is in.
+
+## Consequences
+
+- The store's public API does not change shape; the pool type does, once, everywhere.
+- A SQLite deployment is unaffected in behaviour and gains nothing; a Postgres deployment
+  gains a second hub and a drain.
+- Attribution: `audit_events` gains a `hub_id` column, and the checker that verifies the
+  chain reads it. A chain written by two hubs interleaves, so the chain covers the sequence
+  and the row covers the author.
+- Backup, restore, and the drill become two code paths: a file copy for SQLite, a
+  `pg_dump` plus a verified restore for Postgres.
+- The connection string is a secret. It is read from a file or an environment variable and
+  never printed; the password is never written to the audit chain.
+- Postgres means a network dependency for the hub. A hub that loses the database stops
+  serving rather than serving from a cache, because a cache of a queue is a queue that
+  disagrees.
+
+## Stages
+
+Each stage lands with tests and leaves the gate green.
+
+| # | Work | Acceptance |
+|---|---|---|
+| 1 | A Postgres 16 server for the work, and `scripts/postgres-readiness.py` | `psql` reaches a database as the `aerie` role; the inventory prints the counts above from the tree |
+| 2 | `AnyPool` throughout the store and hub | The whole suite passes against SQLite, unchanged in behaviour; no `SqlitePool` remains |
+| 3 | The Postgres migration set, and the catalogue-parity test | Both sets apply to their own server; parity passes; the parity test fails when a migration is added to one directory only |
+| 4 | The store's SQL in the common subset | The inventory reports no construct; the suite runs against both servers |
+| 5 | `hub_lease`, the epoch, and the drain | Two hubs against one database: one serves, one waits; stopping the leader moves service within fifteen seconds; a restarted leader does not resume writing |
+| 6 | Two-hub acceptance and the operator page | The smoke run passes twice: once on SQLite and once on two Postgres hubs |
+
+## Alternatives considered
+
+- **One migration set with a compatibility shim.** Rejected: a translation layer between two
+  dialects is a third dialect, and every future migration would have to be written for it.
+- **SQLite plus a shared file lock for two hubs.** Rejected: the WAL is on one machine's
+  filesystem, and a lock over NFS is not a lock this project can be sure of.
+- **A second hub that serves reads only.** Rejected as the first step, not as a design: a
+  read-only hub still needs the session and the queue, and the lease is what makes either
+  safe. It is a reasonable later step once the lease exists.
+- **Keeping the triggers as thirteen copies.** Rejected: the bodies are identical, and
+  thirteen copies of a rule is thirteen places to miss when a table is added.
+
+## References
+
+- [Plan §7.31](../plan/implementation-plan.md) — multi-hub, Postgres, and a drain
+- [Plan §8](../plan/implementation-plan.md) — the store and migrations
+- [docs/operations/backup-and-restore.md](../operations/backup-and-restore.md)
+- [ADR 0006](0006-shared-core-and-store-crates.md) — why the store is one crate

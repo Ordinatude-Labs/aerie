@@ -8515,3 +8515,33 @@ the answer, the URI decoding, and the deletion of the file the portal leaves beh
 against a fake portal on a private session bus, started by `dbus-run-session` in the gate. What is not
 exercised is a real compositor, because this build environment has no Wayland session, and the row
 that records the feature says exactly that rather than implying a screenshot was ever taken on one.
+
+#### 7.49.79 The dialect this store was written in
+
+The plan has asked for Postgres and a second hub since Phase 7, and the row that recorded it
+said the work was a design change and not a task. Writing the design turned that sentence into a
+number, which is the only useful shape for it.
+
+The number is 432: `SqlitePool` appears 432 times in 51 files, because the pool is passed to
+every store function and to the hub that passes it around. Beside it: 18 of the 54 migrations
+hold a construct only SQLite accepts — 24 `STRICT` tables, 6 `AUTOINCREMENT` columns, and 15
+triggers whose bodies are written in SQLite's `RAISE(ABORT, …)`. Thirteen of those triggers are
+append-only guards on audit rows, key envelopes, and receipts, which are guarantees and not
+conveniences; the other two are the single-owner and single-workspace invariants, and the first
+of those is the row the Teams work removes.
+
+So the decision has three parts and one hazard. The parts are a dialect-separated migration set
+with a catalogue-parity test, one `AnyPool` behind accessor helpers, and the SQL written in the
+common subset. The hazard is the second hub: today the hub *is* the state — the sessions, the
+admin socket, the dead-man switch, the scheduler lease and the rate-limit buckets all live in one
+process — so a second process on one database would double-fire every schedule and answer the
+same job twice. The lease is therefore the heart of it and not an afterthought: `hub_lease` with
+`SELECT … FOR UPDATE SKIP LOCKED`, an epoch that increments on takeover, and a hub that stops
+serving when it cannot renew, because a hub answering from a stale queue is worse than one that
+is down.
+
+Two smaller decisions came with it. The thirteen append-only triggers become one PL/pgSQL
+function bound to thirteen tables, because thirteen copies of a rule is thirteen places to miss
+when a table is added. And a SQLite deployment refuses a second hub at startup: a lease in a file
+that two processes cannot both reach is not a lease, and saying so is better than a failover that
+appears to work until two hubs write at once.
