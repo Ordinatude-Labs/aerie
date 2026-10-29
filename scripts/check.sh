@@ -76,6 +76,11 @@ echo "== audio =="
 # runs, and skips with a message when there is none.
 bash scripts/audio-check.sh
 
+echo "== video =="
+# A recording is proved by a decoder that this project does not own: ffprobe and ffmpeg
+# over the file the binary wrote.
+bash scripts/video-check.sh
+
 echo "== portal =="
 # The Wayland backend is a D-Bus call. No compositor runs here, so the gate proves the
 # call, the answer, and the file removal against a fake portal on a private session bus.

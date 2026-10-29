@@ -42,6 +42,7 @@ nothing. See [threat-model.md, Decisions](threat-model.md#decisions).
 | `--window <id>` or `--window active` | Reads one window instead of the screen. `active` asks the window manager, and a display without one refuses with the reason rather than capturing the root and calling it focused |
 | `--sensitive` | Quarantines the frame instead of keeping it: sealed into `<data-dir>/captures/quarantine`, deleted after fifteen minutes, audited as `capture.quarantined` |
 | `capture --purge` | Removes every quarantined frame now and audits `capture.purged` with the count |
+| `aerie-agent video --seconds N --fps F` | Records up to ten minutes at up to fifteen frames a second as one AVI with an MJPEG stream, sealed when `--keep` is given, for seven days in `<data-dir>/media`. Off unless `clients.video` is set. The audit row holds the duration, the rate, the frame count, the size, and the hash. `video --show <sha256>` opens one and audits `video.exported` |
 | `aerie-agent audio --seconds N` | Records up to ten minutes from the machine's sound server through `parec` or `pw-record`, wraps the PCM in a 16 kHz mono WAV, and seals it when `--keep` is given, for seven days in `<data-dir>/media`. Off unless `clients.audio` is set. The audit row holds the duration, the size, and the hash. `audio --show <sha256>` opens one and audits `audio.exported` |
 | `aerie-agent clipboard` | Reads the `CLIPBOARD` selection as `UTF8_STRING` with a five-second deadline and a 1 MiB cap, or owns it from standard input for `--seconds`. Off unless `clients.clipboard` is set. The audit row holds the size, the hash, and whether the text looked sensitive — never the text |
 | `aerie-agent input --text\|--key\|--click` | Sends input through XTEST. Off unless `clients.input` is set. One audit row per action with a summary — how many characters, which key name, which position — and never the characters. There is no observation path: this module cannot read the keyboard |
@@ -78,9 +79,12 @@ brought back.
   interface has no recording surface yet. The recorder is also an external program, which is the
   one place this agent does not speak a protocol itself: a sound server has no wire format an agent
   can join, and the alternative is a C binding in a binary whose job is to be small.
-- Video. A playable file needs an encoder in the binary, which is a dependency decision of its own.
-  What exists is a frame: `capture --window active` repeated is not a video and this page does not
-  call it one.
+- Video on a Wayland session through the portal. The recorder takes its frames from the same
+  backend as a screenshot, so a portal frame rate is whatever the portal answers; the proof of a
+  recording is an X11 one and this page says so.
+- A recording indicator and a consent confirmation for audio and video. The plan asks for a visible
+  indicator; a recording here is one command with a duration, and the indicator belongs to an
+  interface that has no recording surface yet.
 - Clipboard quarantine for a secret. A match is refused and audited; it is not moved into the
   sealed quarantine directory that a screenshot uses, because the person who copied it is still
   holding it in the window it came from.

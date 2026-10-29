@@ -55,6 +55,9 @@ pub struct ClientsConfig {
     /// Allow a recording from this machine's audio input.
     #[serde(default)]
     pub audio: bool,
+    /// Allow a screen recording.
+    #[serde(default)]
+    pub video: bool,
 }
 
 /// Paths that a hardened agent refuses as a job root, because a root there is

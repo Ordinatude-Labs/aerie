@@ -40,6 +40,8 @@ hkdf.workspace = true
 sha2.workspace = true
 # A Wayland screenshot comes from the desktop portal over D-Bus.
 zbus.workspace = true
+# Each recorded frame is a JPEG inside the MJPEG stream.
+jpeg-encoder.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

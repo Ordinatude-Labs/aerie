@@ -42,6 +42,9 @@ aes-gcm = "0.10"
 # portal is the only way to ask a compositor for a screenshot, so an agent that
 # supports Wayland has to speak D-Bus; zbus is pure Rust and needs no libdbus.
 zbus = { version = "5", features = ["blocking-api"] }
+# A screen recording is an MJPEG stream, so each frame is a JPEG. The encoder is pure
+# Rust and writes into a buffer, which is all this needs.
+jpeg-encoder = "0.7"
 hkdf = "0.12"
 clap = { version = "4", features = ["derive", "env"] }
 hex = "0.4"
