@@ -419,16 +419,26 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(100));
         assert!(available().unwrap(), "Xvfb offers XTEST");
 
-        send(&Action::Text("a".to_owned())).unwrap();
-        connection.flush().unwrap();
-        // A key event to the focused window is what proves the injection landed.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        // A key event to the focused window is what proves the injection landed. The
+        // press is repeated because focus is applied asynchronously and a loaded machine
+        // can deliver the first one before the server has moved it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let mut seen = false;
         while std::time::Instant::now() < deadline && !seen {
-            if let Ok(Some(x11rb::protocol::Event::KeyPress(event))) = connection.poll_for_event() {
-                seen = event.event == window;
+            send(&Action::Text("a".to_owned())).unwrap();
+            connection.flush().unwrap();
+            for _ in 0..20 {
+                if let Ok(Some(x11rb::protocol::Event::KeyPress(event))) =
+                    connection.poll_for_event()
+                    && event.event == window
+                {
+                    seen = true;
+                }
+                if seen {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(
             seen,

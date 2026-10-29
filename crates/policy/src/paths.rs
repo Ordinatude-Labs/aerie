@@ -210,14 +210,8 @@ mod tests {
         // The check compares components, so it does not depend on how a platform
         // renders a path. `.awsX` is not `.aws`, which the substring version would have
         // accepted.
-        assert!(is_protected(
-            Path::new("/home/u/.aws/credentials"),
-            &[]
-        ));
-        assert!(!is_protected(
-            Path::new("/home/u/.awsX/credentials"),
-            &[]
-        ));
+        assert!(is_protected(Path::new("/home/u/.aws/credentials"), &[]));
+        assert!(!is_protected(Path::new("/home/u/.awsX/credentials"), &[]));
         assert!(is_protected(Path::new("/root/.ssh/id_ed25519"), &[]));
     }
 
