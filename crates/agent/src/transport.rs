@@ -1565,11 +1565,16 @@ mod tests {
         let error = tokio_tungstenite::connect_async(format!("wss://{address}/agent"))
             .await
             .expect_err("a plaintext answer must not satisfy a TLS client");
+        // What each platform says about a broken handshake differs: rustls reports the
+        // TLS layer, and Windows reports the reset socket that carried it. Both mean the
+        // client spoke TLS to a listener that does not, which is the claim.
         let text = error.to_string().to_lowercase();
-        assert!(
-            text.contains("tls") || text.contains("corrupt") || text.contains("handshake"),
-            "{text}"
-        );
+        let refused_by_tls = text.contains("tls")
+            || text.contains("corrupt")
+            || text.contains("handshake")
+            || text.contains("forcibly closed")
+            || text.contains("connection reset");
+        assert!(refused_by_tls, "{text}");
     }
 
     use super::*;

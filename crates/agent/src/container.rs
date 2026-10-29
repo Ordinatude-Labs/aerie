@@ -285,10 +285,13 @@ pub async fn remove(binary: &str, cidfile: &Path) {
 mod tests {
     use super::*;
 
-    /// Skips a test when this machine has no podman or docker: the launch is what the
-    /// test checks and a machine without a runtime cannot produce one.
-    fn has_runtime() -> bool {
-        ["podman", "docker"].into_iter().any(|name| {
+    /// Returns true when this machine has the runtime the test configures.
+    ///
+    /// The config names `podman`, and a machine with only `docker` cannot produce the
+    /// launch these tests check. Asking about the configured one is the difference
+    /// between a skip and a failure that looks like a defect.
+    fn has_runtime(name: &str) -> bool {
+        [name].into_iter().any(|name| {
             std::process::Command::new(name)
                 .arg("--version")
                 .stdin(std::process::Stdio::null())
@@ -370,7 +373,7 @@ mod tests {
 
     #[test]
     fn the_launch_has_no_network_caps_or_host_paths_beyond_the_workdir() {
-        if !has_runtime() {
+        if !has_runtime("podman") {
             eprintln!("skipped: no container runtime on this machine");
             return;
         }
@@ -398,7 +401,7 @@ mod tests {
 
     #[test]
     fn a_requested_image_reaches_the_command_line() {
-        if !has_runtime() {
+        if !has_runtime("podman") {
             eprintln!("skipped: no container runtime on this machine");
             return;
         }
@@ -415,7 +418,7 @@ mod tests {
 
     #[test]
     fn a_workdir_that_holds_the_agent_data_dir_is_refused() {
-        if !has_runtime() {
+        if !has_runtime("podman") {
             eprintln!("skipped: no container runtime on this machine");
             return;
         }

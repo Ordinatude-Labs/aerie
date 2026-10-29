@@ -1410,28 +1410,32 @@ mod tests {
     fn the_clipboard_and_input_are_off_until_the_config_allows_them() {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("agent.json");
-        std::fs::write(
+        // The path is written as JSON, not as text: a Windows path is full of
+        // backslashes and half of them are escape sequences.
+        let write = |path: &std::path::Path, value: serde_json::Value| {
+            std::fs::write(path, value.to_string()).unwrap();
+        };
+        write(
             &config,
-            format!(
-                r#"{{"hub_url":"ws://127.0.0.1:1","data_dir":"{}"}}"#,
-                dir.path().join("data").display()
-            ),
-        )
-        .unwrap();
+            serde_json::json!({
+                "hub_url": "ws://127.0.0.1:1",
+                "data_dir": dir.path().join("data").display().to_string(),
+            }),
+        );
         let loaded = AgentConfig::load(Some(&config)).unwrap();
         let error = clipboard_allowed(&loaded).unwrap_err();
         assert!(error.to_string().contains("clients.clipboard"), "{error}");
         let error = input_allowed(&loaded).unwrap_err();
         assert!(error.to_string().contains("clients.input"), "{error}");
         // The flags are what the decision reads, and nothing else.
-        std::fs::write(
+        write(
             &config,
-            format!(
-                r#"{{"hub_url":"ws://127.0.0.1:1","data_dir":"{}","clients":{{"input":true,"clipboard":true}}}}"#,
-                dir.path().join("data").display()
-            ),
-        )
-        .unwrap();
+            serde_json::json!({
+                "hub_url": "ws://127.0.0.1:1",
+                "data_dir": dir.path().join("data").display().to_string(),
+                "clients": {"input": true, "clipboard": true},
+            }),
+        );
         let loaded = AgentConfig::load(Some(&config)).unwrap();
         clipboard_allowed(&loaded).unwrap();
         input_allowed(&loaded).unwrap();
