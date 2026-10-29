@@ -16,6 +16,7 @@ mod config;
 mod container;
 mod doctor;
 mod egress;
+mod portal;
 // The freeze stage of the unknown-failure lane stops a job group with signals,
 // so it exists only on Unix. The runner calls it when a cancel carries the
 // `unclassified` code; the remaining items are proven by the unit tests.
@@ -671,9 +672,10 @@ fn agent_capture(
         Some(text) => capture::Target::parse(text)?,
         None => capture::Target::Screen,
     };
-    let backend = match target {
-        capture::Target::Screen => capture::X11Capture::screen(),
-        target => capture::X11Capture { target },
+    let backend: Box<dyn capture::Capture> = match backend_for(target, portal::is_wayland())? {
+        Backend::Portal { interactive } => Box::new(portal::PortalCapture { interactive }),
+        Backend::X11(capture::Target::Screen) => Box::new(capture::X11Capture::screen()),
+        Backend::X11(target) => Box::new(capture::X11Capture { target }),
     };
     let retention = if sensitive {
         capture::Retention::Quarantine
@@ -682,7 +684,7 @@ fn agent_capture(
     } else {
         capture::Retention::Discard
     };
-    let taken = capture::take(&backend, &dir, retention, key.as_ref())?;
+    let taken = capture::take(backend.as_ref(), &dir, retention, key.as_ref())?;
     let action = match retention {
         capture::Retention::Discard => "capture.discarded",
         capture::Retention::Keep => "capture.taken",
@@ -722,6 +724,45 @@ fn agent_capture(
         (None, _) => println!("not kept"),
     }
     Ok(())
+}
+
+/// The backend one capture uses.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Backend {
+    /// The desktop portal, over D-Bus.
+    Portal {
+        /// Ask the portal to show its picker.
+        interactive: bool,
+    },
+    /// The X server, at one target.
+    X11(capture::Target),
+}
+
+/// Chooses the backend for one capture.
+///
+/// A Wayland session has no root window that holds the whole screen. Xwayland does have
+/// a root, but it holds the X11 clients only, so a compositor that runs both would give
+/// a frame with the native windows missing and no sign that they were. That is why the
+/// session, and not the presence of `DISPLAY`, decides.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Config`] for a window identifier on a Wayland session, which the
+/// portal cannot take: the compositor owns the surfaces and its own picker is the only
+/// way to name one.
+fn backend_for(target: capture::Target, wayland: bool) -> Result<Backend> {
+    if !wayland {
+        return Ok(Backend::X11(target));
+    }
+    match target {
+        capture::Target::Screen => Ok(Backend::Portal { interactive: false }),
+        capture::Target::Active => Ok(Backend::Portal { interactive: true }),
+        capture::Target::Window(_) => Err(AerieError::Config(
+            "a Wayland session cannot capture a window by identifier; use --window active and \
+             pick it in the portal's dialog"
+                .to_owned(),
+        )),
+    }
 }
 
 /// Removes every quarantined frame and audits how many went.
@@ -864,7 +905,32 @@ fn egress_probe() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::config::AgentConfig;
+
+    #[test]
+    fn a_wayland_session_uses_the_portal_and_an_x11_one_does_not() {
+        assert_eq!(
+            backend_for(capture::Target::Screen, false).unwrap(),
+            Backend::X11(capture::Target::Screen)
+        );
+        assert_eq!(
+            backend_for(capture::Target::Window(7), false).unwrap(),
+            Backend::X11(capture::Target::Window(7))
+        );
+        // The session decides, not `DISPLAY`: Xwayland has a root window that holds the
+        // X11 clients only, and a frame missing the native windows is worse than none.
+        assert_eq!(
+            backend_for(capture::Target::Screen, true).unwrap(),
+            Backend::Portal { interactive: false }
+        );
+        assert_eq!(
+            backend_for(capture::Target::Active, true).unwrap(),
+            Backend::Portal { interactive: true }
+        );
+        let error = backend_for(capture::Target::Window(7), true).unwrap_err();
+        assert!(error.to_string().contains("--window active"), "{error}");
+    }
 
     #[test]
     fn the_config_type_is_shared() {

@@ -71,6 +71,11 @@ echo "== capture =="
 # the proof happens in a virtual one. The test returns early without a display.
 bash scripts/capture-check.sh
 
+echo "== portal =="
+# The Wayland backend is a D-Bus call. No compositor runs here, so the gate proves the
+# call, the answer, and the file removal against a fake portal on a private session bus.
+bash scripts/portal-check.sh
+
 echo "== eval =="
 # The eval harness runs the planner's reply parser and the gate against fixed
 # cases, so a prompt or classifier change has a check. It needs no network.

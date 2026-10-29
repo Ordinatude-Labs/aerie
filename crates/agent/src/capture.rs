@@ -14,9 +14,10 @@
 //!
 //! The backend speaks X11 itself instead of running a screenshot utility, so the
 //! agent does not depend on a tool that may not be installed and does not have to
-//! parse its output. Wayland needs a portal over D-Bus, which this build does not
-//! have: on a Wayland session the command says so instead of returning a black
-//! frame.
+//! parse its output. A Wayland session has no root window to read, so there the frame
+//! comes from the desktop portal over D-Bus — see [`crate::portal`] — and the session,
+//! not the presence of `DISPLAY`, chooses the backend: Xwayland's root holds the X11
+//! clients only, and a frame with the native windows missing is worse than none.
 
 use std::path::{Path, PathBuf};
 

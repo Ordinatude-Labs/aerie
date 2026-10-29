@@ -4298,6 +4298,7 @@ notification channel, and where fuzzing runs — are decided in
 | 103 | A kept screenshot is not encrypted, and the decision said it would be. | The retention decision was "encrypted with the store key, 24-hour expiry". After 7.49.72 an agent holds no store key: the approval key moved to the hub and with it the reason to copy `master.key` anywhere. `--keep` therefore writes a plaintext PNG with mode `0600` into a `0700` directory and prunes it after a day, and the command and the page both say so. The encrypted path is the hub's store through the file tool. Found by writing the command and looking for a key to encrypt with. | 7.12, 7.49.76 |
 | 104 | A pass-through request was neither attributed to a project nor recorded. | `chat` returned `forward(...)` before it resolved `X-Project` and before it wrote the `api.request` row, so the one mode where a client brings its own tools and spends the owner's provider key left no trace and no project attribution. The key's model scope was skipped on the same path. The project is now resolved and its budget checked before either mode, the model scope applies to both, the request row is written for both, and the provider's own token count is charged to the project. Found by asking what the new project budget would count and finding that the proxy path had no place to count it. | 7.44, 7.49.77 |
 | 105 | A kept screenshot was sealed with nothing, because the decision named the store key. | Row 103 recorded the plaintext deviation and named the reason: an agent holds no store key after 7.49.72. The reason was right about the store key and wrong about the conclusion, because the agent does hold a key of its own — the identity secret that authenticates the machine. A kept frame is now sealed with AES-256-GCM under an HKDF-SHA256 key derived from that secret and bound to the machine identifier, so a copied directory opens nothing and one machine's key does not open another's. `aerie-agent capture --show` opens one frame and audits `capture.exported`; a plaintext `.png` from an older build is pruned with the sealed frames and refused by name. Found by asking again which key could exist instead of which key the decision named. | 7.12, 7.49.76 |
+| 106 | A capture on a Wayland session with Xwayland reported success and returned the wrong screen. | The X11 backend checked `DISPLAY`, and a Wayland compositor that runs Xwayland sets it, so the command read Xwayland's root — which holds the X11 clients only — and printed a hash for a frame that was missing every native window, with nothing in the answer to say so. The backend is now chosen by the session (`WAYLAND_DISPLAY`), a Wayland session uses the desktop portal, and a window identifier on Wayland is refused with the substitute named. Found by writing the portal backend and asking which of the two a machine that has both would take. | 7.12, 7.49.78 |
 #### 7.49.3 Rules a later phase must not undo
 
 1. A job is an argument vector. A shell string goes to the classifier as a string and is R3 by default.
@@ -8490,3 +8491,27 @@ says PNG and whose bytes do not is a trap for the next reader; and the pruner ta
 extensions, because a retention rule that skips what it does not recognise is not a retention
 rule. The opener refuses a plaintext frame by name rather than reporting a decryption failure, so
 a reader is told what is wrong.
+
+#### 7.49.78 The screen that was not the screen
+
+Adding a Wayland backend is a small piece of code and a large question: which backend does a machine
+that reports both a Wayland display and an X display use? The answer that was in the code was "X11",
+because the X11 backend asked whether `DISPLAY` was set and nothing asked anything else.
+
+That answer is wrong on the common desktop. A Wayland compositor with Xwayland sets `DISPLAY` so that
+X11 clients keep working, and Xwayland's root window is a window in the compositor: it shows the X11
+clients and none of the native ones. A screenshot of it is a real PNG of the wrong screen, and the
+command's output — a hash, a size, a frame that exists — is indistinguishable from a correct one. It
+is the class of defect this project keeps finding: not a crash, an answer that is confidently wrong.
+A person who asked for a screenshot of a browser running natively on Wayland would have received a
+picture of the desktop behind it and no reason to doubt it.
+
+The session decides now, and the decision is a function with its own test rather than three lines
+inside the command: `backend_for(target, wayland)` returns the portal for a Wayland session and the X
+server otherwise, and refuses a window identifier on Wayland with the substitute named.
+
+The portal half is honest about its proof. The D-Bus call, the predicted request path, the match rule,
+the answer, the URI decoding, and the deletion of the file the portal leaves behind are all exercised
+against a fake portal on a private session bus, started by `dbus-run-session` in the gate. What is not
+exercised is a real compositor, because this build environment has no Wayland session, and the row
+that records the feature says exactly that rather than implying a screenshot was ever taken on one.

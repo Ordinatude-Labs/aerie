@@ -38,6 +38,10 @@ aerie-openai-api = { path = "crates/openai-api", version = "0.0.0" }
 aerie-orchestrator = { path = "crates/orchestrator", version = "0.0.0" }
 aerie-agent = { path = "crates/agent", version = "0.0.0" }
 aes-gcm = "0.10"
+# A Wayland capture goes through the desktop portal, which is a D-Bus service. The
+# portal is the only way to ask a compositor for a screenshot, so an agent that
+# supports Wayland has to speak D-Bus; zbus is pure Rust and needs no libdbus.
+zbus = { version = "5", features = ["blocking-api"] }
 hkdf = "0.12"
 clap = { version = "4", features = ["derive", "env"] }
 hex = "0.4"
