@@ -1037,8 +1037,27 @@ pub enum ProjectAction {
         /// The unique name, which is what `X-Project` carries.
         name: String,
     },
-    /// List the projects.
+    /// List the projects, with what each one names and may spend.
     List,
+    /// Set a project's repository and daily budget, or clear a field by leaving it out.
+    Set {
+        /// The project name.
+        name: String,
+        /// Where the work lives, as an `http(s)` URL.
+        #[arg(long)]
+        repository: Option<String>,
+        /// The calls the project may make in one UTC day.
+        #[arg(long)]
+        calls_per_day: Option<i64>,
+        /// The tokens the project may spend in one UTC day.
+        #[arg(long)]
+        tokens_per_day: Option<i64>,
+    },
+    /// Show one project: its repository, its budget, and today's spend.
+    Show {
+        /// The project name.
+        name: String,
+    },
     /// Bind an API key to a project, or clear the binding with `--clear`.
     Bind {
         /// The key identifier.
@@ -6566,6 +6585,38 @@ async fn run_machine_capability(
 }
 
 /// Runs a project action.
+/// Returns the number of criteria a project holds, or the store error.
+async fn criteria_count(pool: &sqlx::SqlitePool, project: &str) -> Result<usize> {
+    Ok(aerie_store::criteria::list_criteria(pool, project)
+        .await?
+        .len())
+}
+
+/// Returns the UTC day a timestamp falls in, as `YYYY-MM-DD`.
+pub fn utc_day(now: i64) -> String {
+    let seconds = now.rem_euclid(24 * 60 * 60);
+    let days = (now - seconds) / (24 * 60 * 60);
+    // 1970-01-01 is day 0, and the civil-from-days conversion is the inverse of the
+    // one the scheduler already uses for dates.
+    civil_from_days(days)
+}
+
+/// Converts days since 1970-01-01 into `YYYY-MM-DD`.
+fn civil_from_days(days: i64) -> String {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let mp = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { year + 1 } else { year };
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
 async fn run_project(pool: &sqlx::SqlitePool, action: ProjectAction) -> Result<()> {
     match action {
         ProjectAction::Add { name } => {
@@ -6582,9 +6633,107 @@ async fn run_project(pool: &sqlx::SqlitePool, action: ProjectAction) -> Result<(
             Ok(())
         }
         ProjectAction::List => {
+            let day = utc_day(aerie_core::now_unix());
             for project in aerie_store::projects::list(pool).await? {
-                println!("{}\t{}", project.name, project.id);
+                let spend = aerie_store::projects::spend_on(pool, &project.id, &day).await?;
+                println!(
+                    "{}\t{}\t{}\t{}\t{}\t{}/{}",
+                    project.name,
+                    project.id,
+                    project.repository.as_deref().unwrap_or("-"),
+                    project
+                        .daily_call_budget
+                        .map(|value| value.to_string())
+                        .unwrap_or_else(|| "-".to_owned()),
+                    project
+                        .daily_token_budget
+                        .map(|value| value.to_string())
+                        .unwrap_or_else(|| "-".to_owned()),
+                    spend.calls,
+                    spend.tokens
+                );
             }
+            Ok(())
+        }
+        ProjectAction::Set {
+            name,
+            repository,
+            calls_per_day,
+            tokens_per_day,
+        } => {
+            if repository.is_none() && calls_per_day.is_none() && tokens_per_day.is_none() {
+                return Err(AerieError::Invalid(
+                    "give --repository, --calls-per-day, or --tokens-per-day; a field left \
+                     out is cleared"
+                        .to_owned(),
+                ));
+            }
+            let project = aerie_store::projects::set_scope(
+                pool,
+                &name,
+                repository.as_deref(),
+                calls_per_day,
+                tokens_per_day,
+            )
+            .await?;
+            append_audit(
+                pool,
+                None,
+                None,
+                "project.scoped",
+                &json!({
+                    "project": project.name,
+                    "project_id": project.id,
+                    "repository": project.repository,
+                    "daily_call_budget": project.daily_call_budget,
+                    "daily_token_budget": project.daily_token_budget,
+                }),
+            )
+            .await?;
+            println!(
+                "{}\t{}\t{}\t{}\t{}",
+                project.name,
+                project.repository.as_deref().unwrap_or("-"),
+                project
+                    .daily_call_budget
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| "-".to_owned()),
+                project
+                    .daily_token_budget
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| "-".to_owned()),
+                criteria_count(pool, &project.name).await.unwrap_or(0)
+            );
+            Ok(())
+        }
+        ProjectAction::Show { name } => {
+            let project = aerie_store::projects::get(pool, &name).await?;
+            let day = utc_day(aerie_core::now_unix());
+            let spend = aerie_store::projects::spend_on(pool, &project.id, &day).await?;
+            let criteria = criteria_count(pool, &project.name).await.unwrap_or(0);
+            println!("name\t{}", project.name);
+            println!("id\t{}", project.id);
+            println!(
+                "repository\t{}",
+                project.repository.as_deref().unwrap_or("-")
+            );
+            println!(
+                "calls today\t{} of {}",
+                spend.calls,
+                project
+                    .daily_call_budget
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| "no cap".to_owned())
+            );
+            println!(
+                "tokens today\t{} of {}",
+                spend.tokens,
+                project
+                    .daily_token_budget
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| "no cap".to_owned())
+            );
+            println!("criteria\t{criteria}");
             Ok(())
         }
         ProjectAction::Bind {
@@ -7680,6 +7829,15 @@ fn print_review(review: &aerie_store::mail::Review) {
 mod tests {
     use super::*;
     use aerie_store::Store;
+
+    #[test]
+    fn a_day_string_is_the_utc_day_of_a_timestamp() {
+        // 2026-10-29T00:00:00Z and the second before it.
+        assert_eq!(utc_day(1_793_232_000), "2026-10-29");
+        assert_eq!(utc_day(1_793_231_999), "2026-10-28");
+        assert_eq!(utc_day(0), "1970-01-01");
+        assert_eq!(utc_day(1_793_318_399), "2026-10-29");
+    }
 
     #[tokio::test]
     async fn an_audit_export_is_written_and_verified_against_its_manifest() {

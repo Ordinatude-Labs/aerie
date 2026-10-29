@@ -1,8 +1,9 @@
 //! Projects: the identifier work is attributed to.
 //!
-//! A project here is a name and an identifier. The full model in §7.45 adds
-//! repositories, criteria, and budgets; this is the part an API key can be bound to and
-//! a request can name, so an audit row can say which client's work an action was.
+//! A project is a name, a repository, and a budget. An API key can be bound to one and
+//! a request can name one, so an audit row says which client's work an action was. The
+//! budget is counted per UTC day and refuses a call that would go over it; the criteria
+//! that a project is held to live in [`crate::criteria`], keyed by the same name.
 
 use aerie_core::{AerieError, Result, now_unix};
 use sqlx::{Row, SqlitePool};
@@ -14,6 +15,21 @@ pub struct Project {
     pub id: String,
     /// The unique name.
     pub name: String,
+    /// Where the work lives, when the project names a repository.
+    pub repository: Option<String>,
+    /// The calls the project may make in one UTC day, when it has a cap.
+    pub daily_call_budget: Option<i64>,
+    /// The tokens the project may spend in one UTC day, when it has a cap.
+    pub daily_token_budget: Option<i64>,
+}
+
+/// What one project has spent today.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Spend {
+    /// The calls made.
+    pub calls: i64,
+    /// The tokens spent.
+    pub tokens: i64,
 }
 
 /// Adds one project.
@@ -51,6 +67,9 @@ pub async fn create(pool: &SqlitePool, name: &str) -> Result<Project> {
     Ok(Project {
         id,
         name: name.to_owned(),
+        repository: None,
+        daily_call_budget: None,
+        daily_token_budget: None,
     })
 }
 
@@ -60,14 +79,25 @@ pub async fn create(pool: &SqlitePool, name: &str) -> Result<Project> {
 ///
 /// Returns [`AerieError::NotFound`] when no project has that name.
 pub async fn get(pool: &SqlitePool, name: &str) -> Result<Project> {
-    let row = sqlx::query("SELECT id, name FROM projects WHERE name = ?")
+    let row = sqlx::query(SELECT)
         .bind(name)
         .fetch_optional(pool)
         .await?
         .ok_or_else(|| AerieError::NotFound(format!("project {name}")))?;
+    project_of_row(&row)
+}
+
+/// The columns every read of a project shares.
+const SELECT: &str = "SELECT id, name, repository, daily_call_budget, daily_token_budget FROM projects WHERE name =?";
+
+/// Turns one row into a project.
+fn project_of_row(row: &sqlx::sqlite::SqliteRow) -> Result<Project> {
     Ok(Project {
         id: row.try_get("id")?,
         name: row.try_get("name")?,
+        repository: row.try_get("repository")?,
+        daily_call_budget: row.try_get("daily_call_budget")?,
+        daily_token_budget: row.try_get("daily_token_budget")?,
     })
 }
 
@@ -77,17 +107,148 @@ pub async fn get(pool: &SqlitePool, name: &str) -> Result<Project> {
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
 pub async fn list(pool: &SqlitePool) -> Result<Vec<Project>> {
-    let rows = sqlx::query("SELECT id, name FROM projects ORDER BY name")
-        .fetch_all(pool)
-        .await?;
-    rows.iter()
-        .map(|row| {
-            Ok(Project {
-                id: row.try_get("id")?,
-                name: row.try_get("name")?,
-            })
-        })
-        .collect()
+    let rows = sqlx::query(
+        "SELECT id, name, repository, daily_call_budget, daily_token_budget FROM projects \
+         ORDER BY name",
+    )
+    .fetch_all(pool)
+    .await?;
+    rows.iter().map(project_of_row).collect()
+}
+
+/// Sets what a project names and what it may spend in a day.
+///
+/// A `None` clears the field, so this is the one call that both sets and clears. A
+/// budget of zero is refused: a project that may make no call cannot be told apart
+/// from one that is switched off, and the owner who wants that removes the project.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a repository that is not an `http(s)` URL or a
+/// budget that is not positive, and [`AerieError::NotFound`] for an unknown project.
+pub async fn set_scope(
+    pool: &SqlitePool,
+    name: &str,
+    repository: Option<&str>,
+    daily_call_budget: Option<i64>,
+    daily_token_budget: Option<i64>,
+) -> Result<Project> {
+    let repository = match repository {
+        Some(url) => {
+            let url = url.trim();
+            if !(url.starts_with("https://") || url.starts_with("http://")) {
+                return Err(AerieError::Invalid(format!(
+                    "the repository {url} is not an http or https URL"
+                )));
+            }
+            if url.contains(['\n', '\r', ' ']) {
+                return Err(AerieError::Invalid(
+                    "a repository URL holds no space or newline".to_owned(),
+                ));
+            }
+            Some(url.to_owned())
+        }
+        None => None,
+    };
+    for (label, value) in [("calls", daily_call_budget), ("tokens", daily_token_budget)] {
+        if let Some(value) = value
+            && value <= 0
+        {
+            return Err(AerieError::Invalid(format!(
+                "a daily {label} budget of {value} allows nothing; leave it out instead"
+            )));
+        }
+    }
+    let project = get(pool, name).await?;
+    sqlx::query(
+        "UPDATE projects SET repository = ?, daily_call_budget = ?, daily_token_budget = ? \
+         WHERE id = ?",
+    )
+    .bind(&repository)
+    .bind(daily_call_budget)
+    .bind(daily_token_budget)
+    .bind(&project.id)
+    .execute(pool)
+    .await?;
+    get(pool, name).await
+}
+
+/// Returns what a project has spent in one UTC day, given as `YYYY-MM-DD`.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn spend_on(pool: &SqlitePool, project_id: &str, day: &str) -> Result<Spend> {
+    let row: Option<(i64, i64)> =
+        sqlx::query_as("SELECT calls, tokens FROM project_usage WHERE project_id = ? AND day = ?")
+            .bind(project_id)
+            .bind(day)
+            .fetch_optional(pool)
+            .await?;
+    Ok(match row {
+        Some((calls, tokens)) => Spend { calls, tokens },
+        None => Spend::default(),
+    })
+}
+
+/// Adds one request to a project's spend for a day.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the write fails.
+pub async fn record_spend(
+    pool: &SqlitePool,
+    project_id: &str,
+    day: &str,
+    calls: i64,
+    tokens: i64,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO project_usage (project_id, day, calls, tokens) VALUES (?, ?, ?, ?) \
+         ON CONFLICT (project_id, day) DO UPDATE SET calls = calls + excluded.calls, \
+         tokens = tokens + excluded.tokens",
+    )
+    .bind(project_id)
+    .bind(day)
+    .bind(calls)
+    .bind(tokens)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Refuses a call that would go over a project's day.
+///
+/// The check is on the spend so far, so the call that crosses the line is allowed and
+/// the next one is not. A caller that has already spent its budget is told the numbers,
+/// because the answer to "who do I ask" is the owner and not a retry.
+///
+/// # Errors
+///
+/// Returns [`AerieError::PolicyDenied`] when a cap is reached, and
+/// [`AerieError::Storage`] when the spend cannot be read.
+pub async fn check_budget(pool: &SqlitePool, project: &Project, day: &str) -> Result<()> {
+    if project.daily_call_budget.is_none() && project.daily_token_budget.is_none() {
+        return Ok(());
+    }
+    let spend = spend_on(pool, &project.id, day).await?;
+    if let Some(budget) = project.daily_call_budget
+        && spend.calls >= budget
+    {
+        return Err(AerieError::PolicyDenied(format!(
+            "the project {} has made its {} calls for {day}",
+            project.name, budget
+        )));
+    }
+    if let Some(budget) = project.daily_token_budget
+        && spend.tokens >= budget
+    {
+        return Err(AerieError::PolicyDenied(format!(
+            "the project {} has spent its {} tokens for {day}",
+            project.name, budget
+        )));
+    }
+    Ok(())
 }
 
 /// Binds a key to a project, or clears the binding.
@@ -157,6 +318,106 @@ mod tests {
         let error = create(store.pool(), "acme corp").await.unwrap_err();
         assert!(error.to_string().contains("header"), "{error}");
         assert!(create(store.pool(), "  ").await.is_err());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_project_names_a_repository_and_a_budget() {
+        let store = store().await;
+        let project = create(store.pool(), "acme").await.unwrap();
+        assert_eq!(project.repository, None);
+        let scoped = set_scope(
+            store.pool(),
+            "acme",
+            Some("https://example.test/acme/repo"),
+            Some(40),
+            Some(200_000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            scoped.repository.as_deref(),
+            Some("https://example.test/acme/repo")
+        );
+        assert_eq!(scoped.daily_call_budget, Some(40));
+        assert_eq!(scoped.daily_token_budget, Some(200_000));
+        assert_eq!(get(store.pool(), "acme").await.unwrap(), scoped);
+        // A field left out is cleared, which is how a cap is removed.
+        let cleared = set_scope(store.pool(), "acme", None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(cleared.repository, None);
+        assert_eq!(cleared.daily_call_budget, None);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_repository_that_is_not_a_url_and_a_budget_of_nothing_are_refused() {
+        let store = store().await;
+        create(store.pool(), "acme").await.unwrap();
+        let error = set_scope(store.pool(), "acme", Some("file:///etc/passwd"), None, None)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("http"), "{error}");
+        let error = set_scope(store.pool(), "acme", Some("https://a.test/b c"), None, None)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("space"), "{error}");
+        let error = set_scope(store.pool(), "acme", None, Some(0), None)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("allows nothing"), "{error}");
+        assert!(
+            set_scope(store.pool(), "nope", None, Some(1), None)
+                .await
+                .is_err()
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_cap_refuses_the_call_after_the_one_that_crossed_it() {
+        let store = store().await;
+        let project = set_scope(
+            store.pool(),
+            &create(store.pool(), "acme").await.unwrap().name,
+            None,
+            Some(2),
+            Some(100),
+        )
+        .await
+        .unwrap();
+        let day = "2026-10-29";
+        check_budget(store.pool(), &project, day).await.unwrap();
+        record_spend(store.pool(), &project.id, day, 1, 60)
+            .await
+            .unwrap();
+        assert_eq!(
+            spend_on(store.pool(), &project.id, day).await.unwrap(),
+            Spend {
+                calls: 1,
+                tokens: 60
+            }
+        );
+        check_budget(store.pool(), &project, day).await.unwrap();
+        // The call that crosses the line is allowed; the next one is not.
+        record_spend(store.pool(), &project.id, day, 1, 60)
+            .await
+            .unwrap();
+        let error = check_budget(store.pool(), &project, day).await.unwrap_err();
+        assert!(error.to_string().contains("2 calls"), "{error}");
+        // A new day starts at nothing.
+        check_budget(store.pool(), &project, "2026-10-30")
+            .await
+            .unwrap();
+        // The token cap applies on its own.
+        let tokens_only = set_scope(store.pool(), "acme", None, None, Some(100))
+            .await
+            .unwrap();
+        let error = check_budget(store.pool(), &tokens_only, day)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("tokens"), "{error}");
         store.close().await;
     }
 

@@ -1,7 +1,7 @@
 # Notifications
 
-Status: delivery, the rules over audit actions, quiet hours, the digest, and the retry with
-backoff are built. A scheduled daily digest is not, and this page says so rather than
+Status: delivery, the rules over audit actions, quiet hours, the digest at a chosen hour, and
+the retry with backoff are built. A channel table is not, and this page says so rather than
 implying otherwise.
 
 A notification leaves the machine, so it is a fixed shape and a signed request. One command

@@ -827,23 +827,9 @@ async fn chat<A: Api>(
         Ok(pair) => pair,
         Err(response) => return response,
     };
-    // The key's model scope and the machine header are checked before the provider is
-    // reached, so a key that may not use a model never spends a token on it.
-    //
-    // A pass-through listener forwards the request instead of planning it. The
-    // provider is the one this hub is configured with (ADR 0013), so the client's
-    // key never picks a destination.
-    if pass_through {
-        return forward(state, &raw[end..]).await;
-    }
-    if let Some(requested) = requested_model(&raw[end..])
-        && let Err(response) = model_allowed(&caller, &requested)
-    {
-        return response;
-    }
-    if let Err(response) = machine_scope(&caller, headers) {
-        return response;
-    }
+    // The project is resolved first, because both modes attribute the request to one
+    // and both are held to its budget. An unattributed pass-through request would be
+    // work the owner cannot see the cost of.
     let project = match projects_known(state).await {
         Ok(known) => match project_of(&caller, headers, &known) {
             Ok(project) => project,
@@ -851,17 +837,42 @@ async fn chat<A: Api>(
         },
         Err(_) => caller.project.clone(),
     };
-    let user_id = caller.user_id;
-
+    let day = crate::cli::utc_day(aerie_core::now_unix());
+    let row = match project_row(state, project.as_deref()).await {
+        Ok(row) => row,
+        Err(response) => return response,
+    };
+    // The key's model scope is checked before the provider is reached, so a key that
+    // may not use a model never spends a token on it.
+    if let Some(requested) = requested_model(&raw[end..])
+        && let Err(response) = model_allowed(&caller, &requested)
+    {
+        return response;
+    }
     let body = &raw[end..];
-    let response = turn(state, &user_id, body).await;
+    // A pass-through listener forwards the request instead of planning it. The
+    // provider is the one this hub is configured with (ADR 0013), so the client's
+    // key never picks a destination. The machine header does not apply: the hub runs
+    // nothing here, so there is no machine to narrow.
+    let response = if pass_through {
+        forward(state, body).await
+    } else {
+        if let Err(response) = machine_scope(&caller, headers) {
+            return response;
+        }
+        turn(state, &caller.user_id, body).await
+    };
+    let user_id = caller.user_id.as_str();
+    if let Some(row) = row {
+        spend_after(state, &row, &day, tokens_of(&response.body)).await;
+    }
     // `api_keys::verify` returns only the user id, so the key row identifier is
     // not available here. The key id needs a small change to the verify
     // signature that this change does not make. The row keeps the same 12
     // character hint that the key row stores, and the user id.
     record(
         state,
-        Some(&user_id),
+        Some(user_id),
         "api.request",
         &json!({
             "route": CHAT_PATH,
@@ -874,6 +885,75 @@ async fn chat<A: Api>(
     )
     .await;
     response
+}
+
+/// Returns the project a request is attributed to, or the refusal its budget earned.
+///
+/// A project with no cap is returned as it is, and so is a request with no project.
+/// A hub without a store cannot count spend, so it attributes and does not refuse.
+async fn project_row<A: Api>(
+    state: &A,
+    project: Option<&str>,
+) -> std::result::Result<Option<aerie_store::projects::Project>, Response> {
+    let (Some(name), Some(pool)) = (project, state.pool()) else {
+        return Ok(None);
+    };
+    let row = match aerie_store::projects::get(pool, name).await {
+        Ok(row) => row,
+        Err(error) => {
+            return Err(error_response(
+                ApiErrorCode::InvalidRequest,
+                format!("no project is named {name}: {}", error.message()),
+            ));
+        }
+    };
+    let day = crate::cli::utc_day(aerie_core::now_unix());
+    match aerie_store::projects::check_budget(pool, &row, &day).await {
+        Ok(()) => Ok(Some(row)),
+        Err(error) => Err(error_response(
+            ApiErrorCode::InsufficientQuota,
+            error.message(),
+        )),
+    }
+}
+
+/// Adds one request to a project's spend for the day.
+///
+/// A failure is logged and does not change the answer: the client has the reply, and
+/// losing the count is a fault of the hub and not of the request.
+async fn spend_after<A: Api>(
+    state: &A,
+    project: &aerie_store::projects::Project,
+    day: &str,
+    tokens: i64,
+) {
+    let Some(pool) = state.pool() else {
+        return;
+    };
+    if let Err(error) = aerie_store::projects::record_spend(pool, &project.id, day, 1, tokens).await
+    {
+        tracing::warn!(%error, project = %project.name, "a project's spend was not recorded");
+    }
+}
+
+/// Returns the tokens an OpenAI-shaped answer reports, or zero.
+///
+/// A streamed answer carries no `usage`, so a streamed request counts as one call and
+/// no tokens. The count is the provider's, because the hub does not tokenize.
+fn tokens_of(body: &[u8]) -> i64 {
+    if body.is_empty() {
+        return 0;
+    }
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return 0;
+    };
+    let usage = &value["usage"];
+    if let Some(total) = usage["total_tokens"].as_i64() {
+        return total.max(0);
+    }
+    let input = usage["prompt_tokens"].as_i64().unwrap_or(0);
+    let output = usage["completion_tokens"].as_i64().unwrap_or(0);
+    (input + output).max(0)
 }
 
 /// Handles one embedding request after the CORS decision.
@@ -1890,6 +1970,8 @@ mod tests {
         usage: aerie_llm::TokenUsage,
         /// The provider that a pass-through request goes to, when the test sets one.
         forward: Option<(String, String)>,
+        /// The project a bound key would report, when the test sets one.
+        project: Option<String>,
     }
 
     /// A provider endpoint on loopback that [`crate::provider::call`] can reach.
@@ -1908,6 +1990,7 @@ mod tests {
                 limit: None,
                 forward: None,
                 usage: aerie_llm::TokenUsage::default(),
+                project: None,
             }
         }
     }
@@ -1939,7 +2022,7 @@ mod tests {
                     // had; a test that wants a scope builds one.
                     models: Vec::new(),
                     machines: Vec::new(),
-                    project: None,
+                    project: self.project.clone(),
                     admin: false,
                 }))
             } else {
@@ -2363,6 +2446,7 @@ mod tests {
             limit: None,
             forward: None,
             usage: aerie_llm::TokenUsage::default(),
+            project: None,
         });
         let options = Arc::new(canonical_options(Options::default()).await.unwrap());
         tokio::spawn(serve_listener(listener, Arc::clone(&state), None, options));
@@ -2553,6 +2637,7 @@ mod tests {
                 "the-hub-provider-key".to_owned(),
             )),
             usage: aerie_llm::TokenUsage::default(),
+            project: None,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -2648,6 +2733,7 @@ mod tests {
                 "the-hub-provider-key".to_owned(),
             )),
             usage: aerie_llm::TokenUsage::default(),
+            project: None,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -2737,6 +2823,191 @@ mod tests {
         out
     }
 
+    /// Builds a listener whose key is bound to one project.
+    async fn project_listener(
+        store: &Store,
+        project: &str,
+        usage: aerie_llm::TokenUsage,
+    ) -> (SocketAddr, Arc<Fake>) {
+        let owner = aerie_store::current_owner(store.pool()).await.unwrap();
+        let key = aerie_store::api_keys::issue(store.pool(), &owner.user_id.to_string(), "label")
+            .await
+            .unwrap();
+        aerie_store::projects::create(store.pool(), project)
+            .await
+            .unwrap();
+        aerie_store::projects::bind_key(store.pool(), &key.id, Some(project))
+            .await
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let state = Arc::new(Fake {
+            prompts: Mutex::new(Vec::new()),
+            reply: "the reply".to_owned(),
+            pool: Some(store.pool().clone()),
+            endpoint: None,
+            limit: None,
+            forward: None,
+            usage,
+            project: Some(project.to_owned()),
+        });
+        tokio::spawn(serve_listener(
+            listener,
+            Arc::clone(&state),
+            None,
+            Arc::new(Options::default()),
+        ));
+        (address, state)
+    }
+
+    #[tokio::test]
+    async fn a_pass_through_request_is_attributed_and_recorded() {
+        let store = Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "correct horse battery", "Main")
+            .await
+            .unwrap();
+        aerie_store::projects::create(store.pool(), "acme")
+            .await
+            .unwrap();
+        // A provider that answers with a plain completion and its own token count.
+        let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider_address = provider.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = provider.accept().await.unwrap();
+            let mut buffer = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let count = stream.read(&mut chunk).await.unwrap();
+                if count == 0 {
+                    break;
+                }
+                buffer.extend_from_slice(&chunk[..count]);
+                if let Some(end) = head_end(&buffer) {
+                    let length = content_length(&buffer[..end]).unwrap_or(0);
+                    if buffer.len() >= end + length {
+                        break;
+                    }
+                }
+            }
+            let body = r#"{"id":"p-1","usage":{"prompt_tokens":7,"completion_tokens":5},"choices":[{"index":0,"message":{"role":"assistant","content":"from the provider"}}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let state = Arc::new(Fake {
+            prompts: Mutex::new(Vec::new()),
+            reply: "the reply".to_owned(),
+            pool: Some(store.pool().clone()),
+            endpoint: None,
+            limit: None,
+            forward: Some((
+                format!("http://{provider_address}"),
+                "the-hub-provider-key".to_owned(),
+            )),
+            usage: aerie_llm::TokenUsage::default(),
+            project: Some("acme".to_owned()),
+        });
+        tokio::spawn(serve_listener(
+            listener,
+            state,
+            None,
+            Arc::new(Options {
+                pass_through: true,
+                ..Options::default()
+            }),
+        ));
+
+        let (status, body) = send(
+            address,
+            &head("POST", CHAT_PATH, Some(GOOD_TOKEN), AUDIT_BODY.len()),
+            AUDIT_BODY,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["id"], "p-1");
+
+        let rows = audit_rows(store.pool()).await;
+        let (_, detail) = rows
+            .iter()
+            .find(|row| row.0 == "api.request")
+            .expect("a pass-through request is recorded");
+        let detail: Value = serde_json::from_str(detail).unwrap();
+        assert_eq!(detail["project"], "acme");
+        assert_eq!(detail["status"], 200);
+        assert_eq!(detail["bytes_in"], AUDIT_BODY.len());
+        for (action, detail) in &rows {
+            assert!(!detail.contains(GOOD_TOKEN), "{action}: {detail}");
+            assert!(!detail.contains(PROMPT), "{action}: {detail}");
+        }
+        // The provider's own count is what the project is charged.
+        let project = aerie_store::projects::get(store.pool(), "acme")
+            .await
+            .unwrap();
+        let spend = aerie_store::projects::spend_on(
+            store.pool(),
+            &project.id,
+            &crate::cli::utc_day(aerie_core::now_unix()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(spend.calls, 1);
+        assert_eq!(spend.tokens, 12);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_project_over_its_cap_is_refused_before_the_model() {
+        let store = Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "correct horse battery", "Main")
+            .await
+            .unwrap();
+        let (address, state) =
+            project_listener(&store, "acme", aerie_llm::TokenUsage::default()).await;
+        aerie_store::projects::set_scope(store.pool(), "acme", None, Some(1), None)
+            .await
+            .unwrap();
+        let project = aerie_store::projects::get(store.pool(), "acme")
+            .await
+            .unwrap();
+        let day = crate::cli::utc_day(aerie_core::now_unix());
+
+        // The first call is allowed and counted.
+        let (status, _) = send(
+            address,
+            &head("POST", CHAT_PATH, Some(GOOD_TOKEN), AUDIT_BODY.len()),
+            AUDIT_BODY,
+        )
+        .await;
+        assert_eq!(status, 200);
+        // The cap is reached, so the next call is refused without asking the model.
+        let (status, body) = send(
+            address,
+            &head("POST", CHAT_PATH, Some(GOOD_TOKEN), AUDIT_BODY.len()),
+            AUDIT_BODY,
+        )
+        .await;
+        assert_eq!(status, 402);
+        let message = body["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains("acme"), "{message}");
+        assert!(
+            state.prompts.lock().unwrap().len() == 1,
+            "the refused request never reached the model"
+        );
+        assert_eq!(
+            aerie_store::projects::spend_on(store.pool(), &project.id, &day)
+                .await
+                .unwrap()
+                .calls,
+            1,
+            "a refused request is not charged"
+        );
+        store.close().await;
+    }
+
     #[tokio::test]
     async fn an_approval_request_reports_pending_and_then_approved() {
         let store = Store::open_memory().await.unwrap();
@@ -2759,6 +3030,7 @@ mod tests {
             limit: None,
             forward: None,
             usage: aerie_llm::TokenUsage::default(),
+            project: None,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -2824,6 +3096,7 @@ mod tests {
             limit: None,
             forward: None,
             usage: aerie_llm::TokenUsage::default(),
+            project: None,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -3048,6 +3321,7 @@ mod tests {
             limit: None,
             forward: None,
             usage: aerie_llm::TokenUsage::default(),
+            project: None,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -3130,6 +3404,7 @@ mod tests {
             limit: None,
             forward: None,
             usage: aerie_llm::TokenUsage::default(),
+            project: None,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -3178,6 +3453,7 @@ mod tests {
             limit: None,
             forward: None,
             usage: aerie_llm::TokenUsage::default(),
+            project: None,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -3220,6 +3496,7 @@ mod tests {
             limit: None,
             forward: None,
             usage: aerie_llm::TokenUsage::default(),
+            project: None,
         });
         tokio::spawn(serve_listener(
             listener,

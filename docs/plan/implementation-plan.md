@@ -4296,6 +4296,7 @@ notification channel, and where fuzzing runs — are decided in
 | 101 | The hub did not audit the end of a job, so nothing downstream could see one. | The agent writes `job.finished` to its own log and the hub updated the job row and logged a line, and that was all. A rule over audit actions — the thing the notification decision is built on — could therefore never fire on the most useful event there is, and an operator reading the hub's audit trail saw a job queued and started and never ended. The hub appends `job.finished` now with the status, the exit code, and the reason the machine gave, and never the argument vector; a failed append is a loud line and not a broken session. Found by writing the first rule and watching it never fire. | 7.49.74 |
 | 102 | The record that the approval budget counts was written by the caller, not by the store. | `approvals::issue` signed and inserted the row, and `aerie-hub approve` appended `approval.issued` after it. The budget counts those rows, so any other caller — an admin path, the API approval flow the plan still owes, a test fixture — would issue approvals the budget never saw, and the control meant to protect the owner's attention would count one caller and not the system. The row is written inside `issue` now, next to the state it describes, and the command does not duplicate it. Found by counting the rows the budget needs and noticing the count lived one call away from the insert. | 7.49.75 |
 | 103 | A kept screenshot is not encrypted, and the decision said it would be. | The retention decision was "encrypted with the store key, 24-hour expiry". After 7.49.72 an agent holds no store key: the approval key moved to the hub and with it the reason to copy `master.key` anywhere. `--keep` therefore writes a plaintext PNG with mode `0600` into a `0700` directory and prunes it after a day, and the command and the page both say so. The encrypted path is the hub's store through the file tool. Found by writing the command and looking for a key to encrypt with. | 7.12, 7.49.76 |
+| 104 | A pass-through request was neither attributed to a project nor recorded. | `chat` returned `forward(...)` before it resolved `X-Project` and before it wrote the `api.request` row, so the one mode where a client brings its own tools and spends the owner's provider key left no trace and no project attribution. The key's model scope was skipped on the same path. The project is now resolved and its budget checked before either mode, the model scope applies to both, the request row is written for both, and the provider's own token count is charged to the project. Found by asking what the new project budget would count and finding that the proxy path had no place to count it. | 7.44, 7.49.77 |
 #### 7.49.3 Rules a later phase must not undo
 
 1. A job is an argument vector. A shell string goes to the classifier as a string and is R3 by default.
@@ -8440,3 +8441,26 @@ grant to spend, and `approval.denied` in the chain is what the denial rule reads
 suggestion after a repeated approval prints a line and writes nothing — a narrow standing
 grant is a policy rule an owner writes, and a tool that writes its own exceptions is the
 thing the approval flow exists to stop.
+
+#### 7.49.77 The request the proxy did not record
+
+The project model has three parts: what a project is, what it may spend, and which requests are
+its own. The first two are new tables and a check. The third was already half-built, and asking
+where the check would run is what showed it.
+
+`chat` resolved `X-Project` for the planner path and returned before it for the pass-through
+path. That return was four lines above the audit row, so a request that the proxy answered wrote
+no `api.request` entry at all — no project, no status, no size, and no client key hint. It also
+stepped over the model scope check, which sat above the same return. The mode that spends the
+owner's provider key under the owner's own credential was the one the hub could not see.
+
+The order is now: authenticate, resolve the project, check its budget, check the model scope,
+run the mode, record the request, charge the spend. Both modes pass through the same six steps,
+and the only thing the pass-through path adds is a reason the machine header does not apply —
+the hub runs nothing there, so there is no machine to narrow.
+
+Two smaller decisions came with it. A budget that is reached answers `402` with the project's
+name, because the cost of a retry is another paid call and the answer to "who do I ask" is the
+owner. And a streamed reply carries no `usage`, so it is charged one call and no tokens: the
+alternative is for the hub to count tokens itself, and a count the provider disagrees with is a
+budget the owner cannot reconcile.

@@ -1313,7 +1313,7 @@ print(s.getsockname()[1])
 s.close()
 PY
 )
-python3 - "$provider_port" <<'PY_PROVIDER' >"$dir/provider.log" 2>&1 &
+cat >"$dir/provider.py" <<'PY_PROVIDER'
 import socket, sys, time
 
 port = int(sys.argv[1])
@@ -1348,6 +1348,9 @@ conn.sendall(b"12\r\ndata: last event\n\n\r\n0\r\n\r\n")
 conn.close()
 server.close()
 PY_PROVIDER
+# The provider answers one request and closes, so each step that needs an answer
+# starts it again on the same port.
+python3 "$dir/provider.py" "$provider_port" >"$dir/provider.log" 2>&1 &
 provider_pid=$!
 stream_port=$(python3 - <<'PY'
 import socket
@@ -1408,6 +1411,75 @@ if grep -qE "^(13|12)\\r?$" "$dir/stream.out"; then
   cat "$dir/stream.out" >&2
   exit 1
 fi
+# A project is what a request is attributed to and what a budget is held against. The
+# cap is one call, so the second request must be refused before the provider is
+# reached: the provider has already gone, and a hub that asked it first would answer
+# 500 instead of 402.
+step "give a project a repository and a daily budget"
+"$hub" --data-dir "$dir" project add acme >"$dir/project.out" 2>&1 || {
+  echo "$prog: the project was not created" >&2
+  cat "$dir/project.out" >&2
+  exit 1
+}
+scope=$("$hub" --data-dir "$dir" project set acme \
+  --repository "https://example.test/acme/repo" --calls-per-day 1 2>"$dir/project.err") || {
+  echo "$prog: the project scope was not set" >&2
+  cat "$dir/project.err" >&2
+  exit 1
+}
+show=$("$hub" --data-dir "$dir" project show acme)
+case "$show" in
+  *"https://example.test/acme/repo"*) ;;
+  *)
+    echo "$prog: the project does not name its repository: $show" >&2
+    exit 1
+    ;;
+esac
+case "$show" in
+  *"of 1"*) ;;
+  *)
+    echo "$prog: the project does not hold its call budget: $show" >&2
+    exit 1
+    ;;
+esac
+step "the project names its repository and holds one call a day"
+
+step "spend a project's budget and see the next request refused"
+printf '%s' '{"model":"ignored","messages":[{"role":"user","content":"hi"}],"stream":true}' \
+  >"$dir/project-body.json"
+python3 "$dir/provider.py" "$provider_port" >"$dir/provider-project.log" 2>&1 &
+provider_pid=$!
+# A probe connection would be taken as the request, so the wait is a sleep: the
+# provider binds in well under this and one connection is all it serves.
+sleep 0.5
+first_code=$(curl -s -o "$dir/project-first.out" -w '%{http_code}' \
+  -H "Authorization: Bearer $stream_key" -H "Content-Type: application/json" \
+  -H "X-Project: acme" --data-binary "@$dir/project-body.json" \
+  "http://127.0.0.1:$stream_port/v1/chat/completions" || true)
+if [ "$first_code" != 200 ]; then
+  echo "$prog: the first request for a project answered $first_code" >&2
+  cat "$dir/project-first.out" >&2
+  exit 1
+fi
+second_code=$(curl -s -o "$dir/project-second.out" -w '%{http_code}' \
+  -H "Authorization: Bearer $stream_key" -H "Content-Type: application/json" \
+  -H "X-Project: acme" --data-binary "@$dir/project-body.json" \
+  "http://127.0.0.1:$stream_port/v1/chat/completions" || true)
+if [ "$second_code" != 402 ]; then
+  echo "$prog: a project over its budget answered $second_code" >&2
+  cat "$dir/project-second.out" >&2
+  exit 1
+fi
+case "$(cat "$dir/project-second.out")" in
+  *acme*) ;;
+  *)
+    echo "$prog: the refusal does not name the project" >&2
+    cat "$dir/project-second.out" >&2
+    exit 1
+    ;;
+esac
+step "the project's second call was refused with 402 before the provider"
+
 kill "$stream_pid" 2>/dev/null || true
 kill "$provider_pid" 2>/dev/null || true
 step "the client saw both streamed events and no provider chunk size"

@@ -62,14 +62,16 @@ one entry, `aerie`, so a client that lists models sees one.
 | `stream: true` | Works. The answer is server-sent events, split into 200-character pieces on character boundaries and ended with `[DONE]`. The reply is complete before it is split, so the pieces are not tokens |
 | `tools` | A request that carries tools answers one `aerie_run` tool call when the planner gate allows it, and one sentence of content when it refuses. **Execution does not happen through the API**: run the proposal with `aerie-hub plan --execute` |
 | `usage` | Present, and it is the provider's own count. A provider that reports no usage gives zeros, which the page states rather than estimating. A streamed reply carries no `usage`, because the hub does not read `stream_options` |
-| `X-Project` | **Not read.** Keys are not bound to a project |
-| `X-Aerie-Machines` | **Not read.** A key reaches every machine that the owner reaches |
+| `X-Project` | Read. It attributes the request, and a project with a daily budget refuses with `402` once that budget is spent — in both API modes. A key bound to a project may not name another. See [projects.md](projects.md) |
+| `X-Aerie-Machines` | Read on the planner path: a key with a machine scope cannot reach another machine. A pass-through request runs nothing on a machine, so there the header has nothing to narrow |
 | Per-key rate limit | 60 requests a minute per key by default, with `aerie-hub api --requests-per-minute N` to change it and `0` to turn it off. A key over the limit gets `429` and does not reach the provider |
 | Request body size | 1 MiB. A larger body gets `413` in the OpenAI error shape |
 | Other methods on a route | `405` |
 
-The two bold rows are the difference between "compatible" and "safe to hand to a
-colleague". Until scoping exists, a key is a key to the whole fleet.
+The rows that matter when a key is handed to a colleague are the two scoping ones. A key
+reaches exactly the models and machines its own scopes allow, and its project's budget applies to
+what it spends; the fleet-wide power a key would have without them is the reason a leaked key is
+a serious event and not an inconvenience.
 
 ## Error shapes
 
