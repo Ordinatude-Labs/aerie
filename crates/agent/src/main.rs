@@ -452,6 +452,22 @@ fn agent_hold(config_path: Option<&std::path::Path>, action: HoldAction) -> Resu
 ///
 /// A check writes one audit row for each change it found and restored, so an
 /// operator can see what was put back and when.
+#[cfg(not(unix))]
+fn agent_persist(config_path: Option<&std::path::Path>, _action: PersistAction) -> Result<()> {
+    let _ = config_path;
+    // The watchdog records file modes and compares them under the agent's own user, which
+    // is a Unix model. The command stays so a script written for Linux says what is
+    // missing instead of failing on an unknown subcommand.
+    Err(AerieError::Config(
+        "the persistence watchdog is not built for this platform".to_owned(),
+    ))
+}
+
+/// Runs the persistence commands.
+///
+/// A check writes one audit row for each change it found and restored, so an
+/// operator can see what was put back and when.
+#[cfg(unix)]
 fn agent_persist(config_path: Option<&std::path::Path>, action: PersistAction) -> Result<()> {
     let config = AgentConfig::load(config_path)?;
     let data_dir = data_dir(&config)?;
@@ -522,6 +538,7 @@ fn agent_persist(config_path: Option<&std::path::Path>, action: PersistAction) -
 }
 
 /// Writes one audit row for each persistence change.
+#[cfg(unix)]
 async fn audit_persist_changes(
     data_dir: &std::path::Path,
     machine_id: &str,
@@ -782,7 +799,12 @@ fn agent_capture(
     let backend: Box<dyn capture::Capture> = match backend_for(target, portal::is_wayland())? {
         Backend::Portal { interactive } => Box::new(portal::PortalCapture { interactive }),
         Backend::X11(capture::Target::Screen) => Box::new(capture::X11Capture::screen()),
+        // On a platform with no X11 the backend is a unit value that refuses, so the
+        // target is dropped rather than carried in a field that does not exist.
+        #[cfg(unix)]
         Backend::X11(target) => Box::new(capture::X11Capture { target }),
+        #[cfg(not(unix))]
+        Backend::X11(_) => Box::new(capture::X11Capture),
     };
     let retention = if sensitive {
         capture::Retention::Quarantine

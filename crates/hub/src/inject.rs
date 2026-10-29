@@ -60,7 +60,19 @@ pub fn run_with_secret(
     }
     // `pipe_with` and no `PipeFlags::CLOEXEC`: the descriptor has to survive the
     // exec, which is the whole mechanism. Both ends are owned descriptors, so they
-    // cannot leak past this function.
+    // cannot leak past this function. A descriptor that survives an exec is a Unix
+    // idea: Windows hands a child a handle through its own mechanism, which this
+    // build does not have, so the call says so rather than passing a number that
+    // means nothing there.
+    #[cfg(not(unix))]
+    {
+        let _ = (program, args, env, cwd);
+        return Err(AerieError::Config(
+            "secret injection needs a Unix descriptor and is not built for this platform"
+                .to_owned(),
+        ));
+    }
+    #[cfg(unix)]
     let (reader, writer) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::empty())
         .map_err(|e| AerieError::Storage(format!("create the secret pipe: {e}")))?;
     // The owned descriptor is turned into a file so the write is a plain one.

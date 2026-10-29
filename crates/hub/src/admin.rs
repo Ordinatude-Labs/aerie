@@ -886,7 +886,6 @@ async fn file_write(
 }
 
 /// Resolves a machine argument, and refuses one that is not enrolled.
-#[cfg(unix)]
 async fn known_machine(context: &Arc<HubContext>, machine: &str) -> Result<MachineId> {
     let machine_id = MachineId::parse(machine)?;
     aerie_store::jobs::machine_status(context.store.pool(), &machine_id.to_string()).await?;

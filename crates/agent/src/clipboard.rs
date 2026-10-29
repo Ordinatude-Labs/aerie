@@ -351,16 +351,16 @@ pub use x11::{read, set};
 
 /// A backend for a platform with no clipboard in this build.
 #[cfg(not(unix))]
-pub fn read() -> Result<Read> {
-    Err(AerieError::Config(
+pub fn read() -> aerie_core::Result<Read> {
+    Err(aerie_core::AerieError::Config(
         "the clipboard is not built for this platform".to_owned(),
     ))
 }
 
 /// A backend for a platform with no clipboard in this build.
 #[cfg(not(unix))]
-pub fn set(_text: &str, _seconds: u64) -> Result<()> {
-    Err(AerieError::Config(
+pub fn set(_text: &str, _seconds: u64) -> aerie_core::Result<()> {
+    Err(aerie_core::AerieError::Config(
         "the clipboard is not built for this platform".to_owned(),
     ))
 }

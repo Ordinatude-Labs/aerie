@@ -164,7 +164,7 @@ fn spend_grant(
     _config: &AgentConfig,
     _machine_id: &str,
     _argv: &[String],
-    _grant: &aerie_protocol::messages::Grant,
+    _grant: &aerie_policy::ApprovalGrant,
 ) -> Result<()> {
     Err(AerieError::PolicyDenied(
         "this platform cannot verify an approval grant".to_owned(),

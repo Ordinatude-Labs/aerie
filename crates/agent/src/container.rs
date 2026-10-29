@@ -209,10 +209,16 @@ pub fn launch(
         // Files the job writes stay owned by the agent's user rather than root.
         ContainerRuntime::Podman => args.push("--userns=keep-id".to_owned()),
         ContainerRuntime::Docker => {
-            let uid = rustix::process::geteuid().as_raw();
-            let gid = rustix::process::getegid().as_raw();
-            args.push("--user".to_owned());
-            args.push(format!("{uid}:{gid}"));
+            // A container that runs as the invoking user leaves the files it writes owned
+            // by that user. On Windows there is no uid to pass and the runtime maps the
+            // owner itself, so the flag is Unix-only rather than a guess.
+            #[cfg(unix)]
+            {
+                let uid = rustix::process::geteuid().as_raw();
+                let gid = rustix::process::getegid().as_raw();
+                args.push("--user".to_owned());
+                args.push(format!("{uid}:{gid}"));
+            }
         }
         ContainerRuntime::Auto => unreachable!("a resolved runtime is never auto"),
     }
