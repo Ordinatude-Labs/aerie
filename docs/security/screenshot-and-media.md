@@ -42,6 +42,7 @@ nothing. See [threat-model.md, Decisions](threat-model.md#decisions).
 | `--window <id>` or `--window active` | Reads one window instead of the screen. `active` asks the window manager, and a display without one refuses with the reason rather than capturing the root and calling it focused |
 | `--sensitive` | Quarantines the frame instead of keeping it: sealed into `<data-dir>/captures/quarantine`, deleted after fifteen minutes, audited as `capture.quarantined` |
 | `capture --purge` | Removes every quarantined frame now and audits `capture.purged` with the count |
+| `aerie-agent audio --seconds N` | Records up to ten minutes from the machine's sound server through `parec` or `pw-record`, wraps the PCM in a 16 kHz mono WAV, and seals it when `--keep` is given, for seven days in `<data-dir>/media`. Off unless `clients.audio` is set. The audit row holds the duration, the size, and the hash. `audio --show <sha256>` opens one and audits `audio.exported` |
 | `aerie-agent clipboard` | Reads the `CLIPBOARD` selection as `UTF8_STRING` with a five-second deadline and a 1 MiB cap, or owns it from standard input for `--seconds`. Off unless `clients.clipboard` is set. The audit row holds the size, the hash, and whether the text looked sensitive — never the text |
 | `aerie-agent input --text\|--key\|--click` | Sends input through XTEST. Off unless `clients.input` is set. One audit row per action with a summary — how many characters, which key name, which position — and never the characters. There is no observation path: this module cannot read the keyboard |
 | Sensitive clipboard text | A text that looks like a private key, a provider token, a long hex value, or a long base64-shaped value is refused unless `--allow-sensitive` is passed, and the refusal is audited. The check is a shape and not a guarantee, which the page says rather than implying a scan |
@@ -71,9 +72,12 @@ brought back.
 
 ## Open items
 
-- Audio. It needs a capture device and a portal or an audio server to read from, and neither can
-  be proved on a build host: a test that records silence would prove the plumbing and not the
-  capability. The plan's `ui.audio_capture` has no code behind it.
+- Audio consent beyond the command. The plan asks for a visible recording indicator and a
+  confirmation about the consent of anyone else recorded. A recording here is one command with a
+  duration, so the act is explicit; the indicator and the confirmation are the interface's, and the
+  interface has no recording surface yet. The recorder is also an external program, which is the
+  one place this agent does not speak a protocol itself: a sound server has no wire format an agent
+  can join, and the alternative is a C binding in a binary whose job is to be small.
 - Video. A playable file needs an encoder in the binary, which is a dependency decision of its own.
   What exists is a frame: `capture --window active` repeated is not a video and this page does not
   call it one.

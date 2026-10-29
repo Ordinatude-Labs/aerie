@@ -309,7 +309,7 @@ pub fn prune(dir: &Path) -> Result<usize> {
     // A quarantined frame has minutes, not a day, so the short life is applied to the
     // subdirectory as well as the day to this one.
     if dir.join(QUARANTINE_DIR).is_dir() {
-        removed += purge_expired(&dir.join(QUARANTINE_DIR), QUARANTINE_FOR_SECS)?;
+        removed += prune_expired(&dir.join(QUARANTINE_DIR), QUARANTINE_FOR_SECS)?;
     }
     for entry in entries {
         let entry = entry.map_err(|e| AerieError::Storage(format!("read a capture: {e}")))?;
@@ -342,7 +342,7 @@ pub fn prune(dir: &Path) -> Result<usize> {
 }
 
 /// Deletes the frames in one directory older than `lifetime` seconds.
-fn purge_expired(dir: &Path, lifetime: i64) -> Result<usize> {
+pub(crate) fn prune_expired(dir: &Path, lifetime: i64) -> Result<usize> {
     let mut removed = 0;
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -375,7 +375,7 @@ fn purge_expired(dir: &Path, lifetime: i64) -> Result<usize> {
     Ok(removed)
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]

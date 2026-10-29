@@ -52,6 +52,9 @@ pub struct ClientsConfig {
     /// Allow input injection, which drives whatever has the focus.
     #[serde(default)]
     pub input: bool,
+    /// Allow a recording from this machine's audio input.
+    #[serde(default)]
+    pub audio: bool,
 }
 
 /// Paths that a hardened agent refuses as a job root, because a root there is

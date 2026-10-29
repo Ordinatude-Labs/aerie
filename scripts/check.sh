@@ -71,6 +71,11 @@ echo "== capture =="
 # the proof happens in a virtual one. The test returns early without a display.
 bash scripts/capture-check.sh
 
+echo "== audio =="
+# The capture is real: it records one second from whatever sound server this machine
+# runs, and skips with a message when there is none.
+bash scripts/audio-check.sh
+
 echo "== portal =="
 # The Wayland backend is a D-Bus call. No compositor runs here, so the gate proves the
 # call, the answer, and the file removal against a fake portal on a private session bus.

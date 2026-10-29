@@ -10,6 +10,7 @@
     allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, missing_docs)
 )]
 
+mod audio;
 mod capture;
 mod clients;
 mod clipboard;
@@ -131,6 +132,25 @@ enum Command {
         #[arg(long, value_name = "SHA256")]
         show: Option<String>,
         /// Write the opened frame here instead of standard output.
+        #[arg(long, value_name = "PATH", requires = "show")]
+        out: Option<std::path::PathBuf>,
+    },
+    /// Record from this machine's audio input.
+    ///
+    /// Off unless `clients.audio` is set. The recording is up to ten minutes, is sealed
+    /// when it is kept, and outlives a kept screenshot: a recording is evidence, and a
+    /// day is short.
+    Audio {
+        /// How many seconds to record.
+        #[arg(long, value_name = "SECONDS", default_value_t = 10)]
+        seconds: u64,
+        /// Seal the recording into the data directory for seven days.
+        #[arg(long)]
+        keep: bool,
+        /// Open one kept recording and write its WAV to standard output.
+        #[arg(long, value_name = "SHA256")]
+        show: Option<String>,
+        /// Write the opened recording here instead of standard output.
         #[arg(long, value_name = "PATH", requires = "show")]
         out: Option<std::path::PathBuf>,
     },
@@ -260,6 +280,15 @@ fn main() -> ExitCode {
             Some(frame) => agent_capture_show(cli.config.as_deref(), &frame, out.as_deref()),
             None if purge => agent_capture_purge(cli.config.as_deref()),
             None => agent_capture(cli.config.as_deref(), keep, window.as_deref(), sensitive),
+        },
+        Command::Audio {
+            seconds,
+            keep,
+            show,
+            out,
+        } => match show {
+            Some(sha) => agent_audio_show(cli.config.as_deref(), &sha, out.as_deref()),
+            None => agent_audio(cli.config.as_deref(), seconds, keep),
         },
         Command::Clipboard {
             set,
@@ -768,6 +797,111 @@ fn agent_capture(
         (Some(path), _) => println!("sealed at {}", path.display()),
         (None, _) => println!("not kept"),
     }
+    Ok(())
+}
+
+/// How long a kept recording lives: the plan's seven days.
+pub const MEDIA_KEEP_FOR_SECS: i64 = 7 * 24 * 60 * 60;
+
+/// The directory a recording is kept in.
+const MEDIA_DIR: &str = "media";
+
+/// Records audio, and seals it when it is kept.
+fn agent_audio(config_path: Option<&std::path::Path>, seconds: u64, keep: bool) -> Result<()> {
+    let config = AgentConfig::load(config_path)?;
+    config.validate()?;
+    if !config.clients.audio {
+        return Err(AerieError::PolicyDenied(
+            "audio capture is off on this machine; set clients.audio in the agent config"
+                .to_owned(),
+        ));
+    }
+    let dir = data_dir(&config)?;
+    let wav = audio::record(seconds)?;
+    let sha256 = aerie_core::hash::sha256_hex(&wav);
+    let mut kept = None;
+    if keep {
+        let key = capture_key(&dir)?.ok_or_else(|| {
+            AerieError::Config(
+                "--keep needs this machine's identity: the recording is sealed with a key \
+                 derived from it"
+                    .to_owned(),
+            )
+        })?;
+        let media = dir.join(MEDIA_DIR);
+        std::fs::create_dir_all(&media)
+            .map_err(|e| AerieError::Storage(format!("create the media directory: {e}")))?;
+        let pruned = capture::prune_expired(&media, MEDIA_KEEP_FOR_SECS).unwrap_or(0);
+        let path = media.join(format!("{sha256}.{}", capture::SEALED_EXTENSION));
+        capture::write_private(&path, &capture::seal(&key, &wav)?)?;
+        tracing::info!(pruned, "old recordings were pruned");
+        kept = Some(path);
+    }
+    audit_clipboard(
+        &dir,
+        if kept.is_some() {
+            "audio.recorded"
+        } else {
+            "audio.discarded"
+        },
+        &serde_json::json!({
+            "seconds": seconds,
+            "bytes": wav.len(),
+            "sha256": sha256,
+            "kept": kept.is_some(),
+        }),
+    );
+    println!("{sha256}");
+    println!("{} bytes", wav.len());
+    match &kept {
+        Some(path) => println!("sealed at {}", path.display()),
+        None => println!("not kept"),
+    }
+    Ok(())
+}
+
+/// Opens one kept recording and writes it out.
+fn agent_audio_show(
+    config_path: Option<&std::path::Path>,
+    sha: &str,
+    out: Option<&std::path::Path>,
+) -> Result<()> {
+    let config = AgentConfig::load(config_path)?;
+    config.validate()?;
+    let dir = data_dir(&config)?;
+    let key = capture_key(&dir)?.ok_or_else(|| {
+        AerieError::Config(
+            "there is no machine identity, so a sealed recording cannot open".to_owned(),
+        )
+    })?;
+    let name = sha.trim();
+    if name.is_empty() || name.contains(['/', '\\']) || name.contains("..") {
+        return Err(AerieError::Invalid(format!(
+            "{name} is not a recording identifier"
+        )));
+    }
+    let path = dir
+        .join(MEDIA_DIR)
+        .join(format!("{name}.{}", capture::SEALED_EXTENSION));
+    let sealed = std::fs::read(&path).map_err(|e| {
+        AerieError::NotFound(format!("recording {name} in {}: {e}", path.display()))
+    })?;
+    let wav = capture::open(&key, &sealed)?;
+    if let Some(out) = out {
+        std::fs::write(out, &wav)
+            .map_err(|e| AerieError::Storage(format!("write {}: {e}", out.display())))?;
+        println!("{}", out.display());
+    } else {
+        use std::io::Write as _;
+        std::io::stdout()
+            .write_all(&wav)
+            .map_err(|e| AerieError::Storage(format!("write the recording: {e}")))?;
+    }
+    audit_clipboard(
+        &dir,
+        "audio.exported",
+        &serde_json::json!({ "sha256": name, "bytes": wav.len() }),
+    );
     Ok(())
 }
 
