@@ -4294,6 +4294,7 @@ notification channel, and where fuzzing runs — are decided in
 | 99 | The approval key in a welcome was all zeros, which is a valid small-order point. | The field carried `"00"` repeated 32 times and the comment said a zero key "fails closed". It does not: `VerifyingKey::from_bytes` accepts it, and the point is small-order, so a build that had trusted the field would have verified a signature anybody could produce. Nothing trusted it — the HMAC path did the work — so this was latent, and 7.49.72 is what would have made it live. The agent now refuses a key that is weak, and the hub sends no key at all rather than a decoy one; a welcome with no key pins nothing and every grant is refused. Found while pinning the real key: the first version of the pin test asserted that `00..00` is refused and failed. | 7.49.72 |
 | 100 | A task that failed printed nothing, because the collected result held standard output only. | Row 88 taught a task result to carry a reason, and a reason exists only for a refusal. A job that *ran* and failed — the shape a missing program or a missing library takes — explained itself on standard error, and `task collect` kept and printed `stdout_tail` alone. The smoke run caught it as a scheduled task that ended `failed` with `exit=127` and no other word: `setpriv` had written `failed to execute ...: No such file or directory`, and nothing carried it. The result now holds `stderr_tail`, the admin answer returns it, `task collect` prints it under a `stderr:` line, and a hub test writes only to standard error and expects the text back. | 7.49.73 |
 | 101 | The hub did not audit the end of a job, so nothing downstream could see one. | The agent writes `job.finished` to its own log and the hub updated the job row and logged a line, and that was all. A rule over audit actions — the thing the notification decision is built on — could therefore never fire on the most useful event there is, and an operator reading the hub's audit trail saw a job queued and started and never ended. The hub appends `job.finished` now with the status, the exit code, and the reason the machine gave, and never the argument vector; a failed append is a loud line and not a broken session. Found by writing the first rule and watching it never fire. | 7.49.74 |
+| 102 | The record that the approval budget counts was written by the caller, not by the store. | `approvals::issue` signed and inserted the row, and `aerie-hub approve` appended `approval.issued` after it. The budget counts those rows, so any other caller — an admin path, the API approval flow the plan still owes, a test fixture — would issue approvals the budget never saw, and the control meant to protect the owner's attention would count one caller and not the system. The row is written inside `issue` now, next to the state it describes, and the command does not duplicate it. Found by counting the rows the budget needs and noticing the count lived one call away from the insert. | 7.49.75 |
 #### 7.49.3 Rules a later phase must not undo
 
 1. A job is an argument vector. A shell string goes to the classifier as a string and is R3 by default.
@@ -8413,3 +8414,28 @@ that never moves back, a stale action is skipped when it starts with `notificati
 cannot feed itself, and the summary is built from the action, the status, and the machine and
 never from the detail. The smoke run proves the whole chain: a rule fires for `ls` on a missing
 path, a disabled rule sends nothing, and the local transport writes its row.
+
+#### 7.49.75 The bookkeeping the caller kept
+
+The budget decision was three sentences: six an hour, a pause after three denials of the
+same action, and a suggestion when the same action is approved twice. The first two need
+history, and the history existed — `approval.issued`, written by `aerie-hub approve` right
+after it called `approvals::issue`.
+
+Writing the counter showed the seam. The row that says an approval happened lived one call
+away from the call that makes one, so a second caller would have issued approvals that no
+budget saw. There is no second caller today; the API approval flow in Phase 5 is one the plan
+already owes, and a control that silently covers one entry point is worse than no control,
+because the owner believes it.
+
+The row is written inside `issue` now: the function that makes the state writes the record of
+it, in one place, and the command stops writing a duplicate. The budget then reads
+`approval.issued` and knows about every approval the store ever made. The sentence to keep is
+the one rows 88, 100, 101, and 102 all teach: the record belongs beside the state, because a
+record that a caller keeps is a record that the next caller forgets.
+
+Two smaller decisions came with it. A denial is an audit row and not a table: there is no
+grant to spend, and `approval.denied` in the chain is what the denial rule reads. And the
+suggestion after a repeated approval prints a line and writes nothing — a narrow standing
+grant is a policy rule an owner writes, and a tool that writes its own exceptions is the
+thing the approval flow exists to stop.

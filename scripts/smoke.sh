@@ -332,6 +332,50 @@ if [ ! -e "$probe" ]; then
 fi
 
 step "the same approval cannot be used again"
+# The approval budget is a control on the owner's attention. It counts the
+# approvals this hub has issued in the last hour, so `--budget 1` here is over the
+# budget as soon as the run above issued one.
+step "an approval above the budget is refused"
+if "$hub" --data-dir "$dir" approve --machine "$machine" --budget 1 -- touch "$dir/over.txt" \
+  >"$dir/budget.out" 2>"$dir/budget.err"; then
+  echo "$prog: the budget did not stop an approval" >&2
+  exit 1
+fi
+if ! grep -q "budget is 1" "$dir/budget.err"; then
+  echo "$prog: the refusal did not name the budget" >&2
+  sed -n '1,10p' "$dir/budget.err" >&2
+  exit 1
+fi
+
+step "the override issues the approval and records the decision"
+if ! "$hub" --data-dir "$dir" approve --machine "$machine" --budget 1 --over-budget \
+  -- touch "$dir/over.txt" >"$dir/over.out" 2>"$dir/over.err"; then
+  echo "$prog: the override was refused" >&2
+  sed -n '1,10p' "$dir/over.err" >&2
+  exit 1
+fi
+
+step "three denials of one command stop the hub asking"
+for _ in 1 2 3; do
+  "$hub" --data-dir "$dir" deny --machine "$machine" --reason "not this one" \
+    -- sh -c "rm -rf $dir/never" >"$dir/deny.out" 2>"$dir/deny.err" || {
+      echo "$prog: recording a denial failed" >&2
+      sed -n '1,10p' "$dir/deny.err" >&2
+      exit 1
+    }
+done
+if "$hub" --data-dir "$dir" approve --machine "$machine" -- \
+  sh -c "rm -rf $dir/never" >"$dir/denied-approve.out" 2>"$dir/denied-approve.err"; then
+  echo "$prog: an approval was issued after three denials" >&2
+  exit 1
+fi
+if ! grep -q "denied 3 times" "$dir/denied-approve.err"; then
+  echo "$prog: the refusal did not name the denials" >&2
+  sed -n '1,10p' "$dir/denied-approve.err" >&2
+  exit 1
+fi
+
+
 if "$hub" --data-dir "$dir" run --timeout 30 --machine "$machine" --cwd "$dir" \
   --approval "$approval" -- touch "$probe" >"$dir/reused.out" 2>"$dir/reused.err"; then
   echo "$prog: one approval ran two jobs" >&2
@@ -790,7 +834,7 @@ wait "$agent_pid" 2>/dev/null || true
 marker="$dir/never-ran.marker"
 rm -f "$marker"
 touch_bin=$(command -v touch)
-"$hub" --data-dir "$dir" approve --machine "$machine" -- "$touch_bin" "$marker" \
+"$hub" --data-dir "$dir" approve --machine "$machine" --budget 0 -- "$touch_bin" "$marker" \
   >"$dir/queued-approval.out" 2>"$dir/queued-approval.err" || {
     echo "$prog: the approval for the queued job was not issued" >&2
     sed -n '1,20p' "$dir/queued-approval.err" >&2
@@ -894,7 +938,7 @@ if ! grep -q "on hold" "$dir/h.err"; then
   sed -n '1,20p' "$dir/h.err" >&2
   exit 1
 fi
-release_approval=$("$hub" --data-dir "$dir" approve --machine "$machine" -- \
+release_approval=$("$hub" --data-dir "$dir" approve --machine "$machine" --budget 0 -- \
   fleet release "$machine" 2>"$dir/approve-release.log" | tr -d '\r')
 if [ -z "$release_approval" ]; then
   echo "$prog: the release approval was not issued" >&2
@@ -917,6 +961,9 @@ fi
 # The terminal is a different path to the same machine: it carries a grant, opens
 # a pseudo-terminal, and streams bytes back. Its gate is stricter than a job's, so
 # it gets its own capability and its own approved command.
+# This run issues more approvals in a minute than the default budget of six an
+# hour allows, so the approvals it needs for other steps say `--budget 0`. The
+# budget itself is proved by its own steps above.
 step "grant proc.pty and open a terminal on $machine"
 "$hub" --data-dir "$dir" machine capability grant "$machine" proc.pty \
   >>"$dir/hub.log" 2>&1
@@ -997,7 +1044,7 @@ if ! grep -q "approv" "$dir/pty-r2.err"; then
 fi
 
 step "an R2 terminal with an approval opens"
-r2_approval=$("$hub" --data-dir "$dir" approve --machine "$machine" -- \
+r2_approval=$("$hub" --data-dir "$dir" approve --machine "$machine" --budget 0 -- \
   "$touch_bin" "$dir/pty-probe.txt" 2>"$dir/approve-r2pty.log" | tr -d '\r')
 if [ -z "$r2_approval" ]; then
   echo "$prog: the R2 terminal approval was not issued" >&2
@@ -1017,7 +1064,7 @@ fi
 # an R2 `sleep`, so it needs its own approval; the cancel then has to win.
 step "cancel a running job and see it end cancelled"
 sleep_bin=$(command -v sleep)
-cancel_approval=$("$hub" --data-dir "$dir" approve --machine "$machine" -- \
+cancel_approval=$("$hub" --data-dir "$dir" approve --machine "$machine" --budget 0 -- \
   "$sleep_bin" 30 2>"$dir/approve-cancel.log" | tr -d '\r')
 if [ -z "$cancel_approval" ]; then
   echo "$prog: the cancel approval was not issued" >&2
@@ -1103,7 +1150,7 @@ fi
 # that are running, and it needs no hub and no session to work. A stop with no way
 # back is worse than no stop, so the resume is driven too.
 step "engage the agent kill switch while a job runs"
-switch_approval=$("$hub" --data-dir "$dir" approve --machine "$machine" -- \
+switch_approval=$("$hub" --data-dir "$dir" approve --machine "$machine" --budget 0 -- \
   "$sleep_bin" 60 2>"$dir/approve-switch.log" | tr -d '\r')
 if [ -z "$switch_approval" ]; then
   echo "$prog: the switch approval was not issued" >&2
@@ -1466,7 +1513,7 @@ fi
 step "revoke the machine and prove it takes no work and cannot come back"
 # A job is running when the revocation lands. Revoking a machine stops it: a
 # machine that is no longer trusted does not finish the work it started.
-revoke_approval=$("$hub" --data-dir "$dir" approve --machine "$machine" -- \
+revoke_approval=$("$hub" --data-dir "$dir" approve --machine "$machine" --budget 0 -- \
   "$sleep_bin" 90 2>"$dir/approve-revoke.log" | tr -d '\r')
 if [ -z "$revoke_approval" ]; then
   echo "$prog: the revoke approval was not issued" >&2

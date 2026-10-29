@@ -238,6 +238,24 @@ pub enum Command {
         /// How long the approval stays valid, in seconds.
         #[arg(long, default_value_t = 300)]
         ttl: u64,
+        /// How many approvals an hour this hub will ask for. Default 6.
+        #[arg(long, default_value_t = aerie_store::approvals::BUDGET_PER_HOUR)]
+        budget: i64,
+        /// Ask for an approval above the budget anyway. The decision is recorded.
+        #[arg(long)]
+        over_budget: bool,
+        /// The command and its arguments. No shell is involved.
+        #[arg(required = true, trailing_var_arg = true)]
+        argv: Vec<String>,
+    },
+    /// Refuse one exact command on one machine, and record the refusal.
+    Deny {
+        /// The machine identifier.
+        #[arg(long)]
+        machine: String,
+        /// Why it is refused. One line.
+        #[arg(long, default_value = "refused by the owner")]
+        reason: String,
         /// The command and its arguments. No shell is involved.
         #[arg(required = true, trailing_var_arg = true)]
         argv: Vec<String>,
@@ -2068,9 +2086,29 @@ impl Cli {
                 )
                 .await
             }
-            Command::Approve { machine, ttl, argv } => {
-                approve(&data_dir, store.pool(), &machine, ttl, &argv).await
+            Command::Approve {
+                machine,
+                ttl,
+                budget,
+                over_budget,
+                argv,
+            } => {
+                approve(
+                    &data_dir,
+                    store.pool(),
+                    &machine,
+                    ttl,
+                    budget,
+                    over_budget,
+                    &argv,
+                )
+                .await
             }
+            Command::Deny {
+                machine,
+                reason,
+                argv,
+            } => deny(store.pool(), &machine, &reason, &argv).await,
             Command::Approvals { machine } => list_approvals(store.pool(), machine).await,
             Command::Notify { action } => run_notify(&data_dir, store.pool(), action).await,
             Command::ApprovalKey { action } => {
@@ -2852,6 +2890,8 @@ async fn approve(
     pool: &sqlx::SqlitePool,
     machine: &str,
     ttl: u64,
+    budget: i64,
+    over_budget: bool,
     argv: &[String],
 ) -> Result<()> {
     if argv.is_empty() {
@@ -2863,7 +2903,46 @@ async fn approve(
     aerie_store::jobs::machine_status(pool, &machine_id).await?;
     let owner = current_owner(pool).await?;
     let action_hash = aerie_policy::grant::action_hash(argv);
+    let now = aerie_core::now_unix();
+    let window = now - 3600;
+    // The budget is a control on the owner's attention, not on the action. A
+    // flow that asks ten times an hour has taught the owner to click, and the
+    // tenth answer says nothing about the tenth action.
+    let denied = aerie_store::approvals::denied_since(pool, &action_hash, window).await?;
+    let issued = aerie_store::approvals::issued_since(pool, window).await?;
+    budget_verdict(issued, denied, budget, over_budget)?;
+    if over_budget && (issued >= budget || denied >= 3) {
+        append_audit(
+            pool,
+            Some(&owner.user_id.to_string()),
+            Some(&machine_id),
+            "approval.over_budget",
+            &json!({
+                "action_hash": action_hash,
+                "issued": issued,
+                "denied": denied,
+                "budget": budget,
+            }),
+        )
+        .await?;
+        tracing::warn!(
+            issued,
+            denied,
+            budget,
+            "this approval is over the budget or after repeated denials"
+        );
+    }
+    let prior = aerie_store::approvals::approved_since(pool, &action_hash, window).await?;
+    if prior >= 2 {
+        eprintln!(
+            "this exact action has now been approved {} times in an hour; a policy rule for it \
+             removes the prompt",
+            prior + 1
+        );
+    }
     let master = open_master_key(data_dir)?;
+    // The store writes the `approval.issued` row, so the budget counts every
+    // approval however it was asked for.
     let id = aerie_store::approvals::issue(
         pool,
         &master,
@@ -2873,19 +2952,6 @@ async fn approve(
         ttl,
     )
     .await?;
-    append_audit(
-        pool,
-        Some(&owner.user_id.to_string()),
-        Some(&machine_id),
-        "approval.issued",
-        &json!({
-            "approval_id": id,
-            "action_hash": action_hash,
-            "ttl_secs": ttl,
-            "signed": true,
-        }),
-    )
-    .await?;
     tracing::info!(
         approval_id = %id,
         machine_id = %machine_id,
@@ -2893,6 +2959,79 @@ async fn approve(
         "approval issued and signed"
     );
     println!("{id}");
+    Ok(())
+}
+
+/// Decides whether the budget allows one more approval.
+///
+/// Two conditions stop the question being asked. A denial repeated for the same
+/// action is the owner having answered already, and an hour that has spent the
+/// budget is a flow that has taught the owner to click. Both are overridable,
+/// because the override is a decision that gets a name in the audit log.
+///
+/// # Errors
+///
+/// Returns [`AerieError::PolicyDenied`] naming the count and the way past it.
+fn budget_verdict(issued: i64, denied: i64, budget: i64, over_budget: bool) -> Result<()> {
+    if over_budget {
+        return Ok(());
+    }
+    if denied >= 3 {
+        return Err(AerieError::PolicyDenied(format!(
+            "this exact action was denied {denied} times in the last hour. Asking again trains a \
+             click: change the policy for that command instead, or pass --over-budget to ask \
+             anyway"
+        )));
+    }
+    if budget > 0 && issued >= budget {
+        return Err(AerieError::PolicyDenied(format!(
+            "this hub has issued {issued} approvals in the last hour and the budget is {budget}. \
+             Narrow the policy for this command, or pass --over-budget to ask anyway"
+        )));
+    }
+    Ok(())
+}
+
+/// Records that the owner refused one exact command on one machine.
+///
+/// A denial issues nothing: it is a record that the question was asked and the
+/// answer was no. Three of them for one action hash in an hour stop the hub
+/// asking again, which is the point.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the command is empty, and
+/// [`AerieError::Storage`] when the record cannot be written.
+async fn deny(pool: &sqlx::SqlitePool, machine: &str, reason: &str, argv: &[String]) -> Result<()> {
+    if argv.is_empty() {
+        return Err(AerieError::Invalid("the command is empty".to_owned()));
+    }
+    if reason.trim().is_empty() || reason.chars().any(char::is_control) {
+        return Err(AerieError::Invalid(
+            "a denial reason is one line of text".to_owned(),
+        ));
+    }
+    let machine_id = aerie_core::MachineId::parse(machine)?.to_string();
+    aerie_store::jobs::machine_status(pool, &machine_id).await?;
+    let owner = current_owner(pool).await?;
+    let action_hash = aerie_policy::grant::action_hash(argv);
+    let bundle = aerie_policy::PolicyBundle::from_json(DEFAULT_POLICY_BUNDLE)?;
+    let capabilities = aerie_policy::CapabilitySet::baseline();
+    let engine = aerie_policy::PolicyEngine::new(&bundle, &capabilities);
+    let risk = engine
+        .classify(argv)
+        .map(|classified| classified.risk().label().to_owned())
+        .unwrap_or_else(|_| "unknown".to_owned());
+    aerie_store::approvals::record_denial(
+        pool,
+        Some(&owner.user_id.to_string()),
+        &machine_id,
+        &action_hash,
+        &risk,
+        reason.trim(),
+    )
+    .await?;
+    println!("{action_hash}");
     Ok(())
 }
 
@@ -8822,5 +8961,53 @@ mod tests {
         .await
         .unwrap();
         store.close().await;
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[test]
+    fn a_budget_allows_what_is_under_it() {
+        assert!(budget_verdict(0, 0, 6, false).is_ok());
+        assert!(budget_verdict(5, 0, 6, false).is_ok());
+    }
+
+    #[test]
+    fn a_spent_budget_names_the_number_and_the_way_past_it() {
+        let error = budget_verdict(6, 0, 6, false).unwrap_err();
+        assert!(
+            error.message().contains("6 approvals"),
+            "{}",
+            error.message()
+        );
+        assert!(
+            error.message().contains("--over-budget"),
+            "{}",
+            error.message()
+        );
+    }
+
+    #[test]
+    fn three_denials_stop_the_question() {
+        let error = budget_verdict(0, 3, 6, false).unwrap_err();
+        assert!(
+            error.message().contains("denied 3 times"),
+            "{}",
+            error.message()
+        );
+        // Twice is not three.
+        assert!(budget_verdict(0, 2, 6, false).is_ok());
+    }
+
+    #[test]
+    fn the_override_decides() {
+        assert!(budget_verdict(60, 9, 6, true).is_ok());
+    }
+
+    #[test]
+    fn a_budget_of_zero_is_no_budget() {
+        assert!(budget_verdict(1000, 0, 0, false).is_ok());
     }
 }

@@ -27,6 +27,7 @@ The data directory defaults to `./data` and can be set with `--data-dir` or
 | `key recover --replace` | Restores the master key from the recovery key, read from standard input. |
 | `notify send <event> --severity <s> --summary <text> [--link URL] [--url URL --secret-stdin]` | Sends one notification: a signed webhook when a URL is given, otherwise one line and one audit row. |
 | `notify rule add\|list\|enable\|disable\|remove\|flush` | Manages the rules that turn an audit action into a notification, and sends what a quiet-hours window is holding. See [notifications.md](../operations/notifications.md). |
+| `deny --machine <id> [--reason <text>] -- <argv>` | Records a refusal. Three of them for one command in an hour stop the hub asking about it. |
 | `approval-key list` | Lists the approval signing keys with their state and public half. |
 | `approval-key retire <id>` | Stops a key from signing a new grant and prints the identifier of its replacement. Agents pin the new key on their next welcome. |
 | `machine token --lifetime <secs>` | Issues a one-time enrolment token. |

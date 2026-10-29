@@ -116,6 +116,30 @@ in-memory set for the Ed25519 type and is not on the live path.
 
 Tests: `grant::tests::valid_grant_verifies`, `grant::tests::tampered_body_is_refused`, `grant::tests::bad_signature_is_refused`, `grant::tests::malformed_signature_hex_is_refused`, and the `record_grant` tests in `crates/agent/src/pty.rs`.
 
+## The budget
+
+An approval flow has one failure mode that no signature fixes: an owner who has learned to
+click. The budget is the control for it.
+
+| Rule | Default | Effect |
+|---|---|---|
+| Approvals per hour | 6 | The seventh is refused with the count and the way past it |
+| Denials of one action | 3 | The hub stops asking about that exact command for an hour |
+| Same action approved twice | — | The next approval prints a line suggesting a policy rule instead |
+
+`aerie-hub approve --budget <n>` changes the count for one call, and `--budget 0` means no
+budget. `--over-budget` proceeds anyway and writes `approval.over_budget` with the counts, so
+the exception has a name in the chain. `aerie-hub deny --machine <m> -- <argv>` records the
+refusal as `approval.denied`, which is what the denial rule counts.
+
+The budget counts `approval.issued` rows in the audit chain, and `approvals::issue` writes
+that row itself. A caller that issued an approval without the record would make the budget
+wrong, which is why the row is not the caller's job.
+
+The suggestion is a suggestion and not a mechanism: a narrow standing grant is a policy rule
+in the bundle, and this build prints the line without writing the rule. A grant that a tool
+creates for itself is the thing this page exists to prevent.
+
 ## What cannot approve
 
 - The model.

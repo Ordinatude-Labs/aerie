@@ -127,7 +127,109 @@ pub async fn issue(
     .bind(&grant.key_id)
     .execute(pool)
     .await?;
+    // The record belongs with the row: the budget reader counts these, and a
+    // caller that forgot to write one would make the budget wrong. It names the
+    // hash and never the argument vector.
+    crate::append_audit(
+        pool,
+        Some(approver),
+        Some(machine_id),
+        "approval.issued",
+        &serde_json::json!({
+            "approval_id": id,
+            "action_hash": action_hash,
+            "ttl_secs": ttl_secs,
+            "key_id": grant.key_id,
+        }),
+    )
+    .await?;
     Ok(id)
+}
+
+/// The default number of approvals that an owner is asked for in one hour.
+///
+/// The number is a budget and not a limit on the actions themselves: a hub that
+/// has spent it stops asking and says why, because the failure mode of an approval
+/// flow is an owner who has learned to click.
+pub const BUDGET_PER_HOUR: i64 = 6;
+
+/// Returns how many approvals were issued at or after `since`.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn issued_since(pool: &SqlitePool, since: i64) -> Result<i64> {
+    let row: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_events WHERE action = 'approval.issued' AND ts >= ?",
+    )
+    .bind(since)
+    .fetch_one(pool)
+    .await?;
+    Ok(row)
+}
+
+/// Returns how many times one action hash was approved at or after `since`.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn approved_since(pool: &SqlitePool, action_hash: &str, since: i64) -> Result<i64> {
+    count_for(pool, "approval.issued", action_hash, since).await
+}
+
+/// Returns how many times one action hash was denied at or after `since`.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn denied_since(pool: &SqlitePool, action_hash: &str, since: i64) -> Result<i64> {
+    count_for(pool, "approval.denied", action_hash, since).await
+}
+
+async fn count_for(pool: &SqlitePool, action: &str, action_hash: &str, since: i64) -> Result<i64> {
+    // The hash is lower-case hex, so a LIKE pattern cannot be steered by it.
+    let pattern = format!("%\"action_hash\":\"{action_hash}\"%");
+    let row: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_events WHERE action = ? AND ts >= ? AND detail_json LIKE ?",
+    )
+    .bind(action)
+    .bind(since)
+    .bind(pattern)
+    .fetch_one(pool)
+    .await?;
+    Ok(row)
+}
+
+/// Records that the owner refused one action.
+///
+/// A denial is not a row in `approvals`: there is no grant to spend, and an empty
+/// grant table is a simpler invariant. The record lives in the audit chain, which
+/// is where the budget reader looks for it.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the append fails.
+pub async fn record_denial(
+    pool: &SqlitePool,
+    actor: Option<&str>,
+    machine_id: &str,
+    action_hash: &str,
+    risk_class: &str,
+    reason: &str,
+) -> Result<()> {
+    crate::append_audit(
+        pool,
+        actor,
+        Some(machine_id),
+        "approval.denied",
+        &serde_json::json!({
+            "action_hash": action_hash,
+            "risk_class": risk_class,
+            "reason": reason,
+        }),
+    )
+    .await?;
+    Ok(())
 }
 
 /// Consumes one approval.
@@ -441,6 +543,30 @@ mod tests {
             requested_by: None,
             container: None,
         }
+    }
+
+    #[tokio::test]
+    async fn the_budget_counts_what_was_issued_and_denied() {
+        let pool = pool().await;
+        let owner = crate::current_owner(&pool).await.unwrap();
+        let owner_id = owner.user_id.to_string();
+        let now = aerie_core::now_unix();
+        issue(&pool, &master(), "m-1", "abc", &owner_id, 300)
+            .await
+            .unwrap();
+        issue(&pool, &master(), "m-1", "def", &owner_id, 300)
+            .await
+            .unwrap();
+        assert_eq!(issued_since(&pool, now - 60).await.unwrap(), 2);
+        assert_eq!(approved_since(&pool, "abc", now - 60).await.unwrap(), 1);
+        assert_eq!(approved_since(&pool, "zzz", now - 60).await.unwrap(), 0);
+        record_denial(&pool, Some(&owner_id), "m-1", "abc", "R2", "not this")
+            .await
+            .unwrap();
+        assert_eq!(denied_since(&pool, "abc", now - 60).await.unwrap(), 1);
+        assert_eq!(denied_since(&pool, "def", now - 60).await.unwrap(), 0);
+        // A window that has passed holds nothing.
+        assert_eq!(issued_since(&pool, now + 60).await.unwrap(), 0);
     }
 
     #[tokio::test]
