@@ -285,6 +285,20 @@ pub async fn remove(binary: &str, cidfile: &Path) {
 mod tests {
     use super::*;
 
+    /// Skips a test when this machine has no podman or docker: the launch is what the
+    /// test checks and a machine without a runtime cannot produce one.
+    fn has_runtime() -> bool {
+        ["podman", "docker"].into_iter().any(|name| {
+            std::process::Command::new(name)
+                .arg("--version")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        })
+    }
+
     fn config() -> AgentConfig {
         AgentConfig {
             data_dir: Some(std::env::temp_dir().join("aerie-container-test")),
@@ -356,6 +370,10 @@ mod tests {
 
     #[test]
     fn the_launch_has_no_network_caps_or_host_paths_beyond_the_workdir() {
+        if !has_runtime() {
+            eprintln!("skipped: no container runtime on this machine");
+            return;
+        }
         // A path that exists, so the runtime check is the only thing that runs.
         let config = config();
         let argv = argv();
@@ -380,6 +398,10 @@ mod tests {
 
     #[test]
     fn a_requested_image_reaches_the_command_line() {
+        if !has_runtime() {
+            eprintln!("skipped: no container runtime on this machine");
+            return;
+        }
         let config = config();
         let launch = launch(&config, Some("debian:12"), "/etc", &argv(), "job-1").unwrap();
         assert!(launch.iter().any(|part| part == "debian:12"), "{launch:?}");
@@ -393,6 +415,10 @@ mod tests {
 
     #[test]
     fn a_workdir_that_holds_the_agent_data_dir_is_refused() {
+        if !has_runtime() {
+            eprintln!("skipped: no container runtime on this machine");
+            return;
+        }
         let root = tempfile::tempdir().unwrap();
         let data = root.path().join("agent");
         std::fs::create_dir_all(&data).unwrap();

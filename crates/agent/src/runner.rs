@@ -1227,6 +1227,9 @@ mod tests {
         assert!(!decision.is_allowed());
     }
 
+    // Verifying a grant is Unix-only in this build, so a grant that must
+    // be accepted cannot be produced here.
+    #[cfg(unix)]
     #[test]
     fn a_destructive_action_with_a_valid_grant_is_allowed() {
         let dir = tempfile::tempdir().unwrap();
@@ -1276,6 +1279,9 @@ mod tests {
         );
     }
 
+    // Verifying a grant is Unix-only in this build, so a grant that must
+    // be accepted cannot be produced here.
+    #[cfg(unix)]
     #[test]
     fn a_grant_and_the_capability_together_allow_a_credential_read() {
         let command = argv(&["cat", "/etc/shadow"]);
@@ -1308,6 +1314,9 @@ mod tests {
         assert!(decision.reason().contains("aerie-hub approve"));
     }
 
+    // Verifying a grant is Unix-only in this build, so a grant that must
+    // be accepted cannot be produced here.
+    #[cfg(unix)]
     #[test]
     fn a_grant_for_another_machine_is_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -1336,6 +1345,9 @@ mod tests {
         );
     }
 
+    // Verifying a grant is Unix-only in this build, so a grant that must
+    // be accepted cannot be produced here.
+    #[cfg(unix)]
     #[test]
     fn a_grant_for_another_command_is_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -1360,6 +1372,9 @@ mod tests {
         );
     }
 
+    // Verifying a grant is Unix-only in this build, so a grant that must
+    // be accepted cannot be produced here.
+    #[cfg(unix)]
     #[test]
     fn an_expired_grant_is_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -1383,6 +1398,9 @@ mod tests {
         );
     }
 
+    // Verifying a grant is Unix-only in this build, so a grant that must
+    // be accepted cannot be produced here.
+    #[cfg(unix)]
     #[test]
     fn a_replayed_grant_is_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -1555,6 +1573,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_read_only_job_runs_and_records_output() {
+        if !crate::sandbox::setpriv_available() {
+            eprintln!("skipped: setpriv is not installed, so no job runs here");
+            return;
+        }
         let (store, dir, machine) = fixture().await;
         let config = AgentConfig {
             allowed_roots: vec![dir.path().to_string_lossy().into_owned()],
@@ -1658,6 +1680,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_timeout_kills_the_process() {
+        if !crate::sandbox::setpriv_available() {
+            eprintln!("skipped: setpriv is not installed, so no job runs here");
+            return;
+        }
         let (store, dir, machine) = fixture().await;
         let config = AgentConfig {
             allowed_roots: vec![dir.path().to_string_lossy().into_owned()],
@@ -1698,6 +1724,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_cancel_kills_the_process() {
+        if !crate::sandbox::setpriv_available() {
+            eprintln!("skipped: setpriv is not installed, so no job runs here");
+            return;
+        }
         let (store, dir, machine) = fixture().await;
         let config = AgentConfig {
             allowed_roots: vec![dir.path().to_string_lossy().into_owned()],
@@ -1932,6 +1962,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_successful_job_writes_started_and_finished_audit_rows() {
+        if !crate::sandbox::setpriv_available() {
+            eprintln!("skipped: setpriv is not installed, so no job runs here");
+            return;
+        }
         let (store, dir, machine) = fixture().await;
         let config = AgentConfig {
             allowed_roots: vec![dir.path().to_string_lossy().into_owned()],
@@ -2053,6 +2087,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_job_with_no_baseline_leaves_the_files_alone() {
+        if !crate::sandbox::setpriv_available() {
+            eprintln!("skipped: setpriv is not installed, so no job runs here");
+            return;
+        }
         let (store, dir, machine) = fixture().await;
         let file = dir.path().join("note.txt");
         std::fs::write(&file, "hello\n").unwrap();
@@ -2284,6 +2322,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_job_under_the_limit_script_runs_and_exits_zero() {
+        if !crate::sandbox::setpriv_available() {
+            eprintln!("skipped: setpriv is not installed, so no job runs here");
+            return;
+        }
         let (store, dir, machine) = fixture().await;
         let config = AgentConfig {
             allowed_roots: vec![dir.path().to_string_lossy().into_owned()],

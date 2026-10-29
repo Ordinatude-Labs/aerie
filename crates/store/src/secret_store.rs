@@ -300,7 +300,7 @@ mod tests {
         assert_eq!(created.expose(), loaded.expose());
     }
 
-        #[cfg(unix)]
+    #[cfg(unix)]
     #[test]
     fn a_group_readable_key_file_is_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -310,7 +310,7 @@ mod tests {
         assert!(MasterKey::load_or_create(&path).is_err());
     }
 
-        // Writing a short file with an explicit mode is Unix; the length check itself is
+    // Writing a short file with an explicit mode is Unix; the length check itself is
     // covered by the test above on every platform.
     #[cfg(unix)]
     #[test]

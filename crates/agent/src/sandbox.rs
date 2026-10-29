@@ -348,6 +348,7 @@ mod tests {
         assert_eq!(write, read);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn enforcement_names_landlock_when_it_is_missing() {
         match (available(), setpriv_available(), enforcement()) {

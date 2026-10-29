@@ -59,8 +59,7 @@ pub fn run_with_secret(
 ) -> Result<Injected> {
     let _ = (program, args, env, secret, cwd);
     Err(AerieError::Config(
-        "secret injection needs a Unix descriptor and is not built for this platform"
-            .to_owned(),
+        "secret injection needs a Unix descriptor and is not built for this platform".to_owned(),
     ))
 }
 
