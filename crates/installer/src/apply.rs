@@ -385,6 +385,9 @@ mod tests {
         }
     }
 
+    // The fixture runs `/bin/sh` with a shell one-liner, which is a Unix path in a
+    // test about standard input; the answer itself is platform-neutral.
+    #[cfg(unix)]
     #[test]
     fn a_token_reaches_the_child_on_standard_input() {
         let plan = plan_with(vec![Action::Run {
@@ -446,6 +449,9 @@ mod tests {
         assert!(run(&plan, &input(), &mut out).is_err());
     }
 
+    // The fixture runs `/bin/sh` with a shell one-liner, which is a Unix path in a
+    // test about standard input; the answer itself is platform-neutral.
+    #[cfg(unix)]
     #[test]
     fn a_password_reaches_the_child_on_standard_input() {
         let plan = plan_with(vec![Action::Run {
