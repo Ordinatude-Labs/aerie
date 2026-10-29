@@ -166,21 +166,29 @@ pub fn doctor(config_path: Option<&Path>) -> Result<Report> {
         )),
     }
 
-    if config.clients.pty || config.clients.files {
-        let mut enabled = Vec::new();
-        if config.clients.pty {
-            enabled.push("terminals");
+    // Every client surface is a way into the machine, so each one that is on is named:
+    // a report that says "clients are on" hides which door was opened.
+    let mut enabled = Vec::new();
+    for (flag, name) in [
+        (config.clients.pty, "terminals"),
+        (config.clients.files, "files"),
+        (config.clients.clipboard, "the clipboard"),
+        (config.clients.input, "input injection"),
+        (config.clients.audio, "audio recording"),
+        (config.clients.video, "screen recording"),
+    ] {
+        if flag {
+            enabled.push(name);
         }
-        if config.clients.files {
-            enabled.push("files");
-        }
+    }
+    if enabled.is_empty() {
+        report.push(Finding::pass("clients", "every client surface is off"));
+    } else {
         report.push(Finding::warn(
             "clients",
-            &format!("{} are on", enabled.join(" and ")),
+            &format!("{} are on", enabled.join(", ")),
             "turn it off unless the machine is dedicated",
         ));
-    } else {
-        report.push(Finding::pass("clients", "terminals and files are off"));
     }
 
     match config.data_dir.as_deref() {
@@ -513,6 +521,44 @@ mod tests {
         assert_eq!(bundle.bundle, "default");
         assert!(!bundle.version.is_empty());
         assert_eq!(bundle.sha256_hex().unwrap().len(), 64);
+    }
+
+    #[test]
+    fn every_client_surface_that_is_on_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("agent.json");
+        std::fs::write(&config, r#"{"data_dir":"/tmp"}"#).unwrap();
+        let report = doctor(Some(&config)).unwrap();
+        let finding = report
+            .findings
+            .iter()
+            .find(|finding| finding.check.name == "clients")
+            .expect("a clients finding");
+        assert!(
+            finding.check.detail.contains("every client surface is off"),
+            "{}",
+            finding.check.detail
+        );
+
+        std::fs::write(
+            &config,
+            r#"{"data_dir":"/tmp","clients":{"pty":true,"clipboard":true,"audio":true}}"#,
+        )
+        .unwrap();
+        let report = doctor(Some(&config)).unwrap();
+        let finding = report
+            .findings
+            .iter()
+            .find(|finding| finding.check.name == "clients")
+            .expect("a clients finding");
+        let detail = &finding.check.detail;
+        assert!(detail.contains("terminals"), "{detail}");
+        assert!(detail.contains("the clipboard"), "{detail}");
+        assert!(detail.contains("audio recording"), "{detail}");
+        assert!(
+            !detail.contains("screen recording"),
+            "a flag that is off is not named: {detail}"
+        );
     }
 
     #[test]

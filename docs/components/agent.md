@@ -61,11 +61,20 @@ drop-by-default ruleset inside the job namespace before the process starts: no
 rules, or a half list with addresses but no ports, refuses the job instead of
 running it.
 
-## Terminals and file browsers
+## Terminals, file browsers, and the desktop surfaces
 
-Both are off by default. A terminal can run commands and a file browser can read
-the host, so an operator turns them on per machine with `clients.pty` or
-`clients.files`. The doctor reports the choice and warns when either is on.
+All of them are off by default. A terminal can run commands, a file browser can
+read the host, the clipboard holds what the person last copied, input injection
+drives whatever has the focus, and a recorder captures the screen or the room. So
+an operator turns each one on per machine: `clients.pty`, `clients.files`,
+`clients.clipboard`, `clients.input`, `clients.audio`, `clients.video`. The doctor
+reports the choice and warns when any is on.
+
+Each surface is one command with one audit row that never holds the content:
+`capture` names the frame, `clipboard` names the size and the hash, `input` names
+a summary of the action, and `audio` and `video` name the duration, the size, and
+the hash. The [screenshot and media page](../security/screenshot-and-media.md)
+says what each one is proved against.
 
 ## Limits
 
