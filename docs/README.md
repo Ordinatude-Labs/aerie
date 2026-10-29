@@ -97,7 +97,7 @@ This folder is the design source of record. A code change that alters behaviour 
 
 | Document | Purpose |
 |---|---|
-| [install.md](operations/install.md) | Guided hub and agent setup. |
+| [install.md](operations/install.md) | Guided hub and agent setup, and the acceptance check for a second machine. |
 | [tailscale.md](operations/tailscale.md) | Tailscale setup and verification. |
 | [direct-lan.md](operations/direct-lan.md) | Direct LAN mode with mutual TLS: the listener, the private CA, issuance, renewal, and the subnet allowlist. |
 | [doctor.md](operations/doctor.md) | Pre-flight and post-change checks. |

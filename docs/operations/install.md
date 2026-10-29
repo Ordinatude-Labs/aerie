@@ -234,3 +234,23 @@ latency it does not hide.
 - The agent. `aerie-install` installs a hub; the agent enrols with
   `aerie-agent enrol --hub <url> --token-stdin`.
 - The agent. There is no agent walkthrough, and no repair or uninstall path.
+
+## Acceptance on a second machine
+
+The gate in `scripts/check.sh` proves Linux, and the rest of this page assumes it. A machine
+that is not the build host runs the smaller check:
+
+```
+bash scripts/acceptance.sh
+```
+
+It prints the platform it ran on, then one line per check: the toolchain versions, the
+workspace build, the suite, the two binaries' help, and — on Linux — `setpriv` and the X11
+backend. Everything it expects to fail on a platform is named in the script, so a known
+failure is not mistaken for a new one. It exits non-zero only on a check that is not
+expected to fail.
+
+What it does not do is the smoke run: that needs `setpriv`, `xvfb-run`, and a Linux job
+sandbox, and on Windows it needs WSL. A platform without those gets the build and the
+doctor, which is what "the binary starts and reports itself" means.
+
