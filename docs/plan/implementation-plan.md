@@ -4302,6 +4302,7 @@ notification channel, and where fuzzing runs — are decided in
 | 107 | The project said the agent cross-compiles for Windows, and the workspace does not compile on Windows. | `docs/components/agent.md` opened with "it cross-compiles for Linux, Windows, FreeBSD, and macOS", and no build had ever run on a machine that is not Linux. The first one did: sixteen errors, every one of them Unix code compiled on a platform that has no Unix — `rustix` for the invoking uid and gid in the container runtime, the Unix-only `persist` module still called by its command, `rustix` and `std::os::fd` in the injection path, the clipboard and capture fallbacks that were written but never compiled, a `Grant` that protocol 2.0 renamed, and a machine lookup gated on Unix for no reason. Each is a gate plus a message now, and the binary builds, initialises a store, and passes `doctor` on Windows 11. Found by the first acceptance run on `beast` (see row 108). | 7.31 |
 | 108 | Cross-platform acceptance had no runner and no result, and the phase row said so while the code contradicted it. | `scripts/acceptance.sh` is the runner now: it names the platform, builds, runs the suite, and runs both binaries' doctor, and it names what it expects to fail where. It passes on Linux x86_64, and on Windows 11 (build 26300, cargo 1.88) the workspace builds, `store init` writes a master key and a schema at version 54, the audit chain verifies, and `doctor` reports 11 checks with none failed. FreeBSD has not run: `ics360-defender` has sshd open and this machine's key is not authorised. | 7.49.80 |
 | 109 | The policy failed open on Windows: a credential read was classified R0. | `cat /home/u/.aws/credentials` is R3 on Linux and was **R0** on Windows, so the one rule that stops a job reading a cloud credential did not fire on that platform. The home-relative protected list matched on the rendered path — `to_string_lossy().contains("/.aws")` — and Windows renders a path with backslashes, so the needle was never there. The match walks components now, which does not depend on the separator, and it is stricter: `.awsX` is no longer a match for `.aws`. Found by the first suite run on `beast`, as the last of eighteen failures, and the only one that was a defect rather than a fixture. | 7.14, 7.49.80 |
+| 110 | The fuzz build directory was committed, so every gate run dirtied the tree and the repository carried 693 MB of build output. | `.gitignore` ignored `/target/`, which matches the root target directory only, so `fuzz/target` — written by the `fuzz-target-check` step of `scripts/check.sh` — was added by the first `git add -A` after the fuzz crate existed and stayed tracked: 1404 files, 693 MB, rewritten by every gate run. The rule is `/fuzz/target/` now, the directory is untracked, and the suite's own output cannot make the tree dirty. | 7.49.81 |
 #### 7.49.3 Rules a later phase must not undo
 
 1. A job is an argument vector. A shell string goes to the classifier as a string and is R3 by default.
@@ -8575,3 +8576,21 @@ with a master key and a schema at version 54, verifies its audit chain, and pass
 checks with none failed. That is a claim the project can make because it was run, and the row that
 records it says exactly how far it goes: the suite on Windows, and FreeBSD at all, are still
 unproven.
+
+#### 7.49.81 The build output that was in the repository
+
+`.gitignore` has said `/target/` since the first commit. A leading slash anchors the pattern at the
+repository root, so the rule ignores the workspace target directory and nothing else. When the fuzz
+crate arrived it built into `fuzz/target`, and the first `git add -A` after a build committed all of
+it: 1404 files, 693 MB of object files, incremental caches, and lock files.
+
+The damage was not the disk, although that is real. It was that the tree was never clean again. The
+`fuzz-target-check` step of `scripts/check.sh` rebuilds those files every run, so every gate run left
+a diff behind — and a diff made of build output is a diff in which a real change can hide, and one
+that a reader has to sift to find the files that matter. Every `git status` in this project has been
+wrong for weeks.
+
+The rule is `/fuzz/target/` now and the directory is untracked. The general form of the mistake is
+worth stating because it will happen again: an ignore rule that names a path is a rule about one
+place, and a build system is free to put output in as many places as it has crates. The suite itself
+is now the check — if a gate run can make the tree dirty, the next person sees it.
