@@ -11,6 +11,7 @@
 //! without `CLOEXEC`, which is what makes it survive `exec`. Nothing else about the
 //! child changes: it sees the same arguments it would have seen.
 
+#[cfg(unix)]
 use std::io::Write as _;
 use std::path::Path;
 
@@ -45,7 +46,31 @@ pub fn allowlisted(target: &str, allow: &[String]) -> bool {
 /// # Errors
 ///
 /// Returns [`AerieError::Invalid`] when the program is empty, and
+/// [`AerieError::Storage`] when the pipe or the child cannot be created. On a platform
+/// with no inherited descriptors it returns [`AerieError::Config`]: a descriptor number
+/// that means nothing to the child would be worse than a refusal.
+#[cfg(not(unix))]
+pub fn run_with_secret(
+    program: &str,
+    args: &[String],
+    env: &[(String, String)],
+    secret: &str,
+    cwd: Option<&Path>,
+) -> Result<Injected> {
+    let _ = (program, args, env, secret, cwd);
+    Err(AerieError::Config(
+        "secret injection needs a Unix descriptor and is not built for this platform"
+            .to_owned(),
+    ))
+}
+
+/// Runs one program with the secret on an inherited descriptor.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the program is empty, and
 /// [`AerieError::Storage`] when the pipe or the child cannot be created.
+#[cfg(unix)]
 pub fn run_with_secret(
     program: &str,
     args: &[String],
@@ -60,19 +85,7 @@ pub fn run_with_secret(
     }
     // `pipe_with` and no `PipeFlags::CLOEXEC`: the descriptor has to survive the
     // exec, which is the whole mechanism. Both ends are owned descriptors, so they
-    // cannot leak past this function. A descriptor that survives an exec is a Unix
-    // idea: Windows hands a child a handle through its own mechanism, which this
-    // build does not have, so the call says so rather than passing a number that
-    // means nothing there.
-    #[cfg(not(unix))]
-    {
-        let _ = (program, args, env, cwd);
-        return Err(AerieError::Config(
-            "secret injection needs a Unix descriptor and is not built for this platform"
-                .to_owned(),
-        ));
-    }
-    #[cfg(unix)]
+    // cannot leak past this function.
     let (reader, writer) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::empty())
         .map_err(|e| AerieError::Storage(format!("create the secret pipe: {e}")))?;
     // The owned descriptor is turned into a file so the write is a plain one.
