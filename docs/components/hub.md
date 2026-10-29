@@ -25,7 +25,8 @@ The data directory defaults to `./data` and can be set with `--data-dir` or
 | `audit verify` | Checks the audit hash chain. A break is an error. |
 | `key status` | Shows the unlock method and the key state. |
 | `key recover --replace` | Restores the master key from the recovery key, read from standard input. |
-| `notify <event> --severity <s> --summary <text> [--link URL] [--url URL --secret-stdin]` | Sends one notification: a signed webhook when a URL is given, otherwise one line and one audit row. See [notifications.md](../operations/notifications.md). |
+| `notify send <event> --severity <s> --summary <text> [--link URL] [--url URL --secret-stdin]` | Sends one notification: a signed webhook when a URL is given, otherwise one line and one audit row. |
+| `notify rule add\|list\|enable\|disable\|remove` | Manages the rules that turn an audit action into a notification. See [notifications.md](../operations/notifications.md). |
 | `approval-key list` | Lists the approval signing keys with their state and public half. |
 | `approval-key retire <id>` | Stops a key from signing a new grant and prints the identifier of its replacement. Agents pin the new key on their next welcome. |
 | `machine token --lifetime <secs>` | Issues a one-time enrolment token. |

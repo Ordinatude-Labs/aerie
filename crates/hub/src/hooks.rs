@@ -659,7 +659,7 @@ async fn check_body(
 /// compared without its quotes, so `ref=main` matches `{"ref":"main"}`. A path the
 /// body does not hold does not match, which is what a filter is for.
 #[must_use]
-fn matches_filter(body: Option<&serde_json::Value>, filter: &str) -> bool {
+pub(crate) fn matches_filter(body: Option<&serde_json::Value>, filter: &str) -> bool {
     let Some((path, wanted)) = filter.split_once('=') else {
         return false;
     };

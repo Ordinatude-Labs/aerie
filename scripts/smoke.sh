@@ -1343,6 +1343,69 @@ wait "$api_pid" 2>/dev/null || true
 api_pid=""
 step "the accepted webhook queued a job on the machine"
 
+# A rule turns an audit action into a notification. The reader runs in the
+# serving process, so this drives a real listener rather than a unit test.
+step "add a rule that notifies on a failed job"
+"$hub" --data-dir "$dir" notify rule add failed-jobs --action job.finished \
+  --filter status=failed --severity warning --target local --cooldown 0 \
+  >"$dir/rule.out" 2>"$dir/rule.err" || {
+    echo "$prog: adding the rule failed" >&2
+    sed -n '1,20p' "$dir/rule.err" >&2
+    exit 1
+  }
+if ! "$hub" --data-dir "$dir" notify rule list | grep -q "^failed-jobs enabled job.finished"; then
+  echo "$prog: the rule is not listed as enabled" >&2
+  "$hub" --data-dir "$dir" notify rule list >&2
+  exit 1
+fi
+
+step "run a job that fails and see the rule fire"
+if "$hub" --data-dir "$dir" run --timeout 30 --machine "$machine" --cwd "$dir" \
+  -- ls /nonexistent-aerie >"$dir/failing.out" 2>"$dir/failing.err"; then
+  echo "$prog: a command that exits 1 was reported as a success" >&2
+  exit 1
+fi
+fired=0
+for _ in $(seq 1 50); do
+  if grep -q "job.finished: failed" "$dir/hub.log"; then
+    fired=1
+    break
+  fi
+  sleep 0.1
+done
+if [ "$fired" -ne 1 ]; then
+  echo "$prog: the rule did not fire for a failed job" >&2
+  tail -n 20 "$dir/hub.log" >&2 || true
+  exit 1
+fi
+step "the rule sent a notification for the failed job"
+
+step "a disabled rule stops sending"
+"$hub" --data-dir "$dir" notify rule disable failed-jobs >"$dir/rule-off.out" 2>&1 || {
+  echo "$prog: disabling the rule failed" >&2
+  exit 1
+}
+before_disabled=$(grep -c "job.finished: failed" "$dir/hub.log" || true)
+if "$hub" --data-dir "$dir" run --timeout 30 --machine "$machine" --cwd "$dir" \
+  -- ls /nonexistent-aerie >"$dir/failing2.out" 2>"$dir/failing2.err"; then
+  echo "$prog: a command that exits 2 was reported as a success" >&2
+  exit 1
+fi
+sleep 2
+after_disabled=$(grep -c "job.finished: failed" "$dir/hub.log" || true)
+if [ "$after_disabled" -ne "$before_disabled" ]; then
+  echo "$prog: a disabled rule still sent a notification" >&2
+  exit 1
+fi
+if ! "$hub" --data-dir "$dir" notify rule list | grep -q "^failed-jobs disabled"; then
+  echo "$prog: the rule is not listed as disabled" >&2
+  exit 1
+fi
+"$hub" --data-dir "$dir" notify rule remove failed-jobs >"$dir/rule-rm.out" 2>&1 || {
+  echo "$prog: removing the rule failed" >&2
+  exit 1
+}
+
 step "revoke the machine and prove it takes no work and cannot come back"
 # A job is running when the revocation lands. Revoking a machine stops it: a
 # machine that is no longer trusted does not finish the work it started.
@@ -1455,7 +1518,7 @@ python3 "$root/scripts/notify-receiver.py" "$notify_port" "$dir/notify-body.json
   "$dir/notify-verdict" "notify-secret" &
 notify_pid=$!
 sleep 0.3
-if ! printf 'notify-secret\n' | "$hub" --data-dir "$dir" notify job.failed \
+if ! printf 'notify-secret\n' | "$hub" --data-dir "$dir" notify send job.failed \
   --severity critical --summary "a job failed in the smoke run" \
   --link "https://example.test/jobs/1" --url "http://127.0.0.1:$notify_port/hook" \
   --secret-stdin >"$dir/notify.out" 2>"$dir/notify.err"; then
@@ -1484,7 +1547,7 @@ PYBODY
 step "the notification body holds five fields and no command line"
 
 step "a notification with a newline in its summary is refused"
-if "$hub" --data-dir "$dir" notify job.failed --summary "two
+if "$hub" --data-dir "$dir" notify send job.failed --summary "two
 lines" >"$dir/notify-bad.out" 2>"$dir/notify-bad.err"; then
   echo "$prog: a summary with a newline was accepted" >&2
   exit 1
@@ -1496,7 +1559,7 @@ if ! grep -q "one line" "$dir/notify-bad.err"; then
 fi
 
 step "a notification without a URL is written to the audit log"
-"$hub" --data-dir "$dir" notify schedule.paused --severity warning \
+"$hub" --data-dir "$dir" notify send schedule.paused --severity warning \
   --summary "a schedule paused itself" >"$dir/notify-local.out" 2>"$dir/notify-local.err"
 if ! grep -q "schedule.paused" "$dir/notify-local.err"; then
   echo "$prog: the local notification printed nothing" >&2

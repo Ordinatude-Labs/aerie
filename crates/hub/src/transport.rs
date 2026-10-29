@@ -1255,6 +1255,28 @@ async fn on_exit(
         exit.signal,
     )
     .await?;
+    // The job row is the state; the audit row is the record, and without it
+    // nothing downstream can see that a job ended. A rule over audit actions is
+    // the first thing that needs it, and an operator reading the log is the
+    // second. The row names the status, the exit code, and the reason the machine
+    // gave, and never the argument vector.
+    if let Err(error) = aerie_store::append_audit(
+        context.store.pool(),
+        None,
+        Some(&handle.machine_id.to_string()),
+        "job.finished",
+        &serde_json::json!({
+            "job_id": exit.job_id.to_string(),
+            "status": status.as_str(),
+            "exit_code": exit.exit_code,
+            "reason": exit.reason,
+        }),
+    )
+    .await
+    {
+        // A missing audit row is worth a loud line and not a failed session.
+        tracing::error!(%error, job_id = %exit.job_id, "the audit row for job.finished failed");
+    }
     tracing::info!(
         job_id = %exit.job_id,
         machine_id = %handle.machine_id,

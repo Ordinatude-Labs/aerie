@@ -1,7 +1,7 @@
 # Notifications
 
-Status: delivery is built. Rules that turn an audit action into a notification are not
-built, and this page says so rather than implying otherwise.
+Status: delivery and the rules over audit actions are built. Quiet hours and a digest are
+not, and this page says so rather than implying otherwise.
 
 A notification leaves the machine, so it is a fixed shape and a signed request. One command
 sends it, and the receiver can verify it with the same recipe a trigger uses.
@@ -13,12 +13,12 @@ Decision: [docs/security/threat-model.md, Decisions](../security/threat-model.md
 
 ```bash
 # The local transport: one line on standard error, one audit row.
-aerie-hub --data-dir /var/lib/aerie notify job.failed \
+aerie-hub --data-dir /var/lib/aerie notify send job.failed \
   --severity critical --summary "the nightly build failed"
 
 # A signed webhook. The secret comes from standard input and never reaches an
 # argument list or a shell history.
-printf '%s\n' "$SECRET" | aerie-hub --data-dir /var/lib/aerie notify job.failed \
+printf '%s\n' "$SECRET" | aerie-hub --data-dir /var/lib/aerie notify send job.failed \
   --severity critical --summary "the nightly build failed" \
   --link "https://ci.example.test/builds/42" \
   --url "https://hooks.example.test/aerie" --secret-stdin
@@ -27,6 +27,42 @@ printf '%s\n' "$SECRET" | aerie-hub --data-dir /var/lib/aerie notify job.failed 
 The command prints the status code it received and writes one `notification` audit row. It
 exits non-zero when the endpoint answers anything but `200` or `204`, so a caller can tell a
 delivery from a failure.
+
+## Rules
+
+A rule watches audit actions, so a notification arrives without anything calling the command.
+The reader runs in the serving process and looks at the audit log once a second.
+
+```bash
+# A failed job, written down.
+aerie-hub --data-dir /var/lib/aerie notify rule add failed-jobs \
+  --action job.finished --filter status=failed --severity warning --cooldown 60
+
+# Everything a rule about schedules sees, to a webhook.
+printf '%s\n' "$SECRET" | aerie-hub --data-dir /var/lib/aerie notify rule add paused \
+  --action 'schedule.*' --severity warning \
+  --target https://hooks.example.test/aerie --secret-stdin
+
+aerie-hub --data-dir /var/lib/aerie notify rule list
+aerie-hub --data-dir /var/lib/aerie notify rule disable failed-jobs
+aerie-hub --data-dir /var/lib/aerie notify rule remove failed-jobs
+```
+
+| Field | Rule |
+|---|---|
+| `--action` | One action exactly, or a prefix that ends with `.*`. `job.*` matches `job.finished` and not `jobs.finished` |
+| `--filter` | `path=value` over the audit detail, the same form a trigger uses, for example `status=failed` |
+| `--severity` | The severity the notification carries |
+| `--target` | `local`, or an `http(s)` URL with `--secret-stdin` |
+| `--cooldown` | Seconds between two sends of the same rule. Default 60, so a hundred failures is one notification |
+
+The reader keeps a cursor in `notification_cursor` and never moves it back, so a restart
+resumes where it stopped. A rule added later starts at the present rather than replaying the
+log. An action whose name starts with `notification` is skipped, so a rule cannot feed itself.
+
+The summary is built from the action, the audit row's `status`, and the machine, and never from
+the detail: a job's detail holds its argument vector and its working directory, and a
+notification leaves the machine.
 
 ## The payload
 
@@ -80,13 +116,14 @@ by the body alone.
 
 ## What is not built
 
-- **Rules from audit actions.** The decision is that a notification is a rule over audit
-  actions, with quiet hours and a digest. This build has the delivery and no rules: something
-  has to call `aerie-hub notify`.
-- **Retries.** A delivery is one attempt. A failed attempt is an exit code and an audit row.
-- **Digests and quiet hours.** Both are properties of a rule engine.
-- **A channel table.** The URL and the secret are arguments, not rows, so there is no place
-  for a second receiver. That is deliberate until the rules exist.
+- **Quiet hours.** A rule sends whenever it matches. A window that suppresses a rule is the
+  next piece, and until it exists a cooldown is the only brake.
+- **A digest.** One rule, one message. A rule that fires often sends often, bounded by the
+  cooldown.
+- **Retries with backoff.** A failed delivery is logged and the rule is not marked as sent, so
+  the next tick tries again once the cooldown allows. There is no queue and no schedule.
+- **A channel table.** A rule holds its own target, so two rules can address two receivers.
+  There is no shared channel object, which keeps a secret with the rule that uses it.
 
 ## Why these choices
 

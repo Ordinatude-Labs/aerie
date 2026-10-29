@@ -4293,6 +4293,7 @@ notification channel, and where fuzzing runs — are decided in
 | 98 | The plan documents two approval-key controls that no code has. | 7.10 said "the installer copies the hub `master.key` to an agent ... and `aerie-agent check` reports whether the file verifies a known grant". No installer path copies the key — only `scripts/smoke.sh` does, with `cp` — and `aerie-agent check` runs the doctor over containers, images, isolation, and persistence and never opens the approval key. An operator follows the plan, gets no check, and learns the truth from a job refused on a machine they thought was ready. The text now says what exists, and 7.49.72 adds the check the Ed25519 key needs. | 7.10, 7.49.72 |
 | 99 | The approval key in a welcome was all zeros, which is a valid small-order point. | The field carried `"00"` repeated 32 times and the comment said a zero key "fails closed". It does not: `VerifyingKey::from_bytes` accepts it, and the point is small-order, so a build that had trusted the field would have verified a signature anybody could produce. Nothing trusted it — the HMAC path did the work — so this was latent, and 7.49.72 is what would have made it live. The agent now refuses a key that is weak, and the hub sends no key at all rather than a decoy one; a welcome with no key pins nothing and every grant is refused. Found while pinning the real key: the first version of the pin test asserted that `00..00` is refused and failed. | 7.49.72 |
 | 100 | A task that failed printed nothing, because the collected result held standard output only. | Row 88 taught a task result to carry a reason, and a reason exists only for a refusal. A job that *ran* and failed — the shape a missing program or a missing library takes — explained itself on standard error, and `task collect` kept and printed `stdout_tail` alone. The smoke run caught it as a scheduled task that ended `failed` with `exit=127` and no other word: `setpriv` had written `failed to execute ...: No such file or directory`, and nothing carried it. The result now holds `stderr_tail`, the admin answer returns it, `task collect` prints it under a `stderr:` line, and a hub test writes only to standard error and expects the text back. | 7.49.73 |
+| 101 | The hub did not audit the end of a job, so nothing downstream could see one. | The agent writes `job.finished` to its own log and the hub updated the job row and logged a line, and that was all. A rule over audit actions — the thing the notification decision is built on — could therefore never fire on the most useful event there is, and an operator reading the hub's audit trail saw a job queued and started and never ended. The hub appends `job.finished` now with the status, the exit code, and the reason the machine gave, and never the argument vector; a failed append is a loud line and not a broken session. Found by writing the first rule and watching it never fire. | 7.49.74 |
 #### 7.49.3 Rules a later phase must not undo
 
 1. A job is an argument vector. A shell string goes to the classifier as a string and is R3 by default.
@@ -8387,3 +8388,28 @@ someone needs it. `stderr_tail` travels now, `task collect` prints it under a `s
 line, and the test writes only to standard error. The smoke step also dumps the task,
 the schedule, and the agent log when a scheduled run fails, so the next intermittent
 failure leaves evidence instead of a single word.
+
+#### 7.49.74 The event nobody recorded
+
+The notification decision was "a rule over audit actions". The first rule watched `job.finished`
+with `status=failed`, a job exited 2, and nothing fired. The rule engine was correct and the
+reader was correct; the audit log simply never held the event. The agent writes `job.finished`
+into its own store, the hub updated the job row, and the hub wrote one log line. A job's end
+was the most interesting thing that happens to a job and the fleet's record did not have it.
+
+Two lessons, both about where a record belongs. A row in `jobs` is state and a row in
+`audit_events` is history, and a feature that reads history needs both to exist; the first
+consumer of the audit trail found the gap on its first run. And the hub is a separate writer
+from the agent, so "the machine recorded it" is not "the fleet recorded it" — a reader at the
+hub cannot see the agent's local chain at all.
+
+The hub appends `job.finished` with the status, the exit code, and the reason the machine gave,
+and never the argument vector, because an audit row is copied into exports. A failed append is
+an error line and not a broken session: the job has already ended, so there is nothing left
+to fail, and the record has to be tried again by whoever reads the log.
+
+The rule engine itself is small — a rule is a row, the reader walks audit rows past a cursor
+that never moves back, a stale action is skipped when it starts with `notification` so a rule
+cannot feed itself, and the summary is built from the action, the status, and the machine and
+never from the detail. The smoke run proves the whole chain: a rule fires for `ls` on a missing
+path, a disabled rule sends nothing, and the local transport writes its row.

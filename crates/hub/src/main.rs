@@ -20,6 +20,7 @@ mod cron;
 mod hooks;
 mod imap;
 mod notify;
+mod notify_rules;
 mod planner;
 mod poll;
 mod prompt;

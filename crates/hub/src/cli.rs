@@ -248,29 +248,11 @@ pub enum Command {
         #[arg(long)]
         machine: Option<String>,
     },
-    /// Send one notification, to a webhook or to the audit log.
-    ///
-    /// The payload is fixed: an event, a severity, one line of summary, a
-    /// timestamp, and an optional link. A command line, a path, and output have
-    /// no field, because a notification leaves the machine.
+    /// Send a notification, or manage the rules that send them.
     Notify {
-        /// The event name, for example `job.failed`.
-        event: String,
-        /// `info`, `warning`, or `critical`.
-        #[arg(long, default_value = "info")]
-        severity: String,
-        /// One line of summary. No control characters.
-        #[arg(long)]
-        summary: String,
-        /// A link a reader can open.
-        #[arg(long)]
-        link: Option<String>,
-        /// Deliver to this URL. Without it the notification is written down.
-        #[arg(long)]
-        url: Option<String>,
-        /// Read the shared secret from standard input.
-        #[arg(long)]
-        secret_stdin: bool,
+        /// The notification action.
+        #[command(subcommand)]
+        action: NotifyAction,
     },
     /// Approval signing keys: the hub's Ed25519 key pair.
     ///
@@ -738,6 +720,87 @@ pub enum MachineAction {
         /// The capability action.
         #[command(subcommand)]
         action: MachineCapabilityAction,
+    },
+}
+
+/// Notification actions.
+#[derive(Debug, Subcommand)]
+pub enum NotifyAction {
+    /// Send one notification now.
+    ///
+    /// The payload is fixed: an event, a severity, one line of summary, a
+    /// timestamp, and an optional link. A command line, a path, and output have
+    /// no field, because a notification leaves the machine.
+    Send {
+        /// The event name, for example `job.failed`.
+        event: String,
+        /// `info`, `warning`, or `critical`.
+        #[arg(long, default_value = "info")]
+        severity: String,
+        /// One line of summary. No control characters.
+        #[arg(long)]
+        summary: String,
+        /// A link a reader can open.
+        #[arg(long)]
+        link: Option<String>,
+        /// Deliver to this URL. Without it the notification is written down.
+        #[arg(long)]
+        url: Option<String>,
+        /// Read the shared secret from standard input.
+        #[arg(long)]
+        secret_stdin: bool,
+    },
+    /// Manage the rules that watch audit actions.
+    Rule {
+        /// The rule action.
+        #[command(subcommand)]
+        action: RuleAction,
+    },
+}
+
+/// Notification rule actions.
+#[derive(Debug, Subcommand)]
+pub enum RuleAction {
+    /// Add a rule.
+    Add {
+        /// The rule name.
+        name: String,
+        /// The audit action to watch, or a prefix that ends with `.*`.
+        #[arg(long)]
+        action: String,
+        /// A `path=value` filter over the audit detail, for example
+        /// `status=failed`.
+        #[arg(long)]
+        filter: Option<String>,
+        /// `info`, `warning`, or `critical`.
+        #[arg(long, default_value = "warning")]
+        severity: String,
+        /// `local`, or an http(s) URL.
+        #[arg(long, default_value = "local")]
+        target: String,
+        /// Read the webhook secret from standard input. Required for a URL.
+        #[arg(long)]
+        secret_stdin: bool,
+        /// Seconds between two sends of this rule.
+        #[arg(long, default_value_t = 60)]
+        cooldown: i64,
+    },
+    /// List the rules.
+    List,
+    /// Stop a rule from sending, keeping it.
+    Disable {
+        /// The rule name.
+        name: String,
+    },
+    /// Let a rule send again.
+    Enable {
+        /// The rule name.
+        name: String,
+    },
+    /// Remove a rule.
+    Remove {
+        /// The rule name.
+        name: String,
     },
 }
 
@@ -1997,25 +2060,7 @@ impl Cli {
                 approve(&data_dir, store.pool(), &machine, ttl, &argv).await
             }
             Command::Approvals { machine } => list_approvals(store.pool(), machine).await,
-            Command::Notify {
-                event,
-                severity,
-                summary,
-                link,
-                url,
-                secret_stdin,
-            } => {
-                notify(
-                    store.pool(),
-                    &event,
-                    &severity,
-                    &summary,
-                    link.as_deref(),
-                    url.as_deref(),
-                    secret_stdin,
-                )
-                .await
-            }
+            Command::Notify { action } => run_notify(&data_dir, store.pool(), action).await,
             Command::ApprovalKey { action } => {
                 run_approval_key(&data_dir, store.pool(), action).await
             }
@@ -2864,6 +2909,164 @@ async fn list_approvals(pool: &sqlx::SqlitePool, machine: Option<String>) -> Res
             }
         );
     }
+    Ok(())
+}
+
+/// Runs one notification command.
+///
+/// # Errors
+///
+/// Returns whatever the action returns: an invalid field, a failed delivery, or a
+/// storage error.
+async fn run_notify(data_dir: &Path, pool: &sqlx::SqlitePool, action: NotifyAction) -> Result<()> {
+    use std::io::Read as _;
+    match action {
+        NotifyAction::Send {
+            event,
+            severity,
+            summary,
+            link,
+            url,
+            secret_stdin,
+        } => {
+            notify(
+                pool,
+                &event,
+                &severity,
+                &summary,
+                link.as_deref(),
+                url.as_deref(),
+                secret_stdin,
+            )
+            .await
+        }
+        NotifyAction::Rule { action } => match action {
+            RuleAction::Add {
+                name,
+                action,
+                filter,
+                severity,
+                target,
+                secret_stdin,
+                cooldown,
+            } => {
+                if filter.as_deref().is_some_and(|text| !text.contains('=')) {
+                    return Err(AerieError::Invalid(
+                        "a filter is `path=value`, for example status=failed".to_owned(),
+                    ));
+                }
+                let severity = crate::notify::Severity::parse(&severity)?;
+                let sealed = if target == "local" {
+                    None
+                } else {
+                    if !secret_stdin {
+                        return Err(AerieError::Invalid(
+                            "a webhook rule needs --secret-stdin; the secret never goes in an argument"
+                                .to_owned(),
+                        ));
+                    }
+                    let mut secret = String::new();
+                    std::io::stdin()
+                        .read_to_string(&mut secret)
+                        .map_err(|e| AerieError::Storage(format!("read the secret: {e}")))?;
+                    let secret = secret.trim_end_matches(['\r', '\n']);
+                    if secret.is_empty() {
+                        return Err(AerieError::Invalid(
+                            "the shared secret on standard input is empty".to_owned(),
+                        ));
+                    }
+                    let master = open_master_key(data_dir)?;
+                    Some(aerie_store::secret_store::SecretStore::new(&master)?.seal(secret)?)
+                };
+                let id = aerie_store::notification_rules::add(
+                    pool,
+                    &name,
+                    &action,
+                    filter.as_deref(),
+                    severity.as_str(),
+                    &target,
+                    sealed.as_deref(),
+                    cooldown,
+                )
+                .await?;
+                let owner = current_owner(pool).await?;
+                append_audit(
+                    pool,
+                    Some(&owner.user_id.to_string()),
+                    None,
+                    "notification_rule.added",
+                    &json!({
+                        "rule_id": id,
+                        "name": name,
+                        "action": action,
+                        "filter": filter,
+                        "severity": severity.as_str(),
+                        "target": target,
+                        "cooldown_secs": cooldown,
+                    }),
+                )
+                .await?;
+                println!("{id}");
+                Ok(())
+            }
+            RuleAction::List => {
+                let rules = aerie_store::notification_rules::list(pool).await?;
+                if rules.is_empty() {
+                    tracing::info!("no notification rule");
+                    return Ok(());
+                }
+                for rule in rules {
+                    println!(
+                        "{} {} {} {} target={} cooldown={} last_sent={} filter={}",
+                        rule.name,
+                        if rule.enabled { "enabled" } else { "disabled" },
+                        rule.action,
+                        rule.severity,
+                        rule.target,
+                        rule.cooldown_secs,
+                        rule.last_sent_at
+                            .map_or_else(|| "-".to_owned(), |value| value.to_string()),
+                        rule.filter.as_deref().unwrap_or("-"),
+                    );
+                }
+                Ok(())
+            }
+            RuleAction::Disable { name } => set_rule_enabled(pool, &name, false).await,
+            RuleAction::Enable { name } => set_rule_enabled(pool, &name, true).await,
+            RuleAction::Remove { name } => {
+                aerie_store::notification_rules::remove(pool, &name).await?;
+                let owner = current_owner(pool).await?;
+                append_audit(
+                    pool,
+                    Some(&owner.user_id.to_string()),
+                    None,
+                    "notification_rule.removed",
+                    &json!({ "name": name }),
+                )
+                .await?;
+                Ok(())
+            }
+        },
+    }
+}
+
+/// Enables or disables one rule and records the change.
+async fn set_rule_enabled(pool: &sqlx::SqlitePool, name: &str, enabled: bool) -> Result<()> {
+    aerie_store::notification_rules::set_enabled(pool, name, enabled).await?;
+    let owner = current_owner(pool).await?;
+    let action = if enabled {
+        "notification_rule.enabled"
+    } else {
+        "notification_rule.disabled"
+    };
+    append_audit(
+        pool,
+        Some(&owner.user_id.to_string()),
+        None,
+        action,
+        &json!({ "name": name }),
+    )
+    .await?;
     Ok(())
 }
 
@@ -5041,8 +5244,19 @@ async fn serve(
             crate::scheduler::run(context, SCHEDULER_PERIOD).await;
         })
     };
+    // The reader that turns an audit action into a notification. It shares the
+    // serving process with the scheduler and the listener, so a hub that serves
+    // agents is a hub whose rules run.
+    let notifier = {
+        let context = std::sync::Arc::clone(&context);
+        let data_dir = data_dir.to_path_buf();
+        tokio::spawn(async move {
+            crate::notify_rules::run(context, data_dir).await;
+        })
+    };
     let result = crate::transport::serve(listener, context, tls).await;
     scheduler.abort();
+    notifier.abort();
     admin.abort();
     let _ = crate::admin::remove_socket(data_dir);
     result
