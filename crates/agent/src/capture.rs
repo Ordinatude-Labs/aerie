@@ -6,10 +6,11 @@
 //! knows what that was, so the safe rule is the one that keeps nothing.
 //!
 //! `--keep` writes the frame into `<data-dir>/captures` with mode `0600` and prunes
-//! anything older than a day. It is plaintext on this machine, and the command says
-//! so, because an agent holds no store key since the approval key moved to the hub:
-//! the encrypted place for a capture is the hub's store, reached through the file
-//! tool.
+//! anything older than a day. The file is sealed, not plaintext: the key is derived
+//! from this machine's own identity secret, which is the one key an agent holds. An
+//! agent holds no store key since the approval key moved to the hub, and the store key
+//! would be the wrong one anyway — the file has to be opened on the machine that took
+//! it. `aerie-agent capture show <sha256>` opens one frame and audits that it did.
 //!
 //! The backend speaks X11 itself instead of running a screenshot utility, so the
 //! agent does not depend on a tool that may not be installed and does not have to
@@ -48,7 +49,8 @@ pub struct Taken {
     pub width: u16,
     /// Height in pixels.
     pub height: u16,
-    /// The SHA-256 of the encoded frame, in hex.
+    /// The SHA-256 of the encoded frame, in hex. It is the name of the sealed file, and
+    /// it proves what was seen without being a copy of it.
     pub sha256: String,
     /// The size of the encoded frame in bytes.
     pub bytes: usize,
@@ -61,13 +63,106 @@ pub struct Taken {
 /// How long a kept frame lives.
 pub const KEEP_FOR_SECS: i64 = 24 * 60 * 60;
 
+/// The file name a kept frame is given. The plaintext never reaches the disk.
+pub const SEALED_EXTENSION: &str = "sealed";
+
+/// The magic that opens a sealed frame, so a file that is not one is refused by name
+/// rather than by a decryption failure.
+const SEAL_MAGIC: &[u8; 12] = b"AERIE-CAP-1\n";
+
+/// Derives the key a frame is sealed with.
+///
+/// The machine's own identity secret is the only key an agent holds, and it is already
+/// the thing that says who this machine is. The derivation is bound to the machine
+/// identifier, so one machine's secret cannot open another machine's frames.
+#[must_use]
+pub fn seal_key(secret_hex: &str, machine_id: &str) -> Option<[u8; 32]> {
+    let secret = decode_hex(secret_hex)?;
+    if secret.len() != 32 {
+        return None;
+    }
+    let hkdf = hkdf::Hkdf::<sha2::Sha256>::new(Some(b"aerie-capture-v1"), &secret);
+    let mut key = [0u8; 32];
+    hkdf.expand(machine_id.as_bytes(), &mut key).ok()?;
+    Some(key)
+}
+
+/// Decodes lowercase or uppercase hex.
+fn decode_hex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(text.len() / 2);
+    let bytes = text.as_bytes();
+    for pair in bytes.chunks_exact(2) {
+        let high = (pair[0] as char).to_digit(16)?;
+        let low = (pair[1] as char).to_digit(16)?;
+        out.push(u8::try_from(high * 16 + low).ok()?);
+    }
+    Some(out)
+}
+
+/// Seals one frame with a derived key.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Crypto`] when the key does not fit the cipher, which cannot
+/// happen for the 32 bytes [`seal_key`] returns.
+pub fn seal(key: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8>> {
+    use aes_gcm::aead::{Aead, KeyInit};
+    use aes_gcm::{Aes256Gcm, Nonce};
+    use rand::RngCore as _;
+    let cipher =
+        Aes256Gcm::new_from_slice(key).map_err(|_| AerieError::Crypto("bad key".to_owned()))?;
+    let mut nonce_bytes = [0u8; 12];
+    rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
+    let ciphertext = cipher
+        .encrypt(Nonce::from_slice(&nonce_bytes), plaintext)
+        .map_err(|_| AerieError::Crypto("seal failed".to_owned()))?;
+    let mut out = Vec::with_capacity(SEAL_MAGIC.len() + 12 + ciphertext.len());
+    out.extend_from_slice(SEAL_MAGIC);
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&ciphertext);
+    Ok(out)
+}
+
+/// Opens one sealed frame.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Crypto`] when the file is not a sealed frame or the tag does
+/// not verify, which is what a wrong key and a tampered file both look like.
+pub fn open(key: &[u8; 32], sealed: &[u8]) -> Result<Vec<u8>> {
+    use aes_gcm::aead::{Aead, KeyInit};
+    use aes_gcm::{Aes256Gcm, Nonce};
+    let body = sealed
+        .strip_prefix(SEAL_MAGIC.as_slice())
+        .ok_or_else(|| AerieError::Crypto("this file is not a sealed frame".to_owned()))?;
+    if body.len() <= 12 {
+        return Err(AerieError::Crypto(
+            "the sealed frame is too short".to_owned(),
+        ));
+    }
+    let (nonce_bytes, ciphertext) = body.split_at(12);
+    let cipher =
+        Aes256Gcm::new_from_slice(key).map_err(|_| AerieError::Crypto("bad key".to_owned()))?;
+    cipher
+        .decrypt(Nonce::from_slice(nonce_bytes), ciphertext)
+        .map_err(|_| AerieError::Crypto("the sealed frame does not open".to_owned()))
+}
+
 /// Takes one frame and keeps it only when `keep` is set.
 ///
 /// # Errors
 ///
 /// Returns what the backend returns, and [`AerieError::Storage`] when a kept frame
 /// cannot be written.
-pub fn take(capture: &dyn Capture, data_dir: &Path, keep: bool) -> Result<Taken> {
+pub fn take(
+    capture: &dyn Capture,
+    data_dir: &Path,
+    keep: bool,
+    key: Option<&[u8; 32]>,
+) -> Result<Taken> {
     let frame = capture.frame()?;
     let sha256 = aerie_core::hash::sha256_hex(&frame.png);
     let bytes = frame.png.len();
@@ -81,12 +176,21 @@ pub fn take(capture: &dyn Capture, data_dir: &Path, keep: bool) -> Result<Taken>
             pruned: 0,
         });
     }
+    // A frame that is kept is always sealed. Keeping one in the clear is not an
+    // option the command offers, because the pixels are the thing worth protecting.
+    let Some(key) = key else {
+        return Err(AerieError::Config(
+            "--keep needs this machine's identity: the frame is sealed with a key derived \
+             from it, and there is no unambiguous key without one"
+                .to_owned(),
+        ));
+    };
     let dir = data_dir.join("captures");
     std::fs::create_dir_all(&dir)
         .map_err(|e| AerieError::Storage(format!("create the capture directory: {e}")))?;
     let pruned = prune(&dir)?;
-    let path = dir.join(format!("{sha256}.png"));
-    write_private(&path, &frame.png)?;
+    let path = dir.join(format!("{sha256}.{SEALED_EXTENSION}"));
+    write_private(&path, &seal(key, &frame.png)?)?;
     Ok(Taken {
         width: frame.width,
         height: frame.height,
@@ -118,7 +222,12 @@ pub fn prune(dir: &Path) -> Result<usize> {
     for entry in entries {
         let entry = entry.map_err(|e| AerieError::Storage(format!("read a capture: {e}")))?;
         let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("png") {
+        // A frame written by an older build is a `.png` and is pruned with the rest:
+        // a retention rule that skips the files it does not recognise is not one.
+        if !matches!(
+            path.extension().and_then(|ext| ext.to_str()),
+            Some(SEALED_EXTENSION | "png")
+        ) {
             continue;
         }
         let modified = match entry.metadata().and_then(|data| data.modified()) {
@@ -293,12 +402,17 @@ mod tests {
         }
     }
 
+    /// A key for the tests, derived the way the command derives one.
+    fn key() -> [u8; 32] {
+        seal_key(&"a7".repeat(32), "m-1").unwrap()
+    }
+
     #[test]
     fn a_frame_is_hashed_and_dropped_by_default() {
         let dir = tempfile::tempdir().unwrap();
         let frame = black(4, 3);
         let expected = aerie_core::hash::sha256_hex(&frame.png);
-        let taken = take(&Fixed(frame), dir.path(), false).unwrap();
+        let taken = take(&Fixed(frame), dir.path(), false, Some(&key())).unwrap();
         assert_eq!(taken.sha256, expected);
         assert_eq!(taken.width, 4);
         assert_eq!(taken.path, None);
@@ -309,13 +423,32 @@ mod tests {
     }
 
     #[test]
-    fn keeping_writes_one_private_file() {
+    fn keeping_writes_one_private_file_that_only_this_machine_opens() {
         let dir = tempfile::tempdir().unwrap();
-        let taken = take(&Fixed(black(2, 2)), dir.path(), true).unwrap();
+        let frame = black(2, 2);
+        let png = frame.png.clone();
+        let taken = take(&Fixed(frame), dir.path(), true, Some(&key())).unwrap();
         let path = taken.path.expect("the frame was kept");
         assert_eq!(path.parent().unwrap(), dir.path().join("captures"));
+        assert_eq!(
+            path.extension().and_then(|ext| ext.to_str()),
+            Some(SEALED_EXTENSION)
+        );
+        // The hash names the frame, and the plaintext is what the key opens.
+        assert_eq!(aerie_core::hash::sha256_hex(&png), taken.sha256);
         let bytes = std::fs::read(&path).unwrap();
-        assert_eq!(aerie_core::hash::sha256_hex(&bytes), taken.sha256);
+        assert_ne!(bytes, png, "the file on disk is not the PNG");
+        assert_eq!(open(&key(), &bytes).unwrap(), png);
+        // Another machine's key does not open it, and neither does a wrong one.
+        let other = seal_key(&"b3".repeat(32), "m-1").unwrap();
+        assert!(open(&other, &bytes).is_err());
+        let another = seal_key(&"a7".repeat(32), "m-2").unwrap();
+        assert!(
+            open(&another, &bytes).is_err(),
+            "the derivation is bound to the machine"
+        );
+        // A plaintext PNG from an older build is refused by name.
+        assert!(open(&key(), &png).is_err());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -330,12 +463,30 @@ mod tests {
         let captures = dir.path().join("captures");
         std::fs::create_dir_all(&captures).unwrap();
         let old = captures.join("old.png");
+        let sealed = captures.join(format!("old.{SEALED_EXTENSION}"));
         std::fs::write(&old, b"x").unwrap();
+        std::fs::write(&sealed, b"y").unwrap();
         let when = std::time::SystemTime::now() - std::time::Duration::from_secs(60 * 60 * 25);
         filetime_set(&old, when);
+        filetime_set(&sealed, when);
         let removed = prune(&captures).unwrap();
-        assert_eq!(removed, 1);
+        assert_eq!(removed, 2, "a plaintext frame and a sealed one both go");
         assert!(!old.exists());
+        assert!(!sealed.exists());
+    }
+
+    #[test]
+    fn keeping_without_a_key_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = match take(&Fixed(black(2, 2)), dir.path(), true, None) {
+            Ok(_) => panic!("a frame without a key must not be kept"),
+            Err(reason) => reason.to_string(),
+        };
+        assert!(error.contains("identity"), "{error}");
+        assert!(
+            std::fs::read_dir(dir.path()).unwrap().next().is_none(),
+            "nothing was written"
+        );
     }
 
     #[test]

@@ -19,7 +19,7 @@ three properties:
 
 | Property | Value | Why |
 |---|---|---|
-| Storage | Encrypted with the store key | A plain file in a working directory is readable by the next job |
+| Storage | Sealed with a key derived from this machine's identity | A plain file in a working directory is readable by the next job, and by any copy of it |
 | Expiry | 24 hours, then deleted | A kept frame has no owner after the task that needed it |
 | Audit | One row naming the capture, its size, and its hash | The row proves it existed without becoming a copy of it |
 
@@ -33,28 +33,38 @@ nothing. See [threat-model.md, Decisions](threat-model.md#decisions).
 |---|---|
 | `Capture` trait and PNG encoding | `crates/agent/src/capture.rs`, 5 unit tests |
 | X11 backend | Reads the root window over the X protocol with `x11rb`, no utility and no `unsafe`. Proved under Xvfb by `scripts/capture-check.sh`, which the gate runs |
-| `aerie-agent capture` | Reads one frame, prints its hash, size, and dimensions, and writes one audit row (`capture.discarded` or `capture.taken`) that never holds a pixel. `--keep` writes it, mode `0600` |
+| `aerie-agent capture` | Reads one frame, prints its hash, size, and dimensions, and writes one audit row (`capture.discarded` or `capture.taken`) that never holds a pixel. `--keep` seals it |
 | Nothing kept by default | The frame is encoded, hashed, and dropped |
-| `--keep` | Writes one PNG into `<data-dir>/captures` with mode `0600`, prunes anything older than 24 hours on each run |
+| `--keep` | Seals one frame into `<data-dir>/captures` as `<sha256>.sealed`, mode `0600`, and prunes anything older than 24 hours on each run |
+| `aerie-agent capture --show <sha256>` | Opens one sealed frame and writes the PNG to standard output or `--out`, with an audit row `capture.exported` that names the frame |
 | Wayland | Not built. The command refuses with the reason instead of returning a black frame |
 
-## One deviation from the decision, and why
+## Encryption at rest, and the key that is used
 
-The decision said a kept capture is encrypted with the store key for 24 hours. It is not: a
-kept frame is plaintext in a `0700` data directory, readable by its owner only, and deleted
-after a day.
+The decision said "encrypted with the store key". That key was the wrong one and there is no
+way to use it: after 7.49.72 an agent holds no `master.key`, and the store key is the fleet's
+secret rather than the machine's.
 
-The reason is the approval change in 7.49.72. An agent no longer holds `master.key`, so it has
-no store key to encrypt with. The encrypted place for a capture is the hub's store, and the way
-to put a frame there is the file tool, which is an explicit act by the owner.
+A kept frame is sealed with AES-256-GCM under a key derived by HKDF-SHA256 from **this
+machine's own identity secret**, bound to the machine identifier. That secret is the one key an
+agent holds and the thing that already says who the machine is, so:
 
-The alternative was to keep a copy of the store key on every agent again, which is the finding
-that 7.49.72 removed. Between a plaintext file with a one-day life on the machine that already
-saw the screen, and a fleet-wide key to encrypt it, the plaintext file is the smaller risk. Row
-103 records the choice so the next reader does not assume encryption that is not there.
+- A copy of the captures directory on its own opens nothing.
+- One machine's key does not open another machine's frames, because the derivation is bound to
+  the identifier.
+- The frame is opened on the machine that took it, which is where it has to be read anyway.
+  `aerie-agent capture --show` is the only path back, and it writes an audit row.
+- A frame written by an older build as a plaintext `.png` is pruned with the sealed ones and is
+  refused by name when opened: it is not silently treated as a sealed file.
+
+Row 103 recorded the plaintext deviation while it existed. Row 105 records the key decision
+that replaced it, so a reader does not assume a fleet-wide key that was deliberately not
+brought back.
 
 ## Open items
 
 - The Wayland backend, which needs a portal over D-Bus and a session that has one.
+- Sealing the frame to the hub instead of to the machine: that needs a transfer path, and the
+  file tool is the one that exists.
 - A window-only capture, and a quarantine path for a frame that holds a secret.
 - Sending a kept frame to the hub, which is what makes the encrypted case real.

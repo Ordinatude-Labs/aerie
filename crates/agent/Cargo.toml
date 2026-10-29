@@ -30,6 +30,12 @@ x11rb = { version = "0.13", default-features = false }
 # The frame is encoded as PNG before it is hashed or written.
 png = "0.17"
 rand.workspace = true
+# A kept frame is sealed with a key derived from this machine's own identity, so a
+# copy of the directory is not a copy of the screen. The agent holds no store key, and
+# the store key is the wrong key for a file that has to be opened on this machine.
+aes-gcm.workspace = true
+hkdf.workspace = true
+sha2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

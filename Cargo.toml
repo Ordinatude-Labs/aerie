@@ -38,6 +38,7 @@ aerie-openai-api = { path = "crates/openai-api", version = "0.0.0" }
 aerie-orchestrator = { path = "crates/orchestrator", version = "0.0.0" }
 aerie-agent = { path = "crates/agent", version = "0.0.0" }
 aes-gcm = "0.10"
+hkdf = "0.12"
 clap = { version = "4", features = ["derive", "env"] }
 hex = "0.4"
 rand = "0.8"

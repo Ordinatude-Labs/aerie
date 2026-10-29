@@ -4297,6 +4297,7 @@ notification channel, and where fuzzing runs — are decided in
 | 102 | The record that the approval budget counts was written by the caller, not by the store. | `approvals::issue` signed and inserted the row, and `aerie-hub approve` appended `approval.issued` after it. The budget counts those rows, so any other caller — an admin path, the API approval flow the plan still owes, a test fixture — would issue approvals the budget never saw, and the control meant to protect the owner's attention would count one caller and not the system. The row is written inside `issue` now, next to the state it describes, and the command does not duplicate it. Found by counting the rows the budget needs and noticing the count lived one call away from the insert. | 7.49.75 |
 | 103 | A kept screenshot is not encrypted, and the decision said it would be. | The retention decision was "encrypted with the store key, 24-hour expiry". After 7.49.72 an agent holds no store key: the approval key moved to the hub and with it the reason to copy `master.key` anywhere. `--keep` therefore writes a plaintext PNG with mode `0600` into a `0700` directory and prunes it after a day, and the command and the page both say so. The encrypted path is the hub's store through the file tool. Found by writing the command and looking for a key to encrypt with. | 7.12, 7.49.76 |
 | 104 | A pass-through request was neither attributed to a project nor recorded. | `chat` returned `forward(...)` before it resolved `X-Project` and before it wrote the `api.request` row, so the one mode where a client brings its own tools and spends the owner's provider key left no trace and no project attribution. The key's model scope was skipped on the same path. The project is now resolved and its budget checked before either mode, the model scope applies to both, the request row is written for both, and the provider's own token count is charged to the project. Found by asking what the new project budget would count and finding that the proxy path had no place to count it. | 7.44, 7.49.77 |
+| 105 | A kept screenshot was sealed with nothing, because the decision named the store key. | Row 103 recorded the plaintext deviation and named the reason: an agent holds no store key after 7.49.72. The reason was right about the store key and wrong about the conclusion, because the agent does hold a key of its own — the identity secret that authenticates the machine. A kept frame is now sealed with AES-256-GCM under an HKDF-SHA256 key derived from that secret and bound to the machine identifier, so a copied directory opens nothing and one machine's key does not open another's. `aerie-agent capture --show` opens one frame and audits `capture.exported`; a plaintext `.png` from an older build is pruned with the sealed frames and refused by name. Found by asking again which key could exist instead of which key the decision named. | 7.12, 7.49.76 |
 #### 7.49.3 Rules a later phase must not undo
 
 1. A job is an argument vector. A shell string goes to the classifier as a string and is R3 by default.
@@ -8464,3 +8465,28 @@ name, because the cost of a retry is another paid call and the answer to "who do
 owner. And a streamed reply carries no `usage`, so it is charged one call and no tokens: the
 alternative is for the hub to count tokens itself, and a count the provider disagrees with is a
 budget the owner cannot reconcile.
+
+#### 7.49.76 The frame nobody kept in the clear
+
+Row 103 said a kept screenshot is plaintext, and it was right about the fact and wrong about the
+reason to stop there. The decision had named the store key; an agent holds no store key since
+7.49.72, so the writer of the command concluded that the choice was a plaintext file or a
+fleet-wide key on every machine, and chose the file. That is a choice between two keys, and the
+agent has a third.
+
+The identity secret in `machine.json` is a 32-byte key that the agent already holds, already
+protects with a recorded file mode, and already uses to say which machine it is. A frame sealed
+with a key derived from it — HKDF-SHA256 with a fixed salt and the machine identifier as the info
+— is unreadable from a copy of the captures directory, unreadable with another machine's key, and
+readable on the machine that took it, which is where anyone would read it. Nothing new is stored,
+nothing is fetched from the hub, and no key is copied anywhere.
+
+The lesson is narrow and worth writing down: "the key the decision named does not exist" is not
+the same as "no key exists", and the difference is a search, not a verdict. The same question was
+still open for a second day when this was written.
+
+Two details the code needed. The extension is `.sealed`, not `.png`, because a file whose name
+says PNG and whose bytes do not is a trap for the next reader; and the pruner takes both
+extensions, because a retention rule that skips what it does not recognise is not a retention
+rule. The opener refuses a plaintext frame by name rather than reporting a decryption failure, so
+a reader is told what is wrong.

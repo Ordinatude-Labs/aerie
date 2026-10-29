@@ -112,9 +112,15 @@ enum Command {
     /// hash, its size, and its dimensions, which proves what was seen without
     /// becoming a copy of it.
     Capture {
-        /// Write the frame into the data directory, mode 0600, for up to a day.
+        /// Write the frame into the data directory, sealed, mode 0600, for up to a day.
         #[arg(long)]
         keep: bool,
+        /// Open one kept frame and write its PNG to standard output.
+        #[arg(long, value_name = "SHA256")]
+        show: Option<String>,
+        /// Write the opened frame here instead of standard output.
+        #[arg(long, value_name = "PATH", requires = "show")]
+        out: Option<std::path::PathBuf>,
     },
     /// Explain the decision for one command without running it.
     Explain {
@@ -199,7 +205,10 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
         Command::Check => doctor::check(cli.config.as_deref()),
-        Command::Capture { keep } => agent_capture(cli.config.as_deref(), keep),
+        Command::Capture { keep, show, out } => match show {
+            Some(frame) => agent_capture_show(cli.config.as_deref(), &frame, out.as_deref()),
+            None => agent_capture(cli.config.as_deref(), keep),
+        },
         Command::Doctor { json } => agent_doctor(cli.config.as_deref(), json),
         Command::Panic { reason } => agent_panic(cli.config.as_deref(), &reason),
         Command::Resume => agent_resume(cli.config.as_deref()),
@@ -633,7 +642,15 @@ fn agent_capture(config_path: Option<&std::path::Path>, keep: bool) -> Result<()
     let config = AgentConfig::load(config_path)?;
     config.validate()?;
     let dir = data_dir(&config)?;
-    let taken = capture::take(&capture::X11Capture, &dir, keep)?;
+    // The key a kept frame is sealed with comes from this machine's identity, so the
+    // frame can be opened here and nowhere else.
+    let key = capture_key(&dir)?;
+    let taken = capture::take(
+        &capture::X11Capture,
+        &dir,
+        keep,
+        if keep { key.as_ref() } else { None },
+    )?;
     let action = if taken.path.is_some() {
         "capture.taken"
     } else {
@@ -663,8 +680,89 @@ fn agent_capture(config_path: Option<&std::path::Path>, keep: bool) -> Result<()
     println!("{}x{}", taken.width, taken.height);
     println!("{} bytes", taken.bytes);
     match &taken.path {
-        Some(path) => println!("kept at {}", path.display()),
+        Some(path) => println!("sealed at {}", path.display()),
         None => println!("not kept"),
+    }
+    Ok(())
+}
+
+/// Returns the key this machine seals kept frames with.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Config`] when there is no identity or its secret is not a
+/// 32-byte hex value: an agent that has not enrolled has nothing to seal with, and a
+/// guess would be a key no other run could reproduce.
+fn capture_key(dir: &std::path::Path) -> Result<Option<[u8; 32]>> {
+    let identity = match transport::Identity::load(dir) {
+        Ok(identity) => identity,
+        Err(_) => return Ok(None),
+    };
+    match capture::seal_key(&identity.secret, &identity.machine_id.to_string()) {
+        Some(key) => Ok(Some(key)),
+        None => Err(AerieError::Config(
+            "the identity secret is not a 32-byte hex value, so a frame cannot be sealed"
+                .to_owned(),
+        )),
+    }
+}
+
+/// Opens one kept frame and writes the PNG to standard output or a file.
+///
+/// The command is the only way back to a frame: `--keep` seals it and nothing else on
+/// this machine holds the key. The audit row records that it was opened and which
+/// frame, never the pixels.
+fn agent_capture_show(
+    config_path: Option<&std::path::Path>,
+    frame: &str,
+    out: Option<&std::path::Path>,
+) -> Result<()> {
+    let config = AgentConfig::load(config_path)?;
+    config.validate()?;
+    let dir = data_dir(&config)?;
+    let key = capture_key(&dir)?.ok_or_else(|| {
+        AerieError::Config(
+            "there is no machine identity, so a sealed frame cannot be opened here".to_owned(),
+        )
+    })?;
+    let name = frame.trim();
+    if name.is_empty()
+        || name.contains(['/', '\\'])
+        || name.contains("..")
+        || name.contains(['\n', '\r'])
+    {
+        return Err(AerieError::Invalid(format!(
+            "{name} is not a frame identifier"
+        )));
+    }
+    let path = dir
+        .join("captures")
+        .join(format!("{name}.{}", capture::SEALED_EXTENSION));
+    let sealed = std::fs::read(&path)
+        .map_err(|e| AerieError::NotFound(format!("frame {name} in {}: {e}", path.display())))?;
+    let png = capture::open(&key, &sealed)?;
+    if let Some(out) = out {
+        std::fs::write(out, &png)
+            .map_err(|e| AerieError::Storage(format!("write {}: {e}", out.display())))?;
+        println!("{}", out.display());
+    } else {
+        use std::io::Write as _;
+        std::io::stdout()
+            .write_all(&png)
+            .map_err(|e| AerieError::Storage(format!("write the frame: {e}")))?;
+    }
+    if let Ok(store) = runtime()?.block_on(aerie_store::Store::open(&dir.join("aerie.db"))) {
+        let detail = serde_json::json!({ "sha256": name, "bytes": png.len() });
+        if let Err(error) = runtime()?.block_on(aerie_store::append_audit(
+            store.pool(),
+            None,
+            None,
+            "capture.exported",
+            &detail,
+        )) {
+            tracing::warn!(%error, "the audit row for a capture export failed");
+        }
+        runtime()?.block_on(store.close());
     }
     Ok(())
 }
