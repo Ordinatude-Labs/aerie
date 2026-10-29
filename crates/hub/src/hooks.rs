@@ -373,100 +373,323 @@ pub async fn poll_once(
         .poll_cursor;
     // A credential is opened here, used for this request, and dropped. It is never
     // logged, audited, or placed in a job.
-    let credential = match aerie_store::triggers::sealed_credential(pool, &trigger.id).await? {
-        Some((sealed, header)) => match open_credential(data_dir, &sealed, &header) {
-            Some(pair) => Some(pair),
-            None => {
-                // A credential that cannot be opened is a fault, not a poll with no
-                // credential: sending the request without it would ask the endpoint
-                // for data the connector is not entitled to, and the failure would be
-                // invisible.
-                aerie_store::triggers::record_poll(pool, &trigger.id, None, now + interval).await?;
-                aerie_store::append_audit(
-                    pool,
-                    None,
-                    None,
-                    "trigger.poll_failed",
-                    &serde_json::json!({
-                        "trigger": trigger.name,
-                        "trigger_id": trigger.id,
-                        "reason": "the connector credential cannot be opened",
-                    }),
-                )
-                .await?;
-                tracing::error!(
-                    trigger = %trigger.name,
-                    "a connector credential cannot be opened; the poll was not sent"
-                );
-                return Ok(());
-            }
-        },
-        None => None,
-    };
-    let credential_ref = credential
-        .as_ref()
-        .map(|(header, value)| (header.as_str(), value.as_str()));
-    match crate::poll::fetch(url, header, current.as_deref(), None, credential_ref).await {
-        Ok(body) => {
-            let cursor = cursor_of(&body, path);
-            let changed = cursor.is_some() && cursor != current;
-            aerie_store::triggers::record_poll(
-                pool,
-                &trigger.id,
-                cursor.as_deref(),
-                now + interval,
-            )
-            .await?;
-            if !changed {
-                tracing::debug!(trigger = %trigger.name, "a connector had nothing new");
-                return Ok(());
-            }
-            let event_id = cursor.unwrap_or_default();
-            aerie_store::append_audit(
-                pool,
-                None,
-                None,
-                "trigger.polled",
-                &serde_json::json!({
-                    "trigger": trigger.name,
-                    "trigger_id": trigger.id,
-                    "cursor": event_id,
-                }),
-            )
-            .await?;
-            match act(data_dir, pool, trigger, &event_id, now, Refusal::Gate).await {
-                Ok(Outcome::Accepted) => {
-                    tracing::info!(trigger = %trigger.name, cursor = %event_id, "a connector started work")
-                }
-                Ok(outcome) => {
-                    tracing::warn!(trigger = %trigger.name, ?outcome, "a connector did not start work")
-                }
-                Err(error) => {
-                    tracing::error!(%error, trigger = %trigger.name, "a connector failed")
-                }
-            }
-            Ok(())
+    let mut credential = match open_credential_for(data_dir, pool, &trigger.id).await {
+        Ok(credential) => credential,
+        Err(reason) => {
+            fail_poll(pool, trigger, now + interval, &reason).await?;
+            return Ok(());
         }
+    };
+    // An expired credential is renewed before the request rather than after a refusal.
+    let expired = aerie_store::triggers::credential_state(pool, &trigger.id)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|state| state.expires_at.is_some_and(|at| at <= now));
+    if expired && let Err(reason) = refresh(data_dir, pool, &trigger.id, now).await {
+        fail_poll(pool, trigger, now + interval, &reason).await?;
+        return Ok(());
+    }
+    let mut answer = poll_request(url, header, current.as_deref(), &credential).await;
+    // A `401` means the token expired before its stated time, which providers do. One
+    // refresh and one retry is the whole of the recovery: a loop would hammer the
+    // endpoint and the token issuer.
+    if matches!(&answer, Ok((401 | 403, _)))
+        && refresh(data_dir, pool, &trigger.id, now).await.is_ok()
+    {
+        credential = open_credential_for(data_dir, pool, &trigger.id)
+            .await
+            .unwrap_or(None);
+        answer = poll_request(url, header, current.as_deref(), &credential).await;
+    }
+    let (status, body) = match answer {
+        Ok(answer) => answer,
         Err(error) => {
             // The endpoint is somebody else's system. Its failure is recorded and the
             // next poll waits its interval, so a broken endpoint is not hammered.
-            aerie_store::triggers::record_poll(pool, &trigger.id, None, now + interval).await?;
-            aerie_store::append_audit(
+            fail_poll(pool, trigger, now + interval, &error.to_string()).await?;
+            return Ok(());
+        }
+    };
+    if status != 200 {
+        fail_poll(
+            pool,
+            trigger,
+            now + interval,
+            &format!("the endpoint answered {status}"),
+        )
+        .await?;
+        return Ok(());
+    }
+    let body: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(body) => body,
+        Err(error) => {
+            fail_poll(
                 pool,
-                None,
-                None,
-                "trigger.poll_failed",
-                &serde_json::json!({
-                    "trigger": trigger.name,
-                    "trigger_id": trigger.id,
-                    "reason": error.to_string(),
-                }),
+                trigger,
+                now + interval,
+                &format!("the answer was not JSON: {error}"),
             )
             .await?;
-            tracing::warn!(trigger = %trigger.name, %error, "a connector poll failed");
-            Ok(())
+            return Ok(());
+        }
+    };
+    let events = match events_of(&body, path) {
+        Ok(events) => events,
+        Err(reason) => {
+            // A schema the poller cannot read is a fault of the connector or of the
+            // operator's path, and it is refused rather than guessed at: work from a
+            // half-read answer is worse than no work.
+            fail_poll(pool, trigger, now + interval, &reason).await?;
+            return Ok(());
+        }
+    };
+    let cursor = cursor_of(&body, path);
+    let changed = cursor.is_some() && cursor != current;
+    aerie_store::triggers::record_poll(pool, &trigger.id, cursor.as_deref(), now + interval)
+        .await?;
+    if events.is_empty() {
+        tracing::debug!(trigger = %trigger.name, "a connector had nothing new");
+        return Ok(());
+    }
+    for event_id in events {
+        // An event that this connector already reported is skipped, so a poll that
+        // answers its whole window every time does not run its work twice.
+        match aerie_store::triggers::accept_event(
+            pool,
+            &trigger.id,
+            &event_id,
+            now,
+            CONNECTOR_WINDOW_SECS,
+        )
+        .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::debug!(trigger = %trigger.name, event = %event_id, "a connector repeated an event");
+                continue;
+            }
+            Err(error) => {
+                tracing::error!(%error, trigger = %trigger.name, "recording a connector event failed");
+                continue;
+            }
+        }
+        aerie_store::append_audit(
+            pool,
+            None,
+            None,
+            "trigger.polled",
+            &serde_json::json!({
+                "trigger": trigger.name,
+                "trigger_id": trigger.id,
+                "cursor": event_id,
+            }),
+        )
+        .await?;
+        match act(data_dir, pool, trigger, &event_id, now, Refusal::Gate).await {
+            Ok(Outcome::Accepted) => {
+                tracing::info!(trigger = %trigger.name, event = %event_id, "a connector started work")
+            }
+            Ok(outcome) => {
+                tracing::warn!(trigger = %trigger.name, event = %event_id, ?outcome, "a connector did not start work")
+            }
+            Err(error) => {
+                tracing::error!(%error, trigger = %trigger.name, "a connector failed")
+            }
         }
     }
+    if !changed && events_seen(&body) {
+        tracing::debug!(trigger = %trigger.name, "the cursor did not move and the events were already run");
+    }
+    Ok(())
+}
+
+/// How long a connector event identifier is remembered.
+///
+/// A connector that answers its whole window every poll repeats identifiers, so the
+/// memory has to outlive a poll interval by a lot. A week is longer than any window a
+/// connector this build supports would use, and the table is pruned on every poll.
+pub const CONNECTOR_WINDOW_SECS: i64 = 7 * 24 * 60 * 60;
+
+/// The most events one poll may carry.
+///
+/// A connector that answers thousands of events is either broken or being used to
+/// flood the queue, and both are refused with the number.
+pub const MAX_EVENTS_PER_POLL: usize = 50;
+
+/// Returns true when the body uses the events schema.
+///
+/// The schema is additive: a body with no `events` array is the single-cursor shape
+/// this build always had, and it keeps working.
+fn events_seen(body: &serde_json::Value) -> bool {
+    body.get("events").is_some()
+}
+
+/// Returns the identifiers one poll reported, in the order the connector gave them.
+///
+/// A body with an `events` array is the list shape: each entry is one event, and its
+/// `id` is what dedupe and the audit row use. A body with no `events` is the cursor
+/// shape, where a cursor that moved is one event.
+fn events_of(body: &serde_json::Value, path: &str) -> std::result::Result<Vec<String>, String> {
+    let Some(events) = body.get("events") else {
+        return Ok(cursor_of(body, path).into_iter().collect());
+    };
+    let Some(events) = events.as_array() else {
+        return Err("`events` is not an array".to_owned());
+    };
+    if events.len() > MAX_EVENTS_PER_POLL {
+        return Err(format!(
+            "the answer held {} events and a poll may carry {MAX_EVENTS_PER_POLL}",
+            events.len()
+        ));
+    }
+    let mut ids = Vec::with_capacity(events.len());
+    for (index, event) in events.iter().enumerate() {
+        let id = match event.get("id") {
+            Some(serde_json::Value::String(text)) if !text.is_empty() && text.len() <= 200 => {
+                text.clone()
+            }
+            Some(serde_json::Value::Number(number)) => number.to_string(),
+            _ => {
+                return Err(format!(
+                    "event {index} of `events` has no usable `id`; a string or a number is \n\
+                     what dedupe can use"
+                ));
+            }
+        };
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+/// Sends one poll request and returns its status and body.
+async fn poll_request(
+    url: &str,
+    header: &str,
+    cursor: Option<&str>,
+    credential: &Option<(String, String)>,
+) -> Result<(u16, Vec<u8>)> {
+    let pair = credential
+        .as_ref()
+        .map(|(header, value)| (header.as_str(), value.as_str()));
+    crate::poll::fetch_with_status(url, header, cursor, None, pair).await
+}
+
+/// Opens one trigger's credential, or says why it could not be opened.
+async fn open_credential_for(
+    data_dir: &Path,
+    pool: &sqlx::SqlitePool,
+    id: &str,
+) -> std::result::Result<Option<(String, String)>, String> {
+    let state = aerie_store::triggers::credential_state(pool, id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let Some(state) = state else {
+        return Ok(None);
+    };
+    match open_credential(data_dir, &state.sealed, &state.header) {
+        Some(pair) => Ok(Some(pair)),
+        None => Err("the connector credential cannot be opened".to_owned()),
+    }
+}
+
+/// Exchanges a refresh token for a new credential and seals what comes back.
+///
+/// The exchange is a JSON `POST` to the refresh URL with `grant_type` and
+/// `refresh_token`, and the answer is expected to hold `access_token` and, optionally,
+/// `expires_in` and a rotated `refresh_token`. Both the new credential and the rotated
+/// token are sealed; neither is logged.
+async fn refresh(
+    data_dir: &Path,
+    pool: &sqlx::SqlitePool,
+    id: &str,
+    now: i64,
+) -> std::result::Result<(), String> {
+    let state = aerie_store::triggers::credential_state(pool, id)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "there is no credential to refresh".to_owned())?;
+    let (Some(url), Some(sealed_token)) = (state.refresh_url, state.refresh_token) else {
+        return Err("this connector has no refresh URL or token".to_owned());
+    };
+    let master =
+        crate::cli::open_master_key(data_dir).map_err(|_| "the master key is not available")?;
+    let store =
+        aerie_store::SecretStore::new(&master).map_err(|_| "the store key is not available")?;
+    let token = store
+        .open(&sealed_token)
+        .map_err(|_| "the refresh token cannot be opened".to_owned())?;
+    let body = serde_json::json!({
+        "grant_type": "refresh_token",
+        "refresh_token": token.expose(),
+    });
+    let (status, answer) = crate::poll::post_raw(&url, &[], body.to_string().as_bytes())
+        .await
+        .map_err(|error| format!("the refresh endpoint could not be reached: {error}"))?;
+    if status != 200 {
+        return Err(format!("the refresh endpoint answered {status}"));
+    }
+    let answer: serde_json::Value = serde_json::from_slice(&answer)
+        .map_err(|_| "the refresh endpoint did not answer JSON".to_owned())?;
+    let Some(access) = answer["access_token"].as_str() else {
+        return Err("the refresh answer held no access_token".to_owned());
+    };
+    let sealed = store
+        .seal(access)
+        .map_err(|_| "the new credential could not be sealed".to_owned())?;
+    let rotated = match answer["refresh_token"].as_str() {
+        Some(value) => Some(
+            store
+                .seal(value)
+                .map_err(|_| "the rotated refresh token could not be sealed".to_owned())?,
+        ),
+        None => None,
+    };
+    let expires_at = answer["expires_in"]
+        .as_i64()
+        .map(|seconds| now + seconds.clamp(1, 30 * 24 * 60 * 60));
+    aerie_store::triggers::renew_credential(pool, id, &sealed, rotated.as_deref(), expires_at)
+        .await
+        .map_err(|error| error.to_string())?;
+    aerie_store::append_audit(
+        pool,
+        None,
+        None,
+        "trigger.refreshed",
+        &serde_json::json!({
+            "trigger_id": id,
+            "expires_at": expires_at,
+            "rotated": rotated.is_some(),
+        }),
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    tracing::info!(trigger_id = %id, "a connector credential was refreshed");
+    Ok(())
+}
+
+/// Records a failed poll and waits the interval.
+async fn fail_poll(
+    pool: &sqlx::SqlitePool,
+    trigger: &aerie_store::triggers::Trigger,
+    next_at: i64,
+    reason: &str,
+) -> Result<()> {
+    aerie_store::triggers::record_poll(pool, &trigger.id, None, next_at).await?;
+    aerie_store::append_audit(
+        pool,
+        None,
+        None,
+        "trigger.poll_failed",
+        &serde_json::json!({
+            "trigger": trigger.name,
+            "trigger_id": trigger.id,
+            "reason": reason,
+        }),
+    )
+    .await?;
+    tracing::warn!(trigger = %trigger.name, reason, "a connector poll failed");
+    Ok(())
 }
 
 /// Opens one sealed credential, returning the header and value.
@@ -1376,6 +1599,258 @@ mod tests {
             assert!(
                 !row.contains("v1:"),
                 "the sealed value reached the audit chain: {row}"
+            );
+        }
+        fixture.store.close().await;
+    }
+
+    /// Creates a trigger whose command is a no-op, ready to poll.
+    async fn connector(
+        pool: &sqlx::SqlitePool,
+        name: &str,
+        url: &str,
+    ) -> aerie_store::triggers::Trigger {
+        let argv = vec!["date".to_owned()];
+        aerie_store::triggers::create(
+            pool,
+            &NewTrigger {
+                name,
+                machine_id: None,
+                argv: &argv,
+                cwd: "/tmp",
+                container: None,
+                require_keys: &[],
+                filter: None,
+                on_event: None,
+            },
+        )
+        .await
+        .unwrap();
+        aerie_store::triggers::set_poll(pool, name, url, 60, "next", "X-Cursor", 0)
+            .await
+            .unwrap()
+    }
+
+    /// Serves the bodies in order, one per accepted connection.
+    async fn serve_bodies(bodies: Vec<String>) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for body in bodies {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                let mut buffer = vec![0u8; 4096];
+                let _ = stream.read(&mut buffer).await;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        address
+    }
+
+    #[tokio::test]
+    async fn a_connector_runs_each_event_once_even_when_the_window_is_repeated() {
+        let fixture = fixture().await;
+        // The same window twice, then a new one: a real endpoint that answers its whole
+        // list every poll must not run the same work twice.
+        let address = serve_bodies(vec![
+            r#"{"next":"2","events":[{"id":"e1"},{"id":"e2"}]}"#.to_owned(),
+            r#"{"next":"2","events":[{"id":"e1"},{"id":"e2"}]}"#.to_owned(),
+            r#"{"next":"3","events":[{"id":"e2"},{"id":"e3"}]}"#.to_owned(),
+        ])
+        .await;
+        let trigger = connector(
+            &fixture.pool,
+            "connector",
+            &format!("http://127.0.0.1:{}/items", address.port()),
+        )
+        .await;
+        // Each poll is a minute after the one before, which is what a real interval
+        // looks like: dedupe has to outlive the poll, not just the second.
+        let now = now_unix();
+        for index in 0..3 {
+            poll_once(
+                fixture.dir.path(),
+                &fixture.pool,
+                &trigger,
+                now + index * 60,
+            )
+            .await
+            .unwrap();
+        }
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT detail_json FROM audit_events WHERE action = 'trigger.polled' ORDER BY id",
+        )
+        .fetch_all(&fixture.pool)
+        .await
+        .unwrap();
+        let ids: Vec<String> = ids
+            .iter()
+            .map(|row| {
+                let value: serde_json::Value = serde_json::from_str(row).unwrap();
+                value["cursor"].as_str().unwrap_or_default().to_owned()
+            })
+            .collect();
+        assert_eq!(ids, vec!["e1", "e2", "e3"], "each event ran once");
+        let after = get_by_name(&fixture.pool, "connector").await.unwrap();
+        assert_eq!(after.poll_cursor.as_deref(), Some("3"));
+        fixture.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_event_without_an_id_and_a_flood_are_both_refused() {
+        let fixture = fixture().await;
+        let mut flood = String::from("{\"next\":\"2\",\"events\":[");
+        for index in 0..MAX_EVENTS_PER_POLL + 1 {
+            if index > 0 {
+                flood.push(',');
+            }
+            flood.push_str(&format!("{{\"id\":\"{index}\"}}"));
+        }
+        flood.push_str("]}");
+        let address = serve_bodies(vec![
+            r#"{"next":"2","events":[{"summary":"no id"}]}"#.to_owned(),
+            flood,
+        ])
+        .await;
+        let trigger = connector(
+            &fixture.pool,
+            "connector",
+            &format!("http://127.0.0.1:{}/items", address.port()),
+        )
+        .await;
+        for _ in 0..2 {
+            poll_once(fixture.dir.path(), &fixture.pool, &trigger, now_unix())
+                .await
+                .unwrap();
+        }
+        let reasons: Vec<String> = sqlx::query_scalar(
+            "SELECT detail_json FROM audit_events WHERE action = 'trigger.poll_failed' ORDER BY id",
+        )
+        .fetch_all(&fixture.pool)
+        .await
+        .unwrap();
+        assert_eq!(reasons.len(), 2, "both answers were refused");
+        assert!(reasons[0].contains("no usable"), "{}", reasons[0]);
+        assert!(reasons[1].contains("may carry 50"), "{}", reasons[1]);
+        let polls: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM audit_events WHERE action = 'trigger.polled'")
+                .fetch_one(&fixture.pool)
+                .await
+                .unwrap();
+        assert_eq!(polls, 0, "a refused schema starts nothing");
+        // The cursor did not move either, so the same window is asked for again.
+        let after = get_by_name(&fixture.pool, "connector").await.unwrap();
+        assert_eq!(after.poll_cursor, None);
+        fixture.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_expired_credential_is_refreshed_and_the_new_one_is_used() {
+        let fixture = fixture().await;
+        // The poll endpoint refuses the first token and accepts the second.
+        let poll_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let poll_address = poll_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for answer in 0..2 {
+                let Ok((mut stream, _)) = poll_listener.accept().await else {
+                    return;
+                };
+                use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                let mut buffer = vec![0u8; 4096];
+                let read = stream.read(&mut buffer).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..read]).into_owned();
+                let response = if answer == 0 {
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n".to_owned()
+                } else if request.contains("old-token") {
+                    // The hub asked again with the token it already had.
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n".to_owned()
+                } else {
+                    let body = r#"{"next":"5"}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                };
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        let refresh_address = serve_bodies(vec![
+            r#"{"access_token":"new-token","expires_in":3600}"#.to_owned(),
+        ])
+        .await;
+
+        let trigger = connector(
+            &fixture.pool,
+            "guarded",
+            &format!("http://127.0.0.1:{}/items", poll_address.port()),
+        )
+        .await;
+        let store = aerie_store::SecretStore::new(&fixture.master).unwrap();
+        let sealed = store.seal("old-token").unwrap();
+        aerie_store::triggers::set_credential(&fixture.pool, "guarded", "Authorization", &sealed)
+            .await
+            .unwrap();
+        let refresh_token = store.seal("refresh-one").unwrap();
+        aerie_store::triggers::set_refresh(
+            &fixture.pool,
+            "guarded",
+            Some(&format!(
+                "http://127.0.0.1:{}/token",
+                refresh_address.port()
+            )),
+            Some(&refresh_token),
+            None,
+        )
+        .await
+        .unwrap();
+
+        poll_once(fixture.dir.path(), &fixture.pool, &trigger, now_unix())
+            .await
+            .unwrap();
+        let after = get_by_name(&fixture.pool, "guarded").await.unwrap();
+        assert_eq!(
+            after.poll_cursor.as_deref(),
+            Some("5"),
+            "the poll succeeded with the refreshed credential"
+        );
+        let refreshed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_events WHERE action = 'trigger.refreshed'",
+        )
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+        assert_eq!(refreshed, 1);
+        // The new credential is sealed, and neither token is anywhere in the chain.
+        let state = aerie_store::triggers::credential_state(&fixture.pool, &trigger.id)
+            .await
+            .unwrap()
+            .expect("a credential");
+        assert_eq!(store.open(&state.sealed).unwrap().expose(), "new-token");
+        assert!(state.expires_at.is_some(), "the expiry was recorded");
+        let rows: Vec<String> = sqlx::query_scalar("SELECT detail_json FROM audit_events")
+            .fetch_all(&fixture.pool)
+            .await
+            .unwrap();
+        for row in rows {
+            assert!(
+                !row.contains("old-token"),
+                "a token reached the chain: {row}"
+            );
+            assert!(
+                !row.contains("new-token"),
+                "a token reached the chain: {row}"
+            );
+            assert!(
+                !row.contains("refresh-one"),
+                "a token reached the chain: {row}"
             );
         }
         fixture.store.close().await;

@@ -637,6 +637,15 @@ pub enum TriggerAction {
         /// Read the credential from standard input.
         #[arg(long)]
         stdin: bool,
+        /// Where a new credential comes from once this one expires.
+        #[arg(long)]
+        refresh_url: Option<String>,
+        /// Read the refresh token from the second line of standard input.
+        #[arg(long)]
+        refresh_stdin: bool,
+        /// How long this credential lasts, in seconds.
+        #[arg(long)]
+        expires_in: Option<i64>,
     },
     /// Print the signature for a body, so an integration can be checked by hand.
     Sign {
@@ -5859,6 +5868,9 @@ async fn run_trigger(
             name,
             header,
             stdin,
+            refresh_url,
+            refresh_stdin,
+            expires_in,
         } => {
             if !stdin {
                 return Err(AerieError::Invalid(
@@ -5867,31 +5879,84 @@ async fn run_trigger(
                 ));
             }
             use std::io::Read as _;
-            let mut value = String::new();
+            let mut input = String::new();
             std::io::stdin()
-                .read_to_string(&mut value)
+                .read_to_string(&mut input)
                 .map_err(|e| AerieError::Storage(format!("read the credential: {e}")))?;
-            let value = value.trim_end_matches(['\r', '\n']).to_owned();
+            // One pipe carries both secrets: the credential on the first line and, when
+            // a refresh is configured, the refresh token on the second. Neither is on
+            // the command line and neither is echoed.
+            let mut lines = input.lines().filter(|line| !line.trim().is_empty());
+            let value = lines.next().unwrap_or_default().trim().to_owned();
             if value.is_empty() {
                 return Err(AerieError::Invalid(
                     "the credential read from standard input is empty".to_owned(),
                 ));
             }
+            let refresh_value = lines.next().unwrap_or_default().trim().to_owned();
+            if refresh_stdin && refresh_value.is_empty() {
+                return Err(AerieError::Invalid(
+                    "--refresh-stdin needs the refresh token on the second line".to_owned(),
+                ));
+            }
+            if refresh_url.is_some() && !refresh_stdin {
+                return Err(AerieError::Invalid(
+                    "--refresh-url needs --refresh-stdin: a refresh URL without a token \
+                     cannot renew anything"
+                        .to_owned(),
+                ));
+            }
+            if refresh_url.is_none() && refresh_stdin {
+                return Err(AerieError::Invalid(
+                    "--refresh-stdin needs --refresh-url".to_owned(),
+                ));
+            }
             let master = open_master_key(data_dir)?;
-            let sealed = aerie_store::SecretStore::new(&master)?.seal(&value)?;
+            let store = aerie_store::SecretStore::new(&master)?;
+            let sealed = store.seal(&value)?;
             let trigger =
                 aerie_store::triggers::set_credential(pool, &name, &header, &sealed).await?;
+            let sealed_refresh = if refresh_stdin {
+                Some(store.seal(&refresh_value)?)
+            } else {
+                None
+            };
+            let expires_at = expires_in
+                .map(|seconds| aerie_core::now_unix() + seconds.clamp(1, 365 * 24 * 60 * 60));
+            let trigger = aerie_store::triggers::set_refresh(
+                pool,
+                &trigger.name,
+                refresh_url.as_deref(),
+                sealed_refresh.as_deref(),
+                expires_at,
+            )
+            .await?;
             // The audit row records that a credential exists and which header carries
-            // it, never the value.
+            // it, never the value. A refresh is recorded as a flag, not as its parts.
             append_audit(
                 pool,
                 Some(&actor),
                 trigger.machine_id.as_deref(),
                 "trigger.credential",
-                &json!({"trigger": trigger.name, "trigger_id": trigger.id, "header": header}),
+                &json!({
+                    "trigger": trigger.name,
+                    "trigger_id": trigger.id,
+                    "header": header,
+                    "refresh": refresh_url.is_some(),
+                    "expires_at": expires_at,
+                }),
             )
             .await?;
-            println!("{} sends {} from a sealed credential", trigger.name, header);
+            println!(
+                "{} sends {} from a sealed credential{}",
+                trigger.name,
+                header,
+                if refresh_url.is_some() {
+                    ", and renews it from the refresh URL"
+                } else {
+                    ""
+                }
+            );
             Ok(())
         }
         TriggerAction::Rotate { name } => {

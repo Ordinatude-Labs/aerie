@@ -102,6 +102,53 @@ The transport is deliberately narrow: `https` only, plaintext only on loopback (
 how a test stands a server up), no redirects, no request body, a 20-second timeout and a
 1 MiB response cap. A connector cannot be pointed at a host and then bounce to another.
 
+### A list of events in one poll
+
+A body may report more than one event. When the answer holds an `events` array, each entry
+is one event and the work runs once per entry:
+
+```
+{ "next": "c-9", "events": [ {"id": "a1"}, {"id": "a2"} ] }
+```
+
+- `id` is a string or a number and is what dedupe and the audit row use. An entry without a
+  usable `id`, or an `events` value that is not an array, is a **refused poll**: the answer
+  is recorded as `trigger.poll_failed` with the reason, nothing runs, and the cursor does not
+  move, so the same window is asked for again.
+- One poll carries at most 50 events. More is refused with the number in the reason, because
+  a connector that answers thousands is either broken or flooding the queue.
+- A repeated `id` is skipped: this connector made somewhere else in this store remembers
+  every identifier it has run for a week, so an endpoint that answers its whole window every
+  poll does not run the same work twice. The memory is the replay table, and it is pruned on
+  every poll.
+- `next` is the cursor as before. The single-cursor shape still works: a body with no
+  `events` is one event when its cursor moved, exactly as it was.
+
+### A credential that expires
+
+A credential can be given an expiry and a way to renew itself. Both secrets come from one
+pipe, the credential on the first line and the refresh token on the second:
+
+```
+printf '%s\n%s\n' "$ACCESS" "$REFRESH" | aerie-hub trigger credential from-api \
+  Authorization --stdin --refresh-url https://api.example.com/token \
+  --refresh-stdin --expires-in 3600
+```
+
+The hub then renews the credential without a person:
+
+- Before a poll, an expired credential is renewed. After a poll, a `401` or `403` renews it
+  once and retries once — one refresh and one retry, never a loop.
+- The exchange is a JSON `POST` to the refresh URL with
+  `{"grant_type":"refresh_token","refresh_token":"..."}`. The answer is expected to hold
+  `access_token` and may hold `expires_in` and a rotated `refresh_token`.
+- The new credential and any rotated refresh token are sealed with the store's data key.
+  Neither the old nor the new value reaches the audit chain: the row is `trigger.refreshed`
+  with the expiry and whether the token rotated.
+- A refusal from the refresh endpoint records `trigger.poll_failed` and the next poll waits
+  its interval. A connector in that state is visibly broken rather than silently asking for
+  data it is not entitled to.
+
 A connector that needs a credential gets one from standard input:
 
 ```
@@ -239,8 +286,8 @@ configured.
 
 - Event sources beyond online and offline: job failure, a file change in a root, a
   metric threshold.
-- A credential that expires: there is no refresh, so a rotated token is replaced by hand.
-- A connector response schema: the poller reads one cursor and ignores the rest.
+- A refresh that is not the OAuth 2.0 refresh grant: a provider with a different exchange
+  needs its own code.
 
 - A rate limit that is not a rolling minute: there is no per-hour or burst-shaped
   limit, and no separate budget for refused requests.

@@ -384,6 +384,130 @@ pub async fn sealed_credential(pool: &SqlitePool, id: &str) -> Result<Option<(St
     })
 }
 
+/// What a poll needs to know about a connector's credential.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Credential {
+    /// The sealed value the poll sends.
+    pub sealed: String,
+    /// The header that carries it.
+    pub header: String,
+    /// When it expires, when the provider said.
+    pub expires_at: Option<i64>,
+    /// Where a new one comes from, when a refresh token is stored.
+    pub refresh_url: Option<String>,
+    /// The sealed refresh token.
+    pub refresh_token: Option<String>,
+}
+
+/// Returns the credential state of one trigger.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when no trigger has that identifier.
+pub async fn credential_state(pool: &SqlitePool, id: &str) -> Result<Option<Credential>> {
+    /// One credential row, in the order the query selects its columns.
+    type Row = (
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+    );
+    let row: Option<Row> = sqlx::query_as(
+        "SELECT poll_credential, poll_credential_header, poll_credential_expires_at, \
+             poll_refresh_url, poll_refresh_token FROM triggers WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((sealed, header, expires_at, refresh_url, refresh_token)) = row else {
+        return Err(AerieError::NotFound(format!("trigger {id}")));
+    };
+    Ok(match (sealed, header) {
+        (Some(sealed), Some(header)) => Some(Credential {
+            sealed,
+            header,
+            expires_at,
+            // A refresh needs both halves, so a URL with no token is not a refresh.
+            refresh_url: refresh_url.filter(|_| refresh_token.is_some()),
+            refresh_token,
+        }),
+        _ => None,
+    })
+}
+
+/// Records where a credential is refreshed from and when it expires.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a refresh URL that is not `http(s)`, and
+/// [`AerieError::NotFound`] when no trigger has that name.
+pub async fn set_refresh(
+    pool: &SqlitePool,
+    name: &str,
+    refresh_url: Option<&str>,
+    sealed_refresh_token: Option<&str>,
+    expires_at: Option<i64>,
+) -> Result<Trigger> {
+    if let Some(url) = refresh_url {
+        let url = url.trim();
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            return Err(AerieError::Invalid(format!(
+                "the refresh URL {url} is not an http or https URL"
+            )));
+        }
+        if url.contains([' ', '\n', '\r']) {
+            return Err(AerieError::Invalid(
+                "a refresh URL holds no space or newline".to_owned(),
+            ));
+        }
+        if sealed_refresh_token.is_none_or(str::is_empty) {
+            return Err(AerieError::Invalid(
+                "a refresh URL needs a refresh token beside it".to_owned(),
+            ));
+        }
+    }
+    let result = sqlx::query(
+        "UPDATE triggers SET poll_refresh_url = ?, poll_refresh_token = ?, \
+         poll_credential_expires_at = ? WHERE name = ?",
+    )
+    .bind(refresh_url)
+    .bind(sealed_refresh_token)
+    .bind(expires_at)
+    .bind(name)
+    .execute(pool)
+    .await?;
+    if result.rows_affected() != 1 {
+        return Err(AerieError::NotFound(format!("trigger {name}")));
+    }
+    get_by_name(pool, name).await
+}
+
+/// Writes the credential a refresh produced, and when it expires.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the write fails.
+pub async fn renew_credential(
+    pool: &SqlitePool,
+    id: &str,
+    sealed: &str,
+    sealed_refresh_token: Option<&str>,
+    expires_at: Option<i64>,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE triggers SET poll_credential = ?, poll_credential_expires_at = ?, \
+         poll_refresh_token = COALESCE(?, poll_refresh_token) WHERE id = ?",
+    )
+    .bind(sealed)
+    .bind(expires_at)
+    .bind(sealed_refresh_token)
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Adds a connector poll to an existing trigger.
 ///
 /// # Errors
