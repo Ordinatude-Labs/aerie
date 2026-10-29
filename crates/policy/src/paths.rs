@@ -169,9 +169,24 @@ fn matches_any(entries: &[&'static str], path: &Path) -> bool {
 
 fn matches_one(entry: &str, path: &Path) -> bool {
     if let Some(entry_path) = entry.strip_prefix("~/") {
-        // A home-relative entry matches the same tail under any home directory.
-        // The agent resolves the real home and repeats the check.
-        return path.to_string_lossy().contains(&format!("/{entry_path}"));
+        // A home-relative entry matches the same tail under any home directory. The
+        // comparison walks components and not the rendered string: on Windows a path
+        // renders with backslashes, so a `contains("/.aws")` check never matched there
+        // and a credential read was classified R0 - a policy that failed open on a
+        // platform rather than refusing.
+        let wanted: Vec<&str> = entry_path.split('/').collect();
+        let parts: Vec<String> = path
+            .components()
+            .filter_map(|component| match component {
+                Component::Normal(name) => name.to_str().map(str::to_owned),
+                _ => None,
+            })
+            .collect();
+        return !wanted.is_empty()
+            && parts.len() >= wanted.len()
+            && parts
+                .windows(wanted.len())
+                .any(|window| window.iter().zip(&wanted).all(|(part, want)| part == want));
     }
     if !entry.contains('/') {
         // A bare entry names a file or an extension: `id_rsa`, `.pem`, `.env`.
@@ -189,6 +204,22 @@ fn matches_one(entry: &str, path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_home_entry_matches_on_components_and_not_on_a_separator() {
+        // The check compares components, so it does not depend on how a platform
+        // renders a path. `.awsX` is not `.aws`, which the substring version would have
+        // accepted.
+        assert!(is_protected(
+            Path::new("/home/u/.aws/credentials"),
+            &[]
+        ));
+        assert!(!is_protected(
+            Path::new("/home/u/.awsX/credentials"),
+            &[]
+        ));
+        assert!(is_protected(Path::new("/root/.ssh/id_ed25519"), &[]));
+    }
 
     #[test]
     fn normalize_folds_dot_and_parent() {
