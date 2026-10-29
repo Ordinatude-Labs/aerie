@@ -1406,6 +1406,63 @@ fi
   exit 1
 }
 
+# Quiet hours hold a notification and the digest says what it held. The window
+# covers the whole day here, so the test does not depend on the hour it runs at.
+step "a rule with quiet hours holds its notification"
+"$hub" --data-dir "$dir" notify rule add quiet-jobs --action job.finished \
+  --filter status=failed --severity warning --target local --cooldown 0 \
+  --quiet "00:00-23:59" --timezone UTC >"$dir/quiet-rule.out" 2>"$dir/quiet-rule.err" || {
+    echo "$prog: adding the quiet rule failed" >&2
+    sed -n '1,20p' "$dir/quiet-rule.err" >&2
+    exit 1
+  }
+before_quiet=$(grep -c "job.finished: failed" "$dir/hub.log" || true)
+if "$hub" --data-dir "$dir" run --timeout 30 --machine "$machine" --cwd "$dir" \
+  -- ls /nonexistent-aerie >"$dir/quiet-fail.out" 2>"$dir/quiet-fail.err"; then
+  echo "$prog: a command that exits 2 was reported as a success" >&2
+  exit 1
+fi
+sleep 2
+after_quiet=$(grep -c "job.finished: failed" "$dir/hub.log" || true)
+if [ "$after_quiet" -ne "$before_quiet" ]; then
+  echo "$prog: a notification was sent during quiet hours" >&2
+  exit 1
+fi
+held=$("$hub" --data-dir "$dir" notify rule flush quiet-jobs 2>"$dir/flush.err") || {
+  echo "$prog: flushing the rule failed" >&2
+  sed -n '1,20p' "$dir/flush.err" >&2
+  exit 1
+}
+if [ "$held" != "sent" ]; then
+  echo "$prog: the flush said $held, so nothing was held" >&2
+  exit 1
+fi
+# The flush runs in the command-line process, so its line lands in its own
+# output, and the audit row is the fleet's record of it.
+if ! grep -q "held during quiet hours" "$dir/flush.err" "$dir/flush.out" 2>/dev/null; then
+  echo "$prog: the digest was not sent" >&2
+  sed -n '1,10p' "$dir/flush.err" >&2 || true
+  exit 1
+fi
+step "the held notification left as one digest"
+if [ "$("$hub" --data-dir "$dir" notify rule flush quiet-jobs 2>/dev/null)" != "nothing held" ]; then
+  echo "$prog: a second flush sent the same notifications again" >&2
+  exit 1
+fi
+"$hub" --data-dir "$dir" notify rule remove quiet-jobs >/dev/null 2>&1 || true
+
+step "quiet hours that start and end together are refused"
+if "$hub" --data-dir "$dir" notify rule add bad-hours --action job.finished \
+  --quiet "09:00-09:00" >"$dir/bad-hours.out" 2>"$dir/bad-hours.err"; then
+  echo "$prog: a window that covers nothing was accepted" >&2
+  exit 1
+fi
+if ! grep -q "cover nothing" "$dir/bad-hours.err"; then
+  echo "$prog: the refusal did not explain the window" >&2
+  sed -n '1,5p' "$dir/bad-hours.err" >&2
+  exit 1
+fi
+
 step "revoke the machine and prove it takes no work and cannot come back"
 # A job is running when the revocation lands. Revoking a machine stops it: a
 # machine that is no longer trusted does not finish the work it started.

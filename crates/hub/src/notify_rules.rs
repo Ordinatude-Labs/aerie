@@ -94,8 +94,22 @@ pub async fn tick(context: &HubContext, data_dir: &Path) -> Result<usize> {
             }
             let severity = Severity::parse(&rule.severity)?;
             let summary = summary_for(&action, machine.as_deref(), &detail);
+            // Quiet hours hold a notification instead of dropping it: the owner
+            // asked not to be woken, not to be kept ignorant.
+            if quiet_now(rule, now) {
+                notification_rules::hold(pool, &rule.id, &action, severity.as_str(), &summary, now)
+                    .await?;
+                continue;
+            }
+            // A window that has just closed sends what it held, as one digest.
+            if !notification_rules::held(pool, &rule.id).await?.is_empty() {
+                if flush(pool, data_dir, rule).await? {
+                    sent += 1;
+                }
+                continue;
+            }
             let note = Notification::new(&action, severity, &summary, None)?;
-            if send(context, data_dir, rule, &note).await? {
+            if send(pool, data_dir, rule, &note).await? {
                 notification_rules::mark_sent(pool, &rule.id, now).await?;
                 sent += 1;
             }
@@ -111,12 +125,11 @@ pub async fn tick(context: &HubContext, data_dir: &Path) -> Result<usize> {
 /// tries again once the cooldown allows it. A webhook rule with no secret is a
 /// configuration error and is skipped rather than sent unsigned.
 async fn send(
-    context: &HubContext,
+    pool: &sqlx::SqlitePool,
     data_dir: &Path,
     rule: &Rule,
     note: &Notification,
 ) -> Result<bool> {
-    let pool = context.store.pool();
     if !rule.is_webhook() {
         tracing::info!(rule = %rule.name, "{}", note.line());
         aerie_store::append_audit(
@@ -197,6 +210,83 @@ fn summary_for(action: &str, machine: Option<&str>, detail: &serde_json::Value) 
     line
 }
 
+/// Returns true when this rule is inside its quiet hours.
+///
+/// The window is minutes of the day in the rule's own zone, so a rule written in
+/// `Europe/London` keeps 22:00 local across a daylight-saving change.
+fn quiet_now(rule: &Rule, now: i64) -> bool {
+    if rule.quiet_start.is_none() || rule.quiet_end.is_none() {
+        return false;
+    }
+    let Ok(zone) = rule.zone() else {
+        return false;
+    };
+    let Some(local) =
+        chrono::DateTime::from_timestamp(now, 0).map(|stamp| stamp.with_timezone(&zone))
+    else {
+        return false;
+    };
+    use chrono::Timelike as _;
+    let minutes = i64::from(local.hour()) * 60 + i64::from(local.minute());
+    rule.quiet_at(minutes)
+}
+
+/// Sends what one rule held during quiet hours and clears it.
+///
+/// Returns true when the digest left. A digest that cannot be delivered keeps its
+/// rows, so the next attempt says the same thing.
+pub async fn flush(pool: &sqlx::SqlitePool, data_dir: &Path, rule: &Rule) -> Result<bool> {
+    let held = notification_rules::held(pool, &rule.id).await?;
+    if held.is_empty() {
+        return Ok(false);
+    }
+    let (severity, summary) = digest_of(&held);
+    let note = Notification::new(&rule.action, severity, &summary, None)?;
+    if send(pool, data_dir, rule, &note).await? {
+        notification_rules::clear_held(pool, &rule.id).await?;
+        notification_rules::mark_sent(pool, &rule.id, aerie_core::now_unix()).await?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+/// Returns the severity and the line of a digest.
+///
+/// The highest severity seen wins, so a digest of warnings and one critical is
+/// critical. The line names the count and the first few events, which is what a
+/// reader needs to decide whether to open the log.
+#[must_use]
+pub fn digest_of(held: &[(String, String, String, i64)]) -> (Severity, String) {
+    let mut worst = Severity::Info;
+    let mut events: Vec<&str> = Vec::new();
+    for (event, severity, _, _) in held {
+        let seen = Severity::parse(severity).unwrap_or(Severity::Info);
+        worst = match (worst, seen) {
+            (Severity::Critical, _) | (_, Severity::Critical) => Severity::Critical,
+            (Severity::Warning, _) | (_, Severity::Warning) => Severity::Warning,
+            _ => Severity::Info,
+        };
+        if !events.contains(&event.as_str()) {
+            events.push(event);
+        }
+    }
+    let shown: Vec<&str> = events.iter().take(3).copied().collect();
+    let more = events.len().saturating_sub(shown.len());
+    let mut line = format!(
+        "{} held during quiet hours: {}",
+        held.len(),
+        shown.join(", ")
+    );
+    if more > 0 {
+        line.push_str(&format!(
+            " and {more} other event{}",
+            if more == 1 { "" } else { "s" }
+        ));
+    }
+    (worst, line)
+}
+
 /// Returns true when this rule may send now.
 fn cooled(rule: &Rule, now: i64) -> bool {
     rule.cooled_down(now)
@@ -226,6 +316,58 @@ mod tests {
         assert!(
             !line.contains("/tmp"),
             "the summary carries no path: {line}"
+        );
+    }
+
+    #[test]
+    fn a_digest_names_the_count_the_events_and_the_worst_severity() {
+        let held = vec![
+            (
+                "job.finished".to_owned(),
+                "warning".to_owned(),
+                "one".to_owned(),
+                1,
+            ),
+            (
+                "job.finished".to_owned(),
+                "critical".to_owned(),
+                "two".to_owned(),
+                2,
+            ),
+            (
+                "schedule.paused".to_owned(),
+                "info".to_owned(),
+                "three".to_owned(),
+                3,
+            ),
+        ];
+        let (severity, line) = digest_of(&held);
+        assert_eq!(severity, Severity::Critical);
+        assert_eq!(
+            line,
+            "3 held during quiet hours: job.finished, schedule.paused"
+        );
+    }
+
+    #[test]
+    fn a_long_digest_counts_the_events_it_does_not_name() {
+        let held: Vec<(String, String, String, i64)> = ["a", "b", "c", "d", "e"]
+            .iter()
+            .enumerate()
+            .map(|(index, event)| {
+                (
+                    (*event).to_owned(),
+                    "info".to_owned(),
+                    "x".to_owned(),
+                    i64::try_from(index).unwrap(),
+                )
+            })
+            .collect();
+        let (severity, line) = digest_of(&held);
+        assert_eq!(severity, Severity::Info);
+        assert_eq!(
+            line,
+            "5 held during quiet hours: a, b, c and 2 other events"
         );
     }
 

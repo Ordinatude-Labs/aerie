@@ -1,7 +1,7 @@
 # Notifications
 
-Status: delivery and the rules over audit actions are built. Quiet hours and a digest are
-not, and this page says so rather than implying otherwise.
+Status: delivery, the rules over audit actions, quiet hours, and the digest are built. A
+retry with backoff is not, and this page says so rather than implying otherwise.
 
 A notification leaves the machine, so it is a fixed shape and a signed request. One command
 sends it, and the receiver can verify it with the same recipe a trigger uses.
@@ -43,6 +43,10 @@ printf '%s\n' "$SECRET" | aerie-hub --data-dir /var/lib/aerie notify rule add pa
   --action 'schedule.*' --severity warning \
   --target https://hooks.example.test/aerie --secret-stdin
 
+# Held between 22:00 and 07:00 London time, and sent as one digest after that.
+aerie-hub --data-dir /var/lib/aerie notify rule add overnight \
+  --action 'job.*' --severity warning --quiet 22:00-07:00 --timezone Europe/London
+
 aerie-hub --data-dir /var/lib/aerie notify rule list
 aerie-hub --data-dir /var/lib/aerie notify rule disable failed-jobs
 aerie-hub --data-dir /var/lib/aerie notify rule remove failed-jobs
@@ -55,6 +59,8 @@ aerie-hub --data-dir /var/lib/aerie notify rule remove failed-jobs
 | `--severity` | The severity the notification carries |
 | `--target` | `local`, or an `http(s)` URL with `--secret-stdin` |
 | `--cooldown` | Seconds between two sends of the same rule. Default 60, so a hundred failures is one notification |
+| `--quiet` | `HH:MM-HH:MM`, held instead of sent. Wraps midnight, so `22:00-07:00` is quiet at 23:00 and 06:00 |
+| `--timezone` | The IANA zone the window is in. Default `UTC` |
 
 The reader keeps a cursor in `notification_cursor` and never moves it back, so a restart
 resumes where it stopped. A rule added later starts at the present rather than replaying the
@@ -63,6 +69,27 @@ log. An action whose name starts with `notification` is skipped, so a rule canno
 The summary is built from the action, the audit row's `status`, and the machine, and never from
 the detail: a job's detail holds its argument vector and its working directory, and a
 notification leaves the machine.
+
+## Quiet hours and the digest
+
+A rule with `--quiet` does not drop what it matches. It holds the notification in
+`notification_pending` and the reader sends one digest when the window closes:
+
+```
+3 held during quiet hours: job.finished, schedule.paused
+```
+
+The digest carries the highest severity it held, so a mixed batch that holds one `critical`
+arrives as `critical`. Its summary names the count and up to three events and then says how
+many others there were. It is one notification, so the cooldown applies to it like any other.
+
+`aerie-hub notify rule flush <name>` sends what a rule is holding now and clears it. The
+reader calls the same function when the window closes, so the command line and the serving
+process cannot disagree about what a digest says. A second flush answers `nothing held`.
+
+The window is minutes of the day in the rule's zone, not a timer, so a rule written in
+`Europe/London` keeps 22:00 local across a daylight-saving change, and a hub that was down
+during the window sends the digest when it comes back rather than losing it.
 
 ## The payload
 
@@ -116,12 +143,13 @@ by the body alone.
 
 ## What is not built
 
-- **Quiet hours.** A rule sends whenever it matches. A window that suppresses a rule is the
-  next piece, and until it exists a cooldown is the only brake.
-- **A digest.** One rule, one message. A rule that fires often sends often, bounded by the
-  cooldown.
 - **Retries with backoff.** A failed delivery is logged and the rule is not marked as sent, so
-  the next tick tries again once the cooldown allows. There is no queue and no schedule.
+  the next tick tries again once the cooldown allows. There is no queue and no schedule, so a
+  receiver that is down does not retry faster or slower than the tick.
+- **A digest per day.** A digest leaves when a window closes, and a rule with no window never
+  produces one. There is no scheduled daily summary.
+- **A cap on held rows.** A rule that matches a thousand times during a quiet window keeps a
+  thousand rows until it flushes, and the digest names only three of them.
 - **A channel table.** A rule holds its own target, so two rules can address two receivers.
   There is no shared channel object, which keeps a secret with the rule that uses it.
 

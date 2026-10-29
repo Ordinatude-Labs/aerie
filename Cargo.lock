@@ -211,6 +211,7 @@ dependencies = [
  "aerie-policy",
  "aes-gcm",
  "argon2",
+ "chrono-tz",
  "ciborium",
  "ed25519-dalek",
  "hex",

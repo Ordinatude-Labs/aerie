@@ -784,6 +784,13 @@ pub enum RuleAction {
         /// Seconds between two sends of this rule.
         #[arg(long, default_value_t = 60)]
         cooldown: i64,
+        /// Quiet hours as `HH:MM-HH:MM`. A notification that matches is held and
+        /// leaves as one digest when the window closes.
+        #[arg(long)]
+        quiet: Option<String>,
+        /// The IANA zone the quiet hours are in. Default `UTC`.
+        #[arg(long, default_value = "UTC")]
+        timezone: String,
     },
     /// List the rules.
     List,
@@ -799,6 +806,11 @@ pub enum RuleAction {
     },
     /// Remove a rule.
     Remove {
+        /// The rule name.
+        name: String,
+    },
+    /// Send what a rule held during quiet hours, now.
+    Flush {
         /// The rule name.
         name: String,
     },
@@ -2949,6 +2961,8 @@ async fn run_notify(data_dir: &Path, pool: &sqlx::SqlitePool, action: NotifyActi
                 target,
                 secret_stdin,
                 cooldown,
+                quiet,
+                timezone,
             } => {
                 if filter.as_deref().is_some_and(|text| !text.contains('=')) {
                     return Err(AerieError::Invalid(
@@ -2978,6 +2992,7 @@ async fn run_notify(data_dir: &Path, pool: &sqlx::SqlitePool, action: NotifyActi
                     let master = open_master_key(data_dir)?;
                     Some(aerie_store::secret_store::SecretStore::new(&master)?.seal(secret)?)
                 };
+                let quiet = quiet_from(&quiet)?;
                 let id = aerie_store::notification_rules::add(
                     pool,
                     &name,
@@ -2987,6 +3002,7 @@ async fn run_notify(data_dir: &Path, pool: &sqlx::SqlitePool, action: NotifyActi
                     &target,
                     sealed.as_deref(),
                     cooldown,
+                    quiet.map(|(start, end)| (start, end, timezone.as_str())),
                 )
                 .await?;
                 let owner = current_owner(pool).await?;
@@ -3003,6 +3019,8 @@ async fn run_notify(data_dir: &Path, pool: &sqlx::SqlitePool, action: NotifyActi
                         "severity": severity.as_str(),
                         "target": target,
                         "cooldown_secs": cooldown,
+                        "quiet": quiet.map(|(start, end)| format!("{start}-{end}")),
+                        "timezone": timezone,
                     }),
                 )
                 .await?;
@@ -3033,6 +3051,19 @@ async fn run_notify(data_dir: &Path, pool: &sqlx::SqlitePool, action: NotifyActi
             }
             RuleAction::Disable { name } => set_rule_enabled(pool, &name, false).await,
             RuleAction::Enable { name } => set_rule_enabled(pool, &name, true).await,
+            RuleAction::Flush { name } => {
+                let rule = aerie_store::notification_rules::get(pool, &name)
+                    .await?
+                    .ok_or_else(|| AerieError::Invalid(format!("no rule named {name}")))?;
+                // The command line and the reader call the same function, so the
+                // two cannot disagree about what a digest says.
+                if crate::notify_rules::flush(pool, data_dir, &rule).await? {
+                    println!("sent");
+                } else {
+                    println!("nothing held");
+                }
+                Ok(())
+            }
             RuleAction::Remove { name } => {
                 aerie_store::notification_rules::remove(pool, &name).await?;
                 let owner = current_owner(pool).await?;
@@ -3048,6 +3079,38 @@ async fn run_notify(data_dir: &Path, pool: &sqlx::SqlitePool, action: NotifyActi
             }
         },
     }
+}
+
+/// Parses `HH:MM-HH:MM` into two minutes of the day.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the text is not two clock times.
+fn quiet_from(text: &Option<String>) -> Result<Option<(i64, i64)>> {
+    let Some(text) = text else {
+        return Ok(None);
+    };
+    let parse = |part: &str| -> Result<i64> {
+        let (hour, minute) = part.split_once(':').ok_or_else(|| {
+            AerieError::Invalid(format!("{part:?} is not a clock time like 22:00"))
+        })?;
+        let hour: i64 = hour
+            .parse()
+            .map_err(|_| AerieError::Invalid(format!("{hour:?} is not an hour")))?;
+        let minute: i64 = minute
+            .parse()
+            .map_err(|_| AerieError::Invalid(format!("{minute:?} is not a minute")))?;
+        if !(0..24).contains(&hour) || !(0..60).contains(&minute) {
+            return Err(AerieError::Invalid(format!(
+                "{part:?} is not a time of day"
+            )));
+        }
+        Ok(hour * 60 + minute)
+    };
+    let (start, end) = text
+        .split_once('-')
+        .ok_or_else(|| AerieError::Invalid("quiet hours are HH:MM-HH:MM".to_owned()))?;
+    Ok(Some((parse(start)?, parse(end)?)))
 }
 
 /// Enables or disables one rule and records the change.

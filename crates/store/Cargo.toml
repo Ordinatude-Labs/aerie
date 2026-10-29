@@ -20,6 +20,9 @@ serde_json.workspace = true
 sha2.workspace = true
 hex.workspace = true
 rand.workspace = true
+# A quiet-hours window is minutes of the day in an IANA zone, so the same rule
+# keeps its hours across a daylight-saving change.
+chrono-tz = "0.10.4"
 thiserror.workspace = true
 uuid.workspace = true
 aes-gcm.workspace = true
