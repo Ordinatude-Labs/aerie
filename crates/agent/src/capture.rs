@@ -788,15 +788,14 @@ mod tests {
 
     /// Reads a real screen.
     ///
-    /// This runs only when `AERIE_CAPTURE_TEST` is set, because a test that reads
+    /// This runs only when `AERIE_X11_TEST` is set, because a test that reads
     /// whichever display happens to be in the environment would photograph a
     /// developer's desktop. `scripts/capture-check.sh` sets it under Xvfb, and that
     /// is where the proof is.
     #[cfg(unix)]
     #[test]
     fn the_x11_backend_reads_the_screen() {
-        if std::env::var_os("AERIE_CAPTURE_TEST").is_none() || std::env::var_os("DISPLAY").is_none()
-        {
+        if std::env::var_os("AERIE_X11_TEST").is_none() || std::env::var_os("DISPLAY").is_none() {
             return;
         }
         let frame = X11Capture::screen()
@@ -819,13 +818,12 @@ mod tests {
 
     /// Reads one window that this test creates.
     ///
-    /// Gated the same way as the screen test: it runs only when `AERIE_CAPTURE_TEST` is
+    /// Gated the same way as the screen test: it runs only when `AERIE_X11_TEST` is
     /// set, because it puts a window on whatever display is in the environment.
     #[cfg(unix)]
     #[test]
     fn the_x11_backend_reads_one_window_and_not_the_screen() {
-        if std::env::var_os("AERIE_CAPTURE_TEST").is_none() || std::env::var_os("DISPLAY").is_none()
-        {
+        if std::env::var_os("AERIE_X11_TEST").is_none() || std::env::var_os("DISPLAY").is_none() {
             return;
         }
         use x11rb::connection::Connection as _;

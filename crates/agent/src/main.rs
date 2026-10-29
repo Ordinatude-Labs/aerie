@@ -12,6 +12,7 @@
 
 mod capture;
 mod clients;
+mod clipboard;
 mod config;
 mod container;
 mod doctor;
@@ -31,6 +32,7 @@ mod fsops;
 #[allow(dead_code)]
 mod guard;
 mod hold;
+mod input;
 mod integrity;
 mod landlock_sandbox;
 mod nft;
@@ -132,6 +134,38 @@ enum Command {
         #[arg(long, value_name = "PATH", requires = "show")]
         out: Option<std::path::PathBuf>,
     },
+    /// Read the clipboard, or put text on it.
+    ///
+    /// A read is a request to whichever window owns the selection, so it has a
+    /// deadline. A write owns the selection for its lifetime and then gives it back.
+    /// Content that looks like a secret is not printed without `--allow-sensitive`,
+    /// because a clipboard is how a secret is most often moved between windows.
+    Clipboard {
+        /// Set the clipboard from standard input instead of reading it.
+        #[arg(long)]
+        set: bool,
+        /// How long a write owns the clipboard, in seconds.
+        #[arg(long, value_name = "SECONDS", default_value_t = clipboard::DEFAULT_OWN_SECS)]
+        seconds: u64,
+        /// Print a text that looks like a secret instead of refusing it.
+        #[arg(long)]
+        allow_sensitive: bool,
+    },
+    /// Send input to the display, through XTEST.
+    ///
+    /// The whole input is one action and one audit row: the row records how many keys
+    /// or clicks and never the characters typed.
+    Input {
+        /// Type this text.
+        #[arg(long, value_name = "TEXT")]
+        text: Option<String>,
+        /// Press one key by name, as in `Return` or `Escape`.
+        #[arg(long, value_name = "KEYSYM")]
+        key: Option<String>,
+        /// Click at this position, as `X,Y`.
+        #[arg(long, value_name = "X,Y")]
+        click: Option<String>,
+    },
     /// Explain the decision for one command without running it.
     Explain {
         /// The command and its arguments.
@@ -227,6 +261,17 @@ fn main() -> ExitCode {
             None if purge => agent_capture_purge(cli.config.as_deref()),
             None => agent_capture(cli.config.as_deref(), keep, window.as_deref(), sensitive),
         },
+        Command::Clipboard {
+            set,
+            seconds,
+            allow_sensitive,
+        } => agent_clipboard(cli.config.as_deref(), set, seconds, allow_sensitive),
+        Command::Input { text, key, click } => agent_input(
+            cli.config.as_deref(),
+            text.as_deref(),
+            key.as_deref(),
+            click.as_deref(),
+        ),
         Command::Doctor { json } => agent_doctor(cli.config.as_deref(), json),
         Command::Panic { reason } => agent_panic(cli.config.as_deref(), &reason),
         Command::Resume => agent_resume(cli.config.as_deref()),
@@ -726,6 +771,153 @@ fn agent_capture(
     Ok(())
 }
 
+/// Refuses the clipboard on a machine that has not opted in.
+///
+/// The clipboard is off by default like the terminal and the file browser: it is a
+/// window into whatever the person on the machine copied last.
+fn clipboard_allowed(config: &AgentConfig) -> Result<()> {
+    if config.clients.clipboard {
+        return Ok(());
+    }
+    Err(AerieError::PolicyDenied(
+        "the clipboard is off on this machine; set clients.clipboard in the agent config"
+            .to_owned(),
+    ))
+}
+
+/// Refuses input injection on a machine that has not opted in.
+///
+/// Injection drives whatever has the focus, which is the strongest of the client
+/// surfaces, so it is the one with the least reason to be on by default.
+fn input_allowed(config: &AgentConfig) -> Result<()> {
+    if config.clients.input {
+        return Ok(());
+    }
+    Err(AerieError::PolicyDenied(
+        "input injection is off on this machine; set clients.input in the agent config".to_owned(),
+    ))
+}
+
+/// Reads the clipboard or writes it, and audits what was done without the content.
+fn agent_clipboard(
+    config_path: Option<&std::path::Path>,
+    set: bool,
+    seconds: u64,
+    allow_sensitive: bool,
+) -> Result<()> {
+    let config = AgentConfig::load(config_path)?;
+    config.validate()?;
+    clipboard_allowed(&config)?;
+    let dir = data_dir(&config)?;
+    let (action, detail, message) = if set {
+        use std::io::Read as _;
+        let mut text = String::new();
+        std::io::stdin()
+            .read_to_string(&mut text)
+            .map_err(|e| AerieError::Storage(format!("read the text: {e}")))?;
+        clipboard::set(&text, seconds)?;
+        let detail = serde_json::json!({
+            "bytes": text.len(),
+            "sha256": aerie_core::hash::sha256_hex(text.as_bytes()),
+            "owned_for_seconds": seconds,
+        });
+        (
+            "clipboard.write",
+            detail,
+            format!("wrote {} bytes to the clipboard", text.len()),
+        )
+    } else {
+        let read = clipboard::read()?;
+        let detail = serde_json::json!({
+            "bytes": read.text.len(),
+            "sha256": aerie_core::hash::sha256_hex(read.text.as_bytes()),
+            "sensitive": read.sensitive.is_some(),
+        });
+        if let Some(reason) = read.sensitive {
+            // The content is not printed and not stored: the row says a secret was
+            // there, and the operator decides what to do about it.
+            if !allow_sensitive {
+                audit_clipboard(&dir, "clipboard.read", &detail);
+                return Err(AerieError::PolicyDenied(format!(
+                    "the clipboard holds {reason}; pass --allow-sensitive to print it anyway"
+                )));
+            }
+        }
+        println!("{}", read.text);
+        (
+            "clipboard.read",
+            detail,
+            format!("read {} bytes from the clipboard", read.text.len()),
+        )
+    };
+    audit_clipboard(&dir, action, &detail);
+    println!("{message}");
+    Ok(())
+}
+
+/// Writes one clipboard audit row.
+fn audit_clipboard(dir: &std::path::Path, action: &str, detail: &serde_json::Value) {
+    let Ok(runtime) = runtime() else {
+        return;
+    };
+    let Ok(store) = runtime.block_on(aerie_store::Store::open(&dir.join("aerie.db"))) else {
+        return;
+    };
+    if let Err(error) = runtime.block_on(aerie_store::append_audit(
+        store.pool(),
+        None,
+        None,
+        action,
+        detail,
+    )) {
+        tracing::warn!(%error, "the audit row for a clipboard action failed");
+    }
+    runtime.block_on(store.close());
+}
+
+/// Sends one input action and audits the summary.
+fn agent_input(
+    config_path: Option<&std::path::Path>,
+    text: Option<&str>,
+    key: Option<&str>,
+    click: Option<&str>,
+) -> Result<()> {
+    let config = AgentConfig::load(config_path)?;
+    config.validate()?;
+    input_allowed(&config)?;
+    if !input::available()? {
+        return Err(AerieError::Config(
+            "this display does not offer the XTEST extension, so input cannot be sent".to_owned(),
+        ));
+    }
+    let dir = data_dir(&config)?;
+    let action = match (text, key, click) {
+        (None, None, None) => {
+            return Err(AerieError::Invalid(
+                "give --text, --key, or --click: an input command does nothing on its own"
+                    .to_owned(),
+            ));
+        }
+        (Some(text), None, None) => input::Action::Text(text.to_owned()),
+        (None, Some(key), None) => input::Action::Key(key.to_owned()),
+        (None, None, Some(click)) => input::Action::Click(input::Point::parse(click)?),
+        _ => {
+            return Err(AerieError::Invalid(
+                "give one of --text, --key, or --click, not two".to_owned(),
+            ));
+        }
+    };
+    let summary = action.summary();
+    input::send(&action)?;
+    audit_clipboard(
+        &dir,
+        "input.sent",
+        &serde_json::json!({ "summary": summary }),
+    );
+    println!("{summary}");
+    Ok(())
+}
+
 /// The backend one capture uses.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Backend {
@@ -907,6 +1099,37 @@ fn egress_probe() -> Result<()> {
 mod tests {
     use super::*;
     use crate::config::AgentConfig;
+
+    #[test]
+    fn the_clipboard_and_input_are_off_until_the_config_allows_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("agent.json");
+        std::fs::write(
+            &config,
+            format!(
+                r#"{{"hub_url":"ws://127.0.0.1:1","data_dir":"{}"}}"#,
+                dir.path().join("data").display()
+            ),
+        )
+        .unwrap();
+        let loaded = AgentConfig::load(Some(&config)).unwrap();
+        let error = clipboard_allowed(&loaded).unwrap_err();
+        assert!(error.to_string().contains("clients.clipboard"), "{error}");
+        let error = input_allowed(&loaded).unwrap_err();
+        assert!(error.to_string().contains("clients.input"), "{error}");
+        // The flags are what the decision reads, and nothing else.
+        std::fs::write(
+            &config,
+            format!(
+                r#"{{"hub_url":"ws://127.0.0.1:1","data_dir":"{}","clients":{{"input":true,"clipboard":true}}}}"#,
+                dir.path().join("data").display()
+            ),
+        )
+        .unwrap();
+        let loaded = AgentConfig::load(Some(&config)).unwrap();
+        clipboard_allowed(&loaded).unwrap();
+        input_allowed(&loaded).unwrap();
+    }
 
     #[test]
     fn a_wayland_session_uses_the_portal_and_an_x11_one_does_not() {

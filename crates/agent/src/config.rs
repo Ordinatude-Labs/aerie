@@ -46,6 +46,12 @@ pub struct ClientsConfig {
     /// Offer a file browser.
     #[serde(default)]
     pub files: bool,
+    /// Allow the clipboard to be read and written.
+    #[serde(default)]
+    pub clipboard: bool,
+    /// Allow input injection, which drives whatever has the focus.
+    #[serde(default)]
+    pub input: bool,
 }
 
 /// Paths that a hardened agent refuses as a job root, because a root there is

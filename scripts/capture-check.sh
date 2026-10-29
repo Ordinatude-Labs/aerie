@@ -11,9 +11,12 @@ if ! command -v xvfb-run >/dev/null 2>&1; then
   echo "capture-check: xvfb-run is not installed; skipping. Install with: apt-get install xvfb" >&2
   exit 0
 fi
-AERIE_CAPTURE_TEST=1 xvfb-run -a -s "-screen 0 320x240x24" \
-  cargo test -p aerie-agent --bin aerie-agent capture::tests::the_x11_backend \
-  -- --nocapture --test-threads=1
+# Every test that touches a display is gated on `AERIE_X11_TEST`, which only a
+# script that has started its own Xvfb sets: a developer's own session is not a
+# fixture, and one of these tests sends a key press.
+AERIE_X11_TEST=1 xvfb-run -a -s "-screen 0 320x240x24" \
+  cargo test -p aerie-agent --bin aerie-agent \
+  -- --nocapture --test-threads=1 capture::tests::the_x11_backend clipboard::tests input::tests
 
 # The command has to work as well as the backend, and the frame it keeps has to be
 # sealed: the file on disk must not hold the PNG, and `--show` must give it back. The
@@ -37,7 +40,7 @@ cat >"$dir/data/machine.json" <<IDENTITY
 }
 IDENTITY
 chmod 600 "$dir/data/machine.json"
-out=$(AERIE_CAPTURE_TEST=1 xvfb-run -a -s "-screen 0 320x240x24" \
+out=$(AERIE_X11_TEST=1 xvfb-run -a -s "-screen 0 320x240x24" \
   "$binary" --config "$dir/agent.json" capture --keep)
 sha=$(printf '%s' "$out" | head -1)
 sealed=$(ls "$dir/data/captures")
@@ -56,7 +59,7 @@ head -c 9 "$dir/data/captures/$sealed" | grep -q "AERIE-CAP" || {
   echo "capture-check: the kept frame is not a sealed frame" >&2
   exit 1
 }
-AERIE_CAPTURE_TEST=1 xvfb-run -a -s "-screen 0 320x240x24" \
+AERIE_X11_TEST=1 xvfb-run -a -s "-screen 0 320x240x24" \
   "$binary" --config "$dir/agent.json" capture --show "$sha" --out "$dir/back.png" >/dev/null
 head -c 4 "$dir/back.png" | grep -q PNG || {
   echo "capture-check: the frame that came back is not a PNG" >&2

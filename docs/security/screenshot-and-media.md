@@ -1,6 +1,7 @@
 # Screenshots and media
 
-Status: draft.
+Status: screenshots are built and proved; the clipboard and input injection are built and proved
+under Xvfb; audio and video are not built, and this page says what each needs.
 
 Capture is visible and audited. A capture that holds sensitive data is quarantined and the owner decides to delete it or keep it. Audio, video, clipboard, and input events are off by default.
 
@@ -41,6 +42,9 @@ nothing. See [threat-model.md, Decisions](threat-model.md#decisions).
 | `--window <id>` or `--window active` | Reads one window instead of the screen. `active` asks the window manager, and a display without one refuses with the reason rather than capturing the root and calling it focused |
 | `--sensitive` | Quarantines the frame instead of keeping it: sealed into `<data-dir>/captures/quarantine`, deleted after fifteen minutes, audited as `capture.quarantined` |
 | `capture --purge` | Removes every quarantined frame now and audits `capture.purged` with the count |
+| `aerie-agent clipboard` | Reads the `CLIPBOARD` selection as `UTF8_STRING` with a five-second deadline and a 1 MiB cap, or owns it from standard input for `--seconds`. Off unless `clients.clipboard` is set. The audit row holds the size, the hash, and whether the text looked sensitive — never the text |
+| `aerie-agent input --text\|--key\|--click` | Sends input through XTEST. Off unless `clients.input` is set. One audit row per action with a summary — how many characters, which key name, which position — and never the characters. There is no observation path: this module cannot read the keyboard |
+| Sensitive clipboard text | A text that looks like a private key, a provider token, a long hex value, or a long base64-shaped value is refused unless `--allow-sensitive` is passed, and the refusal is audited. The check is a shape and not a guarantee, which the page says rather than implying a scan |
 | Wayland | Built over the portal. Proved against a fake portal on a private session bus by `scripts/portal-check.sh`, which the gate runs. Not proved against a real compositor: no Wayland session exists on a build host |
 
 ## Encryption at rest, and the key that is used
@@ -67,6 +71,15 @@ brought back.
 
 ## Open items
 
+- Audio. It needs a capture device and a portal or an audio server to read from, and neither can
+  be proved on a build host: a test that records silence would prove the plumbing and not the
+  capability. The plan's `ui.audio_capture` has no code behind it.
+- Video. A playable file needs an encoder in the binary, which is a dependency decision of its own.
+  What exists is a frame: `capture --window active` repeated is not a video and this page does not
+  call it one.
+- Clipboard quarantine for a secret. A match is refused and audited; it is not moved into the
+  sealed quarantine directory that a screenshot uses, because the person who copied it is still
+  holding it in the window it came from.
 - A Wayland capture on a real compositor. The portal call, the answer, and the file removal
   are proved against a fake portal on a private session bus; the compositor half needs a
   Wayland host this build environment does not have.

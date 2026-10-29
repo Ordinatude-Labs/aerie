@@ -1031,6 +1031,7 @@ mod tests {
             clients: crate::config::ClientsConfig {
                 pty: true,
                 files: false,
+                ..crate::config::ClientsConfig::default()
             },
             ..AgentConfig::default()
         };

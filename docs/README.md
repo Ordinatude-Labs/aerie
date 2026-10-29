@@ -45,7 +45,7 @@ This folder is the design source of record. A code change that alters behaviour 
 | [persistence-guard.md](security/persistence-guard.md) | The baseline and the revert of an unapproved persistence change, with the latency it does not hide. |
 | [supply-chain.md](security/supply-chain.md) | Install verification, signatures, SBOM, updates. |
 | [asset-protection.md](security/asset-protection.md) | Key hierarchy, envelope encryption, unlock methods, rotation, loss. |
-| [screenshot-and-media.md](security/screenshot-and-media.md) | Capture, sensitive-data handling, consent. |
+| [screenshot-and-media.md](security/screenshot-and-media.md) | Capture, the clipboard, input injection, sensitive-data handling, and what is not built. |
 | [egress-and-sandbox.md](security/egress-and-sandbox.md) | Egress policy, sandbox floors, backends. |
 
 ## Components

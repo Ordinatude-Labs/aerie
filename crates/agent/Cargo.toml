@@ -26,7 +26,9 @@ ed25519-dalek = { version = "2", features = ["serde"] }
 # A screenshot is read from the X server over its own protocol, so the agent
 # speaks X11 itself rather than depending on a command-line tool that may not be
 # installed. The pure-Rust connection needs no unsafe code and no libX11.
-x11rb = { version = "0.13", default-features = false }
+# The core protocol is enough for a screenshot and a clipboard selection. Input
+# injection is the XTEST extension, which is why it is named.
+x11rb = { version = "0.13", default-features = false, features = ["xtest"] }
 # The frame is encoded as PNG before it is hashed or written.
 png = "0.17"
 rand.workspace = true
