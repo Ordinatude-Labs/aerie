@@ -45,6 +45,11 @@ right to act.**
    instead of `try_get::<i64, _>`, because SQLite's INTEGER and Postgres's BIGINT are not the
    same type to `Any`. Queries are written in the common subset; the readiness script lists
    every construct that is not in it, and the list is worked down to zero.
+   Two facts measured since this decision was written constrain it further, and both are
+   under "What `Any` can carry" below: the driver does not translate placeholders, so every
+   query is rewritten from `?` to `$1`, `$2`, …; and it decodes only nine types, so the
+   Postgres schema uses the same `TEXT`, `INTEGER`, `REAL`, and `BLOB` the SQLite schema
+   already uses rather than Postgres's own types.
 3. **`STRICT` is not replaced.** Postgres columns are typed, which is what `STRICT` was
    buying in SQLite. The Postgres DDL names real types; the SQLite DDL keeps `STRICT` and
    nothing changes there.
@@ -66,6 +71,39 @@ right to act.**
 6. **SQLite stays, with one hub.** A SQLite deployment refuses a second hub at startup with
    the reason: the file is a single-writer store and a lease in it that two processes cannot
    both reach is not a lease. The doctor says which mode a deployment is in.
+
+## What `Any` can carry
+
+Both limits below were measured against PostgreSQL 16 and `sqlx` 0.8.6 with `AnyPool`
+before any of the store was converted, because a pool swap that turns out not to work is a
+pool swap that has to be undone across forty-seven files.
+
+**Placeholders are not translated.** `SELECT CAST(? AS BIGINT)` is a syntax error at
+Postgres, because the driver sends the statement unchanged. `$1` is accepted by both: it is
+a positional parameter to Postgres, and SQLite treats `$1` as a named parameter, so the same
+text binds the same way in both. `$1` used twice works in both and means one parameter.
+`LIMIT $1` and `OFFSET $1` infer their type from context and need no cast. So every query
+is rewritten from `?` to `$1`, `$2`, … in order of appearance, which preserves meaning
+because a repeated `?` was two parameters and `$1` repeated is one. There are 356 SQL
+literals holding a `?` across 47 files, and `scripts/sql-placeholders.py` counts them and
+can fail the build on any that remain, so the conversion cannot go backwards.
+
+**Nine types, and no others.** The driver decodes `Null`, `Bool`, `SmallInt`, `Integer`,
+`BigInt`, `Real`, `Double`, `Text`, and `Blob`. It does not decode `timestamptz`, and a query
+that returns one fails at the client rather than at the server — `SELECT now()` through
+`AnyPool` reports *"Any driver does not support the Postgres type PgTypeInfo(Timestamptz)"*.
+That is why the Postgres DDL does not get the types a Postgres schema would normally use:
+time stays `TEXT` in the format the SQLite store already writes, counts stay `INTEGER` and
+`BIGINT`, and money stays `INTEGER` minor units. This is not a compromise the store pays for
+— the SQLite schema is already 335 `TEXT`, 170 `INTEGER`, one `REAL`, and one `BLOB`, none
+of which needs to change — but it is a rule the catalogue-parity test has to enforce, because
+the obvious way to add a column in Postgres (`timestamptz`, `uuid`, `numeric`, `jsonb`) is
+a column the driver cannot read back.
+
+**The SQL is already close to the subset.** No migration calls a SQLite-only function at all,
+and the runtime SQL calls two: `last_insert_rowid()` four times and `hex()` four times.
+Those are stage 4 items with known replacements — `RETURNING` or `lastval()`, and
+`encode(…, 'hex')`.
 
 ## Consequences
 
@@ -90,9 +128,9 @@ Each stage lands with tests and leaves the gate green.
 | # | Work | Acceptance |
 |---|---|---|
 | 1 | A Postgres 16 server for the work, and `scripts/postgres-readiness.py` | `psql` reaches a database as the `aerie` role; the inventory prints the counts above from the tree |
-| 2 | `AnyPool` throughout the store and hub | The whole suite passes against SQLite, unchanged in behaviour; no `SqlitePool` remains |
+| 2 | `AnyPool` throughout the store and hub, `?` rewritten to `$n`, `install_default_drivers()` at startup | The whole suite passes against SQLite, unchanged in behaviour; no `SqlitePool` remains; `scripts/sql-placeholders.py --enforce` reports zero |
 | 3 | The Postgres migration set, and the catalogue-parity test | Both sets apply to their own server; parity passes; the parity test fails when a migration is added to one directory only |
-| 4 | The store's SQL in the common subset | The inventory reports no construct; the suite runs against both servers |
+| 4 | The store's SQL in the common subset: `last_insert_rowid()` ×4 and `hex()` ×4 | The inventory reports no construct; the suite runs against both servers |
 | 5 | `hub_lease`, the epoch, and the drain | Two hubs against one database: one serves, one waits; stopping the leader moves service within fifteen seconds; a restarted leader does not resume writing |
 | 6 | Two-hub acceptance and the operator page | The smoke run passes twice: once on SQLite and once on two Postgres hubs |
 

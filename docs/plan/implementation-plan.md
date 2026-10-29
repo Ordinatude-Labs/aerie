@@ -4303,6 +4303,7 @@ notification channel, and where fuzzing runs — are decided in
 | 108 | Cross-platform acceptance had no runner and no result, and the phase row said so while the code contradicted it. | `scripts/acceptance.sh` is the runner now: it names the platform, builds, runs the suite, and runs both binaries' doctor, and it names what it expects to fail where. It passes on Linux x86_64, and on Windows 11 (build 26300, cargo 1.88) the workspace builds, `store init` writes a master key and a schema at version 54, the audit chain verifies, and `doctor` reports 11 checks with none failed. FreeBSD has not run: `ics360-defender` has sshd open and this machine's key is not authorised. | 7.49.80 |
 | 109 | The policy failed open on Windows: a credential read was classified R0. | `cat /home/u/.aws/credentials` is R3 on Linux and was **R0** on Windows, so the one rule that stops a job reading a cloud credential did not fire on that platform. The home-relative protected list matched on the rendered path — `to_string_lossy().contains("/.aws")` — and Windows renders a path with backslashes, so the needle was never there. The match walks components now, which does not depend on the separator, and it is stricter: `.awsX` is no longer a match for `.aws`. Found by the first suite run on `beast`, as the last of eighteen failures, and the only one that was a defect rather than a fixture. | 7.14, 7.49.80 |
 | 110 | The fuzz build directory was committed, so every gate run dirtied the tree and the repository carried 693 MB of build output. | `.gitignore` ignored `/target/`, which matches the root target directory only, so `fuzz/target` — written by the `fuzz-target-check` step of `scripts/check.sh` — was added by the first `git add -A` after the fuzz crate existed and stayed tracked: 1404 files, 693 MB, rewritten by every gate run. The rule is `/fuzz/target/` now, the directory is untracked, and the suite's own output cannot make the tree dirty. | 7.49.81 |
+| 111 | The Postgres plan named a pool swap, and a pool swap would not have worked: `sqlx::Any` translates neither placeholders nor types. | ADR 0014 said `SqlitePool` becomes `AnyPool` and the store's SQL is written in the common subset, which reads as a mechanical change. Measured against PostgreSQL 16 with `sqlx` 0.8.6 before touching the store: the driver sends the statement unchanged, so `SELECT CAST(? AS BIGINT)` is a syntax error at the server — all 356 SQL literals holding a `?`, in 47 files, have to become `$1`, `$2`, …; and the driver decodes only nine types, so `SELECT now()` fails at the client with *the Any driver does not support the Postgres type PgTimestamptz*. `$1` binds correctly in both dialects, including twice, and `LIMIT $1`/`OFFSET $1` need no cast, so one code path is still the right answer — but the Postgres schema has to stay in `TEXT`/`INTEGER`/`REAL`/`BLOB`, which the existing SQLite schema already is. `scripts/sql-placeholders.py` counts what is left and can fail the build on any, and the ADR now carries the measurements. | 7.31, 7.49.82 |
 #### 7.49.3 Rules a later phase must not undo
 
 1. A job is an argument vector. A shell string goes to the classifier as a string and is R3 by default.
@@ -8594,3 +8595,38 @@ The rule is `/fuzz/target/` now and the directory is untracked. The general form
 worth stating because it will happen again: an ignore rule that names a path is a rule about one
 place, and a build system is free to put output in as many places as it has crates. The suite itself
 is now the check — if a gate run can make the tree dirty, the next person sees it.
+
+#### 7.49.82 The pool swap that was not a swap
+
+ADR 0014 stage 2 is one sentence: `SqlitePool` becomes `AnyPool` throughout, and the places
+that need a concrete type get accessor helpers. That reads like a type alias, and it was
+written before anything was measured. Forty-seven files and 464 query call sites is too much
+refactoring to start on a sentence, so the driver was measured first, against PostgreSQL 16
+with `sqlx` 0.8.6, on the question the sentence does not ask: does the same SQL text run on
+both?
+
+It does not. `sqlx::Any` does not translate placeholders. `SELECT CAST(? AS BIGINT)` reaches
+Postgres unchanged and is a syntax error at the server — a failure so total that the swap
+would have been reverted file by file, since it turns every query at once into a query that
+only SQLite can run. `$1` is accepted by both, because Postgres reads it as a positional
+parameter and SQLite reads it as a named one; `$1` used twice is one parameter in both, which
+is not true of two `?`; and `LIMIT $1` and `OFFSET $1` infer correctly with no cast. So the
+conversion is mechanical, is 356 literals in 47 files, and is the real content of stage 2 —
+along with `install_default_drivers()`, without which every connection fails at runtime.
+
+The second measurement is the one that shapes the schema. The driver decodes nine types:
+`Null`, `Bool`, `SmallInt`, `Integer`, `BigInt`, `Real`, `Double`, `Text`, `Blob`. A query
+that returns anything else fails *at the client*, after the database has done the work:
+`SELECT now()` reports *Any driver does not support the Postgres type PgTimestamptz*. A
+Postgres schema written the way a Postgres schema is written — `timestamptz`, `uuid`,
+`numeric`, `jsonb` — would be a schema this store cannot read. It stays in the four types the
+SQLite schema already uses, which means the first Postgres migration is a transcription and
+not a redesign, and the catalogue-parity test becomes the thing that keeps a future column
+from being the obvious, unreadable type.
+
+What the measurements bought is a stage that can be started, and a count that decides when it
+is finished: `scripts/sql-placeholders.py` prints what is left and `--enforce` fails on it,
+so the number can only fall. What they cost is the assumption that a store written for one
+dialect is a store that a second dialect can read with the same text. It is not; it is a store
+whose text has to be moved into the overlap, and the overlap turned out to be smaller than the
+sentence implied but big enough to hold this SQL.
