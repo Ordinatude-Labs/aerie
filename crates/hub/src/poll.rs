@@ -188,6 +188,73 @@ pub async fn post(url: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<u1
     status_of(&response, &endpoint.host)
 }
 
+/// Posts one body and returns the status and the body as they came.
+///
+/// A proxy forwards whatever the provider answered, including an error, so this
+/// does not require `200` and does not parse the body.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a URL the transport will not use or a
+/// header value that is not one line, and [`AerieError::Storage`] when the
+/// connection fails.
+pub async fn post_raw(url: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<(u16, Vec<u8>)> {
+    let endpoint = Endpoint::parse(url)?;
+    let mut request = format!(
+        "POST {} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\n\
+         Content-Type: application/json\r\nUser-Agent: aerie-hub/{}\r\n\
+         Content-Length: {}\r\nConnection: close\r\n",
+        endpoint.path,
+        endpoint.host_header(),
+        env!("CARGO_PKG_VERSION"),
+        body.len()
+    );
+    for (name, value) in headers {
+        if name.contains(['\r', '\n', ':']) || value.contains(['\r', '\n']) {
+            return Err(AerieError::Invalid(format!(
+                "the header {name} is not one line"
+            )));
+        }
+        request.push_str(name);
+        request.push_str(": ");
+        request.push_str(value);
+        request.push_str("\r\n");
+    }
+    request.push_str("\r\n");
+    let mut bytes = request.into_bytes();
+    bytes.extend_from_slice(body);
+    let response = tokio::time::timeout(TIMEOUT, exchange_raw(&endpoint, bytes))
+        .await
+        .map_err(|_| AerieError::Protocol(format!("{url} took longer than {TIMEOUT:?}")))??;
+    let status = status_of(&response, &endpoint.host)?;
+    let body = body_of_any(&response, &endpoint.host)?;
+    Ok((status, body))
+}
+
+/// Splits a response into its body without demanding a status.
+fn body_of_any(response: &[u8], host: &str) -> Result<Vec<u8>> {
+    let end = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .ok_or_else(|| AerieError::Protocol(format!("{host} sent no header terminator")))?;
+    let head = std::str::from_utf8(&response[..end])
+        .map_err(|_| AerieError::Protocol(format!("{host} sent a header that is not UTF-8")))?;
+    let mut chunked = false;
+    for line in head.split("\r\n").skip(1) {
+        if let Some((name, value)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("transfer-encoding")
+            && value.trim().eq_ignore_ascii_case("chunked")
+        {
+            chunked = true;
+        }
+    }
+    let body = &response[end + 4..];
+    if chunked {
+        return dechunk(body, host);
+    }
+    Ok(body.to_vec())
+}
+
 /// Returns the status code of a response.
 fn status_of(response: &[u8], host: &str) -> Result<u16> {
     let end = response

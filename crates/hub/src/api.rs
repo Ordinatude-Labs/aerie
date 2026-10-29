@@ -89,6 +89,11 @@ pub struct Options {
     /// The hub data directory, which a webhook needs: it queues work through the
     /// admin channel, and the socket lives there. `None` refuses every hook.
     pub data_dir: Option<PathBuf>,
+    /// Forward a chat request to the configured provider instead of planning it.
+    ///
+    /// ADR 0013: the provider the hub is configured with answers, under the hub's
+    /// key. A client's key authenticates the client and never selects a provider.
+    pub pass_through: bool,
 }
 
 /// A caller that presented a valid key.
@@ -203,6 +208,14 @@ pub trait Api: Send + Sync {
     fn pool(&self) -> Option<&SqlitePool> {
         None
     }
+
+    /// Returns the provider that a pass-through request goes to.
+    ///
+    /// The base URL and the key, or `None` when this hub has no provider. A test
+    /// state returns `None` and therefore refuses a pass-through request.
+    fn provider_forward(&self) -> Option<(&str, &str)> {
+        None
+    }
 }
 
 /// The production implementation: the store for keys and the provider for
@@ -304,6 +317,12 @@ impl Api for Hub {
 
     fn pool(&self) -> Option<&SqlitePool> {
         Some(&self.pool)
+    }
+
+    fn provider_forward(&self) -> Option<(&str, &str)> {
+        self.config
+            .as_ref()
+            .map(|config| (config.base_url.as_str(), config.api_key.expose()))
     }
 }
 
@@ -570,7 +589,16 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAd
         if method == "OPTIONS" {
             return preflight(origin);
         }
-        let mut response = chat(state, method, &headers, raw, end, peer).await;
+        let mut response = chat(
+            state,
+            method,
+            &headers,
+            raw,
+            end,
+            peer,
+            options.pass_through,
+        )
+        .await;
         if let Some(origin) = origin {
             response
                 .headers
@@ -784,6 +812,7 @@ async fn chat<A: Api>(
     raw: &[u8],
     end: usize,
     peer: SocketAddr,
+    pass_through: bool,
 ) -> Response {
     if method != "POST" {
         return method_not_allowed("use POST for /v1/chat/completions");
@@ -794,6 +823,13 @@ async fn chat<A: Api>(
     };
     // The key's model scope and the machine header are checked before the provider is
     // reached, so a key that may not use a model never spends a token on it.
+    //
+    // A pass-through listener forwards the request instead of planning it. The
+    // provider is the one this hub is configured with (ADR 0013), so the client's
+    // key never picks a destination.
+    if pass_through {
+        return forward(state, &raw[end..]).await;
+    }
     if let Some(requested) = requested_model(&raw[end..])
         && let Err(response) = model_allowed(&caller, &requested)
     {
@@ -1369,6 +1405,49 @@ fn usage(usage: aerie_llm::TokenUsage) -> aerie_openai_api::Usage {
     aerie_openai_api::Usage::new(usage.input_tokens, usage.output_tokens)
 }
 
+/// Forwards one chat request to the configured provider and returns its answer.
+///
+/// The body goes unchanged, so the client's model, messages, tools, and stream flag
+/// are the provider's problem. The hub's key is the only credential the provider
+/// sees, and the client's key is never forwarded.
+///
+/// The answer is buffered. A client that asked for `stream: true` receives the whole
+/// event stream at once, which is a valid answer and not a streamed one; the flag is
+/// not documented as usable with streaming until this function streams.
+async fn forward<A: Api>(state: &A, body: &[u8]) -> Response {
+    let Some((base_url, key)) = state.provider_forward() else {
+        return error_response(
+            ApiErrorCode::Internal,
+            "this hub has no model provider, so it cannot pass a request through",
+        );
+    };
+    let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+    let authorization = format!("Bearer {key}");
+    // The answer's content type follows the request: a client that asked to stream
+    // gets the provider's event stream back with the type that says so, even though
+    // this build buffers it.
+    let streaming = std::str::from_utf8(body)
+        .map(|text| text.contains("\"stream\":true"))
+        .unwrap_or(false);
+    match crate::poll::post_raw(&url, &[("Authorization", &authorization)], body).await {
+        Ok((status, answer)) => Response {
+            status,
+            content_type: if streaming {
+                "text/event-stream"
+            } else {
+                "application/json"
+            },
+            body: answer,
+            headers: Vec::new(),
+            events: None,
+        },
+        Err(error) => {
+            tracing::warn!(%error, "a pass-through request failed");
+            error_response(ApiErrorCode::Internal, "the provider could not be reached")
+        }
+    }
+}
+
 /// Builds the reply for one planner proposal, or `None` when the model reply
 /// is not a proposal.
 ///
@@ -1712,6 +1791,8 @@ mod tests {
         limit: Option<std::sync::atomic::AtomicUsize>,
         /// The usage that this fake reports for a reply.
         usage: aerie_llm::TokenUsage,
+        /// The provider that a pass-through request goes to, when the test sets one.
+        forward: Option<(String, String)>,
     }
 
     /// A provider endpoint on loopback that [`crate::provider::call`] can reach.
@@ -1728,6 +1809,7 @@ mod tests {
                 pool: None,
                 endpoint: None,
                 limit: None,
+                forward: None,
                 usage: aerie_llm::TokenUsage::default(),
             }
         }
@@ -1745,6 +1827,12 @@ mod tests {
         br#"{"model":"ignored","messages":[{"role":"user","content":"prompt-secret-7c1"}]}"#;
 
     impl Api for Fake {
+        fn provider_forward(&self) -> Option<(&str, &str)> {
+            self.forward
+                .as_ref()
+                .map(|(base_url, key)| (base_url.as_str(), key.as_str()))
+        }
+
         async fn caller_for_token(&self, token: &str) -> Result<Option<Caller>> {
             if token == GOOD_TOKEN || token == "test-token" {
                 Ok(Some(Caller {
@@ -2001,6 +2089,7 @@ mod tests {
             allow_origins: Vec::new(),
             requests_per_minute: 0,
             data_dir: None,
+            pass_through: false,
         })
         .await;
         (address, dir)
@@ -2175,6 +2264,7 @@ mod tests {
                 base_url,
             }),
             limit: None,
+            forward: None,
             usage: aerie_llm::TokenUsage::default(),
         });
         let options = Arc::new(canonical_options(Options::default()).await.unwrap());
@@ -2296,6 +2386,116 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_pass_through_needs_a_provider() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let state = Arc::new(Fake::with_reply("the reply"));
+        tokio::spawn(serve_listener(
+            listener,
+            state,
+            None,
+            Arc::new(Options {
+                pass_through: true,
+                ..Options::default()
+            }),
+        ));
+        let (status, body) = send(
+            address,
+            &head("POST", CHAT_PATH, Some(GOOD_TOKEN), AUDIT_BODY.len()),
+            AUDIT_BODY,
+        )
+        .await;
+        assert_eq!(status, 500);
+        let message = body["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains("no model provider"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_pass_through_request_reaches_the_provider_unchanged() {
+        // A provider that records what it was sent and answers with its own body.
+        let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider_address = provider.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(String::new()));
+        let recorded = Arc::clone(&seen);
+        tokio::spawn(async move {
+            let (mut stream, _) = provider.accept().await.unwrap();
+            let mut buffer = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let count = stream.read(&mut chunk).await.unwrap();
+                if count == 0 {
+                    break;
+                }
+                buffer.extend_from_slice(&chunk[..count]);
+                if let Some(end) = head_end(&buffer) {
+                    let length = content_length(&buffer[..end]).unwrap_or(0);
+                    if buffer.len() >= end + length {
+                        break;
+                    }
+                }
+            }
+            *recorded.lock().unwrap() = String::from_utf8_lossy(&buffer).into_owned();
+            let body = r#"{"id":"provider-1","choices":[{"index":0,"message":{"role":"assistant","content":"from the provider"}}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let state = Arc::new(Fake {
+            prompts: Mutex::new(Vec::new()),
+            reply: "the planner reply".to_owned(),
+            pool: None,
+            endpoint: None,
+            limit: None,
+            forward: Some((
+                format!("http://{provider_address}"),
+                "the-hub-provider-key".to_owned(),
+            )),
+            usage: aerie_llm::TokenUsage::default(),
+        });
+        tokio::spawn(serve_listener(
+            listener,
+            state,
+            None,
+            Arc::new(Options {
+                pass_through: true,
+                ..Options::default()
+            }),
+        ));
+
+        let (status, body) = send(
+            address,
+            &head("POST", CHAT_PATH, Some(GOOD_TOKEN), STREAM_BODY.len()),
+            STREAM_BODY,
+        )
+        .await;
+        assert_eq!(status, 200, "the provider's status is passed through");
+        assert_eq!(body["id"], "provider-1");
+        assert_eq!(
+            body["choices"][0]["message"]["content"],
+            "from the provider"
+        );
+
+        let request = seen.lock().unwrap().clone();
+        assert!(
+            request.contains("Authorization: Bearer the-hub-provider-key"),
+            "the provider sees the hub's key: {request}"
+        );
+        assert!(
+            !request.contains(GOOD_TOKEN),
+            "the client's key must not reach the provider: {request}"
+        );
+        assert!(
+            request.contains(r#""stream":true"#),
+            "the client's body goes unchanged: {request}"
+        );
+    }
+
+    #[tokio::test]
     async fn an_approval_request_reports_pending_and_then_approved() {
         let store = Store::open_memory().await.unwrap();
         aerie_store::bootstrap_owner(store.pool(), "owner", "correct horse battery", "Main")
@@ -2315,6 +2515,7 @@ mod tests {
             pool: Some(store.pool().clone()),
             endpoint: None,
             limit: None,
+            forward: None,
             usage: aerie_llm::TokenUsage::default(),
         });
         tokio::spawn(serve_listener(
@@ -2379,6 +2580,7 @@ mod tests {
             pool: Some(store.pool().clone()),
             endpoint: None,
             limit: None,
+            forward: None,
             usage: aerie_llm::TokenUsage::default(),
         });
         tokio::spawn(serve_listener(
@@ -2489,6 +2691,7 @@ mod tests {
             allow_origins: vec!["http://127.0.0.1:5173".to_owned()],
             requests_per_minute: 0,
             data_dir: None,
+            pass_through: false,
         })
         .await;
         let (status, head, _) =
@@ -2601,6 +2804,7 @@ mod tests {
             pool: Some(store.pool().clone()),
             endpoint: None,
             limit: None,
+            forward: None,
             usage: aerie_llm::TokenUsage::default(),
         });
         tokio::spawn(serve_listener(
@@ -2682,6 +2886,7 @@ mod tests {
                 base_url,
             }),
             limit: None,
+            forward: None,
             usage: aerie_llm::TokenUsage::default(),
         });
         tokio::spawn(serve_listener(
@@ -2729,6 +2934,7 @@ mod tests {
             pool: Some(store.pool().clone()),
             endpoint: None,
             limit: None,
+            forward: None,
             usage: aerie_llm::TokenUsage::default(),
         });
         tokio::spawn(serve_listener(
@@ -2770,6 +2976,7 @@ mod tests {
             pool: Some(store.pool().clone()),
             endpoint: None,
             limit: None,
+            forward: None,
             usage: aerie_llm::TokenUsage::default(),
         });
         tokio::spawn(serve_listener(
@@ -2848,6 +3055,7 @@ mod tests {
             allow_origins: vec!["http://127.0.0.1:5173".to_owned()],
             requests_per_minute: 0,
             data_dir: None,
+            pass_through: false,
         })
         .await;
         let request = "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: test\r\nOrigin: http://127.0.0.1:5173\r\n\r\n";
@@ -2878,6 +3086,7 @@ mod tests {
             allow_origins: vec!["http://127.0.0.1:5173".to_owned()],
             requests_per_minute: 0,
             data_dir: None,
+            pass_through: false,
         })
         .await;
         let request = "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: test\r\nOrigin: http://evil.example\r\n\r\n";
@@ -2898,6 +3107,7 @@ mod tests {
             allow_origins: vec!["http://127.0.0.1:5173".to_owned()],
             requests_per_minute: 0,
             data_dir: None,
+            pass_through: false,
         })
         .await;
         let request = "POST /v1/chat/completions HTTP/1.1\r\nHost: test\r\nOrigin: http://127.0.0.1:5173\r\nAuthorization: Bearer test-token\r\nContent-Type: application/json\r\nContent-Length: 69\r\n\r\n{\"model\":\"ignored\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
@@ -2974,6 +3184,7 @@ mod tests {
             allow_origins: vec!["http://127.0.0.1:5173".to_owned()],
             requests_per_minute: 0,
             data_dir: None,
+            pass_through: false,
         })
         .await;
         let (status, head, _) = raw(

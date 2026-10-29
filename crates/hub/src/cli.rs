@@ -137,6 +137,13 @@ pub enum Command {
         /// The certificate authority that signs client certificates, in PEM form.
         #[arg(long = "client-ca", value_name = "PEM", requires = "tls_cert")]
         client_ca: Option<PathBuf>,
+        /// Forward a chat request to the configured provider instead of planning it.
+        ///
+        /// The provider the hub is configured with answers, under the hub's key.
+        /// A pass-through request carries the client's own tools and the hub does
+        /// not gate them, so turn this on for a listener you trust.
+        #[arg(long)]
+        pass_through: bool,
     },
     /// Write an encrypted, signed copy of the database and verify it.
     Backup {
@@ -2232,6 +2239,7 @@ impl Cli {
                 tls_cert,
                 tls_key,
                 client_ca,
+                pass_through,
             } => {
                 let tls = match (tls_cert, tls_key, client_ca) {
                     (None, None, None) => None,
@@ -2259,6 +2267,7 @@ impl Cli {
                         // A webhook queues work through the admin socket, which
                         // lives in the data directory.
                         data_dir: Some(data_dir.clone()),
+                        pass_through,
                     },
                 )
                 .await

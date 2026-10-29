@@ -127,3 +127,22 @@ ran: running it is what spends the grant, and a second run needs a second approv
 
 The request waits fifteen minutes. A request that expires answers `expired`, and the client
 needs a new proposal.
+
+## Pass-through mode
+
+`aerie-hub api --pass-through` makes the listener a proxy: `POST /v1/chat/completions` is
+forwarded to the provider the hub is configured with, under the hub's key, and the answer comes
+back with the provider's status and body. The body is unchanged, so a client's own tools and its
+`stream` flag reach the provider as written.
+
+| Property | Value |
+|---|---|
+| Provider | The one the hub is configured with. A key never selects a destination (ADR 0013) |
+| Credential the provider sees | The hub's provider key. The client's key is not forwarded |
+| Tools | The provider's, not the hub's — a pass-through request bypasses the tool gate |
+| Streaming | Buffered. `stream: true` returns the whole event stream at once, with `text/event-stream` |
+| No provider configured | `500` with the reason |
+
+Use it when a client needs its own prompts and tools and you accept that the hub is not gating
+them. Use the hub's own path when you want the policy, the approval flow, or token-by-token
+output.

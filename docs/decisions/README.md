@@ -20,7 +20,7 @@ An ADR records one decision, its context, and its consequences. A decision that 
 | [0010](0010-agent-authentication-and-session-identity.md) | Agent authentication in a header, one session per machine | draft |
 | [0011](0011-enrolment-reclaim-and-machine-status.md) | A failed enrolment is reclaimed, and a machine starts pending | draft |
 | [0012](0012-only-the-hub-holds-the-approval-key.md) | Only the hub holds the approval signing key | accepted |
-| [0013](0013-a-passthrough-request-goes-to-the-configured-provider.md) | A pass-through request goes to the configured provider | draft |
+| [0013](0013-a-passthrough-request-goes-to-the-configured-provider.md) | A pass-through request goes to the configured provider | accepted |
 
 ## Format
 

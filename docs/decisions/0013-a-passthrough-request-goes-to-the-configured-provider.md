@@ -1,6 +1,6 @@
 # 0013: A pass-through request goes to the provider the hub is configured with
 
-Status: draft. 2026-10-29. The decision is made; the mode is not built.
+Status: accepted, built 2026-10-29.
 
 Parent: [docs/README.md](../README.md).
 
@@ -34,9 +34,10 @@ that the hub has not been configured for.
   in the loop for that request. It also stops gating the tool calls, because the calls go to
   the client and not through the policy engine. That is why the mode is a flag an owner turns
   on for a listener and not a per-request option a client chooses.
-- Streaming: the first build of the mode may buffer the provider's answer, which breaks the
-  point of `stream: true` for a client that draws tokens as they arrive. The flag is only
-  documented as usable with streaming once the proxy streams.
+- Streaming: this build buffers the provider's answer. A client that asked for `stream: true`
+  receives the whole event stream at once with the right content type, which is a valid answer
+  and not a streamed one. The flag is not documented as usable with streaming until the proxy
+  streams, and a client that needs token-by-token output should use the hub's own path.
 
 ## Alternatives considered
 
