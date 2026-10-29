@@ -3019,14 +3019,26 @@ mod integration {
         let token_secret = aerie_store::enrolment::rotate_secret(store.pool(), &machine_id)
             .await
             .unwrap();
-        let mut socket = connect(address, &format!("Aerie {machine_id}:{token_secret}")).await;
-        socket.send(text(&hello())).await.unwrap();
-        let _ = next_text(&mut socket).await;
-        let envelope = read_until(&mut socket, |payload| {
-            matches!(payload, Payload::JobStart(_))
-        })
-        .await
-        .expect("the queued job did not survive the restart");
+        // The aborted listener releases its session when its task is dropped, and a
+        // loaded machine can take longer than a fixed sleep. The subject here is the
+        // queued job, not how fast a session goes away, so the connection is retried
+        // until the old one is gone instead of guessed at.
+        let mut envelope = None;
+        for attempt in 0..20 {
+            let mut socket = connect(address, &format!("Aerie {machine_id}:{token_secret}")).await;
+            socket.send(text(&hello())).await.unwrap();
+            let _ = next_text(&mut socket).await;
+            if let Some(found) = read_until(&mut socket, |payload| {
+                matches!(payload, Payload::JobStart(_))
+            })
+            .await
+            {
+                envelope = Some(found);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50 * (attempt + 1))).await;
+        }
+        let envelope = envelope.expect("the queued job did not survive the restart");
         let Payload::JobStart(start) = envelope.message else {
             panic!("expected job.start");
         };

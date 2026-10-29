@@ -711,6 +711,38 @@ mod tests {
         assert!(!freeze.thaw().unwrap());
     }
 
+    /// Waits for one child to be reported stopped, and returns the state `/proc` shows.
+    ///
+    /// `waitpid` with `WUNTRACED` is the event the kernel raises when the child stops,
+    /// so this cannot miss it the way a poll of `/proc/<pid>/stat` can: the poll asks
+    /// "is it stopped yet", and under load it can ask a process that the kernel has
+    /// already stopped but not yet left runnable. The state is still read afterwards,
+    /// because the assertion a reader cares about is what `/proc` says.
+    #[cfg(target_os = "linux")]
+    fn wait_stopped(pid: u32, limit: Duration) -> Option<char> {
+        let child = i32::try_from(pid)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)?;
+        let deadline = Instant::now() + limit;
+        while Instant::now() < deadline {
+            match rustix::process::waitpid(
+                Some(child),
+                rustix::process::WaitOptions::UNTRACED | rustix::process::WaitOptions::NOHANG,
+            ) {
+                Ok(Some((_, status))) => {
+                    if status.stopped() {
+                        return proc_state(pid);
+                    }
+                    // Reported for another reason: nothing left to wait for.
+                    return proc_state(pid);
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                Err(_) => return proc_state(pid),
+            }
+        }
+        proc_state(pid)
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_freeze_stops_the_group_and_a_resume_brings_it_back() {
@@ -723,9 +755,11 @@ mod tests {
             "a stop is not a kill, so the process still exists"
         );
         assert_eq!(report.listening_sockets, 0);
-        assert!(
-            wait_for(SETTLE, || proc_state(pgid) == Some('T')),
-            "the child is not in state T after the stop"
+        let state = wait_stopped(pgid, SETTLE);
+        assert_eq!(
+            state,
+            Some('T'),
+            "the kernel never reported the child stopped: /proc says {state:?}"
         );
         // The stop is verified from the same /proc state that the report reads.
         let after = verify(pgid).unwrap();
@@ -755,7 +789,8 @@ mod tests {
             "the revoke ran after the stop, so the order is wrong"
         );
         drop(states);
-        assert!(wait_for(SETTLE, || proc_state(pgid) == Some('T')));
+        let state = wait_stopped(pgid, SETTLE);
+        assert_eq!(state, Some('T'), "/proc says {state:?} after the stop");
         clean_up(pgid, &mut child);
     }
 
