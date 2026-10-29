@@ -26,6 +26,12 @@ import { RouterView } from 'vue-router'
         >
           Chat
         </VBtn>
+        <VBtn
+          to="/security"
+          variant="text"
+        >
+          Security
+        </VBtn>
       </div>
     </VAppBar>
     <VMain>

@@ -1,0 +1,141 @@
+/**
+ * The read-only admin surface.
+ *
+ * Every call is a `GET` against `/admin/*` with an API key that carries the
+ * admin role. Nothing here changes state: the hub serves reads only, because a
+ * browser tab is the easiest thing in this system to leave open.
+ */
+
+/** The status of the fleet. */
+export interface AdminStatus {
+  version: string
+  protocol: string
+  machines: { total: number; active: number }
+  jobs: { open: number }
+  audit: { rows: number; head_hash: string }
+  fleet_hold: { reason: string; since: number } | null
+}
+
+/** One enrolled machine. */
+export interface AdminMachine {
+  id: string
+  hostname: string
+  os: string
+  arch: string
+  status: string
+}
+
+/** One job. */
+export interface AdminJob {
+  id: string
+  machine: string
+  status: string
+  risk_class: string
+  started_at: number | null
+  finished_at: number | null
+  reason: string | null
+}
+
+/** One audit row. */
+export interface AdminAuditRow {
+  id: number
+  ts: number
+  action: string
+  actor: string | null
+  machine: string | null
+  detail: Record<string, unknown>
+}
+
+/** The client that the security view uses. */
+export interface AdminClient {
+  status(): Promise<AdminStatus>
+  machines(): Promise<AdminMachine[]>
+  jobs(): Promise<AdminJob[]>
+  audit(limit?: number): Promise<AdminAuditRow[]>
+}
+
+/** The options for the HTTP admin client. */
+export interface HttpAdminClientOptions {
+  baseUrl: string
+  token: string
+  fetchImpl?: typeof fetch
+}
+
+/** A refusal that names the status the hub answered with. */
+export class AdminRefused extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message)
+    this.name = 'AdminRefused'
+  }
+}
+
+async function read<T>(
+  fetchImpl: typeof fetch,
+  baseUrl: string,
+  token: string,
+  path: string,
+): Promise<T> {
+  const response = await fetchImpl(`${baseUrl}${path}`, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${token}` },
+  })
+  if (response.status === 401) {
+    throw new AdminRefused('The hub refused the key.', 401)
+  }
+  if (response.status === 403) {
+    throw new AdminRefused(
+      'This key is valid but has no admin role. Issue one with `aerie-hub apikey new --admin`.',
+      403,
+    )
+  }
+  if (!response.ok) {
+    throw new AdminRefused(
+      `The hub answered ${response.status} for ${path}.`,
+      response.status,
+    )
+  }
+  return (await response.json()) as T
+}
+
+/** Builds a client that reads the admin routes over HTTP. */
+export function createHttpAdminClient(options: HttpAdminClientOptions): AdminClient {
+  const doFetch = options.fetchImpl ?? fetch
+  const base = options.baseUrl.replace(/\/$/, '')
+  return {
+    async status() {
+      return read<AdminStatus>(doFetch, base, options.token, '/admin/status')
+    },
+    async machines() {
+      const body = await read<{ machines: AdminMachine[] }>(
+        doFetch,
+        base,
+        options.token,
+        '/admin/machines',
+      )
+      return body.machines
+    },
+    async jobs() {
+      const body = await read<{ jobs: AdminJob[] }>(
+        doFetch,
+        base,
+        options.token,
+        '/admin/jobs',
+      )
+      return body.jobs
+    },
+    async audit(limit = 50) {
+      // The hub answers with its own cap, so the narrowing happens here and the
+      // view never assumes a page size the server did not promise.
+      const body = await read<{ events: AdminAuditRow[] }>(
+        doFetch,
+        base,
+        options.token,
+        '/admin/audit',
+      )
+      return body.events.slice(0, limit)
+    },
+  }
+}

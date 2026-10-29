@@ -110,8 +110,13 @@ pub async fn tick(context: &HubContext, data_dir: &Path) -> Result<usize> {
             }
             let note = Notification::new(&action, severity, &summary, None)?;
             if send(pool, data_dir, rule, &note).await? {
-                notification_rules::mark_sent(pool, &rule.id, now).await?;
+                notification_rules::mark_delivered(pool, &rule.id, now).await?;
                 sent += 1;
+            } else {
+                // A failed delivery grows the wait, so a receiver that is down is
+                // not asked again on every tick.
+                let delay = notification_rules::mark_failed(pool, &rule.id, now).await?;
+                tracing::warn!(rule = %rule.name, delay, "the notification failed; retrying later");
             }
         }
     }
@@ -244,9 +249,11 @@ pub async fn flush(pool: &sqlx::SqlitePool, data_dir: &Path, rule: &Rule) -> Res
     let note = Notification::new(&rule.action, severity, &summary, None)?;
     if send(pool, data_dir, rule, &note).await? {
         notification_rules::clear_held(pool, &rule.id).await?;
-        notification_rules::mark_sent(pool, &rule.id, aerie_core::now_unix()).await?;
+        notification_rules::mark_delivered(pool, &rule.id, aerie_core::now_unix()).await?;
         Ok(true)
     } else {
+        let delay = notification_rules::mark_failed(pool, &rule.id, aerie_core::now_unix()).await?;
+        tracing::warn!(rule = %rule.name, delay, "the digest failed; retrying later");
         Ok(false)
     }
 }

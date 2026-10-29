@@ -1,7 +1,8 @@
 # Notifications
 
-Status: delivery, the rules over audit actions, quiet hours, and the digest are built. A
-retry with backoff is not, and this page says so rather than implying otherwise.
+Status: delivery, the rules over audit actions, quiet hours, the digest, and the retry with
+backoff are built. A scheduled daily digest is not, and this page says so rather than
+implying otherwise.
 
 A notification leaves the machine, so it is a fixed shape and a signed request. One command
 sends it, and the receiver can verify it with the same recipe a trigger uses.
@@ -91,6 +92,17 @@ The window is minutes of the day in the rule's zone, not a timer, so a rule writ
 `Europe/London` keeps 22:00 local across a daylight-saving change, and a hub that was down
 during the window sends the digest when it comes back rather than losing it.
 
+## A delivery that fails
+
+A rule keeps two counters: how many deliveries failed in a row, and the earliest time the
+next attempt may run. The wait after each failure is 30 seconds, 2 minutes, 10 minutes, 30
+minutes, and then an hour, which is the floor. A delivery that succeeds clears both.
+
+The rule's `cooldown` and its backoff both apply, so a receiver that is down is asked once
+per backoff and not once per tick, and a receiver that comes back is reached within the hour.
+The audit row for a failed attempt is the log line naming the rule and the delay; the fact
+that the rule has not sent is what `notify rule list` shows in `last_sent`.
+
 ## The payload
 
 Five fields, always the same five, in one order:
@@ -143,11 +155,8 @@ by the body alone.
 
 ## What is not built
 
-- **Retries with backoff.** A failed delivery is logged and the rule is not marked as sent, so
-  the next tick tries again once the cooldown allows. There is no queue and no schedule, so a
-  receiver that is down does not retry faster or slower than the tick.
-- **A digest per day.** A digest leaves when a window closes, and a rule with no window never
-  produces one. There is no scheduled daily summary.
+- **A digest per day at a chosen hour.** A digest leaves when a quiet window closes. A rule
+  with no window never produces one, and there is no "send the day at 09:00" setting.
 - **A cap on held rows.** A rule that matches a thousand times during a quiet window keeps a
   thousand rows until it flushes, and the digest names only three of them.
 - **A channel table.** A rule holds its own target, so two rules can address two receivers.

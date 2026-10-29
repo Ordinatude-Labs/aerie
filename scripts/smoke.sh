@@ -1427,6 +1427,43 @@ if [ "$fired" -ne 1 ]; then
 fi
 step "the rule sent a notification for the failed job"
 
+step "a webhook rule with nobody listening records the failure and backs off"
+dead_port=$(python3 - <<'PYPORT'
+import socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+s.close()
+PYPORT
+)
+printf 'notify-secret\n' | "$hub" --data-dir "$dir" notify rule add dead-letter \
+  --action job.finished --filter status=failed --severity warning --cooldown 0 \
+  --target "http://127.0.0.1:$dead_port/hook" --secret-stdin \
+  >"$dir/dead-rule.out" 2>"$dir/dead-rule.err" || {
+    echo "$prog: adding the webhook rule failed" >&2
+    sed -n '1,20p' "$dir/dead-rule.err" >&2
+    exit 1
+  }
+if "$hub" --data-dir "$dir" run --timeout 30 --machine "$machine" --cwd "$dir" \
+  -- ls /nonexistent-aerie >"$dir/dead.out" 2>"$dir/dead.err"; then
+  echo "$prog: a command that exits 2 was reported as a success" >&2
+  exit 1
+fi
+retried=0
+for _ in $(seq 1 50); do
+  if grep -q "retrying later" "$dir/hub.log"; then
+    retried=1
+    break
+  fi
+  sleep 0.1
+done
+if [ "$retried" -ne 1 ]; then
+  echo "$prog: a failed delivery did not record a retry" >&2
+  tail -n 10 "$dir/hub.log" >&2
+  exit 1
+fi
+"$hub" --data-dir "$dir" notify rule remove dead-letter >/dev/null 2>&1 || true
+
 step "a disabled rule stops sending"
 "$hub" --data-dir "$dir" notify rule disable failed-jobs >"$dir/rule-off.out" 2>&1 || {
   echo "$prog: disabling the rule failed" >&2

@@ -167,22 +167,20 @@ impl Notification {
     }
 
     /// Returns the line that the local transport writes.
+    ///
+    /// A summary that already names the event is not repeated: the reader builds
+    /// one from the action, and `job.finished: job.finished: failed` reads like a
+    /// mistake even though it is not one.
     #[must_use]
     pub fn line(&self) -> String {
+        let text = if self.summary.starts_with(&self.event) {
+            self.summary.clone()
+        } else {
+            format!("{}: {}", self.event, self.summary)
+        };
         match &self.link {
-            Some(link) => format!(
-                "[{}] {}: {} ({})",
-                self.severity.as_str(),
-                self.event,
-                self.summary,
-                link
-            ),
-            None => format!(
-                "[{}] {}: {}",
-                self.severity.as_str(),
-                self.event,
-                self.summary
-            ),
+            Some(link) => format!("[{}] {text} ({link})", self.severity.as_str()),
+            None => format!("[{}] {text}", self.severity.as_str()),
         }
     }
 }

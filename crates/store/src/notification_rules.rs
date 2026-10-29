@@ -38,6 +38,10 @@ pub struct Rule {
     pub quiet_end: Option<i64>,
     /// The zone those minutes are in, for example `Europe/London`.
     pub timezone: Option<String>,
+    /// How many deliveries have failed in a row.
+    pub attempts: i64,
+    /// The earliest time a retry may run, in Unix seconds.
+    pub retry_after: Option<i64>,
 }
 
 impl Rule {
@@ -57,11 +61,36 @@ impl Rule {
     }
 
     /// Returns true when this rule may send now.
+    ///
+    /// Both brakes apply: the cooldown between two sends, and the backoff after a
+    /// delivery that failed. A receiver that is down is not asked again until its
+    /// delay has passed.
     #[must_use]
     pub fn cooled_down(&self, now: i64) -> bool {
+        if let Some(retry) = self.retry_after
+            && now < retry
+        {
+            return false;
+        }
         match self.last_sent_at {
             Some(sent) => now.saturating_sub(sent) >= self.cooldown_secs,
             None => true,
+        }
+    }
+
+    /// Returns the delay before the next attempt after `attempts` failures.
+    ///
+    /// 30 seconds, then 2 minutes, then 10, then 30, then an hour, and the hour is
+    /// the floor for everything after. The numbers are the wait between attempts,
+    /// not a schedule, so a receiver that comes back is reached within the hour.
+    #[must_use]
+    pub fn backoff_secs(attempts: i64) -> i64 {
+        match attempts {
+            0 | 1 => 30,
+            2 => 120,
+            3 => 600,
+            4 => 1_800,
+            _ => 3_600,
         }
     }
 
@@ -188,8 +217,8 @@ pub async fn add(
 pub async fn list(pool: &SqlitePool) -> Result<Vec<Rule>> {
     let rows = sqlx::query(
         "SELECT id, name, action, filter, severity, target, cooldown_secs, last_sent_at, \
-         enabled, quiet_start, quiet_end, timezone FROM notification_rules \
-         ORDER BY created_at, name",
+         enabled, quiet_start, quiet_end, timezone, attempts, retry_after \
+         FROM notification_rules ORDER BY created_at, name",
     )
     .fetch_all(pool)
     .await?;
@@ -217,7 +246,8 @@ pub async fn enabled(pool: &SqlitePool) -> Result<Vec<Rule>> {
 pub async fn get(pool: &SqlitePool, name: &str) -> Result<Option<Rule>> {
     let row = sqlx::query(
         "SELECT id, name, action, filter, severity, target, cooldown_secs, last_sent_at, \
-         enabled, quiet_start, quiet_end, timezone FROM notification_rules WHERE name = ?",
+         enabled, quiet_start, quiet_end, timezone, attempts, retry_after \
+         FROM notification_rules WHERE name = ?",
     )
     .bind(name)
     .fetch_optional(pool)
@@ -260,18 +290,43 @@ pub async fn remove(pool: &SqlitePool, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Records that a rule sent now.
+/// Records one successful delivery: the cooldown starts and the backoff clears.
 ///
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the update fails.
-pub async fn mark_sent(pool: &SqlitePool, id: &str, now: i64) -> Result<()> {
-    sqlx::query("UPDATE notification_rules SET last_sent_at = ? WHERE id = ?")
-        .bind(now)
+pub async fn mark_delivered(pool: &SqlitePool, id: &str, now: i64) -> Result<()> {
+    sqlx::query(
+        "UPDATE notification_rules SET last_sent_at = ?, attempts = 0, retry_after = NULL \
+         WHERE id = ?",
+    )
+    .bind(now)
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Records one failed delivery and returns the delay before the next attempt.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the update fails.
+pub async fn mark_failed(pool: &SqlitePool, id: &str, now: i64) -> Result<i64> {
+    let attempts: i64 = sqlx::query_scalar("SELECT attempts FROM notification_rules WHERE id = ?")
+        .bind(id)
+        .fetch_optional(pool)
+        .await?
+        .unwrap_or(0);
+    let attempts = attempts.saturating_add(1);
+    let delay = Rule::backoff_secs(attempts);
+    sqlx::query("UPDATE notification_rules SET attempts = ?, retry_after = ? WHERE id = ?")
+        .bind(attempts)
+        .bind(now.saturating_add(delay))
         .bind(id)
         .execute(pool)
         .await?;
-    Ok(())
+    Ok(delay)
 }
 
 /// Returns the sealed secret of a webhook rule, when it has one.
@@ -414,6 +469,8 @@ fn row_from_sql(row: &sqlx::sqlite::SqliteRow) -> Result<Rule> {
         quiet_start: row.try_get("quiet_start")?,
         quiet_end: row.try_get("quiet_end")?,
         timezone: row.try_get("timezone")?,
+        attempts: row.try_get("attempts")?,
+        retry_after: row.try_get("retry_after")?,
     })
 }
 
@@ -582,7 +639,7 @@ mod tests {
         .await
         .unwrap();
         let now = aerie_core::now_unix();
-        mark_sent(&pool, &id, now).await.unwrap();
+        mark_delivered(&pool, &id, now).await.unwrap();
         let rule = get(&pool, "one").await.unwrap().unwrap();
         assert!(!rule.cooled_down(now + 30));
         assert!(rule.cooled_down(now + 60));
@@ -672,6 +729,44 @@ mod tests {
         assert_eq!(rules_with_held(&pool).await.unwrap(), vec![(id.clone(), 2)]);
         clear_held(&pool, &id).await.unwrap();
         assert!(held(&pool, &id).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_delivery_backs_off_and_a_success_clears_it() {
+        let pool = pool().await;
+        let id = add(
+            &pool,
+            "one",
+            "job.finished",
+            None,
+            "info",
+            "local",
+            None,
+            0,
+            None,
+        )
+        .await
+        .unwrap();
+        let now = aerie_core::now_unix();
+        let first = mark_failed(&pool, &id, now).await.unwrap();
+        assert_eq!(first, 30);
+        let rule = get(&pool, "one").await.unwrap().unwrap();
+        assert_eq!(rule.attempts, 1);
+        assert!(!rule.cooled_down(now + 1), "the retry waits");
+        assert!(!rule.cooled_down(now + 29));
+        assert!(rule.cooled_down(now + 30));
+        // The delay grows with each failure and stops growing at an hour.
+        assert_eq!(mark_failed(&pool, &id, now).await.unwrap(), 120);
+        assert_eq!(mark_failed(&pool, &id, now).await.unwrap(), 600);
+        assert_eq!(mark_failed(&pool, &id, now).await.unwrap(), 1_800);
+        assert_eq!(mark_failed(&pool, &id, now).await.unwrap(), 3_600);
+        assert_eq!(mark_failed(&pool, &id, now).await.unwrap(), 3_600);
+        // A delivery clears both counters.
+        mark_delivered(&pool, &id, now + 4_000).await.unwrap();
+        let rule = get(&pool, "one").await.unwrap().unwrap();
+        assert_eq!(rule.attempts, 0);
+        assert!(rule.retry_after.is_none());
+        assert!(rule.cooled_down(now + 4_000));
     }
 
     #[tokio::test]

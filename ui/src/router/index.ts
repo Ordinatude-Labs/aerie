@@ -2,11 +2,13 @@ import { createRouter, createWebHistory } from 'vue-router'
 import type { RouteRecordRaw } from 'vue-router'
 import ChatView from '../views/ChatView.vue'
 import HomeView from '../views/HomeView.vue'
+import SecurityView from '../views/SecurityView.vue'
 
 /** The routes that the Aerie interface shows. */
 export const routes: RouteRecordRaw[] = [
   { path: '/', name: 'home', component: HomeView },
   { path: '/chat', name: 'chat', component: ChatView },
+  { path: '/security', name: 'security', component: SecurityView },
 ]
 
 export const router = createRouter({
