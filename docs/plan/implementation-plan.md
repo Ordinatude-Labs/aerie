@@ -4299,6 +4299,8 @@ notification channel, and where fuzzing runs — are decided in
 | 104 | A pass-through request was neither attributed to a project nor recorded. | `chat` returned `forward(...)` before it resolved `X-Project` and before it wrote the `api.request` row, so the one mode where a client brings its own tools and spends the owner's provider key left no trace and no project attribution. The key's model scope was skipped on the same path. The project is now resolved and its budget checked before either mode, the model scope applies to both, the request row is written for both, and the provider's own token count is charged to the project. Found by asking what the new project budget would count and finding that the proxy path had no place to count it. | 7.44, 7.49.77 |
 | 105 | A kept screenshot was sealed with nothing, because the decision named the store key. | Row 103 recorded the plaintext deviation and named the reason: an agent holds no store key after 7.49.72. The reason was right about the store key and wrong about the conclusion, because the agent does hold a key of its own — the identity secret that authenticates the machine. A kept frame is now sealed with AES-256-GCM under an HKDF-SHA256 key derived from that secret and bound to the machine identifier, so a copied directory opens nothing and one machine's key does not open another's. `aerie-agent capture --show` opens one frame and audits `capture.exported`; a plaintext `.png` from an older build is pruned with the sealed frames and refused by name. Found by asking again which key could exist instead of which key the decision named. | 7.12, 7.49.76 |
 | 106 | A capture on a Wayland session with Xwayland reported success and returned the wrong screen. | The X11 backend checked `DISPLAY`, and a Wayland compositor that runs Xwayland sets it, so the command read Xwayland's root — which holds the X11 clients only — and printed a hash for a frame that was missing every native window, with nothing in the answer to say so. The backend is now chosen by the session (`WAYLAND_DISPLAY`), a Wayland session uses the desktop portal, and a window identifier on Wayland is refused with the substitute named. Found by writing the portal backend and asking which of the two a machine that has both would take. | 7.12, 7.49.78 |
+| 107 | The project said the agent cross-compiles for Windows, and the workspace does not compile on Windows. | `docs/components/agent.md` opened with "it cross-compiles for Linux, Windows, FreeBSD, and macOS", and no build had ever run on a machine that is not Linux. The first one did: sixteen errors, every one of them Unix code compiled on a platform that has no Unix — `rustix` for the invoking uid and gid in the container runtime, the Unix-only `persist` module still called by its command, `rustix` and `std::os::fd` in the injection path, the clipboard and capture fallbacks that were written but never compiled, a `Grant` that protocol 2.0 renamed, and a machine lookup gated on Unix for no reason. Each is a gate plus a message now, and the binary builds, initialises a store, and passes `doctor` on Windows 11. Found by the first acceptance run on `beast` (see row 108). | 7.31 |
+| 108 | Cross-platform acceptance had no runner and no result, and the phase row said so while the code contradicted it. | `scripts/acceptance.sh` is the runner now: it names the platform, builds, runs the suite, and runs both binaries' doctor, and it names what it expects to fail where. It passes on Linux x86_64, and on Windows 11 (build 26300, cargo 1.88) the workspace builds, `store init` writes a master key and a schema at version 54, the audit chain verifies, and `doctor` reports 11 checks with none failed. FreeBSD has not run: `ics360-defender` has sshd open and this machine's key is not authorised. | 7.49.80 |
 #### 7.49.3 Rules a later phase must not undo
 
 1. A job is an argument vector. A shell string goes to the classifier as a string and is R3 by default.
@@ -8545,3 +8547,30 @@ function bound to thirteen tables, because thirteen copies of a rule is thirteen
 when a table is added. And a SQLite deployment refuses a second hub at startup: a lease in a file
 that two processes cannot both reach is not a lease, and saying so is better than a failover that
 appears to work until two hubs write at once.
+
+#### 7.49.80 The build that had never run
+
+The component page has said since the first week that the agent cross-compiles for Linux,
+Windows, FreeBSD, and macOS. What was true is that the code was *written* for those platforms: the
+fallbacks existed, gated, and none of them had been compiled, because every build and every test in
+this repository ran on one Linux host.
+
+The first acceptance run on a Windows machine took four minutes to produce sixteen errors, and
+every one of them was the same mistake in a different place: Unix code compiled where there is no
+Unix. `rustix::process::geteuid()` in the container runtime; the `persist` watchdog, whose module is
+gated but whose command was not; `rustix::pipe` and `std::os::fd` in the injection path; the
+clipboard's and capture's non-Unix fallbacks, which had never been type-checked and so had a missing
+import and a struct field that does not exist there; a `Grant` type that protocol 2.0 renamed to
+`ApprovalGrant` and that only a Unix build ever compiled; and a machine lookup gated on Unix for no
+reason at all.
+
+Two of them were mine from the same week: the capture field, and an early-return stub in the
+injection path that left the rest of the body compiled and referring to a pipe that does not exist.
+The lesson in that one is small and sharp: a `#[cfg]` on a *block* inside a function does not
+remove the function, and the stub has to be a second function with the same signature.
+
+What the run bought is not only the fix. On Windows 11 the binary now builds, initialises a store
+with a master key and a schema at version 54, verifies its audit chain, and passes eleven doctor
+checks with none failed. That is a claim the project can make because it was run, and the row that
+records it says exactly how far it goes: the suite on Windows, and FreeBSD at all, are still
+unproven.

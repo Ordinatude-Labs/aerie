@@ -1442,6 +1442,8 @@ mod tests {
         assert_eq!(&wrapped[4..], &original[1..]);
     }
 
+    // `limit_shell` is the Linux rlimit script; the launch shape is Linux's.
+    #[cfg(unix)]
     #[test]
     fn landlock_sits_inside_the_namespace_and_setpriv() {
         if !crate::sandbox::available() {
@@ -1983,6 +1985,8 @@ mod tests {
         store.close().await;
     }
 
+    // The helper this test needs is Unix-only.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_job_that_changes_a_protected_file_has_it_put_back() {
         let (store, dir, machine) = fixture().await;
@@ -2195,6 +2199,8 @@ mod tests {
         assert_eq!(recorded, cwd);
     }
 
+    // `is_alive` asks the kernel about a process group, which is a Unix question.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_job_that_leaves_a_child_behind_records_and_kills_it() {
         let (store, dir, machine) = fixture().await;

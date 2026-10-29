@@ -329,6 +329,9 @@ mod tests {
         assert!(patch_locked(&path, 2, 99, b"", None).is_err());
     }
 
+    // A symlink is created with `std::os::unix`; Windows has its own reparse points,
+    // which this build does not create.
+    #[cfg(unix)]
     #[test]
     fn a_symlink_target_is_refused() {
         let dir = temp_dir();

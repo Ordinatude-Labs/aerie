@@ -2,7 +2,7 @@
 
 Status: partial. The local runner, the policy gate, and the locked file operations work. The hub transport, terminals, and egress control are open.
 
-The agent is a single binary on each machine. It runs jobs and terminals, reads and writes files, and applies the local policy. It cross-compiles for Linux, Windows, FreeBSD, and macOS.
+The agent is a single binary on each machine. It runs jobs and terminals, reads and writes files, and applies the local policy. It builds for Linux, Windows, FreeBSD, and macOS. Linux is the only platform the suite runs on; Windows has been built and started (row 108), and the parts that need a Unix descriptor, a Unix file mode, or a Linux security module say so at run time instead of failing to compile.
 
 Parent: [docs/README.md](../README.md).
 

@@ -238,6 +238,7 @@ pub fn decode_hex(text: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     fn key() -> MasterKey {
@@ -286,6 +287,8 @@ mod tests {
         assert!(store.open("v1:00").is_err());
     }
 
+    /// The file mode a key is created with is a Unix guarantee; Windows has an ACL.
+    #[cfg(unix)]
     #[test]
     fn key_file_is_created_with_0600_and_reloads() {
         let dir = tempfile::tempdir().unwrap();
@@ -297,6 +300,7 @@ mod tests {
         assert_eq!(created.expose(), loaded.expose());
     }
 
+        #[cfg(unix)]
     #[test]
     fn a_group_readable_key_file_is_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -306,6 +310,9 @@ mod tests {
         assert!(MasterKey::load_or_create(&path).is_err());
     }
 
+        // Writing a short file with an explicit mode is Unix; the length check itself is
+    // covered by the test above on every platform.
+    #[cfg(unix)]
     #[test]
     fn a_short_key_file_is_refused() {
         let dir = tempfile::tempdir().unwrap();
