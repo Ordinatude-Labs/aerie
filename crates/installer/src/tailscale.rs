@@ -443,7 +443,16 @@ mod tests {
     #[test]
     fn a_missing_binary_is_a_config_error() {
         // An empty directory on PATH makes the lookup fail without a change to
-        // the host, so the test does not depend on an installed Tailscale.
+        // the host, so the test does not depend on an installed Tailscale. That is a
+        // Unix rule: Windows searches the application and system directories before
+        // PATH, so the same setup finds a `tailscale.exe` that is installed there and
+        // runs it instead of failing. On Windows the test hung on exactly that, for
+        // over a minute, which is how it was found.
+        #[cfg(windows)]
+        {
+            eprintln!("skipped: PATH is not the whole search order on Windows");
+            return;
+        }
         let empty = tempfile::tempdir().unwrap();
         let argv = serve_args(8787);
         let error = run_with_path(&argv, Some(empty.path())).err().unwrap();
