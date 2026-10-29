@@ -95,8 +95,9 @@ pub async fn tick(context: &HubContext, data_dir: &Path) -> Result<usize> {
             let severity = Severity::parse(&rule.severity)?;
             let summary = summary_for(&action, machine.as_deref(), &detail);
             // Quiet hours hold a notification instead of dropping it: the owner
-            // asked not to be woken, not to be kept ignorant.
-            if quiet_now(rule, now) {
+            // asked not to be woken, not to be kept ignorant. So does a rule with
+            // a daily digest until its hour comes round.
+            if quiet_now(rule, now) || !digest_due(rule, now) {
                 notification_rules::hold(pool, &rule.id, &action, severity.as_str(), &summary, now)
                     .await?;
                 continue;
@@ -234,6 +235,36 @@ fn quiet_now(rule: &Rule, now: i64) -> bool {
     use chrono::Timelike as _;
     let minutes = i64::from(local.hour()) * 60 + i64::from(local.minute());
     rule.quiet_at(minutes)
+}
+
+/// Returns true when this rule is waiting for its daily digest hour.
+///
+/// A rule with no digest time is never waiting. A rule that has one holds
+/// everything until the local time reaches it, and after a restart it sends at the
+/// first tick past the hour rather than losing the day: the comparison is against
+/// today's digest moment, not against the exact second.
+fn digest_due(rule: &Rule, now: i64) -> bool {
+    let Some(minute) = rule.digest_at else {
+        return true;
+    };
+    let Ok(zone) = rule.zone() else {
+        return true;
+    };
+    let Some(local) =
+        chrono::DateTime::from_timestamp(now, 0).map(|stamp| stamp.with_timezone(&zone))
+    else {
+        return true;
+    };
+    use chrono::{Datelike as _, TimeZone as _};
+    let Some(midnight) = zone
+        .with_ymd_and_hms(local.year(), local.month(), local.day(), 0, 0, 0)
+        .single()
+    else {
+        return true;
+    };
+    let due = midnight.timestamp() + minute * 60;
+    let sent_today = rule.last_sent_at.is_some_and(|sent| sent >= due);
+    now >= due && !sent_today
 }
 
 /// Sends what one rule held during quiet hours and clears it.
@@ -376,6 +407,47 @@ mod tests {
             line,
             "5 held during quiet hours: a, b, c and 2 other events"
         );
+    }
+
+    #[test]
+    fn a_digest_waits_for_its_hour_and_then_goes_once() {
+        use chrono::{TimeZone as _, Utc};
+        let noon = Utc
+            .with_ymd_and_hms(2026, 10, 29, 12, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp();
+        let mut rule = Rule {
+            id: "r".to_owned(),
+            name: "daily".to_owned(),
+            action: "job.finished".to_owned(),
+            filter: None,
+            severity: "warning".to_owned(),
+            target: "local".to_owned(),
+            cooldown_secs: 0,
+            last_sent_at: None,
+            enabled: true,
+            quiet_start: None,
+            quiet_end: None,
+            timezone: Some("UTC".to_owned()),
+            digest_at: Some(9 * 60),
+            attempts: 0,
+            retry_after: None,
+        };
+        // 12:00 is past 09:00 and nothing has been sent today, so it is due.
+        assert!(digest_due(&rule, noon));
+        // Having sent at noon, it is not due again until tomorrow.
+        rule.last_sent_at = Some(noon);
+        assert!(!digest_due(&rule, noon + 60));
+        assert!(!digest_due(&rule, noon + 3600));
+        assert!(digest_due(&rule, noon + 86_400));
+        // A rule with no digest time is always due, and so is one whose zone is
+        // unreadable: a bad zone must not silence a rule for ever.
+        rule.digest_at = None;
+        assert!(digest_due(&rule, noon));
+        rule.digest_at = Some(9 * 60);
+        rule.timezone = Some("Mars/Olympus".to_owned());
+        assert!(digest_due(&rule, noon));
     }
 
     #[test]

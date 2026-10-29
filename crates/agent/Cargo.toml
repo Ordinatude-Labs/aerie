@@ -23,6 +23,12 @@ clap.workspace = true
 # The agent verifies an approval grant with the public key it pinned. It holds
 # no private key, so the crate that provides verification is all it needs.
 ed25519-dalek = { version = "2", features = ["serde"] }
+# A screenshot is read from the X server over its own protocol, so the agent
+# speaks X11 itself rather than depending on a command-line tool that may not be
+# installed. The pure-Rust connection needs no unsafe code and no libX11.
+x11rb = { version = "0.13", default-features = false }
+# The frame is encoded as PNG before it is hashed or written.
+png = "0.17"
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true

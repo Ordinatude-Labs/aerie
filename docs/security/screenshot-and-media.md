@@ -27,7 +27,34 @@ The default is the control. A screenshot holds whatever happened to be on the sc
 nothing in the pipeline knows what that was, so the safe rule is the one that keeps
 nothing. See [threat-model.md, Decisions](threat-model.md#decisions).
 
+## What is built
+
+| Part | State |
+|---|---|
+| `Capture` trait and PNG encoding | `crates/agent/src/capture.rs`, 5 unit tests |
+| X11 backend | Reads the root window over the X protocol with `x11rb`, no utility and no `unsafe`. Proved under Xvfb by `scripts/capture-check.sh`, which the gate runs |
+| `aerie-agent capture` | Reads one frame, prints its hash, size, and dimensions, and writes one audit row (`capture.discarded` or `capture.taken`) that never holds a pixel. `--keep` writes it, mode `0600` |
+| Nothing kept by default | The frame is encoded, hashed, and dropped |
+| `--keep` | Writes one PNG into `<data-dir>/captures` with mode `0600`, prunes anything older than 24 hours on each run |
+| Wayland | Not built. The command refuses with the reason instead of returning a black frame |
+
+## One deviation from the decision, and why
+
+The decision said a kept capture is encrypted with the store key for 24 hours. It is not: a
+kept frame is plaintext in a `0700` data directory, readable by its owner only, and deleted
+after a day.
+
+The reason is the approval change in 7.49.72. An agent no longer holds `master.key`, so it has
+no store key to encrypt with. The encrypted place for a capture is the hub's store, and the way
+to put a frame there is the file tool, which is an explicit act by the owner.
+
+The alternative was to keep a copy of the store key on every agent again, which is the finding
+that 7.49.72 removed. Between a plaintext file with a one-day life on the machine that already
+saw the screen, and a fleet-wide key to encrypt it, the plaintext file is the smaller risk. Row
+103 records the choice so the next reader does not assume encryption that is not there.
+
 ## Open items
 
-- This document is a stub. The retention rules above are decided; the `Capture` trait,
-  the X11 backend, and the portal backend are not built.
+- The Wayland backend, which needs a portal over D-Bus and a session that has one.
+- A window-only capture, and a quarantine path for a frame that holds a secret.
+- Sending a kept frame to the hub, which is what makes the encrypted case real.

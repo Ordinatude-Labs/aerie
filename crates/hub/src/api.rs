@@ -43,6 +43,9 @@ const EMBEDDINGS_PATH: &str = "/v1/embeddings";
 /// The model list path.
 const MODELS_PATH: &str = "/v1/models";
 
+/// The prefix of one approval request. The identifier is the rest of the path.
+const APPROVAL_PATH_PREFIX: &str = "/v1/approvals/";
+
 /// The prefix of one model path.
 const MODEL_PATH_PREFIX: &str = "/v1/models/";
 
@@ -587,6 +590,18 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAd
         }
         return response;
     }
+    if let Some(id) = path.strip_prefix(APPROVAL_PATH_PREFIX) {
+        if method == "OPTIONS" {
+            return preflight(origin);
+        }
+        let mut response = approval(state, id, &headers, peer).await;
+        if let Some(origin) = origin {
+            response
+                .headers
+                .push(("Access-Control-Allow-Origin", origin.to_owned()));
+        }
+        return response;
+    }
     if path == MODELS_PATH || path.starts_with(MODEL_PATH_PREFIX) {
         if method == "OPTIONS" {
             return preflight(origin);
@@ -1101,7 +1116,7 @@ async fn turn<A: Api>(state: &A, user_id: &str, body: &[u8]) -> Response {
     match state.ask(user_id, &prompt).await {
         Ok((reply, usage)) => {
             if request.requests_tools()
-                && let Some(response) = tool_reply(state.model(), &reply)
+                && let Some(response) = tool_reply(state.model(), &reply, state.pool()).await
             {
                 return response;
             }
@@ -1363,12 +1378,39 @@ fn usage(usage: aerie_llm::TokenUsage) -> aerie_openai_api::Usage {
 ///
 /// When the gate refuses the proposal, the reply holds one sentence of content
 /// and no call, so a client is never handed a call that the hub would refuse.
-fn tool_reply(model: &str, reply: &str) -> Option<Response> {
+async fn tool_reply(model: &str, reply: &str, pool: Option<&sqlx::SqlitePool>) -> Option<Response> {
     let proposal = crate::planner::parse(reply).ok()?;
     let bundle = PolicyBundle::from_json(crate::cli::DEFAULT_POLICY_BUNDLE).ok()?;
     let capabilities = CapabilitySet::baseline();
     if let Err(error) = crate::planner::gate(&proposal, &bundle, &capabilities) {
         let reason = error.message().trim_end_matches('.');
+        // An action that needs an approval is not a refusal: the client is told
+        // where to watch for the decision, and it calls the tool again once there
+        // is one. Anything else stays one sentence with no call.
+        if let Some(pool) = pool
+            && needs_approval(&proposal.argv, &bundle, &capabilities)
+            && let Some(machine) = proposal.machine.as_deref()
+        {
+            match aerie_store::api_approvals::create(pool, machine, &proposal.argv).await {
+                Ok(id) => {
+                    return Some(json_response(
+                        200,
+                        &completion(
+                            model,
+                            format!(
+                                "The owner has to approve this command. Poll GET /v1/approvals/{id} \
+                                 until it reports approved, then call the tool again with the same \
+                                 arguments. The request waits fifteen minutes."
+                            ),
+                            aerie_llm::TokenUsage::default(),
+                        ),
+                    ));
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "an approval request was not recorded");
+                }
+            }
+        }
         return Some(json_response(
             200,
             &completion(
@@ -1394,6 +1436,79 @@ fn tool_reply(model: &str, reply: &str) -> Option<Response> {
         200,
         &ChatCompletion::tool_calls(id, model, created, vec![call]),
     ))
+}
+
+/// Answers whether one approval request has been granted yet.
+///
+/// The states are `pending`, `approved`, and `expired`. `approved` means an
+/// unspent grant exists for that exact machine and command, so the client may call
+/// the tool again; it does not mean the command ran, because running it spends the
+/// grant.
+async fn approval<A: Api>(state: &A, id: &str, headers: &[&str], peer: SocketAddr) -> Response {
+    if id.is_empty() || id.contains('/') {
+        return error_response(ApiErrorCode::NotFound, "no such approval request");
+    }
+    let Some(pool) = state.pool() else {
+        return error_response(ApiErrorCode::NotFound, "this hub has no API surface");
+    };
+    if let Err(response) = authenticate(state, headers, peer, APPROVAL_PATH_PREFIX).await {
+        return response;
+    }
+    let found = match aerie_store::api_approvals::get(pool, id).await {
+        Ok(found) => found,
+        Err(error) => {
+            tracing::error!(%error, "an approval request could not be read");
+            return error_response(ApiErrorCode::Internal, "the read failed");
+        }
+    };
+    let Some(request) = found else {
+        return error_response(ApiErrorCode::NotFound, "no such approval request");
+    };
+    let expired = request.expires_at <= aerie_core::now_unix();
+    let granted = if expired {
+        false
+    } else {
+        match aerie_store::approvals::find_unconsumed(
+            pool,
+            &request.machine_id,
+            &request.action_hash,
+        )
+        .await
+        {
+            Ok(found) => found.is_some(),
+            Err(_) => false,
+        }
+    };
+    let state_text = if expired {
+        "expired"
+    } else if granted {
+        "approved"
+    } else {
+        let _ = aerie_store::api_approvals::note_poll(pool, id).await;
+        "pending"
+    };
+    json_response(
+        200,
+        &json!({
+            "id": request.id,
+            "state": state_text,
+            "machine": request.machine_id,
+            "argv": request.argv,
+            "expires_at": request.expires_at,
+        }),
+    )
+}
+
+/// Returns true when the gate refused the proposal because it needs an approval.
+///
+/// The classifier is the authority on the class, so the answer is the class and
+/// not the text of the refusal.
+fn needs_approval(argv: &[String], bundle: &PolicyBundle, capabilities: &CapabilitySet) -> bool {
+    let engine = aerie_policy::PolicyEngine::new(bundle, capabilities);
+    matches!(
+        engine.classify(argv),
+        Ok(aerie_policy::Classified::Class(risk)) if risk.always_needs_approval()
+    )
 }
 
 /// Builds the event payloads for one complete reply.
@@ -2181,6 +2296,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_approval_request_reports_pending_and_then_approved() {
+        let store = Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "correct horse battery", "Main")
+            .await
+            .unwrap();
+        aerie_store::test_support::insert_machine(store.pool(), "m-1").await;
+        let argv = vec!["rm".to_owned(), "-rf".to_owned(), "/opt/x".to_owned()];
+        let id = aerie_store::api_approvals::create(store.pool(), "m-1", &argv)
+            .await
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let state = Arc::new(Fake {
+            prompts: Mutex::new(Vec::new()),
+            reply: "the reply".to_owned(),
+            pool: Some(store.pool().clone()),
+            endpoint: None,
+            limit: None,
+            usage: aerie_llm::TokenUsage::default(),
+        });
+        tokio::spawn(serve_listener(
+            listener,
+            state,
+            None,
+            Arc::new(Options::default()),
+        ));
+
+        let path = format!("{APPROVAL_PATH_PREFIX}{id}");
+        let (status, body) = send(address, &get_head(&path, Some(GOOD_TOKEN), None), &[]).await;
+        assert_eq!(status, 200);
+        let value = body;
+        assert_eq!(value["state"], "pending");
+        assert_eq!(value["argv"][0], "rm");
+        assert_eq!(value["machine"], "m-1");
+
+        // The owner approves the exact command, so the request reports approved.
+        let master = aerie_store::secret_store::MasterKey::from_bytes([4u8; 32]);
+        let owner = aerie_store::current_owner(store.pool()).await.unwrap();
+        aerie_store::approvals::issue(
+            store.pool(),
+            &master,
+            "m-1",
+            &aerie_policy::grant::action_hash(&argv),
+            &owner.user_id.to_string(),
+            300,
+        )
+        .await
+        .unwrap();
+        let (status, body) = send(address, &get_head(&path, Some(GOOD_TOKEN), None), &[]).await;
+        assert_eq!(status, 200);
+        let value = body;
+        assert_eq!(value["state"], "approved");
+
+        // An unknown identifier is not a hint that a request exists.
+        let (status, _) = send(
+            address,
+            &get_head(
+                &format!("{APPROVAL_PATH_PREFIX}nope"),
+                Some(GOOD_TOKEN),
+                None,
+            ),
+            &[],
+        )
+        .await;
+        assert_eq!(status, 404);
+        // And the route needs a key.
+        let (status, _) = send(address, &get_head(&path, None, None), &[]).await;
+        assert_eq!(status, 401);
+        store.close().await;
+    }
+
+    #[tokio::test]
     async fn an_embedding_request_writes_one_api_row_without_the_text() {
         let store = Store::open_memory().await.unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2391,6 +2579,61 @@ mod tests {
         let content = body["choices"][0]["message"]["content"].as_str().unwrap();
         assert!(content.contains("refuses"), "{content}");
         assert!(body["choices"][0]["message"].get("tool_calls").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_proposal_that_needs_an_approval_names_the_request() {
+        // The reply proposes an R2 delete on a named machine, so the answer is a
+        // place to watch rather than a refusal: the client polls, the owner
+        // approves, and the client calls again.
+        const R2_PROPOSAL: &str =
+            r#"{"argv":["rm","-rf","/opt/data/build"],"machine":"m-1","reason":"clean"}"#;
+        let store = Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "correct horse battery", "Main")
+            .await
+            .unwrap();
+        aerie_store::test_support::insert_machine(store.pool(), "m-1").await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let state = Arc::new(Fake {
+            prompts: Mutex::new(Vec::new()),
+            reply: R2_PROPOSAL.to_owned(),
+            pool: Some(store.pool().clone()),
+            endpoint: None,
+            limit: None,
+            usage: aerie_llm::TokenUsage::default(),
+        });
+        tokio::spawn(serve_listener(
+            listener,
+            state,
+            None,
+            Arc::new(Options::default()),
+        ));
+
+        let (status, body) = send(
+            address,
+            &head("POST", CHAT_PATH, Some(GOOD_TOKEN), TOOLS_BODY.len()),
+            TOOLS_BODY,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["choices"][0]["finish_reason"], "stop");
+        let content = body["choices"][0]["message"]["content"].as_str().unwrap();
+        assert!(content.contains("GET /v1/approvals/"), "{content}");
+
+        // The request exists, and it holds the exact command.
+        let id = content
+            .split("GET /v1/approvals/")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .unwrap();
+        let request = aerie_store::api_approvals::get(store.pool(), id)
+            .await
+            .unwrap()
+            .expect("the request is recorded");
+        assert_eq!(request.argv[0], "rm");
+        assert_eq!(request.machine_id, "m-1");
+        store.close().await;
     }
 
     #[tokio::test]

@@ -46,7 +46,7 @@ chrono-tz = "0.10.4"
 
 # The terminal command reads and writes the local terminal attributes.
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["termios"] }
+rustix = { version = "1", features = ["termios", "pipe"] }
 
 [features]
 # The TPM 2.0 unlock backend. Build inside devcontainer/tpm.

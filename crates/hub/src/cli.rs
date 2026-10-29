@@ -260,6 +260,25 @@ pub enum Command {
         #[arg(required = true, trailing_var_arg = true)]
         argv: Vec<String>,
     },
+    /// Hand a secret to a program on a pipe, never in an argument.
+    ///
+    /// The program reads the secret from the descriptor named in
+    /// `AERIE_SECRET_FD`, which it inherits. The secret is not in the argument
+    /// list, the environment, or a file.
+    Inject {
+        /// The provider `host:port` the secret is for.
+        #[arg(long)]
+        provider: String,
+        /// An allowed provider `host:port`. Repeat to allow several.
+        #[arg(long = "allow")]
+        allow: Vec<String>,
+        /// Read the secret from standard input.
+        #[arg(long)]
+        secret_stdin: bool,
+        /// The program and its arguments.
+        #[arg(required = true, trailing_var_arg = true)]
+        argv: Vec<String>,
+    },
     /// List approvals and their state.
     Approvals {
         /// Show only the approvals of this machine.
@@ -809,6 +828,10 @@ pub enum RuleAction {
         /// The IANA zone the quiet hours are in. Default `UTC`.
         #[arg(long, default_value = "UTC")]
         timezone: String,
+        /// Send one digest a day at `HH:MM` in the rule's zone, instead of when a
+        /// quiet window closes.
+        #[arg(long)]
+        digest: Option<String>,
     },
     /// List the rules.
     List,
@@ -2109,6 +2132,12 @@ impl Cli {
                 reason,
                 argv,
             } => deny(store.pool(), &machine, &reason, &argv).await,
+            Command::Inject {
+                provider,
+                allow,
+                secret_stdin,
+                argv,
+            } => inject(store.pool(), &provider, &allow, secret_stdin, &argv).await,
             Command::Approvals { machine } => list_approvals(store.pool(), machine).await,
             Command::Notify { action } => run_notify(&data_dir, store.pool(), action).await,
             Command::ApprovalKey { action } => {
@@ -2962,6 +2991,70 @@ async fn approve(
     Ok(())
 }
 
+/// Runs one program with a secret on an inherited descriptor.
+///
+/// The allowlist is the control that keeps a secret pointed at the provider it was
+/// issued for: the comparison is exact, so a look-alike host or a different port is
+/// refused before anything runs.
+///
+/// # Errors
+///
+/// Returns [`AerieError::PolicyDenied`] when the provider is not allowed,
+/// [`AerieError::Invalid`] when the arguments are wrong, and
+/// [`AerieError::Storage`] when the child cannot run.
+async fn inject(
+    pool: &sqlx::SqlitePool,
+    provider: &str,
+    allow: &[String],
+    secret_stdin: bool,
+    argv: &[String],
+) -> Result<()> {
+    use std::io::Read as _;
+    if argv.is_empty() {
+        return Err(AerieError::Invalid(
+            "an injection needs a program to run".to_owned(),
+        ));
+    }
+    if !secret_stdin {
+        return Err(AerieError::Invalid(
+            "an injection needs --secret-stdin; the secret never goes in an argument".to_owned(),
+        ));
+    }
+    if !crate::inject::allowlisted(provider, allow) {
+        return Err(AerieError::PolicyDenied(format!(
+            "{provider} is not in the provider allowlist; pass --allow {provider} when the secret \
+             is meant for it"
+        )));
+    }
+    let mut secret = String::new();
+    std::io::stdin()
+        .read_to_string(&mut secret)
+        .map_err(|e| AerieError::Storage(format!("read the secret: {e}")))?;
+    let secret = secret.trim_end_matches(['\r', '\n']);
+    if secret.is_empty() {
+        return Err(AerieError::Invalid(
+            "the secret on standard input is empty".to_owned(),
+        ));
+    }
+    let owner = current_owner(pool).await?;
+    let injected = crate::inject::run_with_secret(&argv[0], &argv[1..], &[], secret, None)?;
+    append_audit(
+        pool,
+        Some(&owner.user_id.to_string()),
+        None,
+        "inject.run",
+        &json!({
+            "provider": provider,
+            "program": argv[0],
+            "exit_code": injected.code,
+            "output_bytes": injected.stdout.len(),
+        }),
+    )
+    .await?;
+    print!("{}", injected.stdout);
+    Ok(())
+}
+
 /// Decides whether the budget allows one more approval.
 ///
 /// Two conditions stop the question being asked. A denial repeated for the same
@@ -3102,6 +3195,7 @@ async fn run_notify(data_dir: &Path, pool: &sqlx::SqlitePool, action: NotifyActi
                 cooldown,
                 quiet,
                 timezone,
+                digest,
             } => {
                 if filter.as_deref().is_some_and(|text| !text.contains('=')) {
                     return Err(AerieError::Invalid(
@@ -3132,16 +3226,20 @@ async fn run_notify(data_dir: &Path, pool: &sqlx::SqlitePool, action: NotifyActi
                     Some(aerie_store::secret_store::SecretStore::new(&master)?.seal(secret)?)
                 };
                 let quiet = quiet_from(&quiet)?;
+                let digest_at = digest_from(&digest)?;
                 let id = aerie_store::notification_rules::add(
                     pool,
-                    &name,
-                    &action,
-                    filter.as_deref(),
-                    severity.as_str(),
-                    &target,
-                    sealed.as_deref(),
-                    cooldown,
-                    quiet.map(|(start, end)| (start, end, timezone.as_str())),
+                    &aerie_store::notification_rules::NewRule {
+                        name: &name,
+                        action: &action,
+                        filter: filter.as_deref(),
+                        severity: severity.as_str(),
+                        target: &target,
+                        secret_encrypted: sealed.as_deref(),
+                        cooldown_secs: cooldown,
+                        quiet: quiet.map(|(start, end)| (start, end, timezone.as_str())),
+                        digest_at,
+                    },
                 )
                 .await?;
                 let owner = current_owner(pool).await?;
@@ -3218,6 +3316,32 @@ async fn run_notify(data_dir: &Path, pool: &sqlx::SqlitePool, action: NotifyActi
             }
         },
     }
+}
+
+/// Parses `HH:MM` into a minute of the day.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the text is not a clock time.
+fn digest_from(text: &Option<String>) -> Result<Option<i64>> {
+    let Some(text) = text else {
+        return Ok(None);
+    };
+    let (hour, minute) = text
+        .split_once(':')
+        .ok_or_else(|| AerieError::Invalid(format!("{text:?} is not a clock time like 09:00")))?;
+    let hour: i64 = hour
+        .parse()
+        .map_err(|_| AerieError::Invalid(format!("{hour:?} is not an hour")))?;
+    let minute: i64 = minute
+        .parse()
+        .map_err(|_| AerieError::Invalid(format!("{minute:?} is not a minute")))?;
+    if !(0..24).contains(&hour) || !(0..60).contains(&minute) {
+        return Err(AerieError::Invalid(format!(
+            "{text:?} is not a time of day"
+        )));
+    }
+    Ok(Some(hour * 60 + minute))
 }
 
 /// Parses `HH:MM-HH:MM` into two minutes of the day.

@@ -66,6 +66,11 @@ if ! cargo test --workspace 2>&1 | tee "$test_log"; then
 fi
 rm -f "$test_log"
 
+echo "== capture =="
+# The X11 backend is only real under a display, and no desktop runs this gate, so
+# the proof happens in a virtual one. The test returns early without a display.
+bash scripts/capture-check.sh
+
 echo "== eval =="
 # The eval harness runs the planner's reply parser and the gate against fixed
 # cases, so a prompt or classifier change has a check. It needs no network.

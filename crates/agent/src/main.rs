@@ -10,6 +10,7 @@
     allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, missing_docs)
 )]
 
+mod capture;
 mod clients;
 mod config;
 mod container;
@@ -105,6 +106,16 @@ enum Command {
         /// The image reference, for example `docker.io/library/alpine:3.20`.
         reference: String,
     },
+    /// Read the screen once.
+    ///
+    /// Nothing is kept unless `--keep` is given: the command prints the frame's
+    /// hash, its size, and its dimensions, which proves what was seen without
+    /// becoming a copy of it.
+    Capture {
+        /// Write the frame into the data directory, mode 0600, for up to a day.
+        #[arg(long)]
+        keep: bool,
+    },
     /// Explain the decision for one command without running it.
     Explain {
         /// The command and its arguments.
@@ -188,6 +199,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
         Command::Check => doctor::check(cli.config.as_deref()),
+        Command::Capture { keep } => agent_capture(cli.config.as_deref(), keep),
         Command::Doctor { json } => agent_doctor(cli.config.as_deref(), json),
         Command::Panic { reason } => agent_panic(cli.config.as_deref(), &reason),
         Command::Resume => agent_resume(cli.config.as_deref()),
@@ -611,6 +623,50 @@ fn enrol(
         tracing::info!(machine_id = %identity.machine_id, "identity written");
         Ok(())
     })
+}
+
+/// Takes one screenshot and audits it.
+///
+/// The audit row names the hash, the size, and the dimensions, and never the
+/// pixels: a screenshot is the one artefact whose contents the log must not hold.
+fn agent_capture(config_path: Option<&std::path::Path>, keep: bool) -> Result<()> {
+    let config = AgentConfig::load(config_path)?;
+    config.validate()?;
+    let dir = data_dir(&config)?;
+    let taken = capture::take(&capture::X11Capture, &dir, keep)?;
+    let action = if taken.path.is_some() {
+        "capture.taken"
+    } else {
+        "capture.discarded"
+    };
+    if let Ok(store) = runtime()?.block_on(aerie_store::Store::open(&dir.join("aerie.db"))) {
+        let detail = serde_json::json!({
+            "sha256": taken.sha256,
+            "bytes": taken.bytes,
+            "width": taken.width,
+            "height": taken.height,
+            "kept": taken.path.is_some(),
+            "pruned": taken.pruned,
+        });
+        if let Err(error) = runtime()?.block_on(aerie_store::append_audit(
+            store.pool(),
+            None,
+            None,
+            action,
+            &detail,
+        )) {
+            tracing::warn!(%error, "the audit row for a capture failed");
+        }
+        runtime()?.block_on(store.close());
+    }
+    println!("{}", taken.sha256);
+    println!("{}x{}", taken.width, taken.height);
+    println!("{} bytes", taken.bytes);
+    match &taken.path {
+        Some(path) => println!("kept at {}", path.display()),
+        None => println!("not kept"),
+    }
+    Ok(())
 }
 
 /// Runs the reconnect loop.

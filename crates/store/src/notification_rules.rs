@@ -38,6 +38,8 @@ pub struct Rule {
     pub quiet_end: Option<i64>,
     /// The zone those minutes are in, for example `Europe/London`.
     pub timezone: Option<String>,
+    /// The minute of the day a digest is sent, when the rule sends one.
+    pub digest_at: Option<i64>,
     /// How many deliveries have failed in a row.
     pub attempts: i64,
     /// The earliest time a retry may run, in Unix seconds.
@@ -137,42 +139,82 @@ impl Rule {
 /// Returns [`AerieError::Invalid`] when the name or the action is empty or the
 /// target is neither `local` nor an `http(s)` URL, and
 /// [`AerieError::Storage`] when the insert fails, including a duplicate name.
-#[allow(clippy::too_many_arguments)]
-pub async fn add(
-    pool: &SqlitePool,
-    name: &str,
-    action: &str,
-    filter: Option<&str>,
-    severity: &str,
-    target: &str,
-    secret_encrypted: Option<&str>,
-    cooldown_secs: i64,
-    quiet: Option<(i64, i64, &str)>,
-) -> Result<String> {
-    let name = name.trim();
+/// A rule to add.
+///
+/// The fields are named because a rule is nine values that a reader has to keep
+/// straight, and the third positional argument of a function is not a place to keep
+/// anything straight.
+#[derive(Clone, Debug)]
+pub struct NewRule<'a> {
+    /// The name an operator types.
+    pub name: &'a str,
+    /// The audit action, exactly, or a prefix that ends with `*`.
+    pub action: &'a str,
+    /// A `path=value` filter over the detail.
+    pub filter: Option<&'a str>,
+    /// The severity the notification carries.
+    pub severity: &'a str,
+    /// `local`, or the URL to post to.
+    pub target: &'a str,
+    /// The sealed secret, for a webhook target.
+    pub secret_encrypted: Option<&'a str>,
+    /// Seconds between two sends.
+    pub cooldown_secs: i64,
+    /// Quiet hours as two minutes of the day and an IANA zone.
+    pub quiet: Option<(i64, i64, &'a str)>,
+    /// The minute of the day a digest is sent, when the rule sends one.
+    pub digest_at: Option<i64>,
+}
+
+impl Default for NewRule<'_> {
+    fn default() -> Self {
+        Self {
+            name: "",
+            action: "",
+            filter: None,
+            severity: "warning",
+            target: "local",
+            secret_encrypted: None,
+            cooldown_secs: 60,
+            quiet: None,
+            digest_at: None,
+        }
+    }
+}
+
+/// Adds one rule and returns its identifier.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when a field fails its check, and
+/// [`AerieError::Storage`] when the insert fails, including a duplicate name.
+pub async fn add(pool: &SqlitePool, rule: &NewRule<'_>) -> Result<String> {
+    let name = rule.name.trim();
     if name.is_empty() || name.chars().any(char::is_whitespace) {
         return Err(AerieError::Invalid(
             "a rule needs a name with no spaces".to_owned(),
         ));
     }
-    if action.trim().is_empty() {
+    if rule.action.trim().is_empty() {
         return Err(AerieError::Invalid(
             "a rule needs an audit action to watch".to_owned(),
         ));
     }
-    if target != "local" && !(target.starts_with("https://") || target.starts_with("http://")) {
+    if rule.target != "local"
+        && !(rule.target.starts_with("https://") || rule.target.starts_with("http://"))
+    {
         return Err(AerieError::Invalid(
             "a target is `local` or an http(s) URL".to_owned(),
         ));
     }
-    if cooldown_secs < 0 {
+    if rule.cooldown_secs < 0 {
         return Err(AerieError::Invalid(
             "a cooldown cannot be negative".to_owned(),
         ));
     }
     // A window is two minutes of the day and a zone, so the same rule keeps its
     // hours across a daylight-saving change.
-    if let Some((start, end, zone)) = quiet {
+    if let Some((start, end, zone)) = rule.quiet {
         if !(0..1440).contains(&start) || !(0..1440).contains(&end) {
             return Err(AerieError::Invalid(
                 "quiet hours are minutes of the day, from 0 to 1439".to_owned(),
@@ -186,25 +228,52 @@ pub async fn add(
         zone.parse::<chrono_tz::Tz>()
             .map_err(|_| AerieError::Invalid(format!("{zone:?} is not an IANA time zone name")))?;
     }
+    if let Some(minute) = rule.digest_at
+        && !(0..1440).contains(&minute)
+    {
+        return Err(AerieError::Invalid(
+            "a digest time is a minute of the day, from 0 to 1439".to_owned(),
+        ));
+    }
     let id = uuid::Uuid::new_v4().to_string();
     sqlx::query(
         "INSERT INTO notification_rules (id, name, action, filter, severity, target, \
          secret_encrypted, cooldown_secs, last_sent_at, enabled, created_at, quiet_start, \
-         quiet_end, timezone) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, ?, ?, ?, ?)",
+         quiet_end, timezone, digest_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(name)
-    .bind(action.trim())
-    .bind(filter)
-    .bind(severity)
-    .bind(target)
-    .bind(secret_encrypted)
-    .bind(cooldown_secs)
+    .bind(rule.action.trim())
+    .bind(rule.filter)
+    .bind(rule.severity)
+    .bind(rule.target)
+    .bind(rule.secret_encrypted)
+    .bind(rule.cooldown_secs)
     .bind(aerie_core::now_unix())
-    .bind(quiet.map(|(start, _, _)| start))
-    .bind(quiet.map(|(_, end, _)| end))
-    .bind(quiet.map(|(_, _, zone)| zone))
+    .bind(rule.quiet.map(|(start, _, _)| start))
+    .bind(rule.quiet.map(|(_, end, _)| end))
+    .bind(rule.quiet.map(|(_, _, zone)| zone))
+    .bind(rule.digest_at)
     .execute(pool)
+    .await?;
+    // An audit row names the rule and the pattern; it never holds the secret, and
+    // the sealed value is not the secret.
+    crate::append_audit(
+        pool,
+        None,
+        None,
+        "notification_rule.added",
+        &serde_json::json!({
+            "rule_id": id,
+            "name": name,
+            "action": rule.action,
+            "severity": rule.severity,
+            "target": rule.target,
+            "cooldown_secs": rule.cooldown_secs,
+            "quiet": rule.quiet.map(|(start, end, _)| format!("{start}-{end}")),
+            "digest_at": rule.digest_at,
+        }),
+    )
     .await?;
     Ok(id)
 }
@@ -217,7 +286,7 @@ pub async fn add(
 pub async fn list(pool: &SqlitePool) -> Result<Vec<Rule>> {
     let rows = sqlx::query(
         "SELECT id, name, action, filter, severity, target, cooldown_secs, last_sent_at, \
-         enabled, quiet_start, quiet_end, timezone, attempts, retry_after \
+         enabled, quiet_start, quiet_end, timezone, attempts, retry_after, digest_at \
          FROM notification_rules ORDER BY created_at, name",
     )
     .fetch_all(pool)
@@ -246,7 +315,7 @@ pub async fn enabled(pool: &SqlitePool) -> Result<Vec<Rule>> {
 pub async fn get(pool: &SqlitePool, name: &str) -> Result<Option<Rule>> {
     let row = sqlx::query(
         "SELECT id, name, action, filter, severity, target, cooldown_secs, last_sent_at, \
-         enabled, quiet_start, quiet_end, timezone, attempts, retry_after \
+         enabled, quiet_start, quiet_end, timezone, attempts, retry_after, digest_at \
          FROM notification_rules WHERE name = ?",
     )
     .bind(name)
@@ -469,6 +538,7 @@ fn row_from_sql(row: &sqlx::sqlite::SqliteRow) -> Result<Rule> {
         quiet_start: row.try_get("quiet_start")?,
         quiet_end: row.try_get("quiet_end")?,
         timezone: row.try_get("timezone")?,
+        digest_at: row.try_get("digest_at")?,
         attempts: row.try_get("attempts")?,
         retry_after: row.try_get("retry_after")?,
     })
@@ -484,138 +554,92 @@ mod tests {
         store.pool().clone()
     }
 
+    /// One rule with the fields a test cares about and the rest at their defaults.
+    fn rule<'a>(name: &'a str, action: &'a str) -> NewRule<'a> {
+        NewRule {
+            name,
+            action,
+            ..NewRule::default()
+        }
+    }
+
     #[tokio::test]
     async fn a_rule_round_trips() {
         let pool = pool().await;
         add(
             &pool,
-            "failures",
-            "job.finished",
-            Some("status=failed"),
-            "critical",
-            "local",
-            None,
-            60,
-            None,
+            &NewRule {
+                name: "failures",
+                action: "job.finished",
+                filter: Some("status=failed"),
+                severity: "critical",
+                ..NewRule::default()
+            },
         )
         .await
         .unwrap();
         let rules = list(&pool).await.unwrap();
         assert_eq!(rules.len(), 1);
-        let rule = &rules[0];
-        assert_eq!(rule.name, "failures");
-        assert_eq!(rule.filter.as_deref(), Some("status=failed"));
-        assert!(rule.enabled);
-        assert!(!rule.is_webhook());
-        assert!(rule.cooled_down(aerie_core::now_unix()));
-        assert!(rule.quiet_start.is_none());
+        let found = &rules[0];
+        assert_eq!(found.name, "failures");
+        assert_eq!(found.filter.as_deref(), Some("status=failed"));
+        assert!(found.enabled);
+        assert!(!found.is_webhook());
+        assert!(found.cooled_down(aerie_core::now_unix()));
+        assert!(found.quiet_start.is_none());
+        assert!(found.digest_at.is_none());
     }
 
     #[tokio::test]
     async fn a_name_is_unique() {
         let pool = pool().await;
-        add(
-            &pool,
-            "one",
-            "job.finished",
-            None,
-            "info",
-            "local",
-            None,
-            0,
-            None,
-        )
-        .await
-        .unwrap();
+        add(&pool, &rule("one", "job.finished")).await.unwrap();
         assert!(
-            add(
-                &pool,
-                "one",
-                "job.started",
-                None,
-                "info",
-                "local",
-                None,
-                0,
-                None
-            )
-            .await
-            .is_err()
+            add(&pool, &rule("one", "job.started")).await.is_err(),
+            "two rules with one name would make `enable` ambiguous"
         );
     }
 
     #[tokio::test]
     async fn a_target_is_local_or_a_url() {
         let pool = pool().await;
-        assert!(
-            add(
-                &pool,
-                "a",
-                "job.finished",
-                None,
-                "info",
-                "ftp://x",
-                None,
-                0,
-                None
-            )
-            .await
-            .is_err()
-        );
-        assert!(
-            add(
-                &pool,
-                "b",
-                "job.finished",
-                None,
-                "info",
-                "local",
-                None,
-                -1,
-                None
-            )
-            .await
-            .is_err()
-        );
-        assert!(
-            add(
-                &pool,
-                "c",
-                "job.finished",
-                None,
-                "info",
-                "https://x.test/h",
-                None,
-                0,
-                None
-            )
-            .await
-            .is_ok()
-        );
+        let bad = NewRule {
+            target: "ftp://x",
+            ..NewRule {
+                name: "a",
+                action: "job.finished",
+                ..NewRule::default()
+            }
+        };
+        assert!(add(&pool, &bad).await.is_err());
+        let negative = NewRule {
+            cooldown_secs: -1,
+            ..NewRule {
+                name: "b",
+                action: "job.finished",
+                ..NewRule::default()
+            }
+        };
+        assert!(add(&pool, &negative).await.is_err());
+        let good = NewRule {
+            target: "https://x.test/h",
+            ..NewRule {
+                name: "c",
+                action: "job.finished",
+                ..NewRule::default()
+            }
+        };
+        assert!(add(&pool, &good).await.is_ok());
     }
 
     #[tokio::test]
     async fn a_star_matches_a_prefix_and_a_plain_name_matches_one_action() {
         let pool = pool().await;
-        add(&pool, "jobs", "job.*", None, "info", "local", None, 0, None)
-            .await
-            .unwrap();
-        add(
-            &pool,
-            "one",
-            "machine.revoked",
-            None,
-            "info",
-            "local",
-            None,
-            0,
-            None,
-        )
-        .await
-        .unwrap();
+        add(&pool, &rule("jobs", "job.*")).await.unwrap();
+        add(&pool, &rule("one", "machine.revoked")).await.unwrap();
         let rules = list(&pool).await.unwrap();
-        let jobs = rules.iter().find(|rule| rule.name == "jobs").unwrap();
-        let one = rules.iter().find(|rule| rule.name == "one").unwrap();
+        let jobs = rules.iter().find(|found| found.name == "jobs").unwrap();
+        let one = rules.iter().find(|found| found.name == "one").unwrap();
         assert!(jobs.watches("job.finished"));
         assert!(!jobs.watches("jobs.finished"));
         assert!(one.watches("machine.revoked"));
@@ -625,24 +649,35 @@ mod tests {
     #[tokio::test]
     async fn the_cooldown_holds() {
         let pool = pool().await;
-        let id = add(
-            &pool,
-            "one",
-            "job.finished",
-            None,
-            "info",
-            "local",
-            None,
-            60,
-            None,
-        )
-        .await
-        .unwrap();
+        let id = add(&pool, &rule("one", "job.finished")).await.unwrap();
         let now = aerie_core::now_unix();
         mark_delivered(&pool, &id, now).await.unwrap();
-        let rule = get(&pool, "one").await.unwrap().unwrap();
-        assert!(!rule.cooled_down(now + 30));
-        assert!(rule.cooled_down(now + 60));
+        let found = get(&pool, "one").await.unwrap().unwrap();
+        assert!(!found.cooled_down(now + 30));
+        assert!(found.cooled_down(now + found.cooldown_secs));
+    }
+
+    #[tokio::test]
+    async fn a_failed_delivery_backs_off_and_a_success_clears_it() {
+        let pool = pool().await;
+        let id = add(&pool, &rule("one", "job.finished")).await.unwrap();
+        let now = aerie_core::now_unix();
+        assert_eq!(mark_failed(&pool, &id, now).await.unwrap(), 30);
+        let found = get(&pool, "one").await.unwrap().unwrap();
+        assert_eq!(found.attempts, 1);
+        assert!(!found.cooled_down(now + 29));
+        assert!(found.cooled_down(now + 30));
+        assert_eq!(mark_failed(&pool, &id, now).await.unwrap(), 120);
+        assert_eq!(mark_failed(&pool, &id, now).await.unwrap(), 600);
+        assert_eq!(mark_failed(&pool, &id, now).await.unwrap(), 1_800);
+        assert_eq!(mark_failed(&pool, &id, now).await.unwrap(), 3_600);
+        assert_eq!(mark_failed(&pool, &id, now).await.unwrap(), 3_600);
+        mark_delivered(&pool, &id, now + 4_000).await.unwrap();
+        let found = get(&pool, "one").await.unwrap().unwrap();
+        assert_eq!(found.attempts, 0);
+        assert!(found.retry_after.is_none());
+        assert!(!found.cooled_down(now + 4_000), "the cooldown starts again");
+        assert!(found.cooled_down(now + 4_000 + found.cooldown_secs));
     }
 
     #[tokio::test]
@@ -650,73 +685,64 @@ mod tests {
         let pool = pool().await;
         add(
             &pool,
-            "night",
-            "job.finished",
-            None,
-            "info",
-            "local",
-            None,
-            60,
-            Some((22 * 60, 7 * 60, "Europe/London")),
+            &NewRule {
+                name: "night",
+                action: "job.finished",
+                quiet: Some((22 * 60, 7 * 60, "Europe/London")),
+                ..NewRule::default()
+            },
         )
         .await
         .unwrap();
-        let rule = get(&pool, "night").await.unwrap().unwrap();
-        assert!(rule.quiet_at(23 * 60), "23:00 is inside 22:00-07:00");
-        assert!(rule.quiet_at(6 * 60 + 59), "06:59 is inside");
-        assert!(!rule.quiet_at(7 * 60), "07:00 is the end of the window");
-        assert!(!rule.quiet_at(12 * 60), "noon is outside");
-        assert_eq!(rule.zone().unwrap().to_string(), "Europe/London");
-        // A window that starts and ends together covers nothing and is refused.
-        assert!(
-            add(
-                &pool,
-                "bad",
-                "job.finished",
-                None,
-                "info",
-                "local",
-                None,
-                60,
-                Some((60, 60, "UTC"))
-            )
-            .await
-            .is_err()
+        let found = get(&pool, "night").await.unwrap().unwrap();
+        assert!(found.quiet_at(23 * 60));
+        assert!(found.quiet_at(6 * 60 + 59));
+        assert!(!found.quiet_at(7 * 60));
+        assert!(!found.quiet_at(12 * 60));
+        assert_eq!(found.zone().unwrap().to_string(), "Europe/London");
+        let empty = NewRule {
+            name: "bad",
+            action: "job.finished",
+            quiet: Some((60, 60, "UTC")),
+            ..NewRule::default()
+        };
+        assert!(add(&pool, &empty).await.is_err());
+        let unknown = NewRule {
+            name: "worse",
+            action: "job.finished",
+            quiet: Some((60, 120, "Mars/Olympus")),
+            ..NewRule::default()
+        };
+        assert!(add(&pool, &unknown).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_digest_time_is_a_minute_of_the_day() {
+        let pool = pool().await;
+        let good = NewRule {
+            name: "daily",
+            action: "job.finished",
+            digest_at: Some(9 * 60),
+            ..NewRule::default()
+        };
+        add(&pool, &good).await.unwrap();
+        assert_eq!(
+            get(&pool, "daily").await.unwrap().unwrap().digest_at,
+            Some(540)
         );
-        // So is a name that is not a zone.
-        assert!(
-            add(
-                &pool,
-                "worse",
-                "job.finished",
-                None,
-                "info",
-                "local",
-                None,
-                60,
-                Some((60, 120, "Mars/Olympus"))
-            )
-            .await
-            .is_err()
-        );
+        let bad = NewRule {
+            name: "nope",
+            action: "job.finished",
+            digest_at: Some(1_440),
+            ..NewRule::default()
+        };
+        assert!(add(&pool, &bad).await.is_err());
     }
 
     #[tokio::test]
     async fn a_held_notification_round_trips() {
         let pool = pool().await;
-        let id = add(
-            &pool,
-            "night",
-            "job.finished",
-            None,
-            "warning",
-            "local",
-            None,
-            0,
-            None,
-        )
-        .await
-        .unwrap();
+        let id = add(&pool, &rule("night", "job.finished")).await.unwrap();
         hold(&pool, &id, "job.finished", "warning", "one", 10)
             .await
             .unwrap();
@@ -732,44 +758,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_delivery_backs_off_and_a_success_clears_it() {
-        let pool = pool().await;
-        let id = add(
-            &pool,
-            "one",
-            "job.finished",
-            None,
-            "info",
-            "local",
-            None,
-            0,
-            None,
-        )
-        .await
-        .unwrap();
-        let now = aerie_core::now_unix();
-        let first = mark_failed(&pool, &id, now).await.unwrap();
-        assert_eq!(first, 30);
-        let rule = get(&pool, "one").await.unwrap().unwrap();
-        assert_eq!(rule.attempts, 1);
-        assert!(!rule.cooled_down(now + 1), "the retry waits");
-        assert!(!rule.cooled_down(now + 29));
-        assert!(rule.cooled_down(now + 30));
-        // The delay grows with each failure and stops growing at an hour.
-        assert_eq!(mark_failed(&pool, &id, now).await.unwrap(), 120);
-        assert_eq!(mark_failed(&pool, &id, now).await.unwrap(), 600);
-        assert_eq!(mark_failed(&pool, &id, now).await.unwrap(), 1_800);
-        assert_eq!(mark_failed(&pool, &id, now).await.unwrap(), 3_600);
-        assert_eq!(mark_failed(&pool, &id, now).await.unwrap(), 3_600);
-        // A delivery clears both counters.
-        mark_delivered(&pool, &id, now + 4_000).await.unwrap();
-        let rule = get(&pool, "one").await.unwrap().unwrap();
-        assert_eq!(rule.attempts, 0);
-        assert!(rule.retry_after.is_none());
-        assert!(rule.cooled_down(now + 4_000));
-    }
-
-    #[tokio::test]
     async fn the_cursor_never_moves_back() {
         let pool = pool().await;
         assert_eq!(cursor(&pool).await.unwrap(), 0);
@@ -781,19 +769,7 @@ mod tests {
     #[tokio::test]
     async fn remove_and_enable_name_the_rule() {
         let pool = pool().await;
-        add(
-            &pool,
-            "one",
-            "job.finished",
-            None,
-            "info",
-            "local",
-            None,
-            0,
-            None,
-        )
-        .await
-        .unwrap();
+        add(&pool, &rule("one", "job.finished")).await.unwrap();
         set_enabled(&pool, "one", false).await.unwrap();
         assert!(enabled(&pool).await.unwrap().is_empty());
         assert!(set_enabled(&pool, "gone", false).await.is_err());

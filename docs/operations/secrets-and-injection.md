@@ -1,0 +1,61 @@
+# Handing a secret to a program
+
+Status: built and tested.
+
+A program that exchanges a secret for something — a provider token, a signed URL — needs the
+secret. Every obvious channel is wrong: an argument is visible in `ps`, an environment variable
+is visible in `/proc/<pid>/environ` and inherited by every grandchild, and a file outlives the
+process.
+
+So the secret goes down a pipe and the program reads it from a descriptor it inherits.
+
+Parent: [docs/README.md](../README.md).
+Decision: [docs/security/threat-model.md, Decisions](../security/threat-model.md#decisions).
+
+## Use it
+
+```bash
+# The program reads the secret from file descriptor $AERIE_SECRET_FD.
+printf '%s\n' "$OP_TOKEN" | aerie-hub --data-dir /var/lib/aerie inject \
+  --provider api.provider.example:443 --allow api.provider.example:443 \
+  --secret-stdin -- op read op://private/provider/key
+```
+
+| Argument | Meaning |
+|---|---|
+| `--provider host:port` | What the secret is for. Checked against the allowlist |
+| `--allow host:port` | One allowed provider. Repeat for several |
+| `--secret-stdin` | Read the secret from standard input. Required |
+| `-- <program> [args]` | What to run |
+
+The command prints the program's standard output, writes one `inject.run` audit row naming the
+provider, the program, the exit code, and the output size, and exits non-zero when the child
+fails.
+
+## The allowlist
+
+The comparison is exact: `api.example.com:443` in the list allows `api.example.com:443` and
+refuses `api.example.com:8443`, `api.example.com`, and `api.example.com.evil.test:443`. There is
+no suffix match and no wildcard, because a rule that allows a host must not allow a host that
+ends with it.
+
+## What the program sees
+
+| Channel | The secret? |
+|---|---|
+| Argument list | No |
+| Environment | No — only the descriptor's number is in `AERIE_SECRET_FD` |
+| A file | No |
+| A pipe it inherits | Yes, and the pipe closes when the parent has written it |
+
+The test proves all four: the child prints what it reads from the descriptor, counts the
+occurrences of the secret in `/proc/self/environ`, and counts them in `/proc/self/cmdline`. The
+first is the secret and the other two are zero.
+
+## What this does not do
+
+- It does not prompt, unlock, or store anything. The caller reads the secret; this hands it
+  over.
+- It does not restrict what the program does with the secret once it has it. The control is
+  that the secret is not in the places a process list, a log, or another process can read.
+- It does not refresh anything. A provider that rotates a token needs a caller that runs again.

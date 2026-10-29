@@ -103,3 +103,27 @@ This page names no product-specific settings for Cline, Continue, or Open WebUI
 beyond the table above. Each of those clients asks for a base URL, a key, and a
 model name, and the table gives all three; anything beyond that would be a claim
 about a client version that this workspace cannot run.
+
+## A tool call that needs an approval
+
+A tool call from an API client is a proposal. When the proposal is destructive the hub does not
+run it and does not simply refuse it: it records a request and tells the client where to watch.
+
+1. `POST /v1/chat/completions` with `tools` answers `finish_reason: "stop"` and one sentence of
+   content naming `GET /v1/approvals/<id>`.
+2. The owner approves the exact command:
+
+   ```bash
+   aerie-hub --data-dir /var/lib/aerie approve --machine <id> -- rm -rf /opt/data/build
+   ```
+
+3. `GET /v1/approvals/<id>` with the same key answers `pending`, `approved`, or `expired`. The
+   body holds the machine and the argument vector, so a client can show what it asked for.
+4. On `approved` the client calls the tool again with the same arguments. The second call runs
+   the command, and the grant is spent.
+
+`approved` means a grant exists for that exact machine and command. It does not mean the command
+ran: running it is what spends the grant, and a second run needs a second approval.
+
+The request waits fifteen minutes. A request that expires answers `expired`, and the client
+needs a new proposal.
