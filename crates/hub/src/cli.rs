@@ -2993,6 +2993,7 @@ async fn run_task(data_dir: &Path, pool: &sqlx::SqlitePool, action: TaskAction) 
                     state,
                     exit_code,
                     stdout_tail,
+                    stderr_tail,
                     reason,
                 } => {
                     println!("{state}");
@@ -3003,6 +3004,12 @@ async fn run_task(data_dir: &Path, pool: &sqlx::SqlitePool, action: TaskAction) 
                         println!("reason: {reason}");
                     }
                     print!("{stdout_tail}");
+                    // Standard error is labelled, so a reader can tell which
+                    // stream a line came from without guessing.
+                    if !stderr_tail.is_empty() {
+                        println!("stderr:");
+                        print!("{stderr_tail}");
+                    }
                     Ok(())
                 }
                 crate::admin::Response::Rejected { code, message } => {

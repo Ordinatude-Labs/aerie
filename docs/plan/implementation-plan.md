@@ -4292,6 +4292,7 @@ notification channel, and where fuzzing runs — are decided in
 | 97 | An agent that holds `master.key` signs an approval for any machine, and decrypts every sealed row. | The grant is an HMAC under a key derived from `master.key`, so the hub and every agent that verifies a grant must hold the same file. Verified, not inferred: a test derives the key the way `crates/agent/src/main.rs` does, signs `(id, "m-2", action_hash, expiry)` for a machine the caller is not, and the hub's own verifier accepts it. The claim in 7.10 that "a grant for one machine does not verify on another" is true only for a grant the hub signed, and the reason a stolen agent secret was thought to be bounded — per-machine scope — does not hold. The same file is the store key, so one compromised agent reads the provider keys and every sealed credential on the fleet. The fix is 7.49.72: Ed25519, with the private key only in the hub. | 7.10, 7.49.72 |
 | 98 | The plan documents two approval-key controls that no code has. | 7.10 said "the installer copies the hub `master.key` to an agent ... and `aerie-agent check` reports whether the file verifies a known grant". No installer path copies the key — only `scripts/smoke.sh` does, with `cp` — and `aerie-agent check` runs the doctor over containers, images, isolation, and persistence and never opens the approval key. An operator follows the plan, gets no check, and learns the truth from a job refused on a machine they thought was ready. The text now says what exists, and 7.49.72 adds the check the Ed25519 key needs. | 7.10, 7.49.72 |
 | 99 | The approval key in a welcome was all zeros, which is a valid small-order point. | The field carried `"00"` repeated 32 times and the comment said a zero key "fails closed". It does not: `VerifyingKey::from_bytes` accepts it, and the point is small-order, so a build that had trusted the field would have verified a signature anybody could produce. Nothing trusted it — the HMAC path did the work — so this was latent, and 7.49.72 is what would have made it live. The agent now refuses a key that is weak, and the hub sends no key at all rather than a decoy one; a welcome with no key pins nothing and every grant is refused. Found while pinning the real key: the first version of the pin test asserted that `00..00` is refused and failed. | 7.49.72 |
+| 100 | A task that failed printed nothing, because the collected result held standard output only. | Row 88 taught a task result to carry a reason, and a reason exists only for a refusal. A job that *ran* and failed — the shape a missing program or a missing library takes — explained itself on standard error, and `task collect` kept and printed `stdout_tail` alone. The smoke run caught it as a scheduled task that ended `failed` with `exit=127` and no other word: `setpriv` had written `failed to execute ...: No such file or directory`, and nothing carried it. The result now holds `stderr_tail`, the admin answer returns it, `task collect` prints it under a `stderr:` line, and a hub test writes only to standard error and expects the text back. | 7.49.73 |
 #### 7.49.3 Rules a later phase must not undo
 
 1. A job is an argument vector. A shell string goes to the classifier as a string and is R3 by default.
@@ -8362,3 +8363,27 @@ no longer loads `master.key` at start, and `scripts/smoke.sh` proves the file is
 its data directory while a real approval still runs. Six tests in `hub_keys`, four in
 `pinned`, and the existing approval, terminal, and job tests now verify with a public key
 only. Row 99 came out of writing the pin test.
+
+#### 7.49.73 The message that never arrived
+
+A smoke run failed once in fifteen and printed `failed` with `exit=127` and nothing
+else. That is the least useful failure a harness can give: 127 means "the program was
+not found", the shell normally says which program, and this run said nothing.
+
+The sentence existed. `setpriv` wrote `failed to execute
+/home/rmarrs/code/aerie/target/debug/aerie-agent (deleted): No such file or directory`
+to its own standard error, the agent captured that stream, and the hub stored it. Then
+`tasks::collect` built its result from `stdout_tail` and dropped the other stream, so an
+operator who asked the task what happened was told the state and the exit code of an
+answer that was already written down.
+
+The cause of that particular 127 was two `cargo build` runs racing: a rebuild replaced
+the agent binary under a job that was already running. The lesson is not the rebuild. It
+is that the harness had no way to say so, and neither did the product.
+
+Rows 80, 87, 88, and 90 all live in this corner for the same reason: a task is a second
+record of a job, and every field that is not copied across goes missing exactly when
+someone needs it. `stderr_tail` travels now, `task collect` prints it under a `stderr:`
+line, and the test writes only to standard error. The smoke step also dumps the task,
+the schedule, and the agent log when a scheduled run fails, so the next intermittent
+failure leaves evidence instead of a single word.

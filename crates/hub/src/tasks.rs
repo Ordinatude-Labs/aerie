@@ -155,10 +155,15 @@ pub async fn collect(context: &Arc<HubContext>, task_id: &str) -> Result<Option<
         return Ok(None);
     }
     let stdout = jobs::read_tail(pool, &job_id, Stream::Stdout, RESULT_TAIL).await?;
+    let stderr = jobs::read_tail(pool, &job_id, Stream::Stderr, RESULT_TAIL).await?;
+    // Both streams, because the message that explains a failure is usually on
+    // the second one: a missing program, a refused library, or a tool that
+    // printed one line to standard error and exited.
     let result = serde_json::json!({
         "status": status,
         "exit_code": exit_code,
         "stdout_tail": tail(&stdout, RESULT_TAIL),
+        "stderr_tail": tail(&stderr, RESULT_TAIL),
     })
     .to_string();
     // The exit code alone cannot tell a failure from a cancel: a cancelled job
@@ -607,6 +612,49 @@ mod tests {
         assert_eq!(value["status"], "exited");
         let stored = aerie_store::tasks::get(store.pool(), &id).await.unwrap();
         assert_eq!(stored.state, "failed");
+    }
+
+    #[tokio::test]
+    async fn collect_carries_the_stderr_of_a_failed_job() {
+        // A job whose only message is on standard error read as "failed" with
+        // no output at all, which is the shape a missing program takes.
+        let (context, store) = context().await;
+        active_machine(&store).await;
+        let id = task(&store, read_argv()).await;
+        let job_id = dispatch(&context, &id).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        jobs::append_output(
+            store.pool(),
+            dir.path(),
+            &job_id,
+            0,
+            Stream::Stderr,
+            b"setpriv: failed to execute /usr/bin/x: No such file\n",
+        )
+        .await
+        .unwrap();
+        aerie_store::jobs::finish_job(
+            store.pool(),
+            &job_id,
+            jobs::JobStatus::Exited,
+            Some(127),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let result = collect(&context, &id).await.unwrap().unwrap();
+
+        let value: serde_json::Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(value["exit_code"], 127);
+        assert!(
+            value["stderr_tail"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("No such file"),
+            "the reason a job failed must reach the collector: {result}"
+        );
+        store.close().await;
     }
 
     #[tokio::test]

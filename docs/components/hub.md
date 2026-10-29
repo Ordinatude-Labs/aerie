@@ -143,7 +143,8 @@ fleet hold apply unchanged and a worker gains nothing it did not have.
 `task dispatch <id>` claims the task for a machine and queues the job; it prints
 the job id and the new state, and a task that is not pending prints its state and
 exits 1 rather than doing nothing. `task collect <id>` reports the state, the exit
-code, and the tail of the output; while the task is unfinished the state is the
+code, the tail of standard output, and the tail of standard error under a
+`stderr:` line when there is any; while the task is unfinished the state is the
 job's, so `queued` (no machine has it yet) and `running` are different answers.
 Both go through the admin socket, and a refusal
 names the task and the reason.

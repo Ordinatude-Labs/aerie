@@ -203,6 +203,8 @@ pub enum Response {
         exit_code: Option<i32>,
         /// Standard output, tail only.
         stdout_tail: String,
+        /// Standard error, tail only. A failure often explains itself here.
+        stderr_tail: String,
         /// Why the task ended as it did, when a record says so.
         reason: Option<String>,
     },
@@ -1154,10 +1156,10 @@ async fn collect_task(context: &Arc<HubContext>, task: &str) -> Response {
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned)
         });
-    let (exit_code, stdout_tail) = result
+    let (exit_code, stdout_tail, stderr_tail) = result
         .as_deref()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
-        .map_or((None, String::new()), |value| {
+        .map_or((None, String::new(), String::new()), |value| {
             let exit_code = value
                 .get("exit_code")
                 .and_then(serde_json::Value::as_i64)
@@ -1167,7 +1169,12 @@ async fn collect_task(context: &Arc<HubContext>, task: &str) -> Response {
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
-            (exit_code, stdout_tail)
+            let stderr_tail = value
+                .get("stderr_tail")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            (exit_code, stdout_tail, stderr_tail)
         });
     // A task that has not ended reports the status of its job. Its own state is
     // "running" from the dispatch onwards, which would call a job waiting in the
@@ -1185,6 +1192,7 @@ async fn collect_task(context: &Arc<HubContext>, task: &str) -> Response {
         state,
         exit_code,
         stdout_tail,
+        stderr_tail,
         reason,
     }
 }
@@ -1730,6 +1738,7 @@ mod tests {
             state: "done".to_owned(),
             exit_code: Some(0),
             stdout_tail: "ok\n".to_owned(),
+            stderr_tail: "a warning\n".to_owned(),
             reason: Some("the machine was revoked".to_owned()),
         };
         let text = serde_json::to_string(&response).unwrap();
@@ -1738,6 +1747,7 @@ mod tests {
             state: "running".to_owned(),
             exit_code: None,
             stdout_tail: String::new(),
+            stderr_tail: String::new(),
             reason: None,
         };
         let text = serde_json::to_string(&response).unwrap();
@@ -2327,6 +2337,7 @@ mod tests {
                     state: "done".to_owned(),
                     exit_code: Some(0),
                     stdout_tail: String::new(),
+                    stderr_tail: String::new(),
                     reason: None,
                 }
             );

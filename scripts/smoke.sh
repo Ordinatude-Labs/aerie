@@ -69,6 +69,20 @@ step() {
   printf '%s: %s\n' "$prog" "$1" >&2
 }
 
+# Writes what a failed task left behind. An intermittent failure that prints
+# only "failed" costs the next reader a whole afternoon, so every branch that
+# gives up names the task, the schedule, the job row, and the agent's log.
+dump_task_evidence() {
+  task=$1
+  echo "--- task collect $task" >&2
+  "$hub" --data-dir "$dir" task collect "$task" 2>&1 | sed -n '1,40p' >&2 || true
+  echo "--- schedules" >&2
+  "$hub" --data-dir "$dir" schedule list --json 2>&1 | sed -n '1,20p' >&2 || true
+  echo "--- agent log, last 40 lines" >&2
+  tail -n 40 "$dir/agent.log" >&2 || true
+  echo "--- end of evidence" >&2
+}
+
 # A port that nothing is listening on, chosen by the kernel and given up. The
 # window between the two calls is small and the script fails loudly if it loses.
 port=$(python3 - <<'PY'
@@ -566,6 +580,7 @@ case "$cron_state" in
   *done*) step "the cron schedule fired and its task ended done" ;;
   *)
     echo "$prog: the cron task did not end as done: $cron_state" >&2
+    dump_task_evidence "$cron_task"
     sed -n '1,20p' "$dir/cron-collect.err" >&2
     exit 1
     ;;

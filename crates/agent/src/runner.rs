@@ -633,6 +633,22 @@ pub async fn run(
     let signal = None;
     jobs::finish_job(store.pool(), &job_id, finished, status.code(), signal).await?;
 
+    // A job that ends non-zero often ends with nothing on either stream, and the
+    // exit code alone does not say whether the program was missing, a library
+    // was missing, or the command refused. The environment the job ran with is
+    // part of that answer, and this log line is the only place it survives.
+    if !status.success() && !cancelled && !timed_out {
+        tracing::warn!(
+            job_id = %job_id,
+            program = %argv.first().map_or("", String::as_str),
+            exit_code = status.code(),
+            signal,
+            path = %std::env::var("PATH").unwrap_or_default(),
+            output_bytes = chunks.load(std::sync::atomic::Ordering::Relaxed),
+            "the job ended with a non-zero exit and this is what it ran with"
+        );
+    }
+
     let outcome_status = if cancelled {
         "cancelled"
     } else if timed_out {
