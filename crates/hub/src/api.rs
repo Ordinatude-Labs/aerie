@@ -55,6 +55,9 @@ pub const HEALTH_PATH: &str = "/healthz";
 /// The largest request head that the listener reads.
 const MAX_HEAD_BYTES: usize = 16 * 1024;
 
+/// How many streamed pieces may wait for the client to read them.
+const STREAM_CHANNELS: usize = 64;
+
 /// The time allowed to read one request.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -335,6 +338,9 @@ struct Response {
     /// The server-sent event payloads in order. When it is `Some`, the reply is
     /// written as an event stream and `body` is empty.
     events: Option<Vec<String>>,
+    /// The body bytes of a reply that arrives as they are made. When it is `Some`,
+    /// the reply is written with chunked framing and `body` is empty.
+    stream: Option<tokio::sync::mpsc::Receiver<Vec<u8>>>,
 }
 
 /// Starts the API listener and runs until the process stops.
@@ -462,7 +468,7 @@ async fn exchange<A: Api, S>(mut stream: S, state: Arc<A>, options: Arc<Options>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let response = match tokio::time::timeout(READ_TIMEOUT, read_request(&mut stream)).await {
+    let mut response = match tokio::time::timeout(READ_TIMEOUT, read_request(&mut stream)).await {
         Ok(Ok(raw)) => handle(&*state, &raw, &options, peer).await,
         Ok(Err(response)) => response,
         Err(_) => error_response(
@@ -470,7 +476,7 @@ where
             "the request was not complete in time",
         ),
     };
-    if let Err(error) = write_response(&mut stream, &response).await {
+    if let Err(error) = write_response(&mut stream, &mut response).await {
         tracing::warn!(%error, "cannot write the API response");
     }
 }
@@ -1243,6 +1249,7 @@ fn preflight(origin: Option<&str>) -> Response {
         body: Vec::new(),
         headers: Vec::new(),
         events: None,
+        stream: None,
     };
     if let Some(origin) = origin {
         response
@@ -1305,6 +1312,7 @@ async fn serve_static(path: &str, options: &Options) -> Response {
             body,
             headers: Vec::new(),
             events: None,
+            stream: None,
         },
         Err(_) => error_response(ApiErrorCode::NotFound, "no such file"),
     }
@@ -1411,9 +1419,9 @@ fn usage(usage: aerie_llm::TokenUsage) -> aerie_openai_api::Usage {
 /// are the provider's problem. The hub's key is the only credential the provider
 /// sees, and the client's key is never forwarded.
 ///
-/// The answer is buffered. A client that asked for `stream: true` receives the whole
-/// event stream at once, which is a valid answer and not a streamed one; the flag is
-/// not documented as usable with streaming until this function streams.
+/// A client that asked for `stream: true` receives the provider's bytes as they
+/// arrive, so the first token reaches the client when the provider made it. Every
+/// other request is buffered and answered at once.
 async fn forward<A: Api>(state: &A, body: &[u8]) -> Response {
     let Some((base_url, key)) = state.provider_forward() else {
         return error_response(
@@ -1429,20 +1437,57 @@ async fn forward<A: Api>(state: &A, body: &[u8]) -> Response {
     let streaming = std::str::from_utf8(body)
         .map(|text| text.contains("\"stream\":true"))
         .unwrap_or(false);
+    if streaming {
+        return forward_stream(&url, &authorization, body).await;
+    }
     match crate::poll::post_raw(&url, &[("Authorization", &authorization)], body).await {
         Ok((status, answer)) => Response {
             status,
-            content_type: if streaming {
-                "text/event-stream"
-            } else {
-                "application/json"
-            },
+            content_type: "application/json",
             body: answer,
             headers: Vec::new(),
             events: None,
+            stream: None,
         },
         Err(error) => {
             tracing::warn!(%error, "a pass-through request failed");
+            error_response(ApiErrorCode::Internal, "the provider could not be reached")
+        }
+    }
+}
+
+/// Forwards one streaming chat request and returns a reply that carries its pieces.
+///
+/// The status is waited for, because a client cannot be told a body is coming before
+/// the provider has said what it is. The bytes are not: the sender task writes each
+/// read into the channel, and the writer puts each one on the wire.
+async fn forward_stream(url: &str, authorization: &str, body: &[u8]) -> Response {
+    let (status_tx, status_rx) = tokio::sync::oneshot::channel();
+    let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel(STREAM_CHANNELS);
+    let url = url.to_owned();
+    let authorization = authorization.to_owned();
+    let request = body.to_vec();
+    tokio::spawn(async move {
+        let headers = [("Authorization", authorization.as_str())];
+        if let Err(error) =
+            crate::poll::stream_post(&url, &headers, &request, status_tx, chunk_tx).await
+        {
+            tracing::warn!(%error, "a streaming pass-through failed");
+        }
+    });
+    match tokio::time::timeout(crate::poll::TIMEOUT, status_rx).await {
+        Ok(Ok(status)) => Response {
+            status,
+            content_type: "text/event-stream",
+            body: Vec::new(),
+            headers: vec![
+                ("Cache-Control", "no-cache".to_owned()),
+                ("X-Accel-Buffering", "no".to_owned()),
+            ],
+            events: None,
+            stream: Some(chunk_rx),
+        },
+        Ok(Err(_)) | Err(_) => {
             error_response(ApiErrorCode::Internal, "the provider could not be reached")
         }
     }
@@ -1645,6 +1690,7 @@ fn stream_response(model: &str, reply: String) -> Response {
                 ("X-Accel-Buffering", "no".to_owned()),
             ],
             events: Some(events),
+            stream: None,
         },
         Err(error) => {
             tracing::error!(%error, "cannot encode a stream chunk");
@@ -1683,16 +1729,20 @@ fn json_response<T: serde::Serialize>(status: u16, value: &T) -> Response {
         body,
         headers: Vec::new(),
         events: None,
+        stream: None,
     }
 }
 
 /// Writes one response and closes the connection.
 async fn write_response<S: AsyncWrite + Unpin>(
     stream: &mut S,
-    response: &Response,
+    response: &mut Response,
 ) -> std::io::Result<()> {
     if let Some(events) = &response.events {
         return write_events(stream, response, events).await;
+    }
+    if let Some(mut chunks) = response.stream.take() {
+        return write_chunks(stream, response, &mut chunks).await;
     }
     let mut head = format!(
         "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n",
@@ -1716,6 +1766,53 @@ async fn write_response<S: AsyncWrite + Unpin>(
     stream.write_all(&response.body).await?;
     stream.flush().await?;
     stream.shutdown().await
+}
+
+/// Writes one reply whose body arrives in pieces and closes the connection.
+///
+/// The head goes out before the first piece, so a client can read the events as the
+/// provider makes them. A failed write means the client has gone away, which ends
+/// the reply; the sender then sees its channel closed and stops reading.
+async fn write_chunks<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    response: &Response,
+    chunks: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
+) -> std::io::Result<()> {
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nTransfer-Encoding: chunked\r\n\
+         Connection: close\r\n",
+        response.status,
+        reason(response.status),
+        response.content_type
+    );
+    for (name, value) in &response.headers {
+        head.push_str(name);
+        head.push_str(": ");
+        head.push_str(value);
+        head.push_str("\r\n");
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes()).await?;
+    stream.flush().await?;
+    while let Some(chunk) = chunks.recv().await {
+        if chunk.is_empty() {
+            continue;
+        }
+        let size = format!("{:x}\r\n", chunk.len());
+        if stream.write_all(size.as_bytes()).await.is_err() {
+            return Ok(());
+        }
+        if stream.write_all(&chunk).await.is_err() || stream.write_all(b"\r\n").await.is_err() {
+            return Ok(());
+        }
+        if stream.flush().await.is_err() {
+            return Ok(());
+        }
+    }
+    let _ = stream.write_all(b"0\r\n\r\n").await;
+    let _ = stream.flush().await;
+    let _ = stream.shutdown().await;
+    Ok(())
 }
 
 /// Writes one event stream and closes the connection.
@@ -2467,10 +2564,11 @@ mod tests {
             }),
         ));
 
+        let plain = br#"{"model":"ignored","messages":[{"role":"user","content":"hi"}]}"#;
         let (status, body) = send(
             address,
-            &head("POST", CHAT_PATH, Some(GOOD_TOKEN), STREAM_BODY.len()),
-            STREAM_BODY,
+            &head("POST", CHAT_PATH, Some(GOOD_TOKEN), plain.len()),
+            plain,
         )
         .await;
         assert_eq!(status, 200, "the provider's status is passed through");
@@ -2490,9 +2588,153 @@ mod tests {
             "the client's key must not reach the provider: {request}"
         );
         assert!(
+            request.contains(r#""content":"hi""#),
+            "the client's body goes unchanged: {request}"
+        );
+        assert!(
+            !request.contains(r#""stream""#),
+            "a request that does not stream is not made to: {request}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_streamed_pass_through_reaches_the_client_as_it_arrives() {
+        // A provider that sends its first event, waits, then sends the last one. The
+        // wait is the proof: a buffered hub cannot show the first event before it is
+        // over.
+        let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider_address = provider.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(String::new()));
+        let recorded = Arc::clone(&seen);
+        tokio::spawn(async move {
+            let (mut stream, _) = provider.accept().await.unwrap();
+            let mut buffer = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let count = stream.read(&mut chunk).await.unwrap();
+                if count == 0 {
+                    break;
+                }
+                buffer.extend_from_slice(&chunk[..count]);
+                if let Some(end) = head_end(&buffer) {
+                    let length = content_length(&buffer[..end]).unwrap_or(0);
+                    if buffer.len() >= end + length {
+                        break;
+                    }
+                }
+            }
+            *recorded.lock().unwrap() = String::from_utf8_lossy(&buffer).into_owned();
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(b"d\r\ndata: first\n\n\r\n").await.unwrap();
+            stream.flush().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            stream
+                .write_all(b"c\r\ndata: last\n\n\r\n0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let state = Arc::new(Fake {
+            prompts: Mutex::new(Vec::new()),
+            reply: "the planner reply".to_owned(),
+            pool: None,
+            endpoint: None,
+            limit: None,
+            forward: Some((
+                format!("http://{provider_address}"),
+                "the-hub-provider-key".to_owned(),
+            )),
+            usage: aerie_llm::TokenUsage::default(),
+        });
+        tokio::spawn(serve_listener(
+            listener,
+            state,
+            None,
+            Arc::new(Options {
+                pass_through: true,
+                ..Options::default()
+            }),
+        ));
+
+        let mut client = TcpStream::connect(address).await.unwrap();
+        let mut request = head("POST", CHAT_PATH, Some(GOOD_TOKEN), STREAM_BODY.len()).into_bytes();
+        request.extend_from_slice(STREAM_BODY);
+        client.write_all(&request).await.unwrap();
+
+        let early = tokio::time::timeout(std::time::Duration::from_millis(250), async {
+            let mut seen = Vec::new();
+            let mut buffer = [0u8; 512];
+            loop {
+                let read = client.read(&mut buffer).await.unwrap();
+                assert!(read > 0, "the connection closed before the first event");
+                seen.extend_from_slice(&buffer[..read]);
+                if let Some(end) = head_end(&seen) {
+                    let head = std::str::from_utf8(&seen[..end]).unwrap();
+                    assert!(
+                        head.contains("Transfer-Encoding: chunked"),
+                        "a streamed reply is framed as chunks: {head}"
+                    );
+                    if seen[end..].windows(11).any(|w| w == b"data: first") {
+                        return seen[end..].to_vec();
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the first event must arrive before the provider has finished");
+        assert!(
+            !early.windows(10).any(|w| w == b"data: last"),
+            "the last event has not been made yet"
+        );
+
+        let mut rest = Vec::new();
+        client.read_to_end(&mut rest).await.unwrap();
+        let body = format!(
+            "{}{}",
+            String::from_utf8_lossy(&early),
+            String::from_utf8_lossy(&rest)
+        );
+        // The client sees chunked framing, which is the hub's own. Removing it must
+        // leave exactly the two events the provider sent: no size from either side.
+        let request = seen.lock().unwrap().clone();
+        assert!(
             request.contains(r#""stream":true"#),
             "the client's body goes unchanged: {request}"
         );
+        assert!(
+            !request.contains(GOOD_TOKEN),
+            "the client's key must not reach the provider: {request}"
+        );
+        let payload = deframe(body.as_bytes());
+        assert_eq!(
+            String::from_utf8_lossy(&payload),
+            "data: first\n\ndata: last\n\n",
+            "the framing in the reply belongs to the hub"
+        );
+    }
+
+    /// Removes HTTP chunked framing from one streamed body.
+    fn deframe(body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut rest = body;
+        while let Some(end) = rest.windows(2).position(|window| window == b"\r\n") {
+            let size = std::str::from_utf8(&rest[..end])
+                .ok()
+                .and_then(|line| usize::from_str_radix(line.trim(), 16).ok());
+            let Some(size) = size else {
+                break;
+            };
+            rest = &rest[end + 2..];
+            if size == 0 || rest.len() < size {
+                break;
+            }
+            out.extend_from_slice(&rest[..size]);
+            rest = rest.get(size + 2..).unwrap_or_default();
+        }
+        out
     }
 
     #[tokio::test]

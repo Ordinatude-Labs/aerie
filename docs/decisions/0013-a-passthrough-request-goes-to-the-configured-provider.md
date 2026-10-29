@@ -34,10 +34,11 @@ that the hub has not been configured for.
   in the loop for that request. It also stops gating the tool calls, because the calls go to
   the client and not through the policy engine. That is why the mode is a flag an owner turns
   on for a listener and not a per-request option a client chooses.
-- Streaming: this build buffers the provider's answer. A client that asked for `stream: true`
-  receives the whole event stream at once with the right content type, which is a valid answer
-  and not a streamed one. The flag is not documented as usable with streaming until the proxy
-  streams, and a client that needs token-by-token output should use the hub's own path.
+- Streaming: a client that asks for `stream: true` receives the provider's bytes as they
+  arrive. The hub waits for the provider's status, then writes each read to the client with
+  chunked framing, so the first token reaches the client when the provider made it. The
+  provider's own chunk sizes are removed and the hub's are used, and a client that stops
+  reading ends the request.
 
 ## Alternatives considered
 

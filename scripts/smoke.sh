@@ -1294,6 +1294,124 @@ if [ "$api_ready" != yes ]; then
 fi
 step "the API listener started with no model provider configured"
 
+# A client that asks a provider to stream must see the first token before the last
+# one exists. The stand-in provider writes one event, waits, then writes the next,
+# so a hub that buffered the answer could not deliver the first one in time.
+step "stream a pass-through request through a provider that holds its last event"
+stream_key=$("$hub" --data-dir "$dir" apikey new --label smoke-stream \
+  2>"$dir/stream-key.err" | tail -1)
+if [ -z "$stream_key" ]; then
+  echo "$prog: the API key for the streaming step was not issued" >&2
+  sed -n '1,10p' "$dir/stream-key.err" >&2
+  exit 1
+fi
+provider_port=$(python3 - <<'PY'
+import socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+s.close()
+PY
+)
+python3 - "$provider_port" <<'PY_PROVIDER' >"$dir/provider.log" 2>&1 &
+import socket, sys, time
+
+port = int(sys.argv[1])
+server = socket.socket()
+server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+server.bind(("127.0.0.1", port))
+server.listen(1)
+conn, _ = server.accept()
+request = b""
+while b"\r\n\r\n" not in request:
+    chunk = conn.recv(4096)
+    if not chunk:
+        break
+    request += chunk
+end = request.index(b"\r\n\r\n")
+length = 0
+for line in request[:end].split(b"\r\n")[1:]:
+    name, _, value = line.partition(b":")
+    if name.strip().lower() == b"content-length":
+        length = int(value.strip())
+have = len(request) - (end + 4)
+while have < length:
+    chunk = conn.recv(4096)
+    if not chunk:
+        break
+    have += len(chunk)
+conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+             b"Transfer-Encoding: chunked\r\n\r\n")
+conn.sendall(b"13\r\ndata: first event\n\n\r\n")
+time.sleep(0.8)
+conn.sendall(b"12\r\ndata: last event\n\n\r\n0\r\n\r\n")
+conn.close()
+server.close()
+PY_PROVIDER
+provider_pid=$!
+stream_port=$(python3 - <<'PY'
+import socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+s.close()
+PY
+)
+AERIE_BASE_URL="http://127.0.0.1:$provider_port" \
+AERIE_MODEL="smoke-model" \
+AERIE_API_KEY="the-provider-key" \
+  "$hub" --data-dir "$dir" api --bind "127.0.0.1:$stream_port" --pass-through \
+  >"$dir/stream-api.log" 2>&1 &
+stream_pid=$!
+stream_ready=no
+for _ in $(seq 1 100); do
+  if [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$stream_port/healthz" || true)" = 200 ]; then
+    stream_ready=yes
+    break
+  fi
+  sleep 0.1
+done
+if [ "$stream_ready" != yes ]; then
+  echo "$prog: the API listener with a provider did not start" >&2
+  sed -n '1,20p' "$dir/stream-api.log" >&2
+  exit 1
+fi
+# curl limits itself, so a hub that waits for the provider to finish fails the step
+# instead of hanging the run.
+stream_start=$(date +%s%N)
+curl -s -N --max-time 5 -o "$dir/stream.out" -w '%{http_code}' \
+  -H "Authorization: Bearer $stream_key" -H "Content-Type: application/json" \
+  --data '{"model":"ignored","messages":[{"role":"user","content":"hi"}],"stream":true}' \
+  "http://127.0.0.1:$stream_port/v1/chat/completions" >"$dir/stream.code" || true
+stream_ms=$(( ($(date +%s%N) - stream_start) / 1000000 ))
+if [ "$(cat "$dir/stream.code")" != 200 ]; then
+  echo "$prog: a streamed pass-through answered $(cat "$dir/stream.code")" >&2
+  cat "$dir/stream.out" >&2
+  exit 1
+fi
+if ! grep -q "data: first event" "$dir/stream.out"; then
+  echo "$prog: the first streamed event did not reach the client" >&2
+  cat "$dir/stream.out" >&2
+  exit 1
+fi
+if ! grep -q "data: last event" "$dir/stream.out"; then
+  echo "$prog: the last streamed event did not reach the client" >&2
+  cat "$dir/stream.out" >&2
+  exit 1
+fi
+if [ "$stream_ms" -lt 700 ]; then
+  echo "$prog: the reply took ${stream_ms}ms, so the provider's wait was not observed" >&2
+  exit 1
+fi
+if grep -qE "^(13|12)\\r?$" "$dir/stream.out"; then
+  echo "$prog: the provider's chunk size reached the client" >&2
+  cat "$dir/stream.out" >&2
+  exit 1
+fi
+kill "$stream_pid" 2>/dev/null || true
+kill "$provider_pid" 2>/dev/null || true
+step "the client saw both streamed events and no provider chunk size"
+
 step "send a signed webhook and see the work start"
 hook_secret=$("$hub" --data-dir "$dir" trigger add hook-smoke --machine "$machine" \
   --cwd "$dir" --filter ref=main -- date +%s 2>"$dir/trigger.err" | tail -1)

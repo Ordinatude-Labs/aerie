@@ -17,6 +17,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// The largest response the poller reads.
 pub const MAX_BYTES: usize = 1024 * 1024;
 
+/// The largest response head a streaming post accepts.
+pub const MAX_HEAD_BYTES: usize = 64 * 1024;
+
 /// How long the whole exchange may take.
 pub const TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -283,36 +286,8 @@ async fn exchange(endpoint: &Endpoint, request: Vec<u8>) -> Result<Vec<u8>> {
 /// A caller that wants only the status uses this, because the body of a `204`
 /// is empty and parsing it would report a missing status.
 async fn exchange_raw(endpoint: &Endpoint, request: Vec<u8>) -> Result<Vec<u8>> {
-    let raw = tokio::net::TcpStream::connect((endpoint.host.as_str(), endpoint.port))
-        .await
-        .map_err(|e| AerieError::Storage(format!("connect {}: {e}", endpoint.host)))?;
-    let _ = raw.set_nodelay(true);
-    let mut stream: Box<dyn Stream> = if endpoint.scheme == "https" {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let mut roots = rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let config = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        let name = rustls::pki_types::ServerName::try_from(endpoint.host.clone()).map_err(|e| {
-            AerieError::Invalid(format!("{} is not a server name: {e}", endpoint.host))
-        })?;
-        let stream_tls = tokio_rustls::TlsConnector::from(Arc::new(config))
-            .connect(name, raw)
-            .await
-            .map_err(|e| AerieError::Storage(format!("TLS to {}: {e}", endpoint.host)))?;
-        Box::new(stream_tls)
-    } else {
-        Box::new(raw)
-    };
-    stream
-        .write_all(&request)
-        .await
-        .map_err(|e| AerieError::Storage(format!("send to {}: {e}", endpoint.host)))?;
-    stream
-        .flush()
-        .await
-        .map_err(|e| AerieError::Storage(format!("flush to {}: {e}", endpoint.host)))?;
+    let mut stream = connect_stream(endpoint).await?;
+    send_request(&mut stream, endpoint, &request).await?;
     let mut response = Vec::new();
     let mut buffer = [0u8; 8192];
     loop {
@@ -332,6 +307,224 @@ async fn exchange_raw(endpoint: &Endpoint, request: Vec<u8>) -> Result<Vec<u8>> 
         }
     }
     Ok(response)
+}
+
+/// Opens the connection that one request travels on.
+async fn connect_stream(endpoint: &Endpoint) -> Result<Box<dyn Stream>> {
+    let raw = tokio::net::TcpStream::connect((endpoint.host.as_str(), endpoint.port))
+        .await
+        .map_err(|e| AerieError::Storage(format!("connect {}: {e}", endpoint.host)))?;
+    let _ = raw.set_nodelay(true);
+    let stream: Box<dyn Stream> = if endpoint.scheme == "https" {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let config = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let name = rustls::pki_types::ServerName::try_from(endpoint.host.clone()).map_err(|e| {
+            AerieError::Invalid(format!("{} is not a server name: {e}", endpoint.host))
+        })?;
+        let stream_tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect(name, raw)
+            .await
+            .map_err(|e| AerieError::Storage(format!("TLS to {}: {e}", endpoint.host)))?;
+        Box::new(stream_tls)
+    } else {
+        Box::new(raw)
+    };
+    Ok(stream)
+}
+
+/// Writes one request onto an open stream.
+async fn send_request(
+    stream: &mut Box<dyn Stream>,
+    endpoint: &Endpoint,
+    request: &[u8],
+) -> Result<()> {
+    stream
+        .write_all(request)
+        .await
+        .map_err(|e| AerieError::Storage(format!("send to {}: {e}", endpoint.host)))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| AerieError::Storage(format!("flush to {}: {e}", endpoint.host)))?;
+    Ok(())
+}
+
+/// Posts one body and streams the answer as it arrives.
+///
+/// The caller gets the status and the body bytes in order, as the provider sends
+/// them, so a `stream: true` client sees tokens when the provider produced them and
+/// not when the last one arrived. A read error ends the stream with the error; a
+/// client that has gone away ends it quietly.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a URL the transport will not use or a header
+/// that is not one line, and [`AerieError::Storage`] when the connection fails.
+pub async fn stream_post(
+    url: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+    status: tokio::sync::oneshot::Sender<u16>,
+    sink: tokio::sync::mpsc::Sender<Vec<u8>>,
+) -> Result<()> {
+    let endpoint = Endpoint::parse(url)?;
+    let mut request = format!(
+        "POST {} HTTP/1.1\r\nHost: {}\r\nAccept: text/event-stream\r\n\
+         Content-Type: application/json\r\nUser-Agent: aerie-hub/{}\r\n\
+         Content-Length: {}\r\nConnection: close\r\n",
+        endpoint.path,
+        endpoint.host_header(),
+        env!("CARGO_PKG_VERSION"),
+        body.len()
+    );
+    for (name, value) in headers {
+        if name.contains(['\r', '\n', ':']) || value.contains(['\r', '\n']) {
+            return Err(AerieError::Invalid(format!(
+                "the header {name} is not one line"
+            )));
+        }
+        request.push_str(name);
+        request.push_str(": ");
+        request.push_str(value);
+        request.push_str("\r\n");
+    }
+    request.push_str("\r\n");
+    let mut bytes = request.into_bytes();
+    bytes.extend_from_slice(body);
+
+    let mut stream = connect_stream(&endpoint).await?;
+    send_request(&mut stream, &endpoint, &bytes).await?;
+    // The head arrives first, and the status is all the caller needs from it.
+    let mut head = Vec::new();
+    let mut buffer = [0u8; 8192];
+    let body_start = loop {
+        let read = stream
+            .read(&mut buffer)
+            .await
+            .map_err(|e| AerieError::Storage(format!("read from {}: {e}", endpoint.host)))?;
+        if read == 0 {
+            return Err(AerieError::Protocol(format!(
+                "{} closed before it sent a status",
+                endpoint.host
+            )));
+        }
+        head.extend_from_slice(&buffer[..read]);
+        if let Some(end) = head.windows(4).position(|window| window == b"\r\n\r\n") {
+            break end;
+        }
+        if head.len() > MAX_HEAD_BYTES {
+            return Err(AerieError::Protocol(format!(
+                "{} sent a header longer than {MAX_HEAD_BYTES} bytes",
+                endpoint.host
+            )));
+        }
+    };
+    let code = status_of(&head, &endpoint.host)?;
+    let _ = status.send(code);
+    // A provider frames an event stream with chunk sizes. The client is given its
+    // own framing, so those bytes are removed here rather than forwarded.
+    let chunked = head_is_chunked(&head[..body_start]);
+    let mut dechunker = Dechunker::default();
+    // Whatever followed the head is the first body bytes.
+    let mut rest = head[body_start + 4..].to_vec();
+    loop {
+        let pieces: Vec<Vec<u8>> = if chunked {
+            dechunker.push(&rest)
+        } else {
+            vec![std::mem::take(&mut rest)]
+        };
+        rest.clear();
+        for piece in pieces {
+            if piece.is_empty() {
+                continue;
+            }
+            if sink.send(piece).await.is_err() {
+                return Ok(());
+            }
+        }
+        if dechunker.done {
+            return Ok(());
+        }
+        let read = match stream.read(&mut buffer).await {
+            Ok(read) => read,
+            Err(_) => return Ok(()),
+        };
+        if read == 0 {
+            return Ok(());
+        }
+        rest.extend_from_slice(&buffer[..read]);
+    }
+}
+
+/// Answers whether a response head frames its body with chunk sizes.
+fn head_is_chunked(head: &[u8]) -> bool {
+    let Ok(head) = std::str::from_utf8(head) else {
+        return false;
+    };
+    head.split("\r\n").any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && value.trim().eq_ignore_ascii_case("chunked")
+        })
+    })
+}
+
+/// Removes chunked framing from a body that arrives in pieces.
+///
+/// A chunk may be split across two reads and a read may hold many chunks, so the
+/// state lasts as long as the body does. The sizes are dropped and the pieces are
+/// returned as they complete, which keeps one provider write as one client write.
+#[derive(Default)]
+struct Dechunker {
+    buffer: Vec<u8>,
+    left: usize,
+    need_crlf: bool,
+    done: bool,
+}
+
+impl Dechunker {
+    /// Takes more bytes and returns every piece they completed.
+    fn push(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
+        self.buffer.extend_from_slice(bytes);
+        let mut out = Vec::new();
+        while !self.done {
+            if self.need_crlf {
+                if self.buffer.len() < 2 {
+                    break;
+                }
+                self.buffer.drain(..2);
+                self.need_crlf = false;
+            }
+            if self.left == 0 {
+                let Some(end) = self.buffer.windows(2).position(|window| window == b"\r\n") else {
+                    break;
+                };
+                let Ok(header) = std::str::from_utf8(&self.buffer[..end]) else {
+                    self.done = true;
+                    break;
+                };
+                let size = usize::from_str_radix(header.split(';').next().unwrap_or("").trim(), 16)
+                    .unwrap_or(0);
+                self.buffer.drain(..end + 2);
+                if size == 0 {
+                    self.done = true;
+                    break;
+                }
+                self.left = size;
+            }
+            if self.buffer.len() < self.left {
+                break;
+            }
+            out.push(self.buffer.drain(..self.left).collect());
+            self.left = 0;
+            self.need_crlf = true;
+        }
+        out
+    }
 }
 
 /// A stream that is either plaintext or TLS.
@@ -454,6 +647,60 @@ mod tests {
         );
         let value = fetch(&url, "X-Cursor", None, None, None).await.unwrap();
         assert_eq!(value["a"], 1);
+    }
+
+    #[tokio::test]
+    async fn chunk_sizes_split_across_reads_are_removed() {
+        let mut dechunker = Dechunker::default();
+        assert!(
+            dechunker.push(b"5\r\nhel").is_empty(),
+            "half a chunk is kept"
+        );
+        assert_eq!(dechunker.push(b"lo\r\n").concat(), b"hello");
+        assert_eq!(
+            dechunker.push(b"3\r\nwor\r\n3\r\nld!").concat(),
+            b"world!",
+            "two chunks in one read are two pieces"
+        );
+        assert!(!dechunker.done, "the last chunk has no terminator yet");
+        assert!(dechunker.push(b"\r\n0\r\n\r\n").is_empty());
+        assert!(dechunker.done, "the zero chunk ends the body");
+    }
+
+    #[tokio::test]
+    async fn a_streamed_body_reaches_the_sink_as_it_arrives() {
+        // A provider that sends its head, then one event, waits, then another.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = [0u8; 4096];
+            let _ = stream.read(&mut buffer).await;
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(b"b\r\ndata: one\n\n\r\n").await.unwrap();
+            stream.flush().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            stream
+                .write_all(b"b\r\ndata: two\n\n\r\n0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let url = format!("http://{address}/chat/completions");
+        let (status_tx, status_rx) = tokio::sync::oneshot::channel();
+        let (sink, mut pieces) = tokio::sync::mpsc::channel(8);
+        let task =
+            tokio::spawn(async move { stream_post(&url, &[], b"{}", status_tx, sink).await });
+        assert_eq!(status_rx.await.unwrap(), 200);
+        let first = pieces.recv().await.unwrap();
+        assert_eq!(first, b"data: one\n\n", "the first event is not held back");
+        let second = pieces.recv().await.unwrap();
+        assert_eq!(second, b"data: two\n\n", "the framing is not forwarded");
+        assert!(
+            pieces.recv().await.is_none(),
+            "the zero chunk ends the stream"
+        );
+        task.await.unwrap().unwrap();
     }
 
     #[tokio::test]

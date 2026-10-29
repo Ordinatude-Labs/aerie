@@ -140,9 +140,13 @@ back with the provider's status and body. The body is unchanged, so a client's o
 | Provider | The one the hub is configured with. A key never selects a destination (ADR 0013) |
 | Credential the provider sees | The hub's provider key. The client's key is not forwarded |
 | Tools | The provider's, not the hub's — a pass-through request bypasses the tool gate |
-| Streaming | Buffered. `stream: true` returns the whole event stream at once, with `text/event-stream` |
+| Streaming | Streamed. `stream: true` reaches the client as the provider sends it, with chunked framing and `text/event-stream` |
 | No provider configured | `500` with the reason |
 
+A streamed reply is the provider's bytes, not the hub's: the hub waits for the provider's
+status, then writes each read to the client as it arrives. It removes the provider's chunk sizes
+and frames the reply itself, so a client's own SSE reader works unchanged. A client that closes
+the connection ends the request, and the hub stops reading the provider.
+
 Use it when a client needs its own prompts and tools and you accept that the hub is not gating
-them. Use the hub's own path when you want the policy, the approval flow, or token-by-token
-output.
+them. Use the hub's own path when you want the policy or the approval flow.
