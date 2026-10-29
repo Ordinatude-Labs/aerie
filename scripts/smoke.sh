@@ -1438,6 +1438,71 @@ if [ "$refused_hello" -ne 1 ]; then
 fi
 step "the revoked machine was refused on its next hello"
 
+# A notification leaves the machine, so the payload is fixed and signed. This
+# drives a real receiver, because the shape of the body and the signature are the
+# control, and reading the code cannot prove either. `scripts/notify-receiver.py`
+# is the same file an operator can point a webhook at while testing.
+step "send a notification to a receiver and check the signature it produced"
+notify_port=$(python3 - <<'PYPORT'
+import socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+s.close()
+PYPORT
+)
+python3 "$root/scripts/notify-receiver.py" "$notify_port" "$dir/notify-body.json" \
+  "$dir/notify-verdict" "notify-secret" &
+notify_pid=$!
+sleep 0.3
+if ! printf 'notify-secret\n' | "$hub" --data-dir "$dir" notify job.failed \
+  --severity critical --summary "a job failed in the smoke run" \
+  --link "https://example.test/jobs/1" --url "http://127.0.0.1:$notify_port/hook" \
+  --secret-stdin >"$dir/notify.out" 2>"$dir/notify.err"; then
+  echo "$prog: the notification was not delivered" >&2
+  sed -n '1,20p' "$dir/notify.err" >&2
+  exit 1
+fi
+wait "$notify_pid" 2>/dev/null || true
+if [ "$(cat "$dir/notify-verdict" 2>/dev/null)" != "ok" ]; then
+  echo "$prog: the receiver could not verify the notification signature" >&2
+  cat "$dir/notify-verdict" >&2 2>/dev/null || true
+  sed -n '1,5p' "$dir/notify.err" >&2 || true
+  exit 1
+fi
+step "the receiver verified the notification signature"
+python3 - "$dir/notify-body.json" <<'PYBODY'
+import json
+import sys
+value = json.load(open(sys.argv[1]))
+keys = sorted(value)
+if keys != ["event", "link", "severity", "summary", "ts"]:
+    raise SystemExit(f"the notification body holds {keys}")
+if value["severity"] != "critical" or value["event"] != "job.failed":
+    raise SystemExit(f"the notification said {value}")
+PYBODY
+step "the notification body holds five fields and no command line"
+
+step "a notification with a newline in its summary is refused"
+if "$hub" --data-dir "$dir" notify job.failed --summary "two
+lines" >"$dir/notify-bad.out" 2>"$dir/notify-bad.err"; then
+  echo "$prog: a summary with a newline was accepted" >&2
+  exit 1
+fi
+if ! grep -q "one line" "$dir/notify-bad.err"; then
+  echo "$prog: the refusal did not say the summary must be one line" >&2
+  sed -n '1,5p' "$dir/notify-bad.err" >&2
+  exit 1
+fi
+
+step "a notification without a URL is written to the audit log"
+"$hub" --data-dir "$dir" notify schedule.paused --severity warning \
+  --summary "a schedule paused itself" >"$dir/notify-local.out" 2>"$dir/notify-local.err"
+if ! grep -q "schedule.paused" "$dir/notify-local.err"; then
+  echo "$prog: the local notification printed nothing" >&2
+  exit 1
+fi
+
 step "verify the audit chain"
 "$hub" --data-dir "$dir" audit verify >/dev/null 2>&1
 

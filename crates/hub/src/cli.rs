@@ -248,6 +248,30 @@ pub enum Command {
         #[arg(long)]
         machine: Option<String>,
     },
+    /// Send one notification, to a webhook or to the audit log.
+    ///
+    /// The payload is fixed: an event, a severity, one line of summary, a
+    /// timestamp, and an optional link. A command line, a path, and output have
+    /// no field, because a notification leaves the machine.
+    Notify {
+        /// The event name, for example `job.failed`.
+        event: String,
+        /// `info`, `warning`, or `critical`.
+        #[arg(long, default_value = "info")]
+        severity: String,
+        /// One line of summary. No control characters.
+        #[arg(long)]
+        summary: String,
+        /// A link a reader can open.
+        #[arg(long)]
+        link: Option<String>,
+        /// Deliver to this URL. Without it the notification is written down.
+        #[arg(long)]
+        url: Option<String>,
+        /// Read the shared secret from standard input.
+        #[arg(long)]
+        secret_stdin: bool,
+    },
     /// Approval signing keys: the hub's Ed25519 key pair.
     ///
     /// The private half never leaves the store. An agent pins the public half,
@@ -1973,6 +1997,25 @@ impl Cli {
                 approve(&data_dir, store.pool(), &machine, ttl, &argv).await
             }
             Command::Approvals { machine } => list_approvals(store.pool(), machine).await,
+            Command::Notify {
+                event,
+                severity,
+                summary,
+                link,
+                url,
+                secret_stdin,
+            } => {
+                notify(
+                    store.pool(),
+                    &event,
+                    &severity,
+                    &summary,
+                    link.as_deref(),
+                    url.as_deref(),
+                    secret_stdin,
+                )
+                .await
+            }
             Command::ApprovalKey { action } => {
                 run_approval_key(&data_dir, store.pool(), action).await
             }
@@ -2822,6 +2865,95 @@ async fn list_approvals(pool: &sqlx::SqlitePool, machine: Option<String>) -> Res
         );
     }
     Ok(())
+}
+
+/// Sends one notification.
+///
+/// Without a URL the notification is the local transport: one line on standard
+/// error and one audit row. With a URL it is a signed POST, and the secret comes
+/// from standard input so it never reaches an argument list or a shell history.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when a field fails its check or `--secret-stdin`
+/// is missing with a URL, and [`AerieError::Protocol`] when the endpoint answers
+/// anything but `200`.
+async fn notify(
+    pool: &sqlx::SqlitePool,
+    event: &str,
+    severity: &str,
+    summary: &str,
+    link: Option<&str>,
+    url: Option<&str>,
+    secret_stdin: bool,
+) -> Result<()> {
+    use std::io::Read as _;
+    let severity = crate::notify::Severity::parse(severity)?;
+    let note = crate::notify::Notification::new(event, severity, summary, link)?;
+    let owner = current_owner(pool).await?;
+    let timestamp = aerie_core::now_unix();
+    let body = note.body(timestamp);
+    match url {
+        None => {
+            eprintln!("{}", note.line());
+            append_audit(
+                pool,
+                Some(&owner.user_id.to_string()),
+                None,
+                "notification",
+                &json!({
+                    "event": note.event,
+                    "severity": note.severity.as_str(),
+                    "summary": note.summary,
+                    "link": note.link,
+                    "transport": "local",
+                }),
+            )
+            .await?;
+            Ok(())
+        }
+        Some(url) => {
+            if !secret_stdin {
+                return Err(AerieError::Invalid(
+                    "delivering to a URL needs --secret-stdin; the secret never goes in an argument"
+                        .to_owned(),
+                ));
+            }
+            let mut secret = String::new();
+            std::io::stdin()
+                .read_to_string(&mut secret)
+                .map_err(|e| AerieError::Storage(format!("read the secret: {e}")))?;
+            let secret = secret.trim_end_matches(['\r', '\n']);
+            if secret.is_empty() {
+                return Err(AerieError::Invalid(
+                    "the shared secret on standard input is empty".to_owned(),
+                ));
+            }
+            let status = crate::notify::post(url, secret, timestamp, &body).await?;
+            if status != 200 && status != 204 {
+                return Err(AerieError::Protocol(format!(
+                    "the webhook answered {status}, and a notification needs 200 or 204"
+                )));
+            }
+            append_audit(
+                pool,
+                Some(&owner.user_id.to_string()),
+                None,
+                "notification",
+                &json!({
+                    "event": note.event,
+                    "severity": note.severity.as_str(),
+                    "summary": note.summary,
+                    "link": note.link,
+                    "transport": "webhook",
+                    "status": status,
+                }),
+            )
+            .await?;
+            println!("{status}");
+            Ok(())
+        }
+    }
 }
 
 /// Runs one approval-key action.

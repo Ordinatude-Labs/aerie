@@ -145,8 +145,77 @@ pub async fn fetch(
         .map_err(|e| AerieError::Protocol(format!("{url} did not answer JSON: {e}")))
 }
 
+/// Posts one JSON body and returns the status code.
+///
+/// A notification cares about the answer and not the body, so the reply is read
+/// to the end and only its status is returned. A header value is refused when it
+/// holds a line break: the caller builds those values from a signature, and a
+/// value that could end the header block would let a secret reshape the request.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a URL the transport will not use or a
+/// header value that is not one line, [`AerieError::Storage`] when the
+/// connection fails, and [`AerieError::Protocol`] when the answer has no status.
+pub async fn post(url: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<u16> {
+    let endpoint = Endpoint::parse(url)?;
+    let mut request = format!(
+        "POST {} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\n\
+         Content-Type: application/json\r\nUser-Agent: aerie-hub/{}\r\n\
+         Content-Length: {}\r\nConnection: close\r\n",
+        endpoint.path,
+        endpoint.host_header(),
+        env!("CARGO_PKG_VERSION"),
+        body.len()
+    );
+    for (name, value) in headers {
+        if name.contains(['\r', '\n', ':']) || value.contains(['\r', '\n']) {
+            return Err(AerieError::Invalid(format!(
+                "the header {name} is not one line"
+            )));
+        }
+        request.push_str(name);
+        request.push_str(": ");
+        request.push_str(value);
+        request.push_str("\r\n");
+    }
+    request.push_str("\r\n");
+    let mut bytes = request.into_bytes();
+    bytes.extend_from_slice(body);
+    let response = tokio::time::timeout(TIMEOUT, exchange_raw(&endpoint, bytes))
+        .await
+        .map_err(|_| AerieError::Protocol(format!("{url} took longer than {TIMEOUT:?}")))??;
+    status_of(&response, &endpoint.host)
+}
+
+/// Returns the status code of a response.
+fn status_of(response: &[u8], host: &str) -> Result<u16> {
+    let end = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .ok_or_else(|| AerieError::Protocol(format!("{host} sent no header terminator")))?;
+    let head = std::str::from_utf8(&response[..end])
+        .map_err(|_| AerieError::Protocol(format!("{host} sent a header that is not UTF-8")))?;
+    head.split("\r\n")
+        .next()
+        .unwrap_or_default()
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .ok_or_else(|| AerieError::Protocol(format!("{host} sent no status code")))
+}
+
 /// Opens the connection, sends the request, and returns the body.
 async fn exchange(endpoint: &Endpoint, request: Vec<u8>) -> Result<Vec<u8>> {
+    let response = exchange_raw(endpoint, request).await?;
+    body_of(&response, &endpoint.host)
+}
+
+/// Opens the connection, sends the request, and returns the whole answer.
+///
+/// A caller that wants only the status uses this, because the body of a `204`
+/// is empty and parsing it would report a missing status.
+async fn exchange_raw(endpoint: &Endpoint, request: Vec<u8>) -> Result<Vec<u8>> {
     let raw = tokio::net::TcpStream::connect((endpoint.host.as_str(), endpoint.port))
         .await
         .map_err(|e| AerieError::Storage(format!("connect {}: {e}", endpoint.host)))?;
@@ -195,7 +264,7 @@ async fn exchange(endpoint: &Endpoint, request: Vec<u8>) -> Result<Vec<u8>> {
             )));
         }
     }
-    body_of(&response, &endpoint.host)
+    Ok(response)
 }
 
 /// A stream that is either plaintext or TLS.

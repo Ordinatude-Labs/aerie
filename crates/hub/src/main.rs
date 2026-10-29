@@ -19,6 +19,7 @@ mod cli;
 mod cron;
 mod hooks;
 mod imap;
+mod notify;
 mod planner;
 mod poll;
 mod prompt;
