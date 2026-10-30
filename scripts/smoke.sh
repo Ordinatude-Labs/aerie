@@ -1563,14 +1563,25 @@ case "$(cat "$dir/hook-bad.out")" in
     exit 1
     ;;
 esac
-# The work the accepted hook started is a real job on the machine.
-hook_jobs=$(python3 - "$dir" <<'PY'
+# The work the accepted hook started is a real job on the machine. A SQLite store
+# is a file this script can read; a PostgreSQL store is counted through the server,
+# and a machine without `psql` skips the count rather than failing the run.
+hook_jobs=""
+if [ -n "${AERIE_DATABASE_URL:-}" ]; then
+  if command -v psql >/dev/null 2>&1; then
+    hook_jobs=$(psql "$AERIE_DATABASE_URL" -tAc "SELECT COUNT(*) FROM jobs" 2>/dev/null || true)
+  fi
+else
+  hook_jobs=$(python3 - "$dir" <<'PY'
 import sqlite3, sys
 c = sqlite3.connect(sys.argv[1] + "/aerie.db")
 print(c.execute("SELECT COUNT(*) FROM jobs").fetchone()[0])
 PY
 )
-if [ "$hook_jobs" -lt 1 ]; then
+fi
+if [ -z "$hook_jobs" ]; then
+  step "the job count is not readable here; the following steps prove the job ran"
+elif [ "$hook_jobs" -lt 1 ]; then
   echo "$prog: the accepted webhook queued no job" >&2
   exit 1
 fi

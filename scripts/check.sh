@@ -152,6 +152,11 @@ else
   echo "the binaries are not built; skipping the smoke run"
 fi
 
+echo "== postgres smoke =="
+# The whole smoke run against a server. It skips, with the reason, when there is
+# no PostgreSQL to run it against.
+./scripts/postgres-smoke.sh
+
 echo "== failover =="
 # Two hubs on one store: the second is refused, a standby takes the term when the
 # leader dies, and a clean stop hands it over at once. Only a real pair of

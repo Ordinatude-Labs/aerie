@@ -39,4 +39,9 @@ fi
 cd "$root"
 AERIE_PG_TEST=$dsn cargo test -p aerie-store the_two_dialects_have_the_same_catalogue \
     -- --nocapture
+# Every test that touches the server starts from an empty database, because they
+# share one and each of them creates the owner.
+cleanup
+psql "$base/postgres" -q -c "CREATE DATABASE $name"
+AERIE_PG_TEST=$dsn cargo test -p aerie-store _on_postgres -- --nocapture
 echo "postgres-check: both migration sets applied and the catalogues agree"

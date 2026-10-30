@@ -206,8 +206,9 @@ pub async fn record_spend(
 ) -> Result<()> {
     sqlx::query(
         "INSERT INTO project_usage (project_id, day, calls, tokens) VALUES ($1, $2, $3, $4) \
-         ON CONFLICT (project_id, day) DO UPDATE SET calls = calls + excluded.calls, \
-         tokens = tokens + excluded.tokens",
+         ON CONFLICT (project_id, day) DO UPDATE SET \
+         calls = project_usage.calls + excluded.calls, \
+         tokens = project_usage.tokens + excluded.tokens",
     )
     .bind(project_id)
     .bind(day)
@@ -372,6 +373,43 @@ mod tests {
             set_scope(store.pool(), "nope", None, Some(1), None)
                 .await
                 .is_err()
+        );
+        store.close().await;
+    }
+
+    /// The same accumulation on a real server.
+    ///
+    /// It is one test rather than a suite-wide switch because the tests share one
+    /// database here: `scripts/postgres-check.sh` creates it, runs this, and drops
+    /// it. `ON CONFLICT … DO UPDATE SET calls = calls + excluded.calls` is
+    /// ambiguous on PostgreSQL, which is how the defect that this covers was
+    /// found.
+    #[tokio::test]
+    async fn a_project_spend_accumulates_on_postgres() {
+        let Ok(url) = std::env::var("AERIE_PG_TEST") else {
+            return;
+        };
+        let store = Store::open_url(&url, 5).await.unwrap();
+        let owner = format!("owner-{}", uuid::Uuid::new_v4());
+        crate::bootstrap_owner(store.pool(), &owner, "a long password 1", "Home")
+            .await
+            .unwrap();
+        let name = format!("acme-{}", &uuid::Uuid::new_v4().to_string()[..8]);
+        let project = create(store.pool(), &name).await.unwrap();
+        let day = "2026-10-30";
+        record_spend(store.pool(), &project.id, day, 1, 60)
+            .await
+            .unwrap();
+        record_spend(store.pool(), &project.id, day, 1, 40)
+            .await
+            .unwrap();
+        assert_eq!(
+            spend_on(store.pool(), &project.id, day).await.unwrap(),
+            Spend {
+                calls: 2,
+                tokens: 100
+            },
+            "the second call adds to the first on either server"
         );
         store.close().await;
     }
