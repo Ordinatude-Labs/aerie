@@ -70,8 +70,9 @@ right to act.**
    five, so three renewals can fail before the row is free. A hub that cannot renew stops
    serving: it closes the listener, ends the sessions, and drops its admin socket, because a
    hub that keeps answering with a stale view of the queue is worse than a hub that is down.
-   A hub that is asked to stop hands the lease over instead of leaving the standby to wait
-   out the expiry. The epoch increments on every takeover.
+   A hub that receives `SIGTERM` hands the lease over instead of leaving the standby to wait
+   out the expiry; the interrupt is not handled, because installing a `SIGINT` handler broke
+   the interactive terminal (plan §7.49.87), so a Ctrl-C falls back to the expiry. The epoch increments on every takeover.
    **Not done:** the ADR also said every row a hub writes carries the epoch it acted under,
    and that `audit_events` gains a `hub_id`. The terms exist to be stamped, and nothing
    stamps them yet; the counter is here and the stamping is the next stage.

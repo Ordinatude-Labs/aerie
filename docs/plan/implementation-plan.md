@@ -4311,6 +4311,7 @@ notification channel, and where fuzzing runs — are decided in
 | 116 | The first command on a PostgreSQL store failed: `BEGIN IMMEDIATE` is SQLite's spelling of a lock. | The audit chain reads the last row and then inserts the next, so it takes the write lock before it reads; on SQLite that is `BEGIN IMMEDIATE`, because a deferred transaction that upgrades on the insert is refused with *database is locked*. PostgreSQL has no such statement — `store init` on a real server answered *syntax error at or near "IMMEDIATE"* — so the lock is now chosen by dialect: `BEGIN IMMEDIATE` on SQLite, and `pg_advisory_xact_lock` on PostgreSQL, which is the same guarantee taken for the transaction and released at the commit. Found by running the hub against PostgreSQL 16 for the first time. | 7.31, 7.49.86 |
 | 117 | Every job on a PostgreSQL store finished `failed` with exit code zero, because a byte total came back as a `numeric`. | `append_output` asks for `COALESCE(SUM(data_len), 0)` to know how much of a stream is inline. PostgreSQL's `sum` over a `BIGINT` returns `numeric` whatever the column type, and the shared layer decodes nine types and not that one, so the query failed at the client with *Any driver does not support the Postgres type PgTypeInfo(Numeric)*. The chunk was refused as a gap, the job was marked incomplete, and the status became `failed` for a command that had exited zero. The total is cast to `BIGINT` in the SQL, which SQLite accepts as well. Found by the first smoke run against PostgreSQL, which reached the job and reported `exit_code: Some(0)` with `output_gap: true`. | 7.31, 7.49.86 |
 | 118 | A project's daily budget never counted on PostgreSQL, because the upsert that adds to it is ambiguous there. | `record_spend` wrote `ON CONFLICT (project_id, day) DO UPDATE SET calls = calls + excluded.calls`. On SQLite only the target row is in scope and the statement means what it looks like; PostgreSQL has both rows in scope and refuses it with *column reference "calls" is ambiguous*, so every spend was lost. The API logged the failure and answered normally, which is the documented behaviour for a lost count — so the second request of the day reached the provider instead of being refused with 402, and the smoke run stopped at step 66 of 71. The statement qualifies the target row now (`project_usage.calls + excluded.calls`), which both servers accept, and a Postgres-gated test accumulates twice and reads two calls and a hundred tokens back. Found by reading the row the budget step expected and finding the table empty. | 7.31, 7.49.86 |
+| 119 | The hub stopped handling Ctrl-C, and the interactive terminal stopped printing. | The hub lease needs a hub that is asked to stop to hand the lease over, so `serve` spawned a task waiting on `SIGTERM` **and** `ctrl_c()`. With that task in place, `scripts/smoke.sh` failed at *an R0 terminal with no approval opens and prints*: `aerie-hub pty` produced no output and no error, on three consecutive runs, while the same script passed on the commit before the lease. Bisected by disabling the task (green) and then by narrowing it to `SIGTERM` alone (green), which puts the interrupt handler in this process at the centre of it. The mechanism is not established: a `SIGINT` disposition does not cross `exec`, and nothing in the script sends an interrupt. The interrupt is therefore no longer handled — `SIGTERM` still hands the lease over at once, and a Ctrl-C stops the hub as it stops any process, with the expiry covering the handover in fifteen seconds. Windows loses the clean handover with it. Found by the gate, and left as a smaller behaviour rather than an unexplained one. | 7.31, 7.49.87 |
 #### 7.49.3 Rules a later phase must not undo
 
 1. A job is an argument vector. A shell string goes to the classifier as a string and is R3 by default.
@@ -8817,3 +8818,29 @@ With those three fixed the whole smoke run passes against PostgreSQL 16: ninety-
 including the audit chain. That is one hub on one server, which is the first half of the
 acceptance for this stage. The second half, two hubs on one server, is what the lease was built
 for and has not been run yet.
+
+
+#### 7.49.87 The terminal that stopped printing
+
+The gate went red on a step that had nothing to do with the work: `an R0 terminal with no
+approval opens and prints`. The terminal produced no output and no error, on three consecutive
+runs. The smoke passed on the commit before the hub lease, so the lease was the suspect.
+
+Bisection took two builds. Disabling the task that waits for a stop signal made the run pass;
+narrowing that task from `SIGTERM` and `ctrl_c()` to `SIGTERM` alone made it pass as well. So
+installing a `SIGINT` handler in the serving hub broke `aerie-hub pty`, and I do not know why: a
+signal disposition is reset on `exec`, the child is a separate process, and nothing in the
+script sends an interrupt. A guess is available — the terminal path is the one thing that cares
+about how the process group handles the interrupt — but a guess is not an explanation, and this
+record does not get to pretend it has one.
+
+What the code does now is the smallest thing that is understood. `SIGTERM` is handled and hands
+the lease over at once, which is what `scripts/failover-check.sh` proves in under a second.
+Ctrl-C is not handled: it stops the hub the way it stops any process, and the term expires
+fifteen seconds later so the standby takes over anyway. Windows, which has no `SIGTERM`, has no
+clean handover at all.
+
+The general lesson is the one this project keeps relearning: a change that is right on its own
+can break a path three thousand lines away, and the gate is the only thing that will say so. The
+narrower lesson is that "handle the signal and do something tidy" is not free in a process that
+also owns a terminal.

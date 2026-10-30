@@ -5656,29 +5656,29 @@ async fn serve(
 
 /// Waits for the operator to stop the hub.
 ///
-/// `SIGTERM` and `SIGINT` both mean "stop serving", and both give the lease up
-/// so a standby takes over at once. Windows has no `SIGTERM`, so only the
-/// interrupt is watched there.
+/// `SIGTERM` means "stop serving", and a hub that gets it gives the lease up so a
+/// standby takes over at once. The interrupt is deliberately **not** handled:
+/// registering a `SIGINT` handler in this process broke the interactive terminal
+/// (`aerie-hub pty`), which is the one path that depends on how the process group
+/// handles the interrupt. A Ctrl-C stops the hub the way it stops any process, and
+/// the lease expiry covers the handover in fifteen seconds. Windows has no
+/// `SIGTERM`, so there is no clean handover there.
 async fn wait_for_stop() {
     #[cfg(unix)]
     {
-        let mut terminate =
-            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-                Ok(signal) => signal,
-                Err(error) => {
-                    tracing::warn!(error = %error, "SIGTERM cannot be watched");
-                    std::future::pending::<()>().await;
-                    return;
-                }
-            };
-        tokio::select! {
-            _ = terminate.recv() => {}
-            _ = tokio::signal::ctrl_c() => {}
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                terminate.recv().await;
+            }
+            Err(error) => {
+                tracing::warn!(error = %error, "SIGTERM cannot be watched");
+                std::future::pending::<()>().await;
+            }
         }
     }
     #[cfg(not(unix))]
     {
-        let _ = tokio::signal::ctrl_c().await;
+        std::future::pending::<()>().await;
     }
 }
 
