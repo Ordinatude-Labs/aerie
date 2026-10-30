@@ -29,6 +29,17 @@ export interface AdminMachine {
   status: string
 }
 
+/** One live desktop session. */
+export interface AdminDesktop {
+  session: string
+  machine: string
+  image: string
+  display: string
+  viewer: string
+  input: boolean
+  started_at: number
+}
+
 /** One job. */
 export interface AdminJob {
   id: string
@@ -54,6 +65,7 @@ export interface AdminAuditRow {
 export interface AdminClient {
   status(): Promise<AdminStatus>
   machines(): Promise<AdminMachine[]>
+  desktops(): Promise<AdminDesktop[]>
   jobs(): Promise<AdminJob[]>
   audit(limit?: number): Promise<AdminAuditRow[]>
 }
@@ -120,6 +132,15 @@ export function createHttpAdminClient(options: HttpAdminClientOptions): AdminCli
         '/admin/machines',
       )
       return body.machines
+    },
+    async desktops() {
+      const body = await read<{ desktops: AdminDesktop[] }>(
+        doFetch,
+        base,
+        options.token,
+        '/admin/desktops',
+      )
+      return body.desktops
     },
     async jobs() {
       const body = await read<{ jobs: AdminJob[] }>(

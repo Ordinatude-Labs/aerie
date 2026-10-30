@@ -5,7 +5,17 @@ import type { DesktopSessionFactory } from '../../desktop/factory'
 import type { DesktopSession, DesktopSessionOptions } from '../../desktop/session'
 import SecurityView from '../SecurityView.vue'
 import { vuetify } from '../../plugins/vuetify'
-import type { AdminClient } from '../../api/admin'
+import type { AdminClient, AdminDesktop } from '../../api/admin'
+
+const liveDesktop: AdminDesktop = {
+  session: 'session-1',
+  machine: 'machine-1',
+  image: 'debian-xfce',
+  display: ':99',
+  viewer: 'owner',
+  input: false,
+  started_at: 1_700_000_000,
+}
 
 interface Harness {
   factory: DesktopSessionFactory
@@ -52,7 +62,7 @@ async function enterTicket(
   await wrapper.get('[data-test="desktop-ticket"] input').setValue(ticket)
 }
 
-function machineClient(): AdminClient {
+function machineClient(desktops: AdminDesktop[] = [liveDesktop]): AdminClient {
   return {
     status: () =>
       Promise.resolve({
@@ -77,6 +87,7 @@ function machineClient(): AdminClient {
       ]),
     jobs: () => Promise.resolve([]),
     audit: () => Promise.resolve([]),
+    desktops: () => Promise.resolve(desktops),
   }
 }
 
@@ -147,19 +158,38 @@ describe('the desktop panel', () => {
     expect(hold.options[1]?.viewOnly).toBe(false)
   })
 
-  it('offers the open desktop action for a machine', async () => {
+  it('offers the open desktop action for a machine with a live session', async () => {
     const wrapper = mount(SecurityView, {
       props: { client: machineClient() },
       global: { plugins: [vuetify] },
     })
     await flushPromises()
 
+    expect(wrapper.get('[data-test="machine-live"]').text()).toBe('Live')
     const action = wrapper.get('[data-test="machine-desktop"]')
     expect(action.text()).toBe('Open desktop')
+    expect(action.attributes('disabled')).toBeUndefined()
     expect(wrapper.find('[data-test="desktop-panel"]').exists()).toBe(false)
 
     await action.trigger('click')
 
     expect(wrapper.find('[data-test="desktop-panel"]').exists()).toBe(true)
+    expect(
+      (wrapper.get('[data-test="desktop-session"] input').element as HTMLInputElement)
+        .value,
+    ).toBe('session-1')
+  })
+
+  it('keeps the desktop action disabled without a live session', async () => {
+    const wrapper = mount(SecurityView, {
+      props: { client: machineClient([]) },
+      global: { plugins: [vuetify] },
+    })
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="machine-live"]').exists()).toBe(false)
+    const action = wrapper.get('[data-test="machine-desktop"]')
+    expect(action.attributes('disabled')).toBeDefined()
+    expect(action.attributes('title')).toContain('aerie-hub desktop open')
   })
 })

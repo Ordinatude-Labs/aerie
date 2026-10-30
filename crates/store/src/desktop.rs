@@ -133,6 +133,22 @@ pub async fn live(pool: &AnyPool, machine_id: &str) -> Result<Option<Session>> {
     row.as_ref().map(from_row).transpose()
 }
 
+/// Returns every live session, newest first.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn live_all(pool: &AnyPool) -> Result<Vec<Session>> {
+    let rows = sqlx::query(
+        "SELECT id, machine_id, image, display, viewer, input, started_at, ended_at, \
+         ended_reason FROM desktop_sessions WHERE ended_at IS NULL \
+         ORDER BY started_at DESC, id DESC",
+    )
+    .fetch_all(pool)
+    .await?;
+    rows.iter().map(from_row).collect()
+}
+
 /// Ends a session.
 ///
 /// A session that is already ended keeps its first reason: the record of why a
@@ -673,6 +689,28 @@ mod tests {
         expected.sort_by(|a, b| b.cmp(a));
         let got: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
         assert_eq!(got, expected);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_live_list_holds_each_live_session_and_no_closed_one() {
+        let store = store().await;
+        let first = open(store.pool(), "m1", "img", ":99", "owner", false)
+            .await
+            .unwrap();
+        let second = open(store.pool(), "m2", "img", ":99", "owner", false)
+            .await
+            .unwrap();
+        let closed = open(store.pool(), "m3", "img", ":99", "owner", false)
+            .await
+            .unwrap();
+        close(store.pool(), &closed.id, "done").await.unwrap();
+        let rows = live_all(store.pool()).await.unwrap();
+        let ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
+        assert_eq!(rows.len(), 2);
+        assert!(ids.contains(&first.id));
+        assert!(ids.contains(&second.id));
+        assert!(!ids.contains(&closed.id));
         store.close().await;
     }
 

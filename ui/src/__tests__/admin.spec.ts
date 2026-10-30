@@ -68,6 +68,21 @@ describe('the admin client', () => {
       ],
     })
     expect((await jobs.client.jobs())[0]?.status).toBe('exited')
+
+    const desktops = client(200, {
+      desktops: [
+        {
+          session: 's-1',
+          machine: 'm-1',
+          image: 'debian-xfce',
+          display: ':99',
+          viewer: 'owner',
+          input: false,
+          started_at: 1,
+        },
+      ],
+    })
+    expect((await desktops.client.desktops())[0]?.session).toBe('s-1')
   })
 
   it('narrows the audit list the hub sends', async () => {

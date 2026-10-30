@@ -18,6 +18,9 @@ pub const STATUS: &str = "/admin/status";
 /// The path of the machine route.
 pub const MACHINES: &str = "/admin/machines";
 
+/// The path of the desktop route.
+pub const DESKTOPS: &str = "/admin/desktops";
+
 /// The path of the job route.
 pub const JOBS: &str = "/admin/jobs";
 
@@ -47,6 +50,7 @@ pub async fn route(pool: &AnyPool, path: &str) -> Result<Option<Answer>> {
     match path {
         STATUS => Ok(Some(status(pool).await?)),
         MACHINES => Ok(Some(machines(pool).await?)),
+        DESKTOPS => Ok(Some(desktops(pool).await?)),
         JOBS => Ok(Some(jobs(pool).await?)),
         AUDIT => Ok(Some(audit(pool).await?)),
         _ => Ok(None),
@@ -129,6 +133,29 @@ async fn machines(pool: &AnyPool) -> Result<Answer> {
     Ok(Answer {
         status: 200,
         body: json!({ "machines": machines }),
+    })
+}
+
+/// The live desktop sessions, one row per machine.
+async fn desktops(pool: &AnyPool) -> Result<Answer> {
+    let rows = aerie_store::desktop::live_all(pool).await?;
+    let desktops: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|row| {
+            json!({
+                "session": row.id,
+                "machine": row.machine_id,
+                "image": row.image,
+                "display": row.display,
+                "viewer": row.viewer,
+                "input": row.input,
+                "started_at": row.started_at,
+            })
+        })
+        .collect();
+    Ok(Answer {
+        status: 200,
+        body: json!({ "desktops": desktops }),
     })
 }
 
@@ -220,6 +247,37 @@ mod tests {
         assert_eq!(answer.body["hub_lease"]["holder"], "hub-test");
         assert_eq!(answer.body["hub_lease"]["epoch"], epoch);
         assert_eq!(answer.body["database"], "sqlite");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_desktop_route_names_a_live_session_and_omits_a_closed_one() {
+        let store = Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let live =
+            aerie_store::desktop::open(store.pool(), "m1", "debian-xfce", ":99", "owner", true)
+                .await
+                .unwrap();
+        let closed =
+            aerie_store::desktop::open(store.pool(), "m2", "debian-xfce", ":99", "owner", false)
+                .await
+                .unwrap();
+        aerie_store::desktop::close(store.pool(), &closed.id, "done")
+            .await
+            .unwrap();
+        let answer = route(store.pool(), DESKTOPS).await.unwrap().unwrap();
+        assert_eq!(answer.status, 200);
+        let rows = answer.body["desktops"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["session"], live.id);
+        assert_eq!(rows[0]["machine"], "m1");
+        assert_eq!(rows[0]["image"], "debian-xfce");
+        assert_eq!(rows[0]["display"], ":99");
+        assert_eq!(rows[0]["viewer"], "owner");
+        assert_eq!(rows[0]["input"], true);
+        assert!(rows[0]["started_at"].is_number());
         store.close().await;
     }
 }

@@ -27,6 +27,7 @@ function fakeClient(overrides: Partial<AdminClient> = {}): AdminClient {
           status: 'active',
         },
       ]),
+    desktops: () => Promise.resolve([]),
     jobs: () =>
       Promise.resolve([
         {

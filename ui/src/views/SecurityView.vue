@@ -15,6 +15,7 @@ import { createHttpAdminClient } from '../api/admin'
 import type {
   AdminAuditRow,
   AdminClient,
+  AdminDesktop,
   AdminJob,
   AdminMachine,
   AdminStatus,
@@ -29,6 +30,7 @@ const tokenInput = ref<string>('')
 const client = ref<AdminClient | null>(props.client ?? null)
 const status = ref<AdminStatus | null>(null)
 const machines = ref<AdminMachine[]>([])
+const desktopList = ref<AdminDesktop[]>([])
 const jobs = ref<AdminJob[]>([])
 const events = ref<AdminAuditRow[]>([])
 const busy = ref<boolean>(false)
@@ -66,16 +68,20 @@ async function refresh(): Promise<void> {
   busy.value = true
   error.value = ''
   try {
-    const [nextStatus, nextMachines, nextJobs, nextEvents] = await Promise.all([
+    const [nextStatus, nextMachines, nextJobs, nextEvents, nextDesktops] = await Promise.all([
       client.value.status(),
       client.value.machines(),
       client.value.jobs(),
       client.value.audit(50),
+      // The machines table is still worth reading when the desktop list fails,
+      // so this read falls back to empty rather than to the error banner.
+      client.value.desktops().catch(() => [] as AdminDesktop[]),
     ])
     status.value = nextStatus
     machines.value = nextMachines
     jobs.value = nextJobs
     events.value = nextEvents
+    desktopList.value = nextDesktops
     loaded.value = true
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : 'The read failed.'
@@ -96,6 +102,10 @@ function short(value: string | null): string {
     return '—'
   }
   return value.slice(0, 8)
+}
+
+function liveFor(machineId: string): AdminDesktop | undefined {
+  return desktopList.value.find((desktop) => desktop.machine === machineId)
 }
 </script>
 
@@ -224,10 +234,21 @@ function short(value: string | null): string {
                   <td>{{ machine.os }} {{ machine.arch }}</td>
                   <td>{{ machine.status }}</td>
                   <td>
+                    <span
+                      v-if="liveFor(machine.id)"
+                      data-test="machine-live"
+                      class="mr-2"
+                    >Live</span>
                     <VBtn
                       size="small"
                       variant="text"
                       data-test="machine-desktop"
+                      :disabled="liveFor(machine.id) == null"
+                      :title="
+                        liveFor(machine.id) == null
+                          ? 'The session must be started with aerie-hub desktop open first.'
+                          : undefined
+                      "
                       @click="desktopMachine = desktopMachine === machine.id ? null : machine.id"
                     >
                       Open desktop
@@ -236,7 +257,10 @@ function short(value: string | null): string {
                 </tr>
                 <tr v-if="desktopMachine === machine.id">
                   <td colspan="5">
-                    <DesktopPanel :machine="machine.id" />
+                    <DesktopPanel
+                      :machine="machine.id"
+                      :session="liveFor(machine.id)?.session"
+                    />
                   </td>
                 </tr>
               </template>
