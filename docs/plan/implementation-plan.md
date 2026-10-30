@@ -4317,6 +4317,7 @@ notification channel, and where fuzzing runs — are decided in
 | 122 | FreeBSD was carried as "not yet run", and the machine it was to run on cannot link a binary. | The cross-platform row said FreeBSD had not run because the appliance refused the key, and then because a C compiler was missing. Measured on `ics360-defender` (FreeBSD 14.0-CURRENT): `cc`, `clang`, `gcc` **and `/usr/bin/ld`** are all absent, the only package repository is the vendor's and its metadata cannot be fetched (`pkg+:// implies SRV mirror type`), and the official `FreeBSD` repo is disabled. A missing C compiler is survivable for pure-Rust crates; a missing linker is not, because `rustc` drives `cc` and, with no `ld`, nothing links at all. The platform is therefore recorded as **unproven** rather than pending, with the evidence, and the routes that would prove it — a stock 14.x VM, or a stock install with a toolchain — are named. Found by trying to make the build work instead of assuming the last blocker was the only one. | 7.31, 7.49.92 |
 | 123 | Most of the command line wrote audit rows that named nobody. | 36 of the 59 `append_audit` call sites in the hub's command line passed an actor and 23 passed `None`, so `machine token`, `policy …`, `trigger …`, `schedule …`, `plugin …` and the rest recorded what happened and not who did it — a chain that answers "what" and cannot answer "who", now that several accounts can run it. The acting account is resolved once after the store opens and kept in one slot, and those 23 sites read it, so the fix is one line per call rather than a user identifier threaded through fifty functions. A named account that does not exist fails before the command writes anything: measured, an `--as ghost` run leaves the audit count unchanged. The bootstrap rows name the account they create, because that is the only actor there is. Found by counting the call sites after row `--as` landed and finding two thirds of them already answered. | 7.31, 7.49.93 |
 | 124 | A desktop image that does not serve RFB on 5900 makes the agent publish a port that accepts a connection and then says nothing. | The agent maps `127.0.0.1:<5900 + display>` and passes `-e DISPLAY=<display>`, which assumes the image's VNC server uses that port and honours that display. `consol/debian-xfce-vnc` does neither: it serves display `:1` on port 5901. The container starts, podman's port proxy opens the published port, a TCP connect succeeds, and the first read returns nothing — so an operator sees \"started\" and a dead stream with no error. Found by running a real container for the first time (`scripts/desktop-e2e.sh`): the greeting was `b''` on every retry for three minutes. The contract is now written in ADR 0015, the script names it when it fails, and the route is unchanged. Found by the end-to-end test that had been missing. | 7.31, 7.49.100 |
+| 125 | The desktop container copied the job container's uid mapping, and a real desktop image exited before it listened. | `desktop_start_command` passed `--userns=keep-id` (podman) or `--user <uid>:<gid>` (docker) for the same reason a job container does: files the job writes stay owned by the agent's user. A desktop image runs an init inside its own container — supervisord, a window manager, an X server — and needs the root it was built with. With keep-id the container started and exited within ten seconds, so the published port refused every connection. Neither flag is passed now. The isolation boundary for a desktop is the container, not a uid mapping. Found by isolating it: the same image answered `RFB 003.008` when run plainly, and died when run with keep-id. | 7.31, 7.49.101 |
 #### 7.49.3 Rules a later phase must not undo
 
 1. A job is an argument vector. A shell string goes to the classifier as a string and is R3 by default.
@@ -9181,3 +9182,24 @@ direction mismatch and leave the silent-failure mode in place for the next image
 What the run did prove, before it failed: the image is pulled and started by argv the agent builds,
 the display lock is claimed as `:99`, and the port mapping is published on loopback only. Those are
 the parts that were in doubt, and they hold.
+
+
+#### 7.49.101 The flag a desktop image cannot use
+
+With the port contract written down, the next image answered nothing at all — `Connection refused` —
+which is a different failure from the silent one before it. A plain `podman run` of the same image with
+the same `DISPLAY` and the same mapping answered `RFB 003.008` immediately. Adding the agent's flags
+one group at a time left one candidate: `--userns=keep-id`.
+
+The container started and exited inside ten seconds. A desktop image is not a job: it runs an init
+inside its own container — supervisord, a window manager, an X server — and needs the root it was built
+with, because there is no other user in the image to run them as. The job container's uid mapping
+exists so files a job writes belong to the agent's user; a desktop writes into its own container, and
+the container is the isolation boundary. The mapping was copied without that difference being noticed,
+which is the same mistake as copying the `--network none` flag, and it failed the same way: silently,
+from the outside.
+
+With it removed, the first real frame arrives: `framebuffer 1024x768 name 'e07757b67764:1'`. That is
+the first time in this project that a desktop has been shown to work against a real container rather
+than a fake socket, and it took three separate defects to get there — a port contract, a display
+mismatch, and a uid mapping that nobody would have predicted from reading the code.

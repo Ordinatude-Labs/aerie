@@ -652,20 +652,14 @@ pub fn desktop_start_command(
     args.push(format!("{}m", containers.memory_mb));
     args.push("--cpus".to_owned());
     args.push(containers.cpus.to_string());
+    // No `--userns=keep-id` and no `--user` here, unlike a job container. A
+    // desktop image runs an init inside its own container — supervisord, a window
+    // manager, an X server — and needs the root the image was built with. Mapping
+    // the caller's uid makes those processes fail and the container exits before
+    // anything listens (plan §7.49.101). The isolation boundary for a desktop is
+    // the container, not a uid mapping.
     match plan.runtime {
-        // Files the session writes stay owned by the agent's user rather than root.
-        "podman" => args.push("--userns=keep-id".to_owned()),
-        "docker" => {
-            // On Windows there is no uid to pass and the runtime maps the owner
-            // itself, so the flag is Unix-only rather than a guess.
-            #[cfg(unix)]
-            {
-                let uid = rustix::process::geteuid().as_raw();
-                let gid = rustix::process::getegid().as_raw();
-                args.push("--user".to_owned());
-                args.push(format!("{uid}:{gid}"));
-            }
-        }
+        "podman" | "docker" => {}
         other => {
             return Err(AerieError::Config(format!(
                 "the desktop runtime `{other}` is not podman or docker, so it cannot be started"
@@ -792,14 +786,13 @@ mod desktop_tests {
         let podman = desktop_start_command(&config, dir.path(), &plan("podman"))
             .unwrap()
             .join(" ");
-        assert!(podman.contains("--userns=keep-id"), "{podman}");
-        #[cfg(unix)]
-        {
-            let docker = desktop_start_command(&config, dir.path(), &plan("docker"))
-                .unwrap()
-                .join(" ");
-            assert!(docker.contains("--user"), "{docker}");
-        }
+        // A desktop image runs an init that needs the root it was built with, so
+        // the job container's uid mapping must not be here (plan §7.49.101).
+        assert!(!podman.contains("--userns=keep-id"), "{podman}");
+        let docker = desktop_start_command(&config, dir.path(), &plan("docker"))
+            .unwrap()
+            .join(" ");
+        assert!(!docker.contains("--user"), "{docker}");
     }
 
     #[test]

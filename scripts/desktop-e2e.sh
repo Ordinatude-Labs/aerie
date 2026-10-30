@@ -32,7 +32,7 @@ esac
 cd "$(dirname "$0")/.."
 root=$PWD
 agent="$root/target/debug/aerie-agent"
-image=${AERIE_DESKTOP_IMAGE:-docker.io/consol/debian-xfce-vnc:latest}
+image=${AERIE_DESKTOP_IMAGE:-docker.io/dorowu/ubuntu-desktop-lxde-vnc:latest}
 
 if [ ! -x "$agent" ]; then
   echo "$prog: build the agent first: cargo build -p aerie-agent" >&2
