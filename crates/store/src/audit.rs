@@ -132,6 +132,12 @@ pub struct AuditVerification {
     pub head_hash: String,
 }
 
+/// The advisory lock that serialises appends on PostgreSQL.
+///
+/// Any constant works as long as every writer uses the same one. It spells `aer`
+/// in ASCII.
+const APPEND_LOCK: i64 = 0x6165_7269;
+
 /// Appends one audit row and returns its hash.
 ///
 /// # Errors
@@ -156,7 +162,21 @@ pub async fn append_audit(
     // theoretical race.
     use sqlx::Connection as _;
     let mut conn = pool.acquire().await?;
-    let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+    let mut tx = match crate::pool::dialect() {
+        crate::pool::Dialect::Sqlite => conn.begin_with("BEGIN IMMEDIATE").await?,
+        crate::pool::Dialect::Postgres => {
+            // PostgreSQL has no `BEGIN IMMEDIATE`, and a transaction that reads
+            // the head and then inserts has to be serialised against another
+            // writer or two rows claim one identifier. An advisory lock is the
+            // same guarantee: taken for the transaction, released at the commit.
+            let mut tx = conn.begin().await?;
+            sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                .bind(APPEND_LOCK)
+                .execute(&mut *tx)
+                .await?;
+            tx
+        }
+    };
     let head: Option<(i64, String)> =
         sqlx::query_as("SELECT id, hash FROM audit_events ORDER BY id DESC LIMIT 1")
             .fetch_optional(&mut *tx)

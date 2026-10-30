@@ -4308,6 +4308,8 @@ notification channel, and where fuzzing runs — are decided in
 | 113 | Four inserts would have returned no identifier, because the shared layer drops the last inserted row identifier. | `enrol_tpm`, `enrol_recovery`, `enrol_keystore`, and the passkey enrolment each inserted a key envelope and returned `result.last_insert_rowid()`. That method belongs to the SQLite driver; the shared result type carries `last_insert_id`, and the SQLite driver maps every result with `last_insert_id: None`, so the four functions would have reported no identifier and nothing would have noticed — the value is an `i64` that callers store, not one they check. They use `INSERT … RETURNING id` and fetch a scalar now, which is one statement that both dialects run and does not depend on which connection wrote the row. Found by reading the driver's result mapping after the swap compiled cleanly. | 7.31, 7.49.83 |
 | 114 | The pool swap dropped the drive letter from a Windows database path, and the hub could not open its store. | `Store::open` built `sqlite://{path}`. The SQLite driver used to strip the prefix and treat the rest as a filename, so `sqlite://C:\Users\rmarr\aerie.db` was the file `C:\Users\rmarr\aerie.db`. The shared options parse the URL with `url::Url` first, and for a non-special scheme `C:` is an authority: the URL became host `c` with the path `/Users/rmarr/aerie.db`, the driver opened a relative path, and thirty hub tests — every one that opens a file store — failed with *unable to open database file*. The path is percent-encoded after the scheme now, which leaves it opaque through the round trip on both platforms, and a test parses a Windows path back out through the driver's own decoder, so it runs on Linux. Found by the first suite run on `beast` after the swap, which had been green on Linux. | 7.31, 7.49.83 |
 | 115 | The plan for failover named a table and a lock that the shared layer cannot express. | ADR 0014 said a new `hub_lease` table, taken with `SELECT … FOR UPDATE SKIP LOCKED`. `sqlx::Any` has no such clause to give: SQLite has no row lock, and a statement that works on one dialect and not the other is exactly what stage 2 spent a day removing. The `leases` table already held a holder and an expiry — a holder renews, an expiry frees the row — so the hub lease is a row named `hub` in it and the only column needed was `epoch`. It is taken with one `INSERT … ON CONFLICT DO UPDATE … WHERE expires_at <= $4 RETURNING epoch`, which is atomic in both dialects and returns the term, so a takeover is visible where it happens. `scripts/failover-check.sh` runs the real binaries: a second hub is refused, a standby takes the term fourteen seconds after the leader is killed, and a clean `SIGTERM` hands it over in under a second. Found by writing the SQL the ADR asked for and finding no way to write it. | 7.31, 7.49.85 |
+| 116 | The first command on a PostgreSQL store failed: `BEGIN IMMEDIATE` is SQLite's spelling of a lock. | The audit chain reads the last row and then inserts the next, so it takes the write lock before it reads; on SQLite that is `BEGIN IMMEDIATE`, because a deferred transaction that upgrades on the insert is refused with *database is locked*. PostgreSQL has no such statement — `store init` on a real server answered *syntax error at or near "IMMEDIATE"* — so the lock is now chosen by dialect: `BEGIN IMMEDIATE` on SQLite, and `pg_advisory_xact_lock` on PostgreSQL, which is the same guarantee taken for the transaction and released at the commit. Found by running the hub against PostgreSQL 16 for the first time. | 7.31, 7.49.86 |
+| 117 | Every job on a PostgreSQL store finished `failed` with exit code zero, because a byte total came back as a `numeric`. | `append_output` asks for `COALESCE(SUM(data_len), 0)` to know how much of a stream is inline. PostgreSQL's `sum` over a `BIGINT` returns `numeric` whatever the column type, and the shared layer decodes nine types and not that one, so the query failed at the client with *Any driver does not support the Postgres type PgTypeInfo(Numeric)*. The chunk was refused as a gap, the job was marked incomplete, and the status became `failed` for a command that had exited zero. The total is cast to `BIGINT` in the SQL, which SQLite accepts as well. Found by the first smoke run against PostgreSQL, which reached the job and reported `exit_code: Some(0)` with `output_gap: true`. | 7.31, 7.49.86 |
 #### 7.49.3 Rules a later phase must not undo
 
 1. A job is an argument vector. A shell string goes to the classifier as a string and is R3 by default.
@@ -8771,3 +8773,33 @@ What the stage does not do is stamp the epoch on the rows a hub writes, and that
 the ADR calls split-brain detection rather than split-brain prevention. The terms exist and are
 counted; nothing yet records which term wrote a row. That is the next stage, and the ADR says
 so.
+
+
+#### 7.49.86 The first Postgres run
+
+The port had a schema, a pool, and a lease, and nothing had ever pointed a hub at a real server.
+`--database-url` is the last piece needed to do that, and the first run found two defects before
+it found anything else.
+
+`store init` failed at once: *syntax error at or near "IMMEDIATE"*. The audit chain takes the
+write lock before it reads the head, because a deferred transaction that upgrades on the insert
+is refused on SQLite, and the statement for that is `BEGIN IMMEDIATE`. PostgreSQL has no such
+statement. The lock is now chosen by the dialect the process opened: SQLite keeps
+`BEGIN IMMEDIATE`, and PostgreSQL takes `pg_advisory_xact_lock`, which is held for the
+transaction and released at the commit — the same guarantee, spelled the only way each server
+can spell it. That is the first place the store needs to know which server it is talking to
+inside a query, and the dialect is now remembered once at the store's first open.
+
+With the store created, the chain verified over three rows, and the smoke run went sixty-six
+steps before the next defect: a job that exited zero was recorded as `failed` with
+`output_gap`. `append_output` asks `COALESCE(SUM(data_len), 0)` for how much of a stream is
+inline, and PostgreSQL's `sum` over a `BIGINT` returns `numeric` — a tenth type the shared
+layer cannot decode, after `name`. The chunk was refused as a gap and the job was settled
+incomplete. The SQL casts the total to `BIGINT`, which SQLite accepts too.
+
+Two defects in one run is the shape of this port: the dialect leaks through anything that is
+not a plain statement over the four portable types, and only a real server shows where. The
+smoke run reached step sixty-six of seventy-one and then failed on a project's daily budget —
+the second request went to the provider instead of being refused with 402 — which is the next
+thing to chase, and is recorded here rather than fixed, because the run that proves a fix has
+not been made yet.

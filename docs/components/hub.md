@@ -40,6 +40,11 @@ The data directory defaults to `./data` and can be set with `--data-dir` or
 | `schedule add\|list\|pause\|resume\|run\|remove` | Interval schedules. See [schedules.md](../operations/schedules.md). |
 | `cancel <job>` | Ends a queued job, or asks a running one to stop. |
 
+A hub can be pointed at a PostgreSQL server with `--database-url` or
+`AERIE_DATABASE_URL` instead of the SQLite file in the data directory. The URL is a
+secret: it holds the password, so it is read from the environment or the command
+line and never reaches the audit chain.
+
 Standard output holds data only: a token, a secret, or a challenge. The log
 goes to standard error, so a caller can pipe the data into another command.
 

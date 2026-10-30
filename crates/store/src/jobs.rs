@@ -764,7 +764,11 @@ pub async fn append_output(
     }
 
     let inline_total: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(data_len), 0) FROM job_outputs WHERE job_id = $1 AND stream = $2",
+        // The cast is not decoration: PostgreSQL's `sum` over a `BIGINT` returns
+        // `numeric`, which the shared layer cannot decode, so the total is cast
+        // back to the type the reader expects. SQLite accepts the same cast.
+        "SELECT CAST(COALESCE(SUM(data_len), 0) AS BIGINT) \
+         FROM job_outputs WHERE job_id = $1 AND stream = $2",
     )
     .bind(job_id)
     .bind(stream.as_str())

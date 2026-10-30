@@ -18,6 +18,24 @@ pub static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 /// the schema and a migration cannot be added to one dialect alone.
 pub static MIGRATIONS_POSTGRES: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/postgres");
 
+/// The dialect this process talks to.
+///
+/// A process has one database: the hub is one store and one data directory. A few
+/// statements have no portable form — the audit chain takes a write lock before it
+/// reads the head, and the two dialects spell that differently — so the dialect is
+/// remembered here rather than threaded through every caller. The first store
+/// opened in a process decides it.
+static DIALECT: std::sync::OnceLock<Dialect> = std::sync::OnceLock::new();
+
+/// Returns the dialect this process talks to.
+///
+/// A process that never opened a store answers `Sqlite`, which is the default
+/// deployment and the one a test that forgot to open a store would be in.
+#[must_use]
+pub fn dialect() -> Dialect {
+    *DIALECT.get().unwrap_or(&Dialect::Sqlite)
+}
+
 /// An open store.
 #[derive(Clone, Debug)]
 pub struct Store {
@@ -97,6 +115,7 @@ impl Store {
     }
 
     async fn migrate(pool: AnyPool, dialect: Dialect) -> Result<Self> {
+        let _ = DIALECT.set(dialect);
         let migrator = match dialect {
             Dialect::Sqlite => &MIGRATIONS,
             Dialect::Postgres => &MIGRATIONS_POSTGRES,

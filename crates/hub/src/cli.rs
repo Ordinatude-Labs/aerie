@@ -30,6 +30,13 @@ pub struct Cli {
     /// The data directory. The database and the master key live here.
     #[arg(long, env = "AERIE_DATA_DIR", global = true, default_value = "./data")]
     pub data_dir: PathBuf,
+    /// A database URL, for a PostgreSQL deployment.
+    ///
+    /// Without it the store is a SQLite file in the data directory. The URL is a
+    /// secret: it holds the password, so it is read from the environment or from
+    /// the command line and never written to the audit chain.
+    #[arg(long, env = "AERIE_DATABASE_URL", global = true)]
+    pub database_url: Option<String>,
     /// The subcommand.
     #[command(subcommand)]
     pub command: Command,
@@ -2035,7 +2042,11 @@ impl Cli {
     }
 
     async fn run_async(self) -> Result<()> {
-        let Cli { data_dir, command } = self;
+        let Cli {
+            data_dir,
+            database_url,
+            command,
+        } = self;
         // A provider test needs no store, so it returns before the data
         // directory is created.
         if let Command::Provider { action } = &command {
@@ -2054,7 +2065,10 @@ impl Cli {
                 path.display()
             )));
         }
-        let store = Store::open(&path).await?;
+        let store = match database_url.as_deref() {
+            Some(url) => Store::open_url(url, 5).await?,
+            None => Store::open(&path).await?,
+        };
         match command {
             Command::Store {
                 action:
@@ -8699,6 +8713,7 @@ mod tests {
     fn a_password_argument_is_refused() {
         let cli = Cli {
             data_dir: PathBuf::from("/tmp/aerie-test"),
+            database_url: None,
             command: Command::Store {
                 action: StoreAction::Init {
                     owner: "owner".to_owned(),
