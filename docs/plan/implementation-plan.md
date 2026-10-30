@@ -9016,3 +9016,22 @@ audit row count unchanged. And a bootstrap records the account it is creating, b
 moment it is the only actor there is; my first reading of the code assumed those rows came from
 the change, and they did not, which is the sort of thing a query settles and an assumption does
 not.
+
+
+#### 7.49.94 The page that says which hub is answering
+
+Stage 6 ends with the operator surface. Two hubs on one database raise a question that no
+command on either machine answers: which one is serving, and which term is it in. The status
+route carries the answer now — the lease holder, the epoch, and the time of the last renewal —
+alongside the store's dialect, and the interface shows both on the fleet card. An operator reading
+a stale epoch is looking at the first sign of a takeover.
+
+Nothing new was needed in the store: `leases::current` was already there for the failover check,
+and the route is a read like its siblings. The interface change is three lines and a fixture, and
+the test asserts the epoch rather than the wording, because the epoch is the fact and the sentence
+around it is decoration.
+
+That closes the stage's acceptance: a Postgres deployment, two hubs, a term that moves, and a page
+that says so. What the stage does not have is a *write* surface — a browser cannot take the lease,
+stop a hub, or drain one — and that is deliberate: the admin surface is read-only by design, and a
+takeover is something the lease does on its own when a hub stops renewing.

@@ -88,6 +88,14 @@ async fn status(pool: &AnyPool) -> Result<Answer> {
             .fetch_optional(pool)
             .await?;
     let hold = aerie_store::fleet::hold(pool).await?;
+    // Which hub serves, and for how long, is the question two hubs raise: an
+    // operator needs to know that one is answering and the other is waiting, and
+    // a stale epoch on the page is the first sign of a takeover.
+    let lease = aerie_store::leases::current(pool, aerie_store::leases::HUB)
+        .await?
+        .map(|(holder, epoch, expires_at)| {
+            json!({ "holder": holder, "epoch": epoch, "expires_at": expires_at })
+        });
     Ok(Answer {
         status: 200,
         body: json!({
@@ -97,6 +105,8 @@ async fn status(pool: &AnyPool) -> Result<Answer> {
             "jobs": { "open": jobs },
             "audit": { "rows": audit, "head_hash": head },
             "fleet_hold": hold.map(|hold| json!({"reason": hold.reason, "since": hold.since})),
+            "hub_lease": lease,
+            "database": aerie_store::pool::dialect().name(),
         }),
     })
 }
@@ -180,4 +190,36 @@ async fn audit(pool: &AnyPool) -> Result<Answer> {
         status: 200,
         body: json!({ "events": events }),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aerie_store::Store;
+
+    #[tokio::test]
+    async fn the_status_names_the_lease_and_the_dialect() {
+        // Two hubs make "which one is answering" a question an operator has to be
+        // able to ask without a shell, so the status carries the term.
+        let store = Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let epoch = aerie_store::leases::take(
+            store.pool(),
+            aerie_store::leases::HUB,
+            "hub-test",
+            aerie_core::now_unix(),
+            15,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let answer = route(store.pool(), STATUS).await.unwrap().unwrap();
+        assert_eq!(answer.status, 200);
+        assert_eq!(answer.body["hub_lease"]["holder"], "hub-test");
+        assert_eq!(answer.body["hub_lease"]["epoch"], epoch);
+        assert_eq!(answer.body["database"], "sqlite");
+        store.close().await;
+    }
 }

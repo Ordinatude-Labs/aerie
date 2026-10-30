@@ -14,6 +14,10 @@ export interface AdminStatus {
   jobs: { open: number }
   audit: { rows: number; head_hash: string }
   fleet_hold: { reason: string; since: number } | null
+  /** Which hub holds the lease, and for how long. Null before one takes it. */
+  hub_lease: { holder: string; epoch: number; expires_at: number } | null
+  /** The store's dialect: `sqlite` or `postgres`. */
+  database: string
 }
 
 /** One enrolled machine. */

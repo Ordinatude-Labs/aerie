@@ -56,6 +56,15 @@ pub enum Dialect {
 }
 
 impl Dialect {
+    /// Returns the dialect's name, for a status page.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Sqlite => "sqlite",
+            Self::Postgres => "postgres",
+        }
+    }
+
     fn of(url: &str) -> Self {
         if url.starts_with("postgres") {
             Self::Postgres

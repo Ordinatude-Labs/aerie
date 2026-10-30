@@ -176,6 +176,22 @@ function short(value: string | null): string {
           <div v-else>
             no fleet hold
           </div>
+          <div data-test="admin-database">
+            database {{ status.database }}
+          </div>
+          <div
+            v-if="status.hub_lease"
+            data-test="admin-lease"
+          >
+            hub lease: epoch {{ status.hub_lease.epoch }}, renewed until
+            {{ when(status.hub_lease.expires_at) }}
+          </div>
+          <div
+            v-else
+            data-test="admin-lease-none"
+          >
+            no hub holds the lease
+          </div>
         </VCardText>
       </VCard>
 

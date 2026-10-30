@@ -14,6 +14,8 @@ function fakeClient(overrides: Partial<AdminClient> = {}): AdminClient {
         jobs: { open: 3 },
         audit: { rows: 4, head_hash: 'abcdef0123456789' },
         fleet_hold: null,
+        hub_lease: { holder: 'hub-1', epoch: 2, expires_at: 1_700_000_015 },
+        database: 'postgres',
       }),
     machines: () =>
       Promise.resolve([
@@ -93,6 +95,8 @@ describe('the security view', () => {
             jobs: { open: 0 },
             audit: { rows: 0, head_hash: '' },
             fleet_hold: { reason: 'a stop', since: 1_700_000_000 },
+            hub_lease: null,
+            database: 'sqlite',
           }),
       }),
     )

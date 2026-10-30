@@ -37,6 +37,8 @@ describe('the admin client', () => {
       jobs: { open: 3 },
       audit: { rows: 4, head_hash: 'ab' },
       fleet_hold: null,
+      hub_lease: null,
+      database: 'sqlite',
     })
     const status = await admin.status()
     expect(status.machines.active).toBe(1)
