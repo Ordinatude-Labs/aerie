@@ -9131,3 +9131,28 @@ shape is a second thing to get wrong. No new module was needed.
 What is left is the client that speaks the frames — a browser application that decodes RFB, and the
 short-lived single-use token the ADR requires before it may connect. Until that exists the tunnel
 has no user, and the phase row says so.
+
+
+#### 7.49.99 The header a browser cannot set
+
+The route was specified with the ticket in `X-Desktop-Ticket`, which is a good place for a credential
+and an impossible one for this client: `new WebSocket(url)` cannot set request headers. The slice came
+back with that written down as a caveat, which is the right way to report it and the wrong way to leave
+it — a route no browser can reach is a route with no user.
+
+The fix is the one the platform actually offers: a browser *can* name subprotocols, so the ticket
+travels as `aerie.desktop.<token>` in `Sec-WebSocket-Protocol`, still a header and still out of the URL.
+Two consequences follow and both are easy to miss. The server has to **echo `aerie.desktop` back** —
+a browser aborts the upgrade when the server does not select one of the offered protocols — and it
+must echo the bare name, never the ticket, because the response header is logged by proxies. A request
+that offers two `aerie.desktop.` entries is refused rather than guessed at, since picking one would be
+picking a credential on the client's behalf.
+
+`X-Desktop-Ticket` stays for a non-browser client and is documented as the second choice. The order of
+checks is unchanged: `Origin` first, because a missing one is the whole reason this route exists, then
+the ticket, then the upgrade.
+
+The general lesson is the one the desktop keeps teaching: a control that looks right on paper can be
+unreachable from the client that has to use it, and the only way to find that out is to ask the person
+who wrote the client. Here the agent that built the route said so itself, in one line, at the bottom of
+its report.

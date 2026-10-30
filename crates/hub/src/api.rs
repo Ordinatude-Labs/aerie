@@ -15,8 +15,10 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aerie_core::{AerieError, Result};
@@ -27,10 +29,12 @@ use aerie_openai_api::{
     parse_request,
 };
 use aerie_policy::{CapabilitySet, PolicyBundle};
+use aerie_protocol::messages::DesktopOpen;
 use aerie_store::Store;
+use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use sqlx::AnyPool;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
@@ -51,6 +55,40 @@ const MODEL_PATH_PREFIX: &str = "/v1/models/";
 
 /// The health path. It takes no key.
 pub const HEALTH_PATH: &str = "/healthz";
+
+/// The prefix of one desktop stream. The session identifier is the rest of the path.
+const DESKTOP_PATH_PREFIX: &str = "/admin/desktop/";
+
+/// The bare WebSocket subprotocol that this route selects.
+///
+/// A browser rejects an upgrade when the server does not select one of the
+/// subprotocols that the page offered, so this name is echoed back on every
+/// successful upgrade. The ticket is never echoed.
+const DESKTOP_SUBPROTOCOL: &str = "aerie.desktop";
+
+/// The prefix of a subprotocol that carries a desktop ticket.
+///
+/// A browser cannot set a request header on a WebSocket, but it can name a
+/// subprotocol: `new WebSocket(url, ["aerie.desktop.<ticket>"])`. This is the
+/// first choice for a browser client, and [`DESKTOP_TICKET_HEADER`] is the
+/// second choice for a client that can set headers directly.
+const DESKTOP_SUBPROTOCOL_PREFIX: &str = "aerie.desktop.";
+
+/// The header that carries the desktop ticket.
+///
+/// A native browser cannot set this header on a WebSocket, so a browser uses
+/// [`DESKTOP_SUBPROTOCOL_PREFIX`] instead.
+///
+/// The ticket is never read from a query string. A URL lands in logs, browser
+/// history, and the `Referer` header of a later request, so a bearer credential
+/// in a URL is a credential that leaks without anyone making a mistake.
+const DESKTOP_TICKET_HEADER: &str = "x-desktop-ticket";
+
+/// The refusal text for a ticket that does not open the named session.
+///
+/// A missing, used, expired, foreign, and unknown ticket all produce this text,
+/// so a caller cannot learn which one it had.
+const DESKTOP_TICKET_REFUSED: &str = "the ticket is not valid for this session";
 
 /// The largest request head that the listener reads.
 const MAX_HEAD_BYTES: usize = 16 * 1024;
@@ -469,7 +507,13 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut response = match tokio::time::timeout(READ_TIMEOUT, read_request(&mut stream)).await {
-        Ok(Ok(raw)) => handle(&*state, &raw, &options, peer).await,
+        Ok(Ok(raw)) => match desktop_target(&raw) {
+            Some(session_id) => {
+                desktop(stream, &raw, &session_id, &*state, &options, peer).await;
+                return;
+            }
+            None => handle(&*state, &raw, &options, peer).await,
+        },
         Ok(Err(response)) => response,
         Err(_) => error_response(
             ApiErrorCode::InvalidRequest,
@@ -655,6 +699,459 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAd
         return method_not_allowed("use GET for the user interface");
     }
     serve_static(path, options).await
+}
+
+/// Returns the desktop session identifier when the request targets the desktop route.
+///
+/// The listener needs this before it parses the request in full, because the
+/// route takes the connection over for a WebSocket and stops writing HTTP
+/// replies after the upgrade.
+fn desktop_target(raw: &[u8]) -> Option<String> {
+    let end = head_end(raw)?;
+    let head = std::str::from_utf8(&raw[..end]).ok()?;
+    let line = head.lines().next()?.trim_end_matches('\r');
+    let (_, target) = request_line(line)?;
+    let path = target.split('?').next().unwrap_or(target);
+    path.strip_prefix(DESKTOP_PATH_PREFIX).map(str::to_owned)
+}
+
+/// Wraps a stream so that bytes already read are delivered before new ones.
+///
+/// The listener reads a request head before it knows that the request is a
+/// WebSocket upgrade. The WebSocket handshake has to see that head again, and
+/// the first frames may already sit in the same read. The head is replayed on
+/// its own so that the handshake sees no trailing bytes, and any frames that
+/// followed it are replayed after the handshake.
+struct Prefixed<S> {
+    /// The request head, which the handshake reads.
+    head: std::io::Cursor<Vec<u8>>,
+    /// The bytes that followed the head, which the WebSocket reads.
+    rest: std::io::Cursor<Vec<u8>>,
+    /// The stream that follows the buffered bytes.
+    inner: S,
+}
+
+impl<S> Prefixed<S> {
+    /// Wraps `inner`, with `raw` delivered first.
+    fn new(raw: Vec<u8>, inner: S) -> Self {
+        let split = head_end(&raw).unwrap_or(raw.len());
+        let rest = raw[split..].to_vec();
+        let mut head = raw;
+        head.truncate(split);
+        Self {
+            head: std::io::Cursor::new(head),
+            rest: std::io::Cursor::new(rest),
+            inner,
+        }
+    }
+}
+
+/// Copies from a cursor into `buffer`, and returns false when it is empty.
+fn read_cursor(cursor: &mut std::io::Cursor<Vec<u8>>, buffer: &mut ReadBuf<'_>) -> bool {
+    let position = usize::try_from(cursor.position()).unwrap_or(usize::MAX);
+    let remaining = cursor.get_ref().get(position..).unwrap_or_default();
+    if remaining.is_empty() {
+        return false;
+    }
+    let count = remaining.len().min(buffer.remaining());
+    buffer.put_slice(&remaining[..count]);
+    cursor.set_position((position + count) as u64);
+    true
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Prefixed<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if read_cursor(&mut this.head, buffer) || read_cursor(&mut this.rest, buffer) {
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut this.inner).poll_read(context, buffer)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Prefixed<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(context, buffer)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(context)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(context)
+    }
+}
+
+/// Builds the refusal for a ticket that does not open the named session.
+fn ticket_refused() -> Response {
+    error_response(ApiErrorCode::PolicyDenied, DESKTOP_TICKET_REFUSED)
+}
+
+/// Serves one desktop stream on the API listener.
+///
+/// The ticket is the only credential on this route. Only an admin API key may
+/// create a ticket, and the command line enforces that; a ticket is issued for
+/// one account and one session, so presenting it authenticates that account for
+/// this stream and no API key is read here.
+///
+/// Authentication runs in this order:
+///
+/// 1. The `Origin` header must be present and must match an entry of
+///    `--allow-origin`. A WebSocket upgrade is not covered by the same-origin
+///    policy, so a request that does not say where it came from is refused
+///    rather than assumed to be a browser.
+/// 2. The ticket must arrive either as the one `aerie.desktop.<ticket>` entry
+///    of `Sec-WebSocket-Protocol` (which a browser can set) or in
+///    `X-Desktop-Ticket` (which a non-browser client sets), and
+///    [`aerie_store::desktop::consume_ticket`] must accept it for this session.
+///    Any refusal is `403` with the same text, so the caller learns nothing
+///    about which check failed.
+///
+/// The ticket is never read from a query string: a URL lands in logs, history,
+/// and `Referer`.
+///
+/// After the upgrade the route relays frames only. The response selects the bare
+/// `aerie.desktop` subprotocol, and the browser receives the agent's RFB bytes as
+/// a binary stream. Every frame the browser sends becomes one `desktop.input`.
+/// Whether a view-only session may send input is decided by the agent, so this
+/// route does not inspect the frames and does not duplicate that refusal.
+///
+/// The agent session is closed in every path after it opens, including a relay
+/// failure, so a browser that goes away cannot leave a desktop running.
+///
+/// A refusal before the upgrade is written by this function. After the upgrade it
+/// owns the connection and writes nothing else.
+async fn desktop<A: Api, S>(
+    mut stream: S,
+    raw: &[u8],
+    session_id: &str,
+    state: &A,
+    options: &Options,
+    peer: SocketAddr,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let session = match desktop_admit(state, options, raw, session_id).await {
+        Ok(session) => session,
+        Err(mut response) => {
+            if let Err(error) = write_response(&mut stream, &mut response).await {
+                tracing::warn!(%error, "cannot write the desktop refusal");
+            }
+            return;
+        }
+    };
+    desktop_relay(stream, raw, session, session_id, peer).await;
+}
+
+/// Returns the ticket that a `Sec-WebSocket-Protocol` header offers.
+///
+/// The header holds a comma-separated list. Exactly one entry may start with
+/// [`DESKTOP_SUBPROTOCOL_PREFIX`]; its remainder is the ticket. A second such
+/// entry is a refusal, because choosing one would hide an ambiguity.
+///
+/// # Errors
+///
+/// Returns `Err(())` when more than one entry names a ticket, or when one names
+/// an empty ticket.
+fn subprotocol_ticket<'a>(headers: &[&'a str]) -> std::result::Result<Option<&'a str>, ()> {
+    let mut found = None;
+    for line in headers {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("sec-websocket-protocol") {
+            continue;
+        }
+        for entry in value.split(',') {
+            let Some(ticket) = entry.trim().strip_prefix(DESKTOP_SUBPROTOCOL_PREFIX) else {
+                continue;
+            };
+            if ticket.is_empty() || found.is_some() {
+                return Err(());
+            }
+            found = Some(ticket);
+        }
+    }
+    Ok(found)
+}
+
+/// Selects the desktop subprotocol on the upgrade reply.
+///
+/// The page offered `aerie.desktop.<ticket>`, and a browser accepts the
+/// connection only when the reply names one of the offered protocols. This
+/// writes the bare [`DESKTOP_SUBPROTOCOL`], never the ticket.
+/// The upgrade callback signature is fixed by the library, so the size of its
+/// error type is not ours to choose.
+#[allow(clippy::result_large_err)]
+fn desktop_subprotocol(
+    _request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+    mut response: tokio_tungstenite::tungstenite::handshake::server::Response,
+) -> std::result::Result<
+    tokio_tungstenite::tungstenite::handshake::server::Response,
+    tokio_tungstenite::tungstenite::handshake::server::ErrorResponse,
+> {
+    response.headers_mut().insert(
+        tokio_tungstenite::tungstenite::http::header::SEC_WEBSOCKET_PROTOCOL,
+        tokio_tungstenite::tungstenite::http::HeaderValue::from_static(DESKTOP_SUBPROTOCOL),
+    );
+    Ok(response)
+}
+
+/// Returns true when the request asks for a WebSocket upgrade.
+///
+/// The check runs after the ticket, so a malformed upgrade still spends one
+/// ticket. It exists to refuse a plain request before the connection is handed
+/// to the WebSocket layer, which would otherwise close without an HTTP reply.
+fn websocket_upgrade(headers: &[&str]) -> bool {
+    header_value(headers, "upgrade").is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
+        && header_value(headers, "connection").is_some_and(|value| {
+            value
+                .split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
+        })
+        && header_value(headers, "sec-websocket-version") == Some("13")
+        && header_value(headers, "sec-websocket-key").is_some_and(|value| !value.is_empty())
+}
+
+/// Checks the origin and the ticket for one desktop stream.
+///
+/// # Errors
+///
+/// Returns the refusal that the listener writes. Every ticket refusal has the
+/// same text, and each check reads one ticket only after the origin passed.
+async fn desktop_admit<A: Api>(
+    state: &A,
+    options: &Options,
+    raw: &[u8],
+    session_id: &str,
+) -> std::result::Result<aerie_store::desktop::Session, Response> {
+    let Some(end) = head_end(raw) else {
+        return Err(error_response(
+            ApiErrorCode::InvalidRequest,
+            "the request has no header terminator",
+        ));
+    };
+    let Ok(head) = std::str::from_utf8(&raw[..end]) else {
+        return Err(error_response(
+            ApiErrorCode::InvalidRequest,
+            "the request head is not UTF-8",
+        ));
+    };
+    let mut lines = head.lines().map(|line| line.trim_end_matches('\r'));
+    let Some(line) = lines.next() else {
+        return Err(error_response(
+            ApiErrorCode::InvalidRequest,
+            "the request is empty",
+        ));
+    };
+    let Some((method, target)) = request_line(line) else {
+        return Err(error_response(
+            ApiErrorCode::InvalidRequest,
+            "the request line is not valid",
+        ));
+    };
+    if method != "GET" {
+        return Err(method_not_allowed("use GET for a desktop stream"));
+    }
+    let path = target.split('?').next().unwrap_or(target);
+    let Some(named) = path.strip_prefix(DESKTOP_PATH_PREFIX) else {
+        return Err(error_response(ApiErrorCode::NotFound, "no such path"));
+    };
+    if named.is_empty() || named.contains('/') {
+        return Err(error_response(
+            ApiErrorCode::NotFound,
+            "no such desktop session",
+        ));
+    }
+    let headers: Vec<&str> = lines.collect();
+
+    // The origin comes first. A missing origin and an unlisted origin are both
+    // refusals, and neither consumes the ticket.
+    let Some(origin) = header_value(&headers, "origin") else {
+        return Err(error_response(
+            ApiErrorCode::PolicyDenied,
+            "a desktop stream needs a browser origin",
+        ));
+    };
+    if allowed_origin(Some(origin), &options.allow_origins).is_none() {
+        return Err(error_response(
+            ApiErrorCode::PolicyDenied,
+            "the request origin is not allowed",
+        ));
+    }
+
+    let ticket = match subprotocol_ticket(&headers) {
+        Ok(Some(ticket)) => Some(ticket),
+        Ok(None) => header_value(&headers, DESKTOP_TICKET_HEADER),
+        Err(()) => return Err(ticket_refused()),
+    };
+    let Some(ticket) = ticket else {
+        return Err(ticket_refused());
+    };
+    let Some(pool) = state.pool() else {
+        return Err(error_response(
+            ApiErrorCode::NotFound,
+            "this hub serves no desktops",
+        ));
+    };
+    if let Err(error) = aerie_store::desktop::consume_ticket(pool, ticket, session_id).await {
+        return match error {
+            AerieError::PolicyDenied(_) => Err(ticket_refused()),
+            other => {
+                tracing::error!(%other, "cannot consume a desktop ticket");
+                Err(error_response(
+                    ApiErrorCode::Internal,
+                    "the ticket check failed",
+                ))
+            }
+        };
+    }
+
+    if !websocket_upgrade(&headers) {
+        return Err(error_response(
+            ApiErrorCode::InvalidRequest,
+            "the request is not a WebSocket upgrade",
+        ));
+    }
+
+    match aerie_store::desktop::get(pool, session_id).await {
+        Ok(Some(session)) if session.ended_at.is_none() => Ok(session),
+        Ok(_) => Err(error_response(
+            ApiErrorCode::NotFound,
+            "no such desktop session",
+        )),
+        Err(error) => {
+            tracing::error!(%error, "cannot read a desktop session");
+            Err(error_response(
+                ApiErrorCode::Internal,
+                "the desktop session check failed",
+            ))
+        }
+    }
+}
+
+/// Relays frames between one browser socket and one agent desktop.
+///
+/// The agent session is closed in every path after it opens, including a relay
+/// failure, so a browser that goes away cannot leave a desktop running.
+async fn desktop_relay<S>(
+    stream: S,
+    raw: &[u8],
+    session: aerie_store::desktop::Session,
+    session_id: &str,
+    peer: SocketAddr,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    // The handshake replays the bytes that the listener already read. A handshake
+    // failure writes its own HTTP reply, so this path must not write another one.
+    let prefixed = Prefixed::new(raw.to_vec(), stream);
+    let socket = match tokio_tungstenite::accept_hdr_async(prefixed, desktop_subprotocol).await {
+        Ok(socket) => socket,
+        Err(error) => {
+            tracing::warn!(%error, %peer, session = %session_id, "the desktop handshake failed");
+            return;
+        }
+    };
+
+    let opened = match crate::transport::desktop_open(
+        &session.machine_id,
+        DesktopOpen {
+            session_id: session_id.to_owned(),
+            image: session.image.clone(),
+            display: session.display.clone(),
+            input: session.input,
+            cols: 0,
+            rows: 0,
+        },
+    )
+    .await
+    {
+        Ok(opened) => opened,
+        Err(error) => {
+            tracing::warn!(%error, session = %session_id, "cannot open the desktop stream");
+            let mut socket = socket;
+            let _ = socket.close(None).await;
+            return;
+        }
+    };
+
+    let (mut sink, mut source) = socket.split();
+    let mut events = opened.events;
+    loop {
+        tokio::select! {
+            message = source.next() => match message {
+                Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(bytes))) => {
+                    if let Err(error) = crate::transport::desktop_input(
+                        &session.machine_id,
+                        session_id,
+                        bytes.as_ref(),
+                    )
+                    .await
+                    {
+                        tracing::warn!(%error, session = %session_id, "cannot send desktop input");
+                        break;
+                    }
+                }
+                Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => {
+                    if let Err(error) = crate::transport::desktop_input(
+                        &session.machine_id,
+                        session_id,
+                        text.as_bytes(),
+                    )
+                    .await
+                    {
+                        tracing::warn!(%error, session = %session_id, "cannot send desktop input");
+                        break;
+                    }
+                }
+                Some(Ok(tokio_tungstenite::tungstenite::Message::Ping(data))) => {
+                    if sink
+                        .send(tokio_tungstenite::tungstenite::Message::Pong(data))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) | None => break,
+                Some(Ok(_)) => {}
+                Some(Err(error)) => {
+                    tracing::warn!(%error, session = %session_id, "the browser connection failed");
+                    break;
+                }
+            },
+            event = events.recv() => match event {
+                Some(crate::transport::DesktopEvent::Frame(bytes)) => {
+                    let frame = tokio_tungstenite::tungstenite::Bytes::from(bytes);
+                    if sink
+                        .send(tokio_tungstenite::tungstenite::Message::Binary(frame))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Some(crate::transport::DesktopEvent::Ended { .. }) | None => break,
+                // Opened, input from the agent, and clipboard rows are not part
+                // of this route. The clipboard path is a side channel of its own.
+                Some(_) => {}
+            },
+        }
+    }
+    let _ = sink.close().await;
+    if let Err(error) = crate::transport::desktop_close(&session.machine_id, session_id).await {
+        tracing::warn!(%error, session = %session_id, "cannot close the desktop session");
+    }
 }
 
 /// Handles one chat request after the CORS decision.
@@ -3716,5 +4213,194 @@ mod tests {
             response_header(&head, "access-control-allow-origin").as_deref(),
             Some("http://127.0.0.1:5173")
         );
+    }
+
+    const DESKTOP_ORIGIN: &str = "http://127.0.0.1:5173";
+
+    /// Starts a listener with a store, so a desktop ticket can be checked.
+    async fn desktop_listener() -> (SocketAddr, Store) {
+        let store = Store::open_memory().await.unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let state = Arc::new(Fake {
+            prompts: Mutex::new(Vec::new()),
+            reply: String::new(),
+            pool: Some(store.pool().clone()),
+            endpoint: None,
+            limit: None,
+            forward: None,
+            usage: aerie_llm::TokenUsage::default(),
+            project: None,
+        });
+        let options = Options {
+            ui_dir: None,
+            allow_origins: vec![DESKTOP_ORIGIN.to_owned()],
+            requests_per_minute: 0,
+            data_dir: None,
+            pass_through: false,
+        };
+        tokio::spawn(serve_listener(
+            listener,
+            Arc::clone(&state),
+            None,
+            Arc::new(canonical_options(options).await.unwrap()),
+        ));
+        (address, store)
+    }
+
+    /// Opens one desktop session in the store.
+    async fn desktop_session(store: &Store, machine: &str) -> aerie_store::desktop::Session {
+        aerie_store::desktop::open(store.pool(), machine, "image", ":99", "owner", false)
+            .await
+            .unwrap()
+    }
+
+    /// Builds a desktop request. An absent origin or ticket leaves its header out.
+    fn desktop_head(session: &str, origin: Option<&str>, ticket: Option<&str>) -> String {
+        let origin = origin
+            .map(|value| format!("Origin: {value}\r\n"))
+            .unwrap_or_default();
+        let ticket = ticket
+            .map(|value| format!("X-Desktop-Ticket: {value}\r\n"))
+            .unwrap_or_default();
+        format!("GET {DESKTOP_PATH_PREFIX}{session} HTTP/1.1\r\nHost: test\r\n{origin}{ticket}\r\n")
+    }
+
+    #[tokio::test]
+    async fn a_desktop_request_without_an_origin_is_refused() {
+        let (address, store) = desktop_listener().await;
+        let session = desktop_session(&store, "machine-1").await;
+        let ticket = aerie_store::desktop::issue_ticket(store.pool(), &session.id, "owner", 0)
+            .await
+            .unwrap();
+        let (status, _, _) = raw(
+            address,
+            &desktop_head(&session.id, None, Some(&ticket.token)),
+        )
+        .await;
+        assert_eq!(status, 403, "a non-browser upgrade is not accepted");
+        aerie_store::desktop::consume_ticket(store.pool(), &ticket.token, &session.id)
+            .await
+            .expect("a refused request does not consume the ticket");
+    }
+
+    #[tokio::test]
+    async fn a_desktop_request_from_a_foreign_origin_is_refused() {
+        let (address, store) = desktop_listener().await;
+        let session = desktop_session(&store, "machine-1").await;
+        let ticket = aerie_store::desktop::issue_ticket(store.pool(), &session.id, "owner", 0)
+            .await
+            .unwrap();
+        let (status, _, _) = raw(
+            address,
+            &desktop_head(
+                &session.id,
+                Some("http://evil.example"),
+                Some(&ticket.token),
+            ),
+        )
+        .await;
+        assert_eq!(status, 403);
+        aerie_store::desktop::consume_ticket(store.pool(), &ticket.token, &session.id)
+            .await
+            .expect("a foreign origin does not consume the ticket");
+    }
+
+    #[tokio::test]
+    async fn a_valid_desktop_ticket_is_consumed_once() {
+        let (address, store) = desktop_listener().await;
+        let session = desktop_session(&store, "machine-1").await;
+        let ticket = aerie_store::desktop::issue_ticket(store.pool(), &session.id, "owner", 0)
+            .await
+            .unwrap();
+        let request = desktop_head(&session.id, Some(DESKTOP_ORIGIN), Some(&ticket.token));
+        let (first, _, _) = raw(address, &request).await;
+        assert_ne!(first, 403, "the ticket is accepted on the first request");
+        let (second, _, _) = raw(address, &request).await;
+        assert_eq!(second, 403, "a used ticket is refused");
+    }
+
+    #[tokio::test]
+    async fn a_desktop_ticket_for_another_session_is_refused() {
+        let (address, store) = desktop_listener().await;
+        let first = desktop_session(&store, "machine-1").await;
+        let second = desktop_session(&store, "machine-2").await;
+        let ticket = aerie_store::desktop::issue_ticket(store.pool(), &first.id, "owner", 0)
+            .await
+            .unwrap();
+        let (status, _, _) = raw(
+            address,
+            &desktop_head(&second.id, Some(DESKTOP_ORIGIN), Some(&ticket.token)),
+        )
+        .await;
+        assert_eq!(status, 403);
+        aerie_store::desktop::consume_ticket(store.pool(), &ticket.token, &first.id)
+            .await
+            .expect("a ticket keeps working for the session it names");
+    }
+
+    /// Builds a real upgrade request that offers subprotocols.
+    fn desktop_upgrade_head(
+        session: &str,
+        origin: Option<&str>,
+        protocols: &[&str],
+        ticket: Option<&str>,
+    ) -> String {
+        let origin = origin
+            .map(|value| format!("Origin: {value}\r\n"))
+            .unwrap_or_default();
+        let ticket = ticket
+            .map(|value| format!("X-Desktop-Ticket: {value}\r\n"))
+            .unwrap_or_default();
+        let protocols = if protocols.is_empty() {
+            String::new()
+        } else {
+            format!("Sec-WebSocket-Protocol: {}\r\n", protocols.join(", "))
+        };
+        format!(
+            "GET {DESKTOP_PATH_PREFIX}{session} HTTP/1.1\r\nHost: test\r\n{origin}{ticket}{protocols}\
+             Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        )
+    }
+
+    #[tokio::test]
+    async fn a_desktop_ticket_in_the_subprotocol_is_accepted_and_echoed() {
+        let (address, store) = desktop_listener().await;
+        let session = desktop_session(&store, "machine-1").await;
+        let ticket = aerie_store::desktop::issue_ticket(store.pool(), &session.id, "owner", 0)
+            .await
+            .unwrap();
+        let entry = format!("{DESKTOP_SUBPROTOCOL_PREFIX}{}", ticket.token);
+        let request = desktop_upgrade_head(&session.id, Some(DESKTOP_ORIGIN), &[&entry], None);
+        let (status, head, _) = raw(address, &request).await;
+        assert_eq!(status, 101, "the browser subprotocol carries the ticket");
+        assert_eq!(
+            response_header(&head, "sec-websocket-protocol").as_deref(),
+            Some(DESKTOP_SUBPROTOCOL),
+            "the reply selects the bare protocol name"
+        );
+        let (second, _, _) = raw(address, &request).await;
+        assert_eq!(second, 403, "the subprotocol ticket is used once");
+    }
+
+    #[tokio::test]
+    async fn two_desktop_subprotocol_tickets_are_refused() {
+        let (address, store) = desktop_listener().await;
+        let session = desktop_session(&store, "machine-1").await;
+        let ticket = aerie_store::desktop::issue_ticket(store.pool(), &session.id, "owner", 0)
+            .await
+            .unwrap();
+        let first = format!("{DESKTOP_SUBPROTOCOL_PREFIX}{}", ticket.token);
+        let second = format!("{DESKTOP_SUBPROTOCOL_PREFIX}another-ticket");
+        let (status, _, _) = raw(
+            address,
+            &desktop_upgrade_head(&session.id, Some(DESKTOP_ORIGIN), &[&first, &second], None),
+        )
+        .await;
+        assert_eq!(status, 403, "two ticket entries are ambiguous");
+        aerie_store::desktop::consume_ticket(store.pool(), &ticket.token, &session.id)
+            .await
+            .expect("an ambiguous request does not consume the ticket");
     }
 }
