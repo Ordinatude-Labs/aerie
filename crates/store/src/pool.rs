@@ -48,10 +48,7 @@ impl Store {
     /// Returns [`AerieError::Storage`] when the file cannot be opened or a
     /// migration fails.
     pub async fn open(path: &Path) -> Result<Self> {
-        // `AnyConnectOptions` keeps only the URL, so the SQLite driver is told
-        // to create a missing file through `mode=rwc`.
-        let url = format!("sqlite://{}?mode=rwc", path.display());
-        Self::open_url(&url, 5).await
+        Self::open_url(&sqlite_url(path), 5).await
     }
 
     /// Opens an in-memory database and runs the migrations.
@@ -121,6 +118,29 @@ impl Store {
     }
 }
 
+/// Builds the connection URL for a SQLite file.
+///
+/// The shared options parse the URL with `url::Url` and hand the text to the
+/// SQLite driver, which strips `sqlite:` and percent-decodes the rest as a
+/// filename. A Windows path cannot go in as `sqlite://C:\…` for that reason:
+/// `C:` becomes a host, the drive letter is dropped, and the driver opens a
+/// relative path that does not exist. The path is percent-encoded instead, so
+/// it stays opaque and survives the round trip on every platform. `mode=rwc`
+/// is how a missing file is created.
+fn sqlite_url(path: &Path) -> String {
+    let mut url = String::from("sqlite:");
+    for byte in path.to_string_lossy().bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                url.push(char::from(byte));
+            }
+            _ => url.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    url.push_str("?mode=rwc");
+    url
+}
+
 /// Sets the pragmas a SQLite connection needs.
 ///
 /// A pragma applies to the connection it runs on, so this runs for every
@@ -179,6 +199,37 @@ mod tests {
             i64::try_from(MIGRATIONS.iter().count()).unwrap_or(-1)
         );
         again.close().await;
+    }
+
+    #[test]
+    fn a_windows_path_survives_the_url() {
+        use sqlx::ConnectOptions;
+        let path = Path::new(r"C:\Users\rmarr\aerie.db");
+        let url = sqlite_url(path);
+        let parsed = sqlx::any::AnyConnectOptions::from_str(&url).unwrap();
+        let round_tripped = parsed.to_url_lossy();
+        let decoded = sqlx::sqlite::SqliteConnectOptions::from_url(&round_tripped).unwrap();
+        assert_eq!(decoded.get_filename(), path);
+        let odd = Path::new("/tmp/aerie #1?.db");
+        let parsed = sqlx::any::AnyConnectOptions::from_str(&sqlite_url(odd)).unwrap();
+        let round_tripped = parsed.to_url_lossy();
+        let decoded = sqlx::sqlite::SqliteConnectOptions::from_url(&round_tripped).unwrap();
+        assert_eq!(
+            decoded.get_filename(),
+            odd,
+            "a query and a fragment are data"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_path_with_a_space_and_a_hash_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        // `?` is not a legal character in a Windows file name; the round trip
+        // above covers it without touching a file.
+        let path = dir.path().join("aerie #1.db");
+        let store = Store::open(&path).await.unwrap();
+        assert!(path.exists(), "the file must be created at its own name");
+        store.close().await;
     }
 
     #[tokio::test]
