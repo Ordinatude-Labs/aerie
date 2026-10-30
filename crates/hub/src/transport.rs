@@ -29,7 +29,8 @@ use aerie_core::{AerieError, MachineId, RequestId, Result};
 use aerie_policy::{Capability, CapabilitySet};
 use aerie_protocol::enrolment::EnrolmentReceipt;
 use aerie_protocol::messages::{
-    CertIssued, CertRenew, ContainerJob, FileResult, Heartbeat, JobCancel, JobStart, Payload,
+    CertIssued, CertRenew, ContainerJob, DesktopClipboard, DesktopClosed, DesktopFrame,
+    DesktopInput, DesktopOpen, DesktopOpened, FileResult, Heartbeat, JobCancel, JobStart, Payload,
     PtyClose, PtyError, PtyInput, PtyOpen, PtyOpened, PtyOutput, PtyResize, RejectReason, Rejected,
     Welcome,
 };
@@ -334,6 +335,290 @@ fn on_pty_closed(closed: &aerie_protocol::messages::PtyClosed, machine_id: &str)
         });
     } else {
         tracing::warn!(terminal_id = %closed.terminal_id, "unexpected terminal close; dropped");
+    }
+}
+
+/// One event from a live desktop.
+// The hub command line and the admin channel carry a desktop in a later row.
+// The transport plumbing is here, and its tests prove the whole path.
+#[allow(dead_code)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DesktopEvent {
+    /// The agent opened the desktop.
+    Opened,
+    /// One image frame.
+    Frame(Vec<u8>),
+    /// Input that arrived from the agent.
+    Input(Vec<u8>),
+    /// A clipboard transfer, as the agent sent it.
+    Clipboard(aerie_protocol::messages::DesktopClipboard),
+    /// The desktop ended. Exactly one of the two fields is set.
+    Ended {
+        /// The exit code, when the container exited on its own.
+        exit_code: Option<i32>,
+        /// The refusal or failure text. Absent on a normal end.
+        message: Option<String>,
+    },
+}
+
+/// A live desktop on one machine.
+///
+/// The caller reads [`DesktopEvent`] values in order. The stream closes when the
+/// session closes, so a caller that waits for an event gets `None` instead of a
+/// silent stop.
+#[allow(dead_code)]
+#[derive(Debug)]
+pub struct DesktopStream {
+    /// The desktop session identifier.
+    pub session_id: String,
+    /// The events of the desktop, in order.
+    pub events: tokio::sync::mpsc::UnboundedReceiver<DesktopEvent>,
+}
+
+/// One live desktop stream: the machine that owns it and its sender.
+type DesktopStreams =
+    Mutex<HashMap<String, (String, tokio::sync::mpsc::UnboundedSender<DesktopEvent>)>>;
+
+/// The live desktop streams, by session identifier.
+static DESKTOP_STREAMS: OnceLock<DesktopStreams> = OnceLock::new();
+
+fn desktop_streams() -> &'static DesktopStreams {
+    DESKTOP_STREAMS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Returns the sender of one desktop, or `None` when another machine owns it.
+///
+/// A desktop belongs to the machine that opened it, and its identifier travels
+/// in the clear on the fleet link.
+fn desktop_sender_for(
+    session_id: &str,
+    machine_id: &str,
+) -> Option<tokio::sync::mpsc::UnboundedSender<DesktopEvent>> {
+    desktop_streams().lock().ok().and_then(|streams| {
+        streams.get(session_id).and_then(|(owner, sender)| {
+            if owner == machine_id {
+                Some(sender.clone())
+            } else {
+                None
+            }
+        })
+    })
+}
+
+/// Removes one desktop stream that a machine owns and returns its sender.
+fn take_desktop_stream(
+    session_id: &str,
+    machine_id: &str,
+) -> Option<tokio::sync::mpsc::UnboundedSender<DesktopEvent>> {
+    let mut streams = desktop_streams().lock().ok()?;
+    let owned = streams
+        .get(session_id)
+        .is_some_and(|(owner, _)| owner == machine_id);
+    if !owned {
+        return None;
+    }
+    streams.remove(session_id).map(|(_, sender)| sender)
+}
+
+/// Removes every desktop stream of one machine when its session ends.
+struct DesktopStreamGuard {
+    machine_id: String,
+}
+
+impl DesktopStreamGuard {
+    fn register(machine_id: &str) -> Self {
+        Self {
+            machine_id: machine_id.to_owned(),
+        }
+    }
+}
+
+impl Drop for DesktopStreamGuard {
+    fn drop(&mut self) {
+        if let Ok(mut streams) = desktop_streams().lock() {
+            streams.retain(|_, (machine_id, _)| machine_id != &self.machine_id);
+        }
+    }
+}
+
+/// Opens a desktop on a live machine.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when the machine has no open session,
+/// [`AerieError::Busy`] when a desktop with this session identifier is already
+/// open, and a protocol error when the frame cannot be sent.
+#[allow(dead_code)]
+pub async fn desktop_open(machine: &str, open: DesktopOpen) -> Result<DesktopStream> {
+    let session_id = open.session_id.clone();
+    let (sender, events) = tokio::sync::mpsc::unbounded_channel();
+    {
+        let mut streams = desktop_streams()
+            .lock()
+            .map_err(|_| AerieError::Internal("the desktop stream map lock".to_owned()))?;
+        if streams.contains_key(&session_id) {
+            return Err(AerieError::Busy(format!(
+                "the desktop {session_id} is already open"
+            )));
+        }
+        streams.insert(session_id.clone(), (machine.to_owned(), sender));
+    }
+    if let Err(error) = send_to_machine(machine, Payload::DesktopOpen(open), RequestId::new()).await
+    {
+        let _ = take_desktop_stream(&session_id, machine);
+        return Err(error);
+    }
+    Ok(DesktopStream { session_id, events })
+}
+
+/// Sends input to one desktop.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when the machine has no open session, and a
+/// protocol error when the frame cannot be sent.
+#[allow(dead_code)]
+pub async fn desktop_input(machine: &str, session_id: &str, bytes: &[u8]) -> Result<()> {
+    let payload = Payload::DesktopInput(DesktopInput {
+        session_id: session_id.to_owned(),
+        data_hex: aerie_core::hash::hex_encode(bytes),
+    });
+    send_to_machine(machine, payload, RequestId::new()).await
+}
+
+/// Ends one desktop.
+///
+/// The protocol carries no desktop close request, so this sends `desktop.closed`
+/// to the machine. The agent reads the same message as a request to end the
+/// session and stop the container.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when the machine has no open session, and a
+/// protocol error when the frame cannot be sent.
+#[allow(dead_code)]
+pub async fn desktop_close(machine: &str, session_id: &str) -> Result<()> {
+    let _ = take_desktop_stream(session_id, machine);
+    let payload = Payload::DesktopClosed(DesktopClosed {
+        session_id: session_id.to_owned(),
+        exit_code: None,
+        message: Some("the hub ended the desktop session".to_owned()),
+    });
+    send_to_machine(machine, payload, RequestId::new()).await
+}
+
+/// Hands `desktop.opened` to the caller.
+fn on_desktop_opened(opened: &DesktopOpened, machine_id: &str) {
+    match desktop_sender_for(&opened.session_id, machine_id) {
+        Some(sender) => {
+            let _ = sender.send(DesktopEvent::Opened);
+        }
+        None => {
+            tracing::warn!(session_id = %opened.session_id, "unexpected desktop open; dropped");
+        }
+    }
+}
+
+/// Hands `desktop.frame` to the caller.
+fn on_desktop_frame(frame: &DesktopFrame, machine_id: &str) {
+    let bytes = match aerie_core::hash::hex_decode(&frame.data_hex) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            tracing::warn!(session_id = %frame.session_id, error = %error, "the desktop frame is not hex; dropped");
+            return;
+        }
+    };
+    match desktop_sender_for(&frame.session_id, machine_id) {
+        Some(sender) => {
+            let _ = sender.send(DesktopEvent::Frame(bytes));
+        }
+        None => {
+            tracing::warn!(session_id = %frame.session_id, "unexpected desktop frame; dropped");
+        }
+    }
+}
+
+/// Hands `desktop.input` to the caller.
+fn on_desktop_input(input: &DesktopInput, machine_id: &str) {
+    let bytes = match aerie_core::hash::hex_decode(&input.data_hex) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            tracing::warn!(session_id = %input.session_id, error = %error, "the desktop input is not hex; dropped");
+            return;
+        }
+    };
+    match desktop_sender_for(&input.session_id, machine_id) {
+        Some(sender) => {
+            let _ = sender.send(DesktopEvent::Input(bytes));
+        }
+        None => {
+            tracing::warn!(session_id = %input.session_id, "unexpected desktop input; dropped");
+        }
+    }
+}
+
+/// Hands `desktop.clipboard` to the caller.
+fn on_desktop_clipboard(clipboard: &DesktopClipboard, machine_id: &str) {
+    match desktop_sender_for(&clipboard.session_id, machine_id) {
+        Some(sender) => {
+            let _ = sender.send(DesktopEvent::Clipboard(clipboard.clone()));
+        }
+        None => {
+            tracing::warn!(session_id = %clipboard.session_id, "unexpected desktop clipboard; dropped");
+        }
+    }
+}
+
+/// Hands `desktop.closed` to the caller and removes the stream.
+fn on_desktop_closed(closed: &DesktopClosed, machine_id: &str) {
+    if let Some(sender) = take_desktop_stream(&closed.session_id, machine_id) {
+        let _ = sender.send(DesktopEvent::Ended {
+            exit_code: closed.exit_code,
+            message: closed.message.clone(),
+        });
+    } else {
+        tracing::warn!(session_id = %closed.session_id, "unexpected desktop close; dropped");
+    }
+}
+
+/// Records one clipboard transfer, and never refuses the paste because of it.
+///
+/// The record is the control: a failed record is logged, and the message still
+/// reaches the caller.
+async fn record_clipboard(context: &HubContext, clipboard: &DesktopClipboard) {
+    let direction = if clipboard.direction == "in" {
+        aerie_store::desktop::Direction::In
+    } else {
+        if clipboard.direction != "out" {
+            tracing::warn!(
+                session_id = %clipboard.session_id,
+                direction = %clipboard.direction,
+                "unknown clipboard direction; recorded as out"
+            );
+        }
+        aerie_store::desktop::Direction::Out
+    };
+    let reason = if clipboard.sensitive_reason.is_empty() {
+        None
+    } else {
+        Some(clipboard.sensitive_reason.as_str())
+    };
+    if let Err(error) = aerie_store::desktop::record_transfer(
+        context.store.pool(),
+        &clipboard.session_id,
+        aerie_store::desktop::Kind::Clipboard,
+        direction,
+        "",
+        clipboard.text.as_bytes(),
+        reason,
+    )
+    .await
+    {
+        tracing::warn!(
+            session_id = %clipboard.session_id,
+            error = %error,
+            "the clipboard transfer was not recorded; the paste still goes through"
+        );
     }
 }
 
@@ -908,6 +1193,7 @@ where
     let (file_sender, mut file_requests) = tokio::sync::mpsc::unbounded_channel::<String>();
     let _file_channel = FileChannelGuard::register(&handle.machine_id, file_sender);
     let _terminals = PtyStreamGuard::register(&handle.machine_id);
+    let _desktops = DesktopStreamGuard::register(&handle.machine_id);
     let mut ticker = tokio::time::interval(DISPATCH_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_frame = std::time::Instant::now();
@@ -975,6 +1261,22 @@ where
                             }
                             Payload::PtyClosed(closed) => {
                                 on_pty_closed(&closed, &handle.machine_id);
+                            }
+                            Payload::DesktopOpened(opened) => {
+                                on_desktop_opened(&opened, &handle.machine_id);
+                            }
+                            Payload::DesktopFrame(frame) => {
+                                on_desktop_frame(&frame, &handle.machine_id);
+                            }
+                            Payload::DesktopInput(input) => {
+                                on_desktop_input(&input, &handle.machine_id);
+                            }
+                            Payload::DesktopClipboard(clipboard) => {
+                                record_clipboard(context, &clipboard).await;
+                                on_desktop_clipboard(&clipboard, &handle.machine_id);
+                            }
+                            Payload::DesktopClosed(closed) => {
+                                on_desktop_closed(&closed, &handle.machine_id);
                             }
                             Payload::Hello(_) => {
                                 tracing::warn!("a second hello in one session; dropped");
@@ -2026,6 +2328,109 @@ mod integration {
                 message: None,
             })
         );
+
+        server.abort();
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_desktop_open_twice_for_one_session_is_refused() {
+        let (context, store, owner) = context().await;
+        let listener = bind("127.0.0.1:0", false).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve(listener, Arc::clone(&context), None));
+
+        let token = aerie_store::enrolment::issue_token(store.pool(), &owner, 600)
+            .await
+            .unwrap();
+        let (machine_id, secret) = enrolled(address, &token.token).await;
+        let mut socket = connect(address, &format!("Aerie {machine_id}:{secret}")).await;
+        socket.send(text(&hello())).await.unwrap();
+        let _ = next_text(&mut socket).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let machine = machine_id.to_string();
+        let open = DesktopOpen {
+            session_id: RequestId::new().to_string(),
+            image: "example/vnc".to_owned(),
+            display: String::new(),
+            input: false,
+            cols: 1024,
+            rows: 768,
+        };
+        let first = desktop_open(&machine, open.clone()).await.unwrap();
+        let frame = Envelope::from_bytes(next_text(&mut socket).await.as_bytes()).unwrap();
+        let Payload::DesktopOpen(sent) = frame.message else {
+            panic!("expected a desktop open, got {:?}", frame.message);
+        };
+        assert_eq!(sent.session_id, first.session_id);
+
+        let error = desktop_open(&machine, open)
+            .await
+            .expect_err("the second open must be refused");
+        assert!(matches!(error, AerieError::Busy(_)), "{error}");
+        assert!(
+            error.message().contains("already open"),
+            "{}",
+            error.message()
+        );
+
+        server.abort();
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_desktop_clipboard_transfer_is_recorded_with_its_reason() {
+        let (context, store, owner) = context().await;
+        let listener = bind("127.0.0.1:0", false).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve(listener, Arc::clone(&context), None));
+
+        let token = aerie_store::enrolment::issue_token(store.pool(), &owner, 600)
+            .await
+            .unwrap();
+        let (machine_id, secret) = enrolled(address, &token.token).await;
+        let mut socket = connect(address, &format!("Aerie {machine_id}:{secret}")).await;
+        socket.send(text(&hello())).await.unwrap();
+        let _ = next_text(&mut socket).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // The record names a live desktop session, because a paste into a
+        // desktop that has ended is not a claim about a surface that exists.
+        let machine = machine_id.to_string();
+        let session =
+            aerie_store::desktop::open(store.pool(), &machine, "example/vnc", ":99", "owner", true)
+                .await
+                .unwrap();
+        let clipboard = DesktopClipboard {
+            session_id: session.id.clone(),
+            direction: "in".to_owned(),
+            text: "hunter2".to_owned(),
+            sensitive_reason: "looks like a password".to_owned(),
+        };
+        socket
+            .send(text(&Envelope::new(Payload::DesktopClipboard(clipboard))))
+            .await
+            .unwrap();
+
+        let rows = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let rows = aerie_store::desktop::transfers(store.pool(), &session.id)
+                    .await
+                    .unwrap();
+                if !rows.is_empty() {
+                    break rows;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the clipboard transfer was not recorded");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, "clipboard");
+        assert_eq!(rows[0].direction, "in");
+        assert_eq!(rows[0].sensitive_reason, "looks like a password");
+        assert_eq!(rows[0].bytes, 7);
 
         server.abort();
         store.close().await;

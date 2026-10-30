@@ -18,13 +18,15 @@ use aerie_policy::{CapabilitySet, NetworkPolicy};
 use aerie_protocol::Envelope;
 use aerie_protocol::enrolment::EnrolmentReceipt;
 use aerie_protocol::messages::{
-    CertIssued, CertRenew, FileRead, FileResult, FileWrite, Heartbeat, Hello, JobExit, JobOutput,
-    JobStart, JobStarted, Payload, PtyClose, PtyError, PtyInput, PtyOpen, PtyResize, Rejected,
-    Welcome,
+    CertIssued, CertRenew, DesktopClipboard, DesktopClosed, DesktopFrame, DesktopInput,
+    DesktopOpen, DesktopOpened, FileRead, FileResult, FileWrite, Heartbeat, Hello, JobExit,
+    JobOutput, JobStart, JobStarted, Payload, PtyClose, PtyError, PtyInput, PtyOpen, PtyResize,
+    Rejected, Welcome,
 };
 use futures_util::{FutureExt as _, SinkExt, StreamExt};
 use rustls::{ClientConfig, RootCertStore};
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio_tungstenite::Connector;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -1151,6 +1153,505 @@ fn on_terminal_close(
     }
 }
 
+/// The port of the VNC server that a desktop container publishes.
+const VNC_PORT_BASE: u16 = 5900;
+
+/// How many times a started desktop is connected to before it is refused.
+const DESKTOP_CONNECT_ATTEMPTS: u32 = 20;
+
+/// How long to wait between attempts to reach a started desktop, in milliseconds.
+const DESKTOP_CONNECT_DELAY_MS: u64 = 250;
+
+/// How long one attempt to reach a started desktop may take, in milliseconds.
+const DESKTOP_CONNECT_TIMEOUT_MS: u64 = 500;
+
+/// The most bytes that one desktop frame carries.
+const DESKTOP_CHUNK_BYTES: usize = 32 * 1024;
+
+/// One command for a running desktop connection.
+enum DesktopCommand {
+    /// Bytes for the VNC stream.
+    Write(Vec<u8>),
+    /// End the connection.
+    Close,
+}
+
+/// The command that stops the container behind a desktop, and the files that
+/// described it.
+struct DesktopStop {
+    /// The runtime argument vector that removes the container.
+    argv: Vec<String>,
+    /// The display lock and the container identifier file.
+    files: Vec<PathBuf>,
+}
+
+impl DesktopStop {
+    /// Removes the container and releases the display.
+    fn run(self) {
+        if let Some((program, args)) = self.argv.split_first() {
+            let _ = std::process::Command::new(program).args(args).output();
+        }
+        for file in self.files {
+            let _ = std::fs::remove_file(file);
+        }
+    }
+}
+
+/// A desktop that [`Desktops::open_desktop`] produced.
+struct DesktopConnection {
+    /// The stream to the VNC server on the machine.
+    stream: tokio::net::TcpStream,
+    /// How to stop the container, when this agent started one.
+    stop: Option<DesktopStop>,
+}
+
+/// The handle that the session holds for one desktop.
+#[derive(Clone)]
+struct DesktopHandle {
+    terminal_id: String,
+    read_only: bool,
+    commands: tokio::sync::mpsc::UnboundedSender<DesktopCommand>,
+}
+
+impl DesktopHandle {
+    /// Returns the identifier of the surface that the machine opened.
+    fn terminal_id(&self) -> &str {
+        &self.terminal_id
+    }
+
+    /// Returns true when the session refuses input.
+    const fn read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// Writes bytes to the VNC stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AerieError::NotFound`] when the connection has already ended.
+    fn write(&self, data: Vec<u8>) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        self.commands
+            .send(DesktopCommand::Write(data))
+            .map_err(|_| {
+                AerieError::NotFound(format!("the desktop {} is closed", self.terminal_id))
+            })
+    }
+
+    /// Sends user input, or refuses a view-only session.
+    ///
+    /// This is the one security control of the desktop: a session opened
+    /// without `input` must never reach the machine.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AerieError::PolicyDenied`] for a view-only session, and
+    /// [`AerieError::NotFound`] when the connection has already ended.
+    fn input(&self, data: Vec<u8>) -> Result<()> {
+        if self.read_only {
+            return Err(AerieError::PolicyDenied(
+                "this desktop is view only, so input is refused".to_owned(),
+            ));
+        }
+        self.write(data)
+    }
+
+    /// Asks the connection to end.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AerieError::NotFound`] when the connection has already ended.
+    fn close(&self) -> Result<()> {
+        self.commands.send(DesktopCommand::Close).map_err(|_| {
+            AerieError::NotFound(format!("the desktop {} is closed", self.terminal_id))
+        })
+    }
+}
+
+/// Starts one desktop. A test replaces it with a fake VNC listener.
+type DesktopOpener =
+    std::sync::Arc<dyn Fn(&DesktopOpen) -> Result<DesktopConnection> + Send + Sync>;
+
+/// The desktop sessions of one connection.
+struct Desktops {
+    sessions: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, DesktopHandle>>>,
+    /// Starts one desktop.
+    opener: DesktopOpener,
+    sink: tokio::sync::mpsc::UnboundedSender<String>,
+}
+
+impl Desktops {
+    /// Builds the desktop sessions of one connection.
+    fn new(
+        config: &AgentConfig,
+        data_dir: &Path,
+        sink: tokio::sync::mpsc::UnboundedSender<String>,
+    ) -> Self {
+        let config = config.clone();
+        let data_dir = data_dir.to_path_buf();
+        Self {
+            sessions: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            opener: std::sync::Arc::new(move |open: &DesktopOpen| {
+                start_desktop(&config, &data_dir, open)
+            }),
+            sink,
+        }
+    }
+
+    /// Returns the sender of the frames of this connection.
+    fn sink(&self) -> &tokio::sync::mpsc::UnboundedSender<String> {
+        &self.sink
+    }
+
+    /// Opens one desktop and starts its reading task.
+    ///
+    /// The opener is a field, so this is the only place that starts a
+    /// container. A test supplies an opener that connects to a fake listener on
+    /// the loopback interface.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AerieError::Busy`] when the session identifier is already
+    /// open, and the error of the opener when the desktop does not start.
+    async fn open_desktop(&self, open: &DesktopOpen) -> Result<DesktopHandle> {
+        {
+            let sessions = self
+                .sessions
+                .lock()
+                .map_err(|_| AerieError::Internal("the desktop session map lock".to_owned()))?;
+            if sessions.contains_key(&open.session_id) {
+                return Err(AerieError::Busy(format!(
+                    "the desktop session {} is already open",
+                    open.session_id
+                )));
+            }
+        }
+        let opener = std::sync::Arc::clone(&self.opener);
+        let request = open.clone();
+        let connection = tokio::task::spawn_blocking(move || opener(&request))
+            .await
+            .map_err(|error| AerieError::Internal(format!("the desktop opener: {error}")))??;
+        let terminal_id = RequestId::new().to_string();
+        let (commands, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let handle = DesktopHandle {
+            terminal_id: terminal_id.clone(),
+            read_only: !open.input,
+            commands,
+        };
+        let inserted = {
+            let mut sessions = self
+                .sessions
+                .lock()
+                .map_err(|_| AerieError::Internal("the desktop session map lock".to_owned()))?;
+            if sessions.contains_key(&open.session_id) {
+                false
+            } else {
+                sessions.insert(open.session_id.clone(), handle.clone());
+                true
+            }
+        };
+        if !inserted {
+            // A desktop that started during the race is stopped, so a refused
+            // open does not leave a container behind.
+            if let Some(stop) = connection.stop {
+                let _ = tokio::task::spawn_blocking(move || stop.run()).await;
+            }
+            return Err(AerieError::Busy(format!(
+                "the desktop session {} is already open",
+                open.session_id
+            )));
+        }
+        tokio::spawn(run_desktop(
+            open.session_id.clone(),
+            terminal_id,
+            connection,
+            receiver,
+            std::sync::Arc::clone(&self.sessions),
+            self.sink.clone(),
+        ));
+        Ok(handle)
+    }
+
+    /// Returns the handle of one open desktop.
+    fn handle(&self, session_id: &str) -> Option<DesktopHandle> {
+        self.sessions
+            .lock()
+            .ok()
+            .and_then(|sessions| sessions.get(session_id).cloned())
+    }
+}
+
+/// Opens one desktop and reports the result to the hub.
+///
+/// A refusal travels as `desktop.closed` with the reason, because the protocol
+/// has no separate desktop error message.
+async fn on_desktop_open(desktops: &Desktops, open: DesktopOpen) {
+    match desktops.open_desktop(&open).await {
+        Ok(handle) => {
+            tracing::info!(
+                session_id = %open.session_id,
+                terminal_id = %handle.terminal_id(),
+                read_only = handle.read_only(),
+                "desktop opened"
+            );
+            send_payload(
+                desktops.sink(),
+                Payload::DesktopOpened(DesktopOpened {
+                    session_id: open.session_id,
+                    terminal_id: handle.terminal_id().to_owned(),
+                }),
+            );
+        }
+        Err(error) => {
+            tracing::warn!(session_id = %open.session_id, error = %error, "desktop refused");
+            send_payload(
+                desktops.sink(),
+                Payload::DesktopClosed(DesktopClosed {
+                    session_id: open.session_id,
+                    exit_code: None,
+                    message: Some(error.message().to_owned()),
+                }),
+            );
+        }
+    }
+}
+
+/// Sends input to one desktop, unless the session is view only.
+fn on_desktop_input(desktops: &Desktops, input: DesktopInput) {
+    let Some(handle) = desktops.handle(&input.session_id) else {
+        tracing::warn!(
+            session_id = %input.session_id,
+            "no desktop with this identifier is open; input dropped"
+        );
+        return;
+    };
+    if handle.read_only() {
+        tracing::warn!(
+            session_id = %input.session_id,
+            "the desktop is view only, so input is refused"
+        );
+        return;
+    }
+    let data = match hex_decode(&input.data_hex) {
+        Ok(data) => data,
+        Err(error) => {
+            tracing::warn!(
+                session_id = %input.session_id,
+                error = %error,
+                "the desktop input is not hex; dropped"
+            );
+            return;
+        }
+    };
+    if let Err(error) = handle.input(data) {
+        tracing::warn!(session_id = %input.session_id, error = %error, "the desktop input was dropped");
+    }
+}
+
+/// Carries one clipboard transfer.
+///
+/// A clipboard is never refused for its content. A paste into the desktop is
+/// written to the stream, including on a view-only session, and a copy out is
+/// sent to the hub unchanged.
+fn on_desktop_clipboard(desktops: &Desktops, clipboard: DesktopClipboard) {
+    if clipboard.direction == "in" {
+        let Some(handle) = desktops.handle(&clipboard.session_id) else {
+            tracing::warn!(
+                session_id = %clipboard.session_id,
+                "no desktop with this identifier is open; clipboard dropped"
+            );
+            return;
+        };
+        if let Err(error) = handle.write(clipboard.text.into_bytes()) {
+            tracing::warn!(
+                session_id = %clipboard.session_id,
+                error = %error,
+                "the clipboard text was dropped"
+            );
+        }
+    } else {
+        send_payload(desktops.sink(), Payload::DesktopClipboard(clipboard));
+    }
+}
+
+/// Ends one desktop, because the hub sent `desktop.closed`.
+fn on_desktop_closed(desktops: &Desktops, closed: DesktopClosed) {
+    match desktops.handle(&closed.session_id) {
+        Some(handle) => {
+            if let Err(error) = handle.close() {
+                tracing::warn!(
+                    session_id = %closed.session_id,
+                    error = %error,
+                    "the desktop close was dropped"
+                );
+            }
+        }
+        None => {
+            tracing::warn!(
+                session_id = %closed.session_id,
+                "no desktop with this identifier is open; close dropped"
+            );
+        }
+    }
+}
+
+/// Reads one desktop stream and forwards its bytes and its end.
+///
+/// The task owns the stream. A command writes to the same stream, so input and
+/// output share one task and one connection.
+async fn run_desktop(
+    session_id: String,
+    terminal_id: String,
+    connection: DesktopConnection,
+    mut commands: tokio::sync::mpsc::UnboundedReceiver<DesktopCommand>,
+    sessions: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, DesktopHandle>>>,
+    sink: tokio::sync::mpsc::UnboundedSender<String>,
+) {
+    let DesktopConnection { stream, stop } = connection;
+    let (mut reader, mut writer) = stream.into_split();
+    let mut buffer = vec![0u8; DESKTOP_CHUNK_BYTES];
+    let message = loop {
+        tokio::select! {
+            read = reader.read(&mut buffer) => match read {
+                Ok(0) => break None,
+                Ok(count) => send_payload(
+                    &sink,
+                    Payload::DesktopFrame(DesktopFrame {
+                        session_id: session_id.clone(),
+                        data_hex: hex_encode(&buffer[..count]),
+                    }),
+                ),
+                Err(error) => {
+                    break Some(format!("cannot read the desktop stream: {error}"));
+                }
+            },
+            command = commands.recv() => match command {
+                Some(DesktopCommand::Write(bytes)) => {
+                    if let Err(error) = writer.write_all(&bytes).await {
+                        break Some(format!("cannot write to the desktop stream: {error}"));
+                    }
+                }
+                Some(DesktopCommand::Close) | None => break None,
+            },
+        }
+    };
+    if let Ok(mut map) = sessions.lock() {
+        map.remove(&session_id);
+    }
+    if let Some(stop) = stop {
+        let _ = tokio::task::spawn_blocking(move || stop.run()).await;
+    }
+    tracing::info!(session_id = %session_id, terminal_id = %terminal_id, "desktop closed");
+    send_payload(
+        &sink,
+        Payload::DesktopClosed(DesktopClosed {
+            session_id,
+            exit_code: None,
+            message,
+        }),
+    );
+}
+
+/// Starts the container of a desktop and connects to its VNC server.
+///
+/// The container is detached and publishes its VNC server on the loopback
+/// interface at `5900 + display`, so the connection is local even when the
+/// desktop image has a route out. The display lock is released when the start
+/// fails, because a failed attempt must not hold the display.
+fn start_desktop(
+    config: &AgentConfig,
+    data_dir: &Path,
+    open: &DesktopOpen,
+) -> Result<DesktopConnection> {
+    let plan = crate::container::desktop_plan(config, data_dir)?;
+    let lock = crate::container::desktop_lock(data_dir, &plan.display);
+    let identifier_file = crate::container::desktop_cidfile(data_dir, &plan.display);
+    let cleanup = || {
+        let _ = std::fs::remove_file(&lock);
+        let _ = std::fs::remove_file(&identifier_file);
+    };
+    let argv = crate::container::desktop_start_command(config, data_dir, &plan)
+        .inspect_err(|_| cleanup())?;
+    let output = std::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .output()
+        .map_err(|error| {
+            cleanup();
+            AerieError::Internal(format!(
+                "the desktop on {} did not start: {error}",
+                plan.display
+            ))
+        })?;
+    let identifier = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if !output.status.success() || identifier.is_empty() {
+        cleanup();
+        let reason = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(AerieError::Internal(format!(
+            "the desktop on {} did not start: {reason}",
+            plan.display
+        )));
+    }
+    std::fs::write(&identifier_file, &identifier).map_err(|error| {
+        cleanup();
+        AerieError::Storage(format!(
+            "desktop identifier file {}: {error}",
+            identifier_file.display()
+        ))
+    })?;
+    tracing::info!(
+        session_id = %open.session_id,
+        display = %plan.display,
+        "desktop container started"
+    );
+    let number: u16 = plan
+        .display
+        .trim_start_matches(':')
+        .parse()
+        .map_err(|_| AerieError::Internal("the display is not a number".to_owned()))?;
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], VNC_PORT_BASE + number));
+    let mut last = String::new();
+    for attempt in 0..DESKTOP_CONNECT_ATTEMPTS {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(DESKTOP_CONNECT_DELAY_MS));
+        }
+        match std::net::TcpStream::connect_timeout(
+            &address,
+            Duration::from_millis(DESKTOP_CONNECT_TIMEOUT_MS),
+        ) {
+            Ok(stream) => {
+                stream.set_nonblocking(true).map_err(|error| {
+                    cleanup();
+                    AerieError::Internal(format!("the desktop stream: {error}"))
+                })?;
+                let stream = tokio::net::TcpStream::from_std(stream).map_err(|error| {
+                    cleanup();
+                    AerieError::Internal(format!("the desktop stream: {error}"))
+                })?;
+                return Ok(DesktopConnection {
+                    stream,
+                    stop: Some(DesktopStop {
+                        argv: crate::container::desktop_stop_argv(plan.runtime, &identifier),
+                        files: vec![lock, identifier_file],
+                    }),
+                });
+            }
+            Err(error) => last = error.to_string(),
+        }
+    }
+    let (runtime, _) = crate::container::runtime(config)?;
+    let stop = crate::container::desktop_stop_argv(runtime, &identifier);
+    if let Some((program, args)) = stop.split_first() {
+        let _ = std::process::Command::new(program).args(args).output();
+    }
+    cleanup();
+    Err(AerieError::Internal(format!(
+        "the desktop on {} did not answer on {address}: {last}",
+        plan.display
+    )))
+}
+
 /// Runs one session: hello, welcome, then heartbeat until the hub closes.
 ///
 /// A job runs in its own task, so a long job does not stop the heartbeat and a
@@ -1243,6 +1744,9 @@ pub async fn session(
     };
 
     let running = RunningJobs::new();
+    // A desktop is one VNC stream per session. The map is dropped with the
+    // session, and every connection then stops its container.
+    let desktops = Desktops::new(config, data_dir, outgoing.clone());
     // A terminal runs in its own task. The map holds the handle, so a frame
     // from the hub can reach the terminal that it names. The map is dropped
     // with the session, and every terminal then kills its process tree.
@@ -1429,6 +1933,18 @@ pub async fn session(
                                         "terminals are not available on this platform",
                                     );
                                 }
+                            }
+                            Payload::DesktopOpen(open) => {
+                                on_desktop_open(&desktops, open).await;
+                            }
+                            Payload::DesktopInput(input) => {
+                                on_desktop_input(&desktops, input);
+                            }
+                            Payload::DesktopClipboard(clipboard) => {
+                                on_desktop_clipboard(&desktops, clipboard);
+                            }
+                            Payload::DesktopClosed(closed) => {
+                                on_desktop_closed(&desktops, closed);
                             }
                             Payload::CertIssued(issued) => {
                                 if pending_renewal == Some(issued.reply_to) {
@@ -1931,5 +2447,106 @@ mod tests {
             assert!(Identity::load(dir.path()).is_err());
         }
         let _ = path;
+    }
+
+    /// Starts a desktop against a fake VNC listener.
+    ///
+    /// The opener connects to the listener instead of starting a container, so
+    /// the test needs no runtime and no VNC server. The returned receiver
+    /// carries the bytes that the listener received.
+    async fn desktop_against_fake_vnc(
+        input: bool,
+    ) -> (
+        Desktops,
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+        tokio::sync::oneshot::Receiver<Vec<u8>>,
+        String,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (received, receiver) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0u8; 64];
+            let count = socket.read(&mut buffer).await.unwrap_or(0);
+            buffer.truncate(count);
+            let _ = received.send(buffer);
+        });
+        let (sink, frames) = tokio::sync::mpsc::unbounded_channel();
+        let desktops = Desktops {
+            sessions: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            opener: std::sync::Arc::new(move |_: &DesktopOpen| {
+                let stream = std::net::TcpStream::connect(address).map_err(|error| {
+                    AerieError::Internal(format!("the fake VNC listener: {error}"))
+                })?;
+                stream.set_nonblocking(true).map_err(|error| {
+                    AerieError::Internal(format!("the fake VNC listener: {error}"))
+                })?;
+                let stream = tokio::net::TcpStream::from_std(stream).map_err(|error| {
+                    AerieError::Internal(format!("the fake VNC listener: {error}"))
+                })?;
+                Ok(DesktopConnection { stream, stop: None })
+            }),
+            sink,
+        };
+        let session_id = "desktop-for-a-test".to_owned();
+        on_desktop_open(
+            &desktops,
+            DesktopOpen {
+                session_id: session_id.clone(),
+                image: "example/vnc".to_owned(),
+                display: String::new(),
+                input,
+                cols: 1024,
+                rows: 768,
+            },
+        )
+        .await;
+        (desktops, frames, receiver, session_id)
+    }
+
+    #[tokio::test]
+    async fn a_view_only_desktop_refuses_input() {
+        let (desktops, mut frames, received, session_id) = desktop_against_fake_vnc(false).await;
+        let Payload::DesktopOpened(opened) =
+            Envelope::from_bytes(first_frame(&mut frames).await.as_bytes())
+                .unwrap()
+                .message
+        else {
+            panic!("the view-only desktop did not open");
+        };
+        assert_eq!(opened.session_id, session_id);
+
+        on_desktop_input(
+            &desktops,
+            DesktopInput {
+                session_id: session_id.clone(),
+                data_hex: hex_encode(b"secret"),
+            },
+        );
+        let delivered = tokio::time::timeout(Duration::from_millis(300), received).await;
+        assert!(delivered.is_err(), "a view-only desktop accepted input");
+    }
+
+    #[tokio::test]
+    async fn an_input_desktop_forwards_input() {
+        let (desktops, _frames, received, session_id) = desktop_against_fake_vnc(true).await;
+        on_desktop_input(
+            &desktops,
+            DesktopInput {
+                session_id,
+                data_hex: hex_encode(b"hello"),
+            },
+        );
+        let bytes = tokio::time::timeout(Duration::from_secs(2), received)
+            .await
+            .expect("the input did not reach the desktop stream")
+            .unwrap();
+        assert_eq!(bytes, b"hello");
+    }
+
+    /// Reads the next frame as text.
+    async fn first_frame(frames: &mut tokio::sync::mpsc::UnboundedReceiver<String>) -> String {
+        frames.recv().await.expect("the desktop sent no frame")
     }
 }

@@ -9108,3 +9108,26 @@ shape of the record and the rule that a paste is not refused.
 What an operator gets from this is the answer to "was a credential pasted into that session, and
 when". What nobody gets is "was it the right one" — and the ADR says so, in the consequences, next
 to the sentence that admits a paste moves a secret without ever typing it.
+
+
+#### 7.49.98 The tunnel, and the one control inside it
+
+The join is small in lines and holds the only security control the desktop has: a view-only session
+must not accept input. That is checked twice — when the frame arrives (`read_only` before the hex is
+decoded) and again at the connection (`input()` returns `PolicyDenied`), because the first check is
+in the same function as the decision and the second is where the bytes would actually go. A test
+drives both with a fake TCP listener rather than a VNC server, which is enough: the question is
+whether bytes reach the socket, not what the socket does with them.
+
+The other invariant is the paste. `DesktopClipboard` is recorded as a `desktop_transfers` row with
+its `sensitive_reason`, and a failed record is logged and the message is still relayed. That order
+matters: the record is the control, and a control that can stop the feature on a database hiccup is a
+control that gets removed. A test asserts the row is written with the reason set.
+
+Everything else is copied rather than invented: the routing uses the same registration map, guard,
+and `sender_for`/`take_stream` pair the terminal path uses, because a second pattern for the same
+shape is a second thing to get wrong. No new module was needed.
+
+What is left is the client that speaks the frames — a browser application that decodes RFB, and the
+short-lived single-use token the ADR requires before it may connect. Until that exists the tunnel
+has no user, and the phase row says so.
