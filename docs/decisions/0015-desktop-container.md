@@ -1,6 +1,6 @@
 # The desktop container
 
-Status: proposed, first step built.
+Status: accepted. Stage one (the plan) and stage two (the session record) are built.
 
 ## The problem
 
@@ -23,24 +23,85 @@ names an image:
 - The runtime is the same one container jobs use, resolved the same way, so an operator does not
   learn a second configuration.
 
-The **surface is not decided here**. Streaming a display to a browser raises questions this
-record does not answer: whether the stream is pixels or a protocol, whether it is terminated at
-the hub or at the agent, and what the audit row for a watched session contains. Stage one is the
-plan: what would start, or why nothing can.
+### The surface: RFB, marshalled over the session that already exists
+
+The display is carried as RFB and it is **never exposed**. Three invariants, and everything else
+follows from them:
+
+1. **No new listener on the agent.** The agent dials the hub and has no inbound port; the
+   framebuffer rides the existing mutually-authenticated agent WebSocket, the one jobs and
+   terminals already use. The VNC server inside the container listens on that container's
+   loopback only, with no VNC password, because nothing but the agent can reach it.
+2. **No RFB authentication anywhere.** The protocol's 8-bit DES challenge is broken and there is
+   nothing to gain from using it. The browser authenticates with an API key over TLS to the hub;
+   the hub is the only party that speaks to the agent. The weak handshake does not exist in this
+   design because the handshake does not happen.
+3. **Input is a separate grant from view.** This is the part that has no clever fix. The policy
+   classifier works on an argument vector, and keystrokes arriving as RFB events have no argv, so
+   they pass *around* the gate rather than through it. Rather than pretend otherwise: viewing
+   needs one capability, driving needs a stronger one with a time window, and the session is
+   bounded by its grant — maximum duration, idle timeout, one viewer, killed on revocation.
+
+The browser connection is a WebSocket, which is **not** covered by the same-origin policy, so the
+hub checks `Origin` and takes the token in a header, never a query string: a token in a URL lands
+in logs, history, and `Referer`. Tokens are short-lived, single-use, and bound to one machine and
+one session.
+
+### Clipboard and file transfer are needed, and they are not RFB extensions
+
+Copy and paste both ways, and drag-and-drop of files into the session, are part of a usable
+desktop. The RFB extensions that implement them are the wrong way to get them: an RFB clipboard
+message and an RFB file-transfer request are bytes on the same stream as pixels, so they have no
+argv, no path the guard can check, no size the policy can bound, and no record afterwards. They
+would be the second way around the policy engine, and unlike input — which at least has a grant
+and a session bound — they would be silent.
+
+So they are **side channels through the hub**, and the policy engine stays in the path:
+
+- **Clipboard** is text only, capped at 64 KiB, in both directions. On the agent it goes through
+  the existing clipboard module, which already refuses a sensitive shape, so copying a password
+  out of a session and pasting one into it are the same refusal the local path has. No images, no
+  HTML, no rich formats: a format is a parser, and a parser is a place to hide.
+- **File transfer** is the existing file tool, not a new protocol. A drop is an upload to the hub
+  that the hub writes into the session's own workspace slice through the agent's `fs.write` path,
+  so the path roots, the size caps, and the risk class all apply. A download is the same path in
+  reverse, and the operator names the file. There is no "the desktop can read the machine" mode.
+- **Both are recorded.** A paste and a drop are entries in `desktop_transfers`: which session,
+  which direction, the size, the hash of the bytes, and the name for a file. The session row says
+  who watched and whether they could type; this table says what crossed the boundary.
+
+RFB extensions stay off. Not because the features are unwanted — they are wanted — but because
+the protocol's version of them cannot be classified, and the classified version costs a channel
+that already exists.
+
+Rejected: **WebRTC**. Better media behaviour, but DTLS, ICE, and TURN are a second security
+surface to review for a feature that does not need sub-second latency. Rejected: **a raw VNC port
+on the agent**, for the obvious reason.
 
 ## What is built
 
-`aerie-agent desktop [--json]` reports the runtime, the image, and the display a session would
-use, and refuses with a reason when the image is unset, not on the allowlist, or the machine has
-no runtime. It starts nothing. `container::desktop_plan` is the whole of it, with tests for the
-three refusals and for two sessions not sharing a display.
+**Stage one, the plan.** `aerie-agent desktop [--json]` reports the runtime, the image, and the
+display a session would use, and refuses with a reason when the image is unset, not on the
+allowlist, or the machine has no runtime. It starts nothing.
+
+**Stage two, the session record.** `desktop_sessions` holds one live session per machine — a
+partial unique index, not a convention — with the machine, the image, the display, the viewer,
+whether input was enabled, and why it ended. `desktop::open` refuses with the live session named
+when one is already running, `close` keeps the first reason it was given, and `recent` is the
+history an operator reads. Tests cover the refusal, the freed machine, and the froze reason.
 
 ## Consequences
 
 - A desktop cannot be started by accident: the configuration has to name an image, and the
   command that reports the plan starts nothing either.
-- The audit story is still owed. A watched desktop is the first surface where the *observer*
-  matters as much as the command, and the plan does not record one.
+- The framing between the browser and the agent is still owed: the records exist, the tunnel
+  does not. Until it does, `desktop_sessions` and `desktop_transfers` are tables nothing writes.
+- A clipboard paste is a way to move a secret without ever typing it, and the refusal on a
+  sensitive shape is a heuristic over the text, not a guarantee. The record is what makes the
+  residual risk answerable afterwards.
+- The audit row for a session is the session: who watched, which machine, when it started and
+  ended, and whether input was enabled. Keystroke logging is deliberately not part of it — it
+  would be a worse artifact than the one it is meant to control.
 - The job container's guarantees (no network, bounded memory, a kill that removes the container)
   have to be re-decided for a session that is expected to live: `--network none` cannot hold for
   a desktop that is meant to be used, so this is a place where the two container shapes diverge.

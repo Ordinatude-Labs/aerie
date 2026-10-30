@@ -1,0 +1,506 @@
+//! Desktop sessions: one at a time on a machine, watched or driven.
+//!
+//! A desktop is a container that stays up and is observed by a person, which is
+//! why it has a table of its own instead of borrowing the job rows. The two facts
+//! this table exists to answer are who was watching and whether they could also
+//! type: a session that was watched and a session that was driven are different
+//! events, and the difference is not visible anywhere else.
+
+use aerie_core::{AerieError, Result};
+use sqlx::{AnyPool, Row};
+
+/// One desktop session.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Session {
+    /// The identifier.
+    pub id: String,
+    /// The machine it runs on.
+    pub machine_id: String,
+    /// The image it runs in.
+    pub image: String,
+    /// The display it owns, as `:N`.
+    pub display: String,
+    /// The account watching.
+    pub viewer: String,
+    /// True when the viewer may also drive it.
+    pub input: bool,
+    /// When it started.
+    pub started_at: i64,
+    /// When it ended, or `None` while it is live.
+    pub ended_at: Option<i64>,
+    /// Why it ended. Empty while it is live.
+    pub ended_reason: String,
+}
+
+fn from_row(row: &sqlx::any::AnyRow) -> Result<Session> {
+    Ok(Session {
+        id: row.try_get("id")?,
+        machine_id: row.try_get("machine_id")?,
+        image: row.try_get("image")?,
+        display: row.try_get("display")?,
+        viewer: row.try_get("viewer")?,
+        input: crate::pool::read_flag(row, "input")?,
+        started_at: row.try_get("started_at")?,
+        ended_at: row.try_get("ended_at")?,
+        ended_reason: row.try_get("ended_reason")?,
+    })
+}
+
+/// Opens a session, or refuses because one is already live on that machine.
+///
+/// The refusal is an [`AerieError::Busy`] that names the live session, because
+/// the caller's next question is always "which one?".
+///
+/// # Errors
+///
+/// Returns [`AerieError::Busy`] when a session is live on the machine, and
+/// [`AerieError::Storage`] when the insert fails.
+pub async fn open(
+    pool: &AnyPool,
+    machine_id: &str,
+    image: &str,
+    display: &str,
+    viewer: &str,
+    input: bool,
+) -> Result<Session> {
+    if let Some(live) = live(pool, machine_id).await? {
+        return Err(AerieError::Busy(format!(
+            "a desktop is already open on {machine_id}: {} watched by {}",
+            live.id, live.viewer
+        )));
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let result = sqlx::query(
+        "INSERT INTO desktop_sessions \
+         (id, machine_id, image, display, viewer, input, started_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+    )
+    .bind(&id)
+    .bind(machine_id)
+    .bind(image)
+    .bind(display)
+    .bind(viewer)
+    .bind(i64::from(input))
+    .bind(aerie_core::now_unix())
+    .execute(pool)
+    .await;
+    match result {
+        Ok(_) => {}
+        // Two callers can pass the check and race the insert; the index is what
+        // makes "one at a time" true, so its violation is the same refusal.
+        Err(sqlx::Error::Database(error)) if error.is_unique_violation() => {
+            return Err(AerieError::Busy(format!(
+                "a desktop is already open on {machine_id}"
+            )));
+        }
+        Err(error) => return Err(error.into()),
+    }
+    get(pool, &id)
+        .await?
+        .ok_or_else(|| AerieError::Storage("the session vanished after its insert".to_owned()))
+}
+
+/// Returns one session by identifier.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn get(pool: &AnyPool, id: &str) -> Result<Option<Session>> {
+    let row = sqlx::query(
+        "SELECT id, machine_id, image, display, viewer, input, started_at, ended_at, \
+         ended_reason FROM desktop_sessions WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    row.as_ref().map(from_row).transpose()
+}
+
+/// Returns the live session on a machine, if there is one.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn live(pool: &AnyPool, machine_id: &str) -> Result<Option<Session>> {
+    let row = sqlx::query(
+        "SELECT id, machine_id, image, display, viewer, input, started_at, ended_at, \
+         ended_reason FROM desktop_sessions \
+         WHERE machine_id = $1 AND ended_at IS NULL",
+    )
+    .bind(machine_id)
+    .fetch_optional(pool)
+    .await?;
+    row.as_ref().map(from_row).transpose()
+}
+
+/// Ends a session.
+///
+/// A session that is already ended keeps its first reason: the record of why a
+/// desktop closed is worth more than the second caller's opinion.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when no session has that identifier.
+pub async fn close(pool: &AnyPool, id: &str, reason: &str) -> Result<Session> {
+    sqlx::query(
+        "UPDATE desktop_sessions SET ended_at = $2, ended_reason = $3 \
+         WHERE id = $1 AND ended_at IS NULL",
+    )
+    .bind(id)
+    .bind(aerie_core::now_unix())
+    .bind(reason)
+    .execute(pool)
+    .await?;
+    get(pool, id)
+        .await?
+        .ok_or_else(|| AerieError::NotFound(format!("a desktop session {id}")))
+}
+
+/// Returns the most recent sessions, newest first.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn recent(pool: &AnyPool, limit: i64) -> Result<Vec<Session>> {
+    let clamp = if limit <= 0 { 20 } else { limit.min(200) };
+    let rows = sqlx::query(
+        "SELECT id, machine_id, image, display, viewer, input, started_at, ended_at, \
+         ended_reason FROM desktop_sessions ORDER BY started_at DESC, id DESC LIMIT $1",
+    )
+    .bind(clamp)
+    .fetch_all(pool)
+    .await?;
+    rows.iter().map(from_row).collect()
+}
+
+/// The largest clipboard payload either direction carries.
+///
+/// A clipboard is text a person copied; anything larger is a file, and a file has
+/// its own path with its own caps. The limit is enforced by the caller and
+/// re-checked here, because a limit that only one layer knows is a limit that
+/// gets forgotten.
+pub const CLIPBOARD_MAX: usize = 64 * 1024;
+
+/// Which way data crossed the boundary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Direction {
+    /// From the person into the session.
+    In,
+    /// From the session out to the person.
+    Out,
+}
+
+impl Direction {
+    /// Returns the stored name.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::In => "in",
+            Self::Out => "out",
+        }
+    }
+}
+
+/// What kind of thing crossed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Kind {
+    /// Text on the clipboard.
+    Clipboard,
+    /// A file.
+    File,
+}
+
+impl Kind {
+    /// Returns the stored name.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Clipboard => "clipboard",
+            Self::File => "file",
+        }
+    }
+}
+
+/// One transfer, as the record shows it. It never holds the bytes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Transfer {
+    /// The identifier.
+    pub id: String,
+    /// The session it belongs to.
+    pub session_id: String,
+    /// Clipboard or file.
+    pub kind: String,
+    /// Which way.
+    pub direction: String,
+    /// The file name, empty for a clipboard.
+    pub name: String,
+    /// How many bytes.
+    pub bytes: i64,
+    /// The SHA-256 of the bytes.
+    pub sha256: String,
+    /// When it happened.
+    pub at: i64,
+}
+
+/// Records one transfer on a live session.
+///
+/// A transfer is refused when the session is closed: a paste into a desktop that
+/// has ended names a session nobody is watching, and the record would be a claim
+/// about a surface that no longer exists. The bytes are never stored; the hash is.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a clipboard payload over [`CLIPBOARD_MAX`]
+/// or a file with no name, [`AerieError::NotFound`] when the session is not live,
+/// and [`AerieError::Storage`] when the insert fails.
+pub async fn record_transfer(
+    pool: &AnyPool,
+    session_id: &str,
+    kind: Kind,
+    direction: Direction,
+    name: &str,
+    bytes: &[u8],
+) -> Result<Transfer> {
+    if kind == Kind::Clipboard && bytes.len() > CLIPBOARD_MAX {
+        return Err(AerieError::Invalid(format!(
+            "a clipboard transfer of {} bytes is over the {CLIPBOARD_MAX} limit",
+            bytes.len()
+        )));
+    }
+    if kind == Kind::File && name.trim().is_empty() {
+        return Err(AerieError::Invalid(
+            "a file transfer needs the name it was sent as".to_owned(),
+        ));
+    }
+    let session = get(pool, session_id)
+        .await?
+        .ok_or_else(|| AerieError::NotFound(format!("a desktop session {session_id}")))?;
+    if session.ended_at.is_some() {
+        return Err(AerieError::NotFound(format!(
+            "a live desktop session {session_id}"
+        )));
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let sha256 = aerie_core::hash::sha256_hex(bytes);
+    sqlx::query(
+        "INSERT INTO desktop_transfers \
+         (id, session_id, kind, direction, name, bytes, sha256, at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+    )
+    .bind(&id)
+    .bind(session_id)
+    .bind(kind.as_str())
+    .bind(direction.as_str())
+    .bind(name)
+    .bind(i64::try_from(bytes.len()).unwrap_or(i64::MAX))
+    .bind(&sha256)
+    .bind(aerie_core::now_unix())
+    .execute(pool)
+    .await?;
+    Ok(Transfer {
+        id,
+        session_id: session_id.to_owned(),
+        kind: kind.as_str().to_owned(),
+        direction: direction.as_str().to_owned(),
+        name: name.to_owned(),
+        bytes: i64::try_from(bytes.len()).unwrap_or(i64::MAX),
+        sha256,
+        at: aerie_core::now_unix(),
+    })
+}
+
+/// Returns the transfers of one session, in the order they happened.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn transfers(pool: &AnyPool, session_id: &str) -> Result<Vec<Transfer>> {
+    let rows = sqlx::query(
+        "SELECT id, session_id, kind, direction, name, bytes, sha256, at \
+         FROM desktop_transfers WHERE session_id = $1 ORDER BY at ASC, id ASC",
+    )
+    .bind(session_id)
+    .fetch_all(pool)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        out.push(Transfer {
+            id: row.try_get("id")?,
+            session_id: row.try_get("session_id")?,
+            kind: row.try_get("kind")?,
+            direction: row.try_get("direction")?,
+            name: row.try_get("name")?,
+            bytes: row.try_get("bytes")?,
+            sha256: row.try_get("sha256")?,
+            at: row.try_get("at")?,
+        });
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pool::Store;
+
+    async fn store() -> Store {
+        let store = Store::open_memory().await.unwrap();
+        crate::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        store
+    }
+
+    #[tokio::test]
+    async fn a_machine_has_one_desktop_at_a_time() {
+        let store = store().await;
+        let first = open(store.pool(), "m1", "debian-xfce", ":99", "owner", false)
+            .await
+            .unwrap();
+        assert!(
+            !first.input,
+            "a session is view-only unless it says otherwise"
+        );
+        let refused = open(store.pool(), "m1", "debian-xfce", ":100", "jesse", true)
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("already open"), "{refused}");
+        // Another machine is a different desktop.
+        let other = open(store.pool(), "m2", "debian-xfce", ":99", "owner", false)
+            .await
+            .unwrap();
+        assert_ne!(other.id, first.id);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn closing_frees_the_machine_and_keeps_the_first_reason() {
+        let store = store().await;
+        let session = open(store.pool(), "m1", "debian-xfce", ":99", "owner", true)
+            .await
+            .unwrap();
+        assert!(
+            session.input,
+            "input is recorded because it is the question"
+        );
+        let closed = close(store.pool(), &session.id, "viewer left")
+            .await
+            .unwrap();
+        assert!(closed.ended_at.is_some());
+        assert_eq!(closed.ended_reason, "viewer left");
+        let again = close(store.pool(), &session.id, "hub stopped")
+            .await
+            .unwrap();
+        assert_eq!(
+            again.ended_reason, "viewer left",
+            "a session keeps the reason it ended for"
+        );
+        assert!(live(store.pool(), "m1").await.unwrap().is_none());
+        open(store.pool(), "m1", "debian-xfce", ":99", "jesse", false)
+            .await
+            .expect("a closed session does not hold the machine");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_paste_is_recorded_with_its_hash_and_not_its_bytes() {
+        let store = store().await;
+        let session = open(store.pool(), "m1", "img", ":99", "owner", true)
+            .await
+            .unwrap();
+        let record = record_transfer(
+            store.pool(),
+            &session.id,
+            Kind::Clipboard,
+            Direction::In,
+            "",
+            b"a pasted line",
+        )
+        .await
+        .unwrap();
+        assert_eq!(record.bytes, 13);
+        assert_eq!(
+            record.sha256,
+            aerie_core::hash::sha256_hex(b"a pasted line")
+        );
+        let rows = transfers(store.pool(), &session.id).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].direction, "in");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_clipboard_over_the_cap_and_a_nameless_file_are_refused() {
+        let store = store().await;
+        let session = open(store.pool(), "m1", "img", ":99", "owner", true)
+            .await
+            .unwrap();
+        let big = vec![b'a'; CLIPBOARD_MAX + 1];
+        let refused = record_transfer(
+            store.pool(),
+            &session.id,
+            Kind::Clipboard,
+            Direction::Out,
+            "",
+            &big,
+        )
+        .await
+        .unwrap_err();
+        assert!(refused.to_string().contains("over the"), "{refused}");
+        let nameless = record_transfer(
+            store.pool(),
+            &session.id,
+            Kind::File,
+            Direction::In,
+            "  ",
+            b"x",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            nameless.to_string().contains("needs the name"),
+            "{nameless}"
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_transfer_into_a_closed_session_is_refused() {
+        let store = store().await;
+        let session = open(store.pool(), "m1", "img", ":99", "owner", true)
+            .await
+            .unwrap();
+        close(store.pool(), &session.id, "done").await.unwrap();
+        let refused = record_transfer(
+            store.pool(),
+            &session.id,
+            Kind::File,
+            Direction::In,
+            "notes.txt",
+            b"x",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            refused.to_string().contains("live desktop session"),
+            "{refused}"
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_recent_list_is_newest_first() {
+        let store = store().await;
+        let first = open(store.pool(), "m1", "img", ":99", "owner", false)
+            .await
+            .unwrap();
+        close(store.pool(), &first.id, "done").await.unwrap();
+        let second = open(store.pool(), "m2", "img", ":99", "owner", false)
+            .await
+            .unwrap();
+        let rows = recent(store.pool(), 10).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].id, second.id);
+        store.close().await;
+    }
+}

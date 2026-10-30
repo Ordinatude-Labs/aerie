@@ -9056,3 +9056,31 @@ rectangle fight. And the runtime is checked even though nothing starts, because 
 What is left is the part that needs a decision rather than code: the surface. Pixels or a protocol,
 terminated where, and what the audit row for a *watched* session says — a desktop is the first
 surface in this system where the observer matters as much as the command.
+
+
+#### 7.49.96 Copy, paste, and drop — through the gate, not around it
+
+The desktop needs the clipboard both ways and files dragged in. The obvious route is the RFB
+extensions that exist for exactly those two things, and it is the wrong one: an RFB clipboard message
+and an RFB file-transfer request are bytes on the same stream as pixels, so they have no argv, no
+path the guard can check, no size the policy can bound, and no record afterwards. Input already has
+this problem and answers it with a grant and a session bound; clipboard and file transfer would have
+had neither, and would have been silent.
+
+So both are side channels through the hub, and the policy engine stays where it was. A clipboard is
+text, capped at 64 KiB in each direction, and goes through the agent's existing clipboard path —
+which already refuses a sensitive shape, so pasting a password into a session and copying one out
+are the same refusal as the local path. A drop is the file tool: the hub writes into the session's
+own workspace slice through `fs.write`, so the path roots, the size caps, and the risk class all
+apply. There is no "the desktop can read the machine" mode.
+
+The record is the point of this step as much as the plumbing. `desktop_transfers` holds a row per
+paste and per drop — session, kind, direction, byte count, SHA-256, and the name for a file — and
+never the bytes. A transfer into a closed session is refused, because a paste into a desktop nobody
+is watching is a claim about a surface that no longer exists. The clipboard cap is a constant in the
+store and re-checked there, because a limit that only one layer knows is a limit that gets forgotten.
+
+What this does not do is make a paste safe. The sensitive-shape refusal is a heuristic over text, and
+a person who wants to move a secret without typing it now has a shorter path. The record is what
+makes the residual risk answerable afterwards, which is the same trade the audit chain makes
+everywhere else.
