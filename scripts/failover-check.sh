@@ -39,11 +39,25 @@ fi
 
 dir=$(mktemp -d)
 pids=""
+
+# A PostgreSQL server is optional: with one, both phases run a second time
+# against a server, which is the only way to prove the lease arbitrates between
+# processes that do not share a file. Without one, the run covers SQLite only and
+# says so.
+pg_base=""
+pg_prefix="aerie_failover_"
+dsn=${AERIE_PG_TEST:-postgres://aerie:aerie@127.0.0.1/postgres}
+dsn_base=${dsn%/*}
+if command -v psql >/dev/null 2>&1 && psql "$dsn_base/postgres" -tAc 'SELECT 1' >/dev/null 2>&1; then
+  pg_base=$dsn_base
+fi
 cleanup() {
   for pid in $pids; do
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
   done
+  drop_db 1
+  drop_db 2
   if [ "$keep" -eq 1 ]; then
     echo "$prog: kept $dir"
   else
@@ -115,93 +129,138 @@ PY
   return 1
 }
 
+# Creates the store a pair runs against. `$2` numbers the scratch database, so a
+# second run never inherits a row from the first.
 setup_store() {
   mkdir -p "$1"
+  if [ "$pg_mode" -eq 1 ]; then
+    drop_db "$2"
+    if ! psql "$pg_base/postgres" -q -c "CREATE DATABASE $pg_prefix$2" 2>/dev/null; then
+      fail "the PostgreSQL role cannot create a database; grant CREATEDB and rerun"
+    fi
+    # Each phase gets its own database, and every hub started after this point
+    # inherits the URL.
+    AERIE_DATABASE_URL="$pg_base/$pg_prefix$2"
+    export AERIE_DATABASE_URL
+  else
+    unset AERIE_DATABASE_URL || true
+  fi
   printf 'a long failover password 1\n' | "$hub" --data-dir "$1" store init --password-stdin \
     >"$1/init.log" 2>&1 || fail "a store could not be initialized"
 }
 
-# Phase one: the leader dies hard, so only the expiry can free the term.
-setup_store "$dir/one"
-port_a=$(free_port)
-step "serve the first hub on 127.0.0.1:$port_a"
-timeout --signal=KILL 6 "$hub" --data-dir "$dir/one" serve --bind "127.0.0.1:$port_a" \
-  >"$dir/one/a.log" 2>&1 &
-leader=$!
-pids="$pids $leader"
-wait_for_port "$port_a" || fail "the first hub did not open its port"
-grep -q "the hub holds the lease" "$dir/one/a.log" || fail "the first hub did not take the lease"
+# Drops one scratch database, if it exists.
+drop_db() {
+  [ -n "${pg_base:-}" ] || return 0
+  psql "$pg_base/postgres" -q -c "DROP DATABASE IF EXISTS $pg_prefix$1" >/dev/null 2>&1 || true
+}
 
-port_b=$(free_port)
-step "a second hub beside it is refused"
-if "$hub" --data-dir "$dir/one" serve --bind "127.0.0.1:$port_b" >"$dir/one/refused.log" 2>&1; then
-  fail "a second hub served while the first held the lease"
-fi
-grep -q "another hub holds the lease" "$dir/one/refused.log" \
-  || fail "the second hub failed for another reason"
+# Runs both phases against one pair of stores.
+#
+# A store is a SQLite file or a PostgreSQL database, and the only difference is
+# `AERIE_DATABASE_URL`: the hub reads it from the environment, so every hub this
+# function starts inherits the same store. The data directory still holds the
+# master key in both cases.
+run_pair() {
+  label=$1
+  mode=$2
+  work="$dir/$label"
+  mkdir -p "$work"
+  if [ "$mode" = postgres ]; then pg_mode=1; else pg_mode=0; fi
+  step "== $label =="
 
-step "a standby waits, and takes the term when the leader dies"
-timeout --signal=KILL 40 "$hub" --data-dir "$dir/one" serve --bind "127.0.0.1:$port_b" \
-  --lease-wait 40 >"$dir/one/b.log" 2>&1 &
-pids="$pids $!"
-sleep 1
-if probe_port "$port_b"; then
-  fail "the standby opened a port while the first hub still served"
-fi
-wait "$leader" 2>/dev/null || true
-dead=$(date +%s)
-took=-1
-while [ $(( $(date +%s) - dead )) -lt 25 ]; do
-  if grep -q "the hub holds the lease" "$dir/one/b.log"; then
-    took=$(( $(date +%s) - dead ))
-    break
+  # Phase one: the leader dies hard, so only the expiry can free the term.
+  setup_store "$work/one" 1
+  port_a=$(free_port)
+  step "serve the first hub on 127.0.0.1:$port_a"
+  timeout --signal=KILL 6 "$hub" --data-dir "$work/one" serve --bind "127.0.0.1:$port_a" \
+    >"$work/one/a.log" 2>&1 &
+  leader=$!
+  pids="$pids $leader"
+  wait_for_port "$port_a" || fail "the first hub did not open its port"
+  grep -q "the hub holds the lease" "$work/one/a.log" || fail "the first hub did not take the lease"
+
+  port_b=$(free_port)
+  step "a second hub beside it is refused"
+  if "$hub" --data-dir "$work/one" serve --bind "127.0.0.1:$port_b" >"$work/one/refused.log" 2>&1; then
+    fail "a second hub served while the first held the lease"
   fi
-  sleep 0.5
-done
-if [ "$took" -lt 0 ]; then
-  fail "the standby did not take the lease within twenty-five seconds"
-fi
-if [ "$took" -lt 8 ]; then
-  fail "the standby took the lease ${took}s after the leader died; the term did not expire"
-fi
-step "the standby took the term ${took}s after the leader died"
-wait_for_port "$port_b" || fail "the standby never opened its port"
-grep -q '"epoch":2' "$dir/one/b.log" || fail "the takeover did not move the epoch to two"
+  grep -q "another hub holds the lease" "$work/one/refused.log" \
+    || fail "the second hub failed for another reason"
 
-# Phase two: a clean stop hands the term over instead of leaving it to expire.
-setup_store "$dir/two"
-port_x=$(free_port)
-step "serve a hub on 127.0.0.1:$port_x and stop it cleanly"
-timeout --signal=TERM 6 "$hub" --data-dir "$dir/two" serve --bind "127.0.0.1:$port_x" \
-  >"$dir/two/x.log" 2>&1 &
-holder=$!
-pids="$pids $holder"
-wait_for_port "$port_x" || fail "the hub that was to stop cleanly never opened its port"
-
-port_y=$(free_port)
-timeout --signal=KILL 40 "$hub" --data-dir "$dir/two" serve --bind "127.0.0.1:$port_y" \
-  --lease-wait 30 >"$dir/two/y.log" 2>&1 &
-pids="$pids $!"
-sleep 1
-if probe_port "$port_y"; then
-  fail "a second hub opened a port while the first held the lease"
-fi
-wait "$holder" 2>/dev/null || true
-stopped=$(date +%s)
-took=-1
-while [ $(( $(date +%s) - stopped )) -lt 12 ]; do
-  if grep -q "the hub holds the lease" "$dir/two/y.log"; then
-    took=$(( $(date +%s) - stopped ))
-    break
+  step "a standby waits, and takes the term when the leader dies"
+  timeout --signal=KILL 40 "$hub" --data-dir "$work/one" serve --bind "127.0.0.1:$port_b" \
+    --lease-wait 40 >"$work/one/b.log" 2>&1 &
+  pids="$pids $!"
+  sleep 1
+  if probe_port "$port_b"; then
+    fail "the standby opened a port while the first hub still served"
   fi
-  sleep 0.25
-done
-if [ "$took" -lt 0 ]; then
-  fail "a replacement hub did not take over after a clean stop"
+  wait "$leader" 2>/dev/null || true
+  dead=$(date +%s)
+  took=-1
+  while [ $(( $(date +%s) - dead )) -lt 25 ]; do
+    if grep -q "the hub holds the lease" "$work/one/b.log"; then
+      took=$(( $(date +%s) - dead ))
+      break
+    fi
+    sleep 0.5
+  done
+  if [ "$took" -lt 0 ]; then
+    fail "the standby did not take the lease within twenty-five seconds"
+  fi
+  if [ "$took" -lt 8 ]; then
+    fail "the standby took the lease ${took}s after the leader died; the term did not expire"
+  fi
+  step "the standby took the term ${took}s after the leader died"
+  wait_for_port "$port_b" || fail "the standby never opened its port"
+  grep -q '"epoch":2' "$work/one/b.log" || fail "the takeover did not move the epoch to two"
+
+  # Phase two: a clean stop hands the term over instead of leaving it to expire.
+  setup_store "$work/two" 2
+  port_x=$(free_port)
+  step "serve a hub on 127.0.0.1:$port_x and stop it cleanly"
+  timeout --signal=TERM 6 "$hub" --data-dir "$work/two" serve --bind "127.0.0.1:$port_x" \
+    >"$work/two/x.log" 2>&1 &
+  holder=$!
+  pids="$pids $holder"
+  wait_for_port "$port_x" || fail "the hub that was to stop cleanly never opened its port"
+
+  port_y=$(free_port)
+  timeout --signal=KILL 40 "$hub" --data-dir "$work/two" serve --bind "127.0.0.1:$port_y" \
+    --lease-wait 30 >"$work/two/y.log" 2>&1 &
+  pids="$pids $!"
+  sleep 1
+  if probe_port "$port_y"; then
+    fail "a second hub opened a port while the first held the lease"
+  fi
+  wait "$holder" 2>/dev/null || true
+  stopped=$(date +%s)
+  took=-1
+  while [ $(( $(date +%s) - stopped )) -lt 12 ]; do
+    if grep -q "the hub holds the lease" "$work/two/y.log"; then
+      took=$(( $(date +%s) - stopped ))
+      break
+    fi
+    sleep 0.25
+  done
+  if [ "$took" -lt 0 ]; then
+    fail "a replacement hub did not take over after a clean stop"
+  fi
+  if [ "$took" -gt 6 ]; then
+    fail "the replacement waited ${took}s; a clean stop did not release the lease"
+  fi
+  step "the replacement took the term ${took}s after a clean stop"
+
+  unset AERIE_DATABASE_URL || true
+}
+
+pg_mode=0
+run_pair sqlite file
+if [ -n "$pg_base" ]; then
+  run_pair postgres postgres
+else
+  step "no PostgreSQL server answered; the run covers SQLite only"
 fi
-if [ "$took" -gt 6 ]; then
-  fail "the replacement waited ${took}s; a clean stop did not release the lease"
-fi
-step "the replacement took the term ${took}s after a clean stop"
 
 echo "$prog: the hub lease holds: one served, one waited, and the term moved"
