@@ -100,6 +100,15 @@ of which needs to change — but it is a rule the catalogue-parity test has to e
 the obvious way to add a column in Postgres (`timestamptz`, `uuid`, `numeric`, `jsonb`) is
 a column the driver cannot read back.
 
+**The connection options are the URL's, and the URL carries four.** `AnyConnectOptions`
+is built from a connection string, and the SQLite driver's parser accepts `mode`, `cache`,
+`immutable`, and `vfs` there and rejects anything else. The WAL journal, `foreign_keys`, and
+the busy timeout are not URL parameters, so they cannot be set the way `SqliteConnectOptions`
+sets them today, and `foreign_keys` is per connection: setting it once on a pooled connection
+leaves the other four in the pool without it. The pool therefore gets an `after_connect` hook
+that runs the pragmas on each new connection, chosen by the URL scheme, and a test that reads
+`PRAGMA foreign_keys` back from a second connection proves the hook ran on all of them.
+
 **The SQL is already close to the subset.** No migration calls a SQLite-only function at all,
 and the runtime SQL calls two: `last_insert_rowid()` four times and `hex()` four times.
 Those are stage 4 items with known replacements — `RETURNING` or `lastval()`, and
