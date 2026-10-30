@@ -1,6 +1,7 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import type { RouteRecordRaw } from 'vue-router'
 import ChatView from '../views/ChatView.vue'
+import DesktopView from '../views/DesktopView.vue'
 import HomeView from '../views/HomeView.vue'
 import SecurityView from '../views/SecurityView.vue'
 
@@ -9,6 +10,7 @@ export const routes: RouteRecordRaw[] = [
   { path: '/', name: 'home', component: HomeView },
   { path: '/chat', name: 'chat', component: ChatView },
   { path: '/security', name: 'security', component: SecurityView },
+  { path: '/desktop/:session', name: 'desktop', component: DesktopView },
 ]
 
 export const router = createRouter({

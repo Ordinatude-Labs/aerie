@@ -1,0 +1,165 @@
+import { describe, expect, it, vi } from 'vitest'
+import { flushPromises, mount } from '@vue/test-utils'
+import DesktopPanel from '../../desktop/DesktopPanel.vue'
+import type { DesktopSessionFactory } from '../../desktop/factory'
+import type { DesktopSession, DesktopSessionOptions } from '../../desktop/session'
+import SecurityView from '../SecurityView.vue'
+import { vuetify } from '../../plugins/vuetify'
+import type { AdminClient } from '../../api/admin'
+
+interface Harness {
+  factory: DesktopSessionFactory
+  options: DesktopSessionOptions[]
+  session: DesktopSession
+  emitError: (message: string) => void
+}
+
+/** A factory that records the options and hands back a session with spies. */
+function harness(): Harness {
+  const options: DesktopSessionOptions[] = []
+  const session: DesktopSession = {
+    sendKey: vi.fn<DesktopSession['sendKey']>(),
+    sendPointer: vi.fn<DesktopSession['sendPointer']>(),
+    close: vi.fn<DesktopSession['close']>(),
+  }
+  return {
+    factory: (next) => {
+      options.push(next)
+      return session
+    },
+    options,
+    session,
+    emitError: (message) => {
+      options.at(-1)?.onError?.(message)
+    },
+  }
+}
+
+function mountPanel(
+  factory: DesktopSessionFactory,
+  session = 'session-1',
+): ReturnType<typeof mount> {
+  return mount(DesktopPanel, {
+    props: { machine: 'machine-1', session, sessionFactory: factory },
+    global: { plugins: [vuetify] },
+  })
+}
+
+async function enterTicket(
+  wrapper: ReturnType<typeof mount>,
+  ticket: string,
+): Promise<void> {
+  await wrapper.get('[data-test="desktop-ticket"] input').setValue(ticket)
+}
+
+function machineClient(): AdminClient {
+  return {
+    status: () =>
+      Promise.resolve({
+        version: '9.9.9',
+        protocol: '2.0',
+        machines: { total: 1, active: 1 },
+        jobs: { open: 0 },
+        audit: { rows: 0, head_hash: '' },
+        fleet_hold: null,
+        hub_lease: null,
+        database: 'sqlite',
+      }),
+    machines: () =>
+      Promise.resolve([
+        {
+          id: 'machine-1',
+          hostname: 'one',
+          os: 'linux',
+          arch: 'x86_64',
+          status: 'active',
+        },
+      ]),
+    jobs: () => Promise.resolve([]),
+    audit: () => Promise.resolve([]),
+  }
+}
+
+describe('the desktop panel', () => {
+  it('shows the no ticket state and does not open a socket', async () => {
+    const hold = harness()
+    const wrapper = mountPanel(hold.factory)
+
+    expect(wrapper.find('[data-test="desktop-no-ticket"]').exists()).toBe(true)
+
+    await wrapper.get('[data-test="desktop-connect"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="desktop-no-ticket"]').exists()).toBe(true)
+    expect(hold.options).toHaveLength(0)
+  })
+
+  it('reaches connecting when a ticket is given', async () => {
+    const hold = harness()
+    const wrapper = mountPanel(hold.factory)
+
+    await enterTicket(wrapper, 'one-time-ticket')
+    await wrapper.get('[data-test="desktop-connect"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="desktop-connecting"]').exists()).toBe(true)
+    expect(hold.options).toHaveLength(1)
+    expect(hold.options[0]?.ticket).toBe('one-time-ticket')
+    expect(hold.options[0]?.url).toBe(
+      `ws://${window.location.host}/admin/desktop/session-1`,
+    )
+    expect(hold.options[0]?.viewOnly).toBe(true)
+    expect(
+      (wrapper.get('[data-test="desktop-ticket"] input').element as HTMLInputElement)
+        .value,
+    ).toBe('')
+  })
+
+  it('shows the error text when the connection fails', async () => {
+    const hold = harness()
+    const wrapper = mountPanel(hold.factory)
+
+    await enterTicket(wrapper, 'one-time-ticket')
+    await wrapper.get('[data-test="desktop-connect"]').trigger('click')
+    hold.emitError('The ticket is not valid for this session.')
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="desktop-error"]').text()).toContain(
+      'The ticket is not valid for this session.',
+    )
+  })
+
+  it('starts with view only on and passes it to the session', async () => {
+    const hold = harness()
+    const wrapper = mountPanel(hold.factory)
+
+    const toggle = wrapper.get('[data-test="desktop-view-only"] input')
+    expect((toggle.element as HTMLInputElement).checked).toBe(true)
+
+    await enterTicket(wrapper, 'one-time-ticket')
+    await wrapper.get('[data-test="desktop-connect"]').trigger('click')
+    expect(hold.options[0]?.viewOnly).toBe(true)
+
+    await wrapper.get('[data-test="desktop-view-only"] input').setValue(false)
+    await enterTicket(wrapper, 'a-second-ticket')
+    await wrapper.get('[data-test="desktop-connect"]').trigger('click')
+
+    expect(hold.options[1]?.viewOnly).toBe(false)
+  })
+
+  it('offers the open desktop action for a machine', async () => {
+    const wrapper = mount(SecurityView, {
+      props: { client: machineClient() },
+      global: { plugins: [vuetify] },
+    })
+    await flushPromises()
+
+    const action = wrapper.get('[data-test="machine-desktop"]')
+    expect(action.text()).toBe('Open desktop')
+    expect(wrapper.find('[data-test="desktop-panel"]').exists()).toBe(false)
+
+    await action.trigger('click')
+
+    expect(wrapper.find('[data-test="desktop-panel"]').exists()).toBe(true)
+  })
+})

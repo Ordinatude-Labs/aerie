@@ -20,6 +20,7 @@ import type {
   AdminStatus,
 } from '../api/admin'
 import { apiConfig } from '../api/config'
+import DesktopPanel from '../desktop/DesktopPanel.vue'
 
 const props = defineProps<{ client?: AdminClient }>()
 
@@ -33,6 +34,7 @@ const events = ref<AdminAuditRow[]>([])
 const busy = ref<boolean>(false)
 const error = ref<string>('')
 const loaded = ref<boolean>(false)
+const desktopMachine = ref<string | null>(null)
 
 const needsKey = computed<boolean>(() => props.client == null && client.value == null)
 
@@ -208,20 +210,38 @@ function short(value: string | null): string {
                 <th>Host</th>
                 <th>OS</th>
                 <th>Status</th>
+                <th>Desktop</th>
               </tr>
             </thead>
             <tbody>
-              <tr
+              <template
                 v-for="machine in machines"
                 :key="machine.id"
               >
-                <td>{{ short(machine.id) }}</td>
-                <td>{{ machine.hostname }}</td>
-                <td>{{ machine.os }} {{ machine.arch }}</td>
-                <td>{{ machine.status }}</td>
-              </tr>
+                <tr>
+                  <td>{{ short(machine.id) }}</td>
+                  <td>{{ machine.hostname }}</td>
+                  <td>{{ machine.os }} {{ machine.arch }}</td>
+                  <td>{{ machine.status }}</td>
+                  <td>
+                    <VBtn
+                      size="small"
+                      variant="text"
+                      data-test="machine-desktop"
+                      @click="desktopMachine = desktopMachine === machine.id ? null : machine.id"
+                    >
+                      Open desktop
+                    </VBtn>
+                  </td>
+                </tr>
+                <tr v-if="desktopMachine === machine.id">
+                  <td colspan="5">
+                    <DesktopPanel :machine="machine.id" />
+                  </td>
+                </tr>
+              </template>
               <tr v-if="machines.length === 0">
-                <td colspan="4">
+                <td colspan="5">
                   No machine is enrolled.
                 </td>
               </tr>
