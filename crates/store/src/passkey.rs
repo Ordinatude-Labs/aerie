@@ -29,7 +29,7 @@ use hkdf::Hkdf;
 use p256::ecdsa::signature::Verifier as _;
 use p256::ecdsa::{Signature as P256Signature, VerifyingKey as P256Key};
 use sha2::Sha256;
-use sqlx::{Row, SqlitePool};
+use sqlx::{AnyPool, Row};
 
 use crate::secret_store::{decode_hex, open_with_key, seal_with_key};
 
@@ -577,7 +577,7 @@ pub struct Enrolment<'a> {
 /// Returns [`AerieError::Invalid`] when the credential identifier is empty or
 /// too long, and [`AerieError::Storage`] when the insert fails.
 pub async fn enrol_passkey(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     request: &Enrolment<'_>,
     master: &[u8; 32],
 ) -> Result<i64> {
@@ -618,20 +618,20 @@ pub async fn enrol_passkey(
     .bind(now)
     .execute(&mut *tx)
     .await?;
-    let result = sqlx::query(
+    let id: i64 = sqlx::query_scalar(
         "INSERT INTO key_envelopes \
          (method, label, kdf, kdf_params, salt_hex, wrapped_key, verifier, created_at) \
-         VALUES ('passkey', $1, 'hkdf-sha256', 'sha256', $2, $3, $4, $5)",
+         VALUES ('passkey', $1, 'hkdf-sha256', 'sha256', $2, $3, $4, $5) RETURNING id",
     )
     .bind(label)
     .bind(hex_encode(prf_salt))
     .bind(wrapped)
     .bind(verifier)
     .bind(now)
-    .execute(&mut *tx)
+    .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(result.last_insert_rowid())
+    Ok(id)
 }
 
 /// Returns the passkey credential for a credential identifier.
@@ -641,7 +641,7 @@ pub async fn enrol_passkey(
 /// Returns [`AerieError::NotFound`] when no live credential matches, and
 /// [`AerieError::Invalid`] when the stored COSE key is malformed.
 pub async fn credential_by_id(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     credential_id_hex: &str,
 ) -> Result<PasskeyCredential> {
     let row = sqlx::query(
@@ -670,7 +670,7 @@ pub async fn credential_by_id(
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the insert fails.
-pub async fn issue_challenge(pool: &SqlitePool, purpose: &str, ttl_secs: i64) -> Result<String> {
+pub async fn issue_challenge(pool: &AnyPool, purpose: &str, ttl_secs: i64) -> Result<String> {
     if purpose != "enrol" && purpose != "unlock" {
         return Err(AerieError::Invalid(format!("unknown purpose: {purpose}")));
     }
@@ -700,11 +700,7 @@ pub async fn issue_challenge(pool: &SqlitePool, purpose: &str, ttl_secs: i64) ->
 ///
 /// Returns [`AerieError::Crypto`] when the challenge is unknown, expired, or
 /// already used, and [`AerieError::Invalid`] when the purpose does not match.
-pub async fn consume_challenge(
-    pool: &SqlitePool,
-    challenge_hex: &str,
-    purpose: &str,
-) -> Result<()> {
+pub async fn consume_challenge(pool: &AnyPool, challenge_hex: &str, purpose: &str) -> Result<()> {
     let now = now_unix();
     let result = sqlx::query(
         "UPDATE passkey_challenges SET consumed_at = $1 \
@@ -734,7 +730,7 @@ pub async fn consume_challenge(
 /// Returns the first failing step: challenge, signature, counter, PRF, or
 /// envelope.
 pub async fn unlock_with_passkey(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     challenge_hex: &str,
     rp_id: &str,
     assertion: &Assertion,
@@ -785,7 +781,7 @@ pub async fn unlock_with_passkey(
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
-pub async fn envelopes(pool: &SqlitePool) -> Result<Vec<KeyEnvelope>> {
+pub async fn envelopes(pool: &AnyPool) -> Result<Vec<KeyEnvelope>> {
     let rows = sqlx::query(
         "SELECT id, method, label, kdf, kdf_params, salt_hex, wrapped_key, verifier \
          FROM key_envelopes WHERE revoked_at IS NULL ORDER BY id DESC",

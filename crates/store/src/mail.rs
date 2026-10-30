@@ -34,7 +34,7 @@ use aerie_core::hash::sha256_hex;
 use aerie_core::{AerieError, Result, now_unix};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sqlx::{Row, SqlitePool};
+use sqlx::{AnyPool, Row};
 
 use crate::audit::append_audit;
 
@@ -225,7 +225,7 @@ fn attachments_from_json(id: &str, text: &str) -> Result<Vec<Attachment>> {
     })
 }
 
-fn draft_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Draft> {
+fn draft_from_row(row: &sqlx::any::AnyRow) -> Result<Draft> {
     let id: String = row.try_get("id")?;
     Ok(Draft {
         recipients: recipients_from_json(&id, &row.try_get::<String, _>("recipients_json")?)?,
@@ -320,7 +320,7 @@ fn require_valid_recipients(recipients: &[String]) -> Result<()> {
 /// Returns [`AerieError::Invalid`] for a refusal, and
 /// [`AerieError::Storage`] when a write fails.
 pub async fn draft(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     account: &str,
     recipients: &[String],
     subject: &str,
@@ -416,7 +416,7 @@ pub async fn draft(
 }
 
 /// Reads one message inside a transaction.
-async fn draft_in_tx(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, id: &str) -> Result<Draft> {
+async fn draft_in_tx(tx: &mut sqlx::Transaction<'_, sqlx::Any>, id: &str) -> Result<Draft> {
     let row = sqlx::query(&format!(
         "SELECT {COLUMNS} FROM outbound_message WHERE id = $1"
     ))
@@ -437,7 +437,7 @@ async fn draft_in_tx(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, id: &str) -> 
 /// Returns [`AerieError::NotFound`] when the message does not exist,
 /// [`AerieError::Integrity`] when a stored document or state is not one that
 /// the schema allows, and [`AerieError::Storage`] when the query fails.
-pub async fn review(pool: &SqlitePool, id: &str) -> Result<Review> {
+pub async fn review(pool: &AnyPool, id: &str) -> Result<Review> {
     let draft = get(pool, id)
         .await?
         .ok_or_else(|| AerieError::NotFound(format!("outbound message {id}")))?;
@@ -458,7 +458,7 @@ pub async fn review(pool: &SqlitePool, id: &str) -> Result<Review> {
 /// Returns [`AerieError::NotFound`] when the message does not exist,
 /// [`AerieError::Invalid`] for a refusal, and [`AerieError::Storage`] when a
 /// query or a write fails.
-pub async fn confirm(pool: &SqlitePool, id: &str, confirmed_by: &str) -> Result<String> {
+pub async fn confirm(pool: &AnyPool, id: &str, confirmed_by: &str) -> Result<String> {
     let confirmed_by = confirmed_by.trim();
     if confirmed_by.is_empty() {
         return Err(AerieError::Invalid(format!(
@@ -528,7 +528,7 @@ pub async fn confirm(pool: &SqlitePool, id: &str, confirmed_by: &str) -> Result<
 /// Returns the identifier of a sent message that repeats this draft, if one
 /// exists inside the duplicate window.
 async fn duplicate_before(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
     draft: &Draft,
     now: i64,
 ) -> Result<Option<String>> {
@@ -579,7 +579,7 @@ async fn duplicate_before(
 /// [`AerieError::Invalid`] for a refusal, and [`AerieError::Storage`] when a
 /// query or a write fails.
 pub async fn mark_sent(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     id: &str,
     remote_id: &str,
     duplicate_override: bool,
@@ -667,7 +667,7 @@ pub async fn mark_sent(
 /// again as the first step of the write, and the second run is what keeps two
 /// submissions from both passing.
 async fn readiness(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
     id: &str,
     duplicate_override: bool,
 ) -> Result<(Draft, String)> {
@@ -730,7 +730,7 @@ async fn readiness(
 /// Returns [`AerieError::NotFound`] when the message does not exist,
 /// [`AerieError::Invalid`] for a refusal, and [`AerieError::Storage`] when a
 /// query fails.
-pub async fn ready_to_send(pool: &SqlitePool, id: &str, duplicate_override: bool) -> Result<Draft> {
+pub async fn ready_to_send(pool: &AnyPool, id: &str, duplicate_override: bool) -> Result<Draft> {
     let mut tx = pool.begin().await?;
     let checked = readiness(&mut tx, id, duplicate_override).await;
     let draft = match checked {
@@ -756,7 +756,7 @@ pub async fn ready_to_send(pool: &SqlitePool, id: &str, duplicate_override: bool
 /// Returns [`AerieError::NotFound`] when the message does not exist,
 /// [`AerieError::Invalid`] when it is already `sent`, and
 /// [`AerieError::Storage`] when a write fails.
-pub async fn refuse(pool: &SqlitePool, id: &str, reason: &str) -> Result<()> {
+pub async fn refuse(pool: &AnyPool, id: &str, reason: &str) -> Result<()> {
     let reason = reason.trim();
     if reason.is_empty() {
         return Err(AerieError::Invalid("a refusal needs a reason".to_owned()));
@@ -797,7 +797,7 @@ pub async fn refuse(pool: &SqlitePool, id: &str, reason: &str) -> Result<()> {
 ///
 /// Returns [`AerieError::Integrity`] when a stored document or state is not one
 /// that the schema allows, and [`AerieError::Storage`] when the query fails.
-pub async fn messages(pool: &SqlitePool, state: Option<State>) -> Result<Vec<Draft>> {
+pub async fn messages(pool: &AnyPool, state: Option<State>) -> Result<Vec<Draft>> {
     let rows = match state {
         Some(state) => {
             sqlx::query(&format!(
@@ -825,7 +825,7 @@ pub async fn messages(pool: &SqlitePool, state: Option<State>) -> Result<Vec<Dra
 ///
 /// Returns [`AerieError::Integrity`] when a stored document or state is not one
 /// that the schema allows, and [`AerieError::Storage`] when the query fails.
-pub async fn get(pool: &SqlitePool, id: &str) -> Result<Option<Draft>> {
+pub async fn get(pool: &AnyPool, id: &str) -> Result<Option<Draft>> {
     let row = sqlx::query(&format!(
         "SELECT {COLUMNS} FROM outbound_message WHERE id = $1"
     ))
@@ -856,7 +856,7 @@ mod tests {
         Store::open_memory().await.unwrap()
     }
 
-    async fn draft_one(pool: &SqlitePool) -> Draft {
+    async fn draft_one(pool: &AnyPool) -> Draft {
         let (draft, _) = draft(
             pool,
             ACCOUNT,
@@ -879,7 +879,7 @@ mod tests {
         }
     }
 
-    async fn audit_details(pool: &SqlitePool, action: &str) -> Vec<String> {
+    async fn audit_details(pool: &AnyPool, action: &str) -> Vec<String> {
         sqlx::query_scalar("SELECT detail_json FROM audit_events WHERE action = $1")
             .bind(action)
             .fetch_all(pool)

@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use aerie_core::hash::{hex_encode, sha256, sha256_hex};
 use aerie_core::{AerieError, Result, now_unix};
-use sqlx::{Row, SqlitePool};
+use sqlx::{AnyPool, Row};
 
 /// The bytes of one stream that stay in the row.
 pub const INLINE_LIMIT: usize = 256 * 1024;
@@ -184,7 +184,7 @@ pub struct QueuedJob {
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
-pub async fn next_queued(pool: &SqlitePool, machine_id: &str) -> Result<Option<QueuedJob>> {
+pub async fn next_queued(pool: &AnyPool, machine_id: &str) -> Result<Option<QueuedJob>> {
     let row = sqlx::query(
         "SELECT id, argv_json, cwd, risk_class, network_policy, container, container_image \
          FROM jobs WHERE machine_id = $1 AND status = 'queued' ORDER BY created_at, id LIMIT 1",
@@ -223,7 +223,7 @@ pub async fn next_queued(pool: &SqlitePool, machine_id: &str) -> Result<Option<Q
 ///
 /// Returns [`AerieError::NotFound`] when the job does not exist, and
 /// [`AerieError::Storage`] when the query fails.
-pub async fn approval_id(pool: &SqlitePool, job_id: &str) -> Result<Option<String>> {
+pub async fn approval_id(pool: &AnyPool, job_id: &str) -> Result<Option<String>> {
     let row = sqlx::query("SELECT approval_id FROM jobs WHERE id = $1")
         .bind(job_id)
         .fetch_optional(pool)
@@ -239,7 +239,7 @@ pub async fn approval_id(pool: &SqlitePool, job_id: &str) -> Result<Option<Strin
 /// # Errors
 ///
 /// Returns [`AerieError::NotFound`] when the job does not exist.
-pub async fn request_cancel(pool: &SqlitePool, job_id: &str) -> Result<()> {
+pub async fn request_cancel(pool: &AnyPool, job_id: &str) -> Result<()> {
     request_cancel_with_reason(pool, job_id, CancelReason::Owner).await
 }
 
@@ -250,7 +250,7 @@ pub async fn request_cancel(pool: &SqlitePool, job_id: &str) -> Result<()> {
 /// Returns [`AerieError::NotFound`] when the job does not exist, and
 /// [`AerieError::Invalid`] when the job is not queued or running.
 pub async fn request_cancel_with_reason(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     job_id: &str,
     reason: CancelReason,
 ) -> Result<()> {
@@ -294,7 +294,7 @@ pub async fn request_cancel_with_reason(
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
-pub async fn pending_cancels(pool: &SqlitePool, machine_id: &str) -> Result<Vec<String>> {
+pub async fn pending_cancels(pool: &AnyPool, machine_id: &str) -> Result<Vec<String>> {
     let rows = sqlx::query(
         "SELECT id FROM jobs WHERE machine_id = $1 AND cancel_requested = 1 \
          AND status IN ('queued', 'running')",
@@ -321,7 +321,7 @@ pub async fn pending_cancels(pool: &SqlitePool, machine_id: &str) -> Result<Vec<
 /// [`AerieError::Integrity`] for a stored reason that the schema does not
 /// allow.
 pub async fn pending_cancel_reasons(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     machine_id: &str,
 ) -> Result<Vec<(String, CancelReason)>> {
     let rows = sqlx::query(
@@ -349,7 +349,7 @@ pub async fn pending_cancel_reasons(
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the update fails.
-pub async fn clear_cancel(pool: &SqlitePool, job_id: &str) -> Result<()> {
+pub async fn clear_cancel(pool: &AnyPool, job_id: &str) -> Result<()> {
     sqlx::query("UPDATE jobs SET cancel_requested = 0, cancel_reason = NULL WHERE id = $1")
         .bind(job_id)
         .execute(pool)
@@ -366,7 +366,7 @@ pub async fn clear_cancel(pool: &SqlitePool, job_id: &str) -> Result<()> {
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
-pub async fn missing_seqs(pool: &SqlitePool, job_id: &str, stream: Stream) -> Result<Vec<i64>> {
+pub async fn missing_seqs(pool: &AnyPool, job_id: &str, stream: Stream) -> Result<Vec<i64>> {
     let rows =
         sqlx::query("SELECT seq FROM job_outputs WHERE job_id = $1 AND stream = $2 ORDER BY seq")
             .bind(job_id)
@@ -400,7 +400,7 @@ pub async fn missing_seqs(pool: &SqlitePool, job_id: &str, stream: Stream) -> Re
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
-pub async fn output_gap(pool: &SqlitePool, job_id: &str) -> Result<bool> {
+pub async fn output_gap(pool: &AnyPool, job_id: &str) -> Result<bool> {
     let gap: Option<i64> = sqlx::query_scalar("SELECT output_gap FROM jobs WHERE id = $1")
         .bind(job_id)
         .fetch_optional(pool)
@@ -413,7 +413,7 @@ pub async fn output_gap(pool: &SqlitePool, job_id: &str) -> Result<bool> {
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the update fails.
-pub async fn mark_output_gap(pool: &SqlitePool, job_id: &str) -> Result<()> {
+pub async fn mark_output_gap(pool: &AnyPool, job_id: &str) -> Result<()> {
     sqlx::query("UPDATE jobs SET output_gap = 1 WHERE id = $1")
         .bind(job_id)
         .execute(pool)
@@ -426,7 +426,7 @@ pub async fn mark_output_gap(pool: &SqlitePool, job_id: &str) -> Result<()> {
 /// # Errors
 ///
 /// Returns [`AerieError::NotFound`] when the job does not exist.
-pub async fn job_status(pool: &SqlitePool, job_id: &str) -> Result<(String, Option<i32>)> {
+pub async fn job_status(pool: &AnyPool, job_id: &str) -> Result<(String, Option<i32>)> {
     let row = sqlx::query("SELECT status, exit_code FROM jobs WHERE id = $1")
         .bind(job_id)
         .fetch_optional(pool)
@@ -442,7 +442,7 @@ pub async fn job_status(pool: &SqlitePool, job_id: &str) -> Result<(String, Opti
 /// The hub dispatches a job to one machine and the agent answers for it. A
 /// message that names a job of a different machine must not write output or
 /// settle the job, even though both halves are authenticated.
-pub async fn require_owner(pool: &SqlitePool, job_id: &str, machine_id: &str) -> Result<()> {
+pub async fn require_owner(pool: &AnyPool, job_id: &str, machine_id: &str) -> Result<()> {
     let owner: Option<String> = sqlx::query_scalar("SELECT machine_id FROM jobs WHERE id = $1")
         .bind(job_id)
         .fetch_optional(pool)
@@ -468,7 +468,7 @@ pub async fn require_owner(pool: &SqlitePool, job_id: &str, machine_id: &str) ->
 ///
 /// Returns a storage error when the update fails, and [`AerieError::NotFound`] for
 /// an unknown job.
-pub async fn set_failure_reason(pool: &SqlitePool, job_id: &str, reason: &str) -> Result<()> {
+pub async fn set_failure_reason(pool: &AnyPool, job_id: &str, reason: &str) -> Result<()> {
     // One line, bounded, because this text reaches an audit row and a terminal.
     let line = reason.lines().next().unwrap_or_default();
     let text: String = line.chars().take(500).collect();
@@ -489,7 +489,7 @@ pub async fn set_failure_reason(pool: &SqlitePool, job_id: &str, reason: &str) -
 /// # Errors
 ///
 /// Returns a storage error when the read fails.
-pub async fn failure_reason(pool: &SqlitePool, job_id: &str) -> Result<Option<String>> {
+pub async fn failure_reason(pool: &AnyPool, job_id: &str) -> Result<Option<String>> {
     Ok(
         sqlx::query_scalar("SELECT failure_reason FROM jobs WHERE id = $1")
             .bind(job_id)
@@ -511,7 +511,7 @@ pub async fn failure_reason(pool: &SqlitePool, job_id: &str) -> Result<Option<St
 ///
 /// Returns a storage error when the read or a write fails.
 pub async fn settle_machine_jobs(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     machine_id: &str,
     reason: &str,
 ) -> Result<Vec<String>> {
@@ -539,7 +539,7 @@ pub fn is_terminal(status: &str) -> bool {
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the update fails.
-pub async fn touch_machine(pool: &SqlitePool, machine_id: &aerie_core::MachineId) -> Result<()> {
+pub async fn touch_machine(pool: &AnyPool, machine_id: &aerie_core::MachineId) -> Result<()> {
     sqlx::query(
         "UPDATE machines SET last_seen = $1, status = 'active' \
          WHERE id = $2 AND status IN ('pending', 'active')",
@@ -556,7 +556,7 @@ pub async fn touch_machine(pool: &SqlitePool, machine_id: &aerie_core::MachineId
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
-pub async fn list_machines(pool: &SqlitePool) -> Result<Vec<MachineRow>> {
+pub async fn list_machines(pool: &AnyPool) -> Result<Vec<MachineRow>> {
     let rows = sqlx::query(
         "SELECT id, status, hostname, os, arch FROM machines ORDER BY created_at DESC, id DESC",
     )
@@ -580,7 +580,7 @@ pub async fn list_machines(pool: &SqlitePool) -> Result<Vec<MachineRow>> {
 /// # Errors
 ///
 /// Returns [`AerieError::NotFound`] when the machine is not enrolled.
-pub async fn machine_status(pool: &SqlitePool, machine_id: &str) -> Result<String> {
+pub async fn machine_status(pool: &AnyPool, machine_id: &str) -> Result<String> {
     let row = sqlx::query("SELECT status FROM machines WHERE id = $1")
         .bind(machine_id)
         .fetch_optional(pool)
@@ -597,11 +597,7 @@ pub async fn machine_status(pool: &SqlitePool, machine_id: &str) -> Result<Strin
 ///
 /// Returns [`AerieError::NotFound`] when the machine is not enrolled, and
 /// [`AerieError::Invalid`] for a status that the schema does not allow.
-pub async fn set_machine_status(
-    pool: &SqlitePool,
-    machine_id: &str,
-    status: &str,
-) -> Result<String> {
+pub async fn set_machine_status(pool: &AnyPool, machine_id: &str, status: &str) -> Result<String> {
     if !matches!(status, "pending" | "active" | "quarantined" | "revoked") {
         return Err(AerieError::Invalid(format!(
             "`{status}` is not a machine status"
@@ -623,7 +619,7 @@ pub async fn set_machine_status(
 /// # Errors
 ///
 /// Returns [`AerieError::NotFound`] when the machine is not enrolled.
-pub async fn machine_integrity(pool: &SqlitePool, machine_id: &str) -> Result<String> {
+pub async fn machine_integrity(pool: &AnyPool, machine_id: &str) -> Result<String> {
     let row = sqlx::query(
         "SELECT COALESCE(integrity_hash, '') AS integrity_hash FROM machines WHERE id = $1",
     )
@@ -644,7 +640,7 @@ pub async fn machine_integrity(pool: &SqlitePool, machine_id: &str) -> Result<St
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the update fails.
-pub async fn record_integrity(pool: &SqlitePool, machine_id: &str, hash: &str) -> Result<()> {
+pub async fn record_integrity(pool: &AnyPool, machine_id: &str, hash: &str) -> Result<()> {
     sqlx::query(
         "UPDATE machines SET integrity_hash = $1 \
          WHERE id = $2 AND (integrity_hash IS NULL OR integrity_hash = '')",
@@ -665,7 +661,7 @@ pub async fn record_integrity(pool: &SqlitePool, machine_id: &str, hash: &str) -
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the insert fails.
-pub async fn ensure_local_machine(pool: &SqlitePool, machine_id: &str) -> Result<()> {
+pub async fn ensure_local_machine(pool: &AnyPool, machine_id: &str) -> Result<()> {
     sqlx::query(
         "INSERT INTO machines (id, name, hostname, os, arch, agent_version, status, created_at) \
          VALUES ($1, $2, $3, $4, $5, $6, 'active', $7) ON CONFLICT (id) DO NOTHING",
@@ -691,7 +687,7 @@ fn local_hostname() -> String {
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the insert fails.
-pub async fn create_job(pool: &SqlitePool, job: &NewJob<'_>, job_id: &str) -> Result<()> {
+pub async fn create_job(pool: &AnyPool, job: &NewJob<'_>, job_id: &str) -> Result<()> {
     let argv_json =
         serde_json::to_string(job.argv).map_err(|e| AerieError::Invalid(format!("argv: {e}")))?;
     sqlx::query(
@@ -722,7 +718,7 @@ pub async fn create_job(pool: &SqlitePool, job: &NewJob<'_>, job_id: &str) -> Re
 /// # Errors
 ///
 /// Returns [`AerieError::NotFound`] when the job does not exist.
-pub async fn mark_running(pool: &SqlitePool, job_id: &str) -> Result<()> {
+pub async fn mark_running(pool: &AnyPool, job_id: &str) -> Result<()> {
     let result = sqlx::query(
         "UPDATE jobs SET status = 'running', started_at = $1 WHERE id = $2 AND status = 'queued'",
     )
@@ -746,7 +742,7 @@ pub async fn mark_running(pool: &SqlitePool, job_id: &str) -> Result<()> {
 /// Returns [`AerieError::Invalid`] for a bad sequence number and
 /// [`AerieError::Storage`] when the write fails.
 pub async fn append_output(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     spill_root: &Path,
     job_id: &str,
     seq: i64,
@@ -827,7 +823,7 @@ struct ChunkRow<'a> {
     chunk_sha256: &'a str,
 }
 
-async fn insert_row(pool: &SqlitePool, row: ChunkRow<'_>) -> Result<()> {
+async fn insert_row(pool: &AnyPool, row: ChunkRow<'_>) -> Result<()> {
     let ChunkRow {
         job_id,
         seq,
@@ -922,7 +918,7 @@ async fn trim_to_cap(path: &Path, cap: u64) -> Result<()> {
 ///
 /// Returns [`AerieError::Storage`] when a read fails.
 pub async fn read_tail(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     job_id: &str,
     stream: Stream,
     max_bytes: usize,
@@ -973,7 +969,7 @@ pub async fn read_tail(
 ///
 /// Returns [`AerieError::Storage`] when the update fails.
 pub async fn finish_job(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     job_id: &str,
     status: JobStatus,
     exit_code: Option<i32>,
@@ -1093,7 +1089,7 @@ mod tests {
         .unwrap();
     }
 
-    async fn new_job(pool: &SqlitePool, machine: &str) -> String {
+    async fn new_job(pool: &AnyPool, machine: &str) -> String {
         let id = uuid::Uuid::new_v4().to_string();
         create_job(
             pool,

@@ -13,7 +13,7 @@
 use aerie_core::hash::{hex_encode, sha256};
 use aerie_core::{AerieError, MachineId, Result, UserId, now_unix};
 use rand::RngCore;
-use sqlx::{Row, SqlitePool};
+use sqlx::{AnyPool, Row};
 
 /// The number of random bytes in a token or a secret.
 pub const SECRET_BYTES: usize = 32;
@@ -101,7 +101,7 @@ fn check_token_shape(token: &str) -> Result<()> {
 /// Returns [`AerieError::Invalid`] when the lifetime is not positive, and
 /// [`AerieError::Storage`] when the insert fails.
 pub async fn issue_token(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     created_by: &UserId,
     lifetime_secs: i64,
 ) -> Result<IssuedToken> {
@@ -139,7 +139,7 @@ pub async fn issue_token(
 ///
 /// The update is conditional, so two agents that race with the same token
 /// cannot both succeed.
-async fn spend_token(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, token: &str) -> Result<()> {
+async fn spend_token(tx: &mut sqlx::Transaction<'_, sqlx::Any>, token: &str) -> Result<()> {
     check_token_shape(token)?;
     let now = now_unix();
     let result = sqlx::query(
@@ -174,7 +174,7 @@ async fn spend_token(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, token: &str) 
 /// Returns [`AerieError::Invalid`] for a bad token, and
 /// [`AerieError::Storage`] when a write fails.
 pub async fn enrol_machine(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     token: &str,
     attempt: &str,
     request: &EnrolRequest,
@@ -228,7 +228,7 @@ pub async fn enrol_machine(
 }
 
 /// Takes over a machine row that an earlier attempt created and never used.
-async fn reclaim(pool: &SqlitePool, token: &str, attempt: &str) -> Result<Enrolled> {
+async fn reclaim(pool: &AnyPool, token: &str, attempt: &str) -> Result<Enrolled> {
     let now = now_unix();
     let row = sqlx::query(
         "SELECT t.machine_id, t.used_at, m.status, m.last_seen, m.enrolment_attempt \
@@ -276,7 +276,7 @@ async fn reclaim(pool: &SqlitePool, token: &str, attempt: &str) -> Result<Enroll
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
 pub async fn verify_machine_secret(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     machine_id: &MachineId,
     secret: &str,
 ) -> Result<bool> {
@@ -303,7 +303,7 @@ pub async fn verify_machine_secret(
 ///
 /// Returns [`AerieError::NotFound`] for an unknown machine, and
 /// [`AerieError::Storage`] when the write fails.
-pub async fn rotate_secret(pool: &SqlitePool, machine_id: &MachineId) -> Result<String> {
+pub async fn rotate_secret(pool: &AnyPool, machine_id: &MachineId) -> Result<String> {
     let secret = random_secret();
     let result = sqlx::query(
         "UPDATE machine_secrets SET secret_hash = $1, rotated_at = $2 WHERE machine_id = $3",
@@ -324,7 +324,7 @@ pub async fn rotate_secret(pool: &SqlitePool, machine_id: &MachineId) -> Result<
 /// # Errors
 ///
 /// Returns [`AerieError::NotFound`] for an unknown machine.
-pub async fn revoke_machine(pool: &SqlitePool, machine_id: &MachineId) -> Result<()> {
+pub async fn revoke_machine(pool: &AnyPool, machine_id: &MachineId) -> Result<()> {
     let mut tx = pool.begin().await?;
     let result =
         sqlx::query("UPDATE machines SET status = 'revoked', revoked_at = $1 WHERE id = $2")
@@ -352,7 +352,7 @@ pub async fn revoke_machine(pool: &SqlitePool, machine_id: &MachineId) -> Result
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the update fails.
-pub async fn prune_pending(pool: &SqlitePool, older_than_secs: i64) -> Result<u64> {
+pub async fn prune_pending(pool: &AnyPool, older_than_secs: i64) -> Result<u64> {
     if older_than_secs < 0 {
         return Err(AerieError::Invalid(
             "the age must not be negative".to_owned(),

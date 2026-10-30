@@ -5,7 +5,7 @@
 //! `settings` table, and each machine certificate lives in `machine_certs`.
 
 use aerie_core::{AerieError, Result, now_unix};
-use sqlx::{Row, SqlitePool};
+use sqlx::{AnyPool, Row};
 
 /// The settings key of the authority certificate.
 const CA_CERT: &str = "pki.ca_cert";
@@ -25,7 +25,7 @@ pub struct MachineCert {
 }
 
 /// Writes one settings value.
-async fn put_setting(conn: &mut sqlx::SqliteConnection, key: &str, value: &str) -> Result<()> {
+async fn put_setting(conn: &mut sqlx::AnyConnection, key: &str, value: &str) -> Result<()> {
     sqlx::query(
         "INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, $3) \
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
@@ -39,7 +39,7 @@ async fn put_setting(conn: &mut sqlx::SqliteConnection, key: &str, value: &str) 
 }
 
 /// Returns one settings value.
-async fn get_setting(pool: &SqlitePool, key: &str) -> Result<Option<String>> {
+async fn get_setting(pool: &AnyPool, key: &str) -> Result<Option<String>> {
     let row = sqlx::query("SELECT value FROM settings WHERE key = $1")
         .bind(key)
         .fetch_optional(pool)
@@ -59,7 +59,7 @@ async fn get_setting(pool: &SqlitePool, key: &str) -> Result<Option<String>> {
 ///
 /// Returns [`AerieError::Invalid`] when either value is empty, and
 /// [`AerieError::Storage`] when the write fails.
-pub async fn save_ca(pool: &SqlitePool, cert_pem: &str, key_pem: &str) -> Result<()> {
+pub async fn save_ca(pool: &AnyPool, cert_pem: &str, key_pem: &str) -> Result<()> {
     if cert_pem.trim().is_empty() || key_pem.trim().is_empty() {
         return Err(AerieError::Invalid(
             "a certificate authority needs a certificate and a key".to_owned(),
@@ -77,7 +77,7 @@ pub async fn save_ca(pool: &SqlitePool, cert_pem: &str, key_pem: &str) -> Result
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
-pub async fn load_ca(pool: &SqlitePool) -> Result<Option<(String, String)>> {
+pub async fn load_ca(pool: &AnyPool) -> Result<Option<(String, String)>> {
     let cert = get_setting(pool, CA_CERT).await?;
     let key = get_setting(pool, CA_KEY).await?;
     match (cert, key) {
@@ -95,7 +95,7 @@ pub async fn load_ca(pool: &SqlitePool) -> Result<Option<(String, String)>> {
 /// Returns [`AerieError::Invalid`] when the machine identifier or the
 /// certificate is empty, and [`AerieError::Storage`] when the write fails.
 pub async fn save_machine_cert(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     machine_id: &str,
     cert_pem: &str,
     not_after: i64,
@@ -129,7 +129,7 @@ pub async fn save_machine_cert(
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
-pub async fn machine_cert(pool: &SqlitePool, machine_id: &str) -> Result<Option<MachineCert>> {
+pub async fn machine_cert(pool: &AnyPool, machine_id: &str) -> Result<Option<MachineCert>> {
     let row =
         sqlx::query("SELECT cert_pem, not_after, revoked FROM machine_certs WHERE machine_id = $1")
             .bind(machine_id.trim())
@@ -152,7 +152,7 @@ pub async fn machine_cert(pool: &SqlitePool, machine_id: &str) -> Result<Option<
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the write fails.
-pub async fn revoke_machine_cert(pool: &SqlitePool, machine_id: &str) -> Result<bool> {
+pub async fn revoke_machine_cert(pool: &AnyPool, machine_id: &str) -> Result<bool> {
     let result = sqlx::query("UPDATE machine_certs SET revoked = 1 WHERE machine_id = $1")
         .bind(machine_id.trim())
         .execute(pool)

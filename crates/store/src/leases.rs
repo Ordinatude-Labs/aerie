@@ -5,7 +5,7 @@
 //! because the holder died is free for the next process to take over.
 
 use aerie_core::{AerieError, Result};
-use sqlx::SqlitePool;
+use sqlx::AnyPool;
 
 /// Takes the lease, or reports who holds it.
 ///
@@ -15,13 +15,7 @@ use sqlx::SqlitePool;
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the write fails.
-pub async fn acquire(
-    pool: &SqlitePool,
-    name: &str,
-    holder: &str,
-    now: i64,
-    ttl: i64,
-) -> Result<bool> {
+pub async fn acquire(pool: &AnyPool, name: &str, holder: &str, now: i64, ttl: i64) -> Result<bool> {
     if ttl <= 0 {
         return Err(AerieError::Invalid(
             "a lease needs a positive lifetime".to_owned(),
@@ -47,7 +41,7 @@ pub async fn acquire(
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
-pub async fn holder(pool: &SqlitePool, name: &str) -> Result<Option<(String, i64)>> {
+pub async fn holder(pool: &AnyPool, name: &str) -> Result<Option<(String, i64)>> {
     let row: Option<(String, i64)> =
         sqlx::query_as("SELECT holder, expires_at FROM leases WHERE name = $1")
             .bind(name)
@@ -61,7 +55,7 @@ pub async fn holder(pool: &SqlitePool, name: &str) -> Result<Option<(String, i64
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the delete fails.
-pub async fn release(pool: &SqlitePool, name: &str, holder: &str) -> Result<()> {
+pub async fn release(pool: &AnyPool, name: &str, holder: &str) -> Result<()> {
     sqlx::query("DELETE FROM leases WHERE name = $1 AND holder = $2")
         .bind(name)
         .bind(holder)

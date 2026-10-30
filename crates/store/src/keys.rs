@@ -17,7 +17,7 @@ use aerie_core::{AerieError, Result, SecretValue, now_unix};
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use rand::RngCore;
-use sqlx::{Row, SqlitePool};
+use sqlx::{AnyPool, Row};
 
 use crate::secret_store::SecretStore;
 
@@ -104,7 +104,7 @@ struct DataKey {
 
 /// The sealer for one class of data.
 pub struct ClassKeyring<'a> {
-    pool: &'a SqlitePool,
+    pool: &'a AnyPool,
     master: &'a SecretStore,
     class: KeyClass,
 }
@@ -112,7 +112,7 @@ pub struct ClassKeyring<'a> {
 impl<'a> ClassKeyring<'a> {
     /// Creates a keyring for one class.
     #[must_use]
-    pub const fn new(pool: &'a SqlitePool, master: &'a SecretStore, class: KeyClass) -> Self {
+    pub const fn new(pool: &'a AnyPool, master: &'a SecretStore, class: KeyClass) -> Self {
         Self {
             pool,
             master,

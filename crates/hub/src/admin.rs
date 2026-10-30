@@ -929,7 +929,7 @@ pub(crate) fn release_action(machine: Option<&str>) -> Vec<String> {
 /// The hub has no machine identity of its own. A hub host that also runs the
 /// agent has one, and the local machine row carries the host name. A global
 /// release uses that row, because an approval always belongs to a machine.
-pub(crate) async fn hub_machine_id(pool: &sqlx::SqlitePool) -> Result<Option<String>> {
+pub(crate) async fn hub_machine_id(pool: &sqlx::AnyPool) -> Result<Option<String>> {
     let hostname = aerie_core::host::host_name_or_unknown();
     let id: Option<String> = sqlx::query_scalar(
         "SELECT id FROM machines WHERE hostname = $1 AND status = 'active' \

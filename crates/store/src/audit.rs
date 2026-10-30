@@ -10,7 +10,7 @@
 use aerie_core::{AerieError, Result, hash, now_unix};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::{Row, SqlitePool};
+use sqlx::{AnyPool, Row};
 
 /// One audit row, as an export carries it.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -43,7 +43,7 @@ pub struct AuditRow {
 ///
 /// Returns [`AerieError::Invalid`] when `limit` is outside `1..=100_000`, and a
 /// storage error when the query fails.
-pub async fn rows_after(pool: &SqlitePool, after: i64, limit: i64) -> Result<Vec<AuditRow>> {
+pub async fn rows_after(pool: &AnyPool, after: i64, limit: i64) -> Result<Vec<AuditRow>> {
     if !(1..=100_000).contains(&limit) {
         return Err(AerieError::Invalid(format!(
             "a read of {limit} audit rows is outside 1..=100000"
@@ -139,7 +139,7 @@ pub struct AuditVerification {
 /// Returns [`AerieError::Storage`] when the insert fails, and
 /// [`AerieError::Invalid`] when the detail cannot be written as JSON.
 pub async fn append_audit(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     actor_user_id: Option<&str>,
     machine_id: Option<&str>,
     action: &str,
@@ -200,7 +200,7 @@ pub async fn append_audit(
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
-pub async fn verify_chain(pool: &SqlitePool) -> Result<AuditVerification> {
+pub async fn verify_chain(pool: &AnyPool) -> Result<AuditVerification> {
     let rows = sqlx::query(
         "SELECT id, ts, actor_user_id, machine_id, action, detail_json, prev_hash, hash \
          FROM audit_events ORDER BY id ASC",

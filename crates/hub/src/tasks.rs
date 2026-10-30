@@ -15,7 +15,7 @@ use aerie_core::{AerieError, JobId, MachineId, Result, now_unix};
 use aerie_policy::{CapabilitySet, Classified, PolicyBundle, PolicyEngine, RiskClass};
 use aerie_store::jobs::{self, NewJob, Stream};
 use serde::Deserialize;
-use sqlx::SqlitePool;
+use sqlx::AnyPool;
 
 use crate::transport::HubContext;
 
@@ -248,7 +248,7 @@ pub async fn dispatch_children(context: &Arc<HubContext>, parent_id: &str) -> Re
 ///
 /// [`aerie_store::tasks::Task`] does not carry the payload, so this reads the
 /// row that [`aerie_store::tasks::create`] wrote.
-async fn payload_text(pool: &SqlitePool, task_id: &str) -> Result<String> {
+async fn payload_text(pool: &AnyPool, task_id: &str) -> Result<String> {
     sqlx::query_scalar("SELECT payload_json FROM tasks WHERE id = $1")
         .bind(task_id)
         .fetch_optional(pool)
@@ -260,7 +260,7 @@ async fn payload_text(pool: &SqlitePool, task_id: &str) -> Result<String> {
 ///
 /// The store writes a result only when a task ends, so a running task needs
 /// this direct write.
-async fn set_result(pool: &SqlitePool, task_id: &str, result: &str) -> Result<()> {
+async fn set_result(pool: &AnyPool, task_id: &str, result: &str) -> Result<()> {
     sqlx::query("UPDATE tasks SET result_json = $1, updated_at = $2 WHERE id = $3")
         .bind(result)
         .bind(now_unix())
@@ -271,7 +271,7 @@ async fn set_result(pool: &SqlitePool, task_id: &str, result: &str) -> Result<()
 }
 
 /// Returns the identifier of the first active machine, when one exists.
-async fn first_active(pool: &SqlitePool) -> Result<Option<String>> {
+async fn first_active(pool: &AnyPool) -> Result<Option<String>> {
     Ok(jobs::list_machines(pool)
         .await?
         .into_iter()
@@ -280,11 +280,7 @@ async fn first_active(pool: &SqlitePool) -> Result<Option<String>> {
 }
 
 /// Returns the reason that a machine may take no work, when there is one.
-async fn unavailable(
-    pool: &SqlitePool,
-    task_id: &str,
-    machine: &str,
-) -> Result<Option<AerieError>> {
+async fn unavailable(pool: &AnyPool, task_id: &str, machine: &str) -> Result<Option<AerieError>> {
     if let Some(hold) = aerie_store::fleet::hold(pool).await? {
         return Ok(Some(AerieError::Busy(format!(
             "task {task_id} cannot go to machine {machine}: the fleet is on hold: {}",
@@ -313,7 +309,7 @@ async fn unavailable(
 /// the policy engine, the approval record, and the artefact check. The gate is
 /// repeated here because the admin queue is private to its module.
 async fn queue_job(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     task_id: &str,
     machine: &str,
     argv: &[String],

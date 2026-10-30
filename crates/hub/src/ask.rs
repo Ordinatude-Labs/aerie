@@ -8,7 +8,7 @@ use aerie_core::{AerieError, Result};
 use aerie_llm::Message;
 use aerie_store::{append_audit, bundles, conversations, fleet, jobs};
 use serde_json::json;
-use sqlx::SqlitePool;
+use sqlx::AnyPool;
 
 /// The most recent messages that one call sends as context.
 pub const HISTORY_LIMIT: i64 = 40;
@@ -22,7 +22,7 @@ pub struct Context<'a> {
     /// The provider call path.
     pub provider: &'a crate::provider::Context<'a>,
     /// The store pool.
-    pub pool: &'a SqlitePool,
+    pub pool: &'a AnyPool,
     /// The owner of the conversation.
     pub owner_user_id: &'a str,
 }
@@ -37,7 +37,7 @@ pub struct Context<'a> {
 /// Returns [`AerieError::NotFound`] when the conversation does not exist or
 /// belongs to another owner, and [`AerieError::Storage`] when a query fails.
 pub async fn resolve(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     owner_user_id: &str,
     conversation: Option<&str>,
     prompt: &str,
@@ -129,7 +129,7 @@ pub async fn ask(
 ///
 /// A failed read yields the default value for that fact and a warning, so the
 /// turn continues with the facts that the hub can read.
-async fn facts(pool: &SqlitePool) -> crate::prompt::Facts {
+async fn facts(pool: &AnyPool) -> crate::prompt::Facts {
     let machines = match jobs::list_machines(pool).await {
         Ok(rows) => {
             let active = rows.iter().filter(|row| row.status == "active").count();

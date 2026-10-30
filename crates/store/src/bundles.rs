@@ -4,7 +4,7 @@
 //! version cannot be audited, so this module refuses to start one.
 
 use aerie_core::{AerieError, Result, now_unix};
-use sqlx::{Row, SqlitePool};
+use sqlx::{AnyPool, Row};
 
 /// The status of a bundle row.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -49,7 +49,7 @@ pub struct BundleRef {
 /// Returns [`AerieError::Storage`] on a duplicate name and version or a failed
 /// insert.
 pub async fn record_policy_bundle(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     name: &str,
     version: &str,
     sha256: &str,
@@ -65,7 +65,7 @@ pub async fn record_policy_bundle(
 /// Returns [`AerieError::Storage`] on a duplicate name and version or a failed
 /// insert.
 pub async fn record_prompt_bundle(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     name: &str,
     version: &str,
     sha256: &str,
@@ -75,7 +75,7 @@ pub async fn record_prompt_bundle(
 }
 
 async fn record(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     table: &str,
     name: &str,
     version: &str,
@@ -107,7 +107,7 @@ async fn record(
 /// # Errors
 ///
 /// Returns [`AerieError::NotFound`] when no applied bundle exists.
-pub async fn applied_policy_bundle(pool: &SqlitePool, name: &str) -> Result<BundleRef> {
+pub async fn applied_policy_bundle(pool: &AnyPool, name: &str) -> Result<BundleRef> {
     applied(pool, "policy_bundles", name).await
 }
 
@@ -116,11 +116,11 @@ pub async fn applied_policy_bundle(pool: &SqlitePool, name: &str) -> Result<Bund
 /// # Errors
 ///
 /// Returns [`AerieError::NotFound`] when no applied bundle exists.
-pub async fn applied_prompt_bundle(pool: &SqlitePool, name: &str) -> Result<BundleRef> {
+pub async fn applied_prompt_bundle(pool: &AnyPool, name: &str) -> Result<BundleRef> {
     applied(pool, "prompt_bundles", name).await
 }
 
-async fn applied(pool: &SqlitePool, table: &str, name: &str) -> Result<BundleRef> {
+async fn applied(pool: &AnyPool, table: &str, name: &str) -> Result<BundleRef> {
     let sql = format!(
         "SELECT id, name, version, manifest_sha256 FROM {table} WHERE name = $1 AND status = 'applied' ORDER BY applied_at DESC LIMIT 1"
     );
@@ -147,7 +147,7 @@ async fn applied(pool: &SqlitePool, table: &str, name: &str) -> Result<BundleRef
 /// Returns [`AerieError::NotFound`] when a bundle is not applied, and
 /// [`AerieError::Invalid`] when a version does not match.
 pub async fn start_run(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     conversation_id: Option<&str>,
     policy: (&str, &str),
     prompt: (&str, &str),

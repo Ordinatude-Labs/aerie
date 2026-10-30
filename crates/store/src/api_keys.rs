@@ -11,7 +11,7 @@
 use aerie_core::hash::{hex_encode, sha256};
 use aerie_core::{AerieError, Result, now_unix};
 use rand::RngCore;
-use sqlx::{Row, SqlitePool};
+use sqlx::{AnyPool, Row};
 
 /// The number of random bytes in a key.
 pub const KEY_BYTES: usize = 32;
@@ -81,7 +81,7 @@ pub fn hash_token(token: &str) -> String {
 ///
 /// Returns [`AerieError::Invalid`] when the label is empty, and
 /// [`AerieError::Storage`] when the insert fails.
-pub async fn issue(pool: &SqlitePool, user_id: &str, label: &str) -> Result<Issued> {
+pub async fn issue(pool: &AnyPool, user_id: &str, label: &str) -> Result<Issued> {
     issue_with(pool, user_id, label, false).await
 }
 
@@ -90,12 +90,7 @@ pub async fn issue(pool: &SqlitePool, user_id: &str, label: &str) -> Result<Issu
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the insert fails.
-pub async fn issue_with(
-    pool: &SqlitePool,
-    user_id: &str,
-    label: &str,
-    admin: bool,
-) -> Result<Issued> {
+pub async fn issue_with(pool: &AnyPool, user_id: &str, label: &str, admin: bool) -> Result<Issued> {
     let label = label.trim();
     if label.is_empty() {
         return Err(AerieError::Invalid("an API key needs a label".to_owned()));
@@ -142,7 +137,7 @@ pub struct Verified {
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the query or the update fails.
-pub async fn verify(pool: &SqlitePool, token: &str) -> Result<Option<Verified>> {
+pub async fn verify(pool: &AnyPool, token: &str) -> Result<Option<Verified>> {
     let computed = hash_token(token);
     let row = sqlx::query(
         "SELECT id, user_id, secret_hash, models_json, machines_json, admin FROM api_keys \
@@ -193,7 +188,7 @@ fn parse_list(text: Option<&str>) -> Result<Vec<String>> {
 /// Returns [`AerieError::Invalid`] for an empty entry, and [`AerieError::NotFound`]
 /// for an unknown key.
 pub async fn set_scopes(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     id: &str,
     models: &[String],
     machines: &[String],
@@ -235,7 +230,7 @@ pub async fn set_scopes(
 ///
 /// Returns [`AerieError::NotFound`] for an unknown key, and
 /// [`AerieError::Storage`] when the update fails.
-pub async fn revoke(pool: &SqlitePool, id: &str) -> Result<()> {
+pub async fn revoke(pool: &AnyPool, id: &str) -> Result<()> {
     let result =
         sqlx::query("UPDATE api_keys SET revoked_at = COALESCE(revoked_at, $1) WHERE id = $2")
             .bind(now_unix())
@@ -255,7 +250,7 @@ pub async fn revoke(pool: &SqlitePool, id: &str) -> Result<()> {
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
-pub async fn list(pool: &SqlitePool) -> Result<Vec<(String, String, String, Option<i64>)>> {
+pub async fn list(pool: &AnyPool) -> Result<Vec<(String, String, String, Option<i64>)>> {
     let rows = sqlx::query(
         "SELECT id, label, hint, revoked_at FROM api_keys ORDER BY created_at ASC, id ASC",
     )

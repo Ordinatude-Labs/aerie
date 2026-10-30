@@ -29,7 +29,7 @@ use aerie_openai_api::{
 use aerie_policy::{CapabilitySet, PolicyBundle};
 use aerie_store::Store;
 use serde_json::{Value, json};
-use sqlx::SqlitePool;
+use sqlx::AnyPool;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
@@ -208,7 +208,7 @@ pub trait Api: Send + Sync {
     ///
     /// The default keeps a test free of a store. The listener writes a row only
     /// when the pool is present.
-    fn pool(&self) -> Option<&SqlitePool> {
+    fn pool(&self) -> Option<&AnyPool> {
         None
     }
 
@@ -224,7 +224,7 @@ pub trait Api: Send + Sync {
 /// The production implementation: the store for keys and the provider for
 /// replies.
 struct Hub {
-    pool: SqlitePool,
+    pool: AnyPool,
     broker: crate::broker::Broker,
     /// The provider, when one is configured. A hub that serves only the user
     /// interface and the webhooks has none, and every model request says so
@@ -234,7 +234,7 @@ struct Hub {
 }
 
 impl Hub {
-    fn new(pool: SqlitePool, config: Option<Config>, requests_per_minute: u32) -> Self {
+    fn new(pool: AnyPool, config: Option<Config>, requests_per_minute: u32) -> Self {
         Self {
             pool,
             broker: crate::broker::Broker::new(),
@@ -318,7 +318,7 @@ impl Api for Hub {
         crate::provider::embed(&provider, input).await
     }
 
-    fn pool(&self) -> Option<&SqlitePool> {
+    fn pool(&self) -> Option<&AnyPool> {
         Some(&self.pool)
     }
 
@@ -1582,7 +1582,7 @@ async fn forward_stream(url: &str, authorization: &str, body: &[u8]) -> Response
 ///
 /// When the gate refuses the proposal, the reply holds one sentence of content
 /// and no call, so a client is never handed a call that the hub would refuse.
-async fn tool_reply(model: &str, reply: &str, pool: Option<&sqlx::SqlitePool>) -> Option<Response> {
+async fn tool_reply(model: &str, reply: &str, pool: Option<&sqlx::AnyPool>) -> Option<Response> {
     let proposal = crate::planner::parse(reply).ok()?;
     let bundle = PolicyBundle::from_json(crate::cli::DEFAULT_POLICY_BUNDLE).ok()?;
     let capabilities = CapabilitySet::baseline();
@@ -1961,7 +1961,7 @@ mod tests {
     struct Fake {
         prompts: Mutex<Vec<(String, String)>>,
         reply: String,
-        pool: Option<SqlitePool>,
+        pool: Option<AnyPool>,
         endpoint: Option<FakeEndpoint>,
         /// The requests that this fake accepts per key before it refuses, or
         /// `None` for no limit.
@@ -2078,7 +2078,7 @@ mod tests {
                 .collect())
         }
 
-        fn pool(&self) -> Option<&SqlitePool> {
+        fn pool(&self) -> Option<&AnyPool> {
             self.pool.as_ref()
         }
     }
@@ -2361,7 +2361,7 @@ mod tests {
     }
 
     /// Returns the action and the detail JSON of each audit row in order.
-    async fn audit_rows(pool: &SqlitePool) -> Vec<(String, String)> {
+    async fn audit_rows(pool: &AnyPool) -> Vec<(String, String)> {
         sqlx::query_as("SELECT action, detail_json FROM audit_events ORDER BY id")
             .fetch_all(pool)
             .await

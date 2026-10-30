@@ -7,7 +7,7 @@
 //! caller that wants the last few turns pays for those rows only.
 
 use aerie_core::{AerieError, ConversationId, Result, now_unix};
-use sqlx::{Row, SqlitePool};
+use sqlx::{AnyPool, Row};
 
 /// Creates a conversation for an owner and returns its identifier.
 ///
@@ -16,7 +16,7 @@ use sqlx::{Row, SqlitePool};
 /// Returns [`AerieError::Invalid`] when the title is empty and
 /// [`AerieError::Storage`] when the insert fails, for example when the owner
 /// does not exist.
-pub async fn create(pool: &SqlitePool, owner_user_id: &str, title: &str) -> Result<String> {
+pub async fn create(pool: &AnyPool, owner_user_id: &str, title: &str) -> Result<String> {
     let title = title.trim();
     if title.is_empty() {
         return Err(AerieError::Invalid(
@@ -47,7 +47,7 @@ pub async fn create(pool: &SqlitePool, owner_user_id: &str, title: &str) -> Resu
 /// [`AerieError::Storage`] when the insert fails, for example when the
 /// conversation does not exist.
 pub async fn append(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     conversation_id: &str,
     role: &str,
     content: &str,
@@ -82,7 +82,7 @@ pub async fn append(
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
 pub async fn history(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     conversation_id: &str,
     limit: i64,
 ) -> Result<Vec<(String, String)>> {

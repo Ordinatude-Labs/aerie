@@ -143,18 +143,18 @@ pub fn probe() -> Result<String> {
 ///
 /// Returns [`AerieError::Crypto`] when the store refuses the write, and
 /// [`AerieError::Storage`] when the insert fails.
-pub async fn enrol_keystore(pool: &sqlx::SqlitePool, user: &str, master: &[u8; 32]) -> Result<i64> {
+pub async fn enrol_keystore(pool: &sqlx::AnyPool, user: &str, master: &[u8; 32]) -> Result<i64> {
     store_master(user, master)?;
-    let result = sqlx::query(
+    let id: i64 = sqlx::query_scalar(
         "INSERT INTO key_envelopes \
          (method, label, kdf, kdf_params, salt_hex, wrapped_key, verifier, created_at) \
-         VALUES ('keystore', $1, 'none', '', '', '', '', $2)",
+         VALUES ('keystore', $1, 'none', '', '', '', '', $2) RETURNING id",
     )
     .bind(user)
     .bind(aerie_core::now_unix())
-    .execute(pool)
+    .fetch_one(pool)
     .await?;
-    Ok(result.last_insert_rowid())
+    Ok(id)
 }
 
 /// Reads the master key from the platform store for the newest live envelope.
@@ -163,7 +163,7 @@ pub async fn enrol_keystore(pool: &sqlx::SqlitePool, user: &str, master: &[u8; 3
 ///
 /// Returns [`AerieError::NotFound`] when no envelope or no entry exists, and
 /// [`AerieError::Crypto`] when the stored value is not a key.
-pub async fn unlock_keystore(pool: &sqlx::SqlitePool) -> Result<[u8; 32]> {
+pub async fn unlock_keystore(pool: &sqlx::AnyPool) -> Result<[u8; 32]> {
     let user: String = sqlx::query_scalar(
         "SELECT label FROM key_envelopes \
          WHERE method = 'keystore' AND revoked_at IS NULL ORDER BY id DESC LIMIT 1",

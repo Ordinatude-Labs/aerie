@@ -19,7 +19,7 @@
 //! [`record`] stores `unknown` and the source `unknown` in that case.
 
 use aerie_core::{AerieError, Result, now_unix};
-use sqlx::{Row as SqlRow, SqlitePool};
+use sqlx::{AnyPool, Row as SqlRow};
 
 /// The family value that means "not known".
 pub const UNKNOWN: &str = "unknown";
@@ -83,7 +83,7 @@ pub struct Row {
 /// The columns that [`Row`] needs, in the order of [`row_from`].
 const COLUMNS: &str = "model, family, source, created_at";
 
-fn row_from(row: &sqlx::sqlite::SqliteRow) -> Result<Row> {
+fn row_from(row: &sqlx::any::AnyRow) -> Result<Row> {
     Ok(Row {
         model: row.try_get("model")?,
         family: row.try_get("family")?,
@@ -118,7 +118,7 @@ fn normalise(family: Option<&str>, source: Source) -> (&str, Source) {
 /// Returns [`AerieError::Invalid`] when the model name is blank, and
 /// [`AerieError::Storage`] when the write fails.
 pub async fn record(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     model: &str,
     family: Option<&str>,
     source: Source,
@@ -154,7 +154,7 @@ pub async fn record(
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
-pub async fn family_of(pool: &SqlitePool, model: &str) -> Result<String> {
+pub async fn family_of(pool: &AnyPool, model: &str) -> Result<String> {
     let family: Option<String> =
         sqlx::query_scalar("SELECT family FROM model_family WHERE model = $1")
             .bind(model.trim())
@@ -175,7 +175,7 @@ pub async fn family_of(pool: &SqlitePool, model: &str) -> Result<String> {
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when a query fails.
-pub async fn same_family(pool: &SqlitePool, one: &str, other: &str) -> Result<bool> {
+pub async fn same_family(pool: &AnyPool, one: &str, other: &str) -> Result<bool> {
     let one_family = family_of(pool, one).await?;
     let other_family = family_of(pool, other).await?;
     Ok(one_family == other_family || one_family == UNKNOWN || other_family == UNKNOWN)
@@ -191,7 +191,7 @@ pub async fn same_family(pool: &SqlitePool, one: &str, other: &str) -> Result<bo
 ///
 /// Returns [`AerieError::PolicyDenied`] when the two models share a family,
 /// and [`AerieError::Storage`] when a query fails.
-pub async fn independent(pool: &SqlitePool, verifier: &str, worker: &str) -> Result<()> {
+pub async fn independent(pool: &AnyPool, verifier: &str, worker: &str) -> Result<()> {
     if !same_family(pool, verifier, worker).await? {
         return Ok(());
     }
@@ -208,7 +208,7 @@ pub async fn independent(pool: &SqlitePool, verifier: &str, worker: &str) -> Res
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
-pub async fn list(pool: &SqlitePool) -> Result<Vec<Row>> {
+pub async fn list(pool: &AnyPool) -> Result<Vec<Row>> {
     let rows = sqlx::query(&format!(
         "SELECT {COLUMNS} FROM model_family ORDER BY model ASC"
     ))

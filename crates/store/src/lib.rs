@@ -72,14 +72,14 @@ pub use secret_store::{MasterKey, SecretStore};
 /// A crate-visible fixture builder keeps every test insert in one place, so a
 /// schema change breaks one file instead of ten.
 pub mod test_support {
-    use sqlx::SqlitePool;
+    use sqlx::AnyPool;
 
     /// Returns the identifier of the newest job, when one exists.
     ///
     /// # Errors
     ///
     /// Returns [`crate::AerieError::Storage`] when the query fails.
-    pub async fn newest_job_id(pool: &SqlitePool) -> Result<String, sqlx::Error> {
+    pub async fn newest_job_id(pool: &AnyPool) -> Result<String, sqlx::Error> {
         let id: String =
             sqlx::query_scalar("SELECT id FROM jobs ORDER BY created_at DESC, id DESC LIMIT 1")
                 .fetch_one(pool)
@@ -88,7 +88,7 @@ pub mod test_support {
     }
 
     /// Returns the number of jobs.
-    pub async fn job_count(pool: &SqlitePool) -> i64 {
+    pub async fn job_count(pool: &AnyPool) -> i64 {
         sqlx::query_scalar("SELECT COUNT(*) FROM jobs")
             .fetch_one(pool)
             .await
@@ -96,7 +96,7 @@ pub mod test_support {
     }
 
     /// Inserts an active machine with a generated secret hash.
-    pub async fn insert_machine(pool: &SqlitePool, machine_id: &str) {
+    pub async fn insert_machine(pool: &AnyPool, machine_id: &str) {
         let _ = sqlx::query(
             "INSERT INTO machines (id, name, hostname, os, arch, agent_version, status, created_at) \
              VALUES ($1, 'test', 'host', 'linux', 'x86_64', '0', 'active', 0)",

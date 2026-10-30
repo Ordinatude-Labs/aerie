@@ -14,7 +14,7 @@
 use std::path::Path;
 
 use aerie_core::{AerieError, Result, now_unix};
-use sqlx::{Row, SqlitePool};
+use sqlx::{AnyPool, Row};
 
 /// The binaries that install software. A system package manager is R3.
 ///
@@ -49,7 +49,7 @@ pub struct Record {
 ///
 /// Returns [`AerieError::Storage`] when the upsert fails.
 pub async fn record(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     path: &Path,
     sha256: &str,
     signature_hex: &str,
@@ -80,7 +80,7 @@ pub async fn record(
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
-pub async fn verified(pool: &SqlitePool, path: &Path) -> Result<Option<Record>> {
+pub async fn verified(pool: &AnyPool, path: &Path) -> Result<Option<Record>> {
     let row = sqlx::query(
         "SELECT path, sha256, signature_hex, public_key_hex, verified_at \
          FROM verified_artefacts WHERE path = $1",
@@ -105,7 +105,7 @@ pub async fn verified(pool: &SqlitePool, path: &Path) -> Result<Option<Record>> 
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
-pub async fn list(pool: &SqlitePool) -> Result<Vec<Record>> {
+pub async fn list(pool: &AnyPool) -> Result<Vec<Record>> {
     let rows = sqlx::query(
         "SELECT path, sha256, signature_hex, public_key_hex, verified_at \
          FROM verified_artefacts ORDER BY verified_at ASC, path ASC",
@@ -132,7 +132,7 @@ pub async fn list(pool: &SqlitePool) -> Result<Vec<Record>> {
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the delete fails.
-pub async fn forget(pool: &SqlitePool, path: &Path) -> Result<bool> {
+pub async fn forget(pool: &AnyPool, path: &Path) -> Result<bool> {
     let result = sqlx::query("DELETE FROM verified_artefacts WHERE path = $1")
         .bind(path.to_string_lossy().as_ref())
         .execute(pool)
@@ -160,7 +160,7 @@ pub fn is_installer(argv: &[String]) -> bool {
 /// Returns [`AerieError::PolicyDenied`] when a record is missing or its hash
 /// differs from the file, and [`AerieError::Storage`] when the file or the
 /// query fails.
-pub async fn check_all(pool: &SqlitePool, argv: &[String]) -> Result<()> {
+pub async fn check_all(pool: &AnyPool, argv: &[String]) -> Result<()> {
     if !is_installer(argv) {
         return Ok(());
     }

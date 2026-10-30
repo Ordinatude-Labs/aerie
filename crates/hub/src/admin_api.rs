@@ -10,7 +10,7 @@
 
 use aerie_core::Result;
 use serde_json::json;
-use sqlx::SqlitePool;
+use sqlx::AnyPool;
 
 /// The path of the status route.
 pub const STATUS: &str = "/admin/status";
@@ -43,7 +43,7 @@ pub struct Answer {
 /// # Errors
 ///
 /// Returns a storage error when a query fails. A refusal is an [`Answer`], not an error.
-pub async fn route(pool: &SqlitePool, path: &str) -> Result<Option<Answer>> {
+pub async fn route(pool: &AnyPool, path: &str) -> Result<Option<Answer>> {
     match path {
         STATUS => Ok(Some(status(pool).await?)),
         MACHINES => Ok(Some(machines(pool).await?)),
@@ -69,7 +69,7 @@ pub fn refused() -> Answer {
 }
 
 /// The hub's state in one answer.
-async fn status(pool: &SqlitePool) -> Result<Answer> {
+async fn status(pool: &AnyPool) -> Result<Answer> {
     let machines: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM machines")
         .fetch_one(pool)
         .await?;
@@ -102,7 +102,7 @@ async fn status(pool: &SqlitePool) -> Result<Answer> {
 }
 
 /// The fleet, one row per machine.
-async fn machines(pool: &SqlitePool) -> Result<Answer> {
+async fn machines(pool: &AnyPool) -> Result<Answer> {
     let rows = aerie_store::jobs::list_machines(pool).await?;
     let machines: Vec<serde_json::Value> = rows
         .into_iter()
@@ -123,7 +123,7 @@ async fn machines(pool: &SqlitePool) -> Result<Answer> {
 }
 
 /// The recent jobs.
-async fn jobs(pool: &SqlitePool) -> Result<Answer> {
+async fn jobs(pool: &AnyPool) -> Result<Answer> {
     let rows = sqlx::query(
         "SELECT id, machine_id, status, risk_class, started_at, finished_at, failure_reason \
          FROM jobs ORDER BY created_at DESC LIMIT $1",
@@ -155,7 +155,7 @@ async fn jobs(pool: &SqlitePool) -> Result<Answer> {
 ///
 /// The detail is included, and the detail is written by code that never puts a secret in
 /// it — a rule the audit module enforces by convention and the tests check by search.
-async fn audit(pool: &SqlitePool) -> Result<Answer> {
+async fn audit(pool: &AnyPool) -> Result<Answer> {
     let rows = sqlx::query(
         "SELECT id, ts, action, actor_user_id, machine_id, detail_json FROM audit_events \
          ORDER BY id DESC LIMIT $1",

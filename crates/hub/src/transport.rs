@@ -614,7 +614,7 @@ fn welcome_capabilities(stored: Result<Vec<String>>) -> Vec<String> {
 }
 
 /// Reads the stored capabilities of one machine and builds the welcome list.
-async fn machine_capabilities(pool: &sqlx::SqlitePool, machine_id: &MachineId) -> Vec<String> {
+async fn machine_capabilities(pool: &sqlx::AnyPool, machine_id: &MachineId) -> Vec<String> {
     let machine_id = machine_id.to_string();
     welcome_capabilities(aerie_store::capabilities::list(pool, &machine_id).await)
 }

@@ -6,7 +6,7 @@
 //! that a project is held to live in [`crate::criteria`], keyed by the same name.
 
 use aerie_core::{AerieError, Result, now_unix};
-use sqlx::{Row, SqlitePool};
+use sqlx::{AnyPool, Row};
 
 /// One project.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -37,7 +37,7 @@ pub struct Spend {
 /// # Errors
 ///
 /// Returns [`AerieError::Invalid`] for an empty or already used name.
-pub async fn create(pool: &SqlitePool, name: &str) -> Result<Project> {
+pub async fn create(pool: &AnyPool, name: &str) -> Result<Project> {
     let name = name.trim();
     if name.is_empty() {
         return Err(AerieError::Invalid("a project needs a name".to_owned()));
@@ -78,7 +78,7 @@ pub async fn create(pool: &SqlitePool, name: &str) -> Result<Project> {
 /// # Errors
 ///
 /// Returns [`AerieError::NotFound`] when no project has that name.
-pub async fn get(pool: &SqlitePool, name: &str) -> Result<Project> {
+pub async fn get(pool: &AnyPool, name: &str) -> Result<Project> {
     let row = sqlx::query(SELECT)
         .bind(name)
         .fetch_optional(pool)
@@ -91,7 +91,7 @@ pub async fn get(pool: &SqlitePool, name: &str) -> Result<Project> {
 const SELECT: &str = "SELECT id, name, repository, daily_call_budget, daily_token_budget FROM projects WHERE name =$1";
 
 /// Turns one row into a project.
-fn project_of_row(row: &sqlx::sqlite::SqliteRow) -> Result<Project> {
+fn project_of_row(row: &sqlx::any::AnyRow) -> Result<Project> {
     Ok(Project {
         id: row.try_get("id")?,
         name: row.try_get("name")?,
@@ -106,7 +106,7 @@ fn project_of_row(row: &sqlx::sqlite::SqliteRow) -> Result<Project> {
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
-pub async fn list(pool: &SqlitePool) -> Result<Vec<Project>> {
+pub async fn list(pool: &AnyPool) -> Result<Vec<Project>> {
     let rows = sqlx::query(
         "SELECT id, name, repository, daily_call_budget, daily_token_budget FROM projects \
          ORDER BY name",
@@ -127,7 +127,7 @@ pub async fn list(pool: &SqlitePool) -> Result<Vec<Project>> {
 /// Returns [`AerieError::Invalid`] for a repository that is not an `http(s)` URL or a
 /// budget that is not positive, and [`AerieError::NotFound`] for an unknown project.
 pub async fn set_scope(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     name: &str,
     repository: Option<&str>,
     daily_call_budget: Option<i64>,
@@ -178,7 +178,7 @@ pub async fn set_scope(
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
-pub async fn spend_on(pool: &SqlitePool, project_id: &str, day: &str) -> Result<Spend> {
+pub async fn spend_on(pool: &AnyPool, project_id: &str, day: &str) -> Result<Spend> {
     let row: Option<(i64, i64)> = sqlx::query_as(
         "SELECT calls, tokens FROM project_usage WHERE project_id = $1 AND day = $2",
     )
@@ -198,7 +198,7 @@ pub async fn spend_on(pool: &SqlitePool, project_id: &str, day: &str) -> Result<
 ///
 /// Returns [`AerieError::Storage`] when the write fails.
 pub async fn record_spend(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     project_id: &str,
     day: &str,
     calls: i64,
@@ -228,7 +228,7 @@ pub async fn record_spend(
 ///
 /// Returns [`AerieError::PolicyDenied`] when a cap is reached, and
 /// [`AerieError::Storage`] when the spend cannot be read.
-pub async fn check_budget(pool: &SqlitePool, project: &Project, day: &str) -> Result<()> {
+pub async fn check_budget(pool: &AnyPool, project: &Project, day: &str) -> Result<()> {
     if project.daily_call_budget.is_none() && project.daily_token_budget.is_none() {
         return Ok(());
     }
@@ -257,7 +257,7 @@ pub async fn check_budget(pool: &SqlitePool, project: &Project, day: &str) -> Re
 /// # Errors
 ///
 /// Returns [`AerieError::NotFound`] for an unknown key or project.
-pub async fn bind_key(pool: &SqlitePool, key_id: &str, project: Option<&str>) -> Result<()> {
+pub async fn bind_key(pool: &AnyPool, key_id: &str, project: Option<&str>) -> Result<()> {
     let project_id = match project {
         Some(name) => Some(get(pool, name).await?.id),
         None => None,
@@ -278,7 +278,7 @@ pub async fn bind_key(pool: &SqlitePool, key_id: &str, project: Option<&str>) ->
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
-pub async fn project_of_key(pool: &SqlitePool, key_id: &str) -> Result<Option<String>> {
+pub async fn project_of_key(pool: &AnyPool, key_id: &str) -> Result<Option<String>> {
     let name: Option<Option<String>> = sqlx::query_scalar(
         "SELECT projects.name FROM api_keys LEFT JOIN projects ON projects.id = api_keys.project_id \
          WHERE api_keys.id = $1",

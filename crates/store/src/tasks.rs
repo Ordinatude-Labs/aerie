@@ -17,7 +17,7 @@
 //! [`cascade_cancel`] stops a task and every descendant in one statement.
 
 use aerie_core::{AerieError, Result, now_unix};
-use sqlx::{Row, SqlitePool};
+use sqlx::{AnyPool, Row};
 
 /// The states that end a task. A task in one of these states never changes again.
 const TERMINAL: [&str; 3] = ["done", "failed", "cancelled"];
@@ -42,7 +42,7 @@ pub struct Task {
 /// The columns that [`Task`] needs, in the order of [`task_from_row`].
 const COLUMNS: &str = "id, parent_id, title, state, machine_id, result_json";
 
-fn task_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Task> {
+fn task_from_row(row: &sqlx::any::AnyRow) -> Result<Task> {
     Ok(Task {
         id: row.try_get("id")?,
         parent: row.try_get("parent_id")?,
@@ -59,7 +59,7 @@ fn task_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Task> {
 ///
 /// Returns [`AerieError::NotFound`] when the task does not exist, and
 /// [`AerieError::Storage`] when the query fails.
-async fn stored_state(pool: &SqlitePool, id: &str) -> Result<String> {
+async fn stored_state(pool: &AnyPool, id: &str) -> Result<String> {
     sqlx::query_scalar("SELECT state FROM tasks WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
@@ -113,7 +113,7 @@ impl Reconcile {
 ///
 /// Returns [`AerieError::Storage`] when a query fails, and
 /// [`AerieError::Integrity`] when the audit chain does not verify.
-pub async fn reconcile(pool: &SqlitePool) -> Result<Reconcile> {
+pub async fn reconcile(pool: &AnyPool) -> Result<Reconcile> {
     crate::audit::verify_chain(pool).await?;
     let tasks = sqlx::query("SELECT id, state FROM tasks ORDER BY id ASC")
         .fetch_all(pool)
@@ -155,7 +155,7 @@ pub async fn reconcile(pool: &SqlitePool) -> Result<Reconcile> {
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
-async fn last_audited_state(pool: &SqlitePool, id: &str) -> Result<Option<String>> {
+async fn last_audited_state(pool: &AnyPool, id: &str) -> Result<Option<String>> {
     let row: Option<String> = sqlx::query_scalar(
         "SELECT detail_json FROM audit_events \
          WHERE action = 'task.state' AND detail_json LIKE $1 \
@@ -184,7 +184,7 @@ const STATE_ACTION: &str = "task.state";
 /// The row holds the task identifier, the state it moved to, and the transition
 /// number that the change was asked for. It never holds the title or the
 /// result, so a task payload cannot leak into the audit chain.
-async fn audit_state(pool: &SqlitePool, id: &str, state: &str, by: &str) {
+async fn audit_state(pool: &AnyPool, id: &str, state: &str, by: &str) {
     let detail = serde_json::json!({"task_id": id, "state": state, "by": by});
     // A failed audit write does not undo the state change, because the change
     // already committed. The reconciler reports a state with no row instead of
@@ -218,7 +218,7 @@ pub fn reachable(state: &str) -> &'static [&'static str] {
 /// Returns [`AerieError::Invalid`] when the title is empty or the payload is
 /// not JSON, and [`AerieError::Storage`] when the insert fails.
 pub async fn create(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     title: &str,
     parent: Option<&str>,
     requested_by: &str,
@@ -263,7 +263,7 @@ pub async fn create(
 /// Returns [`AerieError::NotFound`] when the machine does not exist,
 /// [`AerieError::PolicyDenied`] when the machine is not active or the task is
 /// not pending, and [`AerieError::Storage`] when the query fails.
-pub async fn claim(pool: &SqlitePool, id: &str, machine_id: &str) -> Result<()> {
+pub async fn claim(pool: &AnyPool, id: &str, machine_id: &str) -> Result<()> {
     let status: Option<String> = sqlx::query_scalar("SELECT status FROM machines WHERE id = $1")
         .bind(machine_id)
         .fetch_optional(pool)
@@ -305,7 +305,7 @@ pub async fn claim(pool: &SqlitePool, id: &str, machine_id: &str) -> Result<()> 
 /// Returns [`AerieError::PolicyDenied`] when the task is not claimed or
 /// running, [`AerieError::NotFound`] when the task does not exist, and
 /// [`AerieError::Storage`] when the query fails.
-pub async fn start(pool: &SqlitePool, id: &str) -> Result<()> {
+pub async fn start(pool: &AnyPool, id: &str) -> Result<()> {
     let result = sqlx::query(
         "UPDATE tasks SET state = 'running', updated_at = $1 \
          WHERE id = $2 AND state IN ('claimed', 'running')",
@@ -333,7 +333,7 @@ pub async fn start(pool: &SqlitePool, id: &str) -> Result<()> {
 /// running, [`AerieError::NotFound`] when the task does not exist, and
 /// [`AerieError::Storage`] when the query fails.
 pub async fn finish(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     id: &str,
     state: &str,
     result_json: Option<&str>,
@@ -377,7 +377,7 @@ pub async fn finish(
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the write fails.
-pub async fn release(pool: &SqlitePool, id: &str) -> Result<()> {
+pub async fn release(pool: &AnyPool, id: &str) -> Result<()> {
     sqlx::query(
         "UPDATE tasks SET state = 'pending', machine_id = NULL, updated_at = $1 \
          WHERE id = $2 AND state = 'claimed'",
@@ -400,7 +400,7 @@ pub async fn release(pool: &SqlitePool, id: &str) -> Result<()> {
 ///
 /// Returns [`AerieError::Invalid`] when the result is not JSON, and
 /// [`AerieError::PolicyDenied`] when the task is not pending.
-pub async fn refuse(pool: &SqlitePool, id: &str, result_json: &str) -> Result<()> {
+pub async fn refuse(pool: &AnyPool, id: &str, result_json: &str) -> Result<()> {
     serde_json::from_str::<serde_json::Value>(result_json)
         .map_err(|e| AerieError::Invalid(format!("task result: {e}")))?;
     let result = sqlx::query(
@@ -428,7 +428,7 @@ pub async fn refuse(pool: &SqlitePool, id: &str, result_json: &str) -> Result<()
 ///
 /// Returns [`AerieError::NotFound`] when the task does not exist, and
 /// [`AerieError::Storage`] when the query fails.
-pub async fn get(pool: &SqlitePool, id: &str) -> Result<Task> {
+pub async fn get(pool: &AnyPool, id: &str) -> Result<Task> {
     let row = sqlx::query(&format!("SELECT {COLUMNS} FROM tasks WHERE id = $1"))
         .bind(id)
         .fetch_optional(pool)
@@ -445,11 +445,7 @@ pub async fn get(pool: &SqlitePool, id: &str) -> Result<Task> {
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
-pub async fn list(
-    pool: &SqlitePool,
-    parent: Option<&str>,
-    state: Option<&str>,
-) -> Result<Vec<Task>> {
+pub async fn list(pool: &AnyPool, parent: Option<&str>, state: Option<&str>) -> Result<Vec<Task>> {
     let rows = sqlx::query(&format!(
         "SELECT {COLUMNS} FROM tasks \
          WHERE ($1 IS NULL OR parent_id = $2) AND ($3 IS NULL OR state = $4) \
@@ -469,7 +465,7 @@ pub async fn list(
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
-pub async fn children(pool: &SqlitePool, id: &str) -> Result<Vec<Task>> {
+pub async fn children(pool: &AnyPool, id: &str) -> Result<Vec<Task>> {
     let rows = sqlx::query(&format!(
         "SELECT {COLUMNS} FROM tasks WHERE parent_id = $1 ORDER BY created_at ASC, id ASC"
     ))
@@ -488,7 +484,7 @@ pub async fn children(pool: &SqlitePool, id: &str) -> Result<Vec<Task>> {
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
-pub async fn cascade_cancel(pool: &SqlitePool, id: &str) -> Result<u64> {
+pub async fn cascade_cancel(pool: &AnyPool, id: &str) -> Result<u64> {
     let result = sqlx::query(
         "WITH RECURSIVE sub (id) AS ( \
              SELECT id FROM tasks WHERE id = $1 \
@@ -525,7 +521,7 @@ mod tests {
         (store, owner.user_id.to_string())
     }
 
-    async fn insert_machine_with_status(pool: &SqlitePool, id: &str, status: &str) {
+    async fn insert_machine_with_status(pool: &AnyPool, id: &str, status: &str) {
         sqlx::query(
             "INSERT INTO machines (id, name, hostname, os, arch, agent_version, status, created_at) \
              VALUES ($1, 'm', 'h', 'linux', 'x86_64', '0', $2, 0)",

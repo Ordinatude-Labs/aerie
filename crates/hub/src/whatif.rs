@@ -17,7 +17,7 @@ use aerie_policy::classifier::Classified;
 use aerie_policy::decision::Decision;
 use aerie_policy::engine::{PolicyEngine, Request};
 use serde::Serialize;
-use sqlx::SqlitePool;
+use sqlx::AnyPool;
 
 /// How many actions a replay reads at most.
 ///
@@ -112,7 +112,7 @@ struct Recorded {
 /// when a recorded argument vector is not readable or a capability set cannot be
 /// built.
 pub async fn replay(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     limit: i64,
     machine: Option<&str>,
     proposed: &PolicyBundle,
@@ -196,7 +196,7 @@ pub async fn replay(
 }
 
 /// Reads the last recorded actions.
-async fn read(pool: &SqlitePool, limit: i64, machine: Option<&str>) -> Result<Vec<Recorded>> {
+async fn read(pool: &AnyPool, limit: i64, machine: Option<&str>) -> Result<Vec<Recorded>> {
     let rows = sqlx::query(
         "SELECT id, machine_id, argv_json, risk_class, status FROM jobs \
          WHERE ($1 IS NULL OR machine_id = $1) \

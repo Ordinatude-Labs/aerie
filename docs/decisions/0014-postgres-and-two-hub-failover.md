@@ -109,10 +109,22 @@ leaves the other four in the pool without it. The pool therefore gets an `after_
 that runs the pragmas on each new connection, chosen by the URL scheme, and a test that reads
 `PRAGMA foreign_keys` back from a second connection proves the hook ran on all of them.
 
-**The SQL is already close to the subset.** No migration calls a SQLite-only function at all,
-and the runtime SQL calls two: `last_insert_rowid()` four times and `hex()` four times.
-Those are stage 4 items with known replacements — `RETURNING` or `lastval()`, and
-`encode(…, 'hex')`.
+**A flag is an integer, not a `bool`.** Writing a `bool` works, because the layer converts
+it to an integer for SQLite. Reading one does not: the column is typed `INTEGER` in the
+schema, so it decodes as `i64`, and asking for a `bool` fails with *mismatched types; Rust
+type `bool` is not compatible with SQL type `BIGINT`*. Some readers already compared an
+`i64` to zero and the rest were the failing tests. Every flag column is read through one
+helper that does the comparison, and a Rust `bool` never comes straight out of a row.
+
+**`install_default_drivers` needs no guard of its own.** It holds a `Once` internally, so the
+second call does nothing, which is what the store's own `Once` was going to do.
+
+**The last inserted identifier is not on the result.** `AnyQueryResult.last_insert_id` is
+always `None` for SQLite, because the driver maps the result without copying the identifier.
+Four inserts used it to return the identifier of the row they had just written, so they
+would have returned nothing. They use `INSERT … RETURNING id` and fetch a scalar instead,
+which is one statement that both dialects run. `hex()` remains a stage 4 item with
+`encode(…, 'hex')` as its replacement.
 
 ## Consequences
 
@@ -137,9 +149,9 @@ Each stage lands with tests and leaves the gate green.
 | # | Work | Acceptance |
 |---|---|---|
 | 1 | A Postgres 16 server for the work, and `scripts/postgres-readiness.py` | `psql` reaches a database as the `aerie` role; the inventory prints the counts above from the tree |
-| 2 | `AnyPool` throughout the store and hub, `?` rewritten to `$n`, `install_default_drivers()` at startup | The whole suite passes against SQLite, unchanged in behaviour; no `SqlitePool` remains; `scripts/sql-placeholders.py --enforce` reports zero. **The placeholders are done** (356 literals in 47 files, suite green, check enforcing); the pool type is not |
+| 2 | `AnyPool` throughout the store and hub, `?` rewritten to `$n`, `install_default_drivers()` at startup | **Done.** 1261 tests pass against SQLite, no `SqlitePool` remains, `scripts/sql-placeholders.py --enforce` reports zero, and a test reads the three pragmas back from four pooled connections |
 | 3 | The Postgres migration set, and the catalogue-parity test | Both sets apply to their own server; parity passes; the parity test fails when a migration is added to one directory only |
-| 4 | The store's SQL in the common subset: `last_insert_rowid()` ×4 and `hex()` ×4 | The inventory reports no construct; the suite runs against both servers |
+| 4 | The store's SQL in the common subset: `hex()` ×4 | The inventory reports no construct; the suite runs against both servers |
 | 5 | `hub_lease`, the epoch, and the drain | Two hubs against one database: one serves, one waits; stopping the leader moves service within fifteen seconds; a restarted leader does not resume writing |
 | 6 | Two-hub acceptance and the operator page | The smoke run passes twice: once on SQLite and once on two Postgres hubs |
 

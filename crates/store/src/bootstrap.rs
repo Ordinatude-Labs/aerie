@@ -5,7 +5,7 @@
 //! error. The workspace identifier is the seam for Version 2.
 
 use aerie_core::{AerieError, Result, UserId, WorkspaceId, now_unix};
-use sqlx::{Row, SqlitePool};
+use sqlx::{AnyPool, Row};
 
 use crate::auth;
 
@@ -26,7 +26,7 @@ pub struct Bootstrap {
 /// [`AerieError::Crypto`] when the password hash fails, and
 /// [`AerieError::Storage`] when the insert fails.
 pub async fn bootstrap_owner(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     username: &str,
     password: &str,
     workspace_name: &str,
@@ -95,7 +95,7 @@ pub async fn bootstrap_owner(
 ///
 /// Returns [`AerieError::NotFound`] when setup has not run, and
 /// [`AerieError::Internal`] when more than one owner exists.
-pub async fn current_owner(pool: &SqlitePool) -> Result<Bootstrap> {
+pub async fn current_owner(pool: &AnyPool) -> Result<Bootstrap> {
     let users = sqlx::query("SELECT id FROM users ORDER BY created_at ASC")
         .fetch_all(pool)
         .await?;

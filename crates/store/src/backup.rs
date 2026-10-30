@@ -39,7 +39,7 @@ use aes_gcm::{Aes256Gcm, Nonce};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use sqlx::{Row, SqlitePool};
+use sqlx::{AnyPool, Row};
 use zeroize::Zeroize;
 
 use crate::secret_store::{SecretStore, decode_hex};
@@ -121,7 +121,7 @@ pub struct Restore {
 /// Returns [`AerieError::Invalid`] when the target exists or the parent
 /// directory does not, and [`AerieError::Storage`] when the copy or the
 /// verification fails.
-pub async fn snapshot(pool: &SqlitePool, target: &Path) -> Result<Backup> {
+pub async fn snapshot(pool: &AnyPool, target: &Path) -> Result<Backup> {
     if target.exists() {
         return Err(AerieError::Invalid(format!(
             "{} already exists; a backup never overwrites one",
@@ -207,7 +207,7 @@ pub async fn snapshot(pool: &SqlitePool, target: &Path) -> Result<Backup> {
 /// another user. Returns [`AerieError::Storage`] when a file cannot be written,
 /// and [`AerieError::Crypto`] when the wrap or the sealing fails.
 pub async fn create(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     master: &SecretStore,
     target: &Path,
     signing_key_file: &Path,
@@ -355,7 +355,7 @@ pub async fn restore(
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the write fails.
-pub async fn record_restore(pool: &SqlitePool, target: &Path) -> Result<()> {
+pub async fn record_restore(pool: &AnyPool, target: &Path) -> Result<()> {
     record_kind(pool, RESTORE_KEY, &target.display().to_string()).await
 }
 
@@ -505,11 +505,11 @@ fn write_private_new(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 /// Records that a backup succeeded, so the doctor can report it.
-async fn record(pool: &SqlitePool, target: &Path) -> Result<()> {
+async fn record(pool: &AnyPool, target: &Path) -> Result<()> {
     record_kind(pool, KEY, &target.display().to_string()).await
 }
 
-async fn record_kind(pool: &SqlitePool, key: &str, value: &str) -> Result<()> {
+async fn record_kind(pool: &AnyPool, key: &str, value: &str) -> Result<()> {
     sqlx::query("INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, $3) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at")
         .bind(key)
         .bind(value)
@@ -524,7 +524,7 @@ async fn record_kind(pool: &SqlitePool, key: &str, value: &str) -> Result<()> {
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
-pub async fn last(pool: &SqlitePool) -> Result<Option<(i64, String)>> {
+pub async fn last(pool: &AnyPool) -> Result<Option<(i64, String)>> {
     read_setting(pool, KEY).await
 }
 
@@ -533,11 +533,11 @@ pub async fn last(pool: &SqlitePool) -> Result<Option<(i64, String)>> {
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
-pub async fn last_restore(pool: &SqlitePool) -> Result<Option<(i64, String)>> {
+pub async fn last_restore(pool: &AnyPool) -> Result<Option<(i64, String)>> {
     read_setting(pool, RESTORE_KEY).await
 }
 
-async fn read_setting(pool: &SqlitePool, key: &str) -> Result<Option<(i64, String)>> {
+async fn read_setting(pool: &AnyPool, key: &str) -> Result<Option<(i64, String)>> {
     let row = sqlx::query("SELECT value, updated_at FROM settings WHERE key = $1")
         .bind(key)
         .fetch_optional(pool)

@@ -19,7 +19,7 @@ use aerie_core::hash::{hex_encode, sha256_hex};
 use aerie_core::{AerieError, Result, now_unix};
 use argon2::{Algorithm, Argon2, Params, Version};
 use rand::RngCore;
-use sqlx::{Row, SqlitePool};
+use sqlx::{AnyPool, Row};
 
 use crate::secret_store::{decode_hex, open_with_key, seal_with_key};
 
@@ -123,29 +123,26 @@ pub fn derive_kek(bytes: &[u8; 32], salt: &[u8], params_text: &str) -> Result<[u
 ///
 /// Returns [`AerieError::Crypto`] when the wrap fails and
 /// [`AerieError::Storage`] when the insert fails.
-pub async fn enrol_recovery(
-    pool: &SqlitePool,
-    master: &[u8; 32],
-    key: &RecoveryKey,
-) -> Result<i64> {
+pub async fn enrol_recovery(pool: &AnyPool, master: &[u8; 32], key: &RecoveryKey) -> Result<i64> {
     let mut salt = [0u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut salt);
     let kek = derive_kek(&key.bytes, &salt, DEFAULT_KDF_PARAMS)?;
     let wrapped = seal_with_key(&kek, master)?;
     let verifier = kek_verifier(&salt, &kek);
-    let result = sqlx::query(
+    let id: i64 = sqlx::query_scalar(
         "INSERT INTO key_envelopes \
          (method, label, kdf, kdf_params, salt_hex, wrapped_key, verifier, created_at) \
-         VALUES ('recovery', 'offline recovery key', 'argon2id', $1, $2, $3, $4, $5)",
+         VALUES ('recovery', 'offline recovery key', 'argon2id', $1, $2, $3, $4, $5) \
+         RETURNING id",
     )
     .bind(DEFAULT_KDF_PARAMS)
     .bind(hex_encode(&salt))
     .bind(wrapped)
     .bind(verifier)
     .bind(now_unix())
-    .execute(pool)
+    .fetch_one(pool)
     .await?;
-    Ok(result.last_insert_rowid())
+    Ok(id)
 }
 
 /// Returns true when a recovery envelope exists.
@@ -153,7 +150,7 @@ pub async fn enrol_recovery(
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
-pub async fn has_recovery(pool: &SqlitePool) -> Result<bool> {
+pub async fn has_recovery(pool: &AnyPool) -> Result<bool> {
     let count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM key_envelopes WHERE method = 'recovery' AND revoked_at IS NULL",
     )
@@ -169,7 +166,7 @@ pub async fn has_recovery(pool: &SqlitePool) -> Result<bool> {
 /// Returns [`AerieError::NotFound`] when no recovery envelope exists,
 /// [`AerieError::Crypto`] when the key does not match, and
 /// [`AerieError::Storage`] when the query fails.
-pub async fn recover_master(pool: &SqlitePool, text: &str) -> Result<[u8; 32]> {
+pub async fn recover_master(pool: &AnyPool, text: &str) -> Result<[u8; 32]> {
     let bytes = RecoveryKey::parse(text)?;
     let row = sqlx::query(
         "SELECT kdf_params, salt_hex, wrapped_key, verifier FROM key_envelopes \

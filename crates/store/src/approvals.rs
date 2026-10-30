@@ -18,7 +18,7 @@
 
 use aerie_core::{AerieError, Nonce, Result, now_unix};
 use aerie_policy::grant::ApprovalGrant;
-use sqlx::{Row, SqlitePool};
+use sqlx::{AnyPool, Row};
 
 use crate::hub_keys;
 use crate::jobs::NewJob;
@@ -88,7 +88,7 @@ pub struct ApprovalRow {
 /// cannot be created or opened, and [`AerieError::Storage`] when the insert
 /// fails.
 pub async fn issue(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     master: &MasterKey,
     machine_id: &str,
     action_hash: &str,
@@ -158,7 +158,7 @@ pub const BUDGET_PER_HOUR: i64 = 6;
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
-pub async fn issued_since(pool: &SqlitePool, since: i64) -> Result<i64> {
+pub async fn issued_since(pool: &AnyPool, since: i64) -> Result<i64> {
     let row: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM audit_events WHERE action = 'approval.issued' AND ts >= $1",
     )
@@ -173,7 +173,7 @@ pub async fn issued_since(pool: &SqlitePool, since: i64) -> Result<i64> {
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
-pub async fn approved_since(pool: &SqlitePool, action_hash: &str, since: i64) -> Result<i64> {
+pub async fn approved_since(pool: &AnyPool, action_hash: &str, since: i64) -> Result<i64> {
     count_for(pool, "approval.issued", action_hash, since).await
 }
 
@@ -182,11 +182,11 @@ pub async fn approved_since(pool: &SqlitePool, action_hash: &str, since: i64) ->
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
-pub async fn denied_since(pool: &SqlitePool, action_hash: &str, since: i64) -> Result<i64> {
+pub async fn denied_since(pool: &AnyPool, action_hash: &str, since: i64) -> Result<i64> {
     count_for(pool, "approval.denied", action_hash, since).await
 }
 
-async fn count_for(pool: &SqlitePool, action: &str, action_hash: &str, since: i64) -> Result<i64> {
+async fn count_for(pool: &AnyPool, action: &str, action_hash: &str, since: i64) -> Result<i64> {
     // The hash is lower-case hex, so a LIKE pattern cannot be steered by it.
     let pattern = format!("%\"action_hash\":\"{action_hash}\"%");
     let row: i64 = sqlx::query_scalar(
@@ -210,7 +210,7 @@ async fn count_for(pool: &SqlitePool, action: &str, action_hash: &str, since: i6
 ///
 /// Returns [`AerieError::Storage`] when the append fails.
 pub async fn record_denial(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     actor: Option<&str>,
     machine_id: &str,
     action_hash: &str,
@@ -240,7 +240,7 @@ pub async fn record_denial(
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the update fails.
-pub async fn consume(pool: &SqlitePool, id: &str) -> Result<bool> {
+pub async fn consume(pool: &AnyPool, id: &str) -> Result<bool> {
     let result = sqlx::query(
         "UPDATE approvals SET consumed_at = $1 \
          WHERE id = $2 AND consumed_at IS NULL AND expires_at > $3",
@@ -263,7 +263,7 @@ pub async fn consume(pool: &SqlitePool, id: &str) -> Result<bool> {
 /// Returns [`AerieError::PolicyDenied`] when a row exists but no row verifies,
 /// and [`AerieError::Storage`] when the query fails.
 pub async fn find_unconsumed(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     machine_id: &str,
     action_hash: &str,
 ) -> Result<Option<String>> {
@@ -298,7 +298,7 @@ pub async fn find_unconsumed(
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the delete fails.
-pub async fn prune_expired(pool: &SqlitePool) -> Result<u64> {
+pub async fn prune_expired(pool: &AnyPool) -> Result<u64> {
     let result = sqlx::query("DELETE FROM approvals WHERE expires_at <= $1")
         .bind(now_unix())
         .execute(pool)
@@ -307,7 +307,7 @@ pub async fn prune_expired(pool: &SqlitePool) -> Result<u64> {
 }
 
 /// Builds one approval row from a query result.
-fn row_from_sql(row: &sqlx::sqlite::SqliteRow, now: i64) -> Result<ApprovalRow> {
+fn row_from_sql(row: &sqlx::any::AnyRow, now: i64) -> Result<ApprovalRow> {
     let consumed_at: Option<i64> = row.try_get("consumed_at")?;
     let expires_at: i64 = row.try_get("expires_at")?;
     let state = if consumed_at.is_some() {
@@ -337,7 +337,7 @@ fn row_from_sql(row: &sqlx::sqlite::SqliteRow, now: i64) -> Result<ApprovalRow> 
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
-pub async fn list(pool: &SqlitePool, machine_id: Option<&str>) -> Result<Vec<ApprovalRow>> {
+pub async fn list(pool: &AnyPool, machine_id: Option<&str>) -> Result<Vec<ApprovalRow>> {
     let rows = sqlx::query(
         "SELECT id, machine_id, action_hash, approver, issued_at, expires_at, consumed_at, \
          signature, nonce, key_id FROM approvals WHERE ($1 IS NULL OR machine_id = $2) \
@@ -360,7 +360,7 @@ pub async fn list(pool: &SqlitePool, machine_id: Option<&str>) -> Result<Vec<App
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
-pub async fn get(pool: &SqlitePool, id: &str) -> Result<Option<ApprovalRow>> {
+pub async fn get(pool: &AnyPool, id: &str) -> Result<Option<ApprovalRow>> {
     let row = sqlx::query(
         "SELECT id, machine_id, action_hash, approver, issued_at, expires_at, consumed_at, \
          signature, nonce, key_id FROM approvals WHERE id = $1",
@@ -421,7 +421,7 @@ pub fn grant_for(row: &ApprovalRow) -> Result<ApprovalGrant> {
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when a query fails.
-async fn verify_stored(pool: &SqlitePool, row: &ApprovalRow) -> Result<bool> {
+async fn verify_stored(pool: &AnyPool, row: &ApprovalRow) -> Result<bool> {
     if !row_is_signed(row) {
         return Ok(false);
     }
@@ -462,7 +462,7 @@ async fn verify_stored(pool: &SqlitePool, row: &ApprovalRow) -> Result<bool> {
 /// Returns [`AerieError::Invalid`] when the argv cannot be serialized, and
 /// [`AerieError::Storage`] when a write fails.
 pub async fn consume_and_queue(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     approval_id: &str,
     job: &NewJob<'_>,
     job_id: &str,
@@ -521,7 +521,7 @@ mod tests {
         MasterKey::from_bytes([7u8; 32])
     }
 
-    async fn pool() -> SqlitePool {
+    async fn pool() -> AnyPool {
         let store = Store::open_memory().await.unwrap();
         crate::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
             .await

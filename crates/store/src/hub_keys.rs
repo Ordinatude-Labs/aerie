@@ -14,7 +14,7 @@ use aerie_core::{AerieError, Result};
 use aerie_core::{Nonce, UserId};
 use aerie_policy::grant::{ApprovalGrant, GrantBody, action_hash};
 use ed25519_dalek::SigningKey;
-use sqlx::SqlitePool;
+use sqlx::AnyPool;
 
 use crate::secret_store::{MasterKey, SecretStore};
 
@@ -39,7 +39,7 @@ pub struct HubKey {
 ///
 /// Returns [`AerieError::Crypto`] when a new key cannot be generated or sealed,
 /// and [`AerieError::Storage`] when the query fails.
-pub async fn ensure(pool: &SqlitePool, master: &MasterKey) -> Result<HubKey> {
+pub async fn ensure(pool: &AnyPool, master: &MasterKey) -> Result<HubKey> {
     if let Some(key) = active(pool).await? {
         return Ok(key);
     }
@@ -73,7 +73,7 @@ pub async fn ensure(pool: &SqlitePool, master: &MasterKey) -> Result<HubKey> {
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
-pub async fn active(pool: &SqlitePool) -> Result<Option<HubKey>> {
+pub async fn active(pool: &AnyPool) -> Result<Option<HubKey>> {
     let row = sqlx::query(
         "SELECT key_id, public_key FROM hub_keys \
          WHERE role = $1 AND revoked = 0 AND (valid_until IS NULL OR valid_until > $2) \
@@ -101,7 +101,7 @@ pub async fn active(pool: &SqlitePool) -> Result<Option<HubKey>> {
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
-pub async fn public_key(pool: &SqlitePool, key_id: &str) -> Result<Option<String>> {
+pub async fn public_key(pool: &AnyPool, key_id: &str) -> Result<Option<String>> {
     let row = sqlx::query("SELECT public_key FROM hub_keys WHERE key_id = $1 AND role = $2")
         .bind(key_id)
         .bind(APPROVAL_ROLE)
@@ -121,7 +121,7 @@ pub async fn public_key(pool: &SqlitePool, key_id: &str) -> Result<Option<String
 /// Returns [`AerieError::Crypto`] when the sealed private key cannot be opened,
 /// and [`AerieError::Storage`] when the query fails.
 pub async fn sign_grant(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     master: &MasterKey,
     body: GrantBody,
 ) -> Result<ApprovalGrant> {
@@ -138,7 +138,7 @@ pub async fn sign_grant(
 ///
 /// Returns [`AerieError::Crypto`] when the row is absent or the sealed value
 /// does not open, and [`AerieError::Storage`] when the query fails.
-async fn signing_key(pool: &SqlitePool, master: &MasterKey, key_id: &str) -> Result<SigningKey> {
+async fn signing_key(pool: &AnyPool, master: &MasterKey, key_id: &str) -> Result<SigningKey> {
     let row =
         sqlx::query("SELECT private_key_encrypted FROM hub_keys WHERE key_id = $1 AND role = $2")
             .bind(key_id)
@@ -166,7 +166,7 @@ async fn signing_key(pool: &SqlitePool, master: &MasterKey, key_id: &str) -> Res
 ///
 /// Returns [`AerieError::Invalid`] when the key is not in the store, and
 /// [`AerieError::Storage`] when the update fails.
-pub async fn retire(pool: &SqlitePool, key_id: &str) -> Result<()> {
+pub async fn retire(pool: &AnyPool, key_id: &str) -> Result<()> {
     let result = sqlx::query(
         "UPDATE hub_keys SET valid_until = $1, revoked = 1 WHERE key_id = $2 AND role = $3 \
          AND revoked = 0",
@@ -189,7 +189,7 @@ pub async fn retire(pool: &SqlitePool, key_id: &str) -> Result<()> {
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
-pub async fn list(pool: &SqlitePool) -> Result<Vec<(HubKey, bool)>> {
+pub async fn list(pool: &AnyPool) -> Result<Vec<(HubKey, bool)>> {
     let rows = sqlx::query(
         "SELECT key_id, public_key, revoked FROM hub_keys WHERE role = $1 \
          ORDER BY valid_from DESC, key_id DESC",
@@ -268,7 +268,7 @@ mod tests {
         MasterKey::from_bytes([13u8; 32])
     }
 
-    async fn pool() -> SqlitePool {
+    async fn pool() -> AnyPool {
         let store = Store::open_memory().await.unwrap();
         crate::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
             .await

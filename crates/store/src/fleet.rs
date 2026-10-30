@@ -10,7 +10,7 @@
 //! stops it as well.
 
 use aerie_core::{AerieError, Result, now_unix};
-use sqlx::{Row, SqlitePool};
+use sqlx::{AnyPool, Row};
 
 /// The key of the global hold row.
 const KEY: &str = "fleet_hold";
@@ -37,7 +37,7 @@ fn is_set(value: &str) -> bool {
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
-pub async fn hold(pool: &SqlitePool) -> Result<Option<Hold>> {
+pub async fn hold(pool: &AnyPool) -> Result<Option<Hold>> {
     let row = sqlx::query("SELECT value, updated_at FROM settings WHERE key = $1")
         .bind(KEY)
         .fetch_optional(pool)
@@ -61,7 +61,7 @@ pub async fn hold(pool: &SqlitePool) -> Result<Option<Hold>> {
 ///
 /// Returns [`AerieError::Invalid`] when the reason is empty, so a hold always
 /// says why, and [`AerieError::Storage`] when the write fails.
-pub async fn set_hold(pool: &SqlitePool, reason: &str) -> Result<()> {
+pub async fn set_hold(pool: &AnyPool, reason: &str) -> Result<()> {
     let reason = reason.trim();
     if reason.is_empty() {
         return Err(AerieError::Invalid(
@@ -82,7 +82,7 @@ pub async fn set_hold(pool: &SqlitePool, reason: &str) -> Result<()> {
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the write fails.
-pub async fn clear_hold(pool: &SqlitePool) -> Result<bool> {
+pub async fn clear_hold(pool: &AnyPool) -> Result<bool> {
     let result = sqlx::query(
         "UPDATE settings SET value = '', updated_at = $1 WHERE key = $2 AND value <> ''",
     )
@@ -104,7 +104,7 @@ fn machine_key(machine_id: &str) -> String {
 ///
 /// Returns [`AerieError::Invalid`] when the machine identifier is empty, and
 /// [`AerieError::Storage`] when the query fails.
-pub async fn machine_hold(pool: &SqlitePool, machine_id: &str) -> Result<Option<Hold>> {
+pub async fn machine_hold(pool: &AnyPool, machine_id: &str) -> Result<Option<Hold>> {
     let machine_id = machine_id.trim();
     if machine_id.is_empty() {
         return Err(AerieError::Invalid(
@@ -135,7 +135,7 @@ pub async fn machine_hold(pool: &SqlitePool, machine_id: &str) -> Result<Option<
 /// Returns [`AerieError::Invalid`] when the machine identifier or the reason is
 /// empty, so a hold always says why, and [`AerieError::Storage`] when the write
 /// fails.
-pub async fn hold_machine(pool: &SqlitePool, machine_id: &str, reason: &str) -> Result<()> {
+pub async fn hold_machine(pool: &AnyPool, machine_id: &str, reason: &str) -> Result<()> {
     let machine_id = machine_id.trim();
     if machine_id.is_empty() {
         return Err(AerieError::Invalid(
@@ -165,7 +165,7 @@ pub async fn hold_machine(pool: &SqlitePool, machine_id: &str, reason: &str) -> 
 ///
 /// Returns [`AerieError::Invalid`] when the machine identifier is empty, and
 /// [`AerieError::Storage`] when the write fails.
-pub async fn clear_machine_hold(pool: &SqlitePool, machine_id: &str) -> Result<bool> {
+pub async fn clear_machine_hold(pool: &AnyPool, machine_id: &str) -> Result<bool> {
     let machine_id = machine_id.trim();
     if machine_id.is_empty() {
         return Err(AerieError::Invalid(
@@ -189,7 +189,7 @@ pub async fn clear_machine_hold(pool: &SqlitePool, machine_id: &str) -> Result<b
 ///
 /// Returns [`AerieError::Invalid`] when the machine identifier is empty, and
 /// [`AerieError::Storage`] when the write fails.
-pub async fn cancel_running_machine(pool: &SqlitePool, machine_id: &str) -> Result<u64> {
+pub async fn cancel_running_machine(pool: &AnyPool, machine_id: &str) -> Result<u64> {
     cancel_running_machine_with_reason(pool, machine_id, crate::jobs::CancelReason::Fleet).await
 }
 
@@ -205,7 +205,7 @@ pub async fn cancel_running_machine(pool: &SqlitePool, machine_id: &str) -> Resu
 /// Returns [`AerieError::Invalid`] when the machine identifier is empty, and
 /// [`AerieError::Storage`] when the write fails.
 pub async fn cancel_running_machine_with_reason(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     machine_id: &str,
     reason: crate::jobs::CancelReason,
 ) -> Result<u64> {
@@ -235,7 +235,7 @@ pub async fn cancel_running_machine_with_reason(
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the write fails.
-pub async fn cancel_running(pool: &SqlitePool) -> Result<u64> {
+pub async fn cancel_running(pool: &AnyPool) -> Result<u64> {
     let result = sqlx::query(
         "UPDATE jobs SET cancel_requested = 1, cancel_reason = 'fleet' \
          WHERE status = 'running' AND cancel_requested = 0",
@@ -249,7 +249,7 @@ pub async fn cancel_running(pool: &SqlitePool) -> Result<u64> {
 mod tests {
     use super::*;
 
-    async fn pool() -> SqlitePool {
+    async fn pool() -> AnyPool {
         let store = crate::pool::Store::open_memory().await.unwrap();
         store.pool().clone()
     }
@@ -287,7 +287,7 @@ mod tests {
         assert!(hold(&pool).await.unwrap().is_none());
     }
 
-    async fn machine(pool: &SqlitePool, id: &str) {
+    async fn machine(pool: &AnyPool, id: &str) {
         sqlx::query(
             "INSERT INTO machines (id, name, hostname, os, arch, agent_version, status, created_at) \
              VALUES ($1, 'm', 'h', 'linux', 'x86_64', '0', 'active', 0)",
@@ -298,7 +298,7 @@ mod tests {
         .unwrap();
     }
 
-    async fn job(pool: &SqlitePool, machine: &str) -> String {
+    async fn job(pool: &AnyPool, machine: &str) -> String {
         let id = uuid::Uuid::new_v4().to_string();
         crate::jobs::create_job(
             pool,

@@ -36,7 +36,7 @@
 use aerie_core::{AerieError, Result, now_unix};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sqlx::{Row, SqliteConnection, SqlitePool};
+use sqlx::{AnyConnection, AnyPool, Row};
 
 use crate::audit::append_audit;
 
@@ -253,7 +253,7 @@ fn require(value: &str, name: &str) -> Result<()> {
 ///
 /// Only an event and a live hold block. A hold whose `expires_at` has passed
 /// does not block, even when [`expire`] has not marked it yet.
-async fn busy(conn: &mut SqliteConnection, calendar: &str, now: i64) -> Result<Vec<Busy>> {
+async fn busy(conn: &mut AnyConnection, calendar: &str, now: i64) -> Result<Vec<Busy>> {
     let mut rows = Vec::new();
     let events = sqlx::query(
         "SELECT id, title, starts_at, ends_at, zone FROM calendar_event \
@@ -296,7 +296,7 @@ async fn busy(conn: &mut SqliteConnection, calendar: &str, now: i64) -> Result<V
 
 /// Returns the first interval that clashes with a requested slot.
 async fn find_clash(
-    conn: &mut SqliteConnection,
+    conn: &mut AnyConnection,
     calendar: &str,
     starts_at: i64,
     ends_at: i64,
@@ -321,7 +321,7 @@ async fn find_clash(
 /// calendar is empty, or when a clash exists. The message names the clashing
 /// event or hold. Returns [`AerieError::Storage`] when a query fails.
 pub async fn check(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     calendar: &str,
     starts_at: i64,
     ends_at: i64,
@@ -341,7 +341,7 @@ pub async fn check(
 }
 
 /// Reads the columns that [`Event`] needs.
-fn event_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Event> {
+fn event_from_row(row: &sqlx::any::AnyRow) -> Result<Event> {
     let attendees_json: String = row.try_get("attendees_json")?;
     let attendees = serde_json::from_str(&attendees_json).map_err(|e| {
         AerieError::Integrity(format!("the stored attendee list is not valid JSON: {e}"))
@@ -377,7 +377,7 @@ fn event_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Event> {
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
-pub async fn has_uid(pool: &SqlitePool, calendar: &str, uid: &str) -> Result<bool> {
+pub async fn has_uid(pool: &AnyPool, calendar: &str, uid: &str) -> Result<bool> {
     let found: Option<i64> =
         sqlx::query_scalar("SELECT 1 FROM calendar_event WHERE calendar = $1 AND uid = $2")
             .bind(calendar.trim())
@@ -393,7 +393,7 @@ pub async fn has_uid(pool: &SqlitePool, calendar: &str, uid: &str) -> Result<boo
 ///
 /// Returns [`AerieError::Storage`] when the query fails, and
 /// [`AerieError::Integrity`] when a stored attendee list is not JSON.
-pub async fn events(pool: &SqlitePool, calendar: &str) -> Result<Vec<Event>> {
+pub async fn events(pool: &AnyPool, calendar: &str) -> Result<Vec<Event>> {
     let rows = sqlx::query(
         "SELECT id, calendar, title, starts_at, ends_at, zone, attendees_json, created_by, \
                 external, series_id, created_at, updated_at \
@@ -419,7 +419,7 @@ pub async fn events(pool: &SqlitePool, calendar: &str) -> Result<Vec<Event>> {
 /// [`AerieError::Storage`] when a query or a write fails.
 #[allow(clippy::too_many_arguments)]
 pub async fn add_event(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     calendar: &str,
     title: &str,
     starts_at: i64,
@@ -461,7 +461,7 @@ pub async fn add_event(
 /// same `uid`.
 #[allow(clippy::too_many_arguments)]
 pub async fn add_event_from(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     calendar: &str,
     title: &str,
     starts_at: i64,
@@ -584,7 +584,7 @@ pub async fn add_event_from(
 /// free slot. Returns [`AerieError::Storage`] when a query or a write fails.
 #[allow(clippy::too_many_arguments)]
 pub async fn propose(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     calendar: &str,
     day_start: i64,
     day_end: i64,
@@ -736,7 +736,7 @@ pub async fn propose(
 /// proposal that already holds a slot, or a clash. Returns
 /// [`AerieError::Storage`] when a query or a write fails.
 pub async fn hold(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     proposal_id: &str,
     slot_index: usize,
     reason: &str,
@@ -837,7 +837,7 @@ pub async fn hold(
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the update fails.
-pub async fn expire(pool: &SqlitePool) -> Result<u64> {
+pub async fn expire(pool: &AnyPool) -> Result<u64> {
     let now = now_unix();
     let changed = sqlx::query(
         "UPDATE calendar_hold SET released_at = $1 WHERE released_at IS NULL AND expires_at <= $2",
@@ -858,7 +858,7 @@ pub async fn expire(pool: &SqlitePool) -> Result<u64> {
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
-pub async fn live_holds(pool: &SqlitePool, calendar: &str) -> Result<Vec<Hold>> {
+pub async fn live_holds(pool: &AnyPool, calendar: &str) -> Result<Vec<Hold>> {
     let now = now_unix();
     let rows = sqlx::query(
         "SELECT id, calendar, starts_at, ends_at, zone, expires_at, released_at, reason \
@@ -874,7 +874,7 @@ pub async fn live_holds(pool: &SqlitePool, calendar: &str) -> Result<Vec<Hold>> 
 }
 
 /// Reads the columns that [`Hold`] needs.
-fn hold_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Hold> {
+fn hold_from_row(row: &sqlx::any::AnyRow) -> Result<Hold> {
     Ok(Hold {
         id: row.try_get("id")?,
         calendar: row.try_get("calendar")?,
@@ -903,7 +903,7 @@ mod tests {
         Store::open_memory().await.unwrap()
     }
 
-    async fn add(pool: &SqlitePool, title: &str, starts_at: i64, ends_at: i64) -> Event {
+    async fn add(pool: &AnyPool, title: &str, starts_at: i64, ends_at: i64) -> Event {
         add_event(
             pool,
             CALENDAR,

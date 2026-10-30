@@ -16,7 +16,7 @@ use aerie_llm::{Message, ToolCall};
 use aerie_policy::{CapabilitySet, PolicyBundle, RiskClass};
 use aerie_store::append_audit;
 use serde_json::json;
-use sqlx::SqlitePool;
+use sqlx::AnyPool;
 
 pub use aerie_protocol::{Proposal, gate, parse};
 
@@ -38,7 +38,7 @@ pub struct Context<'a> {
     /// The provider call path.
     pub provider: &'a crate::provider::Context<'a>,
     /// The store pool.
-    pub pool: &'a SqlitePool,
+    pub pool: &'a AnyPool,
     /// The data directory that holds the admin socket.
     pub data_dir: &'a Path,
 }
@@ -267,7 +267,7 @@ fn prompt(goal: &str, machine: &str, machines: &[String]) -> String {
 }
 
 /// Returns the enrolled machines, with their status, for the prompt.
-async fn machine_list(pool: &SqlitePool) -> Result<Vec<String>> {
+async fn machine_list(pool: &AnyPool) -> Result<Vec<String>> {
     let rows = aerie_store::jobs::list_machines(pool).await?;
     Ok(rows
         .into_iter()

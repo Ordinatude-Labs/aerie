@@ -27,7 +27,7 @@
 use aerie_core::canonical::canonical_sha256_hex;
 use aerie_core::{AerieError, Result, now_unix};
 use serde_json::{Value, json};
-use sqlx::{Row, SqlitePool};
+use sqlx::{AnyPool, Row};
 
 use crate::bootstrap::current_owner;
 use crate::kdf::{KEY_LEN, expand_sha256_32};
@@ -68,7 +68,7 @@ pub struct CriteriaSet {
 /// The columns that [`Criterion`] needs, in the order of [`criterion_from_row`].
 const COLUMNS: &str = "id, project, text, positive_case, negative_case, created_at";
 
-fn criterion_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Criterion> {
+fn criterion_from_row(row: &sqlx::any::AnyRow) -> Result<Criterion> {
     Ok(Criterion {
         id: row.try_get("id")?,
         project: row.try_get("project")?,
@@ -89,7 +89,7 @@ fn criterion_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Criterion> {
 /// Returns [`AerieError::Invalid`] when a field is empty or the identifier
 /// already exists, and [`AerieError::Storage`] when the insert fails.
 pub async fn add_criterion(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     project: &str,
     id: &str,
     text: &str,
@@ -148,7 +148,7 @@ pub async fn add_criterion(
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
-pub async fn list_criteria(pool: &SqlitePool, project: &str) -> Result<Vec<Criterion>> {
+pub async fn list_criteria(pool: &AnyPool, project: &str) -> Result<Vec<Criterion>> {
     let rows = sqlx::query(&format!(
         "SELECT {COLUMNS} FROM acceptance_criteria WHERE project = $1 ORDER BY id ASC"
     ))
@@ -169,7 +169,7 @@ pub async fn list_criteria(pool: &SqlitePool, project: &str) -> Result<Vec<Crite
 ///
 /// Returns [`AerieError::Storage`] when the query fails, and
 /// [`AerieError::Invalid`] when a value cannot be written as canonical JSON.
-pub async fn criteria_hash(pool: &SqlitePool, project: &str) -> Result<String> {
+pub async fn criteria_hash(pool: &AnyPool, project: &str) -> Result<String> {
     let rows = sqlx::query(
         "SELECT id, text, positive_case, negative_case FROM acceptance_criteria \
          WHERE project = $1 ORDER BY id ASC",
@@ -213,7 +213,7 @@ fn derive_signing_key(master: &MasterKey) -> [u8; KEY_LEN] {
 /// [`AerieError::Storage`] when the query fails, and
 /// [`AerieError::Invalid`] when a value cannot be written as canonical JSON.
 pub async fn sign_criteria(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     master_key: &MasterKey,
     project: &str,
 ) -> Result<String> {
@@ -252,7 +252,7 @@ pub async fn sign_criteria(
 /// Returns [`AerieError::Integrity`] when the signature does not verify, and
 /// [`AerieError::Storage`] when the query fails.
 pub async fn verify_criteria(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     master_key: &MasterKey,
     project: &str,
 ) -> Result<Option<CriteriaSet>> {
@@ -295,7 +295,7 @@ mod tests {
         (store, MasterKey::from_bytes([7u8; 32]))
     }
 
-    async fn add(pool: &SqlitePool, project: &str, id: &str) {
+    async fn add(pool: &AnyPool, project: &str, id: &str) {
         add_criterion(pool, project, id, "text", "positive", "negative")
             .await
             .unwrap();

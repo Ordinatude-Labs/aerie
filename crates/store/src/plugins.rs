@@ -19,11 +19,12 @@
 //! manifest hash, and the publisher. It never holds a secret name or a file
 //! root value.
 
+use crate::pool::read_flag;
 use aerie_core::{AerieError, Result, now_unix};
 use aerie_mcp::ToolName;
 use aerie_mcp::manifest::Manifest;
 use serde_json::json;
-use sqlx::{Row, SqlitePool};
+use sqlx::{AnyPool, Row};
 
 use crate::audit::append_audit;
 
@@ -167,7 +168,7 @@ const COLUMNS: &str = "id, plugin_id, kind, name, version, publisher, manifest_s
                        signature, key_id, permissions_json, enabled, verified_publisher, \
                        state, installed_at, updated_at";
 
-fn plugin_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Plugin> {
+fn plugin_from_row(row: &sqlx::any::AnyRow) -> Result<Plugin> {
     Ok(Plugin {
         id: row.try_get("id")?,
         plugin_id: row.try_get("plugin_id")?,
@@ -179,8 +180,8 @@ fn plugin_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Plugin> {
         signature: row.try_get("signature")?,
         key_id: row.try_get("key_id")?,
         permissions_json: row.try_get("permissions_json")?,
-        enabled: row.try_get("enabled")?,
-        verified_publisher: row.try_get("verified_publisher")?,
+        enabled: read_flag(row, "enabled")?,
+        verified_publisher: read_flag(row, "verified_publisher")?,
         state: State::from_stored(&row.try_get::<String, _>("state")?)?,
         installed_at: row.try_get("installed_at")?,
         updated_at: row.try_get("updated_at")?,
@@ -199,7 +200,7 @@ fn plugin_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Plugin> {
 /// Returns [`AerieError::NotFound`] when the row does not exist,
 /// [`AerieError::Integrity`] when the stored document does not verify, and
 /// [`AerieError::Invalid`] when the row holds no document.
-pub async fn manifest(pool: &SqlitePool, plugin: &str) -> Result<Manifest> {
+pub async fn manifest(pool: &AnyPool, plugin: &str) -> Result<Manifest> {
     let text: Option<Option<String>> =
         sqlx::query_scalar("SELECT manifest_json FROM plugins WHERE id = $1")
             .bind(plugin)
@@ -259,7 +260,7 @@ fn declared_permissions(manifest: &Manifest) -> Vec<(PermissionKind, &str)> {
 /// [`AerieError::Invalid`] for a duplicate or an empty field,
 /// [`AerieError::Storage`] when a query or a write fails.
 pub async fn install(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     manifest: &Manifest,
     verified_publisher: bool,
 ) -> Result<Plugin> {
@@ -369,11 +370,7 @@ pub async fn install(
 /// Returns [`AerieError::NotFound`] when the plugin row does not exist,
 /// [`AerieError::Invalid`] for a refused tool name, and
 /// [`AerieError::Storage`] when a query or a write fails.
-pub async fn record_tools(
-    pool: &SqlitePool,
-    plugin: &str,
-    tools: &[(String, String)],
-) -> Result<u64> {
+pub async fn record_tools(pool: &AnyPool, plugin: &str, tools: &[(String, String)]) -> Result<u64> {
     for (tool_name, _) in tools {
         ToolName::parse(tool_name)?;
     }
@@ -431,7 +428,7 @@ pub async fn record_tools(
 /// Returns [`AerieError::NotFound`] when the plugin row does not exist,
 /// [`AerieError::Invalid`] for a refused move, and [`AerieError::Storage`] when
 /// a query or a write fails.
-pub async fn set_state(pool: &SqlitePool, plugin: &str, state: State) -> Result<Plugin> {
+pub async fn set_state(pool: &AnyPool, plugin: &str, state: State) -> Result<Plugin> {
     let mut tx = pool.begin().await?;
     let row = sqlx::query(&format!("SELECT {COLUMNS} FROM plugins WHERE id = $1"))
         .bind(plugin)
@@ -484,7 +481,7 @@ pub async fn set_state(pool: &SqlitePool, plugin: &str, state: State) -> Result<
 /// Returns [`AerieError::Storage`] when the query fails, and
 /// [`AerieError::Integrity`] when a stored state is not one that the schema
 /// allows.
-pub async fn tools(pool: &SqlitePool) -> Result<Vec<(String, Tool)>> {
+pub async fn tools(pool: &AnyPool) -> Result<Vec<(String, Tool)>> {
     let rows = sqlx::query(
         "SELECT p.name AS plugin_name, t.plugin_id, t.tool_name, t.schema_json, t.enabled \
          FROM plugin_tools t JOIN plugins p ON p.id = t.plugin_id \
@@ -502,7 +499,7 @@ pub async fn tools(pool: &SqlitePool) -> Result<Vec<(String, Tool)>> {
                     plugin_id: row.try_get("plugin_id")?,
                     tool_name: row.try_get("tool_name")?,
                     schema_json: row.try_get("schema_json")?,
-                    enabled: row.try_get("enabled")?,
+                    enabled: read_flag(row, "enabled")?,
                 },
             ))
         })
@@ -516,7 +513,7 @@ pub async fn tools(pool: &SqlitePool) -> Result<Vec<(String, Tool)>> {
 /// Returns [`AerieError::Storage`] when the query fails, and
 /// [`AerieError::Integrity`] when a stored state is not one that the schema
 /// allows.
-pub async fn get(pool: &SqlitePool, plugin: &str) -> Result<Option<Plugin>> {
+pub async fn get(pool: &AnyPool, plugin: &str) -> Result<Option<Plugin>> {
     let row = sqlx::query(&format!("SELECT {COLUMNS} FROM plugins WHERE id = $1"))
         .bind(plugin)
         .fetch_optional(pool)
@@ -533,7 +530,7 @@ pub async fn get(pool: &SqlitePool, plugin: &str) -> Result<Option<Plugin>> {
 /// Returns [`AerieError::Storage`] when the query fails, and
 /// [`AerieError::Integrity`] when a stored state is not one that the schema
 /// allows.
-pub async fn list(pool: &SqlitePool) -> Result<Vec<Plugin>> {
+pub async fn list(pool: &AnyPool) -> Result<Vec<Plugin>> {
     let rows = sqlx::query(&format!(
         "SELECT {COLUMNS} FROM plugins ORDER BY installed_at ASC, plugin_id ASC, version ASC"
     ))
@@ -552,7 +549,7 @@ pub async fn list(pool: &SqlitePool) -> Result<Vec<Plugin>> {
 /// Returns [`AerieError::Storage`] when the query fails, and
 /// [`AerieError::Integrity`] when a stored permission type is not one that the
 /// schema allows.
-pub async fn permissions(pool: &SqlitePool, plugin: &str) -> Result<Vec<(PermissionKind, String)>> {
+pub async fn permissions(pool: &AnyPool, plugin: &str) -> Result<Vec<(PermissionKind, String)>> {
     let rows = sqlx::query(
         "SELECT permission_type, value FROM plugin_permissions \
          WHERE plugin_id = $1 ORDER BY permission_type ASC, value ASC",
@@ -610,7 +607,7 @@ mod tests {
         Store::open_memory().await.unwrap()
     }
 
-    async fn installed(pool: &SqlitePool) -> Plugin {
+    async fn installed(pool: &AnyPool) -> Plugin {
         install(pool, &manifest(PLUGIN_VERSION), true)
             .await
             .unwrap()

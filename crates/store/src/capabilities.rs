@@ -7,7 +7,7 @@
 
 use aerie_core::{AerieError, Result, now_unix};
 use aerie_policy::Capability;
-use sqlx::{Row, SqliteConnection, SqlitePool};
+use sqlx::{AnyConnection, AnyPool, Row};
 
 /// The prefix of a machine capability key.
 const PREFIX: &str = "machine_caps:";
@@ -38,7 +38,7 @@ fn parse(value: &str) -> Result<Vec<String>> {
 }
 
 /// Reads the stored names for one machine.
-async fn read(conn: &mut SqliteConnection, machine_id: &str) -> Result<Vec<String>> {
+async fn read(conn: &mut AnyConnection, machine_id: &str) -> Result<Vec<String>> {
     let row = sqlx::query("SELECT value FROM settings WHERE key = $1")
         .bind(key(machine_id))
         .fetch_optional(&mut *conn)
@@ -50,7 +50,7 @@ async fn read(conn: &mut SqliteConnection, machine_id: &str) -> Result<Vec<Strin
 }
 
 /// Writes the names for one machine.
-async fn write(conn: &mut SqliteConnection, machine_id: &str, names: &[String]) -> Result<()> {
+async fn write(conn: &mut AnyConnection, machine_id: &str, names: &[String]) -> Result<()> {
     let value = serde_json::to_string(names)
         .map_err(|e| AerieError::Invalid(format!("machine capabilities: {e}")))?;
     sqlx::query(
@@ -75,7 +75,7 @@ async fn write(conn: &mut SqliteConnection, machine_id: &str, names: &[String]) 
 /// Returns [`AerieError::Invalid`] when the machine identifier or the capability
 /// name is invalid, and [`AerieError::Storage`] when the read or the write
 /// fails.
-pub async fn grant(pool: &SqlitePool, machine_id: &str, capability: &str) -> Result<()> {
+pub async fn grant(pool: &AnyPool, machine_id: &str, capability: &str) -> Result<()> {
     let machine_id = checked_machine(machine_id)?;
     let capability = Capability::from_name(capability.trim())?;
     let mut tx = pool.begin().await?;
@@ -97,7 +97,7 @@ pub async fn grant(pool: &SqlitePool, machine_id: &str, capability: &str) -> Res
 /// Returns [`AerieError::Invalid`] when the machine identifier is invalid or the
 /// stored value is not a JSON array of names, and [`AerieError::Storage`] when
 /// the read fails.
-pub async fn list(pool: &SqlitePool, machine_id: &str) -> Result<Vec<String>> {
+pub async fn list(pool: &AnyPool, machine_id: &str) -> Result<Vec<String>> {
     let machine_id = checked_machine(machine_id)?;
     let mut conn = pool.acquire().await?;
     read(&mut conn, machine_id).await
@@ -113,7 +113,7 @@ pub async fn list(pool: &SqlitePool, machine_id: &str) -> Result<Vec<String>> {
 /// Returns [`AerieError::Invalid`] when the machine identifier or the capability
 /// name is invalid, and [`AerieError::Storage`] when the read or the write
 /// fails.
-pub async fn revoke(pool: &SqlitePool, machine_id: &str, capability: &str) -> Result<bool> {
+pub async fn revoke(pool: &AnyPool, machine_id: &str, capability: &str) -> Result<bool> {
     let machine_id = checked_machine(machine_id)?;
     let capability = Capability::from_name(capability.trim())?;
     let mut tx = pool.begin().await?;
@@ -133,7 +133,7 @@ mod tests {
     use super::*;
     use crate::pool::Store;
 
-    async fn pool() -> SqlitePool {
+    async fn pool() -> AnyPool {
         Store::open_memory().await.unwrap().pool().clone()
     }
 

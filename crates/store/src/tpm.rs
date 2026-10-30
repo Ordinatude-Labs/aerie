@@ -13,7 +13,7 @@
 
 use aerie_core::hash::hex_encode;
 use aerie_core::{AerieError, Result, now_unix};
-use sqlx::{Row, SqlitePool};
+use sqlx::{AnyPool, Row};
 use tss_esapi::Context;
 use tss_esapi::attributes::ObjectAttributesBuilder;
 use tss_esapi::constants::SessionType;
@@ -335,19 +335,19 @@ fn decode_hex(text: &str) -> Option<Vec<u8>> {
 ///
 /// Returns [`AerieError::Crypto`] when the seal fails and
 /// [`AerieError::Storage`] when the insert fails.
-pub async fn enrol_tpm(pool: &SqlitePool, master: &[u8; 32], label: &str) -> Result<i64> {
+pub async fn enrol_tpm(pool: &AnyPool, master: &[u8; 32], label: &str) -> Result<i64> {
     let blob = seal(master)?;
-    let result = sqlx::query(
+    let id: i64 = sqlx::query_scalar(
         "INSERT INTO key_envelopes \
          (method, label, kdf, kdf_params, salt_hex, wrapped_key, verifier, created_at) \
-         VALUES ('tpm', $1, 'none', '', '', $2, '', $3)",
+         VALUES ('tpm', $1, 'none', '', '', $2, '', $3) RETURNING id",
     )
     .bind(label)
     .bind(format!("{}|{}", blob.private_hex, blob.public_hex))
     .bind(now_unix())
-    .execute(pool)
+    .fetch_one(pool)
     .await?;
-    Ok(result.last_insert_rowid())
+    Ok(id)
 }
 
 /// Returns true when a TPM envelope exists.
@@ -355,7 +355,7 @@ pub async fn enrol_tpm(pool: &SqlitePool, master: &[u8; 32], label: &str) -> Res
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
-pub async fn has_tpm(pool: &SqlitePool) -> Result<bool> {
+pub async fn has_tpm(pool: &AnyPool) -> Result<bool> {
     let count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM key_envelopes WHERE method = 'tpm' AND revoked_at IS NULL",
     )
@@ -371,7 +371,7 @@ pub async fn has_tpm(pool: &SqlitePool) -> Result<bool> {
 /// Returns [`AerieError::NotFound`] when no envelope exists,
 /// [`AerieError::Invalid`] when the stored form is malformed, and
 /// [`AerieError::Crypto`] when the TPM refuses the unseal.
-pub async fn unlock_tpm(pool: &SqlitePool) -> Result<[u8; 32]> {
+pub async fn unlock_tpm(pool: &AnyPool) -> Result<[u8; 32]> {
     let row = sqlx::query(
         "SELECT wrapped_key FROM key_envelopes \
          WHERE method = 'tpm' AND revoked_at IS NULL ORDER BY id DESC LIMIT 1",

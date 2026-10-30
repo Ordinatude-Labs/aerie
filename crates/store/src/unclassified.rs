@@ -24,7 +24,7 @@
 
 use aerie_core::{AerieError, Result, now_unix};
 use serde_json::json;
-use sqlx::{Row, Sqlite, SqlitePool, Transaction};
+use sqlx::{Any, AnyPool, Row, Transaction};
 
 use crate::audit::append_audit;
 use crate::fleet;
@@ -212,7 +212,7 @@ fn require_stage(id: &str, current: Stage, expected: Stage) -> Result<()> {
 }
 
 /// Reads the stage of one case inside a transaction.
-async fn stage_of(tx: &mut Transaction<'_, Sqlite>, id: &str) -> Result<Stage> {
+async fn stage_of(tx: &mut Transaction<'_, Any>, id: &str) -> Result<Stage> {
     let stored: Option<String> =
         sqlx::query_scalar("SELECT stage FROM unclassified_case WHERE id = $1")
             .bind(id)
@@ -223,13 +223,13 @@ async fn stage_of(tx: &mut Transaction<'_, Sqlite>, id: &str) -> Result<Stage> {
 }
 
 /// Reports the case after a committed stage change.
-async fn reload(pool: &SqlitePool, id: &str) -> Result<Case> {
+async fn reload(pool: &AnyPool, id: &str) -> Result<Case> {
     get(pool, id)
         .await?
         .ok_or_else(|| AerieError::NotFound(format!("unclassified case {id}")))
 }
 
-fn case_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Case> {
+fn case_from_row(row: &sqlx::any::AnyRow) -> Result<Case> {
     Ok(Case {
         id: row.try_get("id")?,
         project: row.try_get("project")?,
@@ -258,7 +258,7 @@ fn case_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Case> {
 /// Returns [`AerieError::Invalid`] when the project, the subject, or the
 /// detail is empty, and [`AerieError::Storage`] when a write fails.
 pub async fn enter(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     project: &str,
     subject: &str,
     machine: Option<&str>,
@@ -356,7 +356,7 @@ pub async fn enter(
 /// Returns [`AerieError::Invalid`] when the hash is empty or the case is not
 /// `frozen`, [`AerieError::NotFound`] when the case does not exist, and
 /// [`AerieError::Storage`] when a write fails.
-pub async fn snapshot(pool: &SqlitePool, id: &str, bundle_hash: &str) -> Result<Case> {
+pub async fn snapshot(pool: &AnyPool, id: &str, bundle_hash: &str) -> Result<Case> {
     let bundle_hash = bundle_hash.trim();
     if bundle_hash.is_empty() {
         return Err(AerieError::Invalid(
@@ -406,7 +406,7 @@ pub async fn snapshot(pool: &SqlitePool, id: &str, bundle_hash: &str) -> Result<
 /// `snapshotted`, [`AerieError::NotFound`] when the case does not exist, and
 /// [`AerieError::Storage`] when a write fails.
 pub async fn triage(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     id: &str,
     cause: &str,
     remedy: &str,
@@ -470,7 +470,7 @@ pub async fn triage(
 /// [`AerieError::NotFound`] when the case does not exist, and
 /// [`AerieError::Storage`] when a write fails.
 pub async fn promote(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     id: &str,
     code: &str,
     postmortem: &str,
@@ -555,7 +555,7 @@ pub async fn promote(
 ///
 /// Returns [`AerieError::Integrity`] when a stored reason or stage is not one
 /// that the schema allows, and [`AerieError::Storage`] when the query fails.
-pub async fn get(pool: &SqlitePool, id: &str) -> Result<Option<Case>> {
+pub async fn get(pool: &AnyPool, id: &str) -> Result<Option<Case>> {
     let row = sqlx::query(&format!(
         "SELECT {COLUMNS} FROM unclassified_case WHERE id = $1"
     ))
@@ -573,7 +573,7 @@ pub async fn get(pool: &SqlitePool, id: &str) -> Result<Option<Case>> {
 ///
 /// Returns [`AerieError::Integrity`] when a stored reason or stage is not one
 /// that the schema allows, and [`AerieError::Storage`] when the query fails.
-pub async fn list(pool: &SqlitePool) -> Result<Vec<Case>> {
+pub async fn list(pool: &AnyPool) -> Result<Vec<Case>> {
     let rows = sqlx::query(&format!(
         "SELECT {COLUMNS} FROM unclassified_case ORDER BY created_at ASC, rowid ASC"
     ))
@@ -591,7 +591,7 @@ mod tests {
         Store::open_memory().await.unwrap()
     }
 
-    async fn frozen_case(pool: &SqlitePool) -> Case {
+    async fn frozen_case(pool: &AnyPool) -> Case {
         enter(
             pool,
             "lobby",
@@ -604,19 +604,19 @@ mod tests {
         .unwrap()
     }
 
-    async fn snapshotted_case(pool: &SqlitePool) -> Case {
+    async fn snapshotted_case(pool: &AnyPool) -> Case {
         let case = frozen_case(pool).await;
         snapshot(pool, &case.id, "a1b2").await.unwrap()
     }
 
-    async fn triaged_case(pool: &SqlitePool) -> Case {
+    async fn triaged_case(pool: &AnyPool) -> Case {
         let case = snapshotted_case(pool).await;
         triage(pool, &case.id, "a race", "add a lock", "small")
             .await
             .unwrap()
     }
 
-    async fn promote_case(pool: &SqlitePool, case: &Case, code: &str) -> Result<Case> {
+    async fn promote_case(pool: &AnyPool, case: &Case, code: &str) -> Result<Case> {
         promote(
             pool,
             &case.id,

@@ -4304,6 +4304,8 @@ notification channel, and where fuzzing runs — are decided in
 | 109 | The policy failed open on Windows: a credential read was classified R0. | `cat /home/u/.aws/credentials` is R3 on Linux and was **R0** on Windows, so the one rule that stops a job reading a cloud credential did not fire on that platform. The home-relative protected list matched on the rendered path — `to_string_lossy().contains("/.aws")` — and Windows renders a path with backslashes, so the needle was never there. The match walks components now, which does not depend on the separator, and it is stricter: `.awsX` is no longer a match for `.aws`. Found by the first suite run on `beast`, as the last of eighteen failures, and the only one that was a defect rather than a fixture. | 7.14, 7.49.80 |
 | 110 | The fuzz build directory was committed, so every gate run dirtied the tree and the repository carried 693 MB of build output. | `.gitignore` ignored `/target/`, which matches the root target directory only, so `fuzz/target` — written by the `fuzz-target-check` step of `scripts/check.sh` — was added by the first `git add -A` after the fuzz crate existed and stayed tracked: 1404 files, 693 MB, rewritten by every gate run. The rule is `/fuzz/target/` now, the directory is untracked, and the suite's own output cannot make the tree dirty. | 7.49.81 |
 | 111 | The Postgres plan named a pool swap, and a pool swap would not have worked: `sqlx::Any` translates neither placeholders nor types. | ADR 0014 said `SqlitePool` becomes `AnyPool` and the store's SQL is written in the common subset, which reads as a mechanical change. Measured against PostgreSQL 16 with `sqlx` 0.8.6 before touching the store: the driver sends the statement unchanged, so `SELECT CAST(? AS BIGINT)` is a syntax error at the server — all 356 SQL literals holding a `?`, in 47 files, have to become `$1`, `$2`, …; and the driver decodes only nine types, so `SELECT now()` fails at the client with *the Any driver does not support the Postgres type PgTimestamptz*. `$1` binds correctly in both dialects, including twice, and `LIMIT $1`/`OFFSET $1` need no cast, so one code path is still the right answer — but the Postgres schema has to stay in `TEXT`/`INTEGER`/`REAL`/`BLOB`, which the existing SQLite schema already is. `scripts/sql-placeholders.py` counts what is left and can fail the build on any, and the ADR now carries the measurements. | 7.31, 7.49.82 |
+| 112 | A flag column read as a Rust `bool` works only on SQLite, and five tests were the proof. | `Plugin::enabled` and `Tool::enabled` were read with `row.try_get("enabled")`, which is correct against SQLite alone: the column is `INTEGER` and the driver converts. Through the shared layer it fails, *mismatched types; Rust type `bool` is not compatible with SQL type `BIGINT`*, and it would fail the same way against PostgreSQL whatever the column was declared as — the shared layer has no boolean it can decode from an integer. Every other flag in the store already compared an `i64` to zero, so the two plugin readers were the whole of it. They use one `read_flag` helper now, which is the only place a flag column is turned into a `bool`. Found by the first run of the suite after the pool swap: 345 passed and the five plugin tests failed on the first row they read. | 7.31, 7.49.83 |
+| 113 | Four inserts would have returned no identifier, because the shared layer drops the last inserted row identifier. | `enrol_tpm`, `enrol_recovery`, `enrol_keystore`, and the passkey enrolment each inserted a key envelope and returned `result.last_insert_rowid()`. That method belongs to the SQLite driver; the shared result type carries `last_insert_id`, and the SQLite driver maps every result with `last_insert_id: None`, so the four functions would have reported no identifier and nothing would have noticed — the value is an `i64` that callers store, not one they check. They use `INSERT … RETURNING id` and fetch a scalar now, which is one statement that both dialects run and does not depend on which connection wrote the row. Found by reading the driver's result mapping after the swap compiled cleanly. | 7.31, 7.49.83 |
 #### 7.49.3 Rules a later phase must not undo
 
 1. A job is an argument vector. A shell string goes to the classifier as a string and is R3 by default.
@@ -8630,3 +8632,44 @@ so the number can only fall. What they cost is the assumption that a store writt
 dialect is a store that a second dialect can read with the same text. It is not; it is a store
 whose text has to be moved into the overlap, and the overlap turned out to be smaller than the
 sentence implied but big enough to hold this SQL.
+
+
+#### 7.49.83 The pool swap, done
+
+Stage 2's second half is the one that was described as a type alias: `SqlitePool` becomes
+`AnyPool`, and the places that need a concrete type get helpers. Fifty-one files held 430
+mentions of the pool, nineteen of them row types and four a transaction marker, and every one
+of them changed. The compiler was the guide, and the compiler was almost enough: the workspace
+built on the first pass, and only two things came out of it that a build cannot show.
+
+The first is that a `bool` cannot come out of a row. Writing one works — the layer converts a
+`bool` to an integer for SQLite — but a column declared `INTEGER` decodes as `i64`, and asking
+for a `bool` is a type error at the client, not at the database. Two plugin readers did that
+and the other sixteen flag readers in the store already compared an `i64` to zero, so the
+convention existed and two places had missed it. There is one helper now, and it is the only
+place a flag becomes a `bool`.
+
+The second is quieter and would have been worse. Four inserts returned the identifier of the
+row they had just written, using the SQLite result's `last_insert_rowid()`. The shared result
+carries `last_insert_id`, and the SQLite driver fills it with `None` on every result, so the
+four functions would have returned nothing and no test was watching the value — a key-envelope
+enrolment that reports no identifier is a shape that only shows up when a caller goes looking.
+They use `INSERT … RETURNING id` and fetch a scalar, which is also the portable answer: one
+statement, on the connection that wrote it, in both dialects.
+
+One assumption from the ADR turned out to be unnecessary. It said the driver installation
+needs a `Once` guard, because installing twice is an error. `install_default_drivers` holds
+that guard itself, so the store calls it plainly and the second call is free.
+
+The pragmas are the part that needed the hook the ADR predicted. `AnyConnectOptions` keeps
+only the connection string, so `create_if_missing` became `?mode=rwc`, and WAL, foreign keys,
+and the busy timeout run in `after_connect`. That hook is per connection and the pool holds
+five, so the test that matters is not "does the store have foreign keys on" but "does every
+connection in the pool have them": it takes four connections at once, holds them, and reads
+all three pragmas back from each. It passed on the first run, which is the only reason to trust
+the hook.
+
+What the stage cost, in the end, is one long mechanical pass, two defects that only a running
+suite could find, and one deviation from the plan that made the code more portable than the
+plan asked. What it bought is a store that a second dialect can be pointed at without touching
+a query.

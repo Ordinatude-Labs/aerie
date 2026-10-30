@@ -131,7 +131,7 @@ pub async fn tick(context: &HubContext, data_dir: &Path) -> Result<usize> {
 /// tries again once the cooldown allows it. A webhook rule with no secret is a
 /// configuration error and is skipped rather than sent unsigned.
 async fn send(
-    pool: &sqlx::SqlitePool,
+    pool: &sqlx::AnyPool,
     data_dir: &Path,
     rule: &Rule,
     note: &Notification,
@@ -271,7 +271,7 @@ fn digest_due(rule: &Rule, now: i64) -> bool {
 ///
 /// Returns true when the digest left. A digest that cannot be delivered keeps its
 /// rows, so the next attempt says the same thing.
-pub async fn flush(pool: &sqlx::SqlitePool, data_dir: &Path, rule: &Rule) -> Result<bool> {
+pub async fn flush(pool: &sqlx::AnyPool, data_dir: &Path, rule: &Rule) -> Result<bool> {
     let held = notification_rules::held(pool, &rule.id).await?;
     if held.is_empty() {
         return Ok(false);

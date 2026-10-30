@@ -33,7 +33,7 @@ use aerie_core::canonical::canonical_sha256_hex;
 use aerie_core::{AerieError, Result, now_unix};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::{Row, SqlitePool};
+use sqlx::{AnyPool, Row};
 
 /// The name and value of one metric, in the order that the table lists them.
 type Metric = (&'static str, String);
@@ -295,7 +295,7 @@ impl Facts {
 /// [`AerieError::Storage`] when a query fails, and
 /// [`AerieError::Internal`] when a value cannot be written as canonical JSON.
 pub async fn receive(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     json_text: &str,
     manifest_hash: &str,
     source: &str,
@@ -350,7 +350,7 @@ pub async fn receive(
 ///
 /// The checks run in a fixed order, so the reason names the first failed one.
 async fn quarantine_reason(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     bundle: &Bundle,
     bundle_hash: &str,
     manifest_hash: &str,
@@ -402,7 +402,7 @@ async fn quarantine_reason(
 ///
 /// Returns [`AerieError::Integrity`] when a stored value is not one that this
 /// module writes, and [`AerieError::Storage`] when a query fails.
-pub async fn facts(pool: &SqlitePool, bundle_id: &str) -> Result<Option<Facts>> {
+pub async fn facts(pool: &AnyPool, bundle_id: &str) -> Result<Option<Facts>> {
     let row =
         sqlx::query("SELECT commit_sha, criteria_hash, status FROM evidence_bundle WHERE id = $1")
             .bind(bundle_id)
@@ -473,7 +473,7 @@ pub async fn facts(pool: &SqlitePool, bundle_id: &str) -> Result<Option<Facts>> 
 /// The columns that [`record_from_row`] needs.
 const COLUMNS: &str = "id, commit_sha, criteria_hash, manifest_hash, bundle_hash, status, reason, source, received_at";
 
-fn record_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Record> {
+fn record_from_row(row: &sqlx::any::AnyRow) -> Result<Record> {
     let status: String = row.try_get("status")?;
     Ok(Record {
         id: row.try_get("id")?,
@@ -494,7 +494,7 @@ fn record_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Record> {
 ///
 /// Returns [`AerieError::Integrity`] when a stored state is not one that the
 /// schema allows, and [`AerieError::Storage`] when the query fails.
-pub async fn get(pool: &SqlitePool, id: &str) -> Result<Option<Record>> {
+pub async fn get(pool: &AnyPool, id: &str) -> Result<Option<Record>> {
     let row = sqlx::query(&format!(
         "SELECT {COLUMNS} FROM evidence_bundle WHERE id = $1"
     ))
@@ -510,7 +510,7 @@ pub async fn get(pool: &SqlitePool, id: &str) -> Result<Option<Record>> {
 ///
 /// Returns [`AerieError::Integrity`] when a stored state is not one that the
 /// schema allows, and [`AerieError::Storage`] when the query fails.
-pub async fn list(pool: &SqlitePool, commit_sha: &str) -> Result<Vec<Record>> {
+pub async fn list(pool: &AnyPool, commit_sha: &str) -> Result<Vec<Record>> {
     let rows = sqlx::query(&format!(
         "SELECT {COLUMNS} FROM evidence_bundle WHERE commit_sha = $1 \
          ORDER BY received_at ASC, id ASC"
@@ -539,7 +539,7 @@ mod tests {
     }
 
     /// Adds one criterion and signs the set. Returns the signed hash.
-    async fn sign(pool: &SqlitePool, master: &MasterKey, id: &str) -> String {
+    async fn sign(pool: &AnyPool, master: &MasterKey, id: &str) -> String {
         crate::criteria::add_criterion(pool, "lobby", id, "text", "positive", "negative")
             .await
             .unwrap();

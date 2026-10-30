@@ -23,7 +23,7 @@
 
 use aerie_core::{AerieError, Result, now_unix};
 use serde_json::json;
-use sqlx::{Row, SqlitePool};
+use sqlx::{AnyPool, Row};
 
 use crate::audit::append_audit;
 
@@ -231,7 +231,7 @@ fn require(value: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
-fn record_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Record> {
+fn record_from_row(row: &sqlx::any::AnyRow) -> Result<Record> {
     Ok(Record {
         id: row.try_get("id")?,
         project: row.try_get("project")?,
@@ -244,7 +244,7 @@ fn record_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Record> {
     })
 }
 
-fn finding_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Finding> {
+fn finding_from_row(row: &sqlx::any::AnyRow) -> Result<Finding> {
     Ok(Finding {
         id: row.try_get("id")?,
         retrospective_id: row.try_get("retrospective_id")?,
@@ -255,7 +255,7 @@ fn finding_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Finding> {
     })
 }
 
-fn candidate_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Candidate> {
+fn candidate_from_row(row: &sqlx::any::AnyRow) -> Result<Candidate> {
     Ok(Candidate {
         mechanism: row.try_get("mechanism")?,
         class: Class::from_stored(&row.try_get::<String, _>("class")?)?,
@@ -276,7 +276,7 @@ fn candidate_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Candidate> {
 /// Returns [`AerieError::Invalid`] when a field is empty, and
 /// [`AerieError::Storage`] when a write fails.
 pub async fn open(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     project: &str,
     subject: &str,
     trigger: Trigger,
@@ -340,7 +340,7 @@ pub async fn open(
 /// would pass the budget, [`AerieError::NotFound`] when the retrospective does
 /// not exist, and [`AerieError::Storage`] when a write fails.
 pub async fn record_finding(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     retrospective_id: &str,
     mechanism: &str,
     class: Class,
@@ -466,7 +466,7 @@ pub async fn record_finding(
 ///
 /// Returns [`AerieError::Integrity`] when a stored class is not one that the
 /// schema allows, and [`AerieError::Storage`] when the query fails.
-pub async fn candidates(pool: &SqlitePool) -> Result<Vec<Candidate>> {
+pub async fn candidates(pool: &AnyPool) -> Result<Vec<Candidate>> {
     let rows = sqlx::query(&format!(
         "SELECT {CANDIDATE_COLUMNS} FROM guardrail_candidate ORDER BY mechanism ASC"
     ))
@@ -484,7 +484,7 @@ pub async fn candidates(pool: &SqlitePool) -> Result<Vec<Candidate>> {
 /// Returns [`AerieError::Invalid`] when the identifier is empty,
 /// [`AerieError::Integrity`] when a stored trigger or class is not one that the
 /// schema allows, and [`AerieError::Storage`] when the query fails.
-pub async fn retrospective(pool: &SqlitePool, id: &str) -> Result<Option<(Record, Vec<Finding>)>> {
+pub async fn retrospective(pool: &AnyPool, id: &str) -> Result<Option<(Record, Vec<Finding>)>> {
     require(id, "retrospective identifier")?;
     let row = sqlx::query(&format!(
         "SELECT {RECORD_COLUMNS} FROM retrospective WHERE id = $1"
@@ -518,7 +518,7 @@ pub async fn retrospective(pool: &SqlitePool, id: &str) -> Result<Option<(Record
 /// Returns [`AerieError::NotFound`] when the case does not exist,
 /// [`AerieError::Invalid`] when the case is not `promoted`, and
 /// [`AerieError::Storage`] when a write fails.
-pub async fn open_retrospective_for_case(pool: &SqlitePool, case_id: &str) -> Result<String> {
+pub async fn open_retrospective_for_case(pool: &AnyPool, case_id: &str) -> Result<String> {
     let case = crate::unclassified::get(pool, case_id)
         .await?
         .ok_or_else(|| AerieError::NotFound(format!("unclassified case {case_id}")))?;
@@ -548,7 +548,7 @@ mod tests {
         Store::open_memory().await.unwrap()
     }
 
-    async fn opened(pool: &SqlitePool) -> String {
+    async fn opened(pool: &AnyPool) -> String {
         open(pool, "lobby", "task-1", Trigger::TaskFinished, None)
             .await
             .unwrap()

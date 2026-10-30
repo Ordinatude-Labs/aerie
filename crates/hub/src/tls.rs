@@ -21,7 +21,7 @@ use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
     KeyPair, KeyUsagePurpose,
 };
-use sqlx::SqlitePool;
+use sqlx::AnyPool;
 use time::{Duration, OffsetDateTime};
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio_rustls::rustls::server::WebPkiClientVerifier;
@@ -107,7 +107,7 @@ fn ca_params() -> CertificateParams {
 /// Returns [`AerieError::Crypto`] when a key cannot be generated or a
 /// certificate cannot be signed, and [`AerieError::Storage`] when the store
 /// fails.
-pub async fn ensure_ca(pool: &SqlitePool) -> Result<(String, String)> {
+pub async fn ensure_ca(pool: &AnyPool) -> Result<(String, String)> {
     if let Some(ca) = aerie_store::pki::load_ca(pool).await? {
         return Ok(ca);
     }
@@ -132,7 +132,7 @@ pub async fn ensure_ca(pool: &SqlitePool) -> Result<(String, String)> {
 /// Returns [`AerieError::Invalid`] when the machine identifier is empty,
 /// [`AerieError::Crypto`] when the certificate cannot be signed, and
 /// [`AerieError::Storage`] when the store fails.
-pub async fn issue(pool: &SqlitePool, machine_id: &str, san: &str) -> Result<(String, String)> {
+pub async fn issue(pool: &AnyPool, machine_id: &str, san: &str) -> Result<(String, String)> {
     let (cert_pem, key_pem, not_after) = sign(pool, san, ISSUE_DAYS).await?;
     aerie_store::pki::save_machine_cert(pool, machine_id, &cert_pem, not_after).await?;
     Ok((cert_pem, key_pem))
@@ -149,11 +149,7 @@ pub async fn issue(pool: &SqlitePool, machine_id: &str, san: &str) -> Result<(St
 /// [`AerieError::PolicyDenied`] when the certificate is revoked,
 /// [`AerieError::Crypto`] when the certificate cannot be signed, and
 /// [`AerieError::Storage`] when the store fails.
-pub async fn renew(
-    pool: &SqlitePool,
-    machine_id: &str,
-    san: &str,
-) -> Result<(String, String, i64)> {
+pub async fn renew(pool: &AnyPool, machine_id: &str, san: &str) -> Result<(String, String, i64)> {
     let Some(existing) = aerie_store::pki::machine_cert(pool, machine_id).await? else {
         return Err(AerieError::NotFound(format!(
             "machine {machine_id} has no certificate; enrol it first"
@@ -170,7 +166,7 @@ pub async fn renew(
 }
 
 /// Signs one client certificate and returns the pair and its expiry.
-async fn sign(pool: &SqlitePool, san: &str, days: i64) -> Result<(String, String, i64)> {
+async fn sign(pool: &AnyPool, san: &str, days: i64) -> Result<(String, String, i64)> {
     let (_, ca_key_pem) = ensure_ca(pool).await?;
     let ca_key = KeyPair::from_pem(&ca_key_pem).map_err(crypto)?;
     let issuer = ca_params().self_signed(&ca_key).map_err(crypto)?;

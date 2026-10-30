@@ -41,7 +41,7 @@ use aerie_core::canonical::{canonical_sha256_hex, to_canonical_string};
 use aerie_core::{AerieError, Result, now_unix};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::{Row, SqlitePool};
+use sqlx::{AnyPool, Row};
 
 /// The token, wall clock, and tool call budget of one state.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -249,7 +249,7 @@ pub struct Event {
 /// The columns that [`Event`] needs, in the order of [`event_from_row`].
 const COLUMNS: &str = "transition_number, from_state, to_state, event, actor, reason, created_at";
 
-fn event_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Event> {
+fn event_from_row(row: &sqlx::any::AnyRow) -> Result<Event> {
     Ok(Event {
         transition_number: row.try_get("transition_number")?,
         from_state: row.try_get("from_state")?,
@@ -380,7 +380,7 @@ impl Definition {
 ///
 /// Returns [`AerieError::Invalid`] when the project is empty, and
 /// [`AerieError::Storage`] when the insert fails.
-pub async fn create(pool: &SqlitePool, project: &str, definition: &Definition) -> Result<String> {
+pub async fn create(pool: &AnyPool, project: &str, definition: &Definition) -> Result<String> {
     if project.trim().is_empty() {
         return Err(AerieError::Invalid("a workflow needs a project".to_owned()));
     }
@@ -405,7 +405,7 @@ pub async fn create(pool: &SqlitePool, project: &str, definition: &Definition) -
 
 /// Returns the recorded outcome for one activity, when the journal holds it.
 async fn recorded_outcome(
-    tx: &mut sqlx::SqliteConnection,
+    tx: &mut sqlx::AnyConnection,
     workflow_id: &str,
     transition_number: i64,
 ) -> Result<Option<Outcome>> {
@@ -444,7 +444,7 @@ async fn recorded_outcome(
 /// [`AerieError::Integrity`] when the stored definition does not match its
 /// hash, and [`AerieError::Storage`] when a query fails.
 pub async fn advance(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     workflow_id: &str,
     transition_number: i64,
     event: &str,
@@ -549,7 +549,7 @@ pub async fn advance(
 ///
 /// Returns [`AerieError::NotFound`] when the instance does not exist, and
 /// [`AerieError::Storage`] when the query fails.
-pub async fn events(pool: &SqlitePool, workflow_id: &str) -> Result<Vec<Event>> {
+pub async fn events(pool: &AnyPool, workflow_id: &str) -> Result<Vec<Event>> {
     let exists: Option<String> =
         sqlx::query_scalar("SELECT id FROM workflow_instance WHERE id = $1")
             .bind(workflow_id)
@@ -627,7 +627,7 @@ mod tests {
         Store::open_memory().await.unwrap()
     }
 
-    async fn state_of(pool: &SqlitePool, id: &str) -> String {
+    async fn state_of(pool: &AnyPool, id: &str) -> String {
         sqlx::query_scalar("SELECT state FROM workflow_instance WHERE id = $1")
             .bind(id)
             .fetch_one(pool)
@@ -635,7 +635,7 @@ mod tests {
             .unwrap()
     }
 
-    async fn journal_count(pool: &SqlitePool, id: &str) -> i64 {
+    async fn journal_count(pool: &AnyPool, id: &str) -> i64 {
         sqlx::query_scalar("SELECT COUNT(*) FROM workflow_event WHERE workflow_id = $1")
             .bind(id)
             .fetch_one(pool)

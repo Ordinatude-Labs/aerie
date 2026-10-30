@@ -10,7 +10,7 @@
 //! approving. What it never holds is a token, a key, or a file's contents.
 
 use aerie_core::{AerieError, Result};
-use sqlx::SqlitePool;
+use sqlx::AnyPool;
 
 /// How long a request waits for its owner.
 pub const WAIT_SECS: i64 = 15 * 60;
@@ -38,7 +38,7 @@ pub struct ApiApproval {
 ///
 /// Returns [`AerieError::Invalid`] when the vector or the machine is empty, and
 /// [`AerieError::Storage`] when the insert fails.
-pub async fn create(pool: &SqlitePool, machine_id: &str, argv: &[String]) -> Result<String> {
+pub async fn create(pool: &AnyPool, machine_id: &str, argv: &[String]) -> Result<String> {
     if machine_id.trim().is_empty() {
         return Err(AerieError::Invalid(
             "an approval request names a machine".to_owned(),
@@ -87,7 +87,7 @@ pub async fn create(pool: &SqlitePool, machine_id: &str, argv: &[String]) -> Res
 ///
 /// Returns [`AerieError::Storage`] when the query fails, and
 /// [`AerieError::Internal`] when the stored vector does not parse.
-pub async fn get(pool: &SqlitePool, id: &str) -> Result<Option<ApiApproval>> {
+pub async fn get(pool: &AnyPool, id: &str) -> Result<Option<ApiApproval>> {
     use sqlx::Row as _;
     let row = sqlx::query(
         "SELECT id, machine_id, action_hash, argv_json, created_at, expires_at \
@@ -117,7 +117,7 @@ pub async fn get(pool: &SqlitePool, id: &str) -> Result<Option<ApiApproval>> {
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the update fails.
-pub async fn note_poll(pool: &SqlitePool, id: &str) -> Result<()> {
+pub async fn note_poll(pool: &AnyPool, id: &str) -> Result<()> {
     sqlx::query("UPDATE api_approvals SET notified_at = $1 WHERE id = $2 AND notified_at IS NULL")
         .bind(aerie_core::now_unix())
         .bind(id)
@@ -131,7 +131,7 @@ pub async fn note_poll(pool: &SqlitePool, id: &str) -> Result<()> {
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the delete fails.
-pub async fn prune_expired(pool: &SqlitePool) -> Result<u64> {
+pub async fn prune_expired(pool: &AnyPool) -> Result<u64> {
     let result = sqlx::query("DELETE FROM api_approvals WHERE expires_at <= $1")
         .bind(aerie_core::now_unix())
         .execute(pool)
@@ -144,7 +144,7 @@ mod tests {
     use super::*;
     use crate::pool::Store;
 
-    async fn pool() -> SqlitePool {
+    async fn pool() -> AnyPool {
         let store = Store::open_memory().await.unwrap();
         crate::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
             .await

@@ -20,7 +20,7 @@
 
 use aerie_core::{AerieError, Result, now_unix};
 use serde_json::json;
-use sqlx::{Row, Sqlite, SqlitePool, Transaction};
+use sqlx::{Any, AnyPool, Row, Transaction};
 
 use crate::audit::append_audit;
 
@@ -100,7 +100,7 @@ pub struct Proposal {
 const COLUMNS: &str = "id, project, proposed_id, text, reason, positive_case, \
                        negative_case, reporter, state, decided_by, decided_at, created_at";
 
-fn proposal_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Proposal> {
+fn proposal_from_row(row: &sqlx::any::AnyRow) -> Result<Proposal> {
     Ok(Proposal {
         id: row.try_get("id")?,
         project: row.try_get("project")?,
@@ -118,7 +118,7 @@ fn proposal_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Proposal> {
 }
 
 /// Reads one proposal inside a transaction.
-async fn proposal_in_tx(tx: &mut Transaction<'_, Sqlite>, id: &str) -> Result<Proposal> {
+async fn proposal_in_tx(tx: &mut Transaction<'_, Any>, id: &str) -> Result<Proposal> {
     let row = sqlx::query(&format!(
         "SELECT {COLUMNS} FROM ac_gap_proposal WHERE id = $1"
     ))
@@ -158,7 +158,7 @@ fn require_open(proposal: &Proposal, decision: &str) -> Result<()> {
 /// [`AerieError::Storage`] when a query or a write fails.
 #[allow(clippy::too_many_arguments)]
 pub async fn propose(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     project: &str,
     proposed_id: &str,
     text: &str,
@@ -279,7 +279,7 @@ pub async fn propose(
 /// already holds the identifier, and [`AerieError::Storage`] when a query or a
 /// write fails.
 async fn decide(
-    pool: &SqlitePool,
+    pool: &AnyPool,
     proposal_id: &str,
     decided_by: &str,
     target: State,
@@ -356,7 +356,7 @@ async fn decide(
 /// [`AerieError::Invalid`] when the proposal is not open or the criteria set
 /// already holds the identifier, and [`AerieError::Storage`] when a query or a
 /// write fails.
-pub async fn accept(pool: &SqlitePool, proposal_id: &str, decided_by: &str) -> Result<Proposal> {
+pub async fn accept(pool: &AnyPool, proposal_id: &str, decided_by: &str) -> Result<Proposal> {
     let decided_by = decide_by(proposal_id, decided_by)?;
     let proposal = decide(pool, proposal_id.trim(), decided_by, State::Accepted).await?;
     append_audit(
@@ -383,7 +383,7 @@ pub async fn accept(pool: &SqlitePool, proposal_id: &str, decided_by: &str) -> R
 /// Returns [`AerieError::NotFound`] when the proposal does not exist,
 /// [`AerieError::Invalid`] when the proposal is not open, and
 /// [`AerieError::Storage`] when a query or a write fails.
-pub async fn reject(pool: &SqlitePool, proposal_id: &str, decided_by: &str) -> Result<Proposal> {
+pub async fn reject(pool: &AnyPool, proposal_id: &str, decided_by: &str) -> Result<Proposal> {
     let decided_by = decide_by(proposal_id, decided_by)?;
     decide(pool, proposal_id.trim(), decided_by, State::Rejected).await
 }
@@ -404,7 +404,7 @@ fn decide_by<'a>(proposal_id: &str, decided_by: &'a str) -> Result<&'a str> {
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
-pub async fn open_proposals(pool: &SqlitePool, project: &str) -> Result<Vec<Proposal>> {
+pub async fn open_proposals(pool: &AnyPool, project: &str) -> Result<Vec<Proposal>> {
     let rows = sqlx::query(&format!(
         "SELECT {COLUMNS} FROM ac_gap_proposal WHERE project = $1 AND state = $2 \
          ORDER BY created_at ASC, id ASC"
@@ -423,7 +423,7 @@ pub async fn open_proposals(pool: &SqlitePool, project: &str) -> Result<Vec<Prop
 /// Returns [`AerieError::Storage`] when the query fails, and
 /// [`AerieError::Integrity`] when a stored state is not one that the schema
 /// allows.
-pub async fn get(pool: &SqlitePool, id: &str) -> Result<Option<Proposal>> {
+pub async fn get(pool: &AnyPool, id: &str) -> Result<Option<Proposal>> {
     let row = sqlx::query(&format!(
         "SELECT {COLUMNS} FROM ac_gap_proposal WHERE id = $1"
     ))
@@ -450,7 +450,7 @@ mod tests {
         Store::open_memory().await.unwrap()
     }
 
-    async fn file(pool: &SqlitePool, id: &str) -> Proposal {
+    async fn file(pool: &AnyPool, id: &str) -> Proposal {
         propose(
             pool, PROJECT, id, TEXT, POSITIVE, NEGATIVE, REASON, REPORTER,
         )

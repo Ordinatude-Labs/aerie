@@ -2336,7 +2336,7 @@ impl Cli {
 /// record, and replacing one would destroy the evidence that it existed.
 async fn export_audit(
     data_dir: &Path,
-    pool: &sqlx::SqlitePool,
+    pool: &sqlx::AnyPool,
     out: &Path,
     after: i64,
     limit: i64,
@@ -2559,7 +2559,7 @@ fn open_master(data_dir: &Path) -> Result<SecretStore> {
 /// Runs a fleet action over the admin channel.
 async fn run_fleet(
     data_dir: &std::path::Path,
-    pool: &sqlx::SqlitePool,
+    pool: &sqlx::AnyPool,
     action: FleetAction,
 ) -> Result<()> {
     let request = match action {
@@ -2632,10 +2632,7 @@ async fn run_fleet(
 ///
 /// A machine that is not enrolled is a [`AerieError::NotFound`], so a typo
 /// cannot look like a successful scoped stop.
-async fn scoped_machine(
-    pool: &sqlx::SqlitePool,
-    machine: Option<String>,
-) -> Result<Option<String>> {
+async fn scoped_machine(pool: &sqlx::AnyPool, machine: Option<String>) -> Result<Option<String>> {
     let Some(machine) = machine else {
         return Ok(None);
     };
@@ -2851,7 +2848,7 @@ fn read_provider_key() -> Result<String> {
 }
 
 /// Runs a certificate authority action.
-async fn run_pki(pool: &sqlx::SqlitePool, action: PkiAction) -> Result<()> {
+async fn run_pki(pool: &sqlx::AnyPool, action: PkiAction) -> Result<()> {
     match action {
         PkiAction::Show => pki_show(pool).await,
         PkiAction::Issue { machine, san, out } => {
@@ -2862,7 +2859,7 @@ async fn run_pki(pool: &sqlx::SqlitePool, action: PkiAction) -> Result<()> {
 }
 
 /// Prints the authority certificate and the certificate state of each machine.
-async fn pki_show(pool: &sqlx::SqlitePool) -> Result<()> {
+async fn pki_show(pool: &sqlx::AnyPool) -> Result<()> {
     let Some((ca_cert, _)) = aerie_store::pki::load_ca(pool).await? else {
         println!("no certificate authority yet");
         return Ok(());
@@ -2882,7 +2879,7 @@ async fn pki_show(pool: &sqlx::SqlitePool) -> Result<()> {
 
 /// Issues or renews a certificate and writes it and its key to files.
 async fn pki_write(
-    pool: &sqlx::SqlitePool,
+    pool: &sqlx::AnyPool,
     machine: &str,
     san: &str,
     out: &Path,
@@ -2953,7 +2950,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 /// signature does not verify.
 async fn approve(
     data_dir: &Path,
-    pool: &sqlx::SqlitePool,
+    pool: &sqlx::AnyPool,
     machine: &str,
     ttl: u64,
     budget: i64,
@@ -3040,7 +3037,7 @@ async fn approve(
 /// [`AerieError::Invalid`] when the arguments are wrong, and
 /// [`AerieError::Storage`] when the child cannot run.
 async fn inject(
-    pool: &sqlx::SqlitePool,
+    pool: &sqlx::AnyPool,
     provider: &str,
     allow: &[String],
     secret_stdin: bool,
@@ -3132,7 +3129,7 @@ fn budget_verdict(issued: i64, denied: i64, budget: i64, over_budget: bool) -> R
 ///
 /// Returns [`AerieError::Invalid`] when the command is empty, and
 /// [`AerieError::Storage`] when the record cannot be written.
-async fn deny(pool: &sqlx::SqlitePool, machine: &str, reason: &str, argv: &[String]) -> Result<()> {
+async fn deny(pool: &sqlx::AnyPool, machine: &str, reason: &str, argv: &[String]) -> Result<()> {
     if argv.is_empty() {
         return Err(AerieError::Invalid("the command is empty".to_owned()));
     }
@@ -3166,7 +3163,7 @@ async fn deny(pool: &sqlx::SqlitePool, machine: &str, reason: &str, argv: &[Stri
 }
 
 /// Prints every approval, newest first, with its state.
-async fn list_approvals(pool: &sqlx::SqlitePool, machine: Option<String>) -> Result<()> {
+async fn list_approvals(pool: &sqlx::AnyPool, machine: Option<String>) -> Result<()> {
     let machine = scoped_machine(pool, machine).await?;
     let rows = aerie_store::approvals::list(pool, machine.as_deref()).await?;
     if rows.is_empty() {
@@ -3199,7 +3196,7 @@ async fn list_approvals(pool: &sqlx::SqlitePool, machine: Option<String>) -> Res
 ///
 /// Returns whatever the action returns: an invalid field, a failed delivery, or a
 /// storage error.
-async fn run_notify(data_dir: &Path, pool: &sqlx::SqlitePool, action: NotifyAction) -> Result<()> {
+async fn run_notify(data_dir: &Path, pool: &sqlx::AnyPool, action: NotifyAction) -> Result<()> {
     use std::io::Read as _;
     match action {
         NotifyAction::Send {
@@ -3414,7 +3411,7 @@ fn quiet_from(text: &Option<String>) -> Result<Option<(i64, i64)>> {
 }
 
 /// Enables or disables one rule and records the change.
-async fn set_rule_enabled(pool: &sqlx::SqlitePool, name: &str, enabled: bool) -> Result<()> {
+async fn set_rule_enabled(pool: &sqlx::AnyPool, name: &str, enabled: bool) -> Result<()> {
     aerie_store::notification_rules::set_enabled(pool, name, enabled).await?;
     let owner = current_owner(pool).await?;
     let action = if enabled {
@@ -3445,7 +3442,7 @@ async fn set_rule_enabled(pool: &sqlx::SqlitePool, name: &str, enabled: bool) ->
 /// is missing with a URL, and [`AerieError::Protocol`] when the endpoint answers
 /// anything but `200`.
 async fn notify(
-    pool: &sqlx::SqlitePool,
+    pool: &sqlx::AnyPool,
     event: &str,
     severity: &str,
     summary: &str,
@@ -3534,7 +3531,7 @@ async fn notify(
 /// [`AerieError::Invalid`] when the identifier names no active key.
 async fn run_approval_key(
     data_dir: &Path,
-    pool: &sqlx::SqlitePool,
+    pool: &sqlx::AnyPool,
     action: ApprovalKeyAction,
 ) -> Result<()> {
     match action {
@@ -3587,7 +3584,7 @@ async fn run_approval_key(
     }
 }
 
-async fn run_task(data_dir: &Path, pool: &sqlx::SqlitePool, action: TaskAction) -> Result<()> {
+async fn run_task(data_dir: &Path, pool: &sqlx::AnyPool, action: TaskAction) -> Result<()> {
     match action {
         TaskAction::Add {
             title,
@@ -3769,11 +3766,7 @@ async fn run_task(data_dir: &Path, pool: &sqlx::SqlitePool, action: TaskAction) 
     }
 }
 
-async fn run_criteria(
-    data_dir: &Path,
-    pool: &sqlx::SqlitePool,
-    action: CriteriaAction,
-) -> Result<()> {
+async fn run_criteria(data_dir: &Path, pool: &sqlx::AnyPool, action: CriteriaAction) -> Result<()> {
     match action {
         CriteriaAction::Add {
             id,
@@ -3884,7 +3877,7 @@ async fn run_criteria(
 /// Returns [`AerieError::NotFound`] when the hub has no owner or the proposal
 /// does not exist, [`AerieError::Invalid`] for a refused proposal or decision,
 /// and [`AerieError::Storage`] when the store fails.
-async fn run_criteria_gap(pool: &sqlx::SqlitePool, action: CriteriaGapAction) -> Result<()> {
+async fn run_criteria_gap(pool: &sqlx::AnyPool, action: CriteriaGapAction) -> Result<()> {
     match action {
         CriteriaGapAction::Propose {
             project,
@@ -3974,7 +3967,7 @@ async fn run_criteria_gap(pool: &sqlx::SqlitePool, action: CriteriaGapAction) ->
 /// read, [`AerieError::Invalid`] when a definition or facts file does not
 /// load, [`AerieError::NotFound`] when an identifier names no instance, and
 /// [`AerieError::Storage`] when the store fails.
-async fn run_workflow(pool: &sqlx::SqlitePool, action: WorkflowAction) -> Result<()> {
+async fn run_workflow(pool: &sqlx::AnyPool, action: WorkflowAction) -> Result<()> {
     match action {
         WorkflowAction::Check { definition } => {
             let definition = read_definition(&definition)?;
@@ -4083,7 +4076,7 @@ async fn run_workflow(pool: &sqlx::SqlitePool, action: WorkflowAction) -> Result
 /// [`AerieError::Invalid`] when the file is not a bundle,
 /// [`AerieError::NotFound`] when an identifier names no bundle, and
 /// [`AerieError::Storage`] when the store fails.
-async fn run_evidence(pool: &sqlx::SqlitePool, action: EvidenceAction) -> Result<()> {
+async fn run_evidence(pool: &sqlx::AnyPool, action: EvidenceAction) -> Result<()> {
     match action {
         EvidenceAction::Receive {
             file,
@@ -4176,7 +4169,7 @@ async fn run_evidence(pool: &sqlx::SqlitePool, action: EvidenceAction) -> Result
 /// Returns [`AerieError::Invalid`] when a value is empty or the case is in the
 /// wrong stage, [`AerieError::NotFound`] when an identifier names no case, and
 /// [`AerieError::Storage`] when the store fails.
-async fn run_unclassified(pool: &sqlx::SqlitePool, action: UnclassifiedAction) -> Result<()> {
+async fn run_unclassified(pool: &sqlx::AnyPool, action: UnclassifiedAction) -> Result<()> {
     match action {
         UnclassifiedAction::Enter {
             project,
@@ -4293,7 +4286,7 @@ async fn run_unclassified(pool: &sqlx::SqlitePool, action: UnclassifiedAction) -
 /// from the stored manifest, lists its tools, and stores them; a server that
 /// does not answer is quarantined by the transport, and its tools never reach
 /// the tool list.
-async fn run_plugin(pool: &sqlx::SqlitePool, action: PluginAction) -> Result<()> {
+async fn run_plugin(pool: &sqlx::AnyPool, action: PluginAction) -> Result<()> {
     match action {
         PluginAction::Install {
             manifest,
@@ -4387,7 +4380,7 @@ fn trust_label(trust: aerie_mcp::manifest::Trust) -> &'static str {
 type PluginState = aerie_store::plugins::State;
 
 /// Moves one plugin to a state and prints the result.
-async fn set_plugin_state(pool: &sqlx::SqlitePool, id: &str, state: PluginState) -> Result<()> {
+async fn set_plugin_state(pool: &sqlx::AnyPool, id: &str, state: PluginState) -> Result<()> {
     let plugin = aerie_store::plugins::set_state(pool, id, state).await?;
     println!("{}\t{}", plugin.id, plugin.state.as_str());
     tracing::info!(plugin_row = %plugin.id, state = plugin.state.as_str(), "plugin state changed");
@@ -4395,7 +4388,7 @@ async fn set_plugin_state(pool: &sqlx::SqlitePool, id: &str, state: PluginState)
 }
 
 /// Starts one plugin, lists its tools, stores them, and returns their names.
-async fn handshake(pool: &sqlx::SqlitePool, id: &str) -> Result<Vec<String>> {
+async fn handshake(pool: &sqlx::AnyPool, id: &str) -> Result<Vec<String>> {
     let plugin = aerie_store::plugins::get(pool, id)
         .await?
         .ok_or_else(|| AerieError::NotFound(format!("plugin {id}")))?;
@@ -4456,7 +4449,7 @@ async fn handshake(pool: &sqlx::SqlitePool, id: &str) -> Result<Vec<String>> {
     Ok(tools.into_iter().map(|(name, _)| name).collect())
 }
 
-async fn run_retrospective(pool: &sqlx::SqlitePool, action: RetrospectiveAction) -> Result<()> {
+async fn run_retrospective(pool: &sqlx::AnyPool, action: RetrospectiveAction) -> Result<()> {
     match action {
         RetrospectiveAction::Open {
             project,
@@ -5629,7 +5622,7 @@ async fn serve(
 ///
 /// Data goes to standard output. A message goes to standard error through the
 /// log, and an error returns an exit code of one.
-async fn run_model(pool: &sqlx::SqlitePool, action: ModelAction) -> Result<()> {
+async fn run_model(pool: &sqlx::AnyPool, action: ModelAction) -> Result<()> {
     use aerie_store::families::{Source, list, record};
     let owner = current_owner(pool).await?;
     let actor = owner.user_id.to_string();
@@ -5699,7 +5692,7 @@ async fn run_model(pool: &sqlx::SqlitePool, action: ModelAction) -> Result<()> {
 /// nothing: a database copy without the master key cannot sign a request.
 async fn run_trigger(
     data_dir: &std::path::Path,
-    pool: &sqlx::SqlitePool,
+    pool: &sqlx::AnyPool,
     action: TriggerAction,
 ) -> Result<()> {
     let owner = current_owner(pool).await?;
@@ -6254,7 +6247,7 @@ fn spec_display(spec: &aerie_store::schedules::Spec) -> String {
 ///
 /// The scheduler itself runs in the serving process; these commands only edit the
 /// rows it reads, and each change writes an audit row.
-async fn run_schedule(pool: &sqlx::SqlitePool, action: ScheduleAction) -> Result<()> {
+async fn run_schedule(pool: &sqlx::AnyPool, action: ScheduleAction) -> Result<()> {
     let owner = current_owner(pool).await?;
     let actor = owner.user_id.to_string();
     match action {
@@ -6442,7 +6435,7 @@ async fn run_schedule(pool: &sqlx::SqlitePool, action: ScheduleAction) -> Result
 
 async fn run_machine(
     data_dir: &std::path::Path,
-    pool: &sqlx::SqlitePool,
+    pool: &sqlx::AnyPool,
     action: MachineAction,
 ) -> Result<()> {
     use aerie_store::enrolment;
@@ -6605,7 +6598,7 @@ async fn run_machine(
 
 /// Runs a machine capability command and writes an audit row for each change.
 async fn run_machine_capability(
-    pool: &sqlx::SqlitePool,
+    pool: &sqlx::AnyPool,
     actor: &str,
     action: MachineCapabilityAction,
 ) -> Result<()> {
@@ -6651,7 +6644,7 @@ async fn run_machine_capability(
 
 /// Runs a project action.
 /// Returns the number of criteria a project holds, or the store error.
-async fn criteria_count(pool: &sqlx::SqlitePool, project: &str) -> Result<usize> {
+async fn criteria_count(pool: &sqlx::AnyPool, project: &str) -> Result<usize> {
     Ok(aerie_store::criteria::list_criteria(pool, project)
         .await?
         .len())
@@ -6682,7 +6675,7 @@ fn civil_from_days(days: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-async fn run_project(pool: &sqlx::SqlitePool, action: ProjectAction) -> Result<()> {
+async fn run_project(pool: &sqlx::AnyPool, action: ProjectAction) -> Result<()> {
     match action {
         ProjectAction::Add { name } => {
             let project = aerie_store::projects::create(pool, &name).await?;
@@ -6833,7 +6826,7 @@ async fn run_project(pool: &sqlx::SqlitePool, action: ProjectAction) -> Result<(
 }
 
 /// Runs an API key action.
-async fn run_api_key(pool: &sqlx::SqlitePool, action: ApiKeyAction) -> Result<()> {
+async fn run_api_key(pool: &sqlx::AnyPool, action: ApiKeyAction) -> Result<()> {
     match action {
         ApiKeyAction::New { label, admin } => {
             let owner = current_owner(pool).await?;
@@ -6893,7 +6886,7 @@ async fn run_api_key(pool: &sqlx::SqlitePool, action: ApiKeyAction) -> Result<()
 /// Every action here reads and reports. A what-if run writes one audit row and
 /// nothing else, so an operator can test a bundle against real history before
 /// putting it anywhere near the fleet.
-async fn run_policy(pool: &sqlx::SqlitePool, action: PolicyAction) -> Result<()> {
+async fn run_policy(pool: &sqlx::AnyPool, action: PolicyAction) -> Result<()> {
     match action {
         PolicyAction::WhatIf {
             limit,
@@ -6932,7 +6925,7 @@ async fn run_policy(pool: &sqlx::SqlitePool, action: PolicyAction) -> Result<()>
     }
 }
 
-async fn run_artefact(pool: &sqlx::SqlitePool, action: ArtefactAction) -> Result<()> {
+async fn run_artefact(pool: &sqlx::AnyPool, action: ArtefactAction) -> Result<()> {
     match action {
         ArtefactAction::Verify {
             path,
@@ -7032,7 +7025,7 @@ async fn run_key(data_dir: &std::path::Path, action: KeyAction, store: &Store) -
 /// file is lost, so the owner must store it off the machine.
 async fn enroll_master_key(
     data_dir: &std::path::Path,
-    pool: &sqlx::SqlitePool,
+    pool: &sqlx::AnyPool,
     actor: &str,
 ) -> Result<()> {
     let path = data_dir.join("master.key");
@@ -7068,7 +7061,7 @@ async fn enroll_master_key(
 }
 
 #[cfg(feature = "tpm")]
-async fn tpm_enrol(data_dir: &std::path::Path, pool: &sqlx::SqlitePool, label: &str) -> Result<()> {
+async fn tpm_enrol(data_dir: &std::path::Path, pool: &sqlx::AnyPool, label: &str) -> Result<()> {
     let master = MasterKey::load_or_create(&data_dir.join("master.key"))?;
     let id = aerie_store::tpm::enrol_tpm(pool, master.expose(), label).await?;
     append_audit(
@@ -7086,7 +7079,7 @@ async fn tpm_enrol(data_dir: &std::path::Path, pool: &sqlx::SqlitePool, label: &
 #[cfg(feature = "keystore")]
 async fn keystore_store(
     data_dir: &std::path::Path,
-    pool: &sqlx::SqlitePool,
+    pool: &sqlx::AnyPool,
     entry: &str,
 ) -> Result<()> {
     let master = MasterKey::load_or_create(&data_dir.join("master.key"))?;
@@ -7110,7 +7103,7 @@ async fn keystore_store(
 #[cfg(not(feature = "keystore"))]
 async fn keystore_store(
     _data_dir: &std::path::Path,
-    _pool: &sqlx::SqlitePool,
+    _pool: &sqlx::AnyPool,
     _entry: &str,
 ) -> Result<()> {
     Err(AerieError::Config(
@@ -7121,7 +7114,7 @@ async fn keystore_store(
 #[cfg(feature = "keystore")]
 async fn keystore_unlock(
     data_dir: &std::path::Path,
-    pool: &sqlx::SqlitePool,
+    pool: &sqlx::AnyPool,
     replace: bool,
 ) -> Result<()> {
     let master = aerie_store::keystore::unlock_keystore(pool).await?;
@@ -7134,7 +7127,7 @@ async fn keystore_unlock(
 #[cfg(not(feature = "keystore"))]
 async fn keystore_unlock(
     _data_dir: &std::path::Path,
-    _pool: &sqlx::SqlitePool,
+    _pool: &sqlx::AnyPool,
     _replace: bool,
 ) -> Result<()> {
     Err(AerieError::Config(
@@ -7143,11 +7136,7 @@ async fn keystore_unlock(
 }
 
 #[cfg(feature = "tpm")]
-async fn tpm_unlock(
-    data_dir: &std::path::Path,
-    pool: &sqlx::SqlitePool,
-    replace: bool,
-) -> Result<()> {
+async fn tpm_unlock(data_dir: &std::path::Path, pool: &sqlx::AnyPool, replace: bool) -> Result<()> {
     let master = aerie_store::tpm::unlock_tpm(pool).await?;
     write_master_key(data_dir, &master, replace)?;
     append_audit(pool, None, None, "key.tpm_unlock", &json!({})).await?;
@@ -7158,7 +7147,7 @@ async fn tpm_unlock(
 #[cfg(not(feature = "tpm"))]
 async fn tpm_unlock(
     _data_dir: &std::path::Path,
-    _pool: &sqlx::SqlitePool,
+    _pool: &sqlx::AnyPool,
     _replace: bool,
 ) -> Result<()> {
     Err(AerieError::Config(
@@ -7188,18 +7177,14 @@ fn write_master_key(data_dir: &std::path::Path, master: &[u8; 32], replace: bool
 }
 
 #[cfg(not(feature = "tpm"))]
-async fn tpm_enrol(
-    _data_dir: &std::path::Path,
-    _pool: &sqlx::SqlitePool,
-    _label: &str,
-) -> Result<()> {
+async fn tpm_enrol(_data_dir: &std::path::Path, _pool: &sqlx::AnyPool, _label: &str) -> Result<()> {
     Err(AerieError::Config(
         "this build has no TPM backend; build with --features tpm inside devcontainer/tpm"
             .to_owned(),
     ))
 }
 
-async fn key_status(data_dir: &std::path::Path, pool: &sqlx::SqlitePool) -> Result<()> {
+async fn key_status(data_dir: &std::path::Path, pool: &sqlx::AnyPool) -> Result<()> {
     let method = aerie_store::master_key::select_from_env(data_dir)?;
     let availability = method.availability();
     let envelopes = aerie_store::passkey::envelopes(pool).await?;
@@ -7251,7 +7236,7 @@ struct UnlockRequest {
 
 async fn passkey_enrol(
     data_dir: &std::path::Path,
-    pool: &sqlx::SqlitePool,
+    pool: &sqlx::AnyPool,
     path: &std::path::Path,
 ) -> Result<()> {
     let text = std::fs::read_to_string(path)
@@ -7290,7 +7275,7 @@ async fn passkey_enrol(
 
 async fn passkey_unlock(
     data_dir: &std::path::Path,
-    pool: &sqlx::SqlitePool,
+    pool: &sqlx::AnyPool,
     path: &std::path::Path,
     challenge: &str,
 ) -> Result<()> {
@@ -7335,7 +7320,7 @@ async fn passkey_unlock(
 /// Registers the policy and prompt bundles that ship with this build.
 ///
 /// The hash comes from the file, so a run can prove which bundle it used.
-async fn register_bundles(pool: &sqlx::SqlitePool) -> Result<(String, String)> {
+async fn register_bundles(pool: &sqlx::AnyPool) -> Result<(String, String)> {
     let policy_text = include_str!("../../../bundles/policy/default-1.1.0.json");
     let bundle = PolicyBundle::from_json(policy_text)?;
     let policy_hash = bundle.sha256_hex()?;
@@ -7378,7 +7363,7 @@ async fn register_bundles(pool: &sqlx::SqlitePool) -> Result<(String, String)> {
 /// the message does not exist, [`AerieError::Invalid`] for a refused draft,
 /// confirmation, or send, [`AerieError::Protocol`] when a fetch fails, and
 /// [`AerieError::Storage`] when the store fails.
-async fn run_mail(pool: &sqlx::SqlitePool, action: MailAction) -> Result<()> {
+async fn run_mail(pool: &sqlx::AnyPool, action: MailAction) -> Result<()> {
     match action {
         MailAction::Draft {
             account,
@@ -7621,7 +7606,7 @@ fn submit_credentials(user: Option<&str>) -> Result<Option<crate::smtp::Credenti
 /// Returns [`AerieError::NotFound`] when the owner or a proposal does not
 /// exist, [`AerieError::Invalid`] for a refusal or an argument out of range,
 /// and [`AerieError::Storage`] when the store fails.
-async fn run_calendar(pool: &sqlx::SqlitePool, action: CalendarAction) -> Result<()> {
+async fn run_calendar(pool: &sqlx::AnyPool, action: CalendarAction) -> Result<()> {
     use aerie_store::calendar as calendar_store;
 
     match action {

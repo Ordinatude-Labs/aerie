@@ -92,7 +92,7 @@ impl Refusal {
 /// a normal answer to a caller.
 pub async fn handle(
     data_dir: &Path,
-    pool: &sqlx::SqlitePool,
+    pool: &sqlx::AnyPool,
     master: &aerie_store::MasterKey,
     name: &str,
     headers: &[(String, String)],
@@ -183,7 +183,7 @@ pub async fn handle(
 /// differently, because a webhook is signed and a ping is authenticated.
 async fn act(
     data_dir: &Path,
-    pool: &sqlx::SqlitePool,
+    pool: &sqlx::AnyPool,
     trigger: &aerie_store::triggers::Trigger,
     event_id: &str,
     now: i64,
@@ -356,7 +356,7 @@ pub async fn fire_event(
 /// stop the next trigger from being polled.
 pub async fn poll_once(
     data_dir: &Path,
-    pool: &sqlx::SqlitePool,
+    pool: &sqlx::AnyPool,
     trigger: &aerie_store::triggers::Trigger,
     now: i64,
 ) -> Result<()> {
@@ -578,7 +578,7 @@ async fn poll_request(
 /// Opens one trigger's credential, or says why it could not be opened.
 async fn open_credential_for(
     data_dir: &Path,
-    pool: &sqlx::SqlitePool,
+    pool: &sqlx::AnyPool,
     id: &str,
 ) -> std::result::Result<Option<(String, String)>, String> {
     let state = aerie_store::triggers::credential_state(pool, id)
@@ -601,7 +601,7 @@ async fn open_credential_for(
 /// token are sealed; neither is logged.
 async fn refresh(
     data_dir: &Path,
-    pool: &sqlx::SqlitePool,
+    pool: &sqlx::AnyPool,
     id: &str,
     now: i64,
 ) -> std::result::Result<(), String> {
@@ -670,7 +670,7 @@ async fn refresh(
 
 /// Records a failed poll and waits the interval.
 async fn fail_poll(
-    pool: &sqlx::SqlitePool,
+    pool: &sqlx::AnyPool,
     trigger: &aerie_store::triggers::Trigger,
     next_at: i64,
     reason: &str,
@@ -727,7 +727,7 @@ fn cursor_of(body: &serde_json::Value, path: &str) -> Option<String> {
 pub const EVENT_WINDOW_SECS: i64 = 60;
 
 /// Returns the identifier of the first active machine.
-async fn first_active(pool: &sqlx::SqlitePool) -> Result<Option<String>> {
+async fn first_active(pool: &sqlx::AnyPool) -> Result<Option<String>> {
     Ok(aerie_store::jobs::list_machines(pool)
         .await?
         .into_iter()
@@ -751,7 +751,7 @@ pub const PING_PREFIX: &str = "/ping/";
 /// Returns a storage error when the trigger or the audit row cannot be written.
 pub async fn ping(
     data_dir: &Path,
-    pool: &sqlx::SqlitePool,
+    pool: &sqlx::AnyPool,
     name: &str,
     key_id: &str,
     body: &[u8],
@@ -840,7 +840,7 @@ fn signed_by(secret: &str, timestamp: &str, body: &[u8], signature: &str) -> boo
 /// for something this trigger was not asked to act on. It is told apart from a
 /// refusal so both entry points can answer `202` with `filtered` instead of a 4xx.
 async fn check_body(
-    pool: &sqlx::SqlitePool,
+    pool: &sqlx::AnyPool,
     trigger: &aerie_store::triggers::Trigger,
     body: &[u8],
 ) -> Result<Body> {
@@ -902,7 +902,7 @@ pub(crate) fn matches_filter(body: Option<&serde_json::Value>, filter: &str) -> 
 
 /// Records a refusal and answers it.
 async fn refuse(
-    pool: &sqlx::SqlitePool,
+    pool: &sqlx::AnyPool,
     trigger: &aerie_store::triggers::Trigger,
     refusal: Refusal,
 ) -> Result<Outcome> {
@@ -927,7 +927,7 @@ mod tests {
     use aerie_store::triggers::{NewTrigger, get_by_name};
 
     struct Fixture {
-        pool: sqlx::SqlitePool,
+        pool: sqlx::AnyPool,
         dir: tempfile::TempDir,
         master: aerie_store::MasterKey,
         store: aerie_store::Store,
@@ -1606,7 +1606,7 @@ mod tests {
 
     /// Creates a trigger whose command is a no-op, ready to poll.
     async fn connector(
-        pool: &sqlx::SqlitePool,
+        pool: &sqlx::AnyPool,
         name: &str,
         url: &str,
     ) -> aerie_store::triggers::Trigger {

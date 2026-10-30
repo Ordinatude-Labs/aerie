@@ -19,7 +19,7 @@ use std::time::Instant;
 use aerie_core::Result;
 use aerie_llm::{Config, Message};
 use serde_json::json;
-use sqlx::SqlitePool;
+use sqlx::AnyPool;
 
 use crate::broker::{Broker, InstanceKey, Pace};
 
@@ -28,13 +28,13 @@ use crate::broker::{Broker, InstanceKey, Pace};
 /// [`Context`] has no pool field, and adding one needs a change to the command
 /// line constructors that this change does not make, so the hub listener
 /// installs the pool once at startup.
-static AUDIT_POOL: OnceLock<SqlitePool> = OnceLock::new();
+static AUDIT_POOL: OnceLock<AnyPool> = OnceLock::new();
 
 /// Installs the pool that provider calls write their audit rows to.
 ///
 /// The hub listener calls this once at startup. A second call keeps the first
 /// pool, because the audit chain needs one writer per process.
-pub fn set_audit_pool(pool: SqlitePool) {
+pub fn set_audit_pool(pool: AnyPool) {
     let _ = AUDIT_POOL.set(pool);
 }
 
