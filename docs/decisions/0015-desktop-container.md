@@ -95,6 +95,16 @@ whether input was enabled, and why it ended. `desktop::open` refuses with the li
 when one is already running, `close` keeps the first reason it was given, and `recent` is the
 history an operator reads. Tests cover the refusal, the freed machine, and the froze reason.
 
+## The contract an image has to meet
+
+The agent publishes `127.0.0.1:<5900 + display number>` and passes `-e DISPLAY=<display>`. An image
+therefore has to start an RFB server on **port 5900** for the display it is given, listening on all
+addresses inside the container. That is a property of the image, not of this argv, and images
+differ: `consol/debian-xfce-vnc`, for one, serves display `:1` on **5901** and ignores the display it
+is handed, so the agent's mapping points at nothing and the port proxy accepts a connection that
+never answers (plan §7.49.100). A deployment therefore has to name an image that meets the contract,
+and the contract is written down here because the failure is silent from the outside.
+
 ## Consequences
 
 - A desktop cannot be started by accident: the configuration has to name an image, and the

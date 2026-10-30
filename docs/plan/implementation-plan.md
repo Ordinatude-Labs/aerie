@@ -4316,6 +4316,7 @@ notification channel, and where fuzzing runs — are decided in
 | 121 | The freeze test still flaked: the kernel event was reliable and the `/proc` read after it was not. | Row 110's fix replaced a `/proc` poll with `waitpid(WUNTRACED)`, which is the event and cannot be missed. The test then asserted that `/proc` reported `T` on the next tick, and a process that was in an uninterruptible read is reported `D` until it reaches the stop — so the assertion failed with *the kernel never reported the child stopped: /proc says Some('D')* while the kernel had, in fact, reported exactly that. The read is polled for the state with the same bounded limit now: the event proves the stop will happen, and the poll only has to catch up. Found by the gate, on a run that had a PostgreSQL check and two smoke runs beside it. | 7.31, 7.49.90 |
 | 122 | FreeBSD was carried as "not yet run", and the machine it was to run on cannot link a binary. | The cross-platform row said FreeBSD had not run because the appliance refused the key, and then because a C compiler was missing. Measured on `ics360-defender` (FreeBSD 14.0-CURRENT): `cc`, `clang`, `gcc` **and `/usr/bin/ld`** are all absent, the only package repository is the vendor's and its metadata cannot be fetched (`pkg+:// implies SRV mirror type`), and the official `FreeBSD` repo is disabled. A missing C compiler is survivable for pure-Rust crates; a missing linker is not, because `rustc` drives `cc` and, with no `ld`, nothing links at all. The platform is therefore recorded as **unproven** rather than pending, with the evidence, and the routes that would prove it — a stock 14.x VM, or a stock install with a toolchain — are named. Found by trying to make the build work instead of assuming the last blocker was the only one. | 7.31, 7.49.92 |
 | 123 | Most of the command line wrote audit rows that named nobody. | 36 of the 59 `append_audit` call sites in the hub's command line passed an actor and 23 passed `None`, so `machine token`, `policy …`, `trigger …`, `schedule …`, `plugin …` and the rest recorded what happened and not who did it — a chain that answers "what" and cannot answer "who", now that several accounts can run it. The acting account is resolved once after the store opens and kept in one slot, and those 23 sites read it, so the fix is one line per call rather than a user identifier threaded through fifty functions. A named account that does not exist fails before the command writes anything: measured, an `--as ghost` run leaves the audit count unchanged. The bootstrap rows name the account they create, because that is the only actor there is. Found by counting the call sites after row `--as` landed and finding two thirds of them already answered. | 7.31, 7.49.93 |
+| 124 | A desktop image that does not serve RFB on 5900 makes the agent publish a port that accepts a connection and then says nothing. | The agent maps `127.0.0.1:<5900 + display>` and passes `-e DISPLAY=<display>`, which assumes the image's VNC server uses that port and honours that display. `consol/debian-xfce-vnc` does neither: it serves display `:1` on port 5901. The container starts, podman's port proxy opens the published port, a TCP connect succeeds, and the first read returns nothing — so an operator sees \"started\" and a dead stream with no error. Found by running a real container for the first time (`scripts/desktop-e2e.sh`): the greeting was `b''` on every retry for three minutes. The contract is now written in ADR 0015, the script names it when it fails, and the route is unchanged. Found by the end-to-end test that had been missing. | 7.31, 7.49.100 |
 #### 7.49.3 Rules a later phase must not undo
 
 1. A job is an argument vector. A shell string goes to the classifier as a string and is R3 by default.
@@ -9156,3 +9157,27 @@ The general lesson is the one the desktop keeps teaching: a control that looks r
 unreachable from the client that has to use it, and the only way to find that out is to ask the person
 who wrote the client. Here the agent that built the route said so itself, in one line, at the bottom of
 its report.
+
+
+#### 7.49.100 The stream that accepted and said nothing
+
+Every desktop test up to this point used a fake socket, and a fake socket cannot tell you that a
+container image does not put its VNC server where you looked. The end-to-end script did: it started
+`consol/debian-xfce-vnc`, mapped `127.0.0.1:5999`, connected successfully, and then read **zero
+bytes**, for three minutes of retries.
+
+The connection succeeding is the trap. podman's port proxy opens the published port when the mapping
+exists, not when something behind it listens, so "the port is open" proved nothing — the first version
+of the script treated that as readiness and failed on the greeting instead. The real fault is one
+layer further in: the agent maps `5900` and passes `-e DISPLAY=:99`, and this image serves display `:1`
+on port **5901** and ignores the display it is handed. The agent's argv is a set of assumptions about
+the image, and the assumptions were never written down because no image had ever been run.
+
+The fix for now is the honest one: the contract is in ADR 0015 — an image must serve RFB on 5900 for
+the display it is given — the script says so when it fails, and the defect is recorded rather than
+worked around with a per-image special case. A `desktop_vnc_port` setting would paper over the
+direction mismatch and leave the silent-failure mode in place for the next image.
+
+What the run did prove, before it failed: the image is pulled and started by argv the agent builds,
+the display lock is claimed as `:99`, and the port mapping is published on loopback only. Those are
+the parts that were in doubt, and they hold.
