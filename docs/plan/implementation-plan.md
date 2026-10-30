@@ -8670,7 +8670,17 @@ connection in the pool have them": it takes four connections at once, holds them
 all three pragmas back from each. It passed on the first run, which is the only reason to trust
 the hook.
 
-What the stage cost, in the end, is one long mechanical pass, two defects that only a running
-suite could find, and one deviation from the plan that made the code more portable than the
-plan asked. What it bought is a store that a second dialect can be pointed at without touching
-a query.
+The third defect came from the machine that is not this one. The suite was green on Linux and
+thirty hub tests failed on Windows with *unable to open database file*, because the pool is now
+reached through a URL and a URL is parsed before the driver sees it: `sqlite://C:\Users\…`
+has `C:` for an authority, so the drive letter became a host name and the driver was handed a
+relative path. The SQLite driver had always read that string as a filename because it never
+parsed it, which is exactly the kind of behaviour a swap to a shared layer takes away. The path
+is percent-encoded after the scheme now, so it is opaque on both platforms, and the test that
+proves it decodes a Windows path back through the driver's own parser, which means it runs on
+Linux. The Windows suite is 1169 tests with none failing.
+
+What the stage cost, in the end, is one long mechanical pass, three defects that only a
+running suite could find, and one deviation from the plan that made the code more portable
+than the plan asked. What it bought is a store that a second dialect can be pointed at
+without touching a query.

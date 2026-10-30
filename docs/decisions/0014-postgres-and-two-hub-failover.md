@@ -149,7 +149,7 @@ Each stage lands with tests and leaves the gate green.
 | # | Work | Acceptance |
 |---|---|---|
 | 1 | A Postgres 16 server for the work, and `scripts/postgres-readiness.py` | `psql` reaches a database as the `aerie` role; the inventory prints the counts above from the tree |
-| 2 | `AnyPool` throughout the store and hub, `?` rewritten to `$n`, `install_default_drivers()` at startup | **Done.** 1261 tests pass against SQLite, no `SqlitePool` remains, `scripts/sql-placeholders.py --enforce` reports zero, and a test reads the three pragmas back from four pooled connections |
+| 2 | `AnyPool` throughout the store and hub, `?` rewritten to `$n`, `install_default_drivers()` at startup | **Done.** 1261 tests pass against SQLite and 1169 on Windows 11, no `SqlitePool` remains, `scripts/sql-placeholders.py --enforce` reports zero, and a test reads the three pragmas back from four pooled connections |
 | 3 | The Postgres migration set, and the catalogue-parity test | Both sets apply to their own server; parity passes; the parity test fails when a migration is added to one directory only |
 | 4 | The store's SQL in the common subset: `hex()` ×4 | The inventory reports no construct; the suite runs against both servers |
 | 5 | `hub_lease`, the epoch, and the drain | Two hubs against one database: one serves, one waits; stopping the leader moves service within fifteen seconds; a restarted leader does not resume writing |
