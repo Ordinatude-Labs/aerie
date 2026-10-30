@@ -30,6 +30,10 @@ The data directory defaults to `./data` and can be set with `--data-dir` or
 | `deny --machine <id> [--reason <text>] -- <argv>` | Records a refusal. Three of them for one command in an hour stop the hub asking about it. |
 | `approval-key list` | Lists the approval signing keys with their state and public half. |
 | `approval-key retire <id>` | Stops a key from signing a new grant and prints the identifier of its replacement. Agents pin the new key on their next welcome. |
+| `user add <name> --password-stdin [--role member]` | Creates an account. The password is read from standard input, never from an argument. |
+| `user list [--json]` | Lists the accounts and their roles. |
+| `user role <name> <role>` | Changes what an account may do: `owner`, `admin`, or `member`. A change that would leave no enabled owner is refused. |
+| `user disable <name> [--enable]` | Stops an account signing in, or lets it again. The last enabled owner cannot be disabled. |
 | `machine token --lifetime <secs>` | Issues a one-time enrolment token. |
 | `machine list` | Lists the enrolled machines. |
 | `machine revoke <id>` | Revokes a machine and removes its secret. |

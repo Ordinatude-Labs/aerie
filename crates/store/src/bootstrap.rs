@@ -5,7 +5,7 @@
 //! error. The workspace identifier is the seam for Version 2.
 
 use aerie_core::{AerieError, Result, UserId, WorkspaceId, now_unix};
-use sqlx::{AnyPool, Row};
+use sqlx::AnyPool;
 
 use crate::auth;
 
@@ -89,25 +89,28 @@ pub async fn bootstrap_owner(
     })
 }
 
-/// Returns the owner and the default workspace.
+/// Returns the first enabled owner and the default workspace.
+///
+/// This is the acting owner for the paths that are not yet attributed to a
+/// person — criteria signing, for one. An installation may now hold several
+/// accounts, and any number of owners, so the answer is the oldest enabled owner
+/// rather than "the only row".
 ///
 /// # Errors
 ///
-/// Returns [`AerieError::NotFound`] when setup has not run, and
-/// [`AerieError::Internal`] when more than one owner exists.
+/// Returns [`AerieError::NotFound`] when setup has not run or no enabled owner is
+/// left, which the store refuses to reach but a hand-edited database can.
 pub async fn current_owner(pool: &AnyPool) -> Result<Bootstrap> {
-    let users = sqlx::query("SELECT id FROM users ORDER BY created_at ASC")
-        .fetch_all(pool)
-        .await?;
-    if users.is_empty() {
-        return Err(AerieError::NotFound("the owner account".to_owned()));
-    }
-    if users.len() > 1 {
-        return Err(AerieError::Internal(
-            "more than one owner row exists".to_owned(),
-        ));
-    }
-    let user_id = UserId::parse(&users[0].try_get::<String, _>("id")?)?;
+    let owner: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM users WHERE role = 'owner' AND disabled = 0 \
+         ORDER BY created_at ASC, id ASC LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await?;
+    let Some(owner) = owner else {
+        return Err(AerieError::NotFound("an enabled owner account".to_owned()));
+    };
+    let user_id = UserId::parse(&owner)?;
     let workspace: String =
         sqlx::query_scalar("SELECT id FROM workspaces WHERE is_default = 1 LIMIT 1")
             .fetch_one(pool)
@@ -155,18 +158,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_database_refuses_a_second_user_row() {
+    async fn a_second_account_is_allowed_and_the_role_is_a_set() {
+        // Version 1 refused a second row with a trigger. Team accounts replaced
+        // that, so the check that matters is that the widening happened and the
+        // forbidden value is still forbidden.
         let store = Store::open_memory().await.unwrap();
         bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
             .await
             .unwrap();
-        let result = sqlx::query(
+        sqlx::query(
             "INSERT INTO users (id, username, password_hash, role, disabled, created_at) \
-             VALUES ('x', 'x', 'x', 'owner', 0, 0)",
+             VALUES ('x', 'jesse', 'x', 'member', 0, 0)",
+        )
+        .execute(store.pool())
+        .await
+        .expect("a second account is allowed");
+        let bad = sqlx::query(
+            "INSERT INTO users (id, username, password_hash, role, disabled, created_at) \
+             VALUES ('y', 'mallory', 'x', 'root', 0, 0)",
         )
         .execute(store.pool())
         .await;
-        assert!(result.is_err(), "the trigger must refuse a second owner");
+        assert!(bad.is_err(), "a role outside the set is still refused");
         store.close().await;
     }
 

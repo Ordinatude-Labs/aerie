@@ -125,10 +125,27 @@ def transcribe(text: str) -> str:
     return text
 
 
+# Migrations that are authored twice.
+#
+# The transcription works because most of the schema is a rename away from the
+# PostgreSQL dialect. A migration that changes a *constraint* cannot be: SQLite
+# has no `ALTER TABLE … DROP CONSTRAINT`, so widening a CHECK means rebuilding the
+# table and copying the rows, while PostgreSQL drops one constraint and adds
+# another. Writing that once would mean writing it wrong on one server.
+#
+# A file named here is not generated. It must exist, and it must have a SQLite
+# source of the same version, so the two sets cannot drift apart in number.
+HAND_WRITTEN = {"0056_team_accounts.sql"}
+
+
 def build() -> dict[str, str]:
     """Returns the PostgreSQL migration set, keyed by file name."""
     built = {}
     for path in sorted(SOURCE.glob("*.sql")):
+        if path.name in HAND_WRITTEN:
+            # Authored by hand; the source file is what names it.
+            built[path.name] = None
+            continue
         text = transcribe(path.read_text(encoding="utf-8"))
         if path.name.startswith("0001_"):
             text = REFUSE + "\n" + text
@@ -143,6 +160,11 @@ def main(argv: list[str]) -> int:
 
     for name, text in wanted.items():
         path = TARGET / name
+        if text is None:
+            if not path.exists():
+                print(f"sqlite-to-postgres: {name} is hand-written and is missing")
+                problems += 1
+            continue
         if check:
             current = path.read_text(encoding="utf-8") if path.exists() else None
             if current != text:

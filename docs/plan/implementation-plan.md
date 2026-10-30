@@ -8878,3 +8878,38 @@ the hub already says about an agent it cannot hash.
 Why the gate was green earlier on the same source is the part worth keeping: the first read is
 cold only after a build, and a build is what the gate does. The fault was always there; the
 sequence was not.
+
+
+#### 7.49.89 The first step out of a single owner
+
+Version 1 is one person by construction: a trigger refused a second row in `users`, and the role
+column allowed one value. Team accounts start by removing both, and the removal is small only if
+you do not look at what enforces it.
+
+SQLite cannot drop a CHECK constraint, so the only way to widen the role is to rebuild the table
+and copy the rows — and a rebuild is the migration shape that loses data. It is safe here because
+`defer_foreign_keys` holds the references that point at `users` until the rename has put a table
+of that name back, and because the copy is a plain `SELECT` of every column. A test proves it the
+only way worth trusting: it builds a store at version 55, inserts an owner the way the old schema
+required, applies 56, and asserts the account is still there and that a second one can be
+created. PostgreSQL needs none of that — it drops the constraint and adds a new one — so this is
+the first migration authored twice.
+
+That is a change to the rule that a migration has one source of truth, and the rule was worth
+keeping, so the exception is explicit rather than accidental: `sqlite-to-postgres.py` names the
+files it does not generate, refuses to run when one is missing, and the parity check still
+compares version numbers across the two sets, so the two cannot drift apart in number even where
+they differ in text.
+
+The rule that survives is that an installation always has somebody who can administer it. It is
+not a trigger, and that is deliberate: it is a rule about a set of rows — "at least one enabled
+owner remains" — and SQLite has no statement-level trigger. A row trigger would refuse the very
+update that keeps the installation working. The store enforces it in one place, `set_role` and
+`set_disabled`, and a disabled owner is not a way around it.
+
+The commands are `user add`, `list`, `role`, and `disable`; the password is read from standard
+input because an argument is visible in the process list to every account on the machine. What
+this step does not do is anything *across* accounts: a record still has no team scope, no
+visibility level, no role binding on a project, and the criteria signer is still "the oldest
+enabled owner" rather than the person who acted. Those are §7.45, and they are the rest of the
+phase.

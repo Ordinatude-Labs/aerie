@@ -344,6 +344,68 @@ mod tests {
         );
     }
 
+    /// The account migration runs on a store that already has an owner.
+    ///
+    /// `0056` rebuilds the `users` table, and a rebuild is the migration shape
+    /// that can lose rows. This builds a store at the version before it, puts an
+    /// owner in it the way the old schema required, and then applies the rest, so
+    /// an existing installation is proved to upgrade with its account intact and
+    /// its single-owner trigger gone.
+    #[tokio::test]
+    async fn an_existing_owner_survives_the_account_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("upgrade.db");
+        let url = sqlite_url(&path);
+        sqlx::any::install_default_drivers();
+        let pool = AnyPoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .unwrap();
+        let up_to_55 = sqlx::migrate::Migrator {
+            migrations: std::borrow::Cow::Owned(
+                MIGRATIONS
+                    .iter()
+                    .filter(|migration| migration.version < 56)
+                    .cloned()
+                    .collect(),
+            ),
+            ignore_missing: false,
+            locking: true,
+            no_tx: false,
+        };
+        up_to_55.run(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO users (id, username, password_hash, role, disabled, created_at) \
+             VALUES ('u1', 'owner', 'x', 'owner', 0, 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        MIGRATIONS.run(&pool).await.unwrap();
+
+        let users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(users, 1, "the rebuild keeps the account");
+        let role: String = sqlx::query_scalar("SELECT role FROM users WHERE id = 'u1'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(role, "owner");
+        // The trigger is gone, so a second account can exist.
+        sqlx::query(
+            "INSERT INTO users (id, username, password_hash, role, disabled, created_at) \
+             VALUES ('u2', 'jesse', 'x', 'member', 0, 2)",
+        )
+        .execute(&pool)
+        .await
+        .expect("a second account is allowed after the migration");
+        pool.close().await;
+    }
+
     #[tokio::test]
     async fn every_connection_gets_the_pragmas() {
         let dir = tempfile::tempdir().unwrap();

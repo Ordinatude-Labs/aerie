@@ -396,6 +396,12 @@ pub enum Command {
         #[command(subcommand)]
         action: ScheduleAction,
     },
+    /// Account commands: who can sign in, and what they may do.
+    User {
+        /// The account action.
+        #[command(subcommand)]
+        action: UserAction,
+    },
     /// Machine commands.
     Machine {
         /// The machine action.
@@ -735,6 +741,43 @@ pub enum ScheduleAction {
     Remove {
         /// The schedule name.
         name: String,
+    },
+}
+
+/// Machine actions.
+#[derive(Debug, Subcommand)]
+pub enum UserAction {
+    /// Create an account and print its name and role.
+    Add {
+        /// The name a person types.
+        name: String,
+        /// The password. Read from standard input by default.
+        #[arg(long)]
+        password_stdin: bool,
+        /// What the account may do: owner, admin, or member.
+        #[arg(long, default_value = "member")]
+        role: String,
+    },
+    /// List the accounts.
+    List {
+        /// Print one JSON object per account, for a script.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Change what an account may do.
+    Role {
+        /// The account name.
+        name: String,
+        /// owner, admin, or member.
+        role: String,
+    },
+    /// Stop an account signing in, or let it again.
+    Disable {
+        /// The account name.
+        name: String,
+        /// Let the account sign in again.
+        #[arg(long)]
+        enable: bool,
     },
 }
 
@@ -2207,6 +2250,7 @@ impl Cli {
             Command::Retrospective { action } => run_retrospective(store.pool(), action).await,
             Command::Trigger { action } => run_trigger(&data_dir, store.pool(), action).await,
             Command::Schedule { action } => run_schedule(store.pool(), action).await,
+            Command::User { action } => run_user(store.pool(), action).await,
             Command::Machine { action } => run_machine(&data_dir, store.pool(), action).await,
             Command::Model { action } => run_model(store.pool(), action).await,
             Command::Plugin { action } => run_plugin(store.pool(), action).await,
@@ -6495,6 +6539,115 @@ async fn run_schedule(pool: &sqlx::AnyPool, action: ScheduleAction) -> Result<()
             Ok(())
         }
     }
+}
+
+/// Runs an account command.
+///
+/// The password is read from standard input and never from an argument, because
+/// an argument is visible in the process list to every other account on the
+/// machine.
+async fn run_user(pool: &sqlx::AnyPool, action: UserAction) -> Result<()> {
+    match action {
+        UserAction::Add {
+            name,
+            password_stdin,
+            role,
+        } => {
+            if !password_stdin {
+                return Err(AerieError::Invalid(
+                    "pass --password-stdin; a password on the command line leaks to the process list"
+                        .to_owned(),
+                ));
+            }
+            let password = read_password_stdin()?;
+            let role = aerie_store::users::Role::parse(&role).map_err(|_| {
+                AerieError::Invalid(format!("{role} is not owner, admin, or member"))
+            })?;
+            let user = aerie_store::users::create(pool, &name, &password, role).await?;
+            println!("{} {}", user.username, user.role.as_str());
+            append_audit(
+                pool,
+                None,
+                None,
+                "user.created",
+                &serde_json::json!({ "user": user.username, "role": user.role.as_str() }),
+            )
+            .await?;
+            Ok(())
+        }
+        UserAction::List { json } => {
+            let users = aerie_store::users::list(pool).await?;
+            for user in users {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "id": user.id,
+                            "username": user.username,
+                            "role": user.role.as_str(),
+                            "disabled": user.disabled,
+                            "created_at": user.created_at,
+                        })
+                    );
+                } else {
+                    println!(
+                        "{} {} {}",
+                        user.username,
+                        user.role.as_str(),
+                        if user.disabled { "disabled" } else { "enabled" }
+                    );
+                }
+            }
+            Ok(())
+        }
+        UserAction::Role { name, role } => {
+            let role = aerie_store::users::Role::parse(&role).map_err(|_| {
+                AerieError::Invalid(format!("{role} is not owner, admin, or member"))
+            })?;
+            let user = aerie_store::users::set_role(pool, &name, role).await?;
+            println!("{} {}", user.username, user.role.as_str());
+            append_audit(
+                pool,
+                None,
+                None,
+                "user.role_changed",
+                &serde_json::json!({ "user": user.username, "role": user.role.as_str() }),
+            )
+            .await?;
+            Ok(())
+        }
+        UserAction::Disable { name, enable } => {
+            let user = aerie_store::users::set_disabled(pool, &name, !enable).await?;
+            println!(
+                "{} {}",
+                user.username,
+                if user.disabled { "disabled" } else { "enabled" }
+            );
+            append_audit(
+                pool,
+                None,
+                None,
+                "user.disabled",
+                &serde_json::json!({ "user": user.username, "disabled": user.disabled }),
+            )
+            .await?;
+            Ok(())
+        }
+    }
+}
+
+/// Reads a password from standard input, without the newline.
+fn read_password_stdin() -> Result<String> {
+    use std::io::Read;
+    let mut password = String::new();
+    std::io::stdin()
+        .read_to_string(&mut password)
+        .map_err(|e| AerieError::Internal(format!("standard input: {e}")))?;
+    let password = password.trim_end_matches(['\r', '\n']).to_owned();
+    if password.is_empty() {
+        return Err(AerieError::Invalid("the password is empty".to_owned()));
+    }
+    Ok(password)
 }
 
 async fn run_machine(

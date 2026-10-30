@@ -56,6 +56,7 @@ pub mod tasks;
 pub mod tpm;
 pub mod triggers;
 pub mod unclassified;
+pub mod users;
 pub mod workflow;
 
 pub use audit::{AuditVerification, append_audit, verify_chain};
