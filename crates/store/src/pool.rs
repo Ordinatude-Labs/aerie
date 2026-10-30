@@ -11,10 +11,18 @@ use sqlx::{AnyConnection, AnyPool};
 /// The migrations that ship with this build.
 pub static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
+/// The same migrations in the PostgreSQL dialect.
+///
+/// `scripts/sqlite-to-postgres.py` generates this set from the SQLite one, and
+/// the gate fails when the two disagree, so there is one source of truth for
+/// the schema and a migration cannot be added to one dialect alone.
+pub static MIGRATIONS_POSTGRES: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/postgres");
+
 /// An open store.
 #[derive(Clone, Debug)]
 pub struct Store {
     pool: AnyPool,
+    dialect: Dialect,
 }
 
 /// Which database the pool is talking to.
@@ -22,8 +30,10 @@ pub struct Store {
 /// The pragmas that matter for SQLite have no PostgreSQL equivalent, so the
 /// connection hook needs to know which server it is looking at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Dialect {
+pub enum Dialect {
+    /// A SQLite file or an in-memory database.
     Sqlite,
+    /// A PostgreSQL server.
     Postgres,
 }
 
@@ -83,21 +93,31 @@ impl Store {
             })
             .connect_with(options)
             .await?;
-        Self::from_pool(pool).await
+        Self::migrate(pool, dialect).await
     }
 
-    async fn from_pool(pool: AnyPool) -> Result<Self> {
-        MIGRATIONS
+    async fn migrate(pool: AnyPool, dialect: Dialect) -> Result<Self> {
+        let migrator = match dialect {
+            Dialect::Sqlite => &MIGRATIONS,
+            Dialect::Postgres => &MIGRATIONS_POSTGRES,
+        };
+        migrator
             .run(&pool)
             .await
             .map_err(|e| AerieError::Storage(format!("migration failed: {e}")))?;
-        Ok(Self { pool })
+        Ok(Self { pool, dialect })
     }
 
     /// Returns the pool.
     #[must_use]
     pub fn pool(&self) -> &AnyPool {
         &self.pool
+    }
+
+    /// Returns which dialect the store is talking to.
+    #[must_use]
+    pub fn dialect(&self) -> Dialect {
+        self.dialect
     }
 
     /// Returns the number of applied migrations.
@@ -230,6 +250,79 @@ mod tests {
         let store = Store::open(&path).await.unwrap();
         assert!(path.exists(), "the file must be created at its own name");
         store.close().await;
+    }
+
+    /// The (table, column) pairs the server holds, in a stable order.
+    async fn columns(store: &Store) -> Vec<(String, String)> {
+        let sql = match store.dialect() {
+            Dialect::Sqlite => {
+                "SELECT m.name, p.name FROM sqlite_master m                  JOIN pragma_table_info(m.name) p                  WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%' \
+                 AND m.name <> '_sqlx_migrations' ORDER BY 1, 2"
+            }
+            Dialect::Postgres => {
+                // `information_schema` holds `name`, which the shared layer
+                // cannot decode, so the columns are cast to text.
+                "SELECT table_name::text, column_name::text \
+                 FROM information_schema.columns \
+                 WHERE table_schema = 'public' AND table_name <> '_sqlx_migrations' \
+                 ORDER BY 1, 2"
+            }
+        };
+        sqlx::query_as(sql).fetch_all(store.pool()).await.unwrap()
+    }
+
+    /// The trigger names the server holds, in a stable order.
+    async fn triggers(store: &Store) -> Vec<String> {
+        let sql = match store.dialect() {
+            Dialect::Sqlite => "SELECT name FROM sqlite_master WHERE type = 'trigger' ORDER BY 1",
+            Dialect::Postgres => {
+                "SELECT tgname::text FROM pg_trigger WHERE NOT tgisinternal ORDER BY 1"
+            }
+        };
+        sqlx::query_scalar(sql)
+            .fetch_all(store.pool())
+            .await
+            .unwrap()
+    }
+
+    /// Compares the two servers' catalogues.
+    ///
+    /// The servers are provisioned by `scripts/postgres-check.sh`, which creates
+    /// a scratch database and drops it afterwards, so the comparison starts from
+    /// an empty server. `AERIE_PG_TEST` is the URL; without it this does nothing,
+    /// because a gate run cannot require a PostgreSQL server.
+    #[tokio::test]
+    async fn the_two_dialects_have_the_same_catalogue() {
+        let Ok(url) = std::env::var("AERIE_PG_TEST") else {
+            return;
+        };
+        let sqlite = Store::open_memory().await.unwrap();
+        let postgres = Store::open_url(&url, 5).await.unwrap();
+        assert_eq!(postgres.dialect(), Dialect::Postgres);
+        assert_eq!(
+            postgres.schema_version().await.unwrap(),
+            i64::try_from(MIGRATIONS_POSTGRES.iter().count()).unwrap_or(-1)
+        );
+        assert_eq!(columns(&sqlite).await, columns(&postgres).await);
+        assert_eq!(triggers(&sqlite).await, triggers(&postgres).await);
+        postgres.close().await;
+        sqlite.close().await;
+    }
+
+    #[test]
+    fn both_dialects_ship_the_same_migrations() {
+        let sqlite: Vec<_> = MIGRATIONS
+            .iter()
+            .map(|m| (m.version, m.description.to_string()))
+            .collect();
+        let postgres: Vec<_> = MIGRATIONS_POSTGRES
+            .iter()
+            .map(|m| (m.version, m.description.to_string()))
+            .collect();
+        assert_eq!(
+            sqlite, postgres,
+            "a migration was added to one dialect alone; run scripts/sqlite-to-postgres.py"
+        );
     }
 
     #[tokio::test]

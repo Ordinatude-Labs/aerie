@@ -196,6 +196,20 @@ else
   echo "python3 is not installed; skipping the SQL placeholder check"
 fi
 
+echo "== sql dialects =="
+# The PostgreSQL migration set is generated from the SQLite one, so the two cannot
+# drift: this fails when a migration was added to one dialect alone.
+if command -v python3 >/dev/null 2>&1; then
+  python3 scripts/sqlite-to-postgres.py --check
+else
+  echo "python3 is not installed; skipping the dialect check"
+fi
+
+echo "== postgres =="
+# Both migration sets applied to their own server, then the catalogues compared.
+# Skipped, with the reason, when there is no server.
+./scripts/postgres-check.sh
+
 echo "== findings =="
 # A defect must have a row in plan 7.49.2. The range is the commits on this branch
 # that are not on origin/main; a checkout without that history is skipped.

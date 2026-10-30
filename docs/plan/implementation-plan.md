@@ -8684,3 +8684,42 @@ What the stage cost, in the end, is one long mechanical pass, three defects that
 running suite could find, and one deviation from the plan that made the code more portable
 than the plan asked. What it bought is a store that a second dialect can be pointed at
 without touching a query.
+
+
+#### 7.49.84 One schema, two dialects
+
+Stage 3 is a second set of migrations. The obvious form — write fifty-four files twice and
+keep them in step by hand — is a set of files that is correct on the day it is written and
+wrong the first time someone adds a column. So the PostgreSQL set is generated instead, by
+`scripts/sqlite-to-postgres.py`, and `--check` fails the gate when the generated files do not
+match what the SQLite set says. There is one source of truth, and adding a migration to one
+dialect alone cannot be committed.
+
+The generation is short because the schema was already in the overlap, and the ADR is why.
+Four constructs needed a translation. `STRICT` is a SQLite table option with no PostgreSQL
+equivalent, and it is safe to drop because `STRICT` is what `TEXT`, `INTEGER`, `REAL`, and
+`BLOB` already mean in PostgreSQL. `INTEGER PRIMARY KEY AUTOINCREMENT` becomes an identity
+column one size wider, because the shared layer decodes a PostgreSQL `INTEGER` as four bytes
+and every identifier in this store is an `i64`. `INTEGER` becomes `BIGINT`, `REAL` becomes
+`DOUBLE PRECISION`, and `BLOB` becomes `BYTEA` for the same reason. And fifteen `RAISE(ABORT)`
+triggers become one PL/pgSQL function that raises a check violation with the message it is
+given, plus fifteen one-line triggers that pass their message to it.
+
+Two of those triggers could not be translated mechanically. `users_single_owner` and
+`workspaces_single_default` count rows in a `WHEN` clause, and a PostgreSQL trigger's `WHEN`
+may not hold a subquery, so both become a function that does the count in its body. The
+generator knows them by name and emits the function next to the trigger.
+
+The first run of the generated set applied cleanly to PostgreSQL 16 with no edits, which was
+a surprise and is not the same as being right. What made it right is the second half of the
+stage: `scripts/postgres-check.sh` creates a scratch database, lets the store migrate it, and
+then compares its catalogue with an in-memory SQLite store — every table and column, and every
+trigger name. It starts from an empty server every time, so a leftover schema cannot make it
+pass, and it reports that it was skipped when no server answers, because a gate run on a
+laptop must still pass.
+
+That comparison found the tenth type. Every column of `information_schema.columns` and of
+`pg_trigger` is a `name`, not a `text`, and the shared layer refuses it: *Any driver does not
+support the Postgres type PgTypeInfo(Name)*. The nine types in the ADR were gathered from
+ordinary DDL; a system catalogue is the one place a query has to cast, and a future
+PostgreSQL query that reads a catalogue will hit it again.

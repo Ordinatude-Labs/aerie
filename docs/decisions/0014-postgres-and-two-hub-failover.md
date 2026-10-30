@@ -89,7 +89,10 @@ literals holding a `?` across 47 files, and `scripts/sql-placeholders.py` counts
 can fail the build on any that remain, so the conversion cannot go backwards.
 
 **Nine types, and no others.** The driver decodes `Null`, `Bool`, `SmallInt`, `Integer`,
-`BigInt`, `Real`, `Double`, `Text`, and `Blob`. It does not decode `timestamptz`, and a query
+`BigInt`, `Real`, `Double`, `Text`, and `Blob`. A tenth type the port met on its first day is
+`name`: every column of `information_schema.columns` and of `pg_trigger` is a `name`, so a
+query against a system catalogue fails with *Any driver does not support the Postgres type
+PgTypeInfo(Name)* until the column is cast to `text`. It does not decode `timestamptz`, and a query
 that returns one fails at the client rather than at the server — `SELECT now()` through
 `AnyPool` reports *"Any driver does not support the Postgres type PgTypeInfo(Timestamptz)"*.
 That is why the Postgres DDL does not get the types a Postgres schema would normally use:
@@ -149,7 +152,7 @@ Each stage lands with tests and leaves the gate green.
 |---|---|---|
 | 1 | A Postgres 16 server for the work, and `scripts/postgres-readiness.py` | `psql` reaches a database as the `aerie` role; the inventory prints the counts above from the tree |
 | 2 | `AnyPool` throughout the store and hub, `?` rewritten to `$n`, `install_default_drivers()` at startup | **Done.** 1261 tests pass against SQLite and 1169 on Windows 11, no `SqlitePool` remains, `scripts/sql-placeholders.py --enforce` reports zero, and a test reads the three pragmas back from four pooled connections |
-| 3 | The Postgres migration set, and the catalogue-parity test | Both sets apply to their own server; parity passes; the parity test fails when a migration is added to one directory only |
+| 3 | The Postgres migration set, and the catalogue-parity test | **Done.** `scripts/sqlite-to-postgres.py` generates `migrations/postgres/` from `migrations/` and `--check` fails when they disagree, so there is one source of truth; `scripts/postgres-check.sh` applies the generated set to a scratch database and compares tables, columns, and triggers against an in-memory SQLite store, and the gate skips it only when no server answers |
 | 4 | The store's SQL in the common subset | **Done by inspection.** The ADR named `last_insert_rowid()` ×4 and `hex()` ×4; the identifiers are `RETURNING` now, and there is no `hex()` in any Rust SQL, in any migration, or in any function that SQLite has and PostgreSQL does not. `scripts/postgres-readiness.py` reports no construct. What remains of this stage is running the suite against a second server, which stage 6 does |
 | 5 | `hub_lease`, the epoch, and the drain | Two hubs against one database: one serves, one waits; stopping the leader moves service within fifteen seconds; a restarted leader does not resume writing |
 | 6 | Two-hub acceptance and the operator page | The smoke run passes twice: once on SQLite and once on two Postgres hubs |
