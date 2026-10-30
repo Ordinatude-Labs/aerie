@@ -879,6 +879,14 @@ pub enum DesktopAction {
         #[arg(long)]
         json: bool,
     },
+    /// Issue a short-lived, single-use ticket for a session and print it.
+    ///
+    /// The ticket is what a browser shows before it may stream the desktop. It
+    /// is bound to one session and one account, and it prints once.
+    Ticket {
+        /// The session identifier.
+        session: String,
+    },
 }
 
 /// Notification actions.
@@ -7027,6 +7035,34 @@ async fn run_desktop(
             }
             Ok(())
         }
+        DesktopAction::Ticket { session } => {
+            // The account spends for the ticket, so the ticket names it. The
+            // token prints once and never reaches the audit chain.
+            let ticket = aerie_store::desktop::issue_ticket(
+                pool,
+                &session,
+                &actor.username,
+                aerie_store::desktop::TICKET_LIFETIME_SECS,
+            )
+            .await?;
+            append_audit(
+                pool,
+                Some(&actor.id),
+                None,
+                "desktop.ticket_issued",
+                &json!({
+                    "ticket": &ticket.id,
+                    "session": &session,
+                    "account": &actor.username,
+                    "expires_at": ticket.expires_at,
+                }),
+            )
+            .await?;
+            eprintln!("This token prints once. The hub keeps no copy of it.");
+            println!("{}", ticket.token);
+            tracing::info!(ticket = %ticket.id, session = %session, "desktop ticket issued");
+            Ok(())
+        }
     }
 }
 
@@ -9928,6 +9964,69 @@ mod budget_tests {
                 .is_none(),
             "the session is still live after a close"
         );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_desktop_ticket_prints_once_and_keeps_the_token_out_of_the_audit_chain() {
+        let store = Store::open_memory().await.unwrap();
+        bootstrap_owner(store.pool(), "owner", "a long password 1", "Default")
+            .await
+            .unwrap();
+        let actor = acting_account(store.pool(), None).await.unwrap();
+        run_desktop(
+            store.pool(),
+            DesktopAction::Open {
+                machine: "machine-one".to_owned(),
+                display: ":1".to_owned(),
+                input: false,
+            },
+            &actor,
+        )
+        .await
+        .unwrap();
+        let live = aerie_store::desktop::live(store.pool(), "machine-one")
+            .await
+            .unwrap()
+            .unwrap();
+
+        run_desktop(
+            store.pool(),
+            DesktopAction::Ticket {
+                session: live.id.clone(),
+            },
+            &actor,
+        )
+        .await
+        .unwrap();
+
+        let details: Vec<String> =
+            sqlx::query_scalar("SELECT detail_json FROM audit_events WHERE action = $1")
+                .bind("desktop.ticket_issued")
+                .fetch_all(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(details.len(), 1, "the issue is recorded once");
+        for detail in &details {
+            // Every ticket token begins with the API key prefix, so its presence
+            // in the chain is the leak this test exists to catch.
+            assert!(
+                !detail.contains("aerie-"),
+                "the audit row holds a token: {detail}"
+            );
+            assert!(
+                !detail.contains("token"),
+                "the audit row names a token: {detail}"
+            );
+            assert!(detail.contains(&live.id), "the row names the session");
+        }
+        // The ticket row holds the hash and is unused until a viewer spends it.
+        let unused: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM desktop_tickets WHERE used_at IS NULL")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(unused, 1);
         store.close().await;
     }
 }

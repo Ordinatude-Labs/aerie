@@ -352,6 +352,124 @@ pub async fn transfers(pool: &AnyPool, session_id: &str) -> Result<Vec<Transfer>
     Ok(out)
 }
 
+/// The lifetime of a ticket when the caller does not name one.
+///
+/// Two minutes is long enough to open a WebSocket and short enough that a
+/// stolen ticket is worth little.
+pub const TICKET_LIFETIME_SECS: i64 = 120;
+
+/// The longest lifetime a ticket may be given.
+///
+/// A ticket is a bearer credential for a live surface, so a long-lived one is a
+/// permanent key by another name. The limit is a refusal, not a clamp, because
+/// a caller that asks for an hour has a different design in mind.
+pub const TICKET_MAX_LIFETIME_SECS: i64 = 900;
+
+/// A ticket that the hub issues once and stores only as a hash.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IssuedTicket {
+    /// The row identifier.
+    pub id: String,
+    /// The plaintext token. The hub shows it once and keeps no copy.
+    pub token: String,
+    /// When the ticket stops working, in Unix seconds.
+    pub expires_at: i64,
+}
+
+/// Issues one ticket for a session and an account.
+///
+/// The token is generated and hashed by [`crate::api_keys`], so a ticket and an
+/// API key use one scheme. The token is returned to the caller and never stored:
+/// the row keeps its SHA-256 only. A ticket is bound to one session and one
+/// account, and to nothing else.
+///
+/// A lifetime of zero or less uses [`TICKET_LIFETIME_SECS`]. A lifetime over
+/// [`TICKET_MAX_LIFETIME_SECS`] is refused.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a lifetime over the limit,
+/// [`AerieError::NotFound`] when the session does not exist or has ended, and
+/// [`AerieError::Storage`] when the insert fails.
+pub async fn issue_ticket(
+    pool: &AnyPool,
+    session_id: &str,
+    account: &str,
+    lifetime_secs: i64,
+) -> Result<IssuedTicket> {
+    if lifetime_secs > TICKET_MAX_LIFETIME_SECS {
+        return Err(AerieError::Invalid(format!(
+            "a desktop ticket may live at most {TICKET_MAX_LIFETIME_SECS} seconds"
+        )));
+    }
+    let lifetime = if lifetime_secs <= 0 {
+        TICKET_LIFETIME_SECS
+    } else {
+        lifetime_secs
+    };
+    let session = get(pool, session_id)
+        .await?
+        .ok_or_else(|| AerieError::NotFound(format!("a desktop session {session_id}")))?;
+    if session.ended_at.is_some() {
+        return Err(AerieError::NotFound(format!(
+            "a live desktop session {session_id}"
+        )));
+    }
+    let token = crate::api_keys::random_token();
+    let id = uuid::Uuid::new_v4().to_string();
+    let expires_at = aerie_core::now_unix().saturating_add(lifetime);
+    sqlx::query(
+        "INSERT INTO desktop_tickets (id, session_id, account, token_hash, expires_at) \
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(&id)
+    .bind(session_id)
+    .bind(account)
+    .bind(crate::api_keys::hash_token(&token))
+    .bind(expires_at)
+    .execute(pool)
+    .await?;
+    Ok(IssuedTicket {
+        id,
+        token,
+        expires_at,
+    })
+}
+
+/// Consumes one ticket, or refuses it.
+///
+/// A ticket is accepted exactly once and only for the session it was issued for.
+/// A token that does not verify, a session that does not match, an expired
+/// ticket, and a ticket that was already used all return the same refusal, so a
+/// caller cannot learn which one it hit.
+///
+/// The consumption is one conditional `UPDATE`, and `rows_affected() == 1` is the
+/// success test, so two callers cannot both spend one ticket.
+///
+/// # Errors
+///
+/// Returns [`AerieError::PolicyDenied`] when the ticket is not accepted, and
+/// [`AerieError::Storage`] when the update fails.
+pub async fn consume_ticket(pool: &AnyPool, token: &str, session_id: &str) -> Result<()> {
+    let now = aerie_core::now_unix();
+    let used = sqlx::query(
+        "UPDATE desktop_tickets SET used_at = $1 \
+         WHERE token_hash = $2 AND session_id = $3 AND used_at IS NULL AND expires_at > $4",
+    )
+    .bind(now)
+    .bind(crate::api_keys::hash_token(token))
+    .bind(session_id)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    if used.rows_affected() != 1 {
+        return Err(AerieError::PolicyDenied(
+            "the desktop ticket is not valid for this session".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -555,6 +673,136 @@ mod tests {
         expected.sort_by(|a, b| b.cmp(a));
         let got: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
         assert_eq!(got, expected);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_ticket_verifies_once_and_a_second_consume_is_refused() {
+        let store = store().await;
+        let session = open(store.pool(), "m1", "img", ":99", "owner", true)
+            .await
+            .unwrap();
+        let ticket = issue_ticket(store.pool(), &session.id, "owner", 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            ticket.expires_at,
+            aerie_core::now_unix() + TICKET_LIFETIME_SECS,
+            "a zero lifetime means the default"
+        );
+        consume_ticket(store.pool(), &ticket.token, &session.id)
+            .await
+            .expect("the first consume is accepted");
+        let refused = consume_ticket(store.pool(), &ticket.token, &session.id)
+            .await
+            .expect_err("a used ticket is refused");
+        assert_eq!(refused.code(), "policy_denied");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_ticket_for_one_session_is_refused_for_another() {
+        let store = store().await;
+        let first = open(store.pool(), "m1", "img", ":99", "owner", true)
+            .await
+            .unwrap();
+        let second = open(store.pool(), "m2", "img", ":99", "owner", true)
+            .await
+            .unwrap();
+        let ticket = issue_ticket(store.pool(), &first.id, "owner", 0)
+            .await
+            .unwrap();
+        let refused = consume_ticket(store.pool(), &ticket.token, &second.id)
+            .await
+            .expect_err("a ticket does not open another session");
+        assert_eq!(refused.code(), "policy_denied");
+        consume_ticket(store.pool(), &ticket.token, &first.id)
+            .await
+            .expect("the ticket still works for its own session");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_expired_ticket_is_refused() {
+        let store = store().await;
+        let session = open(store.pool(), "m1", "img", ":99", "owner", true)
+            .await
+            .unwrap();
+        let ticket = issue_ticket(store.pool(), &session.id, "owner", 1)
+            .await
+            .unwrap();
+        // Move the expiry into the past rather than sleeping past it.
+        sqlx::query("UPDATE desktop_tickets SET expires_at = $1 WHERE id = $2")
+            .bind(aerie_core::now_unix() - 1)
+            .bind(&ticket.id)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let refused = consume_ticket(store.pool(), &ticket.token, &session.id)
+            .await
+            .expect_err("an expired ticket is refused");
+        assert_eq!(refused.code(), "policy_denied");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_wrong_token_is_refused() {
+        let store = store().await;
+        let session = open(store.pool(), "m1", "img", ":99", "owner", true)
+            .await
+            .unwrap();
+        let ticket = issue_ticket(store.pool(), &session.id, "owner", 0)
+            .await
+            .unwrap();
+        let refused = consume_ticket(store.pool(), "aerie-not-the-ticket", &session.id)
+            .await
+            .expect_err("a wrong token is refused");
+        assert_eq!(refused.code(), "policy_denied");
+        // A refused attempt does not spend the real ticket.
+        consume_ticket(store.pool(), &ticket.token, &session.id)
+            .await
+            .expect("a wrong attempt leaves the ticket unused");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_ticket_lifetime_over_the_limit_is_refused() {
+        let store = store().await;
+        let session = open(store.pool(), "m1", "img", ":99", "owner", true)
+            .await
+            .unwrap();
+        let refused = issue_ticket(
+            store.pool(),
+            &session.id,
+            "owner",
+            TICKET_MAX_LIFETIME_SECS + 1,
+        )
+        .await
+        .expect_err("a long-lived ticket is refused");
+        assert_eq!(refused.code(), "invalid");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn only_the_hash_of_a_ticket_is_stored() {
+        let store = store().await;
+        let session = open(store.pool(), "m1", "img", ":99", "owner", true)
+            .await
+            .unwrap();
+        let ticket = issue_ticket(store.pool(), &session.id, "owner", 0)
+            .await
+            .unwrap();
+        let stored: String =
+            sqlx::query_scalar("SELECT token_hash FROM desktop_tickets WHERE id = $1")
+                .bind(&ticket.id)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(stored, crate::api_keys::hash_token(&ticket.token));
+        assert_ne!(
+            stored, ticket.token,
+            "the row holds the hash, not the token"
+        );
         store.close().await;
     }
 }
