@@ -9084,3 +9084,27 @@ What this does not do is make a paste safe. The sensitive-shape refusal is a heu
 a person who wants to move a secret without typing it now has a shorter path. The record is what
 makes the residual risk answerable afterwards, which is the same trade the audit chain makes
 everywhere else.
+
+
+#### 7.49.97 A paste is allowed, and it says what it was
+
+The first draft of the desktop clipboard reused the local rule: refuse a sensitive shape. That rule
+is right where it came from. A job container has no reason to hold a credential, and the clipboard
+path that hands text to a job is a path a secret should not travel.
+
+A desktop is the opposite case, and the customer said so in one line: the clipboard is *for*
+pasting a password into the thing you are logging into. Refusing it would not protect anybody — it
+would send the user back to reading the password off one screen and typing it into another, which
+is the behaviour the refusal exists to prevent. A control that makes people work around it is not a
+control.
+
+So the refusal is replaced by a record, and the record has to be worth having. `desktop_transfers`
+carries `sensitive_reason`: the shape that matched, as text, written at paste time. `looks_sensitive`
+stays where it is — in the agent, where the clipboard lives — and the record takes its answer as a
+parameter, so the two paths will share one detector and reach different decisions, because the two
+surfaces are not the same. The wiring between them lands with the tunnel; what is built here is the
+shape of the record and the rule that a paste is not refused.
+
+What an operator gets from this is the answer to "was a credential pasted into that session, and
+when". What nobody gets is "was it the right one" — and the ADR says so, in the consequences, next
+to the sentence that admits a paste moves a secret without ever typing it.

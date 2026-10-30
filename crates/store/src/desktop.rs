@@ -238,6 +238,14 @@ pub struct Transfer {
     pub bytes: i64,
     /// The SHA-256 of the bytes.
     pub sha256: String,
+    /// The shape that made this look like a secret, or empty.
+    ///
+    /// A paste that looks like a credential is **not** refused: a person pasting a
+    /// password into a desktop is what a clipboard is for, and the refusal that
+    /// protects the local path would make the feature useless in the one place it
+    /// is most needed. The reason is recorded instead, so the paste is visible
+    /// afterwards.
+    pub sensitive_reason: String,
     /// When it happened.
     pub at: i64,
 }
@@ -260,6 +268,7 @@ pub async fn record_transfer(
     direction: Direction,
     name: &str,
     bytes: &[u8],
+    sensitive_reason: Option<&str>,
 ) -> Result<Transfer> {
     if kind == Kind::Clipboard && bytes.len() > CLIPBOARD_MAX {
         return Err(AerieError::Invalid(format!(
@@ -282,10 +291,11 @@ pub async fn record_transfer(
     }
     let id = uuid::Uuid::new_v4().to_string();
     let sha256 = aerie_core::hash::sha256_hex(bytes);
+    let reason = sensitive_reason.unwrap_or_default();
     sqlx::query(
         "INSERT INTO desktop_transfers \
-         (id, session_id, kind, direction, name, bytes, sha256, at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+         (id, session_id, kind, direction, name, bytes, sha256, at, sensitive_reason) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     )
     .bind(&id)
     .bind(session_id)
@@ -295,6 +305,7 @@ pub async fn record_transfer(
     .bind(i64::try_from(bytes.len()).unwrap_or(i64::MAX))
     .bind(&sha256)
     .bind(aerie_core::now_unix())
+    .bind(reason)
     .execute(pool)
     .await?;
     Ok(Transfer {
@@ -305,6 +316,7 @@ pub async fn record_transfer(
         name: name.to_owned(),
         bytes: i64::try_from(bytes.len()).unwrap_or(i64::MAX),
         sha256,
+        sensitive_reason: reason.to_owned(),
         at: aerie_core::now_unix(),
     })
 }
@@ -316,8 +328,9 @@ pub async fn record_transfer(
 /// Returns [`AerieError::Storage`] when the query fails.
 pub async fn transfers(pool: &AnyPool, session_id: &str) -> Result<Vec<Transfer>> {
     let rows = sqlx::query(
-        "SELECT id, session_id, kind, direction, name, bytes, sha256, at \
-         FROM desktop_transfers WHERE session_id = $1 ORDER BY at ASC, id ASC",
+        "SELECT id, session_id, kind, direction, name, bytes, sha256, at, \
+         sensitive_reason FROM desktop_transfers \
+         WHERE session_id = $1 ORDER BY at ASC, id ASC",
     )
     .bind(session_id)
     .fetch_all(pool)
@@ -332,6 +345,7 @@ pub async fn transfers(pool: &AnyPool, session_id: &str) -> Result<Vec<Transfer>
             name: row.try_get("name")?,
             bytes: row.try_get("bytes")?,
             sha256: row.try_get("sha256")?,
+            sensitive_reason: row.try_get("sensitive_reason")?,
             at: row.try_get("at")?,
         });
     }
@@ -415,10 +429,12 @@ mod tests {
             Direction::In,
             "",
             b"a pasted line",
+            None,
         )
         .await
         .unwrap();
         assert_eq!(record.bytes, 13);
+        assert!(record.sensitive_reason.is_empty());
         assert_eq!(
             record.sha256,
             aerie_core::hash::sha256_hex(b"a pasted line")
@@ -443,6 +459,7 @@ mod tests {
             Direction::Out,
             "",
             &big,
+            None,
         )
         .await
         .unwrap_err();
@@ -454,12 +471,42 @@ mod tests {
             Direction::In,
             "  ",
             b"x",
+            None,
         )
         .await
         .unwrap_err();
         assert!(
             nameless.to_string().contains("needs the name"),
             "{nameless}"
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_paste_that_looks_like_a_secret_is_recorded_and_not_refused() {
+        // The local clipboard refuses a secret shape. A desktop paste is the case
+        // where refusing would defeat the feature, so the shape is recorded and
+        // the paste happens.
+        let store = store().await;
+        let session = open(store.pool(), "m1", "img", ":99", "owner", true)
+            .await
+            .unwrap();
+        let record = record_transfer(
+            store.pool(),
+            &session.id,
+            Kind::Clipboard,
+            Direction::In,
+            "",
+            b"AKIAIOSFODNN7EXAMPLE",
+            Some("an AWS access key identifier"),
+        )
+        .await
+        .expect("a paste of a secret is allowed");
+        assert_eq!(record.sensitive_reason, "an AWS access key identifier");
+        let rows = transfers(store.pool(), &session.id).await.unwrap();
+        assert_eq!(
+            rows[0].sensitive_reason, "an AWS access key identifier",
+            "the record says what the paste looked like"
         );
         store.close().await;
     }
@@ -478,6 +525,7 @@ mod tests {
             Direction::In,
             "notes.txt",
             b"x",
+            None,
         )
         .await
         .unwrap_err();
@@ -500,7 +548,13 @@ mod tests {
             .unwrap();
         let rows = recent(store.pool(), 10).await.unwrap();
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].id, second.id);
+        // Two sessions opened in the same second tie on `started_at`, so the
+        // contract is "started_at then id, both descending" and the test asserts
+        // that rather than insertion order, which no column records.
+        let mut expected = vec![first.id.clone(), second.id.clone()];
+        expected.sort_by(|a, b| b.cmp(a));
+        let got: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
+        assert_eq!(got, expected);
         store.close().await;
     }
 }

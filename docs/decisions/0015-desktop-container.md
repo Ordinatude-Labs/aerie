@@ -58,10 +58,15 @@ and a session bound — they would be silent.
 
 So they are **side channels through the hub**, and the policy engine stays in the path:
 
-- **Clipboard** is text only, capped at 64 KiB, in both directions. On the agent it goes through
-  the existing clipboard module, which already refuses a sensitive shape, so copying a password
-  out of a session and pasting one into it are the same refusal the local path has. No images, no
-  HTML, no rich formats: a format is a parser, and a parser is a place to hide.
+- **Clipboard** is text only, capped at 64 KiB, in both directions. No images, no HTML, no rich
+  formats: a format is a parser, and a parser is a place to hide.
+- **A paste is allowed even when it looks like a secret.** The local clipboard refuses a secret
+  shape, and that refusal is right for a job that has no reason to hold one; it is wrong here,
+  because pasting a password into a session is what a clipboard is *for*. So the desktop path
+  does not refuse it — it records it: the transfer row carries the shape that matched, so a
+  pasted credential is visible afterwards rather than blocked or silent. The protection is the
+  session grant and the record, not a heuristic that would be fought by every user who needs
+  the feature.
 - **File transfer** is the existing file tool, not a new protocol. A drop is an upload to the hub
   that the hub writes into the session's own workspace slice through the agent's `fs.write` path,
   so the path roots, the size caps, and the risk class all apply. A download is the same path in
@@ -96,9 +101,10 @@ history an operator reads. Tests cover the refusal, the freed machine, and the f
   command that reports the plan starts nothing either.
 - The framing between the browser and the agent is still owed: the records exist, the tunnel
   does not. Until it does, `desktop_sessions` and `desktop_transfers` are tables nothing writes.
-- A clipboard paste is a way to move a secret without ever typing it, and the refusal on a
-  sensitive shape is a heuristic over the text, not a guarantee. The record is what makes the
-  residual risk answerable afterwards.
+- A clipboard paste is a way to move a secret without ever typing it. It is **allowed** — the
+  feature does not work otherwise — so the control is the record and the session grant, not a
+  refusal. An operator can answer "was a credential pasted into that session, and when" from
+  `desktop_transfers`; nobody can answer "was it the right one".
 - The audit row for a session is the session: who watched, which machine, when it started and
   ended, and whether input was enabled. Keystroke logging is deliberately not part of it — it
   would be a worse artifact than the one it is meant to control.
