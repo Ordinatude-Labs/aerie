@@ -123,8 +123,7 @@ second call does nothing, which is what the store's own `Once` was going to do.
 always `None` for SQLite, because the driver maps the result without copying the identifier.
 Four inserts used it to return the identifier of the row they had just written, so they
 would have returned nothing. They use `INSERT … RETURNING id` and fetch a scalar instead,
-which is one statement that both dialects run. `hex()` remains a stage 4 item with
-`encode(…, 'hex')` as its replacement.
+which is one statement that both dialects run.
 
 ## Consequences
 
@@ -151,7 +150,7 @@ Each stage lands with tests and leaves the gate green.
 | 1 | A Postgres 16 server for the work, and `scripts/postgres-readiness.py` | `psql` reaches a database as the `aerie` role; the inventory prints the counts above from the tree |
 | 2 | `AnyPool` throughout the store and hub, `?` rewritten to `$n`, `install_default_drivers()` at startup | **Done.** 1261 tests pass against SQLite and 1169 on Windows 11, no `SqlitePool` remains, `scripts/sql-placeholders.py --enforce` reports zero, and a test reads the three pragmas back from four pooled connections |
 | 3 | The Postgres migration set, and the catalogue-parity test | Both sets apply to their own server; parity passes; the parity test fails when a migration is added to one directory only |
-| 4 | The store's SQL in the common subset: `hex()` ×4 | The inventory reports no construct; the suite runs against both servers |
+| 4 | The store's SQL in the common subset | **Done by inspection.** The ADR named `last_insert_rowid()` ×4 and `hex()` ×4; the identifiers are `RETURNING` now, and there is no `hex()` in any Rust SQL, in any migration, or in any function that SQLite has and PostgreSQL does not. `scripts/postgres-readiness.py` reports no construct. What remains of this stage is running the suite against a second server, which stage 6 does |
 | 5 | `hub_lease`, the epoch, and the drain | Two hubs against one database: one serves, one waits; stopping the leader moves service within fifteen seconds; a restarted leader does not resume writing |
 | 6 | Two-hub acceptance and the operator page | The smoke run passes twice: once on SQLite and once on two Postgres hubs |
 
