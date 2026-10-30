@@ -29,7 +29,6 @@ use aerie_core::{AerieError, Result, now_unix};
 use serde_json::{Value, json};
 use sqlx::{AnyPool, Row};
 
-use crate::bootstrap::current_owner;
 use crate::kdf::{KEY_LEN, expand_sha256_32};
 use crate::secret_store::MasterKey;
 
@@ -203,24 +202,27 @@ fn derive_signing_key(master: &MasterKey) -> [u8; KEY_LEN] {
 
 /// Signs the current criteria set of one project and returns its hash.
 ///
-/// The owner signs the hash, and the signature covers the hash only. The row
-/// replaces an earlier signature for the same project, so the newest set is
+/// The named account signs the hash, and the signature covers the hash only. The
+/// row replaces an earlier signature for the same project, so the newest set is
 /// the valid one.
+///
+/// The signer is a parameter rather than "the owner" because an installation can
+/// hold several accounts now, and a record that says the oldest account signed
+/// everything is a record that cannot be used to ask who approved a change.
 ///
 /// # Errors
 ///
-/// Returns [`AerieError::NotFound`] when the hub has no owner,
-/// [`AerieError::Storage`] when the query fails, and
+/// Returns [`AerieError::Storage`] when the query fails, and
 /// [`AerieError::Invalid`] when a value cannot be written as canonical JSON.
 pub async fn sign_criteria(
     pool: &AnyPool,
     master_key: &MasterKey,
     project: &str,
+    signer: &str,
 ) -> Result<String> {
     let hash = criteria_hash(pool, project).await?;
     let key = derive_signing_key(master_key);
     let signature = aerie_policy::grant::sign(&key, &[hash.as_str()]);
-    let signer = current_owner(pool).await?.user_id.to_string();
     sqlx::query(
         "INSERT INTO criteria_sets (project, criteria_hash, signature, signer, signed_at) \
          VALUES ($1, $2, $3, $4, $5) \
@@ -233,7 +235,7 @@ pub async fn sign_criteria(
     .bind(project)
     .bind(&hash)
     .bind(&signature)
-    .bind(&signer)
+    .bind(signer)
     .bind(now_unix())
     .execute(pool)
     .await?;
@@ -388,7 +390,9 @@ mod tests {
     async fn a_signature_round_trips() {
         let (store, master) = store().await;
         add(store.pool(), "lobby", "AC-LOBBY-001").await;
-        let hash = sign_criteria(store.pool(), &master, "lobby").await.unwrap();
+        let hash = sign_criteria(store.pool(), &master, "lobby", "u-owner")
+            .await
+            .unwrap();
         assert_eq!(hash, criteria_hash(store.pool(), "lobby").await.unwrap());
 
         let set = verify_criteria(store.pool(), &master, "lobby")
@@ -405,7 +409,9 @@ mod tests {
     async fn an_edited_set_is_stale() {
         let (store, master) = store().await;
         add(store.pool(), "lobby", "AC-LOBBY-001").await;
-        let signed = sign_criteria(store.pool(), &master, "lobby").await.unwrap();
+        let signed = sign_criteria(store.pool(), &master, "lobby", "u-owner")
+            .await
+            .unwrap();
 
         add(store.pool(), "lobby", "AC-LOBBY-002").await;
 
@@ -424,7 +430,9 @@ mod tests {
     async fn a_tampered_signature_is_an_error() {
         let (store, master) = store().await;
         add(store.pool(), "lobby", "AC-LOBBY-001").await;
-        sign_criteria(store.pool(), &master, "lobby").await.unwrap();
+        sign_criteria(store.pool(), &master, "lobby", "u-owner")
+            .await
+            .unwrap();
 
         sqlx::query("UPDATE criteria_sets SET signature = '00' WHERE project = 'lobby'")
             .execute(store.pool())

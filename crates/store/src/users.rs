@@ -142,6 +142,21 @@ pub async fn get(pool: &AnyPool, username: &str) -> Result<Option<User>> {
     row.as_ref().map(from_row).transpose()
 }
 
+/// Returns one account by identifier.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails or a stored role is one
+/// this build does not know.
+pub async fn get_by_id(pool: &AnyPool, id: &str) -> Result<Option<User>> {
+    let row =
+        sqlx::query("SELECT id, username, role, disabled, created_at FROM users WHERE id = $1")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?;
+    row.as_ref().map(from_row).transpose()
+}
+
 /// Returns every account, oldest first.
 ///
 /// # Errors

@@ -8938,3 +8938,25 @@ Two flakes in the same test is a reminder that a test with a time limit is a tes
 the machine as much as the code. The first failure was a real mistake — polling for a state
 instead of waiting for an event. The second was the opposite: trusting a read to agree with an
 event immediately.
+
+
+#### 7.49.91 Who signed this
+
+`criteria sign` wrote `current_owner` into the `signer` column. With one account that was
+correct and uninteresting; with several it is a lie that is hard to see, because the column is
+populated and looks like an answer. The signature itself signs a hash, so the identity was never
+in the cryptography — it was in a field that said "the oldest account did this".
+
+The command takes `--as <name>` now, and the account is resolved before the command acts: an
+unknown name or a disabled account fails before anything is written, which is the only order
+that cannot leave a record naming somebody who is not there. The signer parameter is required
+rather than defaulted, so a caller has to say who is signing instead of inheriting an answer.
+The audit row for `criteria.signed` names the same account, so the two records agree.
+
+Verified on a real store with two accounts: signing `--as jesse` writes jesse's identifier into
+`criteria_sets.signer` and into `audit_events.actor_user_id`, and `--as ghost` is refused. The
+default is still the oldest enabled owner, so a single-account installation is unchanged.
+
+What is left is the rest of the record. The 59 other places in the command line that write an
+audit row still pass no actor, and they should name one; the acting account is resolved per
+command now, so that is a mechanical change rather than a design one.

@@ -49,6 +49,13 @@ A hub can be pointed at a PostgreSQL server with `--database-url` or
 secret: it holds the password, so it is read from the environment or the command
 line and never reaches the audit chain.
 
+Every command runs as an account. `--as <name>` names it; without the flag it is
+the oldest enabled owner, which is what a single-account installation has. The
+account is resolved before the command acts, so a name that does not exist, or an
+account that is disabled, fails before anything is written. It appears in the
+record: `criteria sign` stores that account's identifier as the signer, and the
+audit row names it as the actor.
+
 Standard output holds data only: a token, a secret, or a challenge. The log
 goes to standard error, so a caller can pipe the data into another command.
 

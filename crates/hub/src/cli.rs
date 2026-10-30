@@ -30,6 +30,13 @@ pub struct Cli {
     /// The data directory. The database and the master key live here.
     #[arg(long, env = "AERIE_DATA_DIR", global = true, default_value = "./data")]
     pub data_dir: PathBuf,
+    /// The account this command acts as. Defaults to the oldest enabled owner.
+    ///
+    /// It exists because an installation can hold several accounts, and a record
+    /// that says the oldest account did everything cannot answer who approved a
+    /// change. The account is named, never implied.
+    #[arg(long = "as", global = true, value_name = "NAME")]
+    pub acting_as: Option<String>,
     /// A database URL, for a PostgreSQL deployment.
     ///
     /// Without it the store is a SQLite file in the data directory. The URL is a
@@ -2090,6 +2097,7 @@ impl Cli {
     async fn run_async(self) -> Result<()> {
         let Cli {
             data_dir,
+            acting_as,
             database_url,
             command,
         } = self;
@@ -2246,7 +2254,12 @@ impl Cli {
                 run_approval_key(&data_dir, store.pool(), action).await
             }
             Command::Task { action } => run_task(&data_dir, store.pool(), action).await,
-            Command::Criteria { action } => run_criteria(&data_dir, store.pool(), action).await,
+            Command::Criteria { action } => {
+                // Resolved here rather than before every command: `store init`
+                // creates the first account, so it has no actor to resolve.
+                let actor = acting_account(store.pool(), acting_as.as_deref()).await?;
+                run_criteria(&data_dir, store.pool(), action, &actor).await
+            }
             Command::Workflow { action } => run_workflow(store.pool(), action).await,
             Command::Evidence { action } => run_evidence(store.pool(), action).await,
             Command::Unclassified { action } => run_unclassified(store.pool(), action).await,
@@ -3836,7 +3849,12 @@ async fn run_task(data_dir: &Path, pool: &sqlx::AnyPool, action: TaskAction) -> 
     }
 }
 
-async fn run_criteria(data_dir: &Path, pool: &sqlx::AnyPool, action: CriteriaAction) -> Result<()> {
+async fn run_criteria(
+    data_dir: &Path,
+    pool: &sqlx::AnyPool,
+    action: CriteriaAction,
+    actor: &aerie_store::users::User,
+) -> Result<()> {
     match action {
         CriteriaAction::Add {
             id,
@@ -3899,11 +3917,11 @@ async fn run_criteria(data_dir: &Path, pool: &sqlx::AnyPool, action: CriteriaAct
         }
         CriteriaAction::Sign { project } => {
             let master = open_master_key(data_dir)?;
-            let hash = aerie_store::criteria::sign_criteria(pool, &master, &project).await?;
-            let owner = current_owner(pool).await?;
+            let hash =
+                aerie_store::criteria::sign_criteria(pool, &master, &project, &actor.id).await?;
             append_audit(
                 pool,
-                Some(&owner.user_id.to_string()),
+                Some(actor.id.as_str()),
                 None,
                 "criteria.signed",
                 &json!({"project": &project, "criteria_hash": &hash}),
@@ -6639,6 +6657,33 @@ async fn run_user(pool: &sqlx::AnyPool, action: UserAction) -> Result<()> {
     }
 }
 
+/// Resolves the account a command acts as.
+///
+/// A named account must exist and must be able to sign in: a disabled account
+/// that still signs a record is a record that names somebody who is not there.
+/// Without a name the answer is the oldest enabled owner, which is what a
+/// single-account installation has always used.
+async fn acting_account(
+    pool: &sqlx::AnyPool,
+    named: Option<&str>,
+) -> Result<aerie_store::users::User> {
+    let Some(name) = named else {
+        let owner = current_owner(pool).await?;
+        return aerie_store::users::get_by_id(pool, &owner.user_id.to_string())
+            .await?
+            .ok_or_else(|| AerieError::NotFound("the owner account".to_owned()));
+    };
+    let user = aerie_store::users::get(pool, name)
+        .await?
+        .ok_or_else(|| AerieError::NotFound(format!("an account named {name}")))?;
+    if user.disabled {
+        return Err(AerieError::Invalid(format!(
+            "the account {name} is disabled, so it cannot act"
+        )));
+    }
+    Ok(user)
+}
+
 /// Reads a password from standard input, without the newline.
 fn read_password_stdin() -> Result<String> {
     use std::io::Read;
@@ -8884,6 +8929,7 @@ mod tests {
     fn a_password_argument_is_refused() {
         let cli = Cli {
             data_dir: PathBuf::from("/tmp/aerie-test"),
+            acting_as: None,
             database_url: None,
             command: Command::Store {
                 action: StoreAction::Init {

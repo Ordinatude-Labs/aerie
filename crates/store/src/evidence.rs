@@ -543,7 +543,7 @@ mod tests {
         crate::criteria::add_criterion(pool, "lobby", id, "text", "positive", "negative")
             .await
             .unwrap();
-        crate::criteria::sign_criteria(pool, master, "lobby")
+        crate::criteria::sign_criteria(pool, master, "lobby", "u-owner")
             .await
             .unwrap()
     }
