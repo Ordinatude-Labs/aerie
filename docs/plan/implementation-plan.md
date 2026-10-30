@@ -4314,6 +4314,7 @@ notification channel, and where fuzzing runs — are decided in
 | 119 | The hub stopped handling Ctrl-C, and the interactive terminal stopped printing. | The hub lease needs a hub that is asked to stop to hand the lease over, so `serve` spawned a task waiting on `SIGTERM` **and** `ctrl_c()`. With that task in place, `scripts/smoke.sh` failed at *an R0 terminal with no approval opens and prints*: `aerie-hub pty` produced no output and no error, on three consecutive runs, while the same script passed on the commit before the lease. Bisected by disabling the task (green) and then by narrowing it to `SIGTERM` alone (green), which puts the interrupt handler in this process at the centre of it. The mechanism is not established: a `SIGINT` disposition does not cross `exec`, and nothing in the script sends an interrupt. The interrupt is therefore no longer handled — `SIGTERM` still hands the lease over at once, and a Ctrl-C stops the hub as it stops any process, with the expiry covering the handover in fifteen seconds. Windows loses the clean handover with it. Found by the gate, and left as a smaller behaviour rather than an unexplained one. | 7.31, 7.49.87 |
 | 120 | The agent hashed its own binary after the welcome, so a session died of silence before the first job. | Every session began by hashing `aerie-agent` — 213 MB in a debug build — and the hash was computed *after* the welcome was read and before the read loop started. On this machine the first read took **18.5 s** from a cold page cache, so no heartbeat left the agent for eighteen seconds, and the hub closes a session that goes quiet for fifteen. The agent reconnected, the queued job was dispatched to the session that had just died, and `scripts/smoke.sh` failed at its first job with the job never finishing. Measured with a temporary probe after two wrong guesses (`self_hash` was assumed cheap, then the pragma hook was suspected). The read now starts before the socket is opened and runs on a blocking thread, once per process, and a session never waits for it: a heartbeat carries an empty hash until the read finishes, which `on_heartbeat` already accepted and did not record. Three consecutive smoke runs are green. Found by the gate, after it had been green on the same binaries. | 7.31, 7.49.88 |
 | 121 | The freeze test still flaked: the kernel event was reliable and the `/proc` read after it was not. | Row 110's fix replaced a `/proc` poll with `waitpid(WUNTRACED)`, which is the event and cannot be missed. The test then asserted that `/proc` reported `T` on the next tick, and a process that was in an uninterruptible read is reported `D` until it reaches the stop — so the assertion failed with *the kernel never reported the child stopped: /proc says Some('D')* while the kernel had, in fact, reported exactly that. The read is polled for the state with the same bounded limit now: the event proves the stop will happen, and the poll only has to catch up. Found by the gate, on a run that had a PostgreSQL check and two smoke runs beside it. | 7.31, 7.49.90 |
+| 122 | FreeBSD was carried as "not yet run", and the machine it was to run on cannot link a binary. | The cross-platform row said FreeBSD had not run because the appliance refused the key, and then because a C compiler was missing. Measured on `ics360-defender` (FreeBSD 14.0-CURRENT): `cc`, `clang`, `gcc` **and `/usr/bin/ld`** are all absent, the only package repository is the vendor's and its metadata cannot be fetched (`pkg+:// implies SRV mirror type`), and the official `FreeBSD` repo is disabled. A missing C compiler is survivable for pure-Rust crates; a missing linker is not, because `rustc` drives `cc` and, with no `ld`, nothing links at all. The platform is therefore recorded as **unproven** rather than pending, with the evidence, and the routes that would prove it — a stock 14.x VM, or a stock install with a toolchain — are named. Found by trying to make the build work instead of assuming the last blocker was the only one. | 7.31, 7.49.92 |
 #### 7.49.3 Rules a later phase must not undo
 
 1. A job is an argument vector. A shell string goes to the classifier as a string and is R3 by default.
@@ -8960,3 +8961,32 @@ default is still the oldest enabled owner, so a single-account installation is u
 What is left is the rest of the record. The 59 other places in the command line that write an
 audit row still pass no actor, and they should name one; the acting account is resolved per
 command now, so that is a mechanical change rather than a design one.
+
+
+#### 7.49.92 The appliance that cannot link
+
+The cross-platform row has said "FreeBSD: not yet run" for weeks. First the reason was that the
+appliance refused this machine's key; then, once the key worked, that it had no C compiler. The
+second reason was treated as the blocker, and a route was proposed: build with `sqlite-unbundled`
+so that `libsqlite3-sys` does not need to compile C, and see whether the rest of the tree follows.
+
+It does not, because the actual blocker is one layer down. On `ics360-defender`
+(FreeBSD 14.0-CURRENT) there is no `cc`, no `clang`, no `gcc` — and **no `/usr/bin/ld`**. A
+missing C compiler is survivable for a tree that is mostly pure Rust. A missing linker is not:
+`rustc` drives the linker through `cc`, and with neither present, the first `cargo build` fails
+before it has read a single line of our code.
+
+The route out through packages is closed too, and closed in a way worth writing down: the only
+configured repository is the vendor's, and its metadata cannot be fetched at all —
+*pkg+:// implies SRV mirror type* — while the official `FreeBSD` repository is disabled on the
+image. So the appliance will not accept a toolchain even if somebody decided it should.
+
+The honest answer is that FreeBSD is **unproven**, not "pending": nothing has been built, nothing
+has been run, and the machine that was going to prove it cannot produce a binary. The routes that
+would prove it are a stock 14.x virtual machine on a host that has a toolchain, or a stock install
+where `pkg install rust` is possible. Both are real work, and neither is a change to the code, so
+the row now says unproven with the evidence beside it and the phase does not claim a platform it
+has never run on.
+
+The general lesson: "the next blocker is the only blocker" is an assumption, and it is worth one
+command to test. Here the test was `ls /usr/bin/ld`.

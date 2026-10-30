@@ -2,7 +2,7 @@
 
 Status: partial. The local runner, the policy gate, and the locked file operations work. The hub transport, terminals, and egress control are open.
 
-The agent is a single binary on each machine. It runs jobs and terminals, reads and writes files, and applies the local policy. It builds for Linux, Windows, FreeBSD, and macOS. Linux is the only platform the suite runs on; Windows has been built and started (row 108), and the parts that need a Unix descriptor, a Unix file mode, or a Linux security module say so at run time instead of failing to compile.
+The agent is a single binary on each machine. It runs jobs and terminals, reads and writes files, and applies the local policy. It is expected to build for Linux, Windows, FreeBSD, and macOS. Linux is the platform the suite runs on; Windows has been built, initialised a store, passed `doctor`, and run the suite (rows 107-109, 114). FreeBSD and macOS have **not** been built: FreeBSD is recorded as unproven because the appliance offered for the test has no C compiler and no linker (plan §7.49.92), and macOS has no machine. The parts that need a Unix descriptor, a Unix file mode, or a Linux security module say so at run time instead of failing to compile.
 
 Parent: [docs/README.md](../README.md).
 
