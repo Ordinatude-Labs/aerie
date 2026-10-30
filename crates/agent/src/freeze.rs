@@ -731,7 +731,11 @@ mod tests {
             ) {
                 Ok(Some((_, status))) => {
                     if status.stopped() {
-                        return proc_state(pid);
+                        // The kernel has said the child stopped, but a process that
+                        // was in an uninterruptible read is reported `D` until it
+                        // reaches the stop, so the read of `/proc` is polled for a
+                        // moment rather than assumed to agree on the same tick.
+                        return wait_for_state(pid, 'T', limit);
                     }
                     // Reported for another reason: nothing left to wait for.
                     return proc_state(pid);
@@ -741,6 +745,19 @@ mod tests {
             }
         }
         proc_state(pid)
+    }
+
+    /// Polls `/proc` until it reports `want`, or the limit passes.
+    #[cfg(target_os = "linux")]
+    fn wait_for_state(pid: u32, want: char, limit: Duration) -> Option<char> {
+        let deadline = Instant::now() + limit;
+        loop {
+            let state = proc_state(pid);
+            if state == Some(want) || Instant::now() >= deadline {
+                return state;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[cfg(target_os = "linux")]

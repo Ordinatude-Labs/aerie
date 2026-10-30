@@ -250,22 +250,41 @@ pub async fn revoke(pool: &AnyPool, id: &str) -> Result<()> {
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
-pub async fn list(pool: &AnyPool) -> Result<Vec<(String, String, String, Option<i64>)>> {
+pub async fn list(pool: &AnyPool) -> Result<Vec<Key>> {
     let rows = sqlx::query(
-        "SELECT id, label, hint, revoked_at FROM api_keys ORDER BY created_at ASC, id ASC",
+        "SELECT k.id, k.label, k.hint, k.revoked_at, u.username AS owner \
+         FROM api_keys k LEFT JOIN users u ON u.id = k.user_id \
+         ORDER BY k.created_at ASC, k.id ASC",
     )
     .fetch_all(pool)
     .await?;
     let mut keys = Vec::with_capacity(rows.len());
     for row in rows {
-        keys.push((
-            row.try_get("id")?,
-            row.try_get("label")?,
-            row.try_get("hint")?,
-            row.try_get("revoked_at")?,
-        ));
+        keys.push(Key {
+            id: row.try_get("id")?,
+            label: row.try_get("label")?,
+            hint: row.try_get("hint")?,
+            revoked_at: row.try_get("revoked_at")?,
+            // A key whose account was removed by hand has no owner to name.
+            owner: row.try_get("owner")?,
+        });
     }
     Ok(keys)
+}
+
+/// One key, as the list shows it. It never holds the token.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Key {
+    /// The identifier.
+    pub id: String,
+    /// The label a person gave it.
+    pub label: String,
+    /// The first characters of the token, so a person can tell two apart.
+    pub hint: String,
+    /// When it was revoked, if it was.
+    pub revoked_at: Option<i64>,
+    /// The account it spends for, when that account still exists.
+    pub owner: Option<String>,
 }
 
 /// Compares two byte slices without an early exit on the first difference.
@@ -388,20 +407,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_key_spends_for_the_account_it_was_issued_for() {
+        // Team accounts made this possible: a key is issued for one person, so a
+        // request that arrives with it is attributed to that person and not to
+        // whoever happens to be the installation's owner.
+        let (store, _owner) = store_with_owner().await;
+        let account = crate::users::create(
+            store.pool(),
+            "jesse",
+            "a long password 1",
+            crate::users::Role::Member,
+        )
+        .await
+        .unwrap();
+        let issued = issue(store.pool(), &account.id, "jesse-key").await.unwrap();
+        let verified = verify(store.pool(), &issued.token).await.unwrap().unwrap();
+        assert_eq!(verified.user_id, account.id);
+        assert_ne!(
+            verified.user_id,
+            crate::current_owner(store.pool())
+                .await
+                .unwrap()
+                .user_id
+                .to_string(),
+            "the key answers for its own account"
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
     async fn a_list_shows_the_key_and_its_revocation() {
         let (store, user_id) = store_with_owner().await;
         let issued = issue(store.pool(), &user_id, "CI").await.unwrap();
         let keys = list(store.pool()).await.unwrap();
         assert_eq!(keys.len(), 1);
-        assert_eq!(keys[0].0, issued.id);
-        assert_eq!(keys[0].1, "CI");
-        assert_eq!(keys[0].2, issued.hint);
-        assert_eq!(keys[0].3, None);
+        assert_eq!(keys[0].id, issued.id);
+        assert_eq!(keys[0].label, "CI");
+        assert_eq!(keys[0].hint, issued.hint);
+        assert_eq!(keys[0].revoked_at, None);
+        assert_eq!(
+            keys[0].owner.as_deref(),
+            Some("owner"),
+            "a key names the account it spends for"
+        );
 
         revoke(store.pool(), &issued.id).await.unwrap();
         revoke(store.pool(), &issued.id).await.unwrap();
         let keys = list(store.pool()).await.unwrap();
-        assert!(keys[0].3.is_some());
+        assert!(keys[0].revoked_at.is_some());
         store.close().await;
     }
 

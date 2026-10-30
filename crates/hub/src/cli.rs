@@ -1148,6 +1148,9 @@ pub enum ApiKeyAction {
         /// Give the key the admin role, so it may read `/admin/*` for the interface.
         #[arg(long)]
         admin: bool,
+        /// The account the key spends for. Defaults to the owner.
+        #[arg(long)]
+        user: Option<String>,
     },
     /// List the keys. The list never holds a token.
     List,
@@ -7045,23 +7048,38 @@ async fn run_project(pool: &sqlx::AnyPool, action: ProjectAction) -> Result<()> 
 /// Runs an API key action.
 async fn run_api_key(pool: &sqlx::AnyPool, action: ApiKeyAction) -> Result<()> {
     match action {
-        ApiKeyAction::New { label, admin } => {
-            let owner = current_owner(pool).await?;
-            let issued =
-                aerie_store::api_keys::issue_with(pool, &owner.user_id.to_string(), &label, admin)
-                    .await?;
+        ApiKeyAction::New { label, admin, user } => {
+            // A key spends for an account, so the account is the one that is
+            // named. With one account the owner is the only answer, and that is
+            // the default.
+            let user_id = match user {
+                None => current_owner(pool).await?.user_id.to_string(),
+                Some(name) => {
+                    let account = aerie_store::users::get(pool, &name)
+                        .await?
+                        .ok_or_else(|| AerieError::NotFound(format!("an account named {name}")))?;
+                    if account.disabled {
+                        return Err(AerieError::Invalid(format!(
+                            "the account {name} is disabled, so a key would spend for nobody"
+                        )));
+                    }
+                    account.id
+                }
+            };
+            let issued = aerie_store::api_keys::issue_with(pool, &user_id, &label, admin).await?;
             eprintln!("This token prints once. The hub keeps no copy of it.");
             println!("{}", issued.token);
             tracing::info!(key_id = %issued.id, hint = %issued.hint, "API key issued");
             Ok(())
         }
         ApiKeyAction::List => {
-            for (id, label, hint, revoked_at) in aerie_store::api_keys::list(pool).await? {
-                let state = match revoked_at {
+            for key in aerie_store::api_keys::list(pool).await? {
+                let state = match key.revoked_at {
                     Some(_) => "revoked",
                     None => "active",
                 };
-                println!("{id}\t{label}\t{hint}\t{state}");
+                let owner = key.owner.as_deref().unwrap_or("-");
+                println!("{}\t{}\t{}\t{state}\t{owner}", key.id, key.label, key.hint);
             }
             Ok(())
         }

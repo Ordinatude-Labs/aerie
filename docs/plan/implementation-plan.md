@@ -4313,6 +4313,7 @@ notification channel, and where fuzzing runs — are decided in
 | 118 | A project's daily budget never counted on PostgreSQL, because the upsert that adds to it is ambiguous there. | `record_spend` wrote `ON CONFLICT (project_id, day) DO UPDATE SET calls = calls + excluded.calls`. On SQLite only the target row is in scope and the statement means what it looks like; PostgreSQL has both rows in scope and refuses it with *column reference "calls" is ambiguous*, so every spend was lost. The API logged the failure and answered normally, which is the documented behaviour for a lost count — so the second request of the day reached the provider instead of being refused with 402, and the smoke run stopped at step 66 of 71. The statement qualifies the target row now (`project_usage.calls + excluded.calls`), which both servers accept, and a Postgres-gated test accumulates twice and reads two calls and a hundred tokens back. Found by reading the row the budget step expected and finding the table empty. | 7.31, 7.49.86 |
 | 119 | The hub stopped handling Ctrl-C, and the interactive terminal stopped printing. | The hub lease needs a hub that is asked to stop to hand the lease over, so `serve` spawned a task waiting on `SIGTERM` **and** `ctrl_c()`. With that task in place, `scripts/smoke.sh` failed at *an R0 terminal with no approval opens and prints*: `aerie-hub pty` produced no output and no error, on three consecutive runs, while the same script passed on the commit before the lease. Bisected by disabling the task (green) and then by narrowing it to `SIGTERM` alone (green), which puts the interrupt handler in this process at the centre of it. The mechanism is not established: a `SIGINT` disposition does not cross `exec`, and nothing in the script sends an interrupt. The interrupt is therefore no longer handled — `SIGTERM` still hands the lease over at once, and a Ctrl-C stops the hub as it stops any process, with the expiry covering the handover in fifteen seconds. Windows loses the clean handover with it. Found by the gate, and left as a smaller behaviour rather than an unexplained one. | 7.31, 7.49.87 |
 | 120 | The agent hashed its own binary after the welcome, so a session died of silence before the first job. | Every session began by hashing `aerie-agent` — 213 MB in a debug build — and the hash was computed *after* the welcome was read and before the read loop started. On this machine the first read took **18.5 s** from a cold page cache, so no heartbeat left the agent for eighteen seconds, and the hub closes a session that goes quiet for fifteen. The agent reconnected, the queued job was dispatched to the session that had just died, and `scripts/smoke.sh` failed at its first job with the job never finishing. Measured with a temporary probe after two wrong guesses (`self_hash` was assumed cheap, then the pragma hook was suspected). The read now starts before the socket is opened and runs on a blocking thread, once per process, and a session never waits for it: a heartbeat carries an empty hash until the read finishes, which `on_heartbeat` already accepted and did not record. Three consecutive smoke runs are green. Found by the gate, after it had been green on the same binaries. | 7.31, 7.49.88 |
+| 121 | The freeze test still flaked: the kernel event was reliable and the `/proc` read after it was not. | Row 110's fix replaced a `/proc` poll with `waitpid(WUNTRACED)`, which is the event and cannot be missed. The test then asserted that `/proc` reported `T` on the next tick, and a process that was in an uninterruptible read is reported `D` until it reaches the stop — so the assertion failed with *the kernel never reported the child stopped: /proc says Some('D')* while the kernel had, in fact, reported exactly that. The read is polled for the state with the same bounded limit now: the event proves the stop will happen, and the poll only has to catch up. Found by the gate, on a run that had a PostgreSQL check and two smoke runs beside it. | 7.31, 7.49.90 |
 #### 7.49.3 Rules a later phase must not undo
 
 1. A job is an argument vector. A shell string goes to the classifier as a string and is R3 by default.
@@ -8913,3 +8914,27 @@ this step does not do is anything *across* accounts: a record still has no team 
 visibility level, no role binding on a project, and the criteria signer is still "the oldest
 enabled owner" rather than the person who acted. Those are §7.45, and they are the rest of the
 phase.
+
+
+#### 7.49.90 The event was right, the read after it was not
+
+The freeze test flaked a second time, and the second time is the interesting one because the
+first fix was right.
+
+Row 110 replaced a poll of `/proc/<pid>/stat` with `waitpid(WUNTRACED)`, on the argument that the
+kernel raises an event when a child stops and a poll can ask too early. That argument holds, and
+the test still failed — because it used the event to decide *when* to ask, and then asserted on
+the first answer with no tolerance. A process that was in an uninterruptible read is reported `D`
+until it actually reaches the stop, so `/proc` disagrees with the event for a moment. The failure
+message said so plainly and looked like a contradiction: *the kernel never reported the child
+stopped: /proc says Some('D')*. The kernel had reported the stop; the read had not caught up.
+
+So the poll is still wrong as the *trigger*, and still needed as the *observer*. The event decides
+that the stop will happen, and a bounded poll reads `/proc` until it says `T`. That is not a
+sleep: it is a retry with an event behind it, which is the same shape the transport test took when
+it retried a connect.
+
+Two flakes in the same test is a reminder that a test with a time limit is a test that measures
+the machine as much as the code. The first failure was a real mistake — polling for a state
+instead of waiting for an event. The second was the opposite: trusting a read to agree with an
+event immediately.

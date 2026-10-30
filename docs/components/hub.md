@@ -207,8 +207,10 @@ missing. See
 
 ## The API
 
-`aerie-hub apikey new --label <text>` prints a token once and stores only its
-SHA-256. `aerie-hub api` serves `POST /v1/chat/completions` for an
+`aerie-hub apikey new --label <text> [--user <name>]` prints a token once and
+stores only its SHA-256. The key spends for one account: `--user` names it, and
+without it the key belongs to the owner. `apikey list` shows that account in its
+last column, and a key whose account was removed shows `-`. `aerie-hub api` serves `POST /v1/chat/completions` for an
 OpenAI-compatible client, with `Authorization: Bearer <token>`, and `GET
 /healthz` without a key. The model name in the request is ignored and the
 configured provider model is used. The listener is loopback by default and needs
