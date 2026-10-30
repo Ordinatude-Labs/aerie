@@ -103,14 +103,26 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Report what a desktop session would use, or why there is none.
+    /// Report, start, or stop a desktop session.
     ///
-    /// It starts nothing. The desktop is off unless the operator names an image,
-    /// and this says which runtime, image, and display a start would use.
+    /// With no flag it starts nothing and says which runtime, image, and display
+    /// a start would use. The desktop is off unless the operator names an image.
     Desktop {
         /// Print the plan as JSON, for a script.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["start", "stop"])]
         json: bool,
+        /// Start the desktop session that the plan describes.
+        #[arg(long, conflicts_with = "stop")]
+        start: bool,
+        /// Stop the running desktop session and release its display.
+        #[arg(long)]
+        stop: bool,
+        /// The display a stop acts on, for example `:99`.
+        ///
+        /// Without it, a stop acts on the running session that holds the lowest
+        /// display number.
+        #[arg(long, requires = "stop", value_name = "DISPLAY")]
+        display: Option<String>,
     },
     /// Print an image reference that pins the local image's digest.
     ///
@@ -344,7 +356,12 @@ fn main() -> ExitCode {
             click.as_deref(),
         ),
         Command::Doctor { json } => agent_doctor(cli.config.as_deref(), json),
-        Command::Desktop { json } => agent_desktop(cli.config.as_deref(), json),
+        Command::Desktop {
+            json,
+            start,
+            stop,
+            display,
+        } => agent_desktop(cli.config.as_deref(), json, start, stop, display.as_deref()),
         Command::Panic { reason } => agent_panic(cli.config.as_deref(), &reason),
         Command::Resume => agent_resume(cli.config.as_deref()),
         Command::Hold { action } => agent_hold(cli.config.as_deref(), action),
@@ -634,11 +651,29 @@ enum HoldAction {
     },
 }
 
-/// Reports what a desktop session would use, without starting one.
-fn agent_desktop(config_path: Option<&std::path::Path>, as_json: bool) -> Result<()> {
+/// Reports, starts, or stops a desktop session.
+///
+/// With no flag it reports the plan and changes nothing. A start runs the
+/// runtime to completion, because the container is detached, and records the
+/// container identifier so a stop can find it. The runtime is a plain
+/// `std::process::Command` rather than a tokio one, so the command stays
+/// synchronous like the rest of the CLI.
+fn agent_desktop(
+    config_path: Option<&std::path::Path>,
+    as_json: bool,
+    start: bool,
+    stop: bool,
+    display: Option<&str>,
+) -> Result<()> {
     let config = crate::config::AgentConfig::load(config_path)?;
     let dir = data_dir(&config)?;
+    if stop {
+        return desktop_stop(&config, &dir, display);
+    }
     let plan = crate::container::desktop_plan(&config, &dir)?;
+    if start {
+        return desktop_start(&config, &dir, &plan);
+    }
     if as_json {
         println!(
             "{}",
@@ -654,6 +689,111 @@ fn agent_desktop(config_path: Option<&std::path::Path>, as_json: bool) -> Result
             plan.runtime, plan.image, plan.display
         );
     }
+    Ok(())
+}
+
+/// Starts the desktop session of a plan and records its container identifier.
+///
+/// A start that fails removes the display lock, so a failed attempt does not
+/// hold the display against the next one. The error names the display and the
+/// reason the runtime gave.
+fn desktop_start(
+    config: &AgentConfig,
+    dir: &std::path::Path,
+    plan: &crate::container::DesktopPlan,
+) -> Result<()> {
+    let lock = crate::container::desktop_lock(dir, &plan.display);
+    let identifier_file = crate::container::desktop_cidfile(dir, &plan.display);
+    let cleanup = || {
+        let _ = std::fs::remove_file(&lock);
+        let _ = std::fs::remove_file(&identifier_file);
+    };
+    let argv = crate::container::desktop_start_command(config, dir, plan).inspect_err(|_| {
+        cleanup();
+    })?;
+    let output = std::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .output()
+        .map_err(|error| {
+            cleanup();
+            AerieError::Internal(format!(
+                "the desktop on {} did not start: {error}",
+                plan.display
+            ))
+        })?;
+    let identifier = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if !output.status.success() || identifier.is_empty() {
+        cleanup();
+        let reason = String::from_utf8_lossy(&output.stderr);
+        let reason = reason.trim();
+        return Err(AerieError::Internal(if reason.is_empty() {
+            format!(
+                "the desktop on {} did not start: {} gave no reason",
+                plan.display, plan.runtime
+            )
+        } else {
+            format!("the desktop on {} did not start: {reason}", plan.display)
+        }));
+    }
+    std::fs::write(&identifier_file, &identifier).map_err(|error| {
+        cleanup();
+        AerieError::Storage(format!(
+            "desktop identifier file {}: {error}",
+            identifier_file.display()
+        ))
+    })?;
+    println!("started {} on {}", plan.image, plan.display);
+    Ok(())
+}
+
+/// Stops the desktop session of a display and releases it.
+///
+/// Without a display, the running session with the lowest number is stopped. A
+/// missing identifier file is not a failure: the session may never have started,
+/// or the file may already be gone, so the display lock is released either way.
+fn desktop_stop(
+    config: &AgentConfig,
+    dir: &std::path::Path,
+    requested: Option<&str>,
+) -> Result<()> {
+    let session = match requested {
+        Some(display) => display.to_owned(),
+        None => crate::container::desktop_display_in_use(dir).ok_or_else(|| {
+            AerieError::NotFound("no desktop session is running on this machine".to_owned())
+        })?,
+    };
+    let identifier_file = crate::container::desktop_cidfile(dir, &session);
+    let identifier = std::fs::read_to_string(&identifier_file)
+        .map(|text| text.trim().to_owned())
+        .unwrap_or_default();
+    if identifier.is_empty() {
+        tracing::warn!(
+            session = %session,
+            path = %identifier_file.display(),
+            "no container identifier for the desktop; releasing the display only"
+        );
+    } else {
+        let (runtime, _) = crate::container::runtime(config)?;
+        let argv = crate::container::desktop_stop_argv(runtime, &identifier);
+        let output = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .output()
+            .map_err(|error| {
+                AerieError::Internal(format!(
+                    "removing the desktop container {identifier} failed: {error}"
+                ))
+            })?;
+        if !output.status.success() {
+            let reason = String::from_utf8_lossy(&output.stderr);
+            return Err(AerieError::Internal(format!(
+                "removing the desktop container {identifier} failed: {}",
+                reason.trim()
+            )));
+        }
+    }
+    let _ = std::fs::remove_file(crate::container::desktop_lock(dir, &session));
+    let _ = std::fs::remove_file(&identifier_file);
+    println!("stopped {session}");
     Ok(())
 }
 

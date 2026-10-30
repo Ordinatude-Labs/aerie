@@ -415,6 +415,15 @@ pub enum Command {
         #[command(subcommand)]
         action: MachineAction,
     },
+    /// Desktop session commands: open, close, and list the sessions a person watches.
+    ///
+    /// The agent owns the image and the display, so the hub asks and the agent
+    /// decides. A desktop is a surface a person watches, not a job.
+    Desktop {
+        /// The desktop action.
+        #[command(subcommand)]
+        action: DesktopAction,
+    },
     /// Model family commands.
     Model {
         /// The model action.
@@ -837,6 +846,38 @@ pub enum MachineAction {
         /// The capability action.
         #[command(subcommand)]
         action: MachineCapabilityAction,
+    },
+}
+
+/// Desktop actions.
+#[derive(Debug, Subcommand)]
+pub enum DesktopAction {
+    /// Open a session on a machine and print its identifier.
+    ///
+    /// The image comes from the agent's configuration, so the hub does not name
+    /// one. The hub stores an empty image when it does not know the image.
+    Open {
+        /// The machine identifier.
+        machine: String,
+        /// The display that the agent claims, as `:N`. The hub does not claim one.
+        display: String,
+        /// Let the viewer also type. Without it the session is view-only.
+        #[arg(long)]
+        input: bool,
+    },
+    /// Close a session and print its identifier and machine.
+    Close {
+        /// The session identifier.
+        session: String,
+        /// Why the session ends.
+        #[arg(long)]
+        reason: String,
+    },
+    /// List the most recent 20 sessions, newest first.
+    List {
+        /// Print one JSON object per session, for a script.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -2281,6 +2322,11 @@ impl Cli {
             Command::Schedule { action } => run_schedule(store.pool(), action).await,
             Command::User { action } => run_user(store.pool(), action).await,
             Command::Machine { action } => run_machine(&data_dir, store.pool(), action).await,
+            Command::Desktop { action } => {
+                // Resolved here because only these actions name a person.
+                let actor = acting_account(store.pool(), acting_as.as_deref()).await?;
+                run_desktop(store.pool(), action, &actor).await
+            }
             Command::Model { action } => run_model(store.pool(), action).await,
             Command::Plugin { action } => run_plugin(store.pool(), action).await,
             Command::Mail { action } => run_mail(store.pool(), action).await,
@@ -6888,6 +6934,102 @@ async fn run_machine(
     }
 }
 
+/// Runs a desktop command.
+///
+/// The hub records what the agent reports. It never names an image and never
+/// claims a display, because the agent owns both. An image that the hub does not
+/// know is stored as an empty string.
+async fn run_desktop(
+    pool: &sqlx::AnyPool,
+    action: DesktopAction,
+    actor: &aerie_store::users::User,
+) -> Result<()> {
+    match action {
+        DesktopAction::Open {
+            machine,
+            display: display_id,
+            input,
+        } => {
+            // The agent owns the image, so the hub stores what it knows: nothing.
+            let session =
+                aerie_store::desktop::open(pool, &machine, "", &display_id, &actor.username, input)
+                    .await?;
+            append_audit(
+                pool,
+                Some(&actor.id),
+                None,
+                "desktop.opened",
+                &json!({
+                    "session": &session.id,
+                    "machine": &machine,
+                    "display": &display_id,
+                    "input": input,
+                    "viewer": &actor.username,
+                }),
+            )
+            .await?;
+            println!("{}", session.id);
+            tracing::info!(session = %session.id, machine = %machine, display_id = %display_id, input, "desktop opened");
+            Ok(())
+        }
+        DesktopAction::Close { session, reason } => {
+            let session = aerie_store::desktop::close(pool, &session, &reason).await?;
+            append_audit(
+                pool,
+                Some(&actor.id),
+                None,
+                "desktop.closed",
+                &json!({
+                    "session": &session.id,
+                    "machine": &session.machine_id,
+                    "reason": &reason,
+                }),
+            )
+            .await?;
+            println!("{} {}", session.id, session.machine_id);
+            tracing::info!(session = %session.id, machine = %session.machine_id, "desktop closed");
+            Ok(())
+        }
+        DesktopAction::List { json: json_rows } => {
+            let sessions = aerie_store::desktop::recent(pool, 20).await?;
+            for session in sessions {
+                if json_rows {
+                    println!(
+                        "{}",
+                        json!({
+                            "id": session.id,
+                            "machine": session.machine_id,
+                            "image": session.image,
+                            "display": session.display,
+                            "viewer": session.viewer,
+                            "input": session.input,
+                            "started_at": session.started_at,
+                            "ended_at": session.ended_at,
+                            "ended_reason": session.ended_reason,
+                        })
+                    );
+                } else {
+                    let mode = if session.input { "input" } else { "view-only" };
+                    let ended = session
+                        .ended_at
+                        .map_or_else(|| "-".to_owned(), |at| at.to_string());
+                    println!(
+                        "{}\t{}\t{}\t{}\t{}\t{}/{}",
+                        session.id,
+                        session.machine_id,
+                        session.display,
+                        session.viewer,
+                        mode,
+                        session.started_at,
+                        ended
+                    );
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Runs a machine capability command and writes an audit row for each change.
 async fn run_machine_capability(
     pool: &sqlx::AnyPool,
@@ -9660,5 +9802,132 @@ mod budget_tests {
     #[test]
     fn a_budget_of_zero_is_no_budget() {
         assert!(budget_verdict(1000, 0, 0, false).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_second_desktop_on_one_machine_is_refused_and_names_the_first() {
+        let store = Store::open_memory().await.unwrap();
+        bootstrap_owner(store.pool(), "owner", "a long password 1", "Default")
+            .await
+            .unwrap();
+        let actor = acting_account(store.pool(), None).await.unwrap();
+
+        run_desktop(
+            store.pool(),
+            DesktopAction::Open {
+                machine: "machine-one".to_owned(),
+                display: ":1".to_owned(),
+                input: false,
+            },
+            &actor,
+        )
+        .await
+        .unwrap();
+        let live = aerie_store::desktop::live(store.pool(), "machine-one")
+            .await
+            .unwrap()
+            .unwrap();
+
+        let error = run_desktop(
+            store.pool(),
+            DesktopAction::Open {
+                machine: "machine-one".to_owned(),
+                display: ":2".to_owned(),
+                input: false,
+            },
+            &actor,
+        )
+        .await
+        .expect_err("a second desktop opened on one machine");
+        assert_eq!(error.code(), "busy");
+        assert!(
+            error.message().contains(&live.id),
+            "the refusal does not name the first session: {}",
+            error.message()
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_desktop_open_records_the_input_flag() {
+        let store = Store::open_memory().await.unwrap();
+        bootstrap_owner(store.pool(), "owner", "a long password 1", "Default")
+            .await
+            .unwrap();
+        let actor = acting_account(store.pool(), None).await.unwrap();
+
+        run_desktop(
+            store.pool(),
+            DesktopAction::Open {
+                machine: "machine-one".to_owned(),
+                display: ":1".to_owned(),
+                input: true,
+            },
+            &actor,
+        )
+        .await
+        .unwrap();
+
+        let live = aerie_store::desktop::live(store.pool(), "machine-one")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(live.input, "the input flag was not recorded");
+        assert_eq!(live.viewer, "owner");
+        assert_eq!(live.display, ":1");
+        assert_eq!(live.image, "", "the hub named an image it does not know");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn closing_a_desktop_writes_an_audit_row() {
+        let store = Store::open_memory().await.unwrap();
+        bootstrap_owner(store.pool(), "owner", "a long password 1", "Default")
+            .await
+            .unwrap();
+        let actor = acting_account(store.pool(), None).await.unwrap();
+
+        run_desktop(
+            store.pool(),
+            DesktopAction::Open {
+                machine: "machine-one".to_owned(),
+                display: ":1".to_owned(),
+                input: false,
+            },
+            &actor,
+        )
+        .await
+        .unwrap();
+        let live = aerie_store::desktop::live(store.pool(), "machine-one")
+            .await
+            .unwrap()
+            .unwrap();
+
+        run_desktop(
+            store.pool(),
+            DesktopAction::Close {
+                session: live.id.clone(),
+                reason: "the person left".to_owned(),
+            },
+            &actor,
+        )
+        .await
+        .unwrap();
+
+        let audited: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM audit_events WHERE action = $1")
+                .bind("desktop.closed")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(audited, 1);
+        assert!(
+            aerie_store::desktop::live(store.pool(), "machine-one")
+                .await
+                .unwrap()
+                .is_none(),
+            "the session is still live after a close"
+        );
+        store.close().await;
     }
 }

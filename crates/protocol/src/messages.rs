@@ -69,6 +69,24 @@ pub enum Payload {
     /// The terminal was refused, or it failed.
     #[serde(rename = "pty.error")]
     PtyError(PtyError),
+    /// Open a remote desktop session.
+    #[serde(rename = "desktop.open")]
+    DesktopOpen(DesktopOpen),
+    /// The desktop session is ready.
+    #[serde(rename = "desktop.opened")]
+    DesktopOpened(DesktopOpened),
+    /// One desktop image frame.
+    #[serde(rename = "desktop.frame")]
+    DesktopFrame(DesktopFrame),
+    /// Desktop input from the user.
+    #[serde(rename = "desktop.input")]
+    DesktopInput(DesktopInput),
+    /// A clipboard transfer for the desktop session.
+    #[serde(rename = "desktop.clipboard")]
+    DesktopClipboard(DesktopClipboard),
+    /// The desktop session ended.
+    #[serde(rename = "desktop.closed")]
+    DesktopClosed(DesktopClosed),
     /// Read one file on the machine.
     #[serde(rename = "file.read")]
     FileRead(FileRead),
@@ -482,6 +500,87 @@ pub struct PtyError {
     pub terminal_id: String,
     /// The reason, in text for the user.
     pub message: String,
+}
+
+/// Open a remote desktop session.
+///
+/// The hub asks the machine for a desktop surface. The machine reports the
+/// result with [`DesktopOpened`] or [`PtyError`].
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopOpen {
+    /// The session identifier. The other desktop messages repeat it.
+    pub session_id: String,
+    /// The image format that the hub expects, for example `png`.
+    pub image: String,
+    /// The display to capture. An empty value means the main display.
+    pub display: String,
+    /// True when the session can send input to the machine.
+    pub input: bool,
+    /// Columns of the logical desktop.
+    pub cols: u16,
+    /// Rows of the logical desktop.
+    pub rows: u16,
+}
+
+/// The desktop session is ready.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopOpened {
+    /// The session identifier.
+    pub session_id: String,
+    /// The identifier of the surface that the machine opened.
+    pub terminal_id: String,
+}
+
+/// One desktop image frame.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopFrame {
+    /// The session identifier.
+    pub session_id: String,
+    /// The frame bytes in hex.
+    pub data_hex: String,
+}
+
+/// Desktop input from the user.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopInput {
+    /// The session identifier.
+    pub session_id: String,
+    /// The input event bytes in hex.
+    pub data_hex: String,
+}
+
+/// A clipboard transfer for the desktop session.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopClipboard {
+    /// The session identifier.
+    pub session_id: String,
+    /// The transfer direction. The value is `in` or `out`.
+    pub direction: String,
+    /// The clipboard text.
+    pub text: String,
+    /// The shape that made the text look like a secret.
+    ///
+    /// An empty value means that the text looks ordinary. The machine records
+    /// the reason and does not refuse the paste. The hub shows the reason to
+    /// the user.
+    pub sensitive_reason: String,
+}
+
+/// The desktop session ended.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopClosed {
+    /// The session identifier.
+    pub session_id: String,
+    /// The exit code when the session ended on its own.
+    pub exit_code: Option<i32>,
+    /// The reason, in text for the user.
+    pub message: Option<String>,
 }
 
 /// Read one file on the machine.
@@ -926,6 +1025,48 @@ mod tests {
             terminal_id: "t1".to_owned(),
             message: "the terminal client is off on this machine".to_owned(),
         }));
+        round_trip(Payload::DesktopOpen(DesktopOpen {
+            session_id: "s1".to_owned(),
+            image: "png".to_owned(),
+            display: "main".to_owned(),
+            input: true,
+            cols: 1920,
+            rows: 1080,
+        }));
+        round_trip(Payload::DesktopOpened(DesktopOpened {
+            session_id: "s1".to_owned(),
+            terminal_id: "t1".to_owned(),
+        }));
+        round_trip(Payload::DesktopFrame(DesktopFrame {
+            session_id: "s1".to_owned(),
+            data_hex: "89504e47".to_owned(),
+        }));
+        round_trip(Payload::DesktopInput(DesktopInput {
+            session_id: "s1".to_owned(),
+            data_hex: "001f".to_owned(),
+        }));
+        round_trip(Payload::DesktopClipboard(DesktopClipboard {
+            session_id: "s1".to_owned(),
+            direction: "in".to_owned(),
+            text: "hello".to_owned(),
+            sensitive_reason: String::new(),
+        }));
+        round_trip(Payload::DesktopClipboard(DesktopClipboard {
+            session_id: "s1".to_owned(),
+            direction: "out".to_owned(),
+            text: "sk-live-00".to_owned(),
+            sensitive_reason: "api_token".to_owned(),
+        }));
+        round_trip(Payload::DesktopClosed(DesktopClosed {
+            session_id: "s1".to_owned(),
+            exit_code: Some(0),
+            message: None,
+        }));
+        round_trip(Payload::DesktopClosed(DesktopClosed {
+            session_id: "s1".to_owned(),
+            exit_code: None,
+            message: Some("the machine stopped the session".to_owned()),
+        }));
         round_trip(Payload::FileRead(FileRead {
             request: RequestId::new(),
             path: "/tmp/a".to_owned(),
@@ -1037,6 +1178,15 @@ mod tests {
             r#"{{"protocol":{{"major":1,"minor":0}},"request_id":"{}","message":{{"type":"job.output","data":{{"job_id":"{}","seq":1,"stream":"sideways","data_hex":"00","redacted":false}}}}}}"#,
             RequestId::new(),
             JobId::new()
+        );
+        assert!(Envelope::from_bytes(text.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn desktop_clipboard_unknown_field_is_refused() {
+        let text = format!(
+            r#"{{"protocol":{{"major":1,"minor":0}},"request_id":"{}","message":{{"type":"desktop.clipboard","data":{{"session_id":"s1","direction":"in","text":"hello","sensitive_reason":"","extra":true}}}}}}"#,
+            RequestId::new()
         );
         assert!(Envelope::from_bytes(text.as_bytes()).is_err());
     }

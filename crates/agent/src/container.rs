@@ -535,10 +535,10 @@ pub fn desktop_plan(config: &AgentConfig, data_dir: &Path) -> Result<DesktopPlan
 /// claimed is skipped rather than reused: two desktops on one display is a
 /// rectangle fight.
 fn next_display(data_dir: &Path) -> Result<String> {
-    let dir = data_dir.join("desktops");
+    let dir = desktop_dir(data_dir);
     std::fs::create_dir_all(&dir)
         .map_err(|e| AerieError::Storage(format!("desktop directory: {e}")))?;
-    for number in 99..130 {
+    for number in FIRST_DISPLAY..LAST_DISPLAY {
         let lock = dir.join(format!("{number}.display"));
         if lock.exists() {
             continue;
@@ -550,6 +550,159 @@ fn next_display(data_dir: &Path) -> Result<String> {
     Err(AerieError::Storage(
         "every display number from 99 to 129 is claimed".to_owned(),
     ))
+}
+
+/// The first display number a desktop session may claim.
+const FIRST_DISPLAY: u32 = 99;
+
+/// The number after the last display number a desktop session may claim.
+const LAST_DISPLAY: u32 = 130;
+
+/// The directory that holds the display lock and container identifier of each
+/// desktop session.
+fn desktop_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("desktops")
+}
+
+/// Returns the file that claims a display for one desktop session.
+///
+/// The colon is not part of the name, because a colon is not a legal character
+/// in a file name on every platform the agent runs on.
+#[must_use]
+pub fn desktop_lock(data_dir: &Path, display: &str) -> PathBuf {
+    desktop_dir(data_dir).join(format!("{}.display", display.trim_start_matches(':')))
+}
+
+/// Returns the file that holds the container identifier of a desktop session.
+///
+/// The name is the display without its colon, for the same reason as the lock
+/// file.
+#[must_use]
+pub fn desktop_cidfile(data_dir: &Path, display: &str) -> PathBuf {
+    desktop_dir(data_dir).join(format!("{}.cid", display.trim_start_matches(':')))
+}
+
+/// Returns the display of the first desktop session that holds an identifier.
+///
+/// A start writes the file and a stop removes it, so a file that exists is a
+/// session the operator can stop. The lowest display wins, which matches the
+/// order a start claims displays in.
+#[must_use]
+pub fn desktop_display_in_use(data_dir: &Path) -> Option<String> {
+    (FIRST_DISPLAY..LAST_DISPLAY)
+        .map(|number| format!(":{number}"))
+        .find(|display| desktop_cidfile(data_dir, display).exists())
+}
+
+/// Returns the number of a display written as `:N`.
+fn display_number(display: &str) -> Result<u32> {
+    display
+        .trim_start_matches(':')
+        .parse()
+        .map_err(|_| AerieError::Invalid(format!("the display {display} is not of the form `:99`")))
+}
+
+/// Builds the runtime arguments that start a desktop session.
+///
+/// The session differs from a job container in two ways, and both are
+/// deliberate:
+///
+/// - It does **not** pass `--network none`. A desktop is meant to be used, and a
+///   session with no route out cannot be. The isolation of a desktop is the
+///   container, not a private network namespace (ADR 0015).
+/// - It publishes the VNC server on the loopback interface only, at port 5900
+///   plus the display number. Two desktops on one machine therefore cannot
+///   collide, and no other host can reach the port.
+///
+/// Everything else matches a job container: `--cap-drop ALL`,
+/// `--security-opt no-new-privileges`, the memory, CPU, and process limits, a
+/// `--cidfile`, and the user mapping of the chosen runtime.
+///
+/// The caller runs the returned argument vector. The container is detached, so
+/// the call returns while the session keeps running.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the display is not of the form `:99`,
+/// [`AerieError::Config`] when the runtime is neither podman nor docker, and
+/// [`AerieError::Storage`] when the desktop directory cannot be created.
+pub fn desktop_start_command(
+    config: &AgentConfig,
+    data_dir: &Path,
+    plan: &DesktopPlan,
+) -> Result<Vec<String>> {
+    let port = 5900 + display_number(&plan.display)?;
+    let containers = &config.containers;
+    let mut args: Vec<String> = Vec::with_capacity(28);
+    for part in [
+        "run",
+        "--detach",
+        "--rm",
+        // No `--network none` here, by design: see the doc comment and ADR 0015.
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--pids-limit",
+    ] {
+        args.push(part.to_owned());
+    }
+    args.push(containers.pids.to_string());
+    args.push("--memory".to_owned());
+    args.push(format!("{}m", containers.memory_mb));
+    args.push("--cpus".to_owned());
+    args.push(containers.cpus.to_string());
+    match plan.runtime {
+        // Files the session writes stay owned by the agent's user rather than root.
+        "podman" => args.push("--userns=keep-id".to_owned()),
+        "docker" => {
+            // On Windows there is no uid to pass and the runtime maps the owner
+            // itself, so the flag is Unix-only rather than a guess.
+            #[cfg(unix)]
+            {
+                let uid = rustix::process::geteuid().as_raw();
+                let gid = rustix::process::getegid().as_raw();
+                args.push("--user".to_owned());
+                args.push(format!("{uid}:{gid}"));
+            }
+        }
+        other => {
+            return Err(AerieError::Config(format!(
+                "the desktop runtime `{other}` is not podman or docker, so it cannot be started"
+            )));
+        }
+    }
+    let identifier = desktop_cidfile(data_dir, &plan.display);
+    if let Some(parent) = identifier.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| AerieError::Storage(format!("desktop directory: {e}")))?;
+    }
+    args.push("--cidfile".to_owned());
+    args.push(identifier.to_string_lossy().into_owned());
+    args.push("-p".to_owned());
+    args.push(format!("127.0.0.1:{port}:5900"));
+    args.push("-e".to_owned());
+    args.push(format!("DISPLAY={}", plan.display));
+    args.push(plan.image.clone());
+    let mut start = vec![plan.runtime.to_owned()];
+    start.extend(args);
+    Ok(start)
+}
+
+/// Builds the runtime argv that removes the container of a stopped desktop.
+///
+/// The identifier comes from the `--cidfile` of the start, so the caller reads
+/// the file and passes the value. A read that fails is the caller's decision:
+/// a session that never started has nothing to remove, and that is not a fault
+/// of this function.
+#[must_use]
+pub fn desktop_stop_argv(runtime: &str, id: &str) -> Vec<String> {
+    vec![
+        runtime.to_owned(),
+        "rm".to_owned(),
+        "-f".to_owned(),
+        id.to_owned(),
+    ]
 }
 
 #[cfg(test)]
@@ -597,5 +750,82 @@ mod desktop_tests {
         assert_eq!(first.display, ":99");
         assert_eq!(second.display, ":100");
         assert_eq!(first.image, "debian-xfce");
+    }
+
+    fn plan(runtime: &'static str) -> DesktopPlan {
+        DesktopPlan {
+            runtime,
+            image: "debian-xfce".to_owned(),
+            display: ":99".to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_desktop_start_publishes_vnc_on_the_loopback_without_a_private_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(Some("debian-xfce"), &["debian-xfce"]);
+        for runtime in ["podman", "docker"] {
+            let argv = desktop_start_command(&config, dir.path(), &plan(runtime)).unwrap();
+            let line = argv.join(" ");
+            // A desktop must have a route out, so there is no private network.
+            assert!(!argv.iter().any(|part| part == "--network"), "{line}");
+            assert!(line.contains("-p 127.0.0.1:5999:5900"), "{line}");
+            assert!(line.contains("-e DISPLAY=:99"), "{line}");
+            assert!(line.contains("--cap-drop ALL"), "{line}");
+            assert!(line.contains("ALL"), "{line}");
+            assert!(line.contains("--security-opt no-new-privileges"), "{line}");
+            assert!(
+                line.contains(&format!("--memory {}m", config.containers.memory_mb)),
+                "{line}"
+            );
+            assert!(
+                line.contains(&format!("--cpus {}", config.containers.cpus)),
+                "{line}"
+            );
+            assert!(
+                line.contains(&format!("--pids-limit {}", config.containers.pids)),
+                "{line}"
+            );
+            assert!(line.contains("--cidfile"), "{line}");
+            assert!(line.ends_with("debian-xfce"), "{line}");
+        }
+        let podman = desktop_start_command(&config, dir.path(), &plan("podman"))
+            .unwrap()
+            .join(" ");
+        assert!(podman.contains("--userns=keep-id"), "{podman}");
+        #[cfg(unix)]
+        {
+            let docker = desktop_start_command(&config, dir.path(), &plan("docker"))
+                .unwrap()
+                .join(" ");
+            assert!(docker.contains("--user"), "{docker}");
+        }
+    }
+
+    #[test]
+    fn the_desktop_identifier_file_has_no_colon() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = desktop_cidfile(dir.path(), ":99");
+        assert_eq!(path, dir.path().join("desktops").join("99.cid"));
+        assert!(!path.file_name().unwrap().to_string_lossy().contains(':'));
+        let argv = desktop_start_command(
+            &config(Some("debian-xfce"), &["debian-xfce"]),
+            dir.path(),
+            &plan("podman"),
+        )
+        .unwrap();
+        assert!(argv.join(" ").contains("99.cid"), "{argv:?}");
+    }
+
+    #[test]
+    fn a_stop_command_removes_the_container_by_identifier() {
+        assert_eq!(
+            desktop_stop_argv("podman", "0f1e2d3c"),
+            vec!["podman", "rm", "-f", "0f1e2d3c"]
+        );
+        assert_eq!(
+            desktop_stop_argv("docker", "abc"),
+            vec!["docker", "rm", "-f", "abc"]
+        );
     }
 }
