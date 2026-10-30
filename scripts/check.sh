@@ -152,6 +152,17 @@ else
   echo "the binaries are not built; skipping the smoke run"
 fi
 
+echo "== failover =="
+# Two hubs on one store: the second is refused, a standby takes the term when the
+# leader dies, and a clean stop hands it over at once. Only a real pair of
+# processes can show that the lease arbitrates between them.
+if [ -x target/debug/aerie-hub ]; then
+  scripts/failover-check.sh > /dev/null
+  echo "the hub lease arbitrated between two hubs"
+else
+  echo "the hub binary is not built; skipping the failover run"
+fi
+
 echo "== sbom =="
 # The bill of materials is checked here and written by the release script, so a
 # change that breaks the generator fails the gate and not the release.

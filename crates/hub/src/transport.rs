@@ -541,27 +541,72 @@ impl Credential {
     }
 }
 
-/// Serves agent connections until the listener stops.
+/// Completes when the drain signal is set.
+///
+/// `watch::Receiver::changed` is cancel-safe, so a select that drops this future
+/// on every accepted connection still sees a signal sent in between.
+async fn drained(drain: &mut tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *drain.borrow() {
+            return;
+        }
+        if drain.changed().await.is_err() {
+            // The sender is gone, so the signal cannot change again. Waiting
+            // forever keeps this branch out of the select instead of spinning.
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Serves agent connections until the listener stops or the hub drains.
 ///
 /// When `tls` is present, each accepted socket completes a TLS handshake before
 /// the WebSocket upgrade runs on the encrypted stream. Without it the listener
 /// stays plaintext.
 ///
+/// `drain` is how a hub that lost its lease stops. The listener stops accepting,
+/// every live session is closed, and the function returns, so the caller drops
+/// the admin socket and the hub answers nothing. Refusing to serve is the point:
+/// the other hub has the queue, and a stale view of it is worse than no answer.
+///
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the socket cannot be accepted. A single
 /// failed connection is logged and does not stop the listener.
+#[cfg(test)]
 pub async fn serve(
     listener: TcpListener,
     context: Arc<HubContext>,
     tls: Option<Arc<ServerConfig>>,
 ) -> Result<()> {
+    // A caller with nothing to drain passes no signal. The sender is dropped on
+    // purpose: `drained` reads a dropped sender as "no signal will ever come".
+    let (_sender, drain) = tokio::sync::watch::channel(false);
+    serve_until(listener, context, tls, drain).await
+}
+
+/// Serves agent connections until the drain signal is set.
+///
+/// # Errors
+///
+/// As [`serve`].
+pub async fn serve_until(
+    listener: TcpListener,
+    context: Arc<HubContext>,
+    tls: Option<Arc<ServerConfig>>,
+    mut drain: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
     let acceptor = tls.map(TlsAcceptor::from);
     loop {
-        let (stream, peer) = listener
-            .accept()
-            .await
-            .map_err(|e| AerieError::Storage(format!("accept: {e}")))?;
+        let (stream, peer) = tokio::select! {
+            () = drained(&mut drain) => {
+                let closed = context.registry.close_all().unwrap_or_default();
+                tracing::warn!(closed, "the hub is draining; the listener stopped");
+                return Ok(());
+            }
+            accepted = listener.accept() => accepted
+                .map_err(|e| AerieError::Storage(format!("accept: {e}")))?,
+        };
         let context = Arc::clone(&context);
         let acceptor = acceptor.clone();
         tokio::spawn(async move {
@@ -1728,6 +1773,52 @@ mod integration {
         let welcome = Envelope::from_bytes(next_text(&mut socket).await.as_bytes()).unwrap();
         assert!(matches!(welcome.message, Payload::Welcome(_)));
         (receipt.machine_id, receipt.secret)
+    }
+
+    #[tokio::test]
+    async fn a_drain_stops_the_listener_and_closes_the_sessions() {
+        // The hub that loses its lease must not answer with a stale view of the
+        // queue, so the drain has to do two things: stop accepting, and close the
+        // sockets that are already open.
+        let (context, store, owner) = context().await;
+        let listener = bind("127.0.0.1:0", false).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (drain, signal) = tokio::sync::watch::channel(false);
+        let server = tokio::spawn(serve_until(listener, Arc::clone(&context), None, signal));
+
+        let token = aerie_store::enrolment::issue_token(store.pool(), &owner, 600)
+            .await
+            .unwrap();
+        let (machine_id, secret) = enrolled(address, &token.token).await;
+        let mut socket = connect(address, &format!("Aerie {machine_id}:{secret}")).await;
+        socket.send(text(&hello())).await.unwrap();
+        let welcome = Envelope::from_bytes(next_text(&mut socket).await.as_bytes()).unwrap();
+        assert!(matches!(welcome.message, Payload::Welcome(_)));
+        assert_eq!(context.registry.len().unwrap(), 1, "the session is live");
+
+        drain.send(true).unwrap();
+        let served = tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .expect("the listener must stop when the hub drains")
+            .unwrap();
+        assert!(served.is_ok());
+        assert!(
+            tokio::net::TcpStream::connect(address).await.is_err(),
+            "a drained hub must not accept a connection"
+        );
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(frame) = socket.next().await {
+                if frame.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(
+            ended.is_ok(),
+            "a drained hub must close the session it was serving"
+        );
+        store.close().await;
     }
 
     #[tokio::test]

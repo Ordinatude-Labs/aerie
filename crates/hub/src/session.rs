@@ -75,6 +75,29 @@ impl SessionRegistry {
         Self::default()
     }
 
+    /// Closes every live session.
+    ///
+    /// A hub that loses its lease stops serving, and a session that stays open
+    /// would keep answering from a hub that is no longer the hub. The slot stays
+    /// in the registry until the session detaches, so a frame that arrives in
+    /// between is still checked against the session that owns the slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`aerie_core::AerieError::Internal`] when the lock is poisoned.
+    pub fn close_all(&self) -> aerie_core::Result<usize> {
+        let inner = self.inner.lock().map_err(|_| {
+            aerie_core::AerieError::Internal("the session registry lock is poisoned".to_owned())
+        })?;
+        let mut closed = 0;
+        for slot in inner.slots.values() {
+            if slot.close.send(true).is_ok() {
+                closed += 1;
+            }
+        }
+        Ok(closed)
+    }
+
     /// Takes the slot for a machine.
     ///
     /// # Errors

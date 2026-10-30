@@ -54,6 +54,9 @@ tpm = ["aerie-store/tpm"]
 # The operating system credential store. No system library is needed.
 keystore = ["aerie-store/keystore"]
 
+[dependencies.uuid]
+workspace = true
+
 [dev-dependencies]
 ed25519-dalek = { version = "2", features = ["serde"] }
 tempfile = "3"

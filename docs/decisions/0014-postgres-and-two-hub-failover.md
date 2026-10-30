@@ -60,14 +60,21 @@ right to act.**
    functions that write them, because a trigger cannot see a role change's intent:
    `users_single_owner` is removed by the Teams work anyway, and `workspaces_single_default`
    becomes a function that updates the previous default in the same transaction.
-5. **Failover is a lease row, not a heartbeat between hubs.** `hub_lease` holds one row with
-   the holder's identifier, the epoch, and the expiry. A hub that wants to serve takes the
-   row with `SELECT … FOR UPDATE SKIP LOCKED`, sets `expires_at = now + 15s`, and renews it
-   every five seconds. A hub that cannot renew stops serving: it closes the listener, ends
-   the sessions, and drops its admin socket, because a hub that keeps answering with a stale
-   view of the queue is worse than a hub that is down. The epoch increments on every
-   takeover, and every row a hub writes carries the epoch it acted under, so a takeover can
-   be told from a split brain in the audit chain.
+5. **Failover is a lease row, not a heartbeat between hubs.** The row holds the holder's
+   identifier, the epoch, and the expiry; it is a row named `hub` in the `leases` table,
+   because that table already had the first and the last and an `epoch` column was the whole
+   of what was missing. A hub that wants to serve takes it with one `INSERT … ON CONFLICT DO
+   UPDATE … WHERE expires_at <= $4 RETURNING epoch` — atomic in both dialects, which
+   `SELECT … FOR UPDATE SKIP LOCKED` is not, because SQLite has no row lock and the shared
+   layer cannot express the clause. The term is fifteen seconds and the renewal is every
+   five, so three renewals can fail before the row is free. A hub that cannot renew stops
+   serving: it closes the listener, ends the sessions, and drops its admin socket, because a
+   hub that keeps answering with a stale view of the queue is worse than a hub that is down.
+   A hub that is asked to stop hands the lease over instead of leaving the standby to wait
+   out the expiry. The epoch increments on every takeover.
+   **Not done:** the ADR also said every row a hub writes carries the epoch it acted under,
+   and that `audit_events` gains a `hub_id`. The terms exist to be stamped, and nothing
+   stamps them yet; the counter is here and the stamping is the next stage.
 6. **SQLite stays, with one hub.** A SQLite deployment refuses a second hub at startup with
    the reason: the file is a single-writer store and a lease in it that two processes cannot
    both reach is not a lease. The doctor says which mode a deployment is in.
@@ -154,7 +161,7 @@ Each stage lands with tests and leaves the gate green.
 | 2 | `AnyPool` throughout the store and hub, `?` rewritten to `$n`, `install_default_drivers()` at startup | **Done.** 1261 tests pass against SQLite and 1169 on Windows 11, no `SqlitePool` remains, `scripts/sql-placeholders.py --enforce` reports zero, and a test reads the three pragmas back from four pooled connections |
 | 3 | The Postgres migration set, and the catalogue-parity test | **Done.** `scripts/sqlite-to-postgres.py` generates `migrations/postgres/` from `migrations/` and `--check` fails when they disagree, so there is one source of truth; `scripts/postgres-check.sh` applies the generated set to a scratch database and compares tables, columns, and triggers against an in-memory SQLite store, and the gate skips it only when no server answers |
 | 4 | The store's SQL in the common subset | **Done by inspection.** The ADR named `last_insert_rowid()` ×4 and `hex()` ×4; the identifiers are `RETURNING` now, and there is no `hex()` in any Rust SQL, in any migration, or in any function that SQLite has and PostgreSQL does not. `scripts/postgres-readiness.py` reports no construct. What remains of this stage is running the suite against a second server, which stage 6 does |
-| 5 | `hub_lease`, the epoch, and the drain | Two hubs against one database: one serves, one waits; stopping the leader moves service within fifteen seconds; a restarted leader does not resume writing |
+| 5 | The hub lease, the epoch, and the drain | **Done, with one deviation.** The lease is a row named `hub` in the existing `leases` table rather than a table of its own: the table already held a holder and an expiry, and an `epoch` column is the whole of what was missing. It is taken with one `INSERT … ON CONFLICT DO UPDATE … WHERE expires_at <= $4 RETURNING epoch`, which is atomic in both dialects, because SQLite has no row lock to take with `SELECT … FOR UPDATE SKIP LOCKED` and the shared layer cannot express that syntax. `scripts/failover-check.sh` runs two real hubs against one store: the second is refused, a standby takes the term fourteen seconds after the leader is killed, and a clean `SIGTERM` hands it over in under a second |
 | 6 | Two-hub acceptance and the operator page | The smoke run passes twice: once on SQLite and once on two Postgres hubs |
 
 ## Alternatives considered

@@ -4307,6 +4307,7 @@ notification channel, and where fuzzing runs — are decided in
 | 112 | A flag column read as a Rust `bool` works only on SQLite, and five tests were the proof. | `Plugin::enabled` and `Tool::enabled` were read with `row.try_get("enabled")`, which is correct against SQLite alone: the column is `INTEGER` and the driver converts. Through the shared layer it fails, *mismatched types; Rust type `bool` is not compatible with SQL type `BIGINT`*, and it would fail the same way against PostgreSQL whatever the column was declared as — the shared layer has no boolean it can decode from an integer. Every other flag in the store already compared an `i64` to zero, so the two plugin readers were the whole of it. They use one `read_flag` helper now, which is the only place a flag column is turned into a `bool`. Found by the first run of the suite after the pool swap: 345 passed and the five plugin tests failed on the first row they read. | 7.31, 7.49.83 |
 | 113 | Four inserts would have returned no identifier, because the shared layer drops the last inserted row identifier. | `enrol_tpm`, `enrol_recovery`, `enrol_keystore`, and the passkey enrolment each inserted a key envelope and returned `result.last_insert_rowid()`. That method belongs to the SQLite driver; the shared result type carries `last_insert_id`, and the SQLite driver maps every result with `last_insert_id: None`, so the four functions would have reported no identifier and nothing would have noticed — the value is an `i64` that callers store, not one they check. They use `INSERT … RETURNING id` and fetch a scalar now, which is one statement that both dialects run and does not depend on which connection wrote the row. Found by reading the driver's result mapping after the swap compiled cleanly. | 7.31, 7.49.83 |
 | 114 | The pool swap dropped the drive letter from a Windows database path, and the hub could not open its store. | `Store::open` built `sqlite://{path}`. The SQLite driver used to strip the prefix and treat the rest as a filename, so `sqlite://C:\Users\rmarr\aerie.db` was the file `C:\Users\rmarr\aerie.db`. The shared options parse the URL with `url::Url` first, and for a non-special scheme `C:` is an authority: the URL became host `c` with the path `/Users/rmarr/aerie.db`, the driver opened a relative path, and thirty hub tests — every one that opens a file store — failed with *unable to open database file*. The path is percent-encoded after the scheme now, which leaves it opaque through the round trip on both platforms, and a test parses a Windows path back out through the driver's own decoder, so it runs on Linux. Found by the first suite run on `beast` after the swap, which had been green on Linux. | 7.31, 7.49.83 |
+| 115 | The plan for failover named a table and a lock that the shared layer cannot express. | ADR 0014 said a new `hub_lease` table, taken with `SELECT … FOR UPDATE SKIP LOCKED`. `sqlx::Any` has no such clause to give: SQLite has no row lock, and a statement that works on one dialect and not the other is exactly what stage 2 spent a day removing. The `leases` table already held a holder and an expiry — a holder renews, an expiry frees the row — so the hub lease is a row named `hub` in it and the only column needed was `epoch`. It is taken with one `INSERT … ON CONFLICT DO UPDATE … WHERE expires_at <= $4 RETURNING epoch`, which is atomic in both dialects and returns the term, so a takeover is visible where it happens. `scripts/failover-check.sh` runs the real binaries: a second hub is refused, a standby takes the term fourteen seconds after the leader is killed, and a clean `SIGTERM` hands it over in under a second. Found by writing the SQL the ADR asked for and finding no way to write it. | 7.31, 7.49.85 |
 #### 7.49.3 Rules a later phase must not undo
 
 1. A job is an argument vector. A shell string goes to the classifier as a string and is R3 by default.
@@ -8723,3 +8724,50 @@ That comparison found the tenth type. Every column of `information_schema.column
 support the Postgres type PgTypeInfo(Name)*. The nine types in the ADR were gathered from
 ordinary DDL; a system catalogue is the one place a query has to cast, and a future
 PostgreSQL query that reads a catalogue will hit it again.
+
+
+#### 7.49.85 One hub serves
+
+Stage 5 is the one where two hubs become safe. The design in the ADR was a `hub_lease` table
+taken with `SELECT … FOR UPDATE SKIP LOCKED`, and the first thing writing it showed is that
+the clause does not exist in the layer this store runs on: SQLite has no row lock to take, and
+`Any` cannot express a statement that one dialect knows and the other does not. The lemma from
+stage 2 applies again — the SQL has to live in the overlap — so the lease is not a new table at
+all. `leases` already holds a holder and an expiry for the scheduler, with the property that a
+holder renews and an expiry frees the row. The hub lease is a row named `hub` in that table,
+and the one thing missing was a counter.
+
+Taking it is a single statement: insert epoch one, or update the conflicting row and increment
+the epoch, but only where the row has expired, and return the epoch. That is atomic in both
+dialects without a lock, it tells the winner which term it is in, and it cannot hand two hubs
+the same term. Renewal is separate and refuses to resurrect an expired term, which is the case
+that matters: a hub that was asleep past its expiry may already have been replaced, and a
+renewal that quietly moved the expiry forward would be a second writer with a valid-looking
+lease.
+
+What a hub does with the term is the other half. The listener now takes a stop signal, so the
+accept loop is a select between a connection and the signal; when the signal fires the hub
+stops accepting, closes every live session through the registry, and returns, which drops the
+admin socket. A hub that keeps answering with a stale view of the queue is worse than a hub
+that is down, and the sessions are part of answering. The renewer sets that signal when it
+cannot renew. The signal is a `watch` value set with `send_replace` rather than `send`, because
+`send` fails when no receiver exists yet and a renewal that fails before the listener starts is
+a hub that kept serving after it lost the term.
+
+The last piece is the one a person notices: a hub stopped with `SIGTERM` or Ctrl-C gives the
+lease up instead of dying inside its accept loop. The expiry covers a crash, and a crash is
+slow by design — fifteen seconds — but a clean stop is a handover, and a handover should not
+cost fifteen seconds. Both signals now drain the listener, release the row, and exit.
+
+`scripts/failover-check.sh` is the proof, and it uses two real hubs because nothing smaller can
+show a lease arbitrating. It runs in two phases against two stores. The first gives the leader
+a hard death and watches the standby take the term fourteen seconds later, with epoch two, from
+a port the standby was not allowed to open before. The second stops a hub cleanly and takes the
+replacement inside a second. Both phases assert what the first version of the script got wrong:
+that a port opening *later* is not a port that was open, so the "not serving yet" check is one
+connection attempt and not a poll.
+
+What the stage does not do is stamp the epoch on the rows a hub writes, and that is the part
+the ADR calls split-brain detection rather than split-brain prevention. The terms exist and are
+counted; nothing yet records which term wrote a row. That is the next stage, and the ADR says
+so.

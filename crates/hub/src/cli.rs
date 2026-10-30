@@ -110,6 +110,13 @@ pub enum Command {
         /// The heartbeat interval that the hub asks for, in seconds.
         #[arg(long, default_value_t = 5)]
         heartbeat: u32,
+        /// Seconds to wait for another hub to release the lease before refusing.
+        ///
+        /// Zero refuses at once, which is what a single hub wants. A standby
+        /// gives it longer than a lease lifetime and takes the term when the
+        /// serving hub stops.
+        #[arg(long, default_value_t = 0)]
+        lease_wait: u64,
     },
     /// Serve the OpenAI-compatible API for the fleet.
     ///
@@ -2242,6 +2249,7 @@ impl Cli {
                 allow_remote,
                 allowed_subnets,
                 heartbeat,
+                lease_wait,
                 tls_cert,
                 tls_key,
                 client_ca,
@@ -2256,6 +2264,7 @@ impl Cli {
                     tls_cert,
                     tls_key,
                     client_ca,
+                    std::time::Duration::from_secs(lease_wait),
                 )
                 .await
             }
@@ -5520,6 +5529,7 @@ async fn serve(
     tls_cert: Option<PathBuf>,
     tls_key: Option<PathBuf>,
     client_ca: Option<PathBuf>,
+    lease_wait: std::time::Duration,
 ) -> Result<()> {
     let allowed_subnets = crate::transport::Subnet::parse_all(allowed_subnets)?;
     let tls = match (tls_cert, tls_key, client_ca) {
@@ -5562,6 +5572,9 @@ async fn serve(
             None
         }
     };
+    // The lease is taken before the port opens. A hub that is not the hub must
+    // not accept a connection, not even to refuse it.
+    let lease = crate::hub_lease::hold(store, lease_wait).await?;
     let listener = crate::transport::bind(address, allow_remote || tls.is_some()).await?;
     let local = listener
         .local_addr()
@@ -5610,12 +5623,49 @@ async fn serve(
             crate::notify_rules::run(context, data_dir).await;
         })
     };
-    let result = crate::transport::serve(listener, context, tls).await;
+    // A hub stopped with a signal gives the lease up rather than leaving the
+    // standby to wait out the expiry.
+    let handover = lease.stop.clone();
+    tokio::spawn(async move {
+        wait_for_stop().await;
+        tracing::info!("the hub was asked to stop; handing the lease over");
+        handover.send_replace(true);
+    });
+    let result = crate::transport::serve_until(listener, context, tls, lease.watch()).await;
     scheduler.abort();
     notifier.abort();
     admin.abort();
     let _ = crate::admin::remove_socket(data_dir);
+    lease.release(store).await;
     result
+}
+
+/// Waits for the operator to stop the hub.
+///
+/// `SIGTERM` and `SIGINT` both mean "stop serving", and both give the lease up
+/// so a standby takes over at once. Windows has no `SIGTERM`, so only the
+/// interrupt is watched there.
+async fn wait_for_stop() {
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(signal) => signal,
+                Err(error) => {
+                    tracing::warn!(error = %error, "SIGTERM cannot be watched");
+                    std::future::pending::<()>().await;
+                    return;
+                }
+            };
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 /// Runs a model command and writes an audit row for each change.

@@ -35,7 +35,7 @@ The data directory defaults to `./data` and can be set with `--data-dir` or
 | `machine revoke <id>` | Revokes a machine and removes its secret. |
 | `machine rotate <id>` | Rotates a machine secret and prints the new one. |
 | `machine prune --older-than <secs>` | Revokes machines that enrolled and never connected. |
-| `serve --bind <addr> [--allow-remote]` | Serves agent connections. The default is loopback. |
+| `serve --bind <addr> [--allow-remote] [--lease-wait <secs>]` | Serves agent connections. The default is loopback. The hub takes the lease before it opens the port; `--lease-wait` makes it a standby that waits that long for the serving hub to stop, and the default of zero refuses at once. |
 | `run --machine <id> [--container [IMAGE]] -- <argv>` | Queues a job, waits, prints the output, and exits with the status. `--container` asks for a container; the agent decides whether its allowlist permits the image. |
 | `schedule add\|list\|pause\|resume\|run\|remove` | Interval schedules. See [schedules.md](../operations/schedules.md). |
 | `cancel <job>` | Ends a queued job, or asks a running one to stop. |

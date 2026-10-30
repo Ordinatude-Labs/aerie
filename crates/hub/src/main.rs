@@ -18,6 +18,7 @@ mod caldav;
 mod cli;
 mod cron;
 mod hooks;
+mod hub_lease;
 mod imap;
 mod inject;
 mod notify;

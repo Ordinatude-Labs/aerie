@@ -1,0 +1,14 @@
+-- Which hub serves, and the epoch of its term.
+--
+-- Every lease in this table is a row with a holder and an expiry. The hub lease
+-- is one of them, named `hub`, and the epoch makes a term visible: it starts at
+-- one, and every takeover increments it. A hub that acts under epoch 4 and finds
+-- epoch 5 in the table was replaced, and its writes belong to a term that has
+-- ended.
+--
+-- The epoch is why a lease is not enough on its own. A hub that loses its lease
+-- while a job is in flight cannot know that the row it is about to write is not
+-- the row a newer hub just wrote, unless the row carries the term it was written
+-- under. The stamping of rows is the next stage; the counter is here so that the
+-- terms exist to be stamped.
+ALTER TABLE leases ADD COLUMN epoch BIGINT NOT NULL DEFAULT 0;
