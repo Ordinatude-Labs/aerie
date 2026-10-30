@@ -4315,6 +4315,7 @@ notification channel, and where fuzzing runs — are decided in
 | 120 | The agent hashed its own binary after the welcome, so a session died of silence before the first job. | Every session began by hashing `aerie-agent` — 213 MB in a debug build — and the hash was computed *after* the welcome was read and before the read loop started. On this machine the first read took **18.5 s** from a cold page cache, so no heartbeat left the agent for eighteen seconds, and the hub closes a session that goes quiet for fifteen. The agent reconnected, the queued job was dispatched to the session that had just died, and `scripts/smoke.sh` failed at its first job with the job never finishing. Measured with a temporary probe after two wrong guesses (`self_hash` was assumed cheap, then the pragma hook was suspected). The read now starts before the socket is opened and runs on a blocking thread, once per process, and a session never waits for it: a heartbeat carries an empty hash until the read finishes, which `on_heartbeat` already accepted and did not record. Three consecutive smoke runs are green. Found by the gate, after it had been green on the same binaries. | 7.31, 7.49.88 |
 | 121 | The freeze test still flaked: the kernel event was reliable and the `/proc` read after it was not. | Row 110's fix replaced a `/proc` poll with `waitpid(WUNTRACED)`, which is the event and cannot be missed. The test then asserted that `/proc` reported `T` on the next tick, and a process that was in an uninterruptible read is reported `D` until it reaches the stop — so the assertion failed with *the kernel never reported the child stopped: /proc says Some('D')* while the kernel had, in fact, reported exactly that. The read is polled for the state with the same bounded limit now: the event proves the stop will happen, and the poll only has to catch up. Found by the gate, on a run that had a PostgreSQL check and two smoke runs beside it. | 7.31, 7.49.90 |
 | 122 | FreeBSD was carried as "not yet run", and the machine it was to run on cannot link a binary. | The cross-platform row said FreeBSD had not run because the appliance refused the key, and then because a C compiler was missing. Measured on `ics360-defender` (FreeBSD 14.0-CURRENT): `cc`, `clang`, `gcc` **and `/usr/bin/ld`** are all absent, the only package repository is the vendor's and its metadata cannot be fetched (`pkg+:// implies SRV mirror type`), and the official `FreeBSD` repo is disabled. A missing C compiler is survivable for pure-Rust crates; a missing linker is not, because `rustc` drives `cc` and, with no `ld`, nothing links at all. The platform is therefore recorded as **unproven** rather than pending, with the evidence, and the routes that would prove it — a stock 14.x VM, or a stock install with a toolchain — are named. Found by trying to make the build work instead of assuming the last blocker was the only one. | 7.31, 7.49.92 |
+| 123 | Most of the command line wrote audit rows that named nobody. | 36 of the 59 `append_audit` call sites in the hub's command line passed an actor and 23 passed `None`, so `machine token`, `policy …`, `trigger …`, `schedule …`, `plugin …` and the rest recorded what happened and not who did it — a chain that answers "what" and cannot answer "who", now that several accounts can run it. The acting account is resolved once after the store opens and kept in one slot, and those 23 sites read it, so the fix is one line per call rather than a user identifier threaded through fifty functions. A named account that does not exist fails before the command writes anything: measured, an `--as ghost` run leaves the audit count unchanged. The bootstrap rows name the account they create, because that is the only actor there is. Found by counting the call sites after row `--as` landed and finding two thirds of them already answered. | 7.31, 7.49.93 |
 #### 7.49.3 Rules a later phase must not undo
 
 1. A job is an argument vector. A shell string goes to the classifier as a string and is R3 by default.
@@ -8990,3 +8991,28 @@ has never run on.
 
 The general lesson: "the next blocker is the only blocker" is an assumption, and it is worth one
 command to test. Here the test was `ls /usr/bin/ld`.
+
+
+#### 7.49.93 The chain that could not say who
+
+The audit chain records an action and a detail. It has a nullable `actor_user_id`, and 36 of the
+59 places the command line calls `append_audit` filled it. The other 23 — `machine token`,
+`policy`, `trigger`, `schedule`, `plugin`, the key unlocks — passed `None`, which was honest while
+an installation had one account and one operator: whoever could run the command was the owner, so
+the field added nothing. Team accounts took that away. The same command can now be run by several
+people, and a row that names nobody is a row that cannot answer the question the chain exists to
+answer.
+
+The fix is small because of a decision made in the previous step: the acting account is resolved
+once, after the store is open, and kept in one slot. Threading a user identifier through fifty
+functions would have been the obvious shape and the wrong one — every new command would have to
+remember to pass it, and the failure mode of forgetting is a silent `None`. With one slot, a call
+site either reads it or does not, and the compiler cannot help, but the count of `None` call sites
+is a number somebody can check, which is what found this in the first place.
+
+Two properties are worth stating because they are easy to lose. A named account that does not
+exist fails *before* the command acts — measured, not asserted: an `--as ghost` run leaves the
+audit row count unchanged. And a bootstrap records the account it is creating, because at that
+moment it is the only actor there is; my first reading of the code assumed those rows came from
+the change, and they did not, which is the sort of thing a query settles and an assumption does
+not.

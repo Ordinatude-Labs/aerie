@@ -2123,6 +2123,19 @@ impl Cli {
             Some(url) => Store::open_url(url, 5).await?,
             None => Store::open(&path).await?,
         };
+        // A named account must resolve: `--as ghost` is a mistake, not a default.
+        // Without a name there may be no account at all, because `store init` is
+        // the command that creates the first one.
+        match acting_account(store.pool(), acting_as.as_deref()).await {
+            Ok(actor) => {
+                let _ = ACTING.set(actor.id);
+            }
+            Err(error) => {
+                if acting_as.is_some() {
+                    return Err(error);
+                }
+            }
+        }
         match command {
             Command::Store {
                 action:
@@ -2552,7 +2565,7 @@ async fn backup(
     }
     append_audit(
         store.pool(),
-        None,
+        local_actor(),
         None,
         "backup.written",
         &json!({
@@ -2580,7 +2593,7 @@ async fn restore(
     aerie_store::backup::record_restore(store.pool(), to).await?;
     append_audit(
         store.pool(),
-        None,
+        local_actor(),
         None,
         "backup.restore_drill",
         &json!({"source": from.display().to_string(), "target": restored.path}),
@@ -4075,7 +4088,7 @@ async fn run_workflow(pool: &sqlx::AnyPool, action: WorkflowAction) -> Result<()
             let id = aerie_store::workflow::create(pool, &project, &definition).await?;
             append_audit(
                 pool,
-                None,
+                local_actor(),
                 None,
                 "workflow.created",
                 &json!({"workflow_id": &id, "project": &project}),
@@ -4114,7 +4127,7 @@ async fn run_workflow(pool: &sqlx::AnyPool, action: WorkflowAction) -> Result<()
                     .await?;
             append_audit(
                 pool,
-                None,
+                local_actor(),
                 None,
                 "workflow.advanced",
                 &json!({
@@ -4179,7 +4192,7 @@ async fn run_evidence(pool: &sqlx::AnyPool, action: EvidenceAction) -> Result<()
             let status = received.status().as_str();
             append_audit(
                 pool,
-                None,
+                local_actor(),
                 None,
                 "evidence.received",
                 &json!({
@@ -6588,7 +6601,7 @@ async fn run_user(pool: &sqlx::AnyPool, action: UserAction) -> Result<()> {
             println!("{} {}", user.username, user.role.as_str());
             append_audit(
                 pool,
-                None,
+                local_actor(),
                 None,
                 "user.created",
                 &serde_json::json!({ "user": user.username, "role": user.role.as_str() }),
@@ -6629,7 +6642,7 @@ async fn run_user(pool: &sqlx::AnyPool, action: UserAction) -> Result<()> {
             println!("{} {}", user.username, user.role.as_str());
             append_audit(
                 pool,
-                None,
+                local_actor(),
                 None,
                 "user.role_changed",
                 &serde_json::json!({ "user": user.username, "role": user.role.as_str() }),
@@ -6646,7 +6659,7 @@ async fn run_user(pool: &sqlx::AnyPool, action: UserAction) -> Result<()> {
             );
             append_audit(
                 pool,
-                None,
+                local_actor(),
                 None,
                 "user.disabled",
                 &serde_json::json!({ "user": user.username, "disabled": user.disabled }),
@@ -6655,6 +6668,20 @@ async fn run_user(pool: &sqlx::AnyPool, action: UserAction) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// The account this process acts as, once resolved.
+///
+/// The audit rows a command writes name the person who ran it, so the identifier
+/// is kept here rather than threaded through fifty functions. It is set once,
+/// after the store is open and before the command runs. A bootstrap has no
+/// account yet, so the slot stays empty and those rows record no actor, which is
+/// the truth: `store init` is the act that creates the first account.
+static ACTING: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Returns the acting account's identifier, when one is resolved.
+fn local_actor() -> Option<&'static str> {
+    ACTING.get().map(String::as_str)
 }
 
 /// Resolves the account a command acts as.
@@ -6946,7 +6973,7 @@ async fn run_project(pool: &sqlx::AnyPool, action: ProjectAction) -> Result<()> 
             let project = aerie_store::projects::create(pool, &name).await?;
             append_audit(
                 pool,
-                None,
+                local_actor(),
                 None,
                 "project.created",
                 &json!({"project": project.name, "project_id": project.id}),
@@ -7001,7 +7028,7 @@ async fn run_project(pool: &sqlx::AnyPool, action: ProjectAction) -> Result<()> 
             .await?;
             append_audit(
                 pool,
-                None,
+                local_actor(),
                 None,
                 "project.scoped",
                 &json!({
@@ -7078,7 +7105,7 @@ async fn run_project(pool: &sqlx::AnyPool, action: ProjectAction) -> Result<()> 
             aerie_store::projects::bind_key(pool, &key, bound).await?;
             append_audit(
                 pool,
-                None,
+                local_actor(),
                 None,
                 "project.bound",
                 &json!({"key_id": key, "project": bound}),
@@ -7132,7 +7159,7 @@ async fn run_api_key(pool: &sqlx::AnyPool, action: ApiKeyAction) -> Result<()> {
             aerie_store::api_keys::set_scopes(pool, &id, &model, &machine).await?;
             append_audit(
                 pool,
-                None,
+                local_actor(),
                 None,
                 "api_key.scoped",
                 &json!({"key_id": id, "models": model, "machines": machine}),
@@ -7267,7 +7294,7 @@ async fn run_key(data_dir: &std::path::Path, action: KeyAction, store: &Store) -
                     aerie_store::bundles::applied_policy_bundle(store.pool(), "default").await;
                 append_audit(
                     store.pool(),
-                    None,
+                    local_actor(),
                     None,
                     "key.recovered",
                     &json!({"policy_bundle": chain.map(|b| b.version).unwrap_or_default()}),
@@ -7346,7 +7373,7 @@ async fn tpm_enrol(data_dir: &std::path::Path, pool: &sqlx::AnyPool, label: &str
     let id = aerie_store::tpm::enrol_tpm(pool, master.expose(), label).await?;
     append_audit(
         pool,
-        None,
+        local_actor(),
         None,
         "key.tpm_enrolled",
         &json!({"envelope_id": id, "label": label}),
@@ -7366,7 +7393,7 @@ async fn keystore_store(
     let id = aerie_store::keystore::enrol_keystore(pool, entry, master.expose()).await?;
     append_audit(
         pool,
-        None,
+        local_actor(),
         None,
         "key.keystore_stored",
         &json!({"envelope_id": id, "entry": entry}),
@@ -7399,7 +7426,7 @@ async fn keystore_unlock(
 ) -> Result<()> {
     let master = aerie_store::keystore::unlock_keystore(pool).await?;
     write_master_key(data_dir, &master, replace)?;
-    append_audit(pool, None, None, "key.keystore_unlock", &json!({})).await?;
+    append_audit(pool, local_actor(), None, "key.keystore_unlock", &json!({})).await?;
     tracing::info!("master key restored from the credential store");
     Ok(())
 }
@@ -7419,7 +7446,7 @@ async fn keystore_unlock(
 async fn tpm_unlock(data_dir: &std::path::Path, pool: &sqlx::AnyPool, replace: bool) -> Result<()> {
     let master = aerie_store::tpm::unlock_tpm(pool).await?;
     write_master_key(data_dir, &master, replace)?;
-    append_audit(pool, None, None, "key.tpm_unlock", &json!({})).await?;
+    append_audit(pool, local_actor(), None, "key.tpm_unlock", &json!({})).await?;
     tracing::info!("master key unsealed from the TPM");
     Ok(())
 }
@@ -7543,7 +7570,7 @@ async fn passkey_enrol(
     .await?;
     append_audit(
         pool,
-        None,
+        local_actor(),
         None,
         "key.passkey_enrolled",
         &json!({"envelope_id": id, "label": request.label}),
@@ -7587,7 +7614,7 @@ async fn passkey_unlock(
     }
     append_audit(
         pool,
-        None,
+        local_actor(),
         None,
         "key.passkey_unlock",
         &json!({"rp_id": rp_id}),
