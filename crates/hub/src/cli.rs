@@ -23,6 +23,12 @@ pub const FILE_LIMIT: usize = 1024 * 1024;
 
 pub const DEFAULT_POLICY_BUNDLE: &str = include_str!("../../../bundles/policy/default-1.1.0.json");
 
+/// The requests that one API key may make in a minute, as `api` defaults it.
+///
+/// A listener that `serve` starts uses the same value, so the two ways to open
+/// the API behave alike.
+const API_REQUESTS_PER_MINUTE: u32 = 60;
+
 /// The hub command line.
 #[derive(Debug, Parser)]
 #[command(name = "aerie-hub", version, about = "The Aerie control plane")]
@@ -131,11 +137,26 @@ pub enum Command {
         /// serving hub stops.
         #[arg(long, default_value_t = 0)]
         lease_wait: u64,
+        /// The address of the API listener that this process also serves.
+        ///
+        /// A desktop stream needs it: the route reaches an agent session, and
+        /// the session lives in the process that runs `serve`.
+        #[arg(long = "api-bind", value_name = "ADDR")]
+        api_bind: Option<String>,
+        /// An origin that may call the API from a browser, for example `http://127.0.0.1:5173`. Repeat for more.
+        ///
+        /// Requires `--api-bind`, because an allow-list with no listener is a mistake.
+        #[arg(long = "allow-origin", value_name = "ORIGIN", requires = "api_bind")]
+        allow_origins: Vec<String>,
     },
     /// Serve the OpenAI-compatible API for the fleet.
     ///
     /// The model name in a request is ignored; the configured provider model
     /// is used.
+    ///
+    /// This process serves the read surface and the chat endpoint. A desktop
+    /// stream needs `serve --api-bind`, because the agent sessions live in that
+    /// process.
     Api {
         /// The listen address. Defaults to loopback.
         #[arg(long, default_value = "127.0.0.1:8790")]
@@ -147,7 +168,7 @@ pub enum Command {
         #[arg(long = "allow-origin", value_name = "ORIGIN")]
         allow_origins: Vec<String>,
         /// The requests that one API key may make in a minute. Zero turns the limit off.
-        #[arg(long, default_value_t = 60)]
+        #[arg(long, default_value_t = API_REQUESTS_PER_MINUTE)]
         requests_per_minute: u32,
         /// The listener certificate chain, in PEM form. Required for a non-loopback bind.
         #[arg(long, value_name = "PEM", requires_all = ["tls_key", "client_ca"])]
@@ -2394,6 +2415,8 @@ impl Cli {
                 tls_cert,
                 tls_key,
                 client_ca,
+                api_bind,
+                allow_origins,
             } => {
                 serve(
                     &store,
@@ -2406,6 +2429,8 @@ impl Cli {
                     tls_key,
                     client_ca,
                     std::time::Duration::from_secs(lease_wait),
+                    api_bind.as_deref(),
+                    &allow_origins,
                 )
                 .await
             }
@@ -5676,8 +5701,16 @@ async fn serve(
     tls_key: Option<PathBuf>,
     client_ca: Option<PathBuf>,
     lease_wait: std::time::Duration,
+    api_bind: Option<&str>,
+    api_allow_origins: &[String],
 ) -> Result<()> {
     let allowed_subnets = crate::transport::Subnet::parse_all(allowed_subnets)?;
+    // The provider settings are read before the listener opens, so a bad one
+    // fails the command rather than a task that has no caller to report to.
+    let api_config = match api_bind {
+        Some(_) => Some(provider_config_or_none()?),
+        None => None,
+    };
     let tls = match (tls_cert, tls_key, client_ca) {
         (None, None, None) => None,
         (Some(cert), Some(key), Some(client_ca)) => {
@@ -5769,6 +5802,26 @@ async fn serve(
             crate::notify_rules::run(context, data_dir).await;
         })
     };
+    // The API listener runs beside the agent listener when `--api-bind` names an
+    // address. A desktop stream must reach an agent session, and the session map
+    // is process-local, so the route and the sessions have to share a process.
+    let api = api_bind.map(|address| {
+        let store = store.clone();
+        let address = address.to_owned();
+        let options = crate::api::Options {
+            ui_dir: None,
+            allow_origins: api_allow_origins.to_vec(),
+            requests_per_minute: API_REQUESTS_PER_MINUTE,
+            data_dir: Some(data_dir.to_path_buf()),
+            pass_through: false,
+        };
+        let config = api_config.flatten();
+        tokio::spawn(async move {
+            if let Err(error) = crate::api::serve(&store, &address, config, None, options).await {
+                tracing::error!(error = %error, "the API listener stopped");
+            }
+        })
+    });
     // A hub stopped with a signal gives the lease up rather than leaving the
     // standby to wait out the expiry.
     let handover = lease.stop.clone();
@@ -5781,6 +5834,9 @@ async fn serve(
     scheduler.abort();
     notifier.abort();
     admin.abort();
+    if let Some(api) = api {
+        api.abort();
+    }
     let _ = crate::admin::remove_socket(data_dir);
     lease.release(store).await;
     result
@@ -8651,6 +8707,36 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn serve_refuses_an_allow_origin_without_an_api_bind() {
+        let error = Cli::try_parse_from([
+            "aerie-hub",
+            "serve",
+            "--allow-origin",
+            "http://127.0.0.1:5173",
+        ])
+        .expect_err("an origin allow-list was accepted with no API listener");
+        let message = error.to_string();
+        assert!(
+            message.contains("--api-bind"),
+            "the refusal does not name the missing flag: {message}"
+        );
+
+        // Both flags are optional, and either may be given alone except this
+        // pair.
+        Cli::try_parse_from(["aerie-hub", "serve"]).unwrap();
+        Cli::try_parse_from(["aerie-hub", "serve", "--api-bind", "127.0.0.1:8790"]).unwrap();
+        Cli::try_parse_from([
+            "aerie-hub",
+            "serve",
+            "--api-bind",
+            "127.0.0.1:8790",
+            "--allow-origin",
+            "http://127.0.0.1:5173",
+        ])
+        .unwrap();
     }
 
     #[test]

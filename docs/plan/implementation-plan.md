@@ -4318,6 +4318,8 @@ notification channel, and where fuzzing runs — are decided in
 | 123 | Most of the command line wrote audit rows that named nobody. | 36 of the 59 `append_audit` call sites in the hub's command line passed an actor and 23 passed `None`, so `machine token`, `policy …`, `trigger …`, `schedule …`, `plugin …` and the rest recorded what happened and not who did it — a chain that answers "what" and cannot answer "who", now that several accounts can run it. The acting account is resolved once after the store opens and kept in one slot, and those 23 sites read it, so the fix is one line per call rather than a user identifier threaded through fifty functions. A named account that does not exist fails before the command writes anything: measured, an `--as ghost` run leaves the audit count unchanged. The bootstrap rows name the account they create, because that is the only actor there is. Found by counting the call sites after row `--as` landed and finding two thirds of them already answered. | 7.31, 7.49.93 |
 | 124 | A desktop image that does not serve RFB on 5900 makes the agent publish a port that accepts a connection and then says nothing. | The agent maps `127.0.0.1:<5900 + display>` and passes `-e DISPLAY=<display>`, which assumes the image's VNC server uses that port and honours that display. `consol/debian-xfce-vnc` does neither: it serves display `:1` on port 5901. The container starts, podman's port proxy opens the published port, a TCP connect succeeds, and the first read returns nothing — so an operator sees \"started\" and a dead stream with no error. Found by running a real container for the first time (`scripts/desktop-e2e.sh`): the greeting was `b''` on every retry for three minutes. The contract is now written in ADR 0015, the script names it when it fails, and the route is unchanged. Found by the end-to-end test that had been missing. | 7.31, 7.49.100 |
 | 125 | The desktop container copied the job container's uid mapping, and a real desktop image exited before it listened. | `desktop_start_command` passed `--userns=keep-id` (podman) or `--user <uid>:<gid>` (docker) for the same reason a job container does: files the job writes stay owned by the agent's user. A desktop image runs an init inside its own container — supervisord, a window manager, an X server — and needs the root it was built with. With keep-id the container started and exited within ten seconds, so the published port refused every connection. Neither flag is passed now. The isolation boundary for a desktop is the container, not a uid mapping. Found by isolating it: the same image answered `RFB 003.008` when run plainly, and died when run with keep-id. | 7.31, 7.49.101 |
+| 126 | `aerie-hub api` cannot serve a desktop stream, because the session map lives in the process that runs `serve`. | `GET /admin/desktop/<session>` called `transport::desktop_open`, which reached `send_to_machine`, which read the `OnceLock` map that only the agent session loop of the `serve` process fills. In the `api` process that map is empty, so every stream was refused with `not found: the machine … has no open session`. The four route tests passed because they build a context inside one process and cannot see a process boundary. `serve` now takes `--api-bind` and `--allow-origin` and starts the API listener in its own process beside the scheduler and the notifier, and aborts it on exit in the same way. The route and the sessions now share a map. `api` stays, and its doc comment says a desktop stream needs `serve --api-bind`. The first run that reached the agent found a second fault in the same path: the container port proxy accepts a connection before the VNC server listens, so the agent's connect succeeded and the first read returned end of file, and the stream closed. The agent now peeks for the server's first byte before it accepts the connection, and `scripts/desktop-e2e.sh` delivers `RFB 003.008` through the route. | 7.31, 7.49.102 |
+| 127 | The identity check failed on a clone that had merely fetched a pull request. | `check-identity.sh` scanned `git log --branches --remotes`, which reads every ref in the clone. A contributor's pull-request branch is fetched into `refs/remotes`, so the first time this clone looked at one, the gate failed with `jesse@glacken.us` — an email that has never been in this project's history and never will be unless that pull request lands. The check reads `HEAD` now: the rule is about the commits being merged, and a fetched branch is not history. Scoping it this way also keeps the rule sharp for its real case, because a branch that carries a foreign identity fails as soon as it is checked out. Found by the gate, immediately after fetching a pull request to review it. | 7.31, 7.49.103 |
 #### 7.49.3 Rules a later phase must not undo
 
 1. A job is an argument vector. A shell string goes to the classifier as a string and is R3 by default.
@@ -9203,3 +9205,66 @@ With it removed, the first real frame arrives: `framebuffer 1024x768 name 'e0775
 the first time in this project that a desktop has been shown to work against a real container rather
 than a fake socket, and it took three separate defects to get there — a port contract, a display
 mismatch, and a uid mapping that nobody would have predicted from reading the code.
+
+
+#### 7.49.102 A stream that lived in another process
+
+The desktop route passed four tests and could not serve one stream from a real
+hub. The tests started the API listener inside one process and opened the agent
+session inside the same process, so the session map that `send_to_machine` reads
+was full. An operator runs two commands: `aerie-hub serve` for the agents and
+`aerie-hub api` for the route. The map is a `OnceLock` in the transport module,
+and only the agent session loop of the `serve` process fills it. In the `api`
+process the map is empty, so the route answered `not found: the machine … has no
+open session` for every machine, however many agents were connected.
+
+The fault is the process boundary, not the route. `serve` now takes `--api-bind
+<addr>`, and when it has one it starts the API listener in its own process, beside
+the scheduler and the notifier, and aborts it on exit the same way. `--allow-origin`
+repeats and sets the origin allow-list. An `--allow-origin` with no `--api-bind` is
+refused, because an allow-list with no listener is a mistake. The two listeners
+now share one address space, and a desktop stream finds the session that holds the
+agent.
+
+`aerie-hub api` stays as it is. It serves the read surface and the chat endpoint,
+and those work from any process, because they read the store. A desktop stream is
+different: it writes to a live socket, and that socket belongs to the process that
+runs `serve`. The doc comment now says so, and a reader who takes the wrong command
+gets an answer from the route instead of a puzzle in a log.
+
+The first stream that reached the agent still closed at once. The container
+runtime publishes the VNC port before the server behind it listens, so the agent's
+connect succeeded, the first read returned end of file, and the agent reported the
+desktop closed. The agent now peeks the socket for the RFB version string before
+it accepts the connection, and it retries while the port answers nothing. Peek
+leaves the greeting in the buffer, so the browser still receives it as the first
+frame. `scripts/desktop-e2e.sh` runs one `serve` with `--api-bind` and
+`--allow-origin`, and prints `subprotocol aerie.desktop; first binary frame 12
+bytes: RFB 003.008`.
+
+The lesson is the one the desktop keeps repeating: a test that holds every
+component in one process proves the components and not the deployment. The four
+route tests were correct, and the command that an operator runs was wrong.
+
+
+#### 7.49.103 The check that read somebody else's branch
+
+The identity rule is an allow list: every commit must be Ryan Marrs. It was implemented over
+`git log --branches --remotes`, which is every ref in the clone, and that was correct while the
+repository had one author — there was nothing else in the clone to find.
+
+The first pull request from a second person broke it. Fetching the branch to review it put
+`jesse@glacken.us` into `refs/remotes`, and the next gate run failed on an email that has never been
+in this project's history and never will be unless that pull request is merged — which, being a pull
+request, is exactly the thing under discussion rather than a fact.
+
+The check reads `HEAD` now. That keeps it sharp for the case it exists for: a branch carrying a
+foreign identity fails as soon as it is checked out, which is when somebody can still do something
+about it. And it stops the check from being an obstacle to reviewing a contribution, which would be
+the worst outcome — a control that discourages the behaviour the project wants is a control that
+gets disabled.
+
+There is a real policy question underneath, which this record does not answer: if that pull request
+is merged, the history will contain a commit by somebody else, and the allow list will refuse it.
+Squashing on merge with the project identity, or amending the rule to allow named contributors,
+are both answers; picking one is the owner's decision and not a side effect of fixing a script.

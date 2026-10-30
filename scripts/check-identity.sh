@@ -32,8 +32,12 @@ if [ "$(git rev-parse --is-shallow-repository 2>/dev/null || echo false)" = "tru
   echo "check-identity: shallow clone, only the available history is checked"
 fi
 
+# Only the history of the branch being checked, not every ref in the clone. A
+# contributor's pull-request branch is fetched into `refs/remotes` and is not this
+# project's history until it lands; scanning it made the check fail on a clone that
+# had simply looked at a pull request (plan §7.49.103).
 bad="$(
-  git log --branches --remotes --format='%ae%n%ce' \
+  git log HEAD --format='%ae%n%ce' \
     | grep -v -x -F "$expected_email" \
     | sort -u || true
 )"

@@ -1621,6 +1621,14 @@ fn start_desktop(
             Duration::from_millis(DESKTOP_CONNECT_TIMEOUT_MS),
         ) {
             Ok(stream) => {
+                // A published port accepts a connection before the server
+                // behind it listens, so a connect that succeeds can end at
+                // once. The server speaks first, so a peek that returns no
+                // byte means the desktop is not ready yet.
+                if !desktop_is_ready(&stream) {
+                    last = format!("{address} accepted a connection and sent nothing");
+                    continue;
+                }
                 stream.set_nonblocking(true).map_err(|error| {
                     cleanup();
                     AerieError::Internal(format!("the desktop stream: {error}"))
@@ -1650,6 +1658,24 @@ fn start_desktop(
         "the desktop on {} did not answer on {address}: {last}",
         plan.display
     )))
+}
+
+/// Returns true when the VNC server behind a published port has spoken.
+///
+/// A container runtime opens the published port before the server behind it
+/// listens, and a connection to the proxy ends at once. The RFB server sends
+/// its version string first, so one byte in the buffer proves that the desktop
+/// is ready. [`std::net::TcpStream::peek`] leaves the greeting for the reader
+/// that follows.
+fn desktop_is_ready(stream: &std::net::TcpStream) -> bool {
+    if stream
+        .set_read_timeout(Some(Duration::from_millis(DESKTOP_CONNECT_TIMEOUT_MS)))
+        .is_err()
+    {
+        return false;
+    }
+    let mut byte = [0u8; 1];
+    matches!(stream.peek(&mut byte), Ok(1..))
 }
 
 /// Runs one session: hello, welcome, then heartbeat until the hub closes.

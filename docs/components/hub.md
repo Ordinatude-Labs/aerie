@@ -39,7 +39,7 @@ The data directory defaults to `./data` and can be set with `--data-dir` or
 | `machine revoke <id>` | Revokes a machine and removes its secret. |
 | `machine rotate <id>` | Rotates a machine secret and prints the new one. |
 | `machine prune --older-than <secs>` | Revokes machines that enrolled and never connected. |
-| `serve --bind <addr> [--allow-remote] [--lease-wait <secs>]` | Serves agent connections. The default is loopback. The hub takes the lease before it opens the port; `--lease-wait` makes it a standby that waits that long for the serving hub to stop, and the default of zero refuses at once. |
+| `serve --bind <addr> [--allow-remote] [--lease-wait <secs>] [--api-bind <addr> [--allow-origin <origin> …]]` | Serves agent connections. The default is loopback. The hub takes the lease before it opens the port; `--lease-wait` makes it a standby that waits that long for the serving hub to stop, and the default of zero refuses at once. `--api-bind` also starts the API listener in this process, and `--allow-origin` names an origin that may call it from a browser. A desktop stream needs this listener, because the agent sessions live in this process. |
 | `run --machine <id> [--container [IMAGE]] -- <argv>` | Queues a job, waits, prints the output, and exits with the status. `--container` asks for a container; the agent decides whether its allowlist permits the image. |
 | `schedule add\|list\|pause\|resume\|run\|remove` | Interval schedules. See [schedules.md](../operations/schedules.md). |
 | `cancel <job>` | Ends a queued job, or asks a running one to stop. |
@@ -218,10 +218,13 @@ missing. See
 stores only its SHA-256. The key spends for one account: `--user` names it, and
 without it the key belongs to the owner. `apikey list` shows that account in its
 last column, and a key whose account was removed shows `-`. `aerie-hub api` serves `POST /v1/chat/completions` for an
-OpenAI-compatible client, with `Authorization: Bearer <token>`, and `GET
-/healthz` without a key. The model name in the request is ignored and the
-configured provider model is used. The listener is loopback by default and needs
-the mutual TLS configuration to bind anywhere else. A request that carries `tools` may be answered with one `aerie_run` tool call and
+OpenAI-compatible client, with `Authorization: ****** and `GET /healthz`
+without a key. The model name in the request is ignored and the configured
+provider model is used. The listener is loopback by default and needs the mutual
+TLS configuration to bind anywhere else. It serves the read surface and the chat
+endpoint from any process, because those read the store. A desktop stream is
+different: it needs `serve --api-bind`, because it writes to the live agent
+session, and the session belongs to the process that runs `serve`. A request that carries `tools` may be answered with one `aerie_run` tool call and
 `finish_reason: tool_calls`. The proposal goes through the planner gate first, so
 a call the hub would refuse comes back as one sentence of content instead. The
 endpoint never executes the call: execution stays on `aerie-hub plan --execute`,
