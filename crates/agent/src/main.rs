@@ -103,6 +103,15 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Report what a desktop session would use, or why there is none.
+    ///
+    /// It starts nothing. The desktop is off unless the operator names an image,
+    /// and this says which runtime, image, and display a start would use.
+    Desktop {
+        /// Print the plan as JSON, for a script.
+        #[arg(long)]
+        json: bool,
+    },
     /// Print an image reference that pins the local image's digest.
     ///
     /// Paste the result into `containers.images`. A tag can move; a digest
@@ -335,6 +344,7 @@ fn main() -> ExitCode {
             click.as_deref(),
         ),
         Command::Doctor { json } => agent_doctor(cli.config.as_deref(), json),
+        Command::Desktop { json } => agent_desktop(cli.config.as_deref(), json),
         Command::Panic { reason } => agent_panic(cli.config.as_deref(), &reason),
         Command::Resume => agent_resume(cli.config.as_deref()),
         Command::Hold { action } => agent_hold(cli.config.as_deref(), action),
@@ -622,6 +632,29 @@ enum HoldAction {
         #[arg(long)]
         job_id: String,
     },
+}
+
+/// Reports what a desktop session would use, without starting one.
+fn agent_desktop(config_path: Option<&std::path::Path>, as_json: bool) -> Result<()> {
+    let config = crate::config::AgentConfig::load(config_path)?;
+    let dir = data_dir(&config)?;
+    let plan = crate::container::desktop_plan(&config, &dir)?;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "runtime": plan.runtime,
+                "image": plan.image,
+                "display": plan.display,
+            })
+        );
+    } else {
+        println!(
+            "runtime {} image {} display {}",
+            plan.runtime, plan.image, plan.display
+        );
+    }
+    Ok(())
 }
 
 fn agent_doctor(config_path: Option<&std::path::Path>, as_json: bool) -> Result<()> {

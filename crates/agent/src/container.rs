@@ -306,6 +306,7 @@ mod tests {
         AgentConfig {
             data_dir: Some(std::env::temp_dir().join("aerie-container-test")),
             containers: ContainerConfig {
+                desktop_image: None,
                 runtime: ContainerRuntime::Podman,
                 image: Some("alpine:3.20".to_owned()),
                 images: vec!["alpine:3.20".to_owned(), "debian:12".to_owned()],
@@ -467,5 +468,134 @@ mod tests {
         let argv = argv();
         let error = launch(&config, None, "/etc", &argv, "job-1").unwrap_err();
         assert!(error.to_string().contains("runs no containers"), "{error}");
+    }
+}
+
+/// What a desktop session would use, or why it cannot start.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DesktopPlan {
+    /// The runtime binary that would run it.
+    pub runtime: &'static str,
+    /// The image, which the allowlist must already hold.
+    pub image: String,
+    /// The display the session would own, as `:N`.
+    pub display: String,
+}
+
+/// Plans a desktop session, or reports why there is not one.
+///
+/// A desktop is a container that stays up and owns a display, so the three things
+/// that can refuse it are checked before anything starts: the operator has to have
+/// named an image (the feature is off by default and an allowlist for jobs is not
+/// an allowlist for a desktop), that image has to be on the allowlist, and the
+/// machine has to have a runtime. A display is chosen from the first free number,
+/// so two desktops on one machine do not fight over `:99`.
+///
+/// What this does **not** do is start anything, or expose the surface. The
+/// streaming surface is the part of the desktop feature that has not been decided
+/// yet (ADR 0015), and a plan that cannot start is worth having first.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Config`] with the reason when any of the three is
+/// missing, and [`AerieError::Storage`] when the display lock cannot be taken.
+pub fn desktop_plan(config: &AgentConfig, data_dir: &Path) -> Result<DesktopPlan> {
+    let Some(image) = config.containers.desktop_image.as_deref() else {
+        return Err(AerieError::Config(
+            "no desktop image is configured: set containers.desktop_image, or leave the desktop off"
+                .to_owned(),
+        ));
+    };
+    if !config
+        .containers
+        .images
+        .iter()
+        .any(|allowed| allowed == image)
+    {
+        return Err(AerieError::Config(format!(
+            "the desktop image {image} is not on the allowlist; add it to containers.images"
+        )));
+    }
+    // A runtime is required whether or not the check is going to start anything:
+    // an operator who reads "ready" and finds out at start time that docker is
+    // missing has been told the wrong thing.
+    let (runtime, _) = runtime(config)?;
+    let display = next_display(data_dir)?;
+    Ok(DesktopPlan {
+        runtime,
+        image: image.to_owned(),
+        display,
+    })
+}
+
+/// Returns the first display number that no session has claimed.
+///
+/// The claim is a file, because the display belongs to a process and a file
+/// survives long enough for the next process to see it. A number that is already
+/// claimed is skipped rather than reused: two desktops on one display is a
+/// rectangle fight.
+fn next_display(data_dir: &Path) -> Result<String> {
+    let dir = data_dir.join("desktops");
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| AerieError::Storage(format!("desktop directory: {e}")))?;
+    for number in 99..130 {
+        let lock = dir.join(format!("{number}.display"));
+        if lock.exists() {
+            continue;
+        }
+        std::fs::write(&lock, format!("{}", std::process::id()))
+            .map_err(|e| AerieError::Storage(format!("display lock: {e}")))?;
+        return Ok(format!(":{number}"));
+    }
+    Err(AerieError::Storage(
+        "every display number from 99 to 129 is claimed".to_owned(),
+    ))
+}
+
+#[cfg(test)]
+mod desktop_tests {
+    use super::*;
+    use crate::config::AgentConfig;
+
+    fn config(desktop: Option<&str>, allowed: &[&str]) -> AgentConfig {
+        let mut config = AgentConfig::default();
+        config.containers.runtime = ContainerRuntime::Podman;
+        config.containers.desktop_image = desktop.map(str::to_owned);
+        config.containers.images = allowed.iter().map(|s| (*s).to_owned()).collect();
+        config
+    }
+
+    #[test]
+    fn a_desktop_with_no_image_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = desktop_plan(&config(None, &["alpine"]), dir.path()).unwrap_err();
+        assert!(error.to_string().contains("no desktop image"), "{error}");
+    }
+
+    #[test]
+    fn a_desktop_image_outside_the_allowlist_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let error =
+            desktop_plan(&config(Some("ubuntu-desktop"), &["alpine"]), dir.path()).unwrap_err();
+        assert!(
+            error.to_string().contains("not on the allowlist"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn two_desktops_do_not_share_a_display() {
+        let dir = tempfile::tempdir().unwrap();
+        let allowed = config(Some("debian-xfce"), &["debian-xfce"]);
+        let first = desktop_plan(&allowed, dir.path());
+        let second = desktop_plan(&allowed, dir.path());
+        // The runtime may be missing on the machine that runs the tests, and that
+        // is the one refusal this test cannot avoid; skip rather than fail.
+        let (Ok(first), Ok(second)) = (first, second) else {
+            return;
+        };
+        assert_eq!(first.display, ":99");
+        assert_eq!(second.display, ":100");
+        assert_eq!(first.image, "debian-xfce");
     }
 }

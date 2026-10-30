@@ -162,6 +162,14 @@ pub struct ContainerConfig {
     /// The process limit inside the container.
     #[serde(default = "default_pids")]
     pub pids: u32,
+    /// The image a desktop session runs in, when the operator allows one.
+    ///
+    /// A desktop is a container that stays up, so it is a separate decision from
+    /// a job container: an operator who allows `alpine` for a job has not thereby
+    /// allowed a full desktop to be started on the machine. Unset means no
+    /// desktop, and the check refuses with that reason.
+    #[serde(default)]
+    pub desktop_image: Option<String>,
 }
 
 // The default is written out rather than derived, because a derive would give
@@ -173,6 +181,7 @@ impl Default for ContainerConfig {
             runtime: ContainerRuntime::default(),
             image: None,
             images: Vec::new(),
+            desktop_image: None,
             memory_mb: default_memory_mb(),
             cpus: default_cpus(),
             pids: default_pids(),
@@ -493,6 +502,7 @@ mod tests {
                 paths: vec!["/etc/ssh/sshd_config".to_owned()],
             },
             containers: ContainerConfig {
+                desktop_image: None,
                 runtime: ContainerRuntime::Podman,
                 image: Some("alpine:3.20".to_owned()),
                 images: vec!["alpine:3.20".to_owned()],

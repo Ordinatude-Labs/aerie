@@ -9035,3 +9035,24 @@ That closes the stage's acceptance: a Postgres deployment, two hubs, a term that
 that says so. What the stage does not have is a *write* surface — a browser cannot take the lease,
 stop a hub, or drain one — and that is deliberate: the admin surface is read-only by design, and a
 takeover is something the lease does on its own when a hub stops renewing.
+
+
+#### 7.49.95 A desktop is not a job container
+
+A job container is a short-lived process with no network, one writable directory, and a kill that
+removes it. A desktop is the opposite shape: it is expected to stay up and be watched by a person,
+which is why reusing the job container for it would quietly undo three of the four properties that
+make the job container safe. The decision record says so, and stage one is deliberately not the
+interesting part: a desktop is off unless an operator names an image, and `aerie-agent desktop`
+reports what a start *would* use and refuses with a reason when it cannot.
+
+The refusals are the feature. An allowlist for jobs is not an allowlist for a desktop — an operator
+who allowed `alpine` so a build could run has not thereby agreed to a full desktop starting on the
+machine — so the image has to be named twice, once as the desktop image and once on the allowlist.
+The display is claimed with a lock file rather than guessed, because two sessions on `:99` is a
+rectangle fight. And the runtime is checked even though nothing starts, because "ready" followed by
+"docker is missing" at start time is a lie an operator has no way to catch.
+
+What is left is the part that needs a decision rather than code: the surface. Pixels or a protocol,
+terminated where, and what the audit row for a *watched* session says — a desktop is the first
+surface in this system where the observer matters as much as the command.
