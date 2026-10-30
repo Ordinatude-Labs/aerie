@@ -4312,6 +4312,7 @@ notification channel, and where fuzzing runs — are decided in
 | 117 | Every job on a PostgreSQL store finished `failed` with exit code zero, because a byte total came back as a `numeric`. | `append_output` asks for `COALESCE(SUM(data_len), 0)` to know how much of a stream is inline. PostgreSQL's `sum` over a `BIGINT` returns `numeric` whatever the column type, and the shared layer decodes nine types and not that one, so the query failed at the client with *Any driver does not support the Postgres type PgTypeInfo(Numeric)*. The chunk was refused as a gap, the job was marked incomplete, and the status became `failed` for a command that had exited zero. The total is cast to `BIGINT` in the SQL, which SQLite accepts as well. Found by the first smoke run against PostgreSQL, which reached the job and reported `exit_code: Some(0)` with `output_gap: true`. | 7.31, 7.49.86 |
 | 118 | A project's daily budget never counted on PostgreSQL, because the upsert that adds to it is ambiguous there. | `record_spend` wrote `ON CONFLICT (project_id, day) DO UPDATE SET calls = calls + excluded.calls`. On SQLite only the target row is in scope and the statement means what it looks like; PostgreSQL has both rows in scope and refuses it with *column reference "calls" is ambiguous*, so every spend was lost. The API logged the failure and answered normally, which is the documented behaviour for a lost count — so the second request of the day reached the provider instead of being refused with 402, and the smoke run stopped at step 66 of 71. The statement qualifies the target row now (`project_usage.calls + excluded.calls`), which both servers accept, and a Postgres-gated test accumulates twice and reads two calls and a hundred tokens back. Found by reading the row the budget step expected and finding the table empty. | 7.31, 7.49.86 |
 | 119 | The hub stopped handling Ctrl-C, and the interactive terminal stopped printing. | The hub lease needs a hub that is asked to stop to hand the lease over, so `serve` spawned a task waiting on `SIGTERM` **and** `ctrl_c()`. With that task in place, `scripts/smoke.sh` failed at *an R0 terminal with no approval opens and prints*: `aerie-hub pty` produced no output and no error, on three consecutive runs, while the same script passed on the commit before the lease. Bisected by disabling the task (green) and then by narrowing it to `SIGTERM` alone (green), which puts the interrupt handler in this process at the centre of it. The mechanism is not established: a `SIGINT` disposition does not cross `exec`, and nothing in the script sends an interrupt. The interrupt is therefore no longer handled — `SIGTERM` still hands the lease over at once, and a Ctrl-C stops the hub as it stops any process, with the expiry covering the handover in fifteen seconds. Windows loses the clean handover with it. Found by the gate, and left as a smaller behaviour rather than an unexplained one. | 7.31, 7.49.87 |
+| 120 | The agent hashed its own binary after the welcome, so a session died of silence before the first job. | Every session began by hashing `aerie-agent` — 213 MB in a debug build — and the hash was computed *after* the welcome was read and before the read loop started. On this machine the first read took **18.5 s** from a cold page cache, so no heartbeat left the agent for eighteen seconds, and the hub closes a session that goes quiet for fifteen. The agent reconnected, the queued job was dispatched to the session that had just died, and `scripts/smoke.sh` failed at its first job with the job never finishing. Measured with a temporary probe after two wrong guesses (`self_hash` was assumed cheap, then the pragma hook was suspected). The read now starts before the socket is opened and runs on a blocking thread, once per process, and a session never waits for it: a heartbeat carries an empty hash until the read finishes, which `on_heartbeat` already accepted and did not record. Three consecutive smoke runs are green. Found by the gate, after it had been green on the same binaries. | 7.31, 7.49.88 |
 #### 7.49.3 Rules a later phase must not undo
 
 1. A job is an argument vector. A shell string goes to the classifier as a string and is R3 by default.
@@ -8844,3 +8845,36 @@ The general lesson is the one this project keeps relearning: a change that is ri
 can break a path three thousand lines away, and the gate is the only thing that will say so. The
 narrower lesson is that "handle the signal and do something tidy" is not free in a process that
 also owns a terminal.
+
+
+#### 7.49.88 Eighteen seconds of silence
+
+The gate turned red on `an R0 terminal with no approval opens and prints`, then on the first job
+of the smoke, then on every run. Two of those failures were the same fault wearing different
+clothes, and finding it took two wrong guesses and one probe.
+
+The evidence was a timeline. The hub logged `job dispatched`, then nothing; fifteen seconds
+later it logged `session went quiet` and closed the session; the agent logged `job accepted`
+twenty-three seconds after the session opened and was reset a moment later. So the agent was
+alive and idle — every thread asleep on a futex, one on `ep_poll` — and yet sent no heartbeat for
+fifteen seconds while its heartbeat interval was five.
+
+The first guess was that hashing the executable was slow. It was dismissed because `dd` read the
+213 MB binary at 2.2 GB/s. The second was the pragma hook from the pool swap, which was
+plausible and wrong. The probe settled it: two lines around `self_hash`, one run, and the log
+said `PROBE self_hash done ms=18457` for the first session and `ms=0` for the second. The `dd`
+measurement had been warm cache; the agent reads its own binary cold, right after a build, on a
+machine with heavy I/O.
+
+The defect is not that the read is slow. It is *where* the read happened: after the welcome,
+before the loop that answers heartbeats. A session that cannot answer for eighteen seconds is a
+session the hub must close — a hub that waited longer would wait longer for a dead machine — so
+the bug is that the agent made itself silent. The read now starts before the socket is opened,
+runs once per process on a blocking thread, and no session waits for it. A heartbeat sent before
+the read finishes carries an empty hash, which the hub already treats as "nothing to record", so
+the only cost is a few seconds in which the integrity hash is not yet known — and that is what
+the hub already says about an agent it cannot hash.
+
+Why the gate was green earlier on the same source is the part worth keeping: the first read is
+cold only after a build, and a build is what the gate does. The fault was always there; the
+sequence was not.

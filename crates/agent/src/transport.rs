@@ -327,7 +327,49 @@ fn hub_tls(hub_ca: Option<&Path>) -> Result<HubTls> {
     }
 }
 
+/// This binary's hash, computed once for the process, in the background.
+///
+/// The hash covers the whole executable, so it is the same for every session: a
+/// process that hashed itself once has nothing to learn from hashing again.
+/// Reading a large debug build from a cold page cache took eighteen seconds on
+/// this machine, and doing that read *after* the welcome is what broke the
+/// session: the hub counts frames, the agent sent none while it read, and a
+/// session that goes quiet for longer than the heartbeat window is closed as dead
+/// (plan §7.49.88).
+///
+/// So the read starts before the socket is opened and runs on a blocking thread,
+/// and a session never waits for it. A heartbeat sent before the read finishes
+/// carries an empty hash, which the hub accepts and simply does not record.
+/// This binary's hash, once the background read has finished.
+static HASH: std::sync::OnceLock<std::sync::Arc<str>> = std::sync::OnceLock::new();
+
+fn start_integrity_hash() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        tokio::task::spawn_blocking(|| {
+            let hash = match crate::integrity::self_hash() {
+                Ok(hash) => hash,
+                Err(error) => {
+                    tracing::warn!(error = %error, "cannot hash the agent binary");
+                    String::new()
+                }
+            };
+            let _ = HASH.set(std::sync::Arc::from(hash));
+            tracing::info!("the agent binary was hashed");
+        });
+    });
+}
+
+/// Returns the hash if the background read has finished, and `""` if not.
+fn integrity_hash() -> &'static str {
+    start_integrity_hash();
+    HASH.get().map_or("", |hash| hash.as_ref())
+}
+
 async fn dial(hub_url: &str, credential: &str, hub_ca: Option<&Path>) -> Result<Socket> {
+    // Hashing the executable takes as long as reading it takes. It starts here,
+    // before the socket, so a slow disk costs nothing that the hub can see.
+    start_integrity_hash();
     let mut request = hub_url
         .into_client_request()
         .map_err(|e| AerieError::Config(format!("bad hub URL: {e}")))?;
@@ -1208,13 +1250,7 @@ pub async fn session(
     let terminals: std::sync::Arc<
         std::sync::Mutex<std::collections::HashMap<String, pty::PtyHandle>>,
     > = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
-    let integrity_hash = match crate::integrity::self_hash() {
-        Ok(hash) => hash,
-        Err(error) => {
-            tracing::warn!(error = %error, "cannot hash the agent binary");
-            String::new()
-        }
-    };
+    let integrity_hash = integrity_hash().to_owned();
     let interval = Duration::from_secs(u64::from(heartbeat_interval_secs.max(1)));
     let mut ticker = tokio::time::interval(interval);
     let mut not_after = identity.not_after.or_else(|| recorded_expiry(data_dir));
