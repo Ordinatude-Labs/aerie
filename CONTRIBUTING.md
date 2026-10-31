@@ -33,6 +33,15 @@ Use the imperative mood. Describe the change, not the activity. Add the co-autho
 
 A commit that reports a defect also carries `Defect:` and `Plan: 7.49.2 #<row>`. See the rule above.
 
+## Authorship
+
+Every commit is authored by the project identity, `Ryan Marrs <rmarrs@gmail.com>`,
+or by a contributor named in `scripts/check-identity.sh`. The rule is an allow
+list, so an address that is not named fails the gate: adding one is a decision the
+owner makes, not something that arrives with a pull request. Contributors are
+added when their first change is accepted, and their author line stays theirs — a
+history that misattributes a change is worse than a rule with two names in it.
+
 ## Continuous integration
 
 The hosted workflows run **on demand only**. `scripts/check.sh` is the

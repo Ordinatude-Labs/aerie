@@ -10,6 +10,10 @@ set -eu
 
 expected_email="${AERIE_IDENTITY_EMAIL:-rmarrs@gmail.com}"
 expected_name="${AERIE_IDENTITY_NAME:-Ryan Marrs}"
+# Contributors the owner has named. The list is explicit because the rule is an
+# allow list: an address that is not here fails, and adding one is a decision
+# somebody makes rather than something that arrives with a pull request.
+contributors="${AERIE_CONTRIBUTOR_EMAILS:-jesse@glacken.us}"
 
 cd "$(dirname "$0")/.."
 
@@ -36,9 +40,10 @@ fi
 # contributor's pull-request branch is fetched into `refs/remotes` and is not this
 # project's history until it lands; scanning it made the check fail on a clone that
 # had simply looked at a pull request (plan §7.49.103).
+allowed="$(printf '%s\n%s\n' "$expected_email" "$(printf '%s' "$contributors" | tr ',' '\n')")"
 bad="$(
   git log HEAD --format='%ae%n%ce' \
-    | grep -v -x -F "$expected_email" \
+    | grep -v -x -F "$allowed" \
     | sort -u || true
 )"
 if [ -n "$bad" ]; then
@@ -47,4 +52,4 @@ if [ -n "$bad" ]; then
   exit 1
 fi
 
-echo "check-identity: every commit is $expected_name <$expected_email>"
+echo "check-identity: every commit is $expected_name <$expected_email> or a named contributor"

@@ -4322,6 +4322,7 @@ notification channel, and where fuzzing runs — are decided in
 | 127 | The identity check failed on a clone that had merely fetched a pull request. | `check-identity.sh` scanned `git log --branches --remotes`, which reads every ref in the clone. A contributor's pull-request branch is fetched into `refs/remotes`, so the first time this clone looked at one, the gate failed with `jesse@glacken.us` — an email that has never been in this project's history and never will be unless that pull request lands. The check reads `HEAD` now: the rule is about the commits being merged, and a fetched branch is not history. Scoping it this way also keeps the rule sharp for its real case, because a branch that carries a foreign identity fails as soon as it is checked out. Found by the gate, immediately after fetching a pull request to review it. | 7.31, 7.49.103 |
 | 128 | The browser client could not open a stream at all: it offered one subprotocol and the hub echoed another. | The page offered `aerie.desktop.<ticket>` and the hub replies with the bare `aerie.desktop`, which is deliberate — the response header is logged by proxies, so the ticket must not be in it. A browser rejects an upgrade whose selected subprotocol it did not offer, and the stdlib Python client did not, which is why the route tests and the first end-to-end script both passed. `session.ts` now offers both names; the ticket is still never echoed. Verified against Chromium directly: ticket only is refused, both is accepted with `aerie.desktop`. Found by the first headless-browser run (row 130). | 7.31, 7.49.104 |
 | 129 | A view-only desktop could not be viewed, because the RFB handshake needs client frames. | `desktop_input` is refused for a read-only session, and the agent treats every client frame as input. An RFB client must send `SetPixelFormat` and `FramebufferUpdateRequest` before any update arrives, so a view-only session receives nothing at all — the mode that exists to make watching safe is a mode in which nothing can be watched. The end-to-end check works around it by opening the session with `--input` while the page sends no key or pointer event, and the gap is recorded rather than hidden. The fix is a protocol decision: view-only should refuse key and pointer messages and allow the control messages, which means the agent has to know which RFB message it is relaying. Found by the browser run, in the same hour as the tunnel that could not reach a machine. | 7.31, 7.49.104 |
+| 130 | The identity rule could not survive a second author, and would have failed the gate on the first merged contribution. | `check-identity.sh` allowed exactly one address, so the first commits by a team member would have failed the gate on `main` — and the two ways around that were both wrong: squash-merging the change under the project identity misattributes authorship, and asking the contributor to commit as somebody else is a fake. The rule is an allow list with names in it now: the project identity plus `AERIE_CONTRIBUTOR_EMAILS`, which names contributors when their first change is accepted. An unknown address still fails, so the check keeps the power it had. `CONTRIBUTING.md` carries the rule and the reason. Found while resolving the first pull request from a second person. | 7.31, 7.49.105 |
 #### 7.49.3 Rules a later phase must not undo
 
 1. A job is an argument vector. A shell string goes to the classifier as a string and is R3 by default.
@@ -9300,3 +9301,28 @@ that key and pointer events are refused and the two control messages are not.
 
 Three tests, three sizes of lie a unit test cannot catch: a socket that accepts, a subprotocol that
 matches in Python but not in a browser, and a mode that is safe and useless.
+
+
+#### 7.49.105 Two names in an allow list
+
+The identity rule was written when the repository had one author, and it said so plainly: every
+commit is Ryan Marrs. That sentence is a good rule and it is also a single point of failure the day
+somebody else contributes, which is the day it happened.
+
+There were three ways out and two of them were dishonest. Squash-merging a colleague's pull request
+under the project identity puts his work in a history that says somebody else wrote it — in a system
+whose audit chain exists to answer exactly that question about jobs. Asking him to set his
+`user.email` to the owner's is worse: it is a fake signature in a project that spends a whole module
+on why identity matters. The third way is the one that costs something: name the contributor, keep
+his author line, and accept that the rule now has two names in it.
+
+He has one.
+
+The check is unchanged in spirit. It is still an allow list, an address that is not on it still
+fails, and adding one is still a decision somebody makes rather than something that arrives with a
+pull request. The list simply has the property every real allow list has: it can grow by intention.
+
+What this does not fix, and should not pretend to: the repository still has no branch protection
+(`CONTRIBUTING.md` records that the organisation plan returns 403), so the rule is enforced by the
+gate on the machine that runs it, not by the host. With two contributors that stops being a
+convenience and starts being the reason to pay for a plan that offers it.
