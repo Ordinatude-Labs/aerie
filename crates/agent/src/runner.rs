@@ -534,6 +534,13 @@ pub async fn run(
     let mut child = command
         .spawn()
         .map_err(|e| AerieError::Storage(format!("spawn {}: {e}", argv[0])))?;
+    // Recorded before the child can run, so a process that appears later and is a
+    // direct child of this agent is one the kernel handed over and not one of
+    // ours (see [`crate::daemon`]).
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        crate::daemon::adopt(pid);
+    }
 
     let chunks = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     // The identifier is read before the wait, because a waited child reports
@@ -546,12 +553,37 @@ pub async fn run(
     }
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
+    // The streams end when the last writer closes them, and the last writer is
+    // not always the job: a process that called `setsid` and was left behind
+    // holds the pipe, so waiting for end of file waits for the daemon. The wait
+    // is bounded instead — the leader exits, the streams get a short grace to
+    // drain, and then they are abandoned, which is recorded. Without the bound a
+    // job that leaves a daemon never finishes at all.
+    let mut streams_abandoned = false;
+    let streams = async {
+        let watchdog = async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                if let Ok(Some(_)) = child.try_wait() {
+                    break;
+                }
+            }
+            tokio::time::sleep(OUTPUT_GRACE).await;
+        };
+        tokio::select! {
+            result = pump(store, spill_root, &job_id, stdout, stderr, &chunks, *sink) => Some(result),
+            () = watchdog => None,
+        }
+    };
     // Three outcomes race: the streams end, the clock runs out, or the caller
     // cancels. Whichever wins, the process group is killed before the wait, so a
     // grandchild cannot keep the pipe open.
     let stopped = tokio::select! {
-        result = pump(store, spill_root, &job_id, stdout, stderr, &chunks, *sink) => {
-            result?;
+        result = streams => {
+            match result {
+                Some(result) => result?,
+                None => streams_abandoned = true,
+            }
             None
         }
         () = tokio::time::sleep(*timeout) => Some(Stop::Timeout),
@@ -608,6 +640,26 @@ pub async fn run(
     // behind. The leader's status stays the job's result: a successful command
     // that leaked a daemon still exited zero, so changing the status would lose
     // the real result. The audit row below is the record of the leak.
+    if streams_abandoned {
+        tracing::warn!(
+            job_id = %job_id,
+            "the job left a process holding its output, so the stream was closed"
+        );
+        if let Err(error) = audit(
+            store,
+            machine_id,
+            "job.output_abandoned",
+            &json!({"job_id": job_id, "grace_ms": OUTPUT_GRACE.as_millis()}),
+        )
+        .await
+        {
+            tracing::warn!(%error, job_id = %job_id, "audit row for job.output_abandoned failed");
+        }
+    }
+    #[cfg(unix)]
+    if let Some(pid) = leader {
+        crate::daemon::release(pid);
+    }
     let survivors = kill_orphans(leader);
     if survivors > 0 {
         tracing::warn!(
@@ -624,6 +676,37 @@ pub async fn run(
         .await
         {
             tracing::warn!(%error, job_id = %job_id, "audit row for job.orphans_killed failed");
+        }
+    }
+
+    // A process that called `setsid` left the group that the kill above reaches.
+    // The subreaper put it back in this process's hands, so it is found here, and
+    // it is reported the same way a survivor is.
+    //
+    // The sweep is the agent's and not the job's: it takes every daemon that no
+    // live job accounts for, so when two jobs end together the one that ends last
+    // names them. That is deliberate — a daemon is forbidden by the invariant
+    // whether or not the job that made it has finished — and the row says how many
+    // it took, not which job made them all.
+    #[cfg(unix)]
+    {
+        let daemons = crate::daemon::kill(&crate::daemon::daemons());
+        if !daemons.is_empty() {
+            tracing::warn!(
+                job_id = %job_id,
+                daemons = daemons.len(),
+                "job left daemons outside its process group; killed them"
+            );
+            if let Err(error) = audit(
+                store,
+                machine_id,
+                "job.daemons_killed",
+                &json!({"job_id": job_id, "daemons": daemons.len()}),
+            )
+            .await
+            {
+                tracing::warn!(%error, job_id = %job_id, "audit row for job.daemons_killed failed");
+            }
         }
     }
 
@@ -881,6 +964,14 @@ async fn read_stream(
     Ok(())
 }
 
+/// How long the output streams get to close after the job's leader exits.
+///
+/// A job's own pipes close at once, so the grace is only spent when something
+/// else holds them — a daemon the job left behind. Two seconds is long enough
+/// for a legitimate writer to flush and short enough that a job does not appear
+/// to hang.
+const OUTPUT_GRACE: Duration = Duration::from_secs(2);
+
 /// Kills the job's process tree.
 ///
 /// The two platforms name the tree differently and have no common call. Unix
@@ -1112,6 +1203,180 @@ mod tests {
 
     fn argv(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|part| (*part).to_owned()).collect()
+    }
+
+    /// A job that calls `setsid` leaves the group the runner kills.
+    ///
+    /// This is the gap the subreaper closes: the group scan cannot see the
+    /// process, and the scan of this process's children can, because the kernel
+    /// hands an orphaned descendant to a subreaper instead of to init. Only the
+    /// identifier the shell reports is killed, because the test binary runs its
+    /// tests in parallel and its other children belong to other tests.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_setsid_child_escapes_the_group_and_the_subreaper_finds_it() {
+        if !crate::daemon::become_subreaper() {
+            eprintln!("this host refuses to make a process a subreaper; skipped");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("no temporary directory");
+        let pid_file = dir.path().join("daemon.pid");
+        // `setsid` forks when it is not a group leader, so the identifier of the
+        // process it was given is not the daemon's. The daemon writes its own
+        // identifier instead, and its output is discarded so that nothing holds
+        // the pipe the shell was read through.
+        let script = format!(
+            "setsid sh -c 'echo $$ > {}; exec sleep 60' >/dev/null 2>&1 &",
+            pid_file.display()
+        );
+        let mut shell = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .spawn()
+            .expect("the shell did not start");
+        let leader = shell.id();
+        shell.wait().expect("the shell did not exit");
+
+        let daemon = wait_for_pid(&pid_file);
+        assert!(
+            group_members(Some(leader)).is_empty(),
+            "the daemon stayed in the job's process group"
+        );
+        assert!(
+            kill_orphans(Some(leader)) == 0,
+            "the group scan found a survivor"
+        );
+        assert!(
+            crate::daemon::daemons().contains(&daemon),
+            "the subreaper did not report the daemon"
+        );
+
+        assert_eq!(crate::daemon::kill(&[daemon]), vec![daemon]);
+        assert!(
+            !crate::daemon::daemons().contains(&daemon),
+            "the daemon survived the kill"
+        );
+    }
+
+    /// A job that daemonises leaves a process the group kill cannot reach.
+    ///
+    /// This is the whole path: the runner starts a job, the job calls `setsid`,
+    /// the job ends, and the survivor is killed and recorded. The daemon is
+    /// found afterwards by its command line rather than by a file it writes,
+    /// because a process that is killed may never get to write one — the marker
+    /// is a unique path in its argument vector, and a scan of `/proc` can tell
+    /// whether anything still runs it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_daemon_a_job_left_is_killed_and_recorded() {
+        if !crate::daemon::become_subreaper() {
+            eprintln!("this host refuses to make a process a subreaper; skipped");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        let machine = "machine-1";
+        let config = AgentConfig::default();
+        // The marker is a sleep duration, because the job's writable roots are
+        // this machine's configuration and a file is not something the test can
+        // count on. A duration that no other process would choose is enough to
+        // find the daemon afterwards.
+        let marker = "271.5";
+        assert!(
+            !running_with_marker(marker),
+            "the marker was already running before the job"
+        );
+        let script = format!("setsid sleep {marker} >/dev/null 2>&1 & exit 0");
+        let outcome = run(
+            &config,
+            &bundle(),
+            &caps(),
+            &store,
+            &JobSpec {
+                machine_id: machine,
+                cwd: None,
+                spill_root: dir.path(),
+                data_dir: dir.path(),
+                argv: &argv(&[
+                    "find",
+                    ".",
+                    "-maxdepth",
+                    "0",
+                    "-exec",
+                    "sh",
+                    "-c",
+                    &script,
+                    ";",
+                ]),
+                timeout: Duration::from_secs(10),
+                egress: crate::egress::EgressMode::Off,
+                network_policy: aerie_policy::NetworkPolicy::None,
+                allowlist: None,
+                job_id: None,
+                grant: None,
+                container: None,
+                sink: None,
+                cancel: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.exit_code, Some(0));
+
+        // The daemon is gone, and that is the claim that matters. Which job's
+        // row names it is not asserted here: a sweep belongs to whichever job
+        // ends last, and this binary runs its tests in parallel, so a concurrent
+        // job may have swept this one first. In production the same is true, and
+        // it is why the count is in the detail of the row that swept.
+        let mut gone = false;
+        for _ in 0..250 {
+            if !running_with_marker(marker) {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(gone, "the daemon outlived its job");
+        store.close().await;
+    }
+
+    /// Reports whether any process runs with the marker in its argument vector.
+    #[cfg(target_os = "linux")]
+    fn running_with_marker(needle: &str) -> bool {
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let numeric = entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.parse::<u32>().is_ok());
+            if !numeric {
+                continue;
+            }
+            let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&cmdline);
+            if text.contains(needle) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Reads the identifier a background process wrote, waiting a moment for it.
+    #[cfg(target_os = "linux")]
+    fn wait_for_pid(path: &std::path::Path) -> u32 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if let Ok(text) = std::fs::read_to_string(path)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                return pid;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("the daemon wrote no identifier to {}", path.display());
     }
 
     /// Checks one vector with no grant, against the fixture machine.

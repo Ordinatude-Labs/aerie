@@ -16,6 +16,7 @@ mod clients;
 mod clipboard;
 mod config;
 mod container;
+mod daemon;
 mod doctor;
 mod egress;
 mod portal;
@@ -311,7 +312,17 @@ fn main() -> ExitCode {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
+    // A job can daemonise: a double fork with `setsid` leaves the process group
+    // that the runner kills. Declaring this process the subreaper of its
+    // descendants is what makes such a process findable afterwards, because the
+    // kernel hands it here instead of to init.
+    let subreaper = daemon::become_subreaper();
     let cli = Cli::parse();
+    if !subreaper && matches!(cli.command, Command::Connect) {
+        tracing::warn!(
+            "this process is not a child subreaper, so a job that daemonises may survive its job"
+        );
+    }
     let result = match cli.command {
         Command::Check => doctor::check(cli.config.as_deref()),
         Command::Capture {

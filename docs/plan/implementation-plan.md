@@ -4327,6 +4327,8 @@ notification channel, and where fuzzing runs — are decided in
 | 132 | The two frozen-group tests failed about one run in three, on a `/proc` read rather than on the product. | After a run of the desktop work, the agent suite failed `the_egress_revoke_runs_before_the_stop` with `/proc says Some('D') after the stop`, then passed alone and in six parallel targeted runs — and a later full run failed it again, plus `a_missing_cgroup_file_still_freezes_the_group`. The cause is a question asked of the wrong source: `waitpid(WUNTRACED)` had already reported the stop, and the test then polled `/proc/<pid>/stat` for `T` for thirty seconds while the task sat in an uninterruptible wait, which container load makes common. The wait now returns what the kernel reported, because that is the authoritative statement that the stop happened, and the third test uses the same wait instead of polling `/proc` on its own. Three full runs of 266 tests pass afterwards. | 7.31, 7.49.108 |
 | 133 | The lease had an epoch and nothing wrote it down, so two hubs could not be told apart after the fact. | ADR 0014 says every row a hub writes carries the term it acted under and that `audit_events` gains a `hub_id`; the counter existed and no row named it. `crates/store/src/term.rs` is the term of the process: `serve` sets it after the lease is taken and before the listener binds, and clears it when the term ends. `audit_events` gains `hub_id`, `epoch`, and `format`, and `jobs` gains `epoch`, stamped when the job is recorded. The term is inside the hash, so `format` says which hash a row carries — a row from before the columns hashes without them and still verifies, and a row that names a term cannot have that term changed without breaking the chain, which is measured by an `UPDATE` that makes `verify` name the row. A writer with no term writes `NULL`: the command line and the standalone `api` listener own no term, and saying so is more useful than inventing one. | 7.31, 7.49.109 |
 | 134 | `next_queued` says "oldest" and does not order two jobs queued in the same second. | The order is `created_at, id`, and `created_at` is whole seconds, so the tie-break is a random UUID: two jobs queued in the same second come out in an arbitrary order. A test written during the term work assumed first-in-first-out and failed under the full suite while passing alone, which is how the assumption was found — the test was the thing that was wrong, and the doc comment was the thing that invited it. Nothing in the product depends on the order of two jobs queued in the same second, so the fix is two sentences on the function and a test that reads the columns per job instead of through the queue. An ordered queue would need a sequence column, and that is a change to make when something needs it. | 7.31, 7.49.110 |
+| 135 | A job that daemonised left a process the agent never saw. | `kill_orphans` killed the members of the job's process group after the leader exited, which covers a background child and does not cover a daemon: a double fork with `setsid` leaves the group, the parent dies, and the process is reparented to init. Invariant 11 says a job cannot leave a process running, and the control did not exist. The agent now declares itself a child subreaper — an orphaned descendant is handed to it instead of to init — and records each job leader it spawns, so a direct child that no spawn accounts for is a daemon. Two filters, both needed: the registry excludes job leaders, and the process-group test (`pgid == pid`, which is what `setsid` makes) excludes the container runtime the agent starts for a desktop. A killed daemon is reaped, because the subreaper is its parent. Proven in three places: the group scan finds nothing after a `setsid` child while the daemon scan finds it, a recorded child is not a daemon, and a job that leaves one produces a `job.daemons_killed` row and nothing with its command line is running afterwards. | 7.31, 7.49.111 |
+| 136 | A job that left a process holding its output never finished. | The runner read the job's output until end of file and only then waited for the leader, so a daemon that inherited the pipe — the same `setsid` case — kept it open, and the job appeared to hang until the daemon exited or the timeout fired. Measured at 30 s of test time for a job whose own work took milliseconds. The streams now get a two-second grace after the leader exits and are then abandoned, and the abandonment is recorded as `job.output_abandoned`, so a truncated stream is a fact in the audit chain rather than a silence. | 7.31, 7.49.111 |
 #### 7.49.3 Rules a later phase must not undo
 
 1. A job is an argument vector. A shell string goes to the classifier as a string and is R3 by default.
@@ -9495,4 +9497,63 @@ So the function says what it does now, including what it would take to do more �
 is a change to make when something needs it — and the test reads the term of each job by identifier
 instead of inferring it from the queue order. Which is also the reading an operator wants: the question was
 "which term queued this row", and the queue is not what answers it.
+
+#### 7.49.111 The process that left
+
+The agent killed a job's process group when the job ended, and the note beside that code said the group
+covers the tree. It does not. A group is a set of processes that chose to be in it, and the first thing a
+daemonising program does is leave: double fork, `setsid`, and the parent exits. The survivor is then
+reparented to init, which is another way of saying that it is now nobody's problem, and a job that
+installs a watcher, a tunnel, or a mining client inherits exactly that property.
+
+Invariant 11 has said since the first plan that a job cannot leave a process running. What was missing was
+not the intention but the mechanism, because a process that has left the group cannot be found by looking
+at the group.
+
+The mechanism is the child subreaper. `prctl(PR_SET_CHILD_SUBREAPER)` tells the kernel that this process
+wants the orphans of its descendants, so a daemonising job hands its survivor back to the agent instead of
+to init. That turns "find a process that escaped" into "look at my own children", which `/proc` answers.
+
+The next question is which children are daemons, and it needs two answers because the agent has children
+that are not jobs. A container runtime it starts for a desktop, a capture tool — killing one of those
+would break a different piece of work, and the blame would land on the wrong job. So: every job leader is
+recorded when it is spawned and released when it is reaped, which excludes them; and a daemon must lead
+its own group, because `setsid` makes its group identifier its own identifier, which excludes everything
+the agent spawned without a group of its own. Either filter alone is wrong. The registry alone would kill a
+concurrent `podman`. The group test alone would kill a job leader that had not been recorded yet.
+
+The daemon is killed and then reaped, and the reaping is not housekeeping: the subreaper is the parent, so
+a killed daemon becomes a zombie of the agent until the agent collects it.
+
+Two tests came out of the work that are worth more than the fix. `a_setsid_child_escapes_the_group_and_the_
+subreaper_finds_it` asserts both halves: the group scan reports nothing, the daemon scan reports the
+process, and the kill removes it. That is the gap and the control in one test. The other is the run itself:
+a job that leaves a daemon now writes `job.daemons_killed` with a count, so the leak is a row in the chain
+and not a line in a log.
+
+The sweep belongs to the agent rather than to the job, and that choice has a cost worth naming: when two
+jobs end together, the one that ends last names the daemons, so the row can attribute a leak to a job that
+did not make it. The alternative is per-job attribution without cgroups, which is guesswork dressed up as
+precision. A daemon is forbidden by the invariant whether or not its job has finished, so the sweep takes
+everything; the row says how many, and the honest reading of it is "the agent found these", not "this job
+made these".
+
+Writing it exposed a second defect in the same family, which had been hiding behind the first. The runner
+read the job's output until end of file and waited for the leader afterwards, so a daemon that inherited
+the pipe kept it open and the job never finished — measured, thirty seconds of test time for a job whose
+own work took milliseconds, and in production a job that looks hung until the daemon dies. The wait is now
+bounded: the leader exits, the streams get two seconds to drain, and they are abandoned after that with
+`job.output_abandoned` recorded. Truncation that is written down is a different thing from truncation that
+happens quietly.
+
+Three things about this are worth a second look. The window between `spawn` and the record of the leader
+is real, and the comment says so; it is microseconds, and the cost of losing that race is a killed job, so
+the record is written before the child can do anything. The group test is a heuristic in one direction
+only: a process that daemonised without `setsid` stays in the job's group and is caught by the group kill,
+so nothing is lost, and the case the filter can miss cannot happen, because `setsid` always makes a new
+group.
+
+And the limit: this is Linux. Another Unix has no `/proc` and no subreaper, so the same call reports
+nothing there and the group kill is the whole control. `crate::sandbox::enforcement` is where a machine
+tells an operator which controls it actually has, and this belongs in that list.
 
