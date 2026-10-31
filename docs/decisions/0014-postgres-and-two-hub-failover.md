@@ -73,9 +73,19 @@ right to act.**
    A hub that receives `SIGTERM` hands the lease over instead of leaving the standby to wait
    out the expiry; the interrupt is not handled, because installing a `SIGINT` handler broke
    the interactive terminal (plan §7.49.87), so a Ctrl-C falls back to the expiry. The epoch increments on every takeover.
-   **Not done:** the ADR also said every row a hub writes carries the epoch it acted under,
-   and that `audit_events` gains a `hub_id`. The terms exist to be stamped, and nothing
-   stamps them yet; the counter is here and the stamping is the next stage.
+   The ADR also said every row a hub writes carries the epoch it acted under, and that
+   `audit_events` gains a `hub_id`; both are built. `crates/store/src/term.rs` holds the term
+   of the process, `serve` sets it after the lease is taken and before the listener binds, and
+   clears it when the term ends. `audit_events` gains `hub_id`, `epoch`, and `format`, and
+   `jobs` gains `epoch`. The term is inside the row hash, which is why `format` exists: a row
+   written before the columns were there carries `format = 1` and hashes without them, a row
+   that names a term carries `format = 2` and hashes with it, and `verify_chain` picks the
+   function from the row. An existing chain therefore still verifies, and a term cannot be
+   reassigned without breaking the chain — measured, an `UPDATE audit_events SET epoch = 2`
+   makes `verify` report the row. A process that holds no term (the command line, the
+   standalone `api` listener) writes `NULL`, which is the honest answer: it is the operator's
+   process and not a hub. A job queued under one term and dispatched under another is a
+   failover and is logged as one.
 6. **SQLite stays, with one hub.** A SQLite deployment refuses a second hub at startup with
    the reason: the file is a single-writer store and a lease in it that two processes cannot
    both reach is not a lease. The doctor says which mode a deployment is in.

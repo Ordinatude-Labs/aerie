@@ -1462,6 +1462,20 @@ where
         }
         Err(error) => return Err(error),
     }
+    // A job queued under one term and dispatched under another is a failover,
+    // and that is allowed: the standby owns the queue when it takes the term.
+    // What is not allowed is for the difference to be invisible, so it is said.
+    if let (Some(queued), Some(current)) = (job.epoch, aerie_store::term::current())
+        && queued != current.epoch
+    {
+        tracing::warn!(
+            job_id = %job.id,
+            machine_id = %handle.machine_id,
+            queued_epoch = queued,
+            epoch = current.epoch,
+            "the job was queued under another term"
+        );
+    }
     tracing::info!(job_id = %job.id, machine_id = %handle.machine_id, "job dispatched");
     Ok(())
 }

@@ -8,9 +8,25 @@
 //! chain is the detection.
 
 use aerie_core::{AerieError, Result, hash, now_unix};
+
+use crate::term;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{AnyPool, Row};
+
+/// The hash format of a row that names no term.
+///
+/// Rows written before the term columns existed carry this, and it is what a
+/// process without a term still writes.
+pub const FORMAT_TERMLESS: i64 = 1;
+
+/// The hash format of a row that names the term that wrote it.
+pub const FORMAT_TERM: i64 = 2;
+
+/// The format an export written before the term columns carries.
+const fn termless_format() -> i64 {
+    FORMAT_TERMLESS
+}
 
 /// One audit row, as an export carries it.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -26,6 +42,18 @@ pub struct AuditRow {
     pub machine_id: Option<String>,
     /// The action name.
     pub action: String,
+    /// The term that wrote the row, when a hub wrote it.
+    ///
+    /// An export written before the term columns existed has no such field, and
+    /// reads back as a termless row rather than as a parse error.
+    #[serde(default)]
+    pub hub_id: Option<String>,
+    /// The term number, when a hub wrote the row.
+    #[serde(default)]
+    pub epoch: Option<i64>,
+    /// Which hash the row carries: [`FORMAT_TERMLESS`] or [`FORMAT_TERM`].
+    #[serde(default = "termless_format")]
+    pub format: i64,
     /// The detail, as the JSON text that the chain hashes.
     pub detail_json: String,
     /// The hash of the row before this one.
@@ -50,8 +78,8 @@ pub async fn rows_after(pool: &AnyPool, after: i64, limit: i64) -> Result<Vec<Au
         )));
     }
     let rows = sqlx::query(
-        "SELECT id, ts, actor_user_id, machine_id, action, detail_json, prev_hash, hash \
-         FROM audit_events WHERE id > $1 ORDER BY id ASC LIMIT $2",
+        "SELECT id, ts, actor_user_id, machine_id, action, detail_json, prev_hash, hash, \
+         hub_id, epoch, format FROM audit_events WHERE id > $1 ORDER BY id ASC LIMIT $2",
     )
     .bind(after)
     .bind(limit)
@@ -65,6 +93,9 @@ pub async fn rows_after(pool: &AnyPool, after: i64, limit: i64) -> Result<Vec<Au
             actor_user_id: row.try_get("actor_user_id")?,
             machine_id: row.try_get("machine_id")?,
             action: row.try_get("action")?,
+            hub_id: row.try_get("hub_id")?,
+            epoch: row.try_get("epoch")?,
+            format: row.try_get("format")?,
             detail_json: row.try_get("detail_json")?,
             prev_hash: row.try_get("prev_hash")?,
             hash: row.try_get("hash")?,
@@ -92,7 +123,8 @@ pub fn check_rows(rows: &[AuditRow], expected_prev: &str) -> Result<()> {
                 row.id
             ))
         })?;
-        let recomputed = row_hash(
+        let recomputed = row_hash_for(
+            row.format,
             row.id,
             row.ts,
             row.actor_user_id.as_deref(),
@@ -100,6 +132,8 @@ pub fn check_rows(rows: &[AuditRow], expected_prev: &str) -> Result<()> {
             &row.action,
             &detail,
             &row.prev_hash,
+            row.hub_id.as_deref(),
+            row.epoch,
         )?;
         if row.prev_hash != expected {
             return Err(AerieError::Storage(format!(
@@ -188,7 +222,18 @@ pub async fn append_audit(
     let ts = now_unix();
     let detail_json = serde_json::to_string(detail)
         .map_err(|e| AerieError::Invalid(format!("audit detail: {e}")))?;
-    let row_hash = row_hash(
+    // A hub that serves names its term on every row it writes, and the term is
+    // inside the hash: an operating hub's actions cannot be reassigned to
+    // another term after the fact. A process that holds no term writes the older
+    // format, so a chain that began before the term columns existed still
+    // verifies.
+    let term = term::current();
+    let (format, hub_id, epoch) = match &term {
+        Some(term) => (FORMAT_TERM, Some(term.hub_id.as_str()), Some(term.epoch)),
+        None => (FORMAT_TERMLESS, None, None),
+    };
+    let row_hash = row_hash_for(
+        format,
         next_id,
         ts,
         actor_user_id,
@@ -196,10 +241,12 @@ pub async fn append_audit(
         action,
         detail,
         &prev_hash,
+        hub_id,
+        epoch,
     )?;
     sqlx::query(
-        "INSERT INTO audit_events (id, ts, actor_user_id, machine_id, action, detail_json, prev_hash, hash) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        "INSERT INTO audit_events (id, ts, actor_user_id, machine_id, action, detail_json, \
+         prev_hash, hash, hub_id, epoch, format) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
     )
     .bind(next_id)
     .bind(ts)
@@ -209,6 +256,9 @@ pub async fn append_audit(
     .bind(detail_json)
     .bind(&prev_hash)
     .bind(&row_hash)
+    .bind(hub_id)
+    .bind(epoch)
+    .bind(format)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -222,8 +272,8 @@ pub async fn append_audit(
 /// Returns [`AerieError::Storage`] when the query fails.
 pub async fn verify_chain(pool: &AnyPool) -> Result<AuditVerification> {
     let rows = sqlx::query(
-        "SELECT id, ts, actor_user_id, machine_id, action, detail_json, prev_hash, hash \
-         FROM audit_events ORDER BY id ASC",
+        "SELECT id, ts, actor_user_id, machine_id, action, detail_json, prev_hash, hash, \
+         hub_id, epoch, format FROM audit_events ORDER BY id ASC",
     )
     .fetch_all(pool)
     .await?;
@@ -244,20 +294,30 @@ pub async fn verify_chain(pool: &AnyPool) -> Result<AuditVerification> {
         let prev_hash: String = row.try_get("prev_hash")?;
         let stored_hash: String = row.try_get("hash")?;
 
-        let detail: Value = serde_json::from_str(&detail_json).map_err(|e| {
-            AerieError::Storage(format!("audit row {id} holds invalid detail JSON: {e}"))
-        })?;
-        let recomputed = row_hash(
-            id,
-            ts,
-            actor.as_deref(),
-            machine.as_deref(),
-            &action,
-            &detail,
-            &prev_hash,
-        )?;
+        let hub_id: Option<String> = row.try_get("hub_id")?;
+        let epoch: Option<i64> = row.try_get("epoch")?;
+        let format: i64 = row.try_get("format")?;
+        // A row whose hash cannot be recomputed is a bad row, not a failed
+        // check: an operator wants the report that names it, and a row that
+        // claims a term it does not carry is exactly what this is for.
+        let matches = match serde_json::from_str::<Value>(&detail_json) {
+            Ok(detail) => row_hash_for(
+                format,
+                id,
+                ts,
+                actor.as_deref(),
+                machine.as_deref(),
+                &action,
+                &detail,
+                &prev_hash,
+                hub_id.as_deref(),
+                epoch,
+            )
+            .is_ok_and(|recomputed| recomputed == stored_hash),
+            Err(_) => false,
+        };
 
-        if (prev_hash != expected_prev || recomputed != stored_hash) && first_bad_id.is_none() {
+        if (prev_hash != expected_prev || !matches) && first_bad_id.is_none() {
             first_bad_id = Some(id);
         }
         expected_prev = stored_hash.clone();
@@ -272,6 +332,58 @@ pub async fn verify_chain(pool: &AnyPool) -> Result<AuditVerification> {
     })
 }
 
+/// Recomputes the hash of one row, in the format the row declares.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the format is unknown, or when a row
+/// claims a term and does not name one — a row cannot claim the stronger format
+/// and then leave the columns it hashes empty.
+#[allow(clippy::too_many_arguments)]
+fn row_hash_for(
+    format: i64,
+    id: i64,
+    ts: i64,
+    actor_user_id: Option<&str>,
+    machine_id: Option<&str>,
+    action: &str,
+    detail: &Value,
+    prev_hash: &str,
+    hub_id: Option<&str>,
+    epoch: Option<i64>,
+) -> Result<String> {
+    match format {
+        FORMAT_TERMLESS => row_hash(id, ts, actor_user_id, machine_id, action, detail, prev_hash),
+        FORMAT_TERM => {
+            let Some(hub_id) = hub_id else {
+                return Err(AerieError::Storage(format!(
+                    "audit row {id} claims a term and names no hub"
+                )));
+            };
+            let Some(epoch) = epoch else {
+                return Err(AerieError::Storage(format!(
+                    "audit row {id} claims a term and names no epoch"
+                )));
+            };
+            row_hash_term(
+                id,
+                ts,
+                actor_user_id,
+                machine_id,
+                action,
+                detail,
+                prev_hash,
+                hub_id,
+                epoch,
+            )
+        }
+        other => Err(AerieError::Storage(format!(
+            "audit row {id} declares hash format {other}, which this build does not know"
+        ))),
+    }
+}
+
+/// The hash of a row that names no term.
 fn row_hash(
     id: i64,
     ts: i64,
@@ -289,6 +401,33 @@ fn row_hash(
         "action": action,
         "detail": detail,
         "prev_hash": prev_hash,
+    }))
+}
+
+/// The hash of a row that names the term that wrote it.
+#[allow(clippy::too_many_arguments)]
+fn row_hash_term(
+    id: i64,
+    ts: i64,
+    actor_user_id: Option<&str>,
+    machine_id: Option<&str>,
+    action: &str,
+    detail: &Value,
+    prev_hash: &str,
+    hub_id: &str,
+    epoch: i64,
+) -> Result<String> {
+    aerie_core::canonical::canonical_sha256_hex(&json!({
+        "id": id,
+        "ts": ts,
+        "actor_user_id": actor_user_id,
+        "machine_id": machine_id,
+        "action": action,
+        "detail": detail,
+        "prev_hash": prev_hash,
+        "hub_id": hub_id,
+        "epoch": epoch,
+        "format": FORMAT_TERM,
     }))
 }
 
@@ -389,6 +528,107 @@ mod tests {
         let report = verify_chain(store.pool()).await.unwrap();
         assert!(!report.ok);
         assert_eq!(report.first_bad_id, Some(1));
+        store.close().await;
+    }
+
+    /// Sets the term, holding the test lock only while the slot is written.
+    ///
+    /// The lock is a `std::sync` mutex and a test is an async context, so it is
+    /// taken and released around the write rather than held across an await.
+    fn set_term(hub_id: &str, epoch: i64) {
+        let _lock = term::lock_for_test();
+        term::set(hub_id, epoch);
+    }
+
+    /// Clears the term, holding the test lock only while the slot is written.
+    fn clear_term() {
+        let _lock = term::lock_for_test();
+        term::clear();
+    }
+
+    /// Clears the process-wide term when the test ends, whatever it did.
+    struct TermGuard;
+
+    impl Drop for TermGuard {
+        fn drop(&mut self) {
+            clear_term();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_row_from_a_hub_names_its_term() {
+        let _guard = TermGuard;
+        let store = Store::open_memory().await.unwrap();
+        set_term("hub-a", 4);
+        append_audit(store.pool(), None, None, "job.start", &json!({"x": 1}))
+            .await
+            .unwrap();
+        let rows = rows_after(store.pool(), 0, 10).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].hub_id.as_deref(), Some("hub-a"));
+        assert_eq!(rows[0].epoch, Some(4));
+        assert_eq!(rows[0].format, FORMAT_TERM);
+
+        clear_term();
+        append_audit(store.pool(), None, None, "job.exit", &json!({"x": 2}))
+            .await
+            .unwrap();
+        let rows = rows_after(store.pool(), 0, 10).await.unwrap();
+        assert_eq!(rows[1].hub_id, None, "a termless write claimed a term");
+        assert_eq!(rows[1].epoch, None);
+        assert_eq!(rows[1].format, FORMAT_TERMLESS);
+
+        // The two formats live in one chain, and each row is checked in its own.
+        let report = verify_chain(store.pool()).await.unwrap();
+        assert!(report.ok, "{report:?}");
+        assert_eq!(report.count, 2);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_term_cannot_be_reassigned_without_breaking_the_chain() {
+        let _guard = TermGuard;
+        let store = Store::open_memory().await.unwrap();
+        set_term("hub-a", 1);
+        append_audit(store.pool(), None, None, "job.start", &json!({}))
+            .await
+            .unwrap();
+        sqlx::query("DROP TRIGGER audit_events_no_update")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        // The term is inside the hash, so moving an action to another term is
+        // tampering and not bookkeeping.
+        sqlx::query("UPDATE audit_events SET epoch = 2 WHERE id = 1")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let report = verify_chain(store.pool()).await.unwrap();
+        assert!(!report.ok);
+        assert_eq!(report.first_bad_id, Some(1));
+        clear_term();
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_row_that_claims_a_term_and_names_none_is_refused() {
+        let _guard = TermGuard;
+        let store = Store::open_memory().await.unwrap();
+        set_term("hub-a", 2);
+        append_audit(store.pool(), None, None, "job.start", &json!({}))
+            .await
+            .unwrap();
+        sqlx::query("DROP TRIGGER audit_events_no_update")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE audit_events SET hub_id = NULL WHERE id = 1")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let report = verify_chain(store.pool()).await.unwrap();
+        assert!(!report.ok, "a row claimed format 2 and named no hub");
+        clear_term();
         store.close().await;
     }
 

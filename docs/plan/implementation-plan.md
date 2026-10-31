@@ -4325,6 +4325,8 @@ notification channel, and where fuzzing runs — are decided in
 | 130 | The identity rule could not survive a second author, and would have failed the gate on the first merged contribution. | `check-identity.sh` allowed exactly one address, so the first commits by a team member would have failed the gate on `main` — and the two ways around that were both wrong: squash-merging the change under the project identity misattributes authorship, and asking the contributor to commit as somebody else is a fake. The rule is an allow list with names in it now: the project identity plus `AERIE_CONTRIBUTOR_EMAILS`, which names contributors when their first change is accepted. An unknown address still fails, so the check keeps the power it had. `CONTRIBUTING.md` carries the rule and the reason. Found while resolving the first pull request from a second person. | 7.31, 7.49.105 |
 | 131 | The identity check failed on the merge commit that closed the first pull request. | `git log HEAD` scans every commit, and a hosting service writes a merge commit under its own identity, so `noreply@github.com` appeared the moment the first pull request was merged and the gate on `main` went red. The merge commit is not a person's work: it has two parents, and it introduces no content of its own beyond conflict resolution. The rule now accepts the host's merge identity **for a merge commit only** (`--merges`, which by definition means two or more parents) and holds every non-merge commit — including a squash merge — to the named-person rule. Proven both ways: with the host identity removed the check names `noreply@github.com`, and with the contributor removed it names `jesse@glacken.us`. | 7.31, 7.49.106 |
 | 132 | The two frozen-group tests failed about one run in three, on a `/proc` read rather than on the product. | After a run of the desktop work, the agent suite failed `the_egress_revoke_runs_before_the_stop` with `/proc says Some('D') after the stop`, then passed alone and in six parallel targeted runs — and a later full run failed it again, plus `a_missing_cgroup_file_still_freezes_the_group`. The cause is a question asked of the wrong source: `waitpid(WUNTRACED)` had already reported the stop, and the test then polled `/proc/<pid>/stat` for `T` for thirty seconds while the task sat in an uninterruptible wait, which container load makes common. The wait now returns what the kernel reported, because that is the authoritative statement that the stop happened, and the third test uses the same wait instead of polling `/proc` on its own. Three full runs of 266 tests pass afterwards. | 7.31, 7.49.108 |
+| 133 | The lease had an epoch and nothing wrote it down, so two hubs could not be told apart after the fact. | ADR 0014 says every row a hub writes carries the term it acted under and that `audit_events` gains a `hub_id`; the counter existed and no row named it. `crates/store/src/term.rs` is the term of the process: `serve` sets it after the lease is taken and before the listener binds, and clears it when the term ends. `audit_events` gains `hub_id`, `epoch`, and `format`, and `jobs` gains `epoch`, stamped when the job is recorded. The term is inside the hash, so `format` says which hash a row carries — a row from before the columns hashes without them and still verifies, and a row that names a term cannot have that term changed without breaking the chain, which is measured by an `UPDATE` that makes `verify` name the row. A writer with no term writes `NULL`: the command line and the standalone `api` listener own no term, and saying so is more useful than inventing one. | 7.31, 7.49.109 |
+| 134 | `next_queued` says "oldest" and does not order two jobs queued in the same second. | The order is `created_at, id`, and `created_at` is whole seconds, so the tie-break is a random UUID: two jobs queued in the same second come out in an arbitrary order. A test written during the term work assumed first-in-first-out and failed under the full suite while passing alone, which is how the assumption was found — the test was the thing that was wrong, and the doc comment was the thing that invited it. Nothing in the product depends on the order of two jobs queued in the same second, so the fix is two sentences on the function and a test that reads the columns per job instead of through the queue. An ordered queue would need a sequence column, and that is a change to make when something needs it. | 7.31, 7.49.110 |
 #### 7.49.3 Rules a later phase must not undo
 
 1. A job is an argument vector. A shell string goes to the classifier as a string and is R3 by default.
@@ -9426,4 +9428,71 @@ The temptation was to raise the timeout, and it would have hidden the flake for 
 passes when the machine is quiet and fails when it is busy teaches the operator to re-run the gate, which
 is the habit that lets a real failure through. The row is the record; the third run of three is the
 evidence.
+
+#### 7.49.109 The term that was not written down
+
+The lease has counted terms since the failover work: a row named `hub`, an epoch that increments on every
+takeover, and a hub that stops serving the moment it cannot renew. The ADR said one more thing, in the same
+paragraph and in a sentence that was easy to read past: every row a hub writes carries the term it acted
+under, and the audit table names the hub.
+
+It did not. The counter existed, the failover script proved it incremented, and no row anywhere recorded
+which term produced it. The consequence is quiet and expensive. A job queued by a hub whose lease had
+already expired looks exactly like a job queued by the hub that owns the queue — and when that turns up as
+a duplicate dispatch during a failover, the first hour goes into the scheduler, which is not where the
+answer is.
+
+There are two ways to fix that, and the difference is whether the answer is trustworthy later. Put the hub
+identifier in the audit row and leave the hash alone: simple, and the column is then the one thing in the
+table that anyone with database access can edit without breaking the chain. That is exactly the objection
+the chain exists to answer. So the term goes inside the hash, and the price is that the hash function
+changes — which needs a way for old rows to keep verifying.
+
+That is what `format` is for. A row written before these columns hashes over the seven fields it always
+hashed and carries `format = 1`. A row that names a term hashes over those seven plus the hub, the epoch,
+and the format and carries `format = 2`. `verify_chain` reads the format and picks the function, so a chain
+that starts in one era and continues into the other verifies end to end — the property a migration has to
+have, because the alternative is re-signing history and calling it a fix.
+
+Two smaller decisions followed. A row that claims `format = 2` and names no hub is refused, and
+`verify_chain` treats a row whose hash cannot be recomputed as a bad row rather than as a failed check:
+an operator wants the report that names it. And a process that holds no term writes `NULL` rather than a
+placeholder — the command line, the standalone `api` listener, and every test are the operator's own
+processes, and `NULL` is the honest record of a writer that owned no queue.
+
+What the columns buy, concretely: a job carries the term that queued it, and the dispatch logs a warning
+when the term doing the dispatch is a different one. A failover is allowed to dispatch work the previous
+term queued — the standby owns the queue when it takes the lease — and that is precisely why the
+difference has to be visible instead of inferred.
+
+One more thing the columns make possible, and do not yet do: the operator surface shows which hub holds
+which term, and it could show which term queued a job. That is a display, and the display is where the
+next reader will want it.
+
+The measurement is four tests: a row from a hub names its term and a termless row does not, in one chain
+that verifies; an `UPDATE` that moves a row to another epoch makes `verify` name that row; a row that
+claims a term and names none is a bad row; and a job queued by a hub carries the epoch while a job queued
+by the command line carries `NULL`. The first version of those tests raced, because the term is one slot
+per process and a test binary runs tests in parallel — the lock the tests now take is the same lesson the
+acting-account slot taught in row 123.
+
+#### 7.49.110 Oldest is a weaker word than it looks
+
+`next_queued` is documented as returning "the oldest queued job", and its order is `created_at, id`. The
+timestamps are whole seconds — every store in this project writes `now_unix()` — so two jobs queued in the
+same second are exactly as old as each other, and the identifier that breaks the tie is a random UUID.
+
+A test written during the term work queued two jobs and asserted that the first one came back first. It
+passed on its own, and under the full suite it failed about half the time, because whether the stamped job
+or the plain job came back depended on which random identifier sorted lower.
+
+The product is fine here: nothing needs first-in-first-out inside one second, and a dispatch order that is
+arbitrary between two jobs queued in the same tick is the same order a human would call simultaneous. The
+defect is in the words. "Oldest" reads like a guarantee, and the guarantee it actually makes is "no job
+queued later than another is dispatched first", which is true and much narrower.
+
+So the function says what it does now, including what it would take to do more — a sequence column, which
+is a change to make when something needs it — and the test reads the term of each job by identifier
+instead of inferring it from the queue order. Which is also the reading an operator wants: the question was
+"which term queued this row", and the queue is not what answers it.
 

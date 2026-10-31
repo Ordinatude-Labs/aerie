@@ -177,17 +177,26 @@ pub struct QueuedJob {
     /// The container request: `None`, `Some("")` for the agent's default image,
     /// or `Some(image)`.
     pub container: Option<String>,
+    /// The term that queued the job, when a hub queued it.
+    pub epoch: Option<i64>,
 }
 
 /// Returns the oldest queued job for a machine.
+///
+/// The order is `created_at` and then the identifier, and `created_at` is whole
+/// seconds: two jobs queued in the same second are equally old and the tie is
+/// broken by an identifier that is random. That is not first-in-first-out within
+/// a second, and nothing in the product needs it to be — but a caller that does
+/// need an order has to say so with a sequence column, because this one cannot
+/// be read out of the row.
 ///
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
 pub async fn next_queued(pool: &AnyPool, machine_id: &str) -> Result<Option<QueuedJob>> {
     let row = sqlx::query(
-        "SELECT id, argv_json, cwd, risk_class, network_policy, container, container_image \
-         FROM jobs WHERE machine_id = $1 AND status = 'queued' ORDER BY created_at, id LIMIT 1",
+        "SELECT id, argv_json, cwd, risk_class, network_policy, container, container_image, \
+         epoch FROM jobs WHERE machine_id = $1 AND status = 'queued' ORDER BY created_at, id LIMIT 1",
     )
     .bind(machine_id)
     .fetch_optional(pool)
@@ -211,6 +220,7 @@ pub async fn next_queued(pool: &AnyPool, machine_id: &str) -> Result<Option<Queu
             .then(|| row.try_get::<Option<String>, _>("container_image"))
             .transpose()?
             .map(|image| image.unwrap_or_default()),
+        epoch: row.try_get("epoch")?,
     }))
 }
 
@@ -693,7 +703,7 @@ pub async fn create_job(pool: &AnyPool, job: &NewJob<'_>, job_id: &str) -> Resul
     sqlx::query(
         "INSERT INTO jobs (id, machine_id, conversation_id, kind, argv_json, cwd, env_json, \
          risk_class, network_policy, status, requested_by, created_at, container, \
-         container_image) VALUES ($1, $2, $3, 'exec', $4, $5, $6, $7, $8, 'queued', $9, $10, $11, $12) \
+         container_image, epoch) VALUES ($1, $2, $3, 'exec', $4, $5, $6, $7, $8, 'queued', $9, $10, $11, $12, $13) \
          ON CONFLICT (id) DO NOTHING",
     )
     .bind(job_id)
@@ -708,6 +718,7 @@ pub async fn create_job(pool: &AnyPool, job: &NewJob<'_>, job_id: &str) -> Resul
     .bind(now_unix())
     .bind(i64::from(job.container.is_some()))
     .bind(job.container.unwrap_or(""))
+    .bind(crate::term::current().map(|term| term.epoch))
     .execute(pool)
     .await?;
     Ok(())
@@ -1080,6 +1091,56 @@ mod tests {
 
     fn argv() -> Vec<String> {
         vec!["uname".to_owned(), "-a".to_owned()]
+    }
+
+    /// Clears the process-wide term when the test ends.
+    struct TermGuard;
+
+    impl Drop for TermGuard {
+        fn drop(&mut self) {
+            let _lock = crate::term::lock_for_test();
+            crate::term::clear();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_job_queued_by_a_hub_names_its_term() {
+        let _guard = TermGuard;
+        let (store, _dir, machine) = store_with_machine().await;
+        {
+            let _lock = crate::term::lock_for_test();
+            crate::term::set("hub-a", 5);
+        }
+        let stamped = new_job(store.pool(), &machine).await;
+        {
+            let _lock = crate::term::lock_for_test();
+            crate::term::clear();
+        }
+        let plain = new_job(store.pool(), &machine).await;
+
+        // Two jobs queued in the same second are equally old, and `next_queued`
+        // breaks that tie by identifier, so the columns are read per job rather
+        // than through the queue order.
+        for (id, want) in [(&stamped, Some(5_i64)), (&plain, None)] {
+            let epoch: Option<i64> = sqlx::query_scalar("SELECT epoch FROM jobs WHERE id = $1")
+                .bind(id)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+            assert_eq!(epoch, want, "job {id} carries the wrong term");
+        }
+
+        // And the queue hands the term to the dispatcher, which is what makes a
+        // cross-term dispatch visible.
+        sqlx::query("UPDATE jobs SET status = 'running' WHERE id = $1")
+            .bind(&plain)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let queued = next_queued(store.pool(), &machine).await.unwrap().unwrap();
+        assert_eq!(queued.id, stamped);
+        assert_eq!(queued.epoch, Some(5));
+        store.close().await;
     }
 
     async fn insert_machine(store: &Store, id: &str) {

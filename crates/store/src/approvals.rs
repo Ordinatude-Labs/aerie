@@ -487,7 +487,7 @@ pub async fn consume_and_queue(
     sqlx::query(
         "INSERT INTO jobs (id, machine_id, conversation_id, kind, argv_json, cwd, env_json, \
          risk_class, network_policy, status, requested_by, approval_id, created_at, container, \
-         container_image) VALUES ($1, $2, $3, 'exec', $4, $5, $6, $7, $8, 'queued', $9, $10, $11, $12, $13) \
+         container_image, epoch) VALUES ($1, $2, $3, 'exec', $4, $5, $6, $7, $8, 'queued', $9, $10, $11, $12, $13, $14) \
          ON CONFLICT (id) DO NOTHING",
     )
     .bind(job_id)
@@ -506,6 +506,7 @@ pub async fn consume_and_queue(
     // nothing downstream can tell the difference.
     .bind(i64::from(job.container.is_some()))
     .bind(job.container.unwrap_or(""))
+    .bind(crate::term::current().map(|term| term.epoch))
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;

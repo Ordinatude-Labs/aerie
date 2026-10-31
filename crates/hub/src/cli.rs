@@ -5754,6 +5754,11 @@ async fn serve(
     // The lease is taken before the port opens. A hub that is not the hub must
     // not accept a connection, not even to refuse it.
     let lease = crate::hub_lease::hold(store, lease_wait).await?;
+    // From here on this process acts under a term, and every row it writes names
+    // it: the audit chain and the jobs it queues. The slot is set before the
+    // listener binds, so no connection is served by a process that has not yet
+    // said which term it is in (ADR 0014).
+    aerie_store::term::set(&lease.holder, lease.epoch);
     let listener = crate::transport::bind(address, allow_remote || tls.is_some()).await?;
     let local = listener
         .local_addr()
@@ -5839,6 +5844,9 @@ async fn serve(
     }
     let _ = crate::admin::remove_socket(data_dir);
     lease.release(store).await;
+    // The term ended with the lease. A row written after this point names none,
+    // which is the honest answer: this process is no longer a hub.
+    aerie_store::term::clear();
     result
 }
 

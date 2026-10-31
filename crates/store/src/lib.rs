@@ -53,6 +53,7 @@ pub mod retrospective;
 pub mod schedules;
 pub mod secret_store;
 pub mod tasks;
+pub mod term;
 #[cfg(feature = "tpm")]
 pub mod tpm;
 pub mod triggers;
@@ -68,6 +69,7 @@ pub use master_key::{Availability, KeyMethod};
 pub use pool::Store;
 pub use recovery::RecoveryKey;
 pub use secret_store::{MasterKey, SecretStore};
+pub use term::Term;
 
 /// Helpers for tests in other crates.
 ///
