@@ -698,6 +698,25 @@ fn local_hostname() -> String {
 ///
 /// Returns [`AerieError::Storage`] when the insert fails.
 pub async fn create_job(pool: &AnyPool, job: &NewJob<'_>, job_id: &str) -> Result<()> {
+    create_job_epoch(
+        pool,
+        job,
+        job_id,
+        crate::term::current().map(|term| term.epoch),
+    )
+    .await
+}
+
+/// Records a job under a named term, or under none.
+///
+/// The term is a parameter so that a test can say which term it means without
+/// setting the process slot, which every other test in the binary shares.
+async fn create_job_epoch(
+    pool: &AnyPool,
+    job: &NewJob<'_>,
+    job_id: &str,
+    epoch: Option<i64>,
+) -> Result<()> {
     let argv_json =
         serde_json::to_string(job.argv).map_err(|e| AerieError::Invalid(format!("argv: {e}")))?;
     sqlx::query(
@@ -718,7 +737,7 @@ pub async fn create_job(pool: &AnyPool, job: &NewJob<'_>, job_id: &str) -> Resul
     .bind(now_unix())
     .bind(i64::from(job.container.is_some()))
     .bind(job.container.unwrap_or(""))
-    .bind(crate::term::current().map(|term| term.epoch))
+    .bind(epoch)
     .execute(pool)
     .await?;
     Ok(())
@@ -1093,30 +1112,14 @@ mod tests {
         vec!["uname".to_owned(), "-a".to_owned()]
     }
 
-    /// Clears the process-wide term when the test ends.
-    struct TermGuard;
-
-    impl Drop for TermGuard {
-        fn drop(&mut self) {
-            let _lock = crate::term::lock_for_test();
-            crate::term::clear();
-        }
-    }
-
     #[tokio::test]
     async fn a_job_queued_by_a_hub_names_its_term() {
-        let _guard = TermGuard;
         let (store, _dir, machine) = store_with_machine().await;
-        {
-            let _lock = crate::term::lock_for_test();
-            crate::term::set("hub-a", 5);
-        }
-        let stamped = new_job(store.pool(), &machine).await;
-        {
-            let _lock = crate::term::lock_for_test();
-            crate::term::clear();
-        }
-        let plain = new_job(store.pool(), &machine).await;
+        // The term is named here rather than set in the process slot, because the
+        // slot is shared with every other test in the binary and one clearing it
+        // between the set and the insert is exactly the race that made row 134.
+        let stamped = new_job_epoch(store.pool(), &machine, Some(5)).await;
+        let plain = new_job_epoch(store.pool(), &machine, None).await;
 
         // Two jobs queued in the same second are equally old, and `next_queued`
         // breaks that tie by identifier, so the columns are read per job rather
@@ -1152,6 +1155,30 @@ mod tests {
         .execute(store.pool())
         .await
         .unwrap();
+    }
+
+    /// Records one job under a named term.
+    async fn new_job_epoch(pool: &AnyPool, machine: &str, epoch: Option<i64>) -> String {
+        let id = uuid::Uuid::new_v4().to_string();
+        create_job_epoch(
+            pool,
+            &NewJob {
+                machine_id: machine,
+                conversation_id: None,
+                argv: &argv(),
+                cwd: "/tmp",
+                env_json: "{}",
+                risk_class: "R0",
+                network_policy: "none",
+                requested_by: None,
+                container: None,
+            },
+            &id,
+            epoch,
+        )
+        .await
+        .unwrap();
+        id
     }
 
     async fn new_job(pool: &AnyPool, machine: &str) -> String {

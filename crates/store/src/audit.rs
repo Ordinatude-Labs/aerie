@@ -185,6 +185,31 @@ pub async fn append_audit(
     action: &str,
     detail: &Value,
 ) -> Result<String> {
+    let current = term::current();
+    append_audit_with_term(
+        pool,
+        actor_user_id,
+        machine_id,
+        action,
+        detail,
+        current.as_ref(),
+    )
+    .await
+}
+
+/// Appends one audit row for a named term, or for none.
+///
+/// The term is a parameter and not a read of the process slot so that a test can
+/// say which term it means without racing every other test in the same process:
+/// the slot is one per process, and a test binary runs its tests at once.
+async fn append_audit_with_term(
+    pool: &AnyPool,
+    actor_user_id: Option<&str>,
+    machine_id: Option<&str>,
+    action: &str,
+    detail: &Value,
+    term: Option<&term::Term>,
+) -> Result<String> {
     if action.is_empty() {
         return Err(AerieError::Invalid("empty audit action".to_owned()));
     }
@@ -227,8 +252,7 @@ pub async fn append_audit(
     // another term after the fact. A process that holds no term writes the older
     // format, so a chain that began before the term columns existed still
     // verifies.
-    let term = term::current();
-    let (format, hub_id, epoch) = match &term {
+    let (format, hub_id, epoch) = match term {
         Some(term) => (FORMAT_TERM, Some(term.hub_id.as_str()), Some(term.epoch)),
         None => (FORMAT_TERMLESS, None, None),
     };
@@ -531,45 +555,34 @@ mod tests {
         store.close().await;
     }
 
-    /// Sets the term, holding the test lock only while the slot is written.
-    ///
-    /// The lock is a `std::sync` mutex and a test is an async context, so it is
-    /// taken and released around the write rather than held across an await.
-    fn set_term(hub_id: &str, epoch: i64) {
-        let _lock = term::lock_for_test();
-        term::set(hub_id, epoch);
-    }
-
-    /// Clears the term, holding the test lock only while the slot is written.
-    fn clear_term() {
-        let _lock = term::lock_for_test();
-        term::clear();
-    }
-
-    /// Clears the process-wide term when the test ends, whatever it did.
-    struct TermGuard;
-
-    impl Drop for TermGuard {
-        fn drop(&mut self) {
-            clear_term();
+    /// A term for the tests that write one, with no process slot involved.
+    fn hub_term(hub_id: &str, epoch: i64) -> term::Term {
+        term::Term {
+            hub_id: hub_id.to_owned(),
+            epoch,
         }
     }
 
     #[tokio::test]
     async fn a_row_from_a_hub_names_its_term() {
-        let _guard = TermGuard;
         let store = Store::open_memory().await.unwrap();
-        set_term("hub-a", 4);
-        append_audit(store.pool(), None, None, "job.start", &json!({"x": 1}))
-            .await
-            .unwrap();
+        let term = hub_term("hub-a", 4);
+        append_audit_with_term(
+            store.pool(),
+            None,
+            None,
+            "job.start",
+            &json!({"x": 1}),
+            Some(&term),
+        )
+        .await
+        .unwrap();
         let rows = rows_after(store.pool(), 0, 10).await.unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].hub_id.as_deref(), Some("hub-a"));
         assert_eq!(rows[0].epoch, Some(4));
         assert_eq!(rows[0].format, FORMAT_TERM);
 
-        clear_term();
         append_audit(store.pool(), None, None, "job.exit", &json!({"x": 2}))
             .await
             .unwrap();
@@ -587,12 +600,18 @@ mod tests {
 
     #[tokio::test]
     async fn a_term_cannot_be_reassigned_without_breaking_the_chain() {
-        let _guard = TermGuard;
         let store = Store::open_memory().await.unwrap();
-        set_term("hub-a", 1);
-        append_audit(store.pool(), None, None, "job.start", &json!({}))
-            .await
-            .unwrap();
+        let term = hub_term("hub-a", 1);
+        append_audit_with_term(
+            store.pool(),
+            None,
+            None,
+            "job.start",
+            &json!({}),
+            Some(&term),
+        )
+        .await
+        .unwrap();
         sqlx::query("DROP TRIGGER audit_events_no_update")
             .execute(store.pool())
             .await
@@ -606,18 +625,23 @@ mod tests {
         let report = verify_chain(store.pool()).await.unwrap();
         assert!(!report.ok);
         assert_eq!(report.first_bad_id, Some(1));
-        clear_term();
         store.close().await;
     }
 
     #[tokio::test]
     async fn a_row_that_claims_a_term_and_names_none_is_refused() {
-        let _guard = TermGuard;
         let store = Store::open_memory().await.unwrap();
-        set_term("hub-a", 2);
-        append_audit(store.pool(), None, None, "job.start", &json!({}))
-            .await
-            .unwrap();
+        let term = hub_term("hub-a", 2);
+        append_audit_with_term(
+            store.pool(),
+            None,
+            None,
+            "job.start",
+            &json!({}),
+            Some(&term),
+        )
+        .await
+        .unwrap();
         sqlx::query("DROP TRIGGER audit_events_no_update")
             .execute(store.pool())
             .await
@@ -628,7 +652,6 @@ mod tests {
             .unwrap();
         let report = verify_chain(store.pool()).await.unwrap();
         assert!(!report.ok, "a row claimed format 2 and named no hub");
-        clear_term();
         store.close().await;
     }
 

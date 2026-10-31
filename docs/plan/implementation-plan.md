@@ -4331,6 +4331,8 @@ notification channel, and where fuzzing runs — are decided in
 | 136 | A job that left a process holding its output never finished. | The runner read the job's output until end of file and only then waited for the leader, so a daemon that inherited the pipe — the same `setsid` case — kept it open, and the job appeared to hang until the daemon exited or the timeout fired. Measured at 30 s of test time for a job whose own work took milliseconds. The streams now get a two-second grace after the leader exits and are then abandoned, and the abandonment is recorded as `job.output_abandoned`, so a truncated stream is a fact in the audit chain rather than a silence. | 7.31, 7.49.111 |
 | 137 | A split deployment could not stream a desktop, because the session map is process-local. | `GET /admin/desktop/<session>` called `transport::desktop_open`, which reads the map that only the agent session loop of the `serve` process fills, so an `aerie-hub api` beside a server answered `not found`. The workaround was `serve --api-bind`, which puts the listener in that process — fine for one machine and wrong for a deployment that splits the interface from the agents. The admin channel now carries the stream: `Request::DesktopOpen` answers with `DesktopEvent` lines and takes `DesktopControl` lines on the same connection, the same shape the terminal already uses, and the route tries the local session first and falls back to the relay only when the map has nothing and a listener is there to take it. Proven by running the whole desktop check with the API listener in its own process: a 1024x768 update of 3,145,744 bytes arrived through the relay, and a key event on the view-only session was still refused. | 7.31, 7.49.112 |
 | 138 | A paste was written into the VNC stream as raw text, and the browser had no way to send one. | `on_desktop_clipboard` took the text and wrote its bytes to the desktop stream. The stream is RFB, so a paste is a `ClientCutText` message — a type byte, three bytes of padding, a length, and Latin-1 text — and raw text corrupts the connection from that byte onwards. Nothing caught it because nothing could send a paste: the hub recorded a `desktop.clipboard` transfer and no route ever produced one. The agent now encodes the message and sends it through the input path, so `ClientCutText` is refused on a view-only session like the input it is; text outside Latin-1 and text over 64 KiB are refused with the reason recorded; and the browser sends a paste as a JSON control frame on the desktop socket, which is the only place a control message can live beside opaque RFB bytes. The panel offers the control only when view only is off, and a test proves the button is absent in the default mode and that the text reaches the session in the other. | 7.31, 7.49.113 |
+| 139 | Teams existed as a design and not as a store, so nothing could hold a role or a visibility level. | §7.45 and Phase 13 describe teams, roles as data, role bindings, and visibility levels, and none of it existed: version 1 had one owner and one scope, and `conversations` carried neither a team nor a level. Migration `0062` adds `teams`, `team_members`, `roles`, and `role_bindings`, a `team_id` and a `visibility` on `projects` and `conversations`, and seeds the seven built-in roles as rows rather than as a `match` arm, because a role the accountable person cannot review is a rule hidden in code. `crates/store/src/teams.rs` is the store: a role grants nothing without a binding, a binding grants only on its scope and only while it has not expired and its member is active, a team keeps at least one owner, and `conversations_visible_to` is the single place that decides who reads a conversation — the owner, or an active member of a team the row is shared with, and never a `team_owner` reading another person's private row. Nine tests cover those rules. Not built yet: the UI, invitations, grants, review processes, and federation. | 7.45, 7.49.114 |
+| 140 | The term tests raced because the term is one slot per process. | `term::set` is a process-wide slot, and a test binary runs its tests at once, so an audit test that set a term and then appended a row could lose the term to another test clearing it in between — observed as `a row claimed format 2 and named no hub` passing alone and failing in the full suite. A test lock cannot close the gap, because the gap contains an `await` and a `std` mutex may not be held across one. `append_audit` and `create_job` now take the term through a private helper that names it, the public functions read the slot and pass it on, and the tests say which term they mean. The slot keeps exactly one caller in production and none in a test. | 7.31, 7.49.114 |
 #### 7.49.3 Rules a later phase must not undo
 
 1. A job is an argument vector. A shell string goes to the classifier as a string and is R3 by default.
@@ -9627,4 +9629,54 @@ the browser as a text frame, but nothing produces one yet — the agent does not
 `ServerCutText` messages out of the stream it relays. That is the next slice, and it needs a server-message
 framer on the agent side, which is the same shape as the client framer from row 129 with the types the other
 way round.
+
+#### 7.49.114 Roles, bindings, and the difference between them
+
+Teams have been in the plan since the first draft, described precisely and built not at all, and the reason
+is not laziness: version 1 works because there is exactly one person, and every table that carries data
+carries a scope that has one value. Adding a second person means answering questions the plan had already
+answered on paper and no code had answered.
+
+The first slice answers four of them, and the one that mattered most is the difference between a role and a
+binding. A role is data: a name and a list of strings like `project.approve`. A binding is a grant: this
+member, this role, this scope. They are separate tables because a member with a role and no binding holds
+nothing, and a store that answered "what may this person do" from roles alone would be wrong in the
+permissive direction — the only direction that costs something. The test that proves it is the smallest one
+in the module: bob is an active member, the `reviewer` role is listed for his team, and his permission set
+is empty until a binding exists.
+
+The second is that a grant is bounded. `permissions(member, scope_type, scope_id)` filters on the scope, on
+the member's status, and on the binding's expiry, so a suspended member holds nothing and an expired grant
+holds nothing without anyone remembering to revoke it. Three tests, one per condition, because each is a
+different way to keep access that was meant to end.
+
+The third is that a team always has an owner, and the rule lives in `unbind` rather than in a trigger — the
+same reason the account rule lives in `users`: it is a statement about a set of rows, and SQLite has no
+statement-level trigger that could express it without refusing the change that keeps the team working.
+
+The fourth is the one a team feature is most likely to get wrong in the other direction. `private` is the default
+visibility for a conversation, and a `team_owner` does not read another person's private row. Administration
+is members, roles, and policy; it is not their work. That is enforced in
+`conversations_visible_to` — the only place that answers the question — rather than in the interface, so a
+route added later cannot answer it differently. The role seeds say the same thing by omission:
+`team_owner` holds `members.manage`, `roles.manage`, `team.policy`, and `team.delete`, and no permission
+that reads a record.
+
+Roles are seeded as rows for the reason the plan gives: a role that exists only as a `match` arm cannot be
+reviewed by the person who is accountable for it. `is_builtin` records that a row was seeded and not
+edited; it is not a lock, and a team that edits one has a row that differs from the seed and is audited
+like any other change.
+
+One defect came out of writing the tests, and it was the same shape as row 134. The term tests held a
+process-wide lock around the slot, which is enough while a test only sets and reads a value and not enough
+when the value has to survive an `await` — and a `std` mutex may not be held across one. The audit and job
+append functions now take the term through a private helper that names it, the public functions read the
+slot and pass it on, and the tests say which term they mean. The lock was the wrong instrument, not a
+missing one.
+
+What this slice does not do is as important as what it does. There is no interface, no invitation, no
+provider grant, no review process, and no federation — those are the rest of Phase 13. What exists is the
+part that everything else stands on: a place to put a role, a place to put a grant, and one function that
+decides who reads a conversation. Every later slice adds to it instead of replacing it, which is what the
+plan promised when it said the change would be additive.
 

@@ -53,6 +53,7 @@ pub mod retrospective;
 pub mod schedules;
 pub mod secret_store;
 pub mod tasks;
+pub mod teams;
 pub mod term;
 #[cfg(feature = "tpm")]
 pub mod tpm;

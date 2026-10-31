@@ -33,10 +33,11 @@ static TERM: RwLock<Option<Term>> = RwLock::new(None);
 
 /// Serialises the tests that set the term.
 ///
-/// The slot is per process, and a test binary runs its tests in parallel, so a
-/// test that sets a term and then reads one back would race another test that
-/// clears it. The lock is one per process and it is taken by every test that
-/// touches the slot.
+/// The slot is per process, and a test binary runs its tests in parallel. Only
+/// this module's own tests use it: the store's other tests take the term as a
+/// parameter instead, because a lock cannot be held across an `await` and a test
+/// that sets the slot and then writes a row has exactly that gap (plan §7.49.109,
+/// §7.49.114).
 #[cfg(test)]
 static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
