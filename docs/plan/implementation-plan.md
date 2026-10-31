@@ -4321,9 +4321,10 @@ notification channel, and where fuzzing runs — are decided in
 | 126 | `aerie-hub api` cannot serve a desktop stream, because the session map lives in the process that runs `serve`. | `GET /admin/desktop/<session>` called `transport::desktop_open`, which reached `send_to_machine`, which read the `OnceLock` map that only the agent session loop of the `serve` process fills. In the `api` process that map is empty, so every stream was refused with `not found: the machine … has no open session`. The four route tests passed because they build a context inside one process and cannot see a process boundary. `serve` now takes `--api-bind` and `--allow-origin` and starts the API listener in its own process beside the scheduler and the notifier, and aborts it on exit in the same way. The route and the sessions now share a map. `api` stays, and its doc comment says a desktop stream needs `serve --api-bind`. The first run that reached the agent found a second fault in the same path: the container port proxy accepts a connection before the VNC server listens, so the agent's connect succeeded and the first read returned end of file, and the stream closed. The agent now peeks for the server's first byte before it accepts the connection, and `scripts/desktop-e2e.sh` delivers `RFB 003.008` through the route. | 7.31, 7.49.102 |
 | 127 | The identity check failed on a clone that had merely fetched a pull request. | `check-identity.sh` scanned `git log --branches --remotes`, which reads every ref in the clone. A contributor's pull-request branch is fetched into `refs/remotes`, so the first time this clone looked at one, the gate failed with `jesse@glacken.us` — an email that has never been in this project's history and never will be unless that pull request lands. The check reads `HEAD` now: the rule is about the commits being merged, and a fetched branch is not history. Scoping it this way also keeps the rule sharp for its real case, because a branch that carries a foreign identity fails as soon as it is checked out. Found by the gate, immediately after fetching a pull request to review it. | 7.31, 7.49.103 |
 | 128 | The browser client could not open a stream at all: it offered one subprotocol and the hub echoed another. | The page offered `aerie.desktop.<ticket>` and the hub replies with the bare `aerie.desktop`, which is deliberate — the response header is logged by proxies, so the ticket must not be in it. A browser rejects an upgrade whose selected subprotocol it did not offer, and the stdlib Python client did not, which is why the route tests and the first end-to-end script both passed. `session.ts` now offers both names; the ticket is still never echoed. Verified against Chromium directly: ticket only is refused, both is accepted with `aerie.desktop`. Found by the first headless-browser run (row 130). | 7.31, 7.49.104 |
-| 129 | A view-only desktop could not be viewed, because the RFB handshake needs client frames. | `desktop_input` is refused for a read-only session, and the agent treats every client frame as input. An RFB client must send `SetPixelFormat` and `FramebufferUpdateRequest` before any update arrives, so a view-only session receives nothing at all — the mode that exists to make watching safe is a mode in which nothing can be watched. The end-to-end check works around it by opening the session with `--input` while the page sends no key or pointer event, and the gap is recorded rather than hidden. The fix is a protocol decision: view-only should refuse key and pointer messages and allow the control messages, which means the agent has to know which RFB message it is relaying. Found by the browser run, in the same hour as the tunnel that could not reach a machine. | 7.31, 7.49.104 |
+| 129 | A view-only desktop could not be viewed, because the RFB handshake needs client frames. | `desktop_input` was refused for a read-only session, and the agent treated every client frame as input. An RFB client must answer the server's version, choose a security type, send its shared-desktop flag, and then send `SetPixelFormat`, `SetEncodings`, and `FramebufferUpdateRequest` — only after that does the server send a pixel — so a view-only session received nothing at all: the mode that exists to make watching safe was a mode in which nothing could be watched. The agent now reads the client stream and decides per message: the three handshake writes and the three control types are relayed, `KeyEvent`, `PointerEvent`, and `ClientCutText` are refused, and a message type it cannot measure breaks the session for good, because a stream whose boundaries are lost could hide a key event after one unknown byte. Two end-to-end proofs: the hub route delivers a full 1024x768 update (3,145,744 bytes) on a session the agent opened `read_only: true` while refusing a key event sent in the same stream, and a headless Chromium on the same kind of session drew 138,341 distinct colours. The first attempt also hung, because a client must echo the version before the server sends its security types — a step the old client skipped because it never had to finish a handshake. | 7.31, 7.49.104, 7.49.107 |
 | 130 | The identity rule could not survive a second author, and would have failed the gate on the first merged contribution. | `check-identity.sh` allowed exactly one address, so the first commits by a team member would have failed the gate on `main` — and the two ways around that were both wrong: squash-merging the change under the project identity misattributes authorship, and asking the contributor to commit as somebody else is a fake. The rule is an allow list with names in it now: the project identity plus `AERIE_CONTRIBUTOR_EMAILS`, which names contributors when their first change is accepted. An unknown address still fails, so the check keeps the power it had. `CONTRIBUTING.md` carries the rule and the reason. Found while resolving the first pull request from a second person. | 7.31, 7.49.105 |
 | 131 | The identity check failed on the merge commit that closed the first pull request. | `git log HEAD` scans every commit, and a hosting service writes a merge commit under its own identity, so `noreply@github.com` appeared the moment the first pull request was merged and the gate on `main` went red. The merge commit is not a person's work: it has two parents, and it introduces no content of its own beyond conflict resolution. The rule now accepts the host's merge identity **for a merge commit only** (`--merges`, which by definition means two or more parents) and holds every non-merge commit — including a squash merge — to the named-person rule. Proven both ways: with the host identity removed the check names `noreply@github.com`, and with the contributor removed it names `jesse@glacken.us`. | 7.31, 7.49.106 |
+| 132 | The two frozen-group tests failed about one run in three, on a `/proc` read rather than on the product. | After a run of the desktop work, the agent suite failed `the_egress_revoke_runs_before_the_stop` with `/proc says Some('D') after the stop`, then passed alone and in six parallel targeted runs — and a later full run failed it again, plus `a_missing_cgroup_file_still_freezes_the_group`. The cause is a question asked of the wrong source: `waitpid(WUNTRACED)` had already reported the stop, and the test then polled `/proc/<pid>/stat` for `T` for thirty seconds while the task sat in an uninterruptible wait, which container load makes common. The wait now returns what the kernel reported, because that is the authoritative statement that the stop happened, and the third test uses the same wait instead of polling `/proc` on its own. Three full runs of 266 tests pass afterwards. | 7.31, 7.49.108 |
 #### 7.49.3 Rules a later phase must not undo
 
 1. A job is an argument vector. A shell string goes to the classifier as a string and is R3 by default.
@@ -9353,3 +9354,76 @@ person is.
 The cost is one more thing a maintainer must remember: a merge made with the merge button passes, and
 a squash merge by an unnamed author does not. The check says which address failed, so the fix is
 visible in the message rather than in somebody's memory of this section.
+
+#### 7.49.107 The mode that could watch
+
+View only refused every byte a viewer sent. The rule was one line, it was easy to read, and it made the
+safe mode empty: RFB is a conversation, and the client speaks first.
+
+Four writes come from the client before a pixel travels back. It answers the server's version, chooses a
+security type, says whether it wants a shared desktop, and then sends `SetPixelFormat`, `SetEncodings`,
+and `FramebufferUpdateRequest`. A session that refuses all of it sits at the greeting until it is closed,
+which is exactly what the browser run showed — a black canvas and no error.
+
+So the agent has to know what it is relaying, and the stream divides cleanly into three kinds. The three
+handshake writes describe the client, not the machine. The three control messages describe the response:
+which format, which encodings, which rectangle. The three input messages change the machine: `KeyEvent`,
+`PointerEvent`, `ClientCutText`. Relay the first six, refuse the last three. That is the whole protocol
+change, and the shape of it is a table rather than a judgement.
+
+The first attempt at the table hung, and the way it hung is worth keeping. The client read twelve bytes —
+the greeting — and then waited for four minutes while the server waited for it. A trace line reading
+`frame 12 bytes, have 12, want 12` said the reading side was fine, and the answer had been sitting in the
+same directory the whole time: the prober that waits for a desktop to boot sends `RFB 003.008\n` before it
+reads the security types, because the client's version echo is what unblocks the server. The classifier had
+no category for it, so the version line was refused as an unknown message, the session was marked broken,
+and only the greeting got through. A handshake is not a message type, and a filter written around message
+types has to be told that the conversation starts three writes earlier.
+
+Two rules came out of writing it down. The handshake is relayed as it arrives, one write at a time —
+buffering the whole preamble would deadlock for the same reason — so the version goes out and the security
+list comes back. And an unplaceable type is refused **for the session**, not skipped. The classifier finds
+where a message ends by knowing what it is; a type it does not know leaves it unable to measure, and one
+unknown byte before a `KeyEvent` would turn the key event into payload. Losing the map between messages and
+bytes is the end of the session, which is the only fail-closed answer available.
+
+The proof is two runs. `scripts/desktop-e2e.sh` finishes the handshake through the hub route on a session
+the agent opened `read_only: true`, sends one key event between the control messages, receives a 1024x768
+update of 3,145,744 bytes, and then checks the agent's log for the refusal — so the same stream both paints
+and refuses. `scripts/desktop-browser-e2e.sh` no longer opens its session with `--input`: the browser drew
+138,341 distinct colours through a session the agent was filtering, which is the mode the feature was
+supposed to have on the first day.
+
+The filter is in the agent and not the hub, for the reason every other control is in the agent: the page's
+own view-only switch is a courtesy that stops events being sent, and a browser that ignored it, a hub bug,
+or a forged hub message must still not be able to type into a machine.
+
+#### 7.49.108 Two ways to ask whether a process stopped
+
+The frozen-group tests read the same fact two ways and disagreed with themselves.
+
+`freeze` sends `SIGSTOP` to a process group, and a test then asks whether the group stopped. The first
+answer comes from `waitpid` with `WUNTRACED`: the kernel raises that event *because* the child stopped, so
+a report of `status.stopped()` is the kernel saying so. The second answer comes from `/proc/<pid>/stat`,
+which reports what the task looks like at the instant it is read.
+
+Those are not the same question, and the difference is not academic. A task in an uninterruptible wait is
+reported `D`, and `SIGSTOP` is only observed when it leaves that wait. On an idle machine the task leaves
+at once and the two answers agree. On a machine running a workspace suite beside a container runtime, the
+task can sit in `D` for longer than the thirty seconds the test allowed — and the test failed while the
+product had done exactly what it promised.
+
+It failed twice, in two tests, out of six full runs, with the message `some D after the stop`. Six
+parallel runs of the freeze tests alone never reproduced it, which is the shape of a load-dependent
+observation rather than a bug in the code under test.
+
+So the tests now ask the kernel the question it is answering. `wait_stopped` returns whether `waitpid`
+reported a stop, and the three tests that wait for one use it. The `/proc` read stays where it carries
+information the wait cannot: `verify` still counts live processes through it, and the resume test still
+waits for the state to leave `T`.
+
+The temptation was to raise the timeout, and it would have hidden the flake for a while. A test that
+passes when the machine is quiet and fails when it is busy teaches the operator to re-run the gate, which
+is the habit that lets a real failure through. The row is the record; the third run of three is the
+evidence.
+

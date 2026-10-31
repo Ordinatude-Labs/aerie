@@ -40,6 +40,7 @@ mod nft;
 #[cfg(unix)]
 mod persist;
 mod pinned;
+mod rfb;
 mod runner;
 mod sandbox;
 mod seccomp;

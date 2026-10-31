@@ -33,6 +33,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 
 use crate::config::AgentConfig;
+use crate::rfb;
 use crate::runner::{self, JobSpec, RunnerEvent};
 
 // The terminal is a Unix feature. The module lives beside the transport so the
@@ -1210,6 +1211,11 @@ struct DesktopConnection {
 struct DesktopHandle {
     terminal_id: String,
     read_only: bool,
+    /// The reader that tells a control message from an input message.
+    ///
+    /// Only a view-only session needs it, but it is built for every session so
+    /// that the field never changes shape; a writable session never looks at it.
+    framer: std::sync::Arc<std::sync::Mutex<rfb::Framer>>,
     commands: tokio::sync::mpsc::UnboundedSender<DesktopCommand>,
 }
 
@@ -1240,22 +1246,54 @@ impl DesktopHandle {
             })
     }
 
-    /// Sends user input, or refuses a view-only session.
+    /// Sends client bytes to the desktop, or filters them on a view-only session.
     ///
     /// This is the one security control of the desktop: a session opened
-    /// without `input` must never reach the machine.
+    /// without `input` must never reach the machine with a message that changes
+    /// it. Refusing every byte would be simpler and would also be wrong — RFB
+    /// asks the client for a pixel format, an encoding list, and an update
+    /// request before the server sends anything, so a session that refuses
+    /// everything shows a black rectangle for ever. The bytes are therefore cut
+    /// into messages by [`rfb::Framer`], the control messages are relayed, and
+    /// the input messages are not.
     ///
     /// # Errors
     ///
-    /// Returns [`AerieError::PolicyDenied`] for a view-only session, and
-    /// [`AerieError::NotFound`] when the connection has already ended.
+    /// Returns [`AerieError::PolicyDenied`] when an input message was refused or
+    /// the stream could no longer be read, and [`AerieError::NotFound`] when the
+    /// connection has already ended.
     fn input(&self, data: Vec<u8>) -> Result<()> {
-        if self.read_only {
-            return Err(AerieError::PolicyDenied(
-                "this desktop is view only, so input is refused".to_owned(),
-            ));
+        if !self.read_only {
+            return self.write(data);
         }
-        self.write(data)
+        let (relay, broken) = {
+            let mut framer = match self.framer.lock() {
+                Ok(framer) => framer,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let relay = framer.push(&data);
+            (relay, framer.is_broken())
+        };
+        // The control bytes that did arrive are still relayed. A stream that has
+        // lost its boundaries is closed to further input, but the handshake that
+        // came before the bad byte was already legitimate.
+        if !relay.control.is_empty() {
+            self.write(relay.control)?;
+        }
+        if broken {
+            let message_type = relay.unknown.unwrap_or_default();
+            return Err(AerieError::PolicyDenied(format!(
+                "this desktop is view only, and the client sent a message that cannot be \
+                 placed ({message_type}); the session is closed to further input"
+            )));
+        }
+        if relay.refused > 0 {
+            return Err(AerieError::PolicyDenied(format!(
+                "this desktop is view only, so {} input message(s) were refused",
+                relay.refused
+            )));
+        }
+        Ok(())
     }
 
     /// Asks the connection to end.
@@ -1338,6 +1376,7 @@ impl Desktops {
         let handle = DesktopHandle {
             terminal_id: terminal_id.clone(),
             read_only: !open.input,
+            framer: std::sync::Arc::new(std::sync::Mutex::new(rfb::Framer::new())),
             commands,
         };
         let inserted = {
@@ -1427,13 +1466,6 @@ fn on_desktop_input(desktops: &Desktops, input: DesktopInput) {
         );
         return;
     };
-    if handle.read_only() {
-        tracing::warn!(
-            session_id = %input.session_id,
-            "the desktop is view only, so input is refused"
-        );
-        return;
-    }
     let data = match hex_decode(&input.data_hex) {
         Ok(data) => data,
         Err(error) => {
@@ -2552,6 +2584,87 @@ mod tests {
         );
         let delivered = tokio::time::timeout(Duration::from_millis(300), received).await;
         assert!(delivered.is_err(), "a view-only desktop accepted input");
+    }
+
+    /// The three writes a client makes before any typed message.
+    fn rfb_preamble() -> Vec<u8> {
+        b"RFB 003.008\n\x01\x01".to_vec()
+    }
+
+    /// The twenty bytes that ask for a pixel format.
+    fn set_pixel_format() -> Vec<u8> {
+        let mut message = vec![0_u8, 0, 0, 0];
+        message.extend_from_slice(&[32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0]);
+        message
+    }
+
+    /// Four bytes and one encoding: what a client sends before asking for a frame.
+    fn set_encodings() -> Vec<u8> {
+        vec![2, 0, 0, 1, 0, 0, 0, 0]
+    }
+
+    /// Ten bytes that ask the server for an update. Without this nothing arrives.
+    fn update_request() -> Vec<u8> {
+        vec![3, 0, 0, 0, 0, 0, 0, 3, 2, 1]
+    }
+
+    /// Eight bytes that press a key: the message a view-only session must refuse.
+    fn key_event() -> Vec<u8> {
+        vec![4, 1, 0, 0, 0, 0, 0, 65]
+    }
+
+    #[tokio::test]
+    async fn a_view_only_desktop_relays_the_handshake() {
+        let (desktops, mut frames, received, session_id) = desktop_against_fake_vnc(false).await;
+        let _opened = first_frame(&mut frames).await;
+
+        // A view-only session used to refuse these, so the safe mode received no
+        // image at all: RFB waits for the client before it sends anything.
+        let mut handshake = rfb_preamble();
+        handshake.extend_from_slice(&set_pixel_format());
+        handshake.extend_from_slice(&set_encodings());
+        handshake.extend_from_slice(&update_request());
+        on_desktop_input(
+            &desktops,
+            DesktopInput {
+                session_id,
+                data_hex: hex_encode(&handshake),
+            },
+        );
+
+        let bytes = tokio::time::timeout(Duration::from_secs(2), received)
+            .await
+            .expect("a view-only desktop refused the handshake")
+            .unwrap();
+        assert_eq!(bytes, handshake);
+    }
+
+    #[tokio::test]
+    async fn a_view_only_desktop_refuses_a_key_event_and_relays_the_request_beside_it() {
+        let (desktops, mut frames, received, session_id) = desktop_against_fake_vnc(false).await;
+        let _opened = first_frame(&mut frames).await;
+
+        let mut bytes = rfb_preamble();
+        bytes.extend_from_slice(&update_request());
+        bytes.extend_from_slice(&key_event());
+        on_desktop_input(
+            &desktops,
+            DesktopInput {
+                session_id,
+                data_hex: hex_encode(&bytes),
+            },
+        );
+
+        let delivered = tokio::time::timeout(Duration::from_secs(2), received)
+            .await
+            .expect("the update request beside the key event was refused too")
+            .unwrap();
+        let mut expected = rfb_preamble();
+        expected.extend_from_slice(&update_request());
+        assert_eq!(
+            delivered, expected,
+            "the key event reached the desktop stream"
+        );
     }
 
     #[tokio::test]

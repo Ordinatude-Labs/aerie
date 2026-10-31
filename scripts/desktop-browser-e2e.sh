@@ -83,12 +83,11 @@ containers_before=$(dsk_containers)
 dsk_start_hub "$origin"
 dsk_enrol_agent
 dsk_api_key desktop-browser-e2e
-# The session is opened with `--input`, because the agent refuses every browser
-# frame for a view-only session, and the RFB handshake needs client frames: a
-# `SetPixelFormat` and a `FramebufferUpdateRequest` go from the page to the
-# agent. The page itself stays in its default view-only mode, so it sends no
-# keystroke and no pointer event; only the protocol control messages travel.
-dsk_open_session "$machine" --input
+# The session is opened without `--input`, so the agent enforces view only and the
+# page is in its default view-only mode. That is the mode this check exists to
+# cover: the agent relays the three control messages the RFB handshake needs and
+# refuses a key or pointer event, and the picture arrives anyway.
+dsk_open_session "$machine"
 dsk_issue_ticket "$session"
 
 # The dev server is the binary behind `npm run dev`. The route goes to the hub

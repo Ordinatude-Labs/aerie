@@ -79,6 +79,39 @@ RFB extensions stay off. Not because the features are unwanted — they are want
 the protocol's version of them cannot be classified, and the classified version costs a channel
 that already exists.
 
+### View only is a filter on the client stream, not a closed stream
+
+The first version of the session refused every byte a viewer sent. It was the simple reading of
+"view only", and it made the mode useless: RFB is not a one-way stream. The client answers the
+server's greeting with a protocol version, chooses a security type, says whether it wants a shared
+desktop, and then sends `SetPixelFormat`, `SetEncodings`, and `FramebufferUpdateRequest` — and only
+after that does the server send a pixel. A session that refuses all of it sits at the greeting for
+ever.
+
+So the agent reads the client stream and decides per message. Six types matter, and they divide
+cleanly:
+
+| Message | Type | View only |
+|---|---|---|
+| Protocol version, security type, shared flag | — (handshake) | relayed |
+| `SetPixelFormat` | 0 | relayed |
+| `SetEncodings` | 2 | relayed |
+| `FramebufferUpdateRequest` | 3 | relayed |
+| `KeyEvent` | 4 | **refused** |
+| `PointerEvent` | 5 | **refused** |
+| `ClientCutText` | 6 | **refused** (the hub clipboard is the only path) |
+
+Everything else is refused, and a refusal of an *unplaceable* message is permanent for the session.
+That last rule is the important one: the classifier finds message boundaries from the type, so a
+type it does not know leaves it unable to say where the next message starts. It could skip a byte;
+it cannot skip a message it cannot measure, and a `KeyEvent` hidden after one unknown byte would
+then be read as payload. Losing the mapping is a failed session, not a skipped frame.
+
+The filter is in the agent, not the hub, for the reason the whole policy engine is in the agent: a
+hub bug, a forged hub message, or a browser that ignores its own view-only switch must not be able
+to type into a machine. The browser's switch stays as a courtesy that stops the events being sent
+at all; the agent's filter is the control.
+
 Rejected: **WebRTC**. Better media behaviour, but DTLS, ICE, and TURN are a second security
 surface to review for a feature that does not need sub-second latency. Rejected: **a raw VNC port
 on the agent**, for the obvious reason.

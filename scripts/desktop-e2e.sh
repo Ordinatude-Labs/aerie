@@ -71,9 +71,13 @@ dsk_api_key desktop-e2e
 dsk_open_session "$machine"
 dsk_issue_ticket "$session"
 
-dsk_step "stream the desktop through the hub and assert the first binary frame"
+# The client finishes the RFB handshake and reads a framebuffer update, so the
+# claim at the end of this script is about a picture and not about a version
+# string. It also sends one key event, on a session that was opened without
+# `input`, to prove that a refused message does not cost the session.
+dsk_step "stream the desktop through the hub and assert a framebuffer update"
 if ! printf '%s\n' "$ticket" | python3 "$client" 127.0.0.1 "$api_port" \
-  "$session" "$origin" 240; then
+  "$session" "$origin" 240 key; then
   echo "$prog: the hub route did not deliver an RFB frame" >&2
   if grep -q "has no open session" "$dir/serve.log" 2>/dev/null; then
     echo "$prog: the route found no agent session, though the agent is connected." >&2
@@ -85,6 +89,16 @@ if ! printf '%s\n' "$ticket" | python3 "$client" 127.0.0.1 "$api_port" \
   exit 1
 fi
 
+# The session was opened without `input`, so the agent is the one enforcing view
+# only. It relayed the three control messages the handshake needs and refused the
+# key event that sat between them.
+if ! grep -qF "input message(s) were refused" "$dir/agent.log" 2>/dev/null; then
+  echo "$prog: the key event sent to the view-only session was not refused" >&2
+  sed -n '1,60p' "$dir/agent.log" >&2 || true
+  exit 1
+fi
+echo "$prog: the view-only session relayed the handshake and refused the key event"
+
 # The browser closed the socket, so the hub sent `desktop.closed`; the agent stops
 # the container it started and releases the display. Wait for that, then prove it.
 dsk_step "stop the hub desktop and check that nothing is left"
@@ -95,5 +109,6 @@ dsk_wait_for_release
 dsk_stop_servers
 dsk_check_containers
 
-echo "$prog: a real desktop started, answered RFB, was removed,"
-echo "$prog: and the hub route delivered a real RFB frame"
+echo "$prog: a real desktop started, answered RFB, sent a framebuffer update through"
+echo "$prog: the hub route on a view-only session that refused the key event,"
+echo "$prog: and was then removed"

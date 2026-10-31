@@ -124,24 +124,23 @@ def handshake(sock, host, port, session, origin, ticket):
     return reader
 
 
-def first_binary_frame(reader, sock):
-    """Read until the first binary payload that starts with RFB."""
+def binary_frame(reader, sock):
+    """Read the next WebSocket binary payload, answering a ping if one arrives."""
+    discontinuous = False
     fragments = b""
     while True:
         fin, opcode, payload = read_frame(reader)
         if opcode == 0x2:
             fragments = payload
-            if fragments.startswith(RFB_PREFIX):
-                return fragments
-            if fin:
-                fail("the first binary frame began %r, not RFB" % (fragments[:16],))
-        elif opcode == 0x0:
+            discontinuous = not fin
+            return fragments, discontinuous
+        if opcode == 0x0:
             fragments += payload
-            if fragments.startswith(RFB_PREFIX):
-                return fragments
-        elif opcode == 0x8:
-            fail("the server closed before the first binary frame")
-        elif opcode == 0x9:
+            discontinuous = not fin
+            return fragments, discontinuous
+        if opcode == 0x8:
+            fail("the server closed the stream")
+        if opcode == 0x9:
             send_frame(sock, 0xA, payload)
         elif opcode in (0x1, 0xA):
             continue
@@ -149,10 +148,88 @@ def first_binary_frame(reader, sock):
             fail("the server sent an unknown opcode %d" % opcode)
 
 
+def rfb_message_len(data):
+    """Return the length of the RFB server message at the front, or None."""
+    kind = data[0]
+    if kind == 0:
+        # FramebufferUpdate: type, padding, then a count of two bytes, then one
+        # twelve-byte rectangle header for each. Raw encoding carries the pixels,
+        # so the whole length is known once the headers are.
+        if len(data) < 4:
+            return None
+        count = int.from_bytes(data[2:4], "big")
+        length = 4
+        for index in range(count):
+            start = 4 + index * 12
+            if len(data) < start + 12:
+                return None
+            width = int.from_bytes(data[start + 4:start + 6], "big")
+            height = int.from_bytes(data[start + 6:start + 8], "big")
+            length += 12 + width * height * 4
+        return length
+    if kind == 1:
+        # SetColourMapEntries.
+        if len(data) < 6:
+            return None
+        return 6 + int.from_bytes(data[4:6], "big") * 6
+    if kind == 2:
+        # Bell.
+        return 1
+    if kind == 3:
+        # ServerCutText.
+        if len(data) < 8:
+            return None
+        return 8 + int.from_bytes(data[4:8], "big")
+    fail("the server sent RFB message type %d, which this client does not know" % kind)
+
+
+class Stream:
+    """The server's RFB byte stream, carried by many WebSocket frames.
+
+    The hub relays the VNC bytes as they arrive, so an RFB message can be one
+    WebSocket frame, part of one, or several. Reading through this class is what
+    makes an assertion about a framebuffer update a statement about the desktop
+    and not about the socket.
+    """
+
+    def __init__(self, reader, sock):
+        self.reader = reader
+        self.sock = sock
+        self.data = b""
+
+    def fill(self, count):
+        """Read frames until at least `count` bytes are buffered."""
+        while len(self.data) < count:
+            piece, _ = binary_frame(self.reader, self.sock)
+            self.data += piece
+        return self.data
+
+    def take(self, count):
+        """Take `count` bytes off the stream."""
+        self.fill(count)
+        head, self.data = self.data[:count], self.data[count:]
+        return head
+
+    def message(self):
+        """Take one whole RFB server message."""
+        while True:
+            if self.data:
+                needed = rfb_message_len(self.data)
+                if needed is not None:
+                    return self.take(needed)
+            piece, _ = binary_frame(self.reader, self.sock)
+            self.data += piece
+
+    def send(self, payload):
+        """Send one client message in its own WebSocket frame."""
+        send_frame(self.sock, 0x2, payload)
+
+
 def main():
-    if len(sys.argv) != 6:
-        fail("usage: desktop-ws-client.py HOST PORT SESSION ORIGIN TIMEOUT")
-    host, port, session, origin, timeout = sys.argv[1:]
+    if len(sys.argv) not in (6, 7):
+        fail("usage: desktop-ws-client.py HOST PORT SESSION ORIGIN TIMEOUT [probe]")
+    host, port, session, origin, timeout = sys.argv[1:6]
+    probe = sys.argv[6] if len(sys.argv) == 7 else ""
     port = int(port)
     timeout = float(timeout)
     ticket = sys.stdin.read().strip()
@@ -162,10 +239,68 @@ def main():
     sock = socket.create_connection((host, port), 10)
     sock.settimeout(timeout)
     reader = handshake(sock, host, port, session, origin, ticket)
-    frame = first_binary_frame(reader, sock)
-    version = frame[:12].decode("ascii", "replace").rstrip("\n")
-    print("subprotocol aerie.desktop; first binary frame %d bytes: %s"
-          % (len(frame), version))
+    stream = Stream(reader, sock)
+
+    greeting = stream.take(12).decode("ascii", "replace").rstrip("\n")
+    if not greeting.startswith("RFB "):
+        fail("the first bytes were %r, not an RFB version" % (greeting,))
+    major = int(greeting[4:7])
+    minor = int(greeting[8:11])
+
+    # The client answers with the version it will speak, and only then does the
+    # server send its security types. A client that skips this waits for ever,
+    # which is how this check first failed.
+    stream.send(b"RFB 003.008\n")
+
+    offered = stream.take(1)[0]
+    if offered == 0:
+        reason = stream.take(int.from_bytes(stream.take(4), "big"))
+        fail("the desktop refused the connection: %r" % (reason,))
+    types = stream.take(offered)
+    if 1 not in types:
+        fail("the desktop offers no None security type: %r" % (types,))
+    stream.send(b"\x01")
+    if (major, minor) >= (3, 8):
+        result = stream.take(4)
+        if result != b"\x00\x00\x00\x00":
+            fail("the desktop rejected the security choice")
+
+    # ClientInit: one byte, the shared-desktop flag. The server answers with
+    # ServerInit, which carries the screen size and the desktop name.
+    stream.send(b"\x01")
+    init = stream.take(24)
+    width = int.from_bytes(init[0:2], "big")
+    height = int.from_bytes(init[2:4], "big")
+    name = stream.take(int.from_bytes(init[20:24], "big")).decode("utf-8", "replace")
+
+    # The three messages a client must send before the server paints anything.
+    # A view-only session used to refuse all of them, which is why the safe mode
+    # showed nothing at all.
+    stream.send(bytes([0, 0, 0, 0, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0]))
+    stream.send(bytes([2, 0, 0, 1]) + (0).to_bytes(4, "big"))
+    if probe == "key":
+        # A key press on a session that was opened without input. The agent must
+        # drop this and keep the session: a refused message is not a closed one.
+        stream.send(bytes([4, 1, 0, 0, 0, 0, 0, 65]))
+    stream.send(
+        bytes([3, 0]) + bytes(4) + width.to_bytes(2, "big") + height.to_bytes(2, "big")
+    )
+
+    update = stream.message()
+    if update[0] != 0:
+        fail("the first message after the request was type %d, not an update" % update[0])
+    rectangles = int.from_bytes(update[2:4], "big")
+    if rectangles < 1:
+        fail("the desktop sent an update with no rectangle")
+    first_width = int.from_bytes(update[8:10], "big")
+    first_height = int.from_bytes(update[10:12], "big")
+
+    print("subprotocol aerie.desktop; server version %s" % greeting)
+    print("desktop %r is %dx%d; first framebuffer update %dx%d, %d bytes"
+          % (name, width, height, first_width, first_height, len(update)))
+    if probe == "key":
+        print("a key event was sent on this session and the update still arrived")
+
     try:
         send_frame(sock, 0x8, struct.pack(">H", 1000))
     except OSError:
