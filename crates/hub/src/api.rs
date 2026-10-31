@@ -849,7 +849,7 @@ async fn desktop<A: Api, S>(
             return;
         }
     };
-    desktop_relay(stream, raw, session, session_id, peer).await;
+    desktop_relay(stream, raw, session, session_id, options, peer).await;
 }
 
 /// Returns the ticket that a `Sec-WebSocket-Protocol` header offers.
@@ -1048,6 +1048,7 @@ async fn desktop_relay<S>(
     raw: &[u8],
     session: aerie_store::desktop::Session,
     session_id: &str,
+    options: &Options,
     peer: SocketAddr,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -1063,20 +1064,14 @@ async fn desktop_relay<S>(
         }
     };
 
-    let opened = match crate::transport::desktop_open(
-        &session.machine_id,
-        DesktopOpen {
-            session_id: session_id.to_owned(),
-            image: session.image.clone(),
-            display: session.display.clone(),
-            input: session.input,
-            cols: 0,
-            rows: 0,
-        },
-    )
-    .await
-    {
-        Ok(opened) => opened,
+    // The session lives in the process that runs `serve`. When this listener is
+    // that process the stream is local, and when it is not — `aerie-hub api`
+    // beside a server — the stream comes through the admin socket instead of
+    // finding an empty map (plan §7.49.102). The two paths are the same relay
+    // with a different reader, so the route cannot behave differently in a split
+    // deployment.
+    let mut desktop = match open_desktop(&session, session_id, options).await {
+        Ok(desktop) => desktop,
         Err(error) => {
             tracing::warn!(%error, session = %session_id, "cannot open the desktop stream");
             let mut socket = socket;
@@ -1086,30 +1081,17 @@ async fn desktop_relay<S>(
     };
 
     let (mut sink, mut source) = socket.split();
-    let mut events = opened.events;
     loop {
         tokio::select! {
             message = source.next() => match message {
                 Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(bytes))) => {
-                    if let Err(error) = crate::transport::desktop_input(
-                        &session.machine_id,
-                        session_id,
-                        bytes.as_ref(),
-                    )
-                    .await
-                    {
+                    if let Err(error) = desktop.input(bytes.as_ref()).await {
                         tracing::warn!(%error, session = %session_id, "cannot send desktop input");
                         break;
                     }
                 }
                 Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => {
-                    if let Err(error) = crate::transport::desktop_input(
-                        &session.machine_id,
-                        session_id,
-                        text.as_bytes(),
-                    )
-                    .await
-                    {
+                    if let Err(error) = desktop.input(text.as_bytes()).await {
                         tracing::warn!(%error, session = %session_id, "cannot send desktop input");
                         break;
                     }
@@ -1130,8 +1112,8 @@ async fn desktop_relay<S>(
                     break;
                 }
             },
-            event = events.recv() => match event {
-                Some(crate::transport::DesktopEvent::Frame(bytes)) => {
+            event = desktop.recv() => match event {
+                Some(DesktopFrame::Frame(bytes)) => {
                     let frame = tokio_tungstenite::tungstenite::Bytes::from(bytes);
                     if sink
                         .send(tokio_tungstenite::tungstenite::Message::Binary(frame))
@@ -1141,7 +1123,7 @@ async fn desktop_relay<S>(
                         break;
                     }
                 }
-                Some(crate::transport::DesktopEvent::Ended { .. }) | None => break,
+                Some(DesktopFrame::Ended) | None => break,
                 // Opened, input from the agent, and clipboard rows are not part
                 // of this route. The clipboard path is a side channel of its own.
                 Some(_) => {}
@@ -1149,8 +1131,158 @@ async fn desktop_relay<S>(
         }
     }
     let _ = sink.close().await;
-    if let Err(error) = crate::transport::desktop_close(&session.machine_id, session_id).await {
+    if let Err(error) = desktop.close().await {
         tracing::warn!(%error, session = %session_id, "cannot close the desktop session");
+    }
+}
+
+/// One frame of a desktop stream, from either side of a process boundary.
+#[derive(Debug)]
+enum DesktopFrame {
+    /// Image bytes for the browser.
+    Frame(Vec<u8>),
+    /// The stream ended.
+    Ended,
+    /// An event that this route does not carry.
+    Other,
+}
+
+/// One open desktop stream, local or relayed.
+enum Desktop {
+    /// The agent session is in this process.
+    Local {
+        /// The machine that owns the session.
+        machine: String,
+        /// The session identifier.
+        session_id: String,
+        /// The stream from the agent.
+        stream: crate::transport::DesktopStream,
+    },
+    /// The agent session is in the process that runs `serve`.
+    Relayed(crate::admin::DesktopConnection),
+}
+
+impl Desktop {
+    /// Reads the next frame.
+    async fn recv(&mut self) -> Option<DesktopFrame> {
+        match self {
+            Self::Local { stream, .. } => match stream.events.recv().await {
+                Some(crate::transport::DesktopEvent::Frame(bytes)) => {
+                    Some(DesktopFrame::Frame(bytes))
+                }
+                Some(crate::transport::DesktopEvent::Ended { .. }) | None => {
+                    Some(DesktopFrame::Ended)
+                }
+                Some(_) => Some(DesktopFrame::Other),
+            },
+            Self::Relayed(stream) => match stream.events.recv().await {
+                Some(crate::admin::DesktopEvent::Frame { data_hex }) => {
+                    match aerie_core::hash::hex_decode(&data_hex) {
+                        Ok(bytes) => Some(DesktopFrame::Frame(bytes)),
+                        Err(error) => {
+                            tracing::warn!(%error, "a relayed desktop frame is not hex");
+                            Some(DesktopFrame::Other)
+                        }
+                    }
+                }
+                Some(crate::admin::DesktopEvent::Closed { .. })
+                | Some(crate::admin::DesktopEvent::Error { .. })
+                | Some(crate::admin::DesktopEvent::Rejected { .. })
+                | None => Some(DesktopFrame::Ended),
+                Some(crate::admin::DesktopEvent::Opened) => Some(DesktopFrame::Other),
+            },
+        }
+    }
+
+    /// Sends bytes to the machine.
+    ///
+    /// A view-only session is refused by the agent, so this does not inspect the
+    /// bytes and does not duplicate that decision.
+    async fn input(&self, bytes: &[u8]) -> aerie_core::Result<()> {
+        match self {
+            Self::Local {
+                machine,
+                session_id,
+                ..
+            } => crate::transport::desktop_input(machine, session_id, bytes).await,
+            Self::Relayed(stream) => {
+                let control = crate::admin::DesktopControl::Input {
+                    data_hex: aerie_core::hash::hex_encode(bytes),
+                };
+                stream.control.send(control).map_err(|_| {
+                    aerie_core::AerieError::NotFound("the desktop relay has ended".to_owned())
+                })
+            }
+        }
+    }
+
+    /// Ends the stream.
+    async fn close(&self) -> aerie_core::Result<()> {
+        match self {
+            Self::Local {
+                machine,
+                session_id,
+                ..
+            } => crate::transport::desktop_close(machine, session_id).await,
+            Self::Relayed(stream) => stream
+                .control
+                .send(crate::admin::DesktopControl::Close)
+                .map_err(|_| {
+                    aerie_core::AerieError::NotFound("the desktop relay has ended".to_owned())
+                }),
+        }
+    }
+}
+
+/// Opens the stream in this process, or through the admin socket.
+///
+/// The local attempt is the normal one. It fails with `NotFound` when the
+/// machine has no session in this process, which is the split deployment; the
+/// relay is tried only then, and only when a listener is there to take it.
+async fn open_desktop(
+    session: &aerie_store::desktop::Session,
+    session_id: &str,
+    options: &Options,
+) -> aerie_core::Result<Desktop> {
+    let open = || DesktopOpen {
+        session_id: session_id.to_owned(),
+        image: session.image.clone(),
+        display: session.display.clone(),
+        input: session.input,
+        cols: 0,
+        rows: 0,
+    };
+    match crate::transport::desktop_open(&session.machine_id, open()).await {
+        Ok(stream) => Ok(Desktop::Local {
+            machine: session.machine_id.clone(),
+            session_id: session_id.to_owned(),
+            stream,
+        }),
+        Err(local) => {
+            let Some(data_dir) = options.data_dir.as_deref() else {
+                return Err(local);
+            };
+            if !crate::admin::is_listening(data_dir) {
+                return Err(local);
+            }
+            let request = crate::admin::Request::DesktopOpen {
+                machine: session.machine_id.clone(),
+                session_id: session_id.to_owned(),
+                image: session.image.clone(),
+                display: session.display.clone(),
+                input: session.input,
+            };
+            match crate::admin::desktop_session(data_dir, &request).await {
+                Ok(connection) => Ok(Desktop::Relayed(connection)),
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "the desktop relay failed, and the local stream was not there either"
+                    );
+                    Err(local)
+                }
+            }
+        }
     }
 }
 

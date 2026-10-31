@@ -4329,6 +4329,7 @@ notification channel, and where fuzzing runs — are decided in
 | 134 | `next_queued` says "oldest" and does not order two jobs queued in the same second. | The order is `created_at, id`, and `created_at` is whole seconds, so the tie-break is a random UUID: two jobs queued in the same second come out in an arbitrary order. A test written during the term work assumed first-in-first-out and failed under the full suite while passing alone, which is how the assumption was found — the test was the thing that was wrong, and the doc comment was the thing that invited it. Nothing in the product depends on the order of two jobs queued in the same second, so the fix is two sentences on the function and a test that reads the columns per job instead of through the queue. An ordered queue would need a sequence column, and that is a change to make when something needs it. | 7.31, 7.49.110 |
 | 135 | A job that daemonised left a process the agent never saw. | `kill_orphans` killed the members of the job's process group after the leader exited, which covers a background child and does not cover a daemon: a double fork with `setsid` leaves the group, the parent dies, and the process is reparented to init. Invariant 11 says a job cannot leave a process running, and the control did not exist. The agent now declares itself a child subreaper — an orphaned descendant is handed to it instead of to init — and records each job leader it spawns, so a direct child that no spawn accounts for is a daemon. Two filters, both needed: the registry excludes job leaders, and the process-group test (`pgid == pid`, which is what `setsid` makes) excludes the container runtime the agent starts for a desktop. A killed daemon is reaped, because the subreaper is its parent. Proven in three places: the group scan finds nothing after a `setsid` child while the daemon scan finds it, a recorded child is not a daemon, and a job that leaves one produces a `job.daemons_killed` row and nothing with its command line is running afterwards. | 7.31, 7.49.111 |
 | 136 | A job that left a process holding its output never finished. | The runner read the job's output until end of file and only then waited for the leader, so a daemon that inherited the pipe — the same `setsid` case — kept it open, and the job appeared to hang until the daemon exited or the timeout fired. Measured at 30 s of test time for a job whose own work took milliseconds. The streams now get a two-second grace after the leader exits and are then abandoned, and the abandonment is recorded as `job.output_abandoned`, so a truncated stream is a fact in the audit chain rather than a silence. | 7.31, 7.49.111 |
+| 137 | A split deployment could not stream a desktop, because the session map is process-local. | `GET /admin/desktop/<session>` called `transport::desktop_open`, which reads the map that only the agent session loop of the `serve` process fills, so an `aerie-hub api` beside a server answered `not found`. The workaround was `serve --api-bind`, which puts the listener in that process — fine for one machine and wrong for a deployment that splits the interface from the agents. The admin channel now carries the stream: `Request::DesktopOpen` answers with `DesktopEvent` lines and takes `DesktopControl` lines on the same connection, the same shape the terminal already uses, and the route tries the local session first and falls back to the relay only when the map has nothing and a listener is there to take it. Proven by running the whole desktop check with the API listener in its own process: a 1024x768 update of 3,145,744 bytes arrived through the relay, and a key event on the view-only session was still refused. | 7.31, 7.49.112 |
 #### 7.49.3 Rules a later phase must not undo
 
 1. A job is an argument vector. A shell string goes to the classifier as a string and is R3 by default.
@@ -9556,4 +9557,32 @@ group.
 And the limit: this is Linux. Another Unix has no `/proc` and no subreaper, so the same call reports
 nothing there and the group kill is the whole control. `crate::sandbox::enforcement` is where a machine
 tells an operator which controls it actually has, and this belongs in that list.
+
+#### 7.49.112 The stream that needed a second process
+
+Row 126 fixed a desktop stream that could not reach a machine, and the fix was to start the API listener
+inside the serving process. That was correct and it settled the question too soon: it made one process the
+only shape a deployment could take, because the map from session to agent lives in the process that holds
+the socket, and a route in another process finds an empty map and says so.
+
+For one machine on one host that is fine. For the deployment the plan keeps describing — the interface on
+a small host, the agents on the machine that has them — it is not, and the honest state of it was a
+sentence in a doc comment telling the operator to use `serve --api-bind`.
+
+The admin channel already had the answer for terminals: a request that becomes a stream, with events one
+way and control lines the other, on the same socket. A desktop is the same shape, so it is the same
+mechanism: `desktop.open` over the admin socket, `DesktopEvent` lines out with the frames in hex,
+`DesktopControl` lines in with the input bytes, and the agent's own view-only filter still deciding what
+travels.
+
+The route tries the local session first and relays only when the map has nothing and a listener is
+answering. That order matters: a single-process deployment never pays for the relay, and a split one
+behaves the same as a single one from the browser's point of view — same ticket, same subprotocol, same
+frames. The input path keeps the refusal where it was, in the agent, because a relay that filtered would
+be a second opinion about policy.
+
+The proof is the existing desktop check with its hub start changed: the API listener is now its own
+process, and the same assertions run — the handshake completes, a 1024x768 update of 3,145,744 bytes arrives, a key
+event sent on the view-only session is refused, and the container is gone afterwards. That is a stronger
+claim than the one it replaces: the picture is now proof of both the tunnel and the relay.
 

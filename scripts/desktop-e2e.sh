@@ -65,7 +65,10 @@ dsk_stop_local_desktop
 origin="http://127.0.0.1:5173"
 client="$root/scripts/desktop-ws-client.py"
 
-dsk_start_hub "$origin"
+# The API listener is a second process here, so the route reaches the agent
+# session through the admin channel: this is the split deployment, and the same
+# assertions cover the relay.
+dsk_start_hub_split "$origin"
 dsk_enrol_agent
 dsk_api_key desktop-e2e
 dsk_open_session "$machine"

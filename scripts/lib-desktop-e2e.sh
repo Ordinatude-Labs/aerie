@@ -253,10 +253,24 @@ dsk_stop_local_desktop() {
 }
 
 # Initialize a hub store, serve the agent listener and the API listener on
-# loopback, and wait until both listen. The route and the agent sessions share
-# one process, because the session map is process-local, so the API listener runs
-# under `serve --api-bind`.
+# loopback, and wait until both listen.
+#
+# The API listener runs under `serve --api-bind`, so the route and the agent
+# sessions share one process. `dsk_start_hub_split` starts it as its own process
+# instead, which is the deployment where the route has to reach the sessions over
+# the admin channel.
 dsk_start_hub() {
+  dsk_hub one "$@"
+}
+
+# The same, with the API listener in a second process.
+dsk_start_hub_split() {
+  dsk_hub two "$@"
+}
+
+dsk_hub() {
+  mode=$1
+  shift
   origin=$1
   serve_port=$(dsk_free_port)
   api_port=$(dsk_free_port)
@@ -266,6 +280,23 @@ dsk_start_hub() {
   mkdir -p "$hubdir"
   printf 'a long desktop e2e password 1\n' | \
     "$hub_bin" --data-dir "$hubdir" store init --password-stdin >"$dir/store-init.log" 2>&1
+
+  if [ "$mode" = two ]; then
+    dsk_step "serve agents on $serve_port, and the API on $api_port in its own process"
+    "$hub_bin" --data-dir "$hubdir" serve --bind "127.0.0.1:$serve_port" \
+      >"$dir/serve.log" 2>&1 &
+    serve_pid=$!
+    "$hub_bin" --data-dir "$hubdir" api --bind "127.0.0.1:$api_port" \
+      --allow-origin "$origin" >"$dir/api.log" 2>&1 &
+    extra_pids="$extra_pids $!"
+    if ! dsk_wait_for_port "$serve_port" || ! dsk_wait_for_port "$api_port"; then
+      echo "$prog: the hub did not listen on $serve_port and $api_port" >&2
+      sed -n '1,40p' "$dir/serve.log" >&2 || true
+      sed -n '1,40p' "$dir/api.log" >&2 || true
+      return 1
+    fi
+    return 0
+  fi
 
   dsk_step "serve agents on 127.0.0.1:$serve_port and the API on 127.0.0.1:$api_port"
   "$hub_bin" --data-dir "$hubdir" serve --bind "127.0.0.1:$serve_port" \

@@ -152,6 +152,29 @@ pub enum Request {
         /// The terminal identifier.
         terminal: String,
     },
+    /// Open a desktop stream on a machine.
+    ///
+    /// The answer is a stream of [`DesktopEvent`] lines, not one [`Response`].
+    /// The caller sends [`DesktopControl`] lines on the same connection after the
+    /// request.
+    ///
+    /// This exists so that a deployment can split the interface from the agents:
+    /// only the process that runs `serve` holds the machine sessions, so an `api`
+    /// listener in another process reaches the desktop through here instead of
+    /// finding an empty map (plan §7.49.102).
+    DesktopOpen {
+        /// The machine identifier.
+        machine: String,
+        /// The session identifier the store issued.
+        session_id: String,
+        /// The image format.
+        image: String,
+        /// The display, or the empty string for the main one.
+        display: String,
+        /// True when the session may send input to the machine.
+        #[serde(default)]
+        input: bool,
+    },
     /// Read one file on a machine.
     FileRead {
         /// The machine identifier.
@@ -304,6 +327,52 @@ pub enum PtyRequest {
     Close,
 }
 
+/// One line that the hub sends on a desktop connection.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DesktopEvent {
+    /// The stream is open. The protocol bytes follow as frames.
+    Opened,
+    /// One chunk of the display stream, as the agent sent it.
+    Frame {
+        /// The bytes in hex.
+        data_hex: String,
+    },
+    /// The stream ended.
+    Closed {
+        /// The exit code, when the machine reported one.
+        exit_code: Option<i32>,
+        /// Why it ended, when the machine said so.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
+    /// The stream failed.
+    Error {
+        /// The reason, in text for the user.
+        message: String,
+    },
+    /// The stream did not open.
+    Rejected {
+        /// A stable code, the same one that an error carries.
+        code: String,
+        /// A short explanation.
+        message: String,
+    },
+}
+
+/// One line that the caller sends on a desktop connection.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "control", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DesktopControl {
+    /// Bytes for the machine, which the agent filters by its own view-only rule.
+    Input {
+        /// The bytes in hex.
+        data_hex: String,
+    },
+    /// End the stream.
+    Close,
+}
+
 /// Returns the socket path for a data directory.
 #[must_use]
 pub fn socket_path(data_dir: &Path) -> PathBuf {
@@ -400,6 +469,26 @@ async fn handle(stream: tokio::net::UnixStream, context: Arc<HubContext>) -> Res
                     rows,
                     read_only,
                     approval,
+                },
+            )
+            .await
+        }
+        Request::DesktopOpen {
+            machine,
+            session_id,
+            image,
+            display,
+            input,
+        } => {
+            desktop_stream(
+                reader,
+                write,
+                DesktopOpenRequest {
+                    machine,
+                    session_id,
+                    image,
+                    display,
+                    input,
                 },
             )
             .await
@@ -698,6 +787,156 @@ async fn terminal_stream(
     Ok(())
 }
 
+/// One desktop stream request, as the channel carries it.
+#[cfg(unix)]
+struct DesktopOpenRequest {
+    machine: String,
+    session_id: String,
+    image: String,
+    display: String,
+    input: bool,
+}
+
+/// Relays one desktop stream between the caller and the agent.
+///
+/// The caller is the API listener in another process; the agent session lives in
+/// this one. Frames travel out, bytes travel in, and both ends of the store row
+/// stay in the process that has the session.
+#[cfg(unix)]
+async fn desktop_stream(
+    mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+    mut write: tokio::net::unix::OwnedWriteHalf,
+    request: DesktopOpenRequest,
+) -> Result<()> {
+    use aerie_protocol::messages::DesktopOpen;
+
+    let machine = request.machine.clone();
+    let session_id = request.session_id.clone();
+    let opened = crate::transport::desktop_open(
+        &machine,
+        DesktopOpen {
+            session_id: session_id.clone(),
+            image: request.image,
+            display: request.display,
+            input: request.input,
+            cols: 0,
+            rows: 0,
+        },
+    )
+    .await;
+    let mut stream = match opened {
+        Ok(stream) => stream,
+        Err(error) => {
+            send_desktop_event(
+                &mut write,
+                &DesktopEvent::Rejected {
+                    code: error.code().to_owned(),
+                    message: error.message().to_owned(),
+                },
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+    send_desktop_event(&mut write, &DesktopEvent::Opened).await?;
+    let mut line = String::new();
+    loop {
+        let event = tokio::select! {
+            event = stream.events.recv() => {
+                match event {
+                    Some(crate::transport::DesktopEvent::Opened) => continue,
+                    Some(crate::transport::DesktopEvent::Frame(bytes)) => {
+                        send_desktop_event(
+                            &mut write,
+                            &DesktopEvent::Frame {
+                                data_hex: aerie_core::hash::hex_encode(&bytes),
+                            },
+                        )
+                        .await?;
+                        continue;
+                    }
+                    Some(crate::transport::DesktopEvent::Ended { exit_code, message }) => {
+                        send_desktop_event(&mut write, &DesktopEvent::Closed { exit_code, message })
+                            .await?;
+                    }
+                    // A clipboard transfer reaches the viewer through its own
+                    // route; the stream carries pixels and input.
+                    Some(crate::transport::DesktopEvent::Clipboard(_)) => continue,
+                    Some(crate::transport::DesktopEvent::Input(_)) => continue,
+                    None => {}
+                }
+                break;
+            }
+            read = reader.read_line(&mut line) => read,
+        };
+        let read = match event {
+            Ok(read) => read,
+            Err(error) => {
+                tracing::warn!(error = %error, session = %session_id, "cannot read a desktop control line");
+                let _ = crate::transport::desktop_close(&machine, &session_id).await;
+                break;
+            }
+        };
+        if read == 0 {
+            // The caller closed its side, so nothing is watching the stream.
+            let _ = crate::transport::desktop_close(&machine, &session_id).await;
+            break;
+        }
+        let control = serde_json::from_str::<DesktopControl>(&line);
+        line.clear();
+        let control = match control {
+            Ok(control) => control,
+            Err(error) => {
+                send_desktop_event(
+                    &mut write,
+                    &DesktopEvent::Error {
+                        message: format!("the control line is not valid: {error}"),
+                    },
+                )
+                .await?;
+                let _ = crate::transport::desktop_close(&machine, &session_id).await;
+                break;
+            }
+        };
+        let result = match control {
+            DesktopControl::Input { data_hex } => match aerie_core::hash::hex_decode(&data_hex) {
+                Ok(bytes) => crate::transport::desktop_input(&machine, &session_id, &bytes).await,
+                Err(error) => Err(AerieError::Invalid(format!(
+                    "the desktop input is not hex: {error}"
+                ))),
+            },
+            DesktopControl::Close => crate::transport::desktop_close(&machine, &session_id).await,
+        };
+        if let Err(error) = result {
+            send_desktop_event(
+                &mut write,
+                &DesktopEvent::Error {
+                    message: error.message().to_owned(),
+                },
+            )
+            .await?;
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Writes one desktop event as a line.
+#[cfg(unix)]
+async fn send_desktop_event(
+    write: &mut tokio::net::unix::OwnedWriteHalf,
+    event: &DesktopEvent,
+) -> Result<()> {
+    let mut text = serde_json::to_string(event)
+        .map_err(|e| AerieError::Internal(format!("encode the desktop event: {e}")))?;
+    text.push('\n');
+    write
+        .write_all(text.as_bytes())
+        .await
+        .map_err(|e| AerieError::Storage(format!("write the desktop event: {e}")))?;
+    Ok(())
+}
+
 /// Closes one terminal that this channel opened.
 #[cfg(unix)]
 async fn close_terminal(terminal: &str) -> Result<()> {
@@ -816,6 +1055,10 @@ async fn answer(context: &Arc<HubContext>, request: Request) -> Response {
                 Err(error) => from_error(&error),
             }
         }
+        Request::DesktopOpen { .. } => refused(
+            "invalid",
+            "a desktop stream is not one response; it cannot be answered here",
+        ),
         Request::PtyOpen { .. } => refused(
             "invalid",
             "the terminal needs a stream connection, and this channel answers once",
@@ -1485,6 +1728,102 @@ pub async fn pty_session(data_dir: &Path, request: &Request) -> Result<PtyConnec
             }
         });
         Ok(PtyConnection {
+            events: receiver,
+            control,
+        })
+    }
+}
+
+/// A live desktop stream that this process reads through the admin channel.
+///
+/// The events are the same ones the API listener would have read from the agent
+/// directly, so the route above treats a local session and a relayed one the same
+/// way.
+#[cfg(unix)]
+pub struct DesktopConnection {
+    /// The events of the stream, in order.
+    pub events: tokio::sync::mpsc::UnboundedReceiver<DesktopEvent>,
+    /// The control lines to send.
+    pub control: tokio::sync::mpsc::UnboundedSender<DesktopControl>,
+}
+
+/// Opens a desktop stream through the admin channel.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Config`] where there is no Unix socket, and
+/// [`AerieError::NotFound`] when no listener is running.
+pub async fn desktop_session(data_dir: &Path, request: &Request) -> Result<DesktopConnection> {
+    #[cfg(not(unix))]
+    {
+        let _ = (data_dir, request);
+        Err(AerieError::Config(
+            "the admin channel needs a Unix socket, which this host does not have".to_owned(),
+        ))
+    }
+    #[cfg(unix)]
+    {
+        let path = socket_path(data_dir);
+        let stream = tokio::net::UnixStream::connect(&path).await.map_err(|_| {
+            AerieError::NotFound(format!(
+                "no listener on {}; start the listener with `aerie-hub serve`",
+                path.display()
+            ))
+        })?;
+        let (read, mut write) = stream.into_split();
+        let mut text = serde_json::to_string(request)
+            .map_err(|e| AerieError::Protocol(format!("encode the request: {e}")))?;
+        text.push('\n');
+        write
+            .write_all(text.as_bytes())
+            .await
+            .map_err(|e| AerieError::Protocol(format!("send the request: {e}")))?;
+        let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (control, mut controls) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(read);
+            let mut line = String::new();
+            loop {
+                tokio::select! {
+                    read = reader.read_line(&mut line) => {
+                        let read = match read {
+                            Ok(read) => read,
+                            Err(_) => return,
+                        };
+                        if read == 0 {
+                            return;
+                        }
+                        match serde_json::from_str::<DesktopEvent>(&line) {
+                            Ok(event) => {
+                                if events.send(event).is_err() {
+                                    return;
+                                }
+                            }
+                            Err(error) => {
+                                let _ = events.send(DesktopEvent::Error {
+                                    message: format!("the desktop event is not valid: {error}"),
+                                });
+                                return;
+                            }
+                        }
+                        line.clear();
+                    }
+                    control = controls.recv() => {
+                        let Some(control) = control else {
+                            return;
+                        };
+                        let Ok(mut text) = serde_json::to_string(&control) else {
+                            return;
+                        };
+                        text.push('\n');
+                        if write.write_all(text.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        Ok(DesktopConnection {
             events: receiver,
             control,
         })
