@@ -369,6 +369,12 @@ pub enum DesktopControl {
         /// The bytes in hex.
         data_hex: String,
     },
+    /// A paste, as text. The agent encodes the RFB message and decides whether
+    /// this session may take input at all.
+    Paste {
+        /// The text.
+        text: String,
+    },
     /// End the stream.
     Close,
 }
@@ -905,6 +911,9 @@ async fn desktop_stream(
                     "the desktop input is not hex: {error}"
                 ))),
             },
+            DesktopControl::Paste { text } => {
+                crate::transport::desktop_clipboard(&machine, &session_id, "in", &text).await
+            }
             DesktopControl::Close => crate::transport::desktop_close(&machine, &session_id).await,
         };
         if let Err(error) = result {

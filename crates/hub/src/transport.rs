@@ -471,6 +471,36 @@ pub async fn desktop_open(machine: &str, open: DesktopOpen) -> Result<DesktopStr
     Ok(DesktopStream { session_id, events })
 }
 
+/// Sends one clipboard transfer to a machine.
+///
+/// The text travels as itself, in the message, and never as a command. A paste
+/// that looks like a secret is not refused here: the session grant is the
+/// protection, and the record is the evidence (ADR 0015).
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when the machine has no open session, and a
+/// protocol error when the message cannot be sent.
+pub async fn desktop_clipboard(
+    machine: &str,
+    session_id: &str,
+    direction: &str,
+    text: &str,
+) -> Result<()> {
+    if direction != "in" && direction != "out" {
+        return Err(AerieError::Invalid(format!(
+            "a clipboard direction is `in` or `out`, not {direction}"
+        )));
+    }
+    let payload = Payload::DesktopClipboard(DesktopClipboard {
+        session_id: session_id.to_owned(),
+        direction: direction.to_owned(),
+        text: text.to_owned(),
+        sensitive_reason: String::new(),
+    });
+    send_to_machine(machine, payload, RequestId::new()).await
+}
+
 /// Sends input to one desktop.
 ///
 /// # Errors

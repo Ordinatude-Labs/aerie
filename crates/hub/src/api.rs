@@ -1091,9 +1091,25 @@ async fn desktop_relay<S>(
                     }
                 }
                 Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => {
-                    if let Err(error) = desktop.input(text.as_bytes()).await {
-                        tracing::warn!(%error, session = %session_id, "cannot send desktop input");
-                        break;
+                    // A text frame is either a control frame this route knows or
+                    // RFB bytes that arrived as text. The envelope is checked
+                    // first, and only a frame that names no control reaches the
+                    // machine as bytes.
+                    match serde_json::from_str::<DesktopControlFrame>(&text) {
+                        Ok(frame) => {
+                            if let Some(clipboard) = frame.clipboard
+                                && let Err(error) = desktop.paste(&clipboard.text).await
+                            {
+                                tracing::warn!(%error, session = %session_id, "cannot send a paste");
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            if let Err(error) = desktop.input(text.as_bytes()).await {
+                                tracing::warn!(%error, session = %session_id, "cannot send desktop input");
+                                break;
+                            }
+                        }
                     }
                 }
                 Some(Ok(tokio_tungstenite::tungstenite::Message::Ping(data))) => {
@@ -1134,6 +1150,28 @@ async fn desktop_relay<S>(
     if let Err(error) = desktop.close().await {
         tracing::warn!(%error, session = %session_id, "cannot close the desktop session");
     }
+}
+
+/// A control frame that the browser sends on a desktop stream instead of RFB bytes.
+///
+/// The stream is one socket and the RFB bytes are opaque, so a text frame is the
+/// only place a control message can live: a binary frame is always input for the
+/// machine. The envelope names itself, so an unexpected text frame is a refusal
+/// and never a guess.
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct DesktopControlFrame {
+    /// The clipboard transfer, when this frame carries one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    clipboard: Option<ClipboardFrame>,
+}
+
+/// One clipboard transfer as the browser writes it.
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct ClipboardFrame {
+    /// The text. It is a paste, so the direction is always `in`.
+    text: String,
 }
 
 /// One frame of a desktop stream, from either side of a process boundary.
@@ -1212,6 +1250,32 @@ impl Desktop {
                 stream.control.send(control).map_err(|_| {
                     aerie_core::AerieError::NotFound("the desktop relay has ended".to_owned())
                 })
+            }
+        }
+    }
+
+    /// Sends one paste to the machine.
+    ///
+    /// A view-only session refuses it in the agent, which is where the decision
+    /// belongs: the paste is `ClientCutText`, which the agent classifies as input.
+    async fn paste(&self, text: &str) -> aerie_core::Result<()> {
+        match self {
+            Self::Local {
+                machine,
+                session_id,
+                ..
+            } => crate::transport::desktop_clipboard(machine, session_id, "in", text).await,
+            Self::Relayed(stream) => {
+                // The relay carries a paste the same way it carries pixels: the
+                // frame is one the control stream already understands.
+                stream
+                    .control
+                    .send(crate::admin::DesktopControl::Paste {
+                        text: text.to_owned(),
+                    })
+                    .map_err(|_| {
+                        aerie_core::AerieError::NotFound("the desktop relay has ended".to_owned())
+                    })
             }
         }
     }

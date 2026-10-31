@@ -30,6 +30,7 @@ function harness(): Harness {
   const session: DesktopSession = {
     sendKey: vi.fn<DesktopSession['sendKey']>(),
     sendPointer: vi.fn<DesktopSession['sendPointer']>(),
+    sendPaste: vi.fn<DesktopSession['sendPaste']>(),
     close: vi.fn<DesktopSession['close']>(),
   }
   return {
@@ -156,6 +157,34 @@ describe('the desktop panel', () => {
     await wrapper.get('[data-test="desktop-connect"]').trigger('click')
 
     expect(hold.options[1]?.viewOnly).toBe(false)
+  })
+
+  it('pastes the clipboard into the desktop once an input session is connected', async () => {
+    const hold = harness()
+    const wrapper = mountPanel(hold.factory)
+
+    await enterTicket(wrapper, 'one-time-ticket')
+    await wrapper.get('[data-test="desktop-connect"]').trigger('click')
+    // The panel reports connected from the first decoded frame.
+    hold.options[0]?.onFrame(new Uint8ClampedArray(4), 1, 1)
+    await flushPromises()
+
+    // View only is on by default, so the control is not offered at all.
+    expect(wrapper.find('[data-test="desktop-paste"]').exists()).toBe(false)
+
+    await wrapper.get('[data-test="desktop-view-only"] input').setValue(false)
+    await enterTicket(wrapper, 'a-second-ticket')
+    await wrapper.get('[data-test="desktop-connect"]').trigger('click')
+    hold.options[1]?.onFrame(new Uint8ClampedArray(4), 1, 1)
+    await flushPromises()
+
+    Object.assign(navigator, {
+      clipboard: { readText: vi.fn(async () => 'typed elsewhere') },
+    })
+    await wrapper.get('[data-test="desktop-paste"]').trigger('click')
+    await flushPromises()
+
+    expect(hold.session.sendPaste).toHaveBeenCalledWith('typed elsewhere')
   })
 
   it('offers the open desktop action for a machine with a live session', async () => {

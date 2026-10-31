@@ -4330,6 +4330,7 @@ notification channel, and where fuzzing runs — are decided in
 | 135 | A job that daemonised left a process the agent never saw. | `kill_orphans` killed the members of the job's process group after the leader exited, which covers a background child and does not cover a daemon: a double fork with `setsid` leaves the group, the parent dies, and the process is reparented to init. Invariant 11 says a job cannot leave a process running, and the control did not exist. The agent now declares itself a child subreaper — an orphaned descendant is handed to it instead of to init — and records each job leader it spawns, so a direct child that no spawn accounts for is a daemon. Two filters, both needed: the registry excludes job leaders, and the process-group test (`pgid == pid`, which is what `setsid` makes) excludes the container runtime the agent starts for a desktop. A killed daemon is reaped, because the subreaper is its parent. Proven in three places: the group scan finds nothing after a `setsid` child while the daemon scan finds it, a recorded child is not a daemon, and a job that leaves one produces a `job.daemons_killed` row and nothing with its command line is running afterwards. | 7.31, 7.49.111 |
 | 136 | A job that left a process holding its output never finished. | The runner read the job's output until end of file and only then waited for the leader, so a daemon that inherited the pipe — the same `setsid` case — kept it open, and the job appeared to hang until the daemon exited or the timeout fired. Measured at 30 s of test time for a job whose own work took milliseconds. The streams now get a two-second grace after the leader exits and are then abandoned, and the abandonment is recorded as `job.output_abandoned`, so a truncated stream is a fact in the audit chain rather than a silence. | 7.31, 7.49.111 |
 | 137 | A split deployment could not stream a desktop, because the session map is process-local. | `GET /admin/desktop/<session>` called `transport::desktop_open`, which reads the map that only the agent session loop of the `serve` process fills, so an `aerie-hub api` beside a server answered `not found`. The workaround was `serve --api-bind`, which puts the listener in that process — fine for one machine and wrong for a deployment that splits the interface from the agents. The admin channel now carries the stream: `Request::DesktopOpen` answers with `DesktopEvent` lines and takes `DesktopControl` lines on the same connection, the same shape the terminal already uses, and the route tries the local session first and falls back to the relay only when the map has nothing and a listener is there to take it. Proven by running the whole desktop check with the API listener in its own process: a 1024x768 update of 3,145,744 bytes arrived through the relay, and a key event on the view-only session was still refused. | 7.31, 7.49.112 |
+| 138 | A paste was written into the VNC stream as raw text, and the browser had no way to send one. | `on_desktop_clipboard` took the text and wrote its bytes to the desktop stream. The stream is RFB, so a paste is a `ClientCutText` message — a type byte, three bytes of padding, a length, and Latin-1 text — and raw text corrupts the connection from that byte onwards. Nothing caught it because nothing could send a paste: the hub recorded a `desktop.clipboard` transfer and no route ever produced one. The agent now encodes the message and sends it through the input path, so `ClientCutText` is refused on a view-only session like the input it is; text outside Latin-1 and text over 64 KiB are refused with the reason recorded; and the browser sends a paste as a JSON control frame on the desktop socket, which is the only place a control message can live beside opaque RFB bytes. The panel offers the control only when view only is off, and a test proves the button is absent in the default mode and that the text reaches the session in the other. | 7.31, 7.49.113 |
 #### 7.49.3 Rules a later phase must not undo
 
 1. A job is an argument vector. A shell string goes to the classifier as a string and is R3 by default.
@@ -9585,4 +9586,45 @@ The proof is the existing desktop check with its hub start changed: the API list
 process, and the same assertions run — the handshake completes, a 1024x768 update of 3,145,744 bytes arrives, a key
 event sent on the view-only session is refused, and the container is gone afterwards. That is a stronger
 claim than the one it replaces: the picture is now proof of both the tunnel and the relay.
+
+#### 7.49.113 The paste that corrupted the stream
+
+ADR 0015 decided that the clipboard is a side channel through the hub, that a paste that looks like a secret
+is allowed and recorded, and that a paste is text only. The recording was built. The paste was not, and the
+half that was built was wrong in a way nothing could notice.
+
+`on_desktop_clipboard` wrote the text's bytes straight to the desktop stream. That stream is RFB, and RFB
+has no message that is just text: a paste is `ClientCutText`, a type byte, three bytes of padding, a length,
+and the characters in Latin-1. Writing raw text into a VNC connection is not a small mistake — the server
+reads the first character as a message type, and from that byte onwards everything the client sends is
+garbage to it. The reason nothing caught it is that nothing could send a paste: the hub had a
+`desktop.clipboard` transfer path and no route that produced one, so the branch never ran.
+
+Both halves are fixed. The agent encodes the message, and it sends it through the **input** path rather than
+the raw write, because `ClientCutText` changes the remote clipboard and the framer from row 129 already
+classifies it as input. A view-only session therefore refuses a paste exactly as it refuses a keystroke,
+which is the consistent answer: a viewer that may not type may not paste.
+
+Two refusals come with the encoding. RFB cut text is one byte per character, so text outside Latin-1 has no
+representation and is refused with the reason logged rather than silently truncated — an em dash in a
+pasted path is not worth a corrupted session. And the 64 KiB limit the hub already records against is
+checked before the message is built, so a paste that cannot be recorded is also not sent.
+
+The browser side needed a place for a control message on a socket that carries opaque bytes. The rule is
+simple: a **binary** frame is input for the machine and stays opaque, and a **text** frame is JSON, parsed
+as a control envelope, and forwarded as bytes only when it is not one. That ordering matters, because the
+route previously sent every text frame to the agent as bytes — which is why a browser that wrote JSON would
+have produced a stream of garbage rather than an error.
+
+The panel shows the control only when view only is off, and the UI test asserts both halves: no button in
+the default mode, and the clipboard text arriving at the session in the other. The read is a click and not
+a poll, because the browser's clipboard is the operator's and a page that reads it on a timer is the thing
+browsers stopped allowing.
+
+What is still missing, and is written down rather than implied: **copy out**. The agent forwards a
+`desktop.clipboard` message in the `out` direction when something sends it, and the relay will hand it to
+the browser as a text frame, but nothing produces one yet — the agent does not parse the server's
+`ServerCutText` messages out of the stream it relays. That is the next slice, and it needs a server-message
+framer on the agent side, which is the same shape as the client framer from row 129 with the types the other
+way round.
 

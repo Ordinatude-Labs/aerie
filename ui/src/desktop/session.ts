@@ -110,6 +110,14 @@ export interface DesktopSession {
   sendKey: (down: boolean, keysym: number) => void
   /** Send a pointer event. It does nothing in view-only mode. */
   sendPointer: (mask: number, x: number, y: number) => void
+  /**
+   * Paste text into the desktop.
+   *
+   * The frame is JSON on the same socket, because a binary frame is always
+   * input for the machine. The agent turns the text into an RFB cut-text
+   * message and refuses it on a view-only session, so this does nothing there.
+   */
+  sendPaste: (text: string) => void
   /** Close the socket. It is safe to call more than once. */
   close: () => void
 }
@@ -339,6 +347,14 @@ export function openDesktopSession(
         return
       }
       send(pointerEvent(mask, x, y))
+    },
+    sendPaste(text: string): void {
+      if (viewOnly || ended) {
+        return
+      }
+      if (socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ clipboard: { text } }))
+      }
     },
     close(): void {
       if (ended) {

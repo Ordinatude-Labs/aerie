@@ -1484,28 +1484,86 @@ fn on_desktop_input(desktops: &Desktops, input: DesktopInput) {
 
 /// Carries one clipboard transfer.
 ///
-/// A clipboard is never refused for its content. A paste into the desktop is
-/// written to the stream, including on a view-only session, and a copy out is
-/// sent to the hub unchanged.
+/// A clipboard is never refused for its content: a paste that looks like a secret
+/// is what a clipboard is for, and the hub records it. What is refused is a paste
+/// the protocol cannot carry, and a paste on a session that cannot take input.
+///
+/// The text is not written to the stream as it stands. The stream is RFB, so a
+/// paste is a `ClientCutText` message — a type byte, three bytes of padding, a
+/// length, and the text — and writing raw text into a VNC connection corrupts it
+/// from that byte onwards. The message also goes through [`DesktopHandle::input`]
+/// rather than [`DesktopHandle::write`], because `ClientCutText` is classified as
+/// input: a viewer that may not type may not paste either.
 fn on_desktop_clipboard(desktops: &Desktops, clipboard: DesktopClipboard) {
-    if clipboard.direction == "in" {
-        let Some(handle) = desktops.handle(&clipboard.session_id) else {
+    if clipboard.direction != "in" {
+        // A copy out is already a message from the machine; the hub records it
+        // and shows it. There is nothing to send back.
+        send_payload(desktops.sink(), Payload::DesktopClipboard(clipboard));
+        return;
+    }
+    let Some(handle) = desktops.handle(&clipboard.session_id) else {
+        tracing::warn!(
+            session_id = %clipboard.session_id,
+            "no desktop with this identifier is open; clipboard dropped"
+        );
+        return;
+    };
+    let message = match client_cut_text(&clipboard.text) {
+        Ok(message) => message,
+        Err(reason) => {
             tracing::warn!(
                 session_id = %clipboard.session_id,
-                "no desktop with this identifier is open; clipboard dropped"
+                reason,
+                "the clipboard text was not sent"
             );
             return;
-        };
-        if let Err(error) = handle.write(clipboard.text.into_bytes()) {
-            tracing::warn!(
-                session_id = %clipboard.session_id,
-                error = %error,
-                "the clipboard text was dropped"
-            );
         }
-    } else {
-        send_payload(desktops.sink(), Payload::DesktopClipboard(clipboard));
+    };
+    if let Err(error) = handle.input(message) {
+        tracing::warn!(
+            session_id = %clipboard.session_id,
+            error = %error,
+            "the clipboard text was dropped"
+        );
     }
+}
+
+/// The most a paste may carry, in bytes of text.
+///
+/// It is the same limit the hub records against, checked here as well so that a
+/// paste that cannot be recorded is also not sent.
+const CLIPBOARD_MAX: usize = 64 * 1024;
+
+/// Encodes one paste as an RFB `ClientCutText` message.
+///
+/// RFB carries cut text as ISO 8859-1, one byte per character. Text outside that
+/// range has no representation, and refusing it is better than sending a
+/// truncation the user did not choose.
+///
+/// # Errors
+///
+/// Returns the reason the text cannot be sent: a character outside Latin-1, a
+/// length over [`CLIPBOARD_MAX`], or a length that does not fit the message.
+fn client_cut_text(text: &str) -> std::result::Result<Vec<u8>, &'static str> {
+    let mut body = Vec::with_capacity(text.len());
+    for character in text.chars() {
+        let code = u32::from(character);
+        let Ok(byte) = u8::try_from(code) else {
+            return Err("the text holds a character that RFB cannot carry");
+        };
+        body.push(byte);
+    }
+    if body.len() > CLIPBOARD_MAX {
+        return Err("the text is over the clipboard limit");
+    }
+    let Ok(length) = i32::try_from(body.len()) else {
+        return Err("the text is too long for the message");
+    };
+    let mut message = Vec::with_capacity(body.len() + 8);
+    message.extend_from_slice(&[6, 0, 0, 0]);
+    message.extend_from_slice(&length.to_be_bytes());
+    message.extend_from_slice(&body);
+    Ok(message)
 }
 
 /// Ends one desktop, because the hub sent `desktop.closed`.
@@ -2561,6 +2619,82 @@ mod tests {
         )
         .await;
         (desktops, frames, receiver, session_id)
+    }
+
+    #[test]
+    fn a_paste_is_a_client_cut_text_message() {
+        let message = client_cut_text("hello").unwrap();
+        assert_eq!(
+            message,
+            vec![6, 0, 0, 0, 0, 0, 0, 5, b'h', b'e', b'l', b'l', b'o']
+        );
+    }
+
+    #[test]
+    fn a_paste_of_a_character_rfb_cannot_carry_is_refused() {
+        // RFB cut text is one byte per character, so a character above Latin-1
+        // has no representation and a truncation is not the user's choice.
+        let refused = client_cut_text("cost \u{20ac}5");
+        assert!(refused.is_err(), "a euro sign was sent as a cut text");
+    }
+
+    #[test]
+    fn a_paste_over_the_limit_is_refused() {
+        let text = "a".repeat(CLIPBOARD_MAX + 1);
+        assert!(client_cut_text(&text).is_err());
+        let exact = "a".repeat(CLIPBOARD_MAX);
+        assert!(
+            client_cut_text(&exact).is_ok(),
+            "an allowed paste was refused"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_view_only_desktop_refuses_a_paste() {
+        let (desktops, mut frames, received, session_id) = desktop_against_fake_vnc(false).await;
+        let _opened = first_frame(&mut frames).await;
+        on_desktop_clipboard(
+            &desktops,
+            DesktopClipboard {
+                session_id,
+                direction: "in".to_owned(),
+                text: "a password".to_owned(),
+                sensitive_reason: String::new(),
+            },
+        );
+        let delivered = tokio::time::timeout(Duration::from_millis(300), received).await;
+        assert!(delivered.is_err(), "a view-only desktop accepted a paste");
+    }
+
+    #[tokio::test]
+    async fn an_input_desktop_receives_a_paste_as_a_cut_text_message() {
+        let (desktops, mut frames, received, session_id) = desktop_against_fake_vnc(true).await;
+        let _opened = first_frame(&mut frames).await;
+        let mut handshake = rfb_preamble();
+        handshake.extend_from_slice(&update_request());
+        on_desktop_input(
+            &desktops,
+            DesktopInput {
+                session_id: session_id.clone(),
+                data_hex: hex_encode(&handshake),
+            },
+        );
+        on_desktop_clipboard(
+            &desktops,
+            DesktopClipboard {
+                session_id,
+                direction: "in".to_owned(),
+                text: "hi".to_owned(),
+                sensitive_reason: String::new(),
+            },
+        );
+        let bytes = tokio::time::timeout(Duration::from_secs(2), received)
+            .await
+            .expect("the paste never reached the stream")
+            .unwrap();
+        let mut expected = handshake;
+        expected.extend_from_slice(&[6, 0, 0, 0, 0, 0, 0, 2, b'h', b'i']);
+        assert_eq!(bytes, expected);
     }
 
     #[tokio::test]

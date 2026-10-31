@@ -38,6 +38,7 @@ const error = ref<string>('')
 const reason = ref<string>('')
 const canvas = ref<HTMLCanvasElement | null>(null)
 const connection = ref<DesktopSession | null>(null)
+const pasting = ref<boolean>(false)
 
 /** Build the hub URL from the page, so the scheme follows the page scheme. */
 function socketUrl(id: string): string {
@@ -47,6 +48,10 @@ function socketUrl(id: string): string {
 
 /** Draw one whole frame. The session reuses the buffer, so this copies it. */
 function draw(rgba: Uint8ClampedArray, width: number, height: number): void {
+  // A frame arriving is the fact that the session works. A canvas this browser
+  // will not give a 2D context to is a display problem, not a connection one, so
+  // the phase moves before anything is drawn.
+  phase.value = 'connected'
   const element = canvas.value
   if (element == null) {
     return
@@ -60,7 +65,6 @@ function draw(rgba: Uint8ClampedArray, width: number, height: number): void {
     return
   }
   context.putImageData(new ImageData(new Uint8ClampedArray(rgba), width, height), 0, 0)
-  phase.value = 'connected'
 }
 
 /** Open the session. The ticket goes to the factory and nowhere else. */
@@ -98,6 +102,37 @@ function connect(): void {
   })
   // The socket holds the ticket now. It is single use, so the field goes empty.
   ticket.value = ''
+}
+
+/**
+ * Reads the local clipboard and pastes it into the desktop.
+ *
+ * The read is a gesture and not a poll: the browser asks the operator, and this
+ * runs only from the button. The text goes as one control frame, and the agent
+ * turns it into an RFB cut-text message, which a view-only session refuses.
+ */
+async function paste(): Promise<void> {
+  const open = connection.value
+  if (open == null) {
+    return
+  }
+  if (typeof navigator === 'undefined' || navigator.clipboard == null) {
+    error.value = 'This browser does not give the page the clipboard.'
+    phase.value = 'error'
+    return
+  }
+  pasting.value = true
+  try {
+    const text = await navigator.clipboard.readText()
+    if (text !== '') {
+      open.sendPaste(text)
+    }
+  } catch {
+    error.value = 'The browser refused the clipboard read.'
+    phase.value = 'error'
+  } finally {
+    pasting.value = false
+  }
 }
 
 /** Close the session from this page. */
@@ -246,6 +281,14 @@ onBeforeUnmount(() => {
         @click="connect"
       >
         Connect
+      </VBtn>
+      <VBtn
+        v-if="phase === 'connected' && !viewOnly"
+        data-test="desktop-paste"
+        :disabled="pasting"
+        @click="paste"
+      >
+        Paste
       </VBtn>
       <VBtn
         v-if="phase === 'connecting' || phase === 'connected'"

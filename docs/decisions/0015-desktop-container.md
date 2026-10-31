@@ -60,6 +60,10 @@ So they are **side channels through the hub**, and the policy engine stays in th
 
 - **Clipboard** is text only, capped at 64 KiB, in both directions. No images, no HTML, no rich
   formats: a format is a parser, and a parser is a place to hide.
+- **A paste is a message, not bytes.** It travels as `ClientCutText` — type, padding, length, and Latin-1
+  text — and it goes through the agent's input path, so a view-only session refuses it exactly as it
+  refuses a keystroke. Text outside Latin-1 and text over 64 KiB are refused with the reason, because a
+  truncation the operator did not choose is worse than a refusal they can see.
 - **A paste is allowed even when it looks like a secret.** The local clipboard refuses a secret
   shape, and that refusal is right for a job that has no reason to hold one; it is wrong here,
   because pasting a password into a session is what a clipboard is *for*. So the desktop path
