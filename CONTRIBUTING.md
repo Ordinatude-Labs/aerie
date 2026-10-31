@@ -44,20 +44,26 @@ history that misattributes a change is worse than a rule with two names in it.
 
 ## Continuous integration
 
-The hosted workflows run **on demand only**. `scripts/check.sh` is the
-authoritative gate: it runs the same steps on this machine, and it is the result
-to trust while the project is in a build phase. A hosted runner per push buys
-nothing when the same commit is pushed several times an hour and the developer
-already has the answer locally.
+Branch scans run **on demand only**, and pull-request scans run automatically.
+`scripts/check.sh` is the authoritative gate: it runs the same steps on this
+machine, and it is the result to trust while the project is in a build phase. A
+hosted runner per push buys nothing when the same commit is pushed several times
+an hour and the developer already has the answer locally.
+
+The one exception is a pull request, because that is where a second reader sees
+the change and a static analysis comment is worth having before the merge. It
+scans and decorates; it is not a gate, and a verdict from it never replaces the
+local run.
 
 - `scripts/check.sh` runs format, clippy, the workspace tests, `cargo deny`,
   `cargo audit`, the keystore tests, the identity check, the findings check, and
   the UI lint, test, and build.
 - `scripts/check.sh --full` also runs the TPM backend in its container. It takes
   minutes, so run it when a change touches the TPM path.
-- `.github/workflows/ci.yml`, `keystore.yml`, and `tpm.yml` stay in the
-  repository, correct and working, and can be dispatched by hand from the
-  Actions page.
+- `.github/workflows/ci.yml`, `keystore.yml`, `tpm.yml`, and `build.yml` stay in
+  the repository, correct and working, and can be dispatched by hand from the
+  Actions page. `build.yml` scans a branch; `build-pr.yml` runs on a pull request
+  and is the one workflow that starts by itself.
 
 The triggers come back at the release phase, when a pull request needs a gate
 that does not depend on the author's machine.
