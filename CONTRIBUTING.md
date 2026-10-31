@@ -42,6 +42,12 @@ owner makes, not something that arrives with a pull request. Contributors are
 added when their first change is accepted, and their author line stays theirs — a
 history that misattributes a change is worse than a rule with two names in it.
 
+A merge commit is the one exception: the hosting service writes it under its own
+identity (`noreply@github.com`), so that address is accepted **for a merge commit
+only** — a commit with two or more parents. Every non-merge commit must still name
+a person on the list. A squash merge by a third party is a non-merge commit, so it
+is held to the personal rule; merge with a merge commit instead.
+
 ## Continuous integration
 
 Branch scans run **on demand only**, and pull-request scans run automatically.

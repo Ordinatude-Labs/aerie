@@ -14,6 +14,10 @@ expected_name="${AERIE_IDENTITY_NAME:-Ryan Marrs}"
 # allow list: an address that is not here fails, and adding one is a decision
 # somebody makes rather than something that arrives with a pull request.
 contributors="${AERIE_CONTRIBUTOR_EMAILS:-jesse@glacken.us}"
+# A hosting service writes the merge commit itself, under its own identity. That
+# identity is accepted for a merge commit only: a merge introduces no content of
+# its own beyond conflict resolution, and its author is the service, not a person.
+host_merge_email="${AERIE_HOST_MERGE_EMAIL:-noreply@github.com}"
 
 cd "$(dirname "$0")/.."
 
@@ -41,14 +45,28 @@ fi
 # project's history until it lands; scanning it made the check fail on a clone that
 # had simply looked at a pull request (plan §7.49.103).
 allowed="$(printf '%s\n%s\n' "$expected_email" "$(printf '%s' "$contributors" | tr ',' '\n')")"
+allowed_merges="$(printf '%s\n%s\n' "$allowed" "$host_merge_email")"
+
 bad="$(
-  git log HEAD --format='%ae%n%ce' \
+  git log HEAD --no-merges --format='%ae%n%ce' \
     | grep -v -x -F "$allowed" \
     | sort -u || true
 )"
 if [ -n "$bad" ]; then
   echo "check-identity: a commit carries an email that is not the project identity"
   echo "$bad" | sed 's/^/  /'
+  exit 1
+fi
+
+# `--merges` selects commits with two or more parents, so this set is merges only.
+bad_merges="$(
+  git log HEAD --merges --format='%ae%n%ce' \
+    | grep -v -x -F "$allowed_merges" \
+    | sort -u || true
+)"
+if [ -n "$bad_merges" ]; then
+  echo "check-identity: a merge commit carries an unknown identity"
+  echo "$bad_merges" | sed 's/^/  /'
   exit 1
 fi
 

@@ -4323,6 +4323,7 @@ notification channel, and where fuzzing runs — are decided in
 | 128 | The browser client could not open a stream at all: it offered one subprotocol and the hub echoed another. | The page offered `aerie.desktop.<ticket>` and the hub replies with the bare `aerie.desktop`, which is deliberate — the response header is logged by proxies, so the ticket must not be in it. A browser rejects an upgrade whose selected subprotocol it did not offer, and the stdlib Python client did not, which is why the route tests and the first end-to-end script both passed. `session.ts` now offers both names; the ticket is still never echoed. Verified against Chromium directly: ticket only is refused, both is accepted with `aerie.desktop`. Found by the first headless-browser run (row 130). | 7.31, 7.49.104 |
 | 129 | A view-only desktop could not be viewed, because the RFB handshake needs client frames. | `desktop_input` is refused for a read-only session, and the agent treats every client frame as input. An RFB client must send `SetPixelFormat` and `FramebufferUpdateRequest` before any update arrives, so a view-only session receives nothing at all — the mode that exists to make watching safe is a mode in which nothing can be watched. The end-to-end check works around it by opening the session with `--input` while the page sends no key or pointer event, and the gap is recorded rather than hidden. The fix is a protocol decision: view-only should refuse key and pointer messages and allow the control messages, which means the agent has to know which RFB message it is relaying. Found by the browser run, in the same hour as the tunnel that could not reach a machine. | 7.31, 7.49.104 |
 | 130 | The identity rule could not survive a second author, and would have failed the gate on the first merged contribution. | `check-identity.sh` allowed exactly one address, so the first commits by a team member would have failed the gate on `main` — and the two ways around that were both wrong: squash-merging the change under the project identity misattributes authorship, and asking the contributor to commit as somebody else is a fake. The rule is an allow list with names in it now: the project identity plus `AERIE_CONTRIBUTOR_EMAILS`, which names contributors when their first change is accepted. An unknown address still fails, so the check keeps the power it had. `CONTRIBUTING.md` carries the rule and the reason. Found while resolving the first pull request from a second person. | 7.31, 7.49.105 |
+| 131 | The identity check failed on the merge commit that closed the first pull request. | `git log HEAD` scans every commit, and a hosting service writes a merge commit under its own identity, so `noreply@github.com` appeared the moment the first pull request was merged and the gate on `main` went red. The merge commit is not a person's work: it has two parents, and it introduces no content of its own beyond conflict resolution. The rule now accepts the host's merge identity **for a merge commit only** (`--merges`, which by definition means two or more parents) and holds every non-merge commit — including a squash merge — to the named-person rule. Proven both ways: with the host identity removed the check names `noreply@github.com`, and with the contributor removed it names `jesse@glacken.us`. | 7.31, 7.49.106 |
 #### 7.49.3 Rules a later phase must not undo
 
 1. A job is an argument vector. A shell string goes to the classifier as a string and is R3 by default.
@@ -9326,3 +9327,29 @@ What this does not fix, and should not pretend to: the repository still has no b
 (`CONTRIBUTING.md` records that the organisation plan returns 403), so the rule is enforced by the
 gate on the machine that runs it, not by the host. With two contributors that stops being a
 convenience and starts being the reason to pay for a plan that offers it.
+
+
+#### 7.49.106 The merge commit
+
+The contributor rule landed and passed, and the merge of the first pull request turned the gate red
+one commit later.
+
+The cause is not a mistake in the rule, it is a category the rule did not have. `git log HEAD` walks
+every commit, and a hosting service writes the merge commit itself, with `noreply@github.com` as
+author and committer. Nobody typed that address. It is the service recording that a merge happened.
+
+Treating it as a person's identity would be wrong in both directions: adding it to the person list
+would let a local commit claim to be GitHub, and rejecting it makes every merge of every pull request
+fail. So the rule gains a second list for a different kind of commit. A merge commit — which by
+definition has two or more parents, which is what `--merges` selects — may carry the host's merge
+identity. Every other commit, including a squash merge, must still name someone on the person list.
+
+That last clause is the interesting one. A squash merge flattens a contributor's commits into one
+ordinary commit, so the host identity no longer applies and the author must be named. Since the
+contributor is named, a squash merge works; if the author were not named, it would fail, and that is
+correct: a squash commit is one person's work presented as one commit, and the rule is about who that
+person is.
+
+The cost is one more thing a maintainer must remember: a merge made with the merge button passes, and
+a squash merge by an unnamed author does not. The check says which address failed, so the fix is
+visible in the message rather than in somebody's memory of this section.
