@@ -4320,6 +4320,8 @@ notification channel, and where fuzzing runs — are decided in
 | 125 | The desktop container copied the job container's uid mapping, and a real desktop image exited before it listened. | `desktop_start_command` passed `--userns=keep-id` (podman) or `--user <uid>:<gid>` (docker) for the same reason a job container does: files the job writes stay owned by the agent's user. A desktop image runs an init inside its own container — supervisord, a window manager, an X server — and needs the root it was built with. With keep-id the container started and exited within ten seconds, so the published port refused every connection. Neither flag is passed now. The isolation boundary for a desktop is the container, not a uid mapping. Found by isolating it: the same image answered `RFB 003.008` when run plainly, and died when run with keep-id. | 7.31, 7.49.101 |
 | 126 | `aerie-hub api` cannot serve a desktop stream, because the session map lives in the process that runs `serve`. | `GET /admin/desktop/<session>` called `transport::desktop_open`, which reached `send_to_machine`, which read the `OnceLock` map that only the agent session loop of the `serve` process fills. In the `api` process that map is empty, so every stream was refused with `not found: the machine … has no open session`. The four route tests passed because they build a context inside one process and cannot see a process boundary. `serve` now takes `--api-bind` and `--allow-origin` and starts the API listener in its own process beside the scheduler and the notifier, and aborts it on exit in the same way. The route and the sessions now share a map. `api` stays, and its doc comment says a desktop stream needs `serve --api-bind`. The first run that reached the agent found a second fault in the same path: the container port proxy accepts a connection before the VNC server listens, so the agent's connect succeeded and the first read returned end of file, and the stream closed. The agent now peeks for the server's first byte before it accepts the connection, and `scripts/desktop-e2e.sh` delivers `RFB 003.008` through the route. | 7.31, 7.49.102 |
 | 127 | The identity check failed on a clone that had merely fetched a pull request. | `check-identity.sh` scanned `git log --branches --remotes`, which reads every ref in the clone. A contributor's pull-request branch is fetched into `refs/remotes`, so the first time this clone looked at one, the gate failed with `jesse@glacken.us` — an email that has never been in this project's history and never will be unless that pull request lands. The check reads `HEAD` now: the rule is about the commits being merged, and a fetched branch is not history. Scoping it this way also keeps the rule sharp for its real case, because a branch that carries a foreign identity fails as soon as it is checked out. Found by the gate, immediately after fetching a pull request to review it. | 7.31, 7.49.103 |
+| 128 | The browser client could not open a stream at all: it offered one subprotocol and the hub echoed another. | The page offered `aerie.desktop.<ticket>` and the hub replies with the bare `aerie.desktop`, which is deliberate — the response header is logged by proxies, so the ticket must not be in it. A browser rejects an upgrade whose selected subprotocol it did not offer, and the stdlib Python client did not, which is why the route tests and the first end-to-end script both passed. `session.ts` now offers both names; the ticket is still never echoed. Verified against Chromium directly: ticket only is refused, both is accepted with `aerie.desktop`. Found by the first headless-browser run (row 130). | 7.31, 7.49.104 |
+| 129 | A view-only desktop could not be viewed, because the RFB handshake needs client frames. | `desktop_input` is refused for a read-only session, and the agent treats every client frame as input. An RFB client must send `SetPixelFormat` and `FramebufferUpdateRequest` before any update arrives, so a view-only session receives nothing at all — the mode that exists to make watching safe is a mode in which nothing can be watched. The end-to-end check works around it by opening the session with `--input` while the page sends no key or pointer event, and the gap is recorded rather than hidden. The fix is a protocol decision: view-only should refuse key and pointer messages and allow the control messages, which means the agent has to know which RFB message it is relaying. Found by the browser run, in the same hour as the tunnel that could not reach a machine. | 7.31, 7.49.104 |
 #### 7.49.3 Rules a later phase must not undo
 
 1. A job is an argument vector. A shell string goes to the classifier as a string and is R3 by default.
@@ -9268,3 +9270,33 @@ There is a real policy question underneath, which this record does not answer: i
 is merged, the history will contain a commit by somebody else, and the allow list will refuse it.
 Squashing on merge with the project identity, or amending the rule to allow named contributors,
 are both answers; picking one is the owner's decision and not a side effect of fixing a script.
+
+
+#### 7.49.104 The picture, and the two things it exposed
+
+The last unproven step was a browser drawing a frame, and it now does: 1024x768, **138,335 distinct
+colours**, the most common covering 0.2 percent, in a 476 KB screenshot of an XFCE desktop with its
+taskbar. That is not a test that connected; it is a test that looked at the pixels.
+
+Getting there exposed two defects in the client, both invisible to every test written so far.
+
+The first is the subprotocol. The page offered `aerie.desktop.<ticket>` and the hub echoed the bare
+`aerie.desktop` — which is right, because the response header is logged by proxies and the ticket must
+not be in it. A browser rejects an upgrade whose selected subprotocol it did not offer; the stdlib
+Python client does not. So the end-to-end test that had just started passing was passing for a reason
+that does not exist in a browser, and only a browser could say so. The client offers both names now.
+
+The second is a close code: `socket.close(1002, …)` throws `InvalidAccessError` in every error path,
+because 1002 is not an application code. Every failure path in the client was dead code, and the tests
+had asserted the states rather than the close.
+
+And one gap the browser made obvious by needing what the product forbids. A view-only session refuses
+**every** client frame, and an RFB client must send `SetPixelFormat` and `FramebufferUpdateRequest`
+before a single update arrives. So the mode that exists to make watching safe is a mode in which
+nothing can be watched. The check opens the session with `--input` and leaves the page's view-only
+switch on; that is honest, and it is a workaround, and the row says so. The real fix is a protocol
+decision the agent cannot currently make: it would have to know which RFB message it is relaying, so
+that key and pointer events are refused and the two control messages are not.
+
+Three tests, three sizes of lie a unit test cannot catch: a socket that accepts, a subprotocol that
+matches in Python but not in a browser, and a mode that is safe and useless.

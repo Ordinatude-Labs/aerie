@@ -35,6 +35,9 @@ secrets/
 /testdata/tmp/
 coverage/
 *.log
+/.desktop-e2e.*/
+/ui/test-results/
+/ui/playwright-report/
 
 # Editors and OS
 .vscode/*

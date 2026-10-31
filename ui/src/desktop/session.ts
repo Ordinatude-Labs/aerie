@@ -26,6 +26,18 @@ import {
 /** The subprotocol prefix for a desktop connection. */
 const SUBPROTOCOL_PREFIX = "aerie.desktop."
 
+/**
+ * The bare subprotocol that the hub selects.
+ *
+ * A browser refuses an upgrade when the server selects a name that the page did
+ * not offer, and the hub never echoes the ticket. So the page offers the bare
+ * name as well as the ticket name, and the hub selects the bare name.
+ */
+const SUBPROTOCOL = "aerie.desktop"
+
+/** The close code for a protocol or socket error, from the application range. */
+const CLOSE_PROTOCOL_ERROR = 4002
+
 /** The client version that this decoder speaks. */
 const CLIENT_VERSION = "RFB 003.008\n"
 
@@ -129,6 +141,7 @@ export function openDesktopSession(
   let ended = false
 
   const socket = new WebSocket(options.url, [
+    SUBPROTOCOL,
     `${SUBPROTOCOL_PREFIX}${options.ticket}`,
   ])
   socket.binaryType = "arraybuffer"
@@ -141,7 +154,7 @@ export function openDesktopSession(
     ended = true
     pending = new Uint8Array(0)
     options.onError?.(message)
-    socket.close(1002, "protocol error")
+    socket.close(CLOSE_PROTOCOL_ERROR, "protocol error")
   }
 
   /** End the session after a clean close. */
