@@ -1908,6 +1908,52 @@ if ! grep -q "schedule.paused" "$dir/notify-local.err"; then
   exit 1
 fi
 
+step "create a team, invite somebody, and accept the invitation once"
+team_slug="smoke-team"
+"$hub" --data-dir "$dir" team create "Smoke team" "$team_slug" \
+  >"$dir/team.out" 2>"$dir/team.err" || {
+  echo "$prog: the team was not created" >&2
+  sed -n '1,20p' "$dir/team.err" >&2 || true
+  exit 1
+}
+invite_token=$("$hub" --data-dir "$dir" team invite "$team_slug" reviewer \
+  --scope-type project --scope-id smoke-project --lifetime 3600 \
+  2>"$dir/invite.err" | tail -1 | tr -d '\r')
+if [ -z "$invite_token" ]; then
+  echo "$prog: no invitation token was issued" >&2
+  sed -n '1,20p' "$dir/invite.err" >&2 || true
+  exit 1
+fi
+if ! "$hub" --data-dir "$dir" team accept --token "$invite_token" \
+  >"$dir/accept.out" 2>"$dir/accept.err"; then
+  echo "$prog: the invitation was not accepted" >&2
+  sed -n '1,20p' "$dir/accept.err" >&2 || true
+  exit 1
+fi
+# The token is single use, and the second attempt is the proof.
+if "$hub" --data-dir "$dir" team accept --token "$invite_token" \
+  >/dev/null 2>"$dir/accept-again.err"; then
+  echo "$prog: an invitation token was accepted twice" >&2
+  exit 1
+fi
+if ! grep -q "an invitation for this token" "$dir/accept-again.err"; then
+  echo "$prog: the second acceptance failed for another reason" >&2
+  sed -n '1,5p' "$dir/accept-again.err" >&2 || true
+  exit 1
+fi
+# The row holds a hash, so the export -- which is the chain -- holds no value a
+# person could use.
+"$hub" --data-dir "$dir" audit export --out "$dir/team-audit.jsonl" \
+  >"$dir/team-export.out" 2>"$dir/team-export.err" || {
+  echo "$prog: the audit export failed" >&2
+  sed -n '1,20p' "$dir/team-export.err" >&2 || true
+  exit 1
+}
+if grep -q "$invite_token" "$dir/team-audit.jsonl"; then
+  echo "$prog: an invitation token reached the audit export" >&2
+  exit 1
+fi
+
 step "verify the audit chain"
 "$hub" --data-dir "$dir" audit verify >/dev/null 2>&1
 

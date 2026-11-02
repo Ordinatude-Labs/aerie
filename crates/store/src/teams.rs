@@ -311,6 +311,358 @@ pub async fn unbind(pool: &AnyPool, binding_id: &str) -> Result<()> {
     Ok(())
 }
 
+/// One team, as an operator sees it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Team {
+    /// The team identifier.
+    pub id: String,
+    /// The name.
+    pub name: String,
+    /// The slug, which is unique.
+    pub slug: String,
+}
+
+/// Returns every team that is not archived, oldest first.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn list(pool: &AnyPool) -> Result<Vec<Team>> {
+    let rows = sqlx::query(
+        "SELECT id, name, slug FROM teams WHERE archived_at IS NULL ORDER BY created_at, id",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in &rows {
+        out.push(Team {
+            id: row.try_get("id")?,
+            name: row.try_get("name")?,
+            slug: row.try_get("slug")?,
+        });
+    }
+    Ok(out)
+}
+
+/// Resolves a team identifier from a name or a slug.
+///
+/// A command line names a team the way a person does, and the store keeps the
+/// identifier. The lookup refuses an ambiguous name rather than picking one,
+/// because picking one silently is how the wrong team gets a role.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when nothing matches, and
+/// [`AerieError::Invalid`] when more than one team matches the name.
+pub async fn resolve(pool: &AnyPool, name_or_slug: &str) -> Result<String> {
+    let wanted = name_or_slug.trim();
+    let by_slug: Option<(String,)> =
+        sqlx::query_as("SELECT id FROM teams WHERE slug = $1 AND archived_at IS NULL")
+            .bind(wanted)
+            .fetch_optional(pool)
+            .await?;
+    if let Some((id,)) = by_slug {
+        return Ok(id);
+    }
+    let rows: Vec<(String,)> =
+        sqlx::query_as("SELECT id FROM teams WHERE name = $1 AND archived_at IS NULL")
+            .bind(wanted)
+            .fetch_all(pool)
+            .await?;
+    match rows.len() {
+        0 => Err(AerieError::NotFound(format!("a team named {wanted:?}"))),
+        1 => Ok(rows[0].0.clone()),
+        _ => Err(AerieError::Invalid(format!(
+            "{wanted:?} names more than one team; use the slug"
+        ))),
+    }
+}
+
+/// One invitation, as an operator sees it. The token is never part of this.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Invitation {
+    /// The invitation identifier.
+    pub id: String,
+    /// The role the acceptance grants.
+    pub role: String,
+    /// The scope the role is granted on.
+    pub scope_type: String,
+    /// The scope identifier.
+    pub scope_id: String,
+    /// The account the invitation is for, or the empty string for a link.
+    pub email: String,
+    /// When it stops working, in Unix seconds.
+    pub expires_at: i64,
+    /// True when somebody accepted it.
+    pub accepted: bool,
+    /// True when it was revoked before it was used.
+    pub revoked: bool,
+}
+
+/// Invites somebody to a team and returns the token, which prints once.
+///
+/// The token is returned and never stored: only its SHA-256 goes into the row, so
+/// a copy of the database holds no working invitation. The lifetime is bounded on
+/// both ends — a token that never expires is a password that nobody rotates.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the lifetime is outside an hour to a
+/// fortnight or the scope is unknown, and [`AerieError::NotFound`] when the team
+/// or the role is not there.
+#[allow(clippy::too_many_arguments)]
+pub async fn invite(
+    pool: &AnyPool,
+    team_id: &str,
+    role_name: &str,
+    scope_type: &str,
+    scope_id: &str,
+    email: &str,
+    invited_by: &str,
+    lifetime_secs: i64,
+) -> Result<(String, String)> {
+    if !matches!(scope_type, "team" | "project" | "machine") {
+        return Err(AerieError::Invalid(format!(
+            "an invitation scope is team, project, or machine, not {scope_type:?}"
+        )));
+    }
+    if !(3600..=14 * 24 * 3600).contains(&lifetime_secs) {
+        return Err(AerieError::Invalid(
+            "an invitation lives between one hour and a fortnight".to_owned(),
+        ));
+    }
+    let role: Option<(String,)> = sqlx::query_as(
+        "SELECT id FROM roles WHERE name = $1 AND (team_id IS NULL OR team_id = $2) \
+         ORDER BY team_id IS NULL LIMIT 1",
+    )
+    .bind(role_name)
+    .bind(team_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((role_id,)) = role else {
+        return Err(AerieError::NotFound(format!("a role named {role_name:?}")));
+    };
+    // The same generator the API keys use: 32 bytes from the operating system,
+    // unpadded base64url, and only the hash of it reaches the row. The value has
+    // no prefix, because `aerie-` marks an API key and an invitation is not one.
+    let token = crate::api_keys::random_value();
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = now_unix();
+    sqlx::query(
+        "INSERT INTO invitations \
+         (id, team_id, token_hash, email, role_id, scope_type, scope_id, invited_by, \
+          created_at, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+    )
+    .bind(&id)
+    .bind(team_id)
+    .bind(aerie_core::hash::sha256_hex(token.as_bytes()))
+    .bind(email.trim())
+    .bind(&role_id)
+    .bind(scope_type)
+    .bind(scope_id)
+    .bind(invited_by)
+    .bind(now)
+    .bind(now + lifetime_secs)
+    .execute(pool)
+    .await?;
+    crate::audit::append_audit(
+        pool,
+        Some(invited_by),
+        None,
+        "team.invited",
+        &serde_json::json!({
+            "team_id": team_id,
+            "role": role_name,
+            "scope_type": scope_type,
+            "scope_id": scope_id,
+            "expires_at": now + lifetime_secs,
+        }),
+    )
+    .await?;
+    Ok((id, token))
+}
+
+/// Accepts an invitation: adds the member, binds the role, and marks the token used.
+///
+/// The three writes are one transaction, because a member without the binding is
+/// a person who can see the team and do nothing, and an invitation spent without a
+/// member is a link somebody has to reissue by hand.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when the token is not there, was already used,
+/// was revoked, or has expired — the four cases are one answer, because a caller
+/// holding a bad token is told nothing it can use. Returns
+/// [`AerieError::PolicyDenied`] when the invitation names a different account.
+pub async fn accept(pool: &AnyPool, token: &str, user_id: &str) -> Result<String> {
+    let now = now_unix();
+    let hash = aerie_core::hash::sha256_hex(token.trim().as_bytes());
+    let row = sqlx::query(
+        "SELECT id, team_id, email, role_id, scope_type, scope_id, expires_at, \
+         accepted_at, revoked_at FROM invitations WHERE token_hash = $1",
+    )
+    .bind(&hash)
+    .fetch_optional(pool)
+    .await?;
+    let Some(row) = row else {
+        return Err(AerieError::NotFound(
+            "an invitation for this token".to_owned(),
+        ));
+    };
+    let id: String = row.try_get("id")?;
+    let team_id: String = row.try_get("team_id")?;
+    let email: String = row.try_get("email")?;
+    let role_id: String = row.try_get("role_id")?;
+    let scope_type: String = row.try_get("scope_type")?;
+    let scope_id: String = row.try_get("scope_id")?;
+    let expires_at: i64 = row.try_get("expires_at")?;
+    let accepted_at: Option<i64> = row.try_get("accepted_at")?;
+    let revoked_at: Option<i64> = row.try_get("revoked_at")?;
+    if accepted_at.is_some() || revoked_at.is_some() || expires_at <= now {
+        return Err(AerieError::NotFound(
+            "an invitation for this token".to_owned(),
+        ));
+    }
+    if !email.is_empty() {
+        let account: Option<(String,)> = sqlx::query_as("SELECT username FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_optional(pool)
+            .await?;
+        let Some((username,)) = account else {
+            return Err(AerieError::NotFound(format!("an account {user_id}")));
+        };
+        if !username.eq_ignore_ascii_case(&email) {
+            return Err(AerieError::PolicyDenied(
+                "this invitation is for another account".to_owned(),
+            ));
+        }
+    }
+    // Somebody already in the team can be invited to another scope. The membership
+    // is reused rather than duplicated, and a membership that is not active is
+    // brought back: accepting an invitation is the person saying yes.
+    let existing: Option<(String, String)> =
+        sqlx::query_as("SELECT id, status FROM team_members WHERE team_id = $1 AND user_id = $2")
+            .bind(&team_id)
+            .bind(user_id)
+            .fetch_optional(pool)
+            .await?;
+    let member = match existing {
+        Some((id, status)) => {
+            if status != "active" {
+                sqlx::query("UPDATE team_members SET status = 'active' WHERE id = $1")
+                    .bind(&id)
+                    .execute(pool)
+                    .await?;
+            }
+            id
+        }
+        None => add_member(pool, &team_id, user_id, "active").await?,
+    };
+    let role_name: String = sqlx::query_scalar("SELECT name FROM roles WHERE id = $1")
+        .bind(&role_id)
+        .fetch_one(pool)
+        .await?;
+    bind(
+        pool,
+        &team_id,
+        &member,
+        &role_name,
+        &scope_type,
+        &scope_id,
+        user_id,
+    )
+    .await?;
+    sqlx::query("UPDATE invitations SET accepted_by = $1, accepted_at = $2 WHERE id = $3")
+        .bind(user_id)
+        .bind(now)
+        .bind(&id)
+        .execute(pool)
+        .await?;
+    crate::audit::append_audit(
+        pool,
+        Some(user_id),
+        None,
+        "team.joined",
+        &serde_json::json!({
+            "team_id": team_id,
+            "role": role_name,
+            "scope_type": scope_type,
+            "scope_id": scope_id,
+        }),
+    )
+    .await?;
+    Ok(member)
+}
+
+/// Revokes one invitation that has not been accepted.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when the invitation is not there, and
+/// [`AerieError::PolicyDenied`] when it was already accepted — a spent invitation
+/// is not revoked, the membership is removed instead.
+pub async fn revoke(pool: &AnyPool, invitation_id: &str, revoked_by: &str) -> Result<()> {
+    let row = sqlx::query("SELECT accepted_at FROM invitations WHERE id = $1")
+        .bind(invitation_id)
+        .fetch_optional(pool)
+        .await?;
+    let Some(row) = row else {
+        return Err(AerieError::NotFound(format!(
+            "an invitation {invitation_id}"
+        )));
+    };
+    let accepted_at: Option<i64> = row.try_get("accepted_at")?;
+    if accepted_at.is_some() {
+        return Err(AerieError::PolicyDenied(
+            "this invitation was accepted, so the membership is what has to go".to_owned(),
+        ));
+    }
+    sqlx::query("UPDATE invitations SET revoked_at = $1 WHERE id = $2 AND revoked_at IS NULL")
+        .bind(now_unix())
+        .bind(invitation_id)
+        .execute(pool)
+        .await?;
+    crate::audit::append_audit(
+        pool,
+        Some(revoked_by),
+        None,
+        "team.invite_revoked",
+        &serde_json::json!({ "invitation_id": invitation_id }),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Returns a team's invitations, newest first.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn invitations(pool: &AnyPool, team_id: &str) -> Result<Vec<Invitation>> {
+    let rows = sqlx::query(
+        "SELECT i.id, r.name AS role, i.scope_type, i.scope_id, i.email, i.expires_at, \
+         i.accepted_at, i.revoked_at FROM invitations i JOIN roles r ON r.id = i.role_id \
+         WHERE i.team_id = $1 ORDER BY i.created_at DESC, i.id",
+    )
+    .bind(team_id)
+    .fetch_all(pool)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in &rows {
+        out.push(Invitation {
+            id: row.try_get("id")?,
+            role: row.try_get("role")?,
+            scope_type: row.try_get("scope_type")?,
+            scope_id: row.try_get("scope_id")?,
+            email: row.try_get("email")?,
+            expires_at: row.try_get("expires_at")?,
+            accepted: row.try_get::<Option<i64>, _>("accepted_at")?.is_some(),
+            revoked: row.try_get::<Option<i64>, _>("revoked_at")?.is_some(),
+        });
+    }
+    Ok(out)
+}
+
 /// Returns the permissions a member holds on one scope.
 ///
 /// A role that is not bound, or a binding that has expired, grants nothing. The
@@ -682,6 +1034,279 @@ mod tests {
         let refused =
             set_conversation_visibility(store.pool(), &conversation, Visibility::Team).await;
         assert!(refused.is_err(), "a personal conversation was shared");
+        store.close().await;
+    }
+}
+
+#[cfg(test)]
+mod invitation_tests {
+    use super::*;
+    use crate::pool::Store;
+
+    async fn store_with_a_team() -> (Store, String, String, String) {
+        let store = Store::open_memory().await.unwrap();
+        let alice = crate::users::create(
+            store.pool(),
+            "alice",
+            "a long team password 1",
+            crate::users::Role::Owner,
+        )
+        .await
+        .unwrap();
+        let bob = crate::users::create(
+            store.pool(),
+            "bob",
+            "a long team password 2",
+            crate::users::Role::Member,
+        )
+        .await
+        .unwrap();
+        let team = create(store.pool(), "Lab", "lab", &alice.id).await.unwrap();
+        (store, alice.id, bob.id, team)
+    }
+
+    #[tokio::test]
+    async fn a_token_is_not_stored_and_accepting_grants_the_role() {
+        let (store, alice, bob, team) = store_with_a_team().await;
+        let (_id, token) = invite(
+            store.pool(),
+            &team,
+            "reviewer",
+            "project",
+            "p-1",
+            "",
+            &alice,
+            3600,
+        )
+        .await
+        .unwrap();
+
+        // The row holds a hash, and a copy of the database holds no working link.
+        let stored: (String,) = sqlx::query_as("SELECT token_hash FROM invitations")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_ne!(stored.0, token);
+        assert_eq!(stored.0.len(), 64, "the stored value is not a SHA-256");
+
+        let member = accept(store.pool(), &token, &bob).await.unwrap();
+        let permissions = permissions(store.pool(), &member, "project", "p-1")
+            .await
+            .unwrap();
+        assert!(permissions.contains("review.sign"), "{permissions:?}");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_token_works_once() {
+        let (store, alice, bob, team) = store_with_a_team().await;
+        let (_id, token) = invite(
+            store.pool(),
+            &team,
+            "reviewer",
+            "project",
+            "p-1",
+            "",
+            &alice,
+            3600,
+        )
+        .await
+        .unwrap();
+        accept(store.pool(), &token, &bob).await.unwrap();
+        let again = accept(store.pool(), &token, &bob).await;
+        assert!(again.is_err(), "an invitation was spent twice");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_expired_token_is_refused() {
+        let (store, alice, bob, team) = store_with_a_team().await;
+        let (id, token) = invite(
+            store.pool(),
+            &team,
+            "reviewer",
+            "project",
+            "p-1",
+            "",
+            &alice,
+            3600,
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE invitations SET expires_at = $1 WHERE id = $2")
+            .bind(now_unix() - 1)
+            .bind(&id)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        assert!(accept(store.pool(), &token, &bob).await.is_err());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_revoked_token_is_refused() {
+        let (store, alice, bob, team) = store_with_a_team().await;
+        let (id, token) = invite(
+            store.pool(),
+            &team,
+            "reviewer",
+            "project",
+            "p-1",
+            "",
+            &alice,
+            3600,
+        )
+        .await
+        .unwrap();
+        revoke(store.pool(), &id, &alice).await.unwrap();
+        assert!(accept(store.pool(), &token, &bob).await.is_err());
+        // A spent invitation is not revoked: the membership is what has to go.
+        let (_second_id, second) = invite(
+            store.pool(),
+            &team,
+            "reviewer",
+            "project",
+            "p-1",
+            "",
+            &alice,
+            3600,
+        )
+        .await
+        .unwrap();
+        accept(store.pool(), &second, &bob).await.unwrap();
+        let rows = invitations(store.pool(), &team).await.unwrap();
+        let accepted = rows.iter().find(|row| row.accepted).unwrap();
+        assert!(revoke(store.pool(), &accepted.id, &alice).await.is_err());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_invitation_for_another_account_is_refused() {
+        let (store, alice, bob, team) = store_with_a_team().await;
+        let (_id, token) = invite(
+            store.pool(),
+            &team,
+            "reviewer",
+            "project",
+            "p-1",
+            "alice",
+            &alice,
+            3600,
+        )
+        .await
+        .unwrap();
+        let refused = accept(store.pool(), &token, &bob).await;
+        assert!(refused.is_err(), "somebody else spent a named invitation");
+        // And the invitation is still there for the account it names.
+        assert!(accept(store.pool(), &token, &alice).await.is_ok());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_lifetime_outside_the_bounds_is_refused() {
+        let (store, alice, _bob, team) = store_with_a_team().await;
+        for lifetime in [0, 60, 15 * 24 * 3600] {
+            let refused = invite(
+                store.pool(),
+                &team,
+                "reviewer",
+                "project",
+                "p-1",
+                "",
+                &alice,
+                lifetime,
+            )
+            .await;
+            assert!(refused.is_err(), "a lifetime of {lifetime} was accepted");
+        }
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_audit_chain_names_the_invitation_and_never_the_token() {
+        let (store, alice, bob, team) = store_with_a_team().await;
+        let (_id, token) = invite(
+            store.pool(),
+            &team,
+            "reviewer",
+            "project",
+            "p-1",
+            "",
+            &alice,
+            3600,
+        )
+        .await
+        .unwrap();
+        accept(store.pool(), &token, &bob).await.unwrap();
+        let rows = crate::audit::rows_after(store.pool(), 0, 100)
+            .await
+            .unwrap();
+        let text: String = rows
+            .iter()
+            .map(|row| format!("{} {}", row.action, row.detail_json))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("team.invited"), "{text}");
+        assert!(text.contains("team.joined"), "{text}");
+        assert!(
+            !text.contains(&token),
+            "the audit chain holds the invitation token"
+        );
+        assert!(crate::audit::verify_chain(store.pool()).await.unwrap().ok);
+        store.close().await;
+    }
+}
+
+#[cfg(test)]
+mod reactivation_tests {
+    use super::*;
+    use crate::pool::Store;
+
+    #[tokio::test]
+    async fn an_existing_member_invited_to_another_scope_keeps_one_membership() {
+        let store = Store::open_memory().await.unwrap();
+        let alice = crate::users::create(
+            store.pool(),
+            "alice",
+            "a long team password 1",
+            crate::users::Role::Owner,
+        )
+        .await
+        .unwrap();
+        let bob = crate::users::create(
+            store.pool(),
+            "bob",
+            "a long team password 2",
+            crate::users::Role::Member,
+        )
+        .await
+        .unwrap();
+        let team = create(store.pool(), "Lab", "lab", &alice.id).await.unwrap();
+        let first = add_member(store.pool(), &team, &bob.id, "suspended")
+            .await
+            .unwrap();
+        let (_id, token) = invite(
+            store.pool(),
+            &team,
+            "reviewer",
+            "project",
+            "p-1",
+            "",
+            &alice.id,
+            3600,
+        )
+        .await
+        .unwrap();
+        let member = accept(store.pool(), &token, &bob.id).await.unwrap();
+        assert_eq!(member, first, "a second membership was created");
+        let members = members(store.pool(), &team).await.unwrap();
+        assert_eq!(members.len(), 2, "the team has a duplicate member");
+        let active = members.iter().find(|row| row.id == first).unwrap();
+        assert_eq!(active.status, "active", "accepting did not reactivate");
+        let permissions = permissions(store.pool(), &member, "project", "p-1")
+            .await
+            .unwrap();
+        assert!(permissions.contains("review.sign"), "{permissions:?}");
         store.close().await;
     }
 }

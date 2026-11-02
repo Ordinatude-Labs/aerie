@@ -430,6 +430,13 @@ pub enum Command {
         #[command(subcommand)]
         action: UserAction,
     },
+    /// Team commands: who is in a team, what they were given, and the
+    /// invitations that have not been accepted yet.
+    Team {
+        /// The team action.
+        #[command(subcommand)]
+        action: TeamAction,
+    },
     /// Machine commands.
     Machine {
         /// The machine action.
@@ -815,6 +822,63 @@ pub enum UserAction {
         /// Let the account sign in again.
         #[arg(long)]
         enable: bool,
+    },
+}
+
+/// Team actions.
+#[derive(Debug, Subcommand)]
+pub enum TeamAction {
+    /// Create a team. The creator becomes its first owner.
+    Create {
+        /// The team name.
+        name: String,
+        /// The slug, which is unique across the installation.
+        slug: String,
+    },
+    /// List the teams.
+    List {
+        /// Print one JSON object per team, for a script.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Invite somebody. The token prints once and is stored as a hash.
+    Invite {
+        /// The team name or slug.
+        team: String,
+        /// The role the acceptance grants, for example `reviewer`.
+        role: String,
+        /// What the role is granted on: team, project, or machine.
+        #[arg(long, default_value = "team")]
+        scope_type: String,
+        /// The scope identifier. The default is the team itself.
+        #[arg(long)]
+        scope_id: Option<String>,
+        /// The account the invitation is for. Empty invites by link.
+        #[arg(long, default_value = "")]
+        email: String,
+        /// The lifetime in seconds, between one hour and a fortnight.
+        #[arg(long, default_value_t = 24 * 3600)]
+        lifetime: i64,
+    },
+    /// Accept an invitation as the acting account.
+    Accept {
+        /// The token. Read from standard input by default, so it stays out of
+        /// the process list.
+        #[arg(long)]
+        token_stdin: bool,
+        /// The token itself. A token in an argument is in the process list.
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// List a team's invitations. A token is never printed again.
+    Invitations {
+        /// The team name or slug.
+        team: String,
+    },
+    /// Revoke an invitation that has not been accepted.
+    Revoke {
+        /// The invitation identifier.
+        invitation: String,
     },
 }
 
@@ -2350,6 +2414,7 @@ impl Cli {
             Command::Trigger { action } => run_trigger(&data_dir, store.pool(), action).await,
             Command::Schedule { action } => run_schedule(store.pool(), action).await,
             Command::User { action } => run_user(store.pool(), action).await,
+            Command::Team { action } => run_team(store.pool(), action).await,
             Command::Machine { action } => run_machine(&data_dir, store.pool(), action).await,
             Command::Desktop { action } => {
                 // Resolved here because only these actions name a person.
@@ -6698,6 +6763,121 @@ async fn run_schedule(pool: &sqlx::AnyPool, action: ScheduleAction) -> Result<()
 /// The password is read from standard input and never from an argument, because
 /// an argument is visible in the process list to every other account on the
 /// machine.
+/// Runs one team command.
+///
+/// The acting account is resolved once, before the command (see [`ACTING`]), and
+/// every write names it. Inviting or accepting with no account is refused rather
+/// than recorded against nobody: a grant that names no grantor is a grant out of
+/// nowhere.
+async fn run_team(pool: &sqlx::AnyPool, action: TeamAction) -> Result<()> {
+    let actor = local_actor().ok_or_else(|| {
+        AerieError::Config(
+            "a team command acts as an account; run it as the owner or name one with --as"
+                .to_owned(),
+        )
+    })?;
+    match action {
+        TeamAction::Create { name, slug } => {
+            let id = aerie_store::teams::create(pool, &name, &slug, actor).await?;
+            println!("{id} {slug}");
+            Ok(())
+        }
+        TeamAction::List { json } => {
+            let teams = aerie_store::teams::list(pool).await?;
+            for team in teams {
+                if json {
+                    let row = serde_json::json!({
+                        "id": team.id,
+                        "name": team.name,
+                        "slug": team.slug,
+                    });
+                    println!("{row}");
+                } else {
+                    println!("{} {} {}", team.id, team.slug, team.name);
+                }
+            }
+            Ok(())
+        }
+        TeamAction::Invite {
+            team,
+            role,
+            scope_type,
+            scope_id,
+            email,
+            lifetime,
+        } => {
+            let id = aerie_store::teams::resolve(pool, &team).await?;
+            let scope_id = scope_id.unwrap_or_else(|| id.clone());
+            let (_invitation, token) = aerie_store::teams::invite(
+                pool,
+                &id,
+                &role,
+                &scope_type,
+                &scope_id,
+                &email,
+                actor,
+                lifetime,
+            )
+            .await?;
+            // The token prints once, and nothing else does. It is not in the
+            // audit row, which is why the two are separate values.
+            println!("{token}");
+            Ok(())
+        }
+        TeamAction::Accept { token_stdin, token } => {
+            let token = match (token_stdin, token) {
+                (true, _) => {
+                    let mut text = String::new();
+                    std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
+                        .map_err(|e| AerieError::Invalid(format!("read the token: {e}")))?;
+                    text.trim().to_owned()
+                }
+                (false, Some(token)) => token,
+                (false, None) => {
+                    return Err(AerieError::Invalid(
+                        "give the token with --token-stdin or --token".to_owned(),
+                    ));
+                }
+            };
+            if token.is_empty() {
+                return Err(AerieError::Invalid(
+                    "the invitation token is empty".to_owned(),
+                ));
+            }
+            let member = aerie_store::teams::accept(pool, &token, actor).await?;
+            println!("{member}");
+            Ok(())
+        }
+        TeamAction::Invitations { team } => {
+            let id = aerie_store::teams::resolve(pool, &team).await?;
+            for invitation in aerie_store::teams::invitations(pool, &id).await? {
+                let state = if invitation.accepted {
+                    "accepted"
+                } else if invitation.revoked {
+                    "revoked"
+                } else {
+                    "open"
+                };
+                println!(
+                    "{} {} {} {} {} {}",
+                    invitation.id,
+                    state,
+                    invitation.role,
+                    invitation.scope_type,
+                    invitation.scope_id,
+                    invitation.expires_at
+                );
+            }
+            Ok(())
+        }
+        TeamAction::Revoke { invitation } => {
+            aerie_store::teams::revoke(pool, &invitation, actor).await?;
+            println!("revoked {invitation}");
+            Ok(())
+        }
+    }
+}
+
 async fn run_user(pool: &sqlx::AnyPool, action: UserAction) -> Result<()> {
     match action {
         UserAction::Add {

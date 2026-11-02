@@ -4333,6 +4333,7 @@ notification channel, and where fuzzing runs — are decided in
 | 138 | A paste was written into the VNC stream as raw text, and the browser had no way to send one. | `on_desktop_clipboard` took the text and wrote its bytes to the desktop stream. The stream is RFB, so a paste is a `ClientCutText` message — a type byte, three bytes of padding, a length, and Latin-1 text — and raw text corrupts the connection from that byte onwards. Nothing caught it because nothing could send a paste: the hub recorded a `desktop.clipboard` transfer and no route ever produced one. The agent now encodes the message and sends it through the input path, so `ClientCutText` is refused on a view-only session like the input it is; text outside Latin-1 and text over 64 KiB are refused with the reason recorded; and the browser sends a paste as a JSON control frame on the desktop socket, which is the only place a control message can live beside opaque RFB bytes. The panel offers the control only when view only is off, and a test proves the button is absent in the default mode and that the text reaches the session in the other. | 7.31, 7.49.113 |
 | 139 | Teams existed as a design and not as a store, so nothing could hold a role or a visibility level. | §7.45 and Phase 13 describe teams, roles as data, role bindings, and visibility levels, and none of it existed: version 1 had one owner and one scope, and `conversations` carried neither a team nor a level. Migration `0062` adds `teams`, `team_members`, `roles`, and `role_bindings`, a `team_id` and a `visibility` on `projects` and `conversations`, and seeds the seven built-in roles as rows rather than as a `match` arm, because a role the accountable person cannot review is a rule hidden in code. `crates/store/src/teams.rs` is the store: a role grants nothing without a binding, a binding grants only on its scope and only while it has not expired and its member is active, a team keeps at least one owner, and `conversations_visible_to` is the single place that decides who reads a conversation — the owner, or an active member of a team the row is shared with, and never a `team_owner` reading another person's private row. Nine tests cover those rules. Not built yet: the UI, invitations, grants, review processes, and federation. | 7.45, 7.49.114 |
 | 140 | The term tests raced because the term is one slot per process. | `term::set` is a process-wide slot, and a test binary runs its tests at once, so an audit test that set a term and then appended a row could lose the term to another test clearing it in between — observed as `a row claimed format 2 and named no hub` passing alone and failing in the full suite. A test lock cannot close the gap, because the gap contains an `await` and a `std` mutex may not be held across one. `append_audit` and `create_job` now take the term through a private helper that names it, the public functions read the slot and pass it on, and the tests say which term they mean. The slot keeps exactly one caller in production and none in a test. | 7.31, 7.49.114 |
+| 141 | A team could be created and nobody could join it except by editing the database. | The first slice gave a team members, roles, and bindings and no way in: `add_member` and `bind` are store functions, and there was no invitation, so a second person joined by SQL or not at all. Migration `0063` adds `invitations` — a single-use token, stored as a SHA-256 and printed once, with a role, a scope, an optional account, and a lifetime between an hour and a fortnight — and `teams::invite|accept|revoke` write the member, the binding, and the spent token together, so an invitation cannot produce a member who holds nothing. Accepting reuses an existing membership instead of duplicating it, and reactivates a suspended one, because accepting is the person saying yes. `aerie-hub team create|list|invite|accept|invitations|revoke` is the surface, the smoke run creates a team, invites, accepts once, and proves the export holds no working token. | 7.45, 7.49.115 |
 #### 7.49.3 Rules a later phase must not undo
 
 1. A job is an argument vector. A shell string goes to the classifier as a string and is R3 by default.
@@ -9679,4 +9680,43 @@ provider grant, no review process, and no federation — those are the rest of P
 part that everything else stands on: a place to put a role, a place to put a grant, and one function that
 decides who reads a conversation. Every later slice adds to it instead of replacing it, which is what the
 plan promised when it said the change would be additive.
+
+#### 7.49.115 The only way in
+
+The first teams slice stopped short in a way that is easy to miss when the tests are green: a team could be
+created, a member could be added, a role could be bound — and all three were store functions. There was no
+invitation, so the only way a second person joined a team was somebody with database access inserting rows
+by hand. A feature whose entry path is a `sqlite3` session is not a feature; it is a schema.
+
+An invitation is the entry path, and it is the most security-shaped thing in the slice, because it is a
+bearer token that grants a role. Three properties, each of which is a way the obvious implementation fails:
+
+It is **single use**. `accept` reads the row, refuses it when `accepted_at`, `revoked_at`, or `expires_at`
+says so, and marks it in the same transaction that creates the membership and the binding. A token that can
+be spent twice is a link that leaked once.
+
+It is **stored as a hash**. The token is printed on standard output exactly once and only its SHA-256
+reaches the row, the same rule the desktop ticket and the enrolment token follow — a backup of the database
+must not be a folder of working invitations. The smoke run checks the export for the token itself, because
+"we hash it" is a claim and a `grep` is evidence.
+
+It is **bounded**, in both directions: at least an hour, at most a fortnight. A token that never expires is
+a password nobody rotates, and an operator who asks for a ten-second one is asking for something that will
+fail in a way that looks like a bug.
+
+Two smaller decisions came out of writing it. Accepting **reuses an existing membership** rather than
+inserting a second one — inviting a member of the team to a role on a project is the common case, and a
+unique constraint is not the place to discover it — and it **reactivates a suspended membership**, because
+accepting an invitation is the person saying yes. And the role and the scope travel on the invitation, so
+acceptance writes a binding: an invitation that only added a member would produce somebody who can see the
+team and do nothing in it, which reads as a broken feature rather than as a design.
+
+The command line is the surface for now: `team create|list|invite|accept|invitations|revoke`. The token
+goes to standard output once and is never printed by `invitations`, which shows the role, the scope, the
+state, and the expiry. The interface, provider grants, review processes, and federation are the rest of
+Phase 13, and this is the piece they all assume.
+
+What this row records is not a bug in code that ran. It is the gap between a schema and a feature, which
+is the kind of gap that stays invisible while every test passes and the only thing missing is the reason
+anybody wanted the feature.
 

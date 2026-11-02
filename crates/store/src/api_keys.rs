@@ -40,9 +40,19 @@ pub struct Issued {
 /// `-` and `_` replace `+` and `/`, and there is no `=` padding.
 #[must_use]
 pub fn random_token() -> String {
+    format!("{KEY_PREFIX}{}", random_value())
+}
+
+/// Returns a fresh random value as unpadded base64url, with no prefix.
+///
+/// A token that is not an API key uses this: the prefix marks a kind of secret,
+/// and a secret that carries the wrong mark is one that a reader will look up in
+/// the wrong table.
+#[must_use]
+pub fn random_value() -> String {
     let mut bytes = [0u8; KEY_BYTES];
     rand::rngs::OsRng.fill_bytes(&mut bytes);
-    format!("{KEY_PREFIX}{}", base64url_encode(&bytes))
+    base64url_encode(&bytes)
 }
 
 /// Returns the unpadded base64url form of `bytes`.
