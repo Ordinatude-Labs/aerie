@@ -979,11 +979,16 @@ pub enum ReviewAction {
         project: String,
         /// The job under review.
         job: String,
-        /// The member identifier, or the member's account name.
-        member: String,
+        /// The member identifier, or the member's account name. Leave it out
+        /// with `--auto`.
+        member: Option<String>,
         /// The role the assignment is made under.
         #[arg(long, default_value = "reviewer")]
         role: String,
+        /// Choose the reviewer instead of naming one: round-robin or
+        /// least-loaded.
+        #[arg(long)]
+        auto: Option<String>,
         /// When the review is due, as a Unix timestamp.
         #[arg(long)]
         due_at: Option<i64>,
@@ -7333,12 +7338,39 @@ async fn run_review(pool: &sqlx::AnyPool, action: ReviewAction, actor: &str) -> 
             job,
             member,
             role,
+            auto,
             due_at,
         } => {
             let process = aerie_store::reviews::process_of(pool, &project).await?;
-            let member = resolve_member(pool, &process, &member).await?;
-            let id = aerie_store::reviews::assign(pool, &process.id, &job, &member, &role, due_at)
-                .await?;
+            let id = match (member, auto) {
+                (Some(member), None) => {
+                    let member = resolve_member(pool, &process, &member).await?;
+                    aerie_store::reviews::assign(pool, &process.id, &job, &member, &role, due_at)
+                        .await?
+                }
+                (None, Some(name)) => {
+                    let strategy =
+                        aerie_store::reviews::Strategy::parse(&name).ok_or_else(|| {
+                            AerieError::Invalid(format!(
+                                "{name:?} is not a strategy; use round-robin or least-loaded"
+                            ))
+                        })?;
+                    aerie_store::reviews::assign_auto(
+                        pool,
+                        &process.id,
+                        &job,
+                        &role,
+                        strategy,
+                        due_at,
+                    )
+                    .await?
+                }
+                _ => {
+                    return Err(AerieError::Invalid(
+                        "name a member or ask for a strategy with --auto, not both".to_owned(),
+                    ));
+                }
+            };
             println!("{id} {job} {role}");
             Ok(())
         }
@@ -10476,6 +10508,82 @@ mod tests {
         )
         .await
         .unwrap();
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_automatic_assignment_refuses_when_nobody_holds_the_role() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("aerie.db")).await.unwrap();
+        let owner = bootstrap_owner(store.pool(), "owner", "a long password 1", "Default")
+            .await
+            .unwrap();
+        let actor = owner.user_id.to_string();
+        let team = aerie_store::teams::create(store.pool(), "Lab", "lab", &actor)
+            .await
+            .unwrap();
+        let project = aerie_store::projects::create(store.pool(), "shared")
+            .await
+            .unwrap();
+        aerie_store::teams::share_project(store.pool(), &project.id, &team)
+            .await
+            .unwrap();
+        run_review(
+            store.pool(),
+            ReviewAction::Define {
+                project: project.id.clone(),
+                quorum: 1,
+                roles: vec![],
+                steps: vec!["review".to_owned()],
+                holdout: false,
+            },
+            &actor,
+        )
+        .await
+        .unwrap();
+        aerie_store::jobs::ensure_local_machine(store.pool(), "machine-1")
+            .await
+            .unwrap();
+        let argv = vec!["true".to_owned()];
+        let id = "job-1".to_owned();
+        aerie_store::jobs::create_job(
+            store.pool(),
+            &aerie_store::jobs::NewJob {
+                machine_id: "machine-1",
+                conversation_id: None,
+                argv: &argv,
+                cwd: "/tmp",
+                env_json: "{}",
+                risk_class: "R0",
+                network_policy: "none",
+                requested_by: Some(&actor),
+                container: None,
+            },
+            &id,
+        )
+        .await
+        .unwrap();
+        // The only member is the author, so no candidate exists and the refusal
+        // has to name the role rather than fail obscurely.
+        let error = run_review(
+            store.pool(),
+            ReviewAction::Assign {
+                project: project.id.clone(),
+                job: id,
+                member: None,
+                role: "reviewer".to_owned(),
+                auto: Some("round-robin".to_owned()),
+                due_at: None,
+            },
+            &actor,
+        )
+        .await
+        .expect_err("an assignment was made with no candidate");
+        assert!(
+            error.message().contains("reviewer"),
+            "the refusal did not name the role: {}",
+            error.message()
+        );
         store.close().await;
     }
 

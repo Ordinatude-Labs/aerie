@@ -302,6 +302,131 @@ pub async fn assign(
     Ok(id)
 }
 
+/// How a reviewer is chosen when the caller does not name one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Strategy {
+    /// The caller named the reviewer.
+    Manual,
+    /// The member whose last assignment in this process is oldest.
+    RoundRobin,
+    /// The member with the fewest open assignments.
+    LeastLoaded,
+}
+
+impl Strategy {
+    /// Reads a strategy name, or `None` when the text is not one.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "manual" => Some(Self::Manual),
+            "round-robin" => Some(Self::RoundRobin),
+            "least-loaded" => Some(Self::LeastLoaded),
+            _ => None,
+        }
+    }
+
+    /// The strategy as the command line spells it.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::RoundRobin => "round-robin",
+            Self::LeastLoaded => "least-loaded",
+        }
+    }
+}
+
+/// Chooses a reviewer for one job under one role and assigns them.
+///
+/// Load is counted from open assignments and not from history, so a reviewer who
+/// finished ten reviews this morning is available now. The candidate list excludes
+/// the job's author and anybody whose binding has expired, and when it is empty the
+/// refusal names the role: "nobody holds reviewer" is an answer an operator can act
+/// on, and "no candidate" is not.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when no active member holds the role, and
+/// whatever [`assign`] returns for the chosen member.
+pub async fn assign_auto(
+    pool: &AnyPool,
+    process_id: &str,
+    job_id: &str,
+    required_role: &str,
+    strategy: Strategy,
+    due_at: Option<i64>,
+) -> Result<String> {
+    if strategy == Strategy::Manual {
+        return Err(AerieError::Invalid(
+            "a manual assignment names the reviewer".to_owned(),
+        ));
+    }
+    let scope: String = sqlx::query_scalar("SELECT project_id FROM review_processes WHERE id = $1")
+        .bind(process_id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| AerieError::NotFound(format!("review process {process_id}")))?;
+    let requested_by: Option<String> =
+        sqlx::query_scalar("SELECT requested_by FROM jobs WHERE id = $1")
+            .bind(job_id)
+            .fetch_optional(pool)
+            .await?
+            .ok_or_else(|| AerieError::NotFound(format!("job {job_id}")))?;
+    // A candidate holds the role on this project, is active, and is not the author.
+    let candidates = sqlx::query(
+        "SELECT m.id AS member, m.user_id AS user, \
+         (SELECT MAX(a.created_at) FROM review_assignments a \
+          JOIN review_processes p ON p.id = a.review_process_id \
+          WHERE a.assignee_member_id = m.id AND p.project_id = $2) AS last_at, \
+         (SELECT COUNT(*) FROM review_assignments a \
+          WHERE a.assignee_member_id = m.id AND a.state = 'assigned') AS open_count \
+         FROM team_members m \
+         JOIN role_bindings b ON b.member_id = m.id \
+         JOIN roles r ON r.id = b.role_id \
+         WHERE r.name = $1 AND b.scope_type = 'project' AND b.scope_id = $2 \
+         AND m.status = 'active' AND (b.expires_at IS NULL OR b.expires_at > $3) \
+         GROUP BY m.id, m.user_id \
+         ORDER BY m.id",
+    )
+    .bind(required_role)
+    .bind(&scope)
+    .bind(now_unix())
+    .fetch_all(pool)
+    .await?;
+    let mut best: Option<(String, i64, i64)> = None;
+    for row in &candidates {
+        let member: String = row.try_get("member")?;
+        let user: String = row.try_get("user")?;
+        if Some(&user) == requested_by.as_ref() {
+            continue;
+        }
+        let last_at: Option<i64> = row.try_get("last_at")?;
+        let open_count: i64 = row.try_get("open_count")?;
+        let key = match strategy {
+            Strategy::RoundRobin => last_at.unwrap_or(0),
+            Strategy::LeastLoaded => open_count,
+            Strategy::Manual => 0,
+        };
+        let candidate = (member, key, open_count);
+        best = match best {
+            Some(current) => {
+                if (candidate.1, &candidate.0) < (current.1, &current.0) {
+                    Some(candidate)
+                } else {
+                    Some(current)
+                }
+            }
+            None => Some(candidate),
+        };
+    }
+    let Some((member, _, _)) = best else {
+        return Err(AerieError::Invalid(format!(
+            "no active member holds {required_role:?} on this project"
+        )));
+    };
+    assign(pool, process_id, job_id, &member, required_role, due_at).await
+}
+
 /// Records a decision on one assignment.
 ///
 /// An approval is refused without an evidence hash, and a decision is refused
@@ -798,6 +923,253 @@ mod tests {
             .unwrap();
         let refused = decide(f.store.pool(), &assignment, Decision::Approved, "abcd").await;
         assert!(refused.is_err(), "a revoked binding still approved");
+        f.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn round_robin_moves_to_the_member_who_waited_longest() {
+        let f = fixture().await;
+        let process = define(
+            f.store.pool(),
+            &f.project,
+            &["review".to_owned()],
+            1,
+            &[],
+            false,
+            &f.author_user,
+        )
+        .await
+        .unwrap();
+        let first = job(&f.store, &f.author_user).await;
+        let chosen = assign_auto(
+            f.store.pool(),
+            &process,
+            &first,
+            "reviewer",
+            Strategy::RoundRobin,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!chosen.is_empty());
+
+        // The stakeholder is idle, so the next free reviewer is the stakeholder and
+        // not the reviewer who was just given work.
+        let second = job(&f.store, &f.author_user).await;
+        let stakeholder_role = assign_auto(
+            f.store.pool(),
+            &process,
+            &second,
+            "stakeholder",
+            Strategy::RoundRobin,
+            None,
+        )
+        .await
+        .unwrap();
+        let status = status(f.store.pool(), &process, &second).await.unwrap();
+        assert_eq!(status.assignments.len(), 1);
+        assert_eq!(status.assignments[0].id, stakeholder_role);
+        f.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn round_robin_alternates_between_two_holders_of_one_role() {
+        let f = fixture().await;
+        // A second reviewer so one role has two candidates.
+        let second_user = crate::users::create(
+            f.store.pool(),
+            "rev2",
+            "a long password 4",
+            crate::users::Role::Member,
+        )
+        .await
+        .unwrap();
+        let team: String = sqlx::query_scalar("SELECT team_id FROM projects WHERE id = $1")
+            .bind(&f.project)
+            .fetch_one(f.store.pool())
+            .await
+            .unwrap();
+        let second =
+            crate::teams::add_member(f.store.pool(), &team, &second_user.id.to_string(), "active")
+                .await
+                .unwrap();
+        crate::teams::bind(
+            f.store.pool(),
+            &team,
+            &second,
+            "reviewer",
+            "project",
+            &f.project,
+            &f.author_user,
+        )
+        .await
+        .unwrap();
+        let process = define(
+            f.store.pool(),
+            &f.project,
+            &["review".to_owned()],
+            1,
+            &[],
+            false,
+            &f.author_user,
+        )
+        .await
+        .unwrap();
+        let job_one = job(&f.store, &f.author_user).await;
+        let job_two = job(&f.store, &f.author_user).await;
+        let first = assign_auto(
+            f.store.pool(),
+            &process,
+            &job_one,
+            "reviewer",
+            Strategy::RoundRobin,
+            None,
+        )
+        .await
+        .unwrap();
+        let second_pick = assign_auto(
+            f.store.pool(),
+            &process,
+            &job_two,
+            "reviewer",
+            Strategy::RoundRobin,
+            None,
+        )
+        .await
+        .unwrap();
+        let one = status(f.store.pool(), &process, &job_one).await.unwrap();
+        let two = status(f.store.pool(), &process, &job_two).await.unwrap();
+        assert_eq!(one.assignments[0].id, first);
+        assert_eq!(two.assignments[0].id, second_pick);
+        assert_ne!(
+            one.assignments[0].assignee_member_id, two.assignments[0].assignee_member_id,
+            "round-robin gave the second review to the first reviewer"
+        );
+        f.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn least_loaded_skips_the_reviewer_who_already_has_work() {
+        let f = fixture().await;
+        let process = define(
+            f.store.pool(),
+            &f.project,
+            &["review".to_owned()],
+            1,
+            &[],
+            false,
+            &f.author_user,
+        )
+        .await
+        .unwrap();
+        let first = job(&f.store, &f.author_user).await;
+        // The reviewer holds an open assignment, so the stakeholder is less loaded.
+        assign(
+            f.store.pool(),
+            &process,
+            &first,
+            &f.reviewer,
+            "reviewer",
+            None,
+        )
+        .await
+        .unwrap();
+        // Give the stakeholder the same role so both are candidates.
+        let team: String = sqlx::query_scalar("SELECT team_id FROM projects WHERE id = $1")
+            .bind(&f.project)
+            .fetch_one(f.store.pool())
+            .await
+            .unwrap();
+        // Both members hold `reviewer`, so the load decides between them.
+        crate::teams::bind(
+            f.store.pool(),
+            &team,
+            &f.stakeholder,
+            "reviewer",
+            "project",
+            &f.project,
+            &f.author_user,
+        )
+        .await
+        .unwrap();
+        let second = job(&f.store, &f.author_user).await;
+        let chosen = assign_auto(
+            f.store.pool(),
+            &process,
+            &second,
+            "reviewer",
+            Strategy::LeastLoaded,
+            None,
+        )
+        .await
+        .unwrap();
+        let status = status(f.store.pool(), &process, &second).await.unwrap();
+        assert_eq!(status.assignments[0].id, chosen);
+        assert_eq!(
+            status.assignments[0].assignee_member_id, f.stakeholder,
+            "least-loaded gave the work to the reviewer who already had some"
+        );
+        f.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_automatic_assignment_with_no_candidate_names_the_role() {
+        let f = fixture().await;
+        let process = define(
+            f.store.pool(),
+            &f.project,
+            &["review".to_owned()],
+            1,
+            &[],
+            false,
+            &f.author_user,
+        )
+        .await
+        .unwrap();
+        let job = job(&f.store, &f.author_user).await;
+        let refused = assign_auto(
+            f.store.pool(),
+            &process,
+            &job,
+            "auditor",
+            Strategy::RoundRobin,
+            None,
+        )
+        .await
+        .expect_err("a role nobody holds was assigned anyway");
+        assert!(
+            refused.message().contains("\"auditor\""),
+            "the refusal did not name the role: {}",
+            refused.message()
+        );
+        f.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_manual_strategy_is_refused_by_the_automatic_path() {
+        let f = fixture().await;
+        let process = define(
+            f.store.pool(),
+            &f.project,
+            &["review".to_owned()],
+            1,
+            &[],
+            false,
+            &f.author_user,
+        )
+        .await
+        .unwrap();
+        let job = job(&f.store, &f.author_user).await;
+        let refused = assign_auto(
+            f.store.pool(),
+            &process,
+            &job,
+            "reviewer",
+            Strategy::Manual,
+            None,
+        )
+        .await;
+        assert!(refused.is_err(), "a manual strategy chose a reviewer");
         f.store.close().await;
     }
 

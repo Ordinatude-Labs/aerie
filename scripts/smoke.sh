@@ -2010,6 +2010,30 @@ if ! grep -q '"reviewer"' "$dir/review-status.json"; then
   cat "$dir/review-status.json" >&2 || true
   exit 1
 fi
+# The automatic path chooses from the members who hold the role. The one member
+# here is the author of the job, so the honest answer is a refusal that names the
+# role rather than an assignment to the author. The job is one this run already
+# dispatched, because the author check is about a row that exists.
+review_job=$switch_job
+if [ -z "$review_job" ]; then
+  echo "$prog: no job was available to review" >&2
+  exit 1
+fi
+if "$hub" --data-dir "$dir" review assign "$review_id" "$review_job" --auto round-robin \
+  --role reviewer >/dev/null 2>"$dir/review-auto.err"; then
+  echo "$prog: an automatic assignment named the author as reviewer" >&2
+  exit 1
+fi
+if ! grep -q "reviewer" "$dir/review-auto.err"; then
+  echo "$prog: the automatic refusal did not name the role" >&2
+  sed -n '1,5p' "$dir/review-auto.err" >&2 || true
+  exit 1
+fi
+if "$hub" --data-dir "$dir" review assign "$review_id" "$review_job" --auto sideways \
+  >/dev/null 2>"$dir/review-strategy.err"; then
+  echo "$prog: an unknown strategy was accepted" >&2
+  exit 1
+fi
 # The author of a job cannot review it, and there is one account here, so the
 # owner's own membership is refused as a reviewer for a job the owner asked for.
 if ! grep -q '"quorum":2' "$dir/review-status.json"; then

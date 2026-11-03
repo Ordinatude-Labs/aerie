@@ -4346,6 +4346,8 @@ notification channel, and where fuzzing runs — are decided in
 | 151 | `cargo audit` failed on `main` on a crate no Aerie code calls, and the only fix was a new major of a dependency the crypto library does not accept. | RUSTSEC-2026-0387 is a timing-variability advisory in `crypto-bigint` 0.5.5, and 0.5.5 arrives through `age 0.12.1`'s default features: `p256 0.13` and `hpke` build `elliptic-curve 0.13`, which uses it. No patched 0.5.x exists; the fix is `crypto-bigint` 0.7.6, which needs `elliptic-curve` 0.14 and so a `p256` 0.14 that `age` does not yet accept, and `age` 0.12.1 is the newest release. The honest choice was an exception with a reason, not a silent pin. Aerie calls only `age::x25519`, in `crates/hub/src/secrets.rs`, and it decrypts with an X25519 identity, so a file carrying a p256 or HPKE stanza has no matching identity and is refused before any p256 arithmetic runs: the advisory is linked and unreachable. `.cargo/audit.toml` and `deny.toml` now ignore it with that note and with the removal trigger, which is `age` accepting `p256` 0.14 or newer. The other ignored advisory, RUSTSEC-2023-0071, is ignored for a different reason and says so: `rsa` is not in any binary at all. | 7.49.123 |
 | 152 | The gate failed on the placeholder check because a refusal message held the word "with". | `scripts/sql-placeholders.py` keeps every string literal that looks like SQL in order to fail on a `?` placeholder, and it decides "looks like SQL" with a search for `WITH`, `SELECT`, `UPDATE`, and their neighbours anywhere in the literal. The refusal in `crates/store/src/secrets.rs` reads "is not a secret reference; it must start with secret://", so it matches `WITH`, and the `{text:?}` beside it supplies the question mark the check counts: a message about a secret path failed a check about SQL dialects. The fix is to skip literals that hold a Rust format argument, which a query cannot have because its values are bound, and the rule was then proved on a real one: a temporary file holding both a `SELECT ... = ?` and a `format!` message reports exactly one hit and exits 1. The second half is the same lesson as the row above: `main` was red before the change, and the gate found it before the Teams work was committed. | 7.49.124 |
 | 153 | A shared project could say in a planning document who must approve its work, and the hub held no such fact. | §7.45.6 asks for a review process as data, and nothing implemented it. Migration `0065` adds `review_processes` — one per project, with steps, a quorum, the roles that must each hold an approval, and the holdout flag — and `review_assignments`, one person asked to decide one job under one role. `crates/store/src/reviews.rs` decides three rules that the schema cannot: the author of a job cannot be assigned to review it, an assignment needs a role binding on that project at the time it is made, and an approval needs the hash of the evidence it read. A revoked binding cannot approve afterwards, because the role is checked again at the decision. The quorum counts distinct members, so two assignments to one person are one approval, which is the failure mode a count-per-row would have. A project that belongs to no team is refused, because a process with no reviewers is a rule that can never be met. The surface is `aerie-hub review define|assign|decide|status` plus `aerie-hub project share`, and the smoke run proves the refusal on a personal project and an unmet quorum that names the missing role. | 7.45.6, 7.49.125 |
+| 154 | A review could only be given to a person who was named, so a team with two reviewers would sort its own work. | §7.45.6 allows manual, round-robin, and least-loaded assignment, and only the first existed. `reviews::assign_auto` builds the candidate list from the bindings that are live on the project, leaves out the job's author, and then chooses: round-robin takes the member whose last assignment in the process is oldest, and least-loaded takes the member with the fewest open assignments. Load counts `state = 'assigned'` and not history, so a reviewer who finished ten reviews this morning is available now. An empty candidate list is a refusal that names the role, because "no active member holds reviewer" is actionable and "no candidate" is not. Five store tests cover the two strategies, the empty list, and the refusal of `Manual` on the automatic path, a CLI test proves the refusal through `aerie-hub review assign --auto`, and the smoke run names the role in its refusal. | 7.45.6, 7.49.126 |
+
 
 
 #### 7.49.3 Rules a later phase must not undo
@@ -10015,3 +10017,36 @@ unbound role, the missing evidence, a binding revoked between the assignment and
 personal project. A CLI test
 covers `review define` and the unsatisfied status, and the smoke run covers the two refusals an operator will
 meet first: a personal project has no reviewers, and an unmet quorum names the role it is waiting for.
+
+#### 7.49.126 The reviewer who is available, not the reviewer who is named
+
+The first review slice could only ask a person by name. That is right for a two-person team and wrong for
+every other size: a team of six that names reviewers by hand sorts its own work, and the person who cares
+most ends up reviewing everything.
+
+§7.45.6 allows three ways to choose: manual, round-robin within a role, and least-loaded. The second and
+third are one function, `reviews::assign_auto`, because they differ in the key and not in the filter. The
+filter is the part that matters and it is the same filter `assign` already enforces: an active member, a
+binding for that role on that project that has not expired, and not the author of the job. The strategy
+then sorts what is left.
+
+**Round-robin** takes the candidate whose last assignment in this process is oldest, and a candidate with
+no assignment at all is oldest of all. That is what makes it round-robin rather than "random": after one
+round every member has a timestamp and the order is the order they were first used.
+
+**Least-loaded** counts the assignments still in `assigned` state. Counting history instead would punish
+whoever had a busy week, and load is a question about now.
+
+The candidate list is empty when nobody holds the role or when the only holder is the author, and the
+refusal names the role. That is deliberate: an operator who reads "no active member holds auditor on this
+project" knows to grant the role, and an operator who reads "no candidate" knows nothing.
+
+The tie-break is the member identifier, so two candidates with the same key produce a stable choice instead
+of whatever the database returns first. A test with two reviewers asserts the second review goes to the
+other one, because the failure this guards against — one reviewer quietly receiving everything — is
+invisible in a single-reviewer test. Five store tests cover the two strategies, the empty candidate list,
+and the refusal of `Manual` on the automatic path, and a CLI test proves the refusal reaches the operator
+with the role named.
+
+`Strategy::Manual` on the automatic path is refused. It is reachable only by a caller that meant to name a
+member, and a strategy that means "somebody else chooses" cannot choose.
