@@ -26,6 +26,7 @@ An ADR records one decision, its context, and its consequences. A decision that 
 | [0016](0016-secret-provider-interface.md) | Secret providers are one interface with several backends | accepted |
 | [0017](0017-notification-transports.md) | Notification transports and what they may carry | accepted |
 | [0018](0018-persistence-approval-by-hash.md) | An approved persistence change is a single-use approval bound to the hash | accepted |
+| [0019](0019-model-providers-and-grants.md) | A model provider is a per-user record, and sharing is a grant | draft |
 
 ## Format
 
