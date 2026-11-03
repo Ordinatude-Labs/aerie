@@ -2042,6 +2042,58 @@ if ! grep -q '"quorum":2' "$dir/review-status.json"; then
   exit 1
 fi
 
+step "add a model provider and prove its credential never prints"
+# A loopback provider needs no credential, so it is added without a master key.
+if ! "$hub" --data-dir "$dir" provider add local-ollama --kind ollama \
+  --base-url http://127.0.0.1:11434 --model qwen3-coder \
+  >"$dir/provider-add.out" 2>"$dir/provider-add.err"; then
+  echo "$prog: the provider was not added" >&2
+  sed -n '1,20p' "$dir/provider-add.err" >&2 || true
+  exit 1
+fi
+# A remote plaintext address is refused, because a key on the wire in clear is the
+# one thing the provider table exists to prevent.
+if "$hub" --data-dir "$dir" provider add remote --kind openai-compatible \
+  --base-url http://api.example.com/v1 --model gpt-4o \
+  >/dev/null 2>"$dir/provider-remote.err"; then
+  echo "$prog: a remote plaintext provider was accepted" >&2
+  exit 1
+fi
+if ! grep -q "not safe" "$dir/provider-remote.err"; then
+  echo "$prog: the remote provider was refused for another reason" >&2
+  sed -n '1,5p' "$dir/provider-remote.err" >&2 || true
+  exit 1
+fi
+if ! "$hub" --data-dir "$dir" provider list >"$dir/provider-list.out" 2>"$dir/provider-list.err"; then
+  echo "$prog: the provider list failed" >&2
+  sed -n '1,20p' "$dir/provider-list.err" >&2 || true
+  exit 1
+fi
+if ! grep -q "local-ollama" "$dir/provider-list.out"; then
+  echo "$prog: the provider list does not name the provider" >&2
+  cat "$dir/provider-list.out" >&2 || true
+  exit 1
+fi
+if grep -qi "credential\|sealed" "$dir/provider-list.out"; then
+  echo "$prog: the provider list holds a credential field" >&2
+  cat "$dir/provider-list.out" >&2 || true
+  exit 1
+fi
+if ! "$hub" --data-dir "$dir" provider disable local-ollama >/dev/null \
+  2>"$dir/provider-disable.err"; then
+  echo "$prog: the provider was not disabled" >&2
+  sed -n '1,20p' "$dir/provider-disable.err" >&2 || true
+  exit 1
+fi
+# The list is re-read after the disable, so the state has to be visible in it.
+"$hub" --data-dir "$dir" provider list >"$dir/provider-list2.out" \
+  2>"$dir/provider-list2.err" || true
+if ! grep -q "disabled" "$dir/provider-list2.out"; then
+  echo "$prog: the disabled provider does not say so" >&2
+  cat "$dir/provider-list2.out" >&2 || true
+  exit 1
+fi
+
 step "verify the audit chain"
 "$hub" --data-dir "$dir" audit verify >/dev/null 2>&1
 
