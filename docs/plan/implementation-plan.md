@@ -4347,6 +4347,8 @@ notification channel, and where fuzzing runs — are decided in
 | 152 | The gate failed on the placeholder check because a refusal message held the word "with". | `scripts/sql-placeholders.py` keeps every string literal that looks like SQL in order to fail on a `?` placeholder, and it decides "looks like SQL" with a search for `WITH`, `SELECT`, `UPDATE`, and their neighbours anywhere in the literal. The refusal in `crates/store/src/secrets.rs` reads "is not a secret reference; it must start with secret://", so it matches `WITH`, and the `{text:?}` beside it supplies the question mark the check counts: a message about a secret path failed a check about SQL dialects. The fix is to skip literals that hold a Rust format argument, which a query cannot have because its values are bound, and the rule was then proved on a real one: a temporary file holding both a `SELECT ... = ?` and a `format!` message reports exactly one hit and exits 1. The second half is the same lesson as the row above: `main` was red before the change, and the gate found it before the Teams work was committed. | 7.49.124 |
 | 153 | A shared project could say in a planning document who must approve its work, and the hub held no such fact. | §7.45.6 asks for a review process as data, and nothing implemented it. Migration `0065` adds `review_processes` — one per project, with steps, a quorum, the roles that must each hold an approval, and the holdout flag — and `review_assignments`, one person asked to decide one job under one role. `crates/store/src/reviews.rs` decides three rules that the schema cannot: the author of a job cannot be assigned to review it, an assignment needs a role binding on that project at the time it is made, and an approval needs the hash of the evidence it read. A revoked binding cannot approve afterwards, because the role is checked again at the decision. The quorum counts distinct members, so two assignments to one person are one approval, which is the failure mode a count-per-row would have. A project that belongs to no team is refused, because a process with no reviewers is a rule that can never be met. The surface is `aerie-hub review define|assign|decide|status` plus `aerie-hub project share`, and the smoke run proves the refusal on a personal project and an unmet quorum that names the missing role. | 7.45.6, 7.49.125 |
 | 154 | A review could only be given to a person who was named, so a team with two reviewers would sort its own work. | §7.45.6 allows manual, round-robin, and least-loaded assignment, and only the first existed. `reviews::assign_auto` builds the candidate list from the bindings that are live on the project, leaves out the job's author, and then chooses: round-robin takes the member whose last assignment in the process is oldest, and least-loaded takes the member with the fewest open assignments. Load counts `state = 'assigned'` and not history, so a reviewer who finished ten reviews this morning is available now. An empty candidate list is a refusal that names the role, because "no active member holds reviewer" is actionable and "no candidate" is not. Five store tests cover the two strategies, the empty list, and the refusal of `Manual` on the automatic path, a CLI test proves the refusal through `aerie-hub review assign --auto`, and the smoke run names the role in its refusal. | 7.45.6, 7.49.126 |
+| 155 | The gate failed once on a terminal test that no change in the commit touched, and passed three times alone. | `transport::integration::a_machine_cannot_reach_another_machines_terminal` asserted `Some(Opened)` and got `None` while the machine was at load average 23, which means the hub had already dropped the machine's session and the event channel with it. The test passed three consecutive times when run alone, and the branch that failed touches only `crates/store/src/reviews.rs`, `crates/hub/src/cli.rs`, `scripts/smoke.sh`, and the plan, so the failure is recorded rather than explained: it is a race between a session ending and the `pty.opened` reply, and load makes it visible. It is not fixed here, and that is deliberate — a green gate from a re-run is not proof, so this row exists to be closed by the person who reproduces it under load with a session log. | 7.49.127 |
+
 
 
 
@@ -10050,3 +10052,19 @@ with the role named.
 
 `Strategy::Manual` on the automatic path is refused. It is reachable only by a caller that meant to name a
 member, and a strategy that means "somebody else chooses" cannot choose.
+
+#### 7.49.127 A gate that failed once, and what a re-run does not prove
+
+The gate failed at the test stage on one assertion in a test this branch did not touch: a machine opened a
+terminal, the hub did not report it open, and the event channel had already closed. The machine was at load
+average 23 at the time, with a second build of this repository running beside it.
+
+The honest options are to explain it, to fix it, or to record it. Explaining it needs a session log that only
+the failing run had, and the run is gone. Fixing it needs the cause. So it is recorded, with the evidence that
+exists: one failure under extreme load, three consecutive passes when the test is run alone, and a diff that
+touches the store, the CLI, the smoke script, and this plan.
+
+What the record prevents is the tempting third option: re-run the gate until it goes green and call the flake
+history. That produces a green light with no information in it, and it makes the next real failure in the same
+test look like the flake. The row stays open until somebody reproduces the race under load and can say which
+side loses.
