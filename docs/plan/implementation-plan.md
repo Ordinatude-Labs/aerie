@@ -4348,6 +4348,8 @@ notification channel, and where fuzzing runs — are decided in
 | 153 | A shared project could say in a planning document who must approve its work, and the hub held no such fact. | §7.45.6 asks for a review process as data, and nothing implemented it. Migration `0065` adds `review_processes` — one per project, with steps, a quorum, the roles that must each hold an approval, and the holdout flag — and `review_assignments`, one person asked to decide one job under one role. `crates/store/src/reviews.rs` decides three rules that the schema cannot: the author of a job cannot be assigned to review it, an assignment needs a role binding on that project at the time it is made, and an approval needs the hash of the evidence it read. A revoked binding cannot approve afterwards, because the role is checked again at the decision. The quorum counts distinct members, so two assignments to one person are one approval, which is the failure mode a count-per-row would have. A project that belongs to no team is refused, because a process with no reviewers is a rule that can never be met. The surface is `aerie-hub review define|assign|decide|status` plus `aerie-hub project share`, and the smoke run proves the refusal on a personal project and an unmet quorum that names the missing role. | 7.45.6, 7.49.125 |
 | 154 | A review could only be given to a person who was named, so a team with two reviewers would sort its own work. | §7.45.6 allows manual, round-robin, and least-loaded assignment, and only the first existed. `reviews::assign_auto` builds the candidate list from the bindings that are live on the project, leaves out the job's author, and then chooses: round-robin takes the member whose last assignment in the process is oldest, and least-loaded takes the member with the fewest open assignments. Load counts `state = 'assigned'` and not history, so a reviewer who finished ten reviews this morning is available now. An empty candidate list is a refusal that names the role, because "no active member holds reviewer" is actionable and "no candidate" is not. Five store tests cover the two strategies, the empty list, and the refusal of `Manual` on the automatic path, a CLI test proves the refusal through `aerie-hub review assign --auto`, and the smoke run names the role in its refusal. | 7.45.6, 7.49.126 |
 | 155 | The gate failed once on a terminal test that no change in the commit touched, and passed three times alone. | `transport::integration::a_machine_cannot_reach_another_machines_terminal` asserted `Some(Opened)` and got `None` while the machine was at load average 23, which means the hub had already dropped the machine's session and the event channel with it. The test passed three consecutive times when run alone, and the branch that failed touches only `crates/store/src/reviews.rs`, `crates/hub/src/cli.rs`, `scripts/smoke.sh`, and the plan, so the failure is recorded rather than explained: it is a race between a session ending and the `pty.opened` reply, and load makes it visible. It is not fixed here, and that is deliberate — a green gate from a re-run is not proof, so this row exists to be closed by the person who reproduces it under load with a session log. | 7.49.127 |
+| 156 | A process could require a holdout check and the requirement changed nothing, so an approval of ordinary evidence satisfied it. | `holdout_required` was stored and never read. `decide` now reads it, and an approval under such a process must cite the hash of an evidence bundle whose `holdout_run` metric is not empty: an approval of nothing, of evidence that does not exist, or of evidence that names no holdout run is refused with its own reason. `changes_requested` is unaffected, because a reviewer who read nothing may still say no. The bundle is found by the hash the approval already cites, so the rule added no field to the decision and no way for a caller to claim a holdout it did not run. Three store tests cover the three refusals and one acceptance. | 7.45.6, 7.49.128 |
+
 
 
 
@@ -10068,3 +10070,30 @@ What the record prevents is the tempting third option: re-run the gate until it 
 history. That produces a green light with no information in it, and it makes the next real failure in the same
 test look like the flake. The row stays open until somebody reproduces the race under load and can say which
 side loses.
+
+#### 7.49.128 The flag that was stored and never read
+
+`holdout_required` went into `review_processes` with the first review slice, and nothing read it. A process
+that said "a holdout check is required" behaved exactly like one that did not, which is the worst state a
+control can be in: it looks like a decision and it is a comment.
+
+The rule that closes it uses only what an approval already carries. An approval cites the hash of the evidence
+the reviewer read; when the process requires a holdout, that hash must name a bundle in this installation whose
+`holdout_run` metric is not empty. Three things follow from that and each is a test.
+
+**A hash that names no bundle** is refused, because an approval of evidence that does not exist is an approval
+of nothing with a longer word for it.
+
+**A bundle with an empty `holdout_run`** is refused with a message that says the word, so an operator learns
+what the process wanted rather than that something was wrong.
+
+**A bundle from a holdout run** is accepted, and the quorum counts the same way as before. The rule did not add
+a field, a table, or a way for a caller to claim a holdout it never ran: the evidence bundle is the claim, and
+the metric inside it is what a holdout produces.
+
+`changes_requested` is deliberately exempt. A reviewer who read nothing may still say no, and requiring a
+holdout to reject a change would make the honest "this is not ready" the expensive answer.
+
+What is still not built is the holdout *runner*: something has to plant the defect, run the verifier, and record
+the bundle with a `holdout_run` metric. This row makes the requirement load-bearing; it does not make the
+holdout happen.

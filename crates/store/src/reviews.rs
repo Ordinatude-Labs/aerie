@@ -457,9 +457,9 @@ pub async fn decide(
         ));
     }
     let row = sqlx::query(
-        "SELECT a.assignee_member_id, a.required_role, a.state, p.project_id \
-         FROM review_assignments a JOIN review_processes p ON p.id = a.review_process_id \
-         WHERE a.id = $1",
+        "SELECT a.assignee_member_id, a.required_role, a.state, p.project_id, \
+         p.holdout_required FROM review_assignments a \
+         JOIN review_processes p ON p.id = a.review_process_id WHERE a.id = $1",
     )
     .bind(assignment_id)
     .fetch_optional(pool)
@@ -489,6 +489,32 @@ pub async fn decide(
         return Err(AerieError::Invalid(format!(
             "the reviewer no longer holds the {role:?} role"
         )));
+    }
+    // A process that requires a holdout cannot be satisfied by evidence that
+    // names no holdout run. The bundle is found by its hash, which is what the
+    // approval already cites, so the rule adds no new field to the decision.
+    if row.try_get::<i64, _>("holdout_required")? == 1 && decision == Decision::Approved {
+        let bundle: Option<String> =
+            sqlx::query_scalar("SELECT id FROM evidence_bundle WHERE bundle_hash = $1")
+                .bind(evidence_hash)
+                .fetch_optional(pool)
+                .await?;
+        let Some(bundle) = bundle else {
+            return Err(AerieError::Invalid(
+                "the evidence hash names no bundle in this installation".to_owned(),
+            ));
+        };
+        let holdout: Option<String> = sqlx::query_scalar(
+            "SELECT value FROM evidence_metric WHERE bundle_id = $1 AND name = 'holdout_run'",
+        )
+        .bind(&bundle)
+        .fetch_optional(pool)
+        .await?;
+        if holdout.unwrap_or_default().trim().is_empty() {
+            return Err(AerieError::Invalid(
+                "this review requires a holdout run, and the evidence names none".to_owned(),
+            ));
+        }
     }
     sqlx::query(
         "UPDATE review_assignments SET state = $2, signed_evidence_hash = $3, decided_at = $4 \
@@ -926,6 +952,31 @@ mod tests {
         f.store.close().await;
     }
 
+    /// Records one evidence bundle with the given hash and holdout run.
+    async fn evidence(store: &Store, hash: &str, holdout: &str) {
+        let id = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO evidence_bundle (id, commit_sha, criteria_hash, manifest_hash, \
+             bundle_hash, status, source, received_at) \
+             VALUES ($1, 'abc', 'criteria', 'manifest', $2, 'verified', 'test', $3)",
+        )
+        .bind(&id)
+        .bind(hash)
+        .bind(now_unix())
+        .execute(store.pool())
+        .await
+        .unwrap();
+        for (name, value) in [("holdout_run", holdout), ("test_total", "3")] {
+            sqlx::query("INSERT INTO evidence_metric (bundle_id, name, value) VALUES ($1, $2, $3)")
+                .bind(&id)
+                .bind(name)
+                .bind(value)
+                .execute(store.pool())
+                .await
+                .unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn round_robin_moves_to_the_member_who_waited_longest() {
         let f = fixture().await;
@@ -1170,6 +1221,126 @@ mod tests {
         )
         .await;
         assert!(refused.is_err(), "a manual strategy chose a reviewer");
+        f.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_holdout_process_refuses_evidence_that_names_no_bundle() {
+        let f = fixture().await;
+        let process = define(
+            f.store.pool(),
+            &f.project,
+            &["review".to_owned()],
+            1,
+            &[],
+            true,
+            &f.author_user,
+        )
+        .await
+        .unwrap();
+        let job = job(&f.store, &f.author_user).await;
+        let assignment = assign(
+            f.store.pool(),
+            &process,
+            &job,
+            &f.reviewer,
+            "reviewer",
+            None,
+        )
+        .await
+        .unwrap();
+        let refused = decide(
+            f.store.pool(),
+            &assignment,
+            Decision::Approved,
+            "no-such-hash",
+        )
+        .await;
+        let error = refused.expect_err("an approval cited evidence that does not exist");
+        assert!(
+            error.message().contains("names no bundle"),
+            "the refusal said something else: {}",
+            error.message()
+        );
+        f.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_holdout_process_refuses_evidence_without_a_holdout_run() {
+        let f = fixture().await;
+        let process = define(
+            f.store.pool(),
+            &f.project,
+            &["review".to_owned()],
+            1,
+            &[],
+            true,
+            &f.author_user,
+        )
+        .await
+        .unwrap();
+        let job = job(&f.store, &f.author_user).await;
+        let assignment = assign(
+            f.store.pool(),
+            &process,
+            &job,
+            &f.reviewer,
+            "reviewer",
+            None,
+        )
+        .await
+        .unwrap();
+        evidence(&f.store, "hash-one", "").await;
+        let refused = decide(f.store.pool(), &assignment, Decision::Approved, "hash-one").await;
+        let error = refused.expect_err("an approval with no holdout run was accepted");
+        assert!(
+            error.message().contains("holdout"),
+            "the refusal said something else: {}",
+            error.message()
+        );
+        // Asking for changes needs no holdout, because no evidence is approved.
+        decide(
+            f.store.pool(),
+            &assignment,
+            Decision::ChangesRequested,
+            "hash-one",
+        )
+        .await
+        .unwrap();
+        f.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_holdout_process_accepts_evidence_from_a_holdout_run() {
+        let f = fixture().await;
+        let process = define(
+            f.store.pool(),
+            &f.project,
+            &["review".to_owned()],
+            1,
+            &[],
+            true,
+            &f.author_user,
+        )
+        .await
+        .unwrap();
+        let job = job(&f.store, &f.author_user).await;
+        let assignment = assign(
+            f.store.pool(),
+            &process,
+            &job,
+            &f.reviewer,
+            "reviewer",
+            None,
+        )
+        .await
+        .unwrap();
+        evidence(&f.store, "hash-two", "holdout-7").await;
+        decide(f.store.pool(), &assignment, Decision::Approved, "hash-two")
+            .await
+            .unwrap();
+        let counted = status(f.store.pool(), &process, &job).await.unwrap();
+        assert!(counted.satisfied, "the approval did not satisfy the quorum");
         f.store.close().await;
     }
 
