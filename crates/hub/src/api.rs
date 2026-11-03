@@ -53,6 +53,14 @@ const APPROVAL_PATH_PREFIX: &str = "/v1/approvals/";
 /// The prefix of one model path.
 const MODEL_PATH_PREFIX: &str = "/v1/models/";
 
+/// Where a peer sends a signed message.
+///
+/// It sits outside `/v1/`, because that namespace is the OpenAI-compatible surface and
+/// a client there authenticates with an API key. A peer authenticates with a signature
+/// and its key is paired in advance, so it has nothing in common with an API client
+/// but the listener.
+pub const FEDERATION_PATH: &str = "/federation/message";
+
 /// The health path. It takes no key.
 pub const HEALTH_PATH: &str = "/healthz";
 
@@ -659,6 +667,12 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAd
     let headers: Vec<&str> = lines.collect();
     let origin = allowed_origin(header_value(&headers, "origin"), &options.allow_origins);
 
+    if path == FEDERATION_PATH {
+        if method != "POST" {
+            return method_not_allowed("use POST for a peer message");
+        }
+        return federation_message(state.pool(), raw, end).await;
+    }
     if path.starts_with("/admin/") {
         if method != "GET" {
             return method_not_allowed("the admin surface is read only; use the command line");
@@ -1875,6 +1889,81 @@ fn model_allowed(caller: &Caller, requested: &str) -> std::result::Result<(), Re
     ))
 }
 
+/// Reads one signed message from a peer and answers it.
+///
+/// The body is a JSON object whose `body` field is a *string*: the signature covers
+/// exact bytes, and a nested JSON object would have to be canonicalised identically on
+/// both sides before it could be signed. A string makes the bytes the sender signed the
+/// bytes this side verifies, with nothing in between to disagree about.
+///
+/// Nothing here reads a body that has not verified. The peer is resolved, the time is
+/// checked, and the signature is verified before the `kind` is even parsed, so an
+/// unknown message kind never reaches a dispatcher.
+async fn federation_message(pool: Option<&AnyPool>, raw: &[u8], end: usize) -> Response {
+    let body = &raw[end..];
+    if body.len() > MAX_BODY_BYTES {
+        return too_large_response();
+    }
+    let Some(pool) = pool else {
+        return error_response(
+            ApiErrorCode::Internal,
+            "this listener has no store, so it cannot check a peer signature",
+        );
+    };
+    let Ok(envelope) = serde_json::from_slice::<FederationEnvelope>(body) else {
+        return error_response(
+            ApiErrorCode::InvalidRequest,
+            "the message is not a signed peer envelope",
+        );
+    };
+    if let Err(error) = aerie_store::federation::verify(
+        pool,
+        &envelope.peer,
+        &envelope.nonce,
+        envelope.issued_at,
+        &envelope.body,
+        &envelope.signature,
+        aerie_core::now_unix(),
+    )
+    .await
+    {
+        // The refusal names the reason and never the body: a peer that signed wrongly
+        // is told what failed, and an attacker learns nothing about the contents.
+        tracing::warn!(%error, "a peer message was refused");
+        return error_response(ApiErrorCode::InvalidRequest, error.message());
+    }
+    let Ok(kind) = serde_json::from_str::<FederationBody>(&envelope.body) else {
+        return error_response(
+            ApiErrorCode::InvalidRequest,
+            "the signed body is not a JSON object with a kind",
+        );
+    };
+    match kind.kind.as_str() {
+        "ping" => json_response(200, &json!({"ok": true, "peer": envelope.peer})),
+        other => error_response(
+            ApiErrorCode::InvalidRequest,
+            format!("{other:?} is not a message kind this installation accepts"),
+        ),
+    }
+}
+
+/// The envelope a peer sends.
+#[derive(serde::Deserialize)]
+struct FederationEnvelope {
+    peer: String,
+    nonce: String,
+    issued_at: i64,
+    /// The signed body as a string, so the bytes verified are the bytes signed.
+    body: String,
+    signature: String,
+}
+
+/// The part of the body this installation dispatches on.
+#[derive(serde::Deserialize)]
+struct FederationBody {
+    kind: String,
+}
+
 async fn authenticate<A: Api>(
     state: &A,
     headers: &[&str],
@@ -2868,6 +2957,142 @@ mod tests {
         let request = String::from_utf8(request).unwrap();
         let (status, _, body) = raw(address, &request).await;
         (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    /// A store with one team and one paired peer, and the key that peer signs with.
+    async fn paired_peer() -> (aerie_store::Store, ed25519_dalek::SigningKey, String) {
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        let owner =
+            aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+                .await
+                .unwrap();
+        let actor = owner.user_id.to_string();
+        let team = aerie_store::teams::create(store.pool(), "Lab", "lab", &actor)
+            .await
+            .unwrap();
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[5u8; 32]);
+        let public = aerie_core::hash::hex_encode(signing.verifying_key().as_bytes());
+        let peer = aerie_store::federation::pair(
+            store.pool(),
+            &team,
+            "https://peer.example",
+            &public,
+            &actor,
+        )
+        .await
+        .unwrap();
+        (store, signing, peer.id)
+    }
+
+    /// Builds the envelope a peer would POST.
+    fn envelope(
+        signing: &ed25519_dalek::SigningKey,
+        peer: &str,
+        nonce: &str,
+        issued_at: i64,
+        body: &str,
+    ) -> String {
+        use ed25519_dalek::Signer as _;
+        let signature = signing.sign(&aerie_store::federation::signed_bytes(
+            nonce, issued_at, body,
+        ));
+        json!({
+            "peer": peer,
+            "nonce": nonce,
+            "issued_at": issued_at,
+            "body": body,
+            "signature": aerie_core::hash::hex_encode(&signature.to_bytes()),
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn a_signed_peer_message_is_answered_and_a_replay_is_refused() {
+        let (store, signing, peer) = paired_peer().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut state = Fake::with_reply("unused");
+        state.pool = Some(store.pool().clone());
+        let state = std::sync::Arc::new(state);
+        let options = std::sync::Arc::new(canonical_options(Options::default()).await.unwrap());
+        tokio::spawn(serve_listener(
+            listener,
+            std::sync::Arc::clone(&state),
+            None,
+            options,
+        ));
+
+        let now = aerie_core::now_unix();
+        let body = envelope(&signing, &peer, "nonce-1", now, r#"{"kind":"ping"}"#);
+        let request = head("POST", FEDERATION_PATH, None, body.len());
+        let (status, answer) = send(address, &request, body.as_bytes()).await;
+        assert_eq!(status, 200, "the signed ping was refused: {answer}");
+        assert_eq!(answer["ok"], true);
+        assert_eq!(answer["peer"], peer);
+
+        // The same envelope again is a replay, and the answer says so.
+        let request = head("POST", FEDERATION_PATH, None, body.len());
+        let (status, answer) = send(address, &request, body.as_bytes()).await;
+        assert_ne!(status, 200, "a replayed message was answered");
+        assert!(
+            answer["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("replay"),
+            "the refusal says something else: {answer}"
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_unsigned_message_and_an_unknown_kind_are_both_refused() {
+        let (store, signing, peer) = paired_peer().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut state = Fake::with_reply("unused");
+        state.pool = Some(store.pool().clone());
+        let state = std::sync::Arc::new(state);
+        let options = std::sync::Arc::new(canonical_options(Options::default()).await.unwrap());
+        tokio::spawn(serve_listener(
+            listener,
+            std::sync::Arc::clone(&state),
+            None,
+            options,
+        ));
+
+        // A body that is not a signed envelope at all.
+        let junk = br#"{"hello":"world"}"#;
+        let request = head("POST", FEDERATION_PATH, None, junk.len());
+        let (status, _) = send(address, &request, junk).await;
+        assert_ne!(status, 200, "an unsigned message was answered");
+
+        // A signature by a key that was never paired.
+        let impostor = ed25519_dalek::SigningKey::from_bytes(&[6u8; 32]);
+        let now = aerie_core::now_unix();
+        let forged = envelope(&impostor, &peer, "nonce-9", now, r#"{"kind":"ping"}"#);
+        let request = head("POST", FEDERATION_PATH, None, forged.len());
+        let (status, _) = send(address, &request, forged.as_bytes()).await;
+        assert_ne!(status, 200, "a forged signature was answered");
+
+        // A properly signed message whose kind nobody implements.
+        let unknown = envelope(
+            &signing,
+            &peer,
+            "nonce-10",
+            now,
+            r#"{"kind":"delete-everything"}"#,
+        );
+        let request = head("POST", FEDERATION_PATH, None, unknown.len());
+        let (status, answer) = send(address, &request, unknown.as_bytes()).await;
+        assert_ne!(status, 200, "an unknown kind was answered");
+        assert!(
+            answer["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("not a message kind"),
+            "the refusal says something else: {answer}"
+        );
+        store.close().await;
     }
 
     const STREAM_BODY: &[u8] =

@@ -4364,6 +4364,8 @@ notification channel, and where fuzzing runs — are decided in
 | 169 | The holdout runner recorded verdicts nothing read, and the approval rule accepted any word in the evidence metric. | `decide` checked that `evidence_metric.holdout_run` was non-empty, which a bundle producer can satisfy with the string "x"; and the runner wrote rows no code consulted. Both halves were decorative. The rule now looks the value up: the run must exist in `holdout_runs`, its verdict must be `passed`, and its `project_id` must be the process's project. Three refusals with three sentences — a name nothing answers to, a run that failed, and a run that checked elsewhere — and the runner finally has a consumer. A failing run cannot be cited and a run of another project cannot stand in for this one, which is what makes the requirement a check rather than a spelling test. Four holdout tests in the review module, one of them covering all three refusals. | 7.45.6, 7.49.141 |
 | 170 | Two installations could not trust each other, because there was no way to say who a peer is. | §7.45.9 and ADR 0005 describe federation as the last piece of Version 2 and nothing existed. Migration `0072` adds `peer_hubs` and `peer_messages`, and `crates/store/src/federation.rs` is the trust: a peer is a row with an Ed25519 verifying key, a fingerprint that is the SHA-256 of the key and unique across the installation, and a state. A private key never crosses the wire in either direction. `verify` refuses in the cheap order: an unknown or revoked peer before any cryptography, a message outside a symmetric five-minute window before the signature, and a replay by writing the nonce before the body is acted on. The nonce is written last, after the signature verifies, because a nonce burned by an unauthenticated sender would deny the real message that follows. A plaintext remote endpoint is refused and loopback plaintext is allowed, the same rule the secret and model providers follow. A key that is not a verifying key is refused at pairing, so a peer that could never sign is never paired. `aerie-hub peer pair|list|revoke` is the surface. Seven store tests cover acceptance, replay, a tampered body, an impostor key, both directions of the window, revocation before the signature, and the pairing refusals; the smoke step checks the fingerprint is the hash of the key. Not built: the transport that carries a message, the bodies, and job delegation across hubs. | 7.45.9, 7.49.142 |
 | 171 | The holdout test asserted an ordering the schema cannot provide, and the gate found it. | `latest` ordered by `created_at DESC, id` and the test wrote two runs in the same second, so which one came back depended on a random UUID: the test passed alone and failed in the gate where the second happened to land differently. Sorting by a random identifier is not a tie-break, it is a coin. `latest` now orders by `created_at DESC, id DESC` and says in its own documentation that two runs made in the same second have no order between them, because the timestamp counts seconds and that is the schema's only clock. A caller that must identify one run cites its identifier, which is what the review rule does; `latest` is for a person reading a project's state. The test now asserts what the table holds — a passed run and a failed run with its missed case — instead of an order it cannot get. | 7.49.143 |
+| 172 | A peer had a key and no way to send it anything. | The trust layer verified a message and no listener accepted one. `POST /federation/message` on the API listener reads an envelope of `peer`, `nonce`, `issued_at`, `body`, and `signature`, verifies it, and dispatches on the `kind` inside the body. The body is a JSON **string** and not a nested object, because the signature covers exact bytes and a nested object would have to be canonicalised identically on both sides before it could be signed; a string makes the bytes signed the bytes verified, with nothing to disagree about. The route sits outside `/v1/`, because that namespace authenticates a client with an API key and a peer authenticates with a signature: they share a listener and nothing else. An unknown `kind` is refused by name, so the surface stays closed by default — `ping` is the only kind this installation accepts, and every future kind has to be added deliberately. The refusal names the reason and never the body. Two tests drive the real listener: a signed ping is answered and its replay refused with the word `replay`, and an unsigned body, a forged signature, and a signed unknown kind are each refused. | 7.45.9, 7.49.144 |
+
 
 
 
@@ -10554,3 +10556,30 @@ is a test that will fail on a slow machine and be "fixed" by sleeping, and the s
 
 The gate is the reason this was found at all. Alone, the second run landed after the first by luck; under load the
 two landed in the same second and the coin came up the other way.
+
+#### 7.49.144 The endpoint that accepts a signed message
+
+The trust layer could verify a message and there was nowhere to send one. `POST /federation/message` is that place: it
+reads `peer`, `nonce`, `issued_at`, `body`, and `signature`, verifies, and dispatches on the `kind` inside the body.
+
+**The body is a string, and that is the whole design.** A signature covers exact bytes. A nested JSON object would have
+to be serialised identically on both sides before it could be signed — same key order, same whitespace, same number
+formatting — and every one of those is a place where two implementations disagree and a valid message is rejected or,
+worse, a modified one is accepted. A string moves the problem to the sender, which is where it belongs: it signs a
+string and this side checks the same string.
+
+**The route sits outside `/v1/`.** That namespace is the OpenAI-compatible surface, where a client authenticates with
+an API key. A peer authenticates with a signature against a key that was paired in advance. They share a listener and
+nothing else, and putting the peer route under `/v1/` would invite a reader to think a peer is a client.
+
+**An unknown kind is refused by name, and `ping` is the only kind.** The default for a dispatcher that receives
+messages from another installation should be that nothing happens. Every future kind has to be added deliberately,
+which is the difference between a protocol and an eval loop for remote code.
+
+**The refusal names the reason and never the body.** A peer that signed badly is told what failed; an attacker
+learns nothing about what was in the message. That is the same rule the desktop and invitation rows follow about
+tokens, applied to message contents.
+
+Both tests drive the real listener rather than calling the handler, because the interesting failures here are in the
+HTTP path: a body over the cap, a method that is not POST, a listener with no store. A handler tested directly would
+prove the logic and not the endpoint.
