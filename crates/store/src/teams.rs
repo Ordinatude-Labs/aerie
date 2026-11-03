@@ -741,6 +741,39 @@ pub async fn permissions(
     Ok(out)
 }
 
+/// Shares one project with one team.
+///
+/// A project that belongs to a team is the only kind that can carry a review
+/// process, so this is the first step of a shared workflow. The update names both
+/// rows: a project that is not there is [`AerieError::NotFound`], and so is a team
+/// that is not there, so a typo cannot share a project with nobody.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when the project or the team is not there.
+pub async fn share_project(pool: &AnyPool, project_id: &str, team_id: &str) -> Result<()> {
+    let project: Option<String> = sqlx::query_scalar("SELECT id FROM projects WHERE id = $1")
+        .bind(project_id)
+        .fetch_optional(pool)
+        .await?;
+    if project.is_none() {
+        return Err(AerieError::NotFound(format!("project {project_id}")));
+    }
+    let team: Option<String> = sqlx::query_scalar("SELECT id FROM teams WHERE id = $1")
+        .bind(team_id)
+        .fetch_optional(pool)
+        .await?;
+    if team.is_none() {
+        return Err(AerieError::NotFound(format!("team {team_id}")));
+    }
+    sqlx::query("UPDATE projects SET team_id = $2 WHERE id = $1")
+        .bind(project_id)
+        .bind(team_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Sets the visibility of one conversation.
 ///
 /// A conversation becomes team-visible only when it belongs to a team, and a

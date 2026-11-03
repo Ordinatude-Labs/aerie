@@ -437,6 +437,13 @@ pub enum Command {
         #[command(subcommand)]
         action: TeamAction,
     },
+    /// Review commands: who must approve a shared project's work, and whether
+    /// the approvals add up.
+    Review {
+        /// The review action.
+        #[command(subcommand)]
+        action: ReviewAction,
+    },
     /// Machine commands.
     Machine {
         /// The machine action.
@@ -946,6 +953,64 @@ pub enum TeamAction {
     },
 }
 
+/// Review actions.
+#[derive(Debug, Subcommand)]
+pub enum ReviewAction {
+    /// Define, or replace, the review process of a project.
+    Define {
+        /// The project identifier.
+        project: String,
+        /// How many approvals the process needs.
+        #[arg(long, default_value_t = 1)]
+        quorum: u32,
+        /// A role that must hold at least one approval. Repeat for each role.
+        #[arg(long = "role")]
+        roles: Vec<String>,
+        /// A named step, in order. Repeat for each step.
+        #[arg(long = "step")]
+        steps: Vec<String>,
+        /// Require a holdout check before the review counts.
+        #[arg(long)]
+        holdout: bool,
+    },
+    /// Ask one member to review one job, under one role.
+    Assign {
+        /// The project identifier.
+        project: String,
+        /// The job under review.
+        job: String,
+        /// The member identifier, or the member's account name.
+        member: String,
+        /// The role the assignment is made under.
+        #[arg(long, default_value = "reviewer")]
+        role: String,
+        /// When the review is due, as a Unix timestamp.
+        #[arg(long)]
+        due_at: Option<i64>,
+    },
+    /// Approve the evidence, or ask for changes.
+    Decide {
+        /// The assignment identifier.
+        assignment: String,
+        /// Approve rather than ask for changes.
+        #[arg(long)]
+        approve: bool,
+        /// The hash of the evidence that was read. Required to approve.
+        #[arg(long, default_value = "")]
+        evidence: String,
+    },
+    /// Print the review status of one job.
+    Status {
+        /// The project identifier.
+        project: String,
+        /// The job under review.
+        job: String,
+        /// Print one JSON object, for a script.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 /// Machine actions.
 #[derive(Debug, Subcommand)]
 pub enum MachineAction {
@@ -1328,6 +1393,15 @@ pub enum ProjectAction {
     Show {
         /// The project name.
         name: String,
+    },
+    /// Share a project with a team. A shared project is the only kind that can
+    /// carry a review process.
+    Share {
+        /// The project name.
+        name: String,
+        /// The team name or slug.
+        #[arg(long)]
+        team: String,
     },
     /// Bind an API key to a project, or clear the binding with `--clear`.
     Bind {
@@ -2479,6 +2553,16 @@ impl Cli {
             Command::Schedule { action } => run_schedule(store.pool(), action).await,
             Command::User { action } => run_user(store.pool(), action).await,
             Command::Team { action } => run_team(store.pool(), action).await,
+            Command::Review { action } => {
+                let actor = local_actor().ok_or_else(|| {
+                    AerieError::Config(
+                        "a review command acts as an account; run it as the owner or name one \
+                         with --as"
+                            .to_owned(),
+                    )
+                })?;
+                run_review(store.pool(), action, actor).await
+            }
             Command::Machine { action } => run_machine(&data_dir, store.pool(), action).await,
             Command::Desktop { action } => {
                 // Resolved here because only these actions name a person.
@@ -7223,6 +7307,120 @@ fn read_password_stdin() -> Result<String> {
     Ok(password)
 }
 
+async fn run_review(pool: &sqlx::AnyPool, action: ReviewAction, actor: &str) -> Result<()> {
+    match action {
+        ReviewAction::Define {
+            project,
+            quorum,
+            roles,
+            steps,
+            holdout,
+        } => {
+            let steps = if steps.is_empty() {
+                vec!["review".to_owned()]
+            } else {
+                steps
+            };
+            let id = aerie_store::reviews::define(
+                pool, &project, &steps, quorum, &roles, holdout, actor,
+            )
+            .await?;
+            println!("{id} {project} quorum {quorum}");
+            Ok(())
+        }
+        ReviewAction::Assign {
+            project,
+            job,
+            member,
+            role,
+            due_at,
+        } => {
+            let process = aerie_store::reviews::process_of(pool, &project).await?;
+            let member = resolve_member(pool, &process, &member).await?;
+            let id = aerie_store::reviews::assign(pool, &process.id, &job, &member, &role, due_at)
+                .await?;
+            println!("{id} {job} {role}");
+            Ok(())
+        }
+        ReviewAction::Decide {
+            assignment,
+            approve,
+            evidence,
+        } => {
+            let decision = if approve {
+                aerie_store::reviews::Decision::Approved
+            } else {
+                aerie_store::reviews::Decision::ChangesRequested
+            };
+            aerie_store::reviews::decide(pool, &assignment, decision, &evidence).await?;
+            println!("{assignment} {}", decision.as_str());
+            Ok(())
+        }
+        ReviewAction::Status { project, job, json } => {
+            let process = aerie_store::reviews::process_of(pool, &project).await?;
+            let status = aerie_store::reviews::status(pool, &process.id, &job).await?;
+            if json {
+                let row = serde_json::json!({
+                    "process": process.id,
+                    "job": job,
+                    "quorum": status.quorum,
+                    "approvals": status.approvals,
+                    "approved_roles": status.approved_roles,
+                    "missing_roles": status.missing_roles,
+                    "satisfied": status.satisfied,
+                    "holdout_required": process.holdout_required,
+                });
+                println!("{row}");
+            } else {
+                println!(
+                    "{} of {} approvals, roles missing {}, satisfied {}",
+                    status.approvals,
+                    status.quorum,
+                    if status.missing_roles.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        status.missing_roles.join(", ")
+                    },
+                    status.satisfied
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Resolves a member identifier, or an account name, to a membership of the
+/// process's team.
+async fn resolve_member(
+    pool: &sqlx::AnyPool,
+    process: &aerie_store::reviews::Process,
+    member_or_name: &str,
+) -> Result<String> {
+    let team: Option<String> = sqlx::query_scalar("SELECT team_id FROM projects WHERE id = $1")
+        .bind(&process.project_id)
+        .fetch_optional(pool)
+        .await?;
+    let Some(team) = team else {
+        return Err(AerieError::Invalid(
+            "the project belongs to no team".to_owned(),
+        ));
+    };
+    let found: Option<String> = sqlx::query_scalar(
+        "SELECT m.id FROM team_members m JOIN users u ON u.id = m.user_id \
+         WHERE m.team_id = $1 AND m.status = 'active' \
+         AND (m.id = $2 OR u.username = $2)",
+    )
+    .bind(&team)
+    .bind(member_or_name)
+    .fetch_optional(pool)
+    .await?;
+    found.ok_or_else(|| {
+        AerieError::Invalid(format!(
+            "{member_or_name:?} is not an active member of this team"
+        ))
+    })
+}
+
 async fn run_machine(
     data_dir: &std::path::Path,
     pool: &sqlx::AnyPool,
@@ -7706,6 +7904,21 @@ async fn run_project(pool: &sqlx::AnyPool, action: ProjectAction) -> Result<()> 
                     .unwrap_or_else(|| "no cap".to_owned())
             );
             println!("criteria\t{criteria}");
+            Ok(())
+        }
+        ProjectAction::Share { name, team } => {
+            let project = aerie_store::projects::get(pool, &name).await?;
+            let team_id = aerie_store::teams::resolve(pool, &team).await?;
+            aerie_store::teams::share_project(pool, &project.id, &team_id).await?;
+            append_audit(
+                pool,
+                local_actor(),
+                None,
+                "project.shared",
+                &json!({"project": project.name, "project_id": project.id, "team_id": team_id}),
+            )
+            .await?;
+            println!("{}\t{}\t{team}", project.name, project.id);
             Ok(())
         }
         ProjectAction::Bind {
@@ -10263,6 +10476,52 @@ mod tests {
         )
         .await
         .unwrap();
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_review_process_is_defined_and_reports_an_unmet_quorum() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("aerie.db")).await.unwrap();
+        let owner = bootstrap_owner(store.pool(), "owner", "a long password 1", "Default")
+            .await
+            .unwrap();
+        let actor = owner.user_id.to_string();
+        let team = aerie_store::teams::create(store.pool(), "Lab", "lab", &actor)
+            .await
+            .unwrap();
+        let project = aerie_store::projects::create(store.pool(), "shared")
+            .await
+            .unwrap();
+        aerie_store::teams::share_project(store.pool(), &project.id, &team)
+            .await
+            .unwrap();
+        run_review(
+            store.pool(),
+            ReviewAction::Define {
+                project: project.id.clone(),
+                quorum: 2,
+                roles: vec!["reviewer".to_owned()],
+                steps: vec!["review".to_owned()],
+                holdout: false,
+            },
+            &actor,
+        )
+        .await
+        .unwrap();
+        let process = aerie_store::reviews::process_of(store.pool(), &project.id)
+            .await
+            .unwrap();
+        assert_eq!(process.quorum, 2);
+        assert_eq!(process.required_roles, vec!["reviewer".to_owned()]);
+
+        // No assignment exists, so nothing is satisfied and the role is missing.
+        let status = aerie_store::reviews::status(store.pool(), &process.id, "job-1")
+            .await
+            .unwrap();
+        assert_eq!(status.approvals, 0);
+        assert!(!status.satisfied);
+        assert_eq!(status.missing_roles, vec!["reviewer".to_owned()]);
         store.close().await;
     }
 }

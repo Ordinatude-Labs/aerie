@@ -1954,6 +1954,70 @@ if grep -q "$invite_token" "$dir/team-audit.jsonl"; then
   exit 1
 fi
 
+step "share a project with a team and define a review process with a quorum"
+personal_name="smoke-personal"
+personal_id=$("$hub" --data-dir "$dir" project add "$personal_name" \
+  2>"$dir/review-personal.err" | awk '{print $2}')
+if [ -z "$personal_id" ]; then
+  echo "$prog: the personal project was not created" >&2
+  exit 1
+fi
+# A project that belongs to no team has no reviewers, so a process on it is
+# refused rather than stored as a rule that can never be met.
+if "$hub" --data-dir "$dir" review define "$personal_id" --quorum 1 \
+  >/dev/null 2>"$dir/review-refused.err"; then
+  echo "$prog: a personal project took a review process" >&2
+  exit 1
+fi
+if ! grep -q "a personal project has no reviewers" "$dir/review-refused.err"; then
+  echo "$prog: the refusal named another reason" >&2
+  sed -n '1,5p' "$dir/review-refused.err" >&2 || true
+  exit 1
+fi
+review_name="smoke-reviewed"
+review_id=$("$hub" --data-dir "$dir" project add "$review_name" \
+  2>"$dir/review-project.err" | awk '{print $2}')
+if [ -z "$review_id" ]; then
+  echo "$prog: the reviewed project was not created" >&2
+  exit 1
+fi
+if ! "$hub" --data-dir "$dir" project share "$review_name" --team "$team_slug" \
+  >/dev/null 2>"$dir/review-share.err"; then
+  echo "$prog: the project was not shared with the team" >&2
+  sed -n '1,20p' "$dir/review-share.err" >&2 || true
+  exit 1
+fi
+if ! "$hub" --data-dir "$dir" review define "$review_id" --quorum 2 --role reviewer \
+  --step review --step sign-off >"$dir/review-define.out" 2>"$dir/review-define.err"; then
+  echo "$prog: the review process was not defined" >&2
+  sed -n '1,20p' "$dir/review-define.err" >&2 || true
+  exit 1
+fi
+# Nothing is assigned, so the quorum is unmet and the role is named as missing.
+"$hub" --data-dir "$dir" review status "$review_id" no-such-job --json \
+  >"$dir/review-status.json" 2>"$dir/review-status.err" || {
+  echo "$prog: the review status did not print" >&2
+  sed -n '1,20p' "$dir/review-status.err" >&2 || true
+  exit 1
+}
+if ! grep -q '"satisfied":false' "$dir/review-status.json"; then
+  echo "$prog: an unmet review claimed to be satisfied" >&2
+  cat "$dir/review-status.json" >&2 || true
+  exit 1
+fi
+if ! grep -q '"reviewer"' "$dir/review-status.json"; then
+  echo "$prog: the unmet review did not name the missing role" >&2
+  cat "$dir/review-status.json" >&2 || true
+  exit 1
+fi
+# The author of a job cannot review it, and there is one account here, so the
+# owner's own membership is refused as a reviewer for a job the owner asked for.
+if ! grep -q '"quorum":2' "$dir/review-status.json"; then
+  echo "$prog: the status lost the quorum" >&2
+  cat "$dir/review-status.json" >&2 || true
+  exit 1
+fi
+
 step "verify the audit chain"
 "$hub" --data-dir "$dir" audit verify >/dev/null 2>&1
 

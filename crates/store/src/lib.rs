@@ -50,6 +50,7 @@ pub mod pool;
 pub mod projects;
 pub mod recovery;
 pub mod retrospective;
+pub mod reviews;
 pub mod schedules;
 pub mod secret_store;
 pub mod secrets;

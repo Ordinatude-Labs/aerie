@@ -1,0 +1,824 @@
+//! Review processes: who must approve, and whether the quorum is met.
+//!
+//! A shared project can say that a job needs approvals before it counts as done,
+//! and §7.45.6 asks for that as data. This module is the data and the arithmetic:
+//! a **process** (steps, a quorum, the roles that must be represented, and
+//! whether a holdout check is required), an **assignment** (one person, one job,
+//! under one role), and a **decision** (approved or changes requested, against the
+//! hash of the evidence that was read).
+//!
+//! Three rules are refusals here rather than shapes in the schema:
+//!
+//! - The author of a job cannot be assigned to review it. Separation of duties is
+//!   the reason a review exists at all, and a rule that a caller can forget is a
+//!   rule that will be forgotten.
+//! - An assignment needs the role it names. A member with no binding for that role
+//!   on the project holds nothing, and counting their approval would count a
+//!   permission that nobody granted.
+//! - An approval needs the evidence hash. Approving nothing is not an approval, and
+//!   the hash is what binds a decision to what was read.
+//!
+//! What this module does not do: it does not run a holdout check, it does not
+//! consider model families, and it does not notify anybody. Those are §7.45.6's
+//! remaining bullets and they are named in the plan's open items.
+
+use std::collections::BTreeSet;
+
+use aerie_core::{AerieError, Result, now_unix};
+use sqlx::{AnyPool, Row};
+
+/// The state of one assignment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Decision {
+    /// The reviewer has not decided yet.
+    Assigned,
+    /// The reviewer approved the evidence.
+    Approved,
+    /// The reviewer wants changes.
+    ChangesRequested,
+}
+
+impl Decision {
+    /// The state as the schema spells it.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Assigned => "assigned",
+            Self::Approved => "approved",
+            Self::ChangesRequested => "changes_requested",
+        }
+    }
+
+    /// Reads a state, or `None` when the text is not one.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "assigned" => Some(Self::Assigned),
+            "approved" => Some(Self::Approved),
+            "changes_requested" => Some(Self::ChangesRequested),
+            _ => None,
+        }
+    }
+}
+
+/// One review process of one project.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Process {
+    /// The process identifier.
+    pub id: String,
+    /// The project it governs. A project has one process.
+    pub project_id: String,
+    /// The named steps, in order.
+    pub steps: Vec<String>,
+    /// How many approvals are needed.
+    pub quorum: u32,
+    /// The roles that must each hold at least one approval.
+    pub required_roles: Vec<String>,
+    /// Whether a holdout check is required before the review counts.
+    pub holdout_required: bool,
+}
+
+/// One assignment of one job to one member.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Assignment {
+    /// The assignment identifier.
+    pub id: String,
+    /// The process it belongs to.
+    pub review_process_id: String,
+    /// The job under review.
+    pub job_id: String,
+    /// The member who was asked.
+    pub assignee_member_id: String,
+    /// The role the assignment was made under.
+    pub required_role: String,
+    /// When the review is due, if it is.
+    pub due_at: Option<i64>,
+    /// The decision so far.
+    pub state: Decision,
+    /// The hash of the evidence that was approved.
+    pub signed_evidence_hash: String,
+}
+
+/// The status of one job's review.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Status {
+    /// How many approvals the process needs.
+    pub quorum: u32,
+    /// How many distinct members approved.
+    pub approvals: u32,
+    /// The roles that at least one approval carried.
+    pub approved_roles: BTreeSet<String>,
+    /// The roles that no approval carried yet.
+    pub missing_roles: Vec<String>,
+    /// True when the quorum and every required role are satisfied.
+    pub satisfied: bool,
+    /// Every assignment of this job, oldest first.
+    pub assignments: Vec<Assignment>,
+}
+
+/// Defines, or replaces, the review process of one project.
+///
+/// A personal project has no reviewers, so it is refused: a process on a project
+/// with no team is a rule that can never be met. A required role must be a role
+/// the project's team has, for the same reason.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for an empty step list, a quorum below one, a
+/// role that the team does not have, or a project that belongs to no team, and
+/// [`AerieError::NotFound`] when the project is not there.
+pub async fn define(
+    pool: &AnyPool,
+    project_id: &str,
+    steps: &[String],
+    quorum: u32,
+    required_roles: &[String],
+    holdout_required: bool,
+    updated_by: &str,
+) -> Result<String> {
+    if steps.is_empty() {
+        return Err(AerieError::Invalid(
+            "a review process needs at least one step".to_owned(),
+        ));
+    }
+    if quorum == 0 {
+        return Err(AerieError::Invalid(
+            "a review quorum is at least one approval".to_owned(),
+        ));
+    }
+    let team_id: Option<String> = sqlx::query_scalar("SELECT team_id FROM projects WHERE id = $1")
+        .bind(project_id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| AerieError::NotFound(format!("project {project_id}")))?;
+    let Some(team_id) = team_id else {
+        return Err(AerieError::Invalid(
+            "a personal project has no reviewers; share the project with a team first".to_owned(),
+        ));
+    };
+    for role in required_roles {
+        let known: Option<String> =
+            // A seeded role has no team, so a team's own role and the shipped one
+            // are both answers, and the team's own row wins.
+            sqlx::query_scalar(
+                "SELECT id FROM roles WHERE name = $2 AND (team_id = $1 OR team_id IS NULL) \
+                 ORDER BY team_id IS NULL, id LIMIT 1",
+            )
+                .bind(&team_id)
+                .bind(role)
+                .fetch_optional(pool)
+                .await?;
+        if known.is_none() {
+            return Err(AerieError::Invalid(format!(
+                "{role:?} is not a role of this team"
+            )));
+        }
+    }
+    let steps_json = serde_json::to_string(steps)
+        .map_err(|e| AerieError::Invalid(format!("the steps are not a list: {e}")))?;
+    let roles_json = serde_json::to_string(required_roles)
+        .map_err(|e| AerieError::Invalid(format!("the roles are not a list: {e}")))?;
+    let id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO review_processes \
+         (id, project_id, steps_json, quorum, required_roles_json, holdout_required, \
+         updated_by, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+         ON CONFLICT (project_id) DO UPDATE SET steps_json = $3, quorum = $4, \
+         required_roles_json = $5, holdout_required = $6, updated_by = $7, updated_at = $8",
+    )
+    .bind(&id)
+    .bind(project_id)
+    .bind(&steps_json)
+    .bind(i64::from(quorum))
+    .bind(&roles_json)
+    .bind(i64::from(u8::from(holdout_required)))
+    .bind(updated_by)
+    .bind(now_unix())
+    .execute(pool)
+    .await?;
+    process_of(pool, project_id).await.map(|process| process.id)
+}
+
+/// Returns the process of one project.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when the project has no process, and
+/// [`AerieError::Storage`] when a row cannot be read.
+pub async fn process_of(pool: &AnyPool, project_id: &str) -> Result<Process> {
+    let row = sqlx::query(
+        "SELECT id, project_id, steps_json, quorum, required_roles_json, holdout_required \
+         FROM review_processes WHERE project_id = $1",
+    )
+    .bind(project_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| AerieError::NotFound(format!("a review process for project {project_id}")))?;
+    let steps: String = row.try_get("steps_json")?;
+    let roles: String = row.try_get("required_roles_json")?;
+    Ok(Process {
+        id: row.try_get("id")?,
+        project_id: row.try_get("project_id")?,
+        steps: serde_json::from_str(&steps)
+            .map_err(|e| AerieError::Storage(format!("the steps are not a list: {e}")))?,
+        quorum: u32::try_from(row.try_get::<i64, _>("quorum")?)
+            .map_err(|e| AerieError::Storage(format!("the quorum is not a count: {e}")))?,
+        required_roles: serde_json::from_str(&roles)
+            .map_err(|e| AerieError::Storage(format!("the roles are not a list: {e}")))?,
+        holdout_required: row.try_get::<i64, _>("holdout_required")? == 1,
+    })
+}
+
+/// Assigns one job to one member under one role.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the member is not active, does not hold
+/// the role on this project, or is the person who requested the job, and
+/// [`AerieError::NotFound`] when the process or the job is not there.
+pub async fn assign(
+    pool: &AnyPool,
+    process_id: &str,
+    job_id: &str,
+    member_id: &str,
+    required_role: &str,
+    due_at: Option<i64>,
+) -> Result<String> {
+    let scope: String = sqlx::query_scalar("SELECT project_id FROM review_processes WHERE id = $1")
+        .bind(process_id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| AerieError::NotFound(format!("review process {process_id}")))?;
+    let requested_by: Option<String> =
+        sqlx::query_scalar("SELECT requested_by FROM jobs WHERE id = $1")
+            .bind(job_id)
+            .fetch_optional(pool)
+            .await?
+            .ok_or_else(|| AerieError::NotFound(format!("job {job_id}")))?;
+    let member_user: String =
+        sqlx::query_scalar("SELECT user_id FROM team_members WHERE id = $1 AND status = 'active'")
+            .bind(member_id)
+            .fetch_optional(pool)
+            .await?
+            .ok_or_else(|| {
+                AerieError::Invalid("the reviewer is not an active member".to_owned())
+            })?;
+    if Some(&member_user) == requested_by.as_ref() {
+        return Err(AerieError::Invalid(
+            "the author of a job cannot review it".to_owned(),
+        ));
+    }
+    let holds: Option<String> = sqlx::query_scalar(
+        "SELECT b.id FROM role_bindings b JOIN roles r ON r.id = b.role_id \
+         WHERE b.member_id = $1 AND r.name = $2 AND b.scope_type = 'project' \
+         AND b.scope_id = $3 AND (b.expires_at IS NULL OR b.expires_at > $4)",
+    )
+    .bind(member_id)
+    .bind(required_role)
+    .bind(&scope)
+    .bind(now_unix())
+    .fetch_optional(pool)
+    .await?;
+    if holds.is_none() {
+        return Err(AerieError::Invalid(format!(
+            "the reviewer holds no {required_role:?} binding on this project"
+        )));
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO review_assignments \
+         (id, review_process_id, job_id, assignee_member_id, required_role, due_at, state, \
+         created_at) VALUES ($1, $2, $3, $4, $5, $6, 'assigned', $7)",
+    )
+    .bind(&id)
+    .bind(process_id)
+    .bind(job_id)
+    .bind(member_id)
+    .bind(required_role)
+    .bind(due_at)
+    .bind(now_unix())
+    .execute(pool)
+    .await?;
+    Ok(id)
+}
+
+/// Records a decision on one assignment.
+///
+/// An approval is refused without an evidence hash, and a decision is refused
+/// when the reviewer no longer holds the role the assignment was made under: a
+/// binding that was revoked between the assignment and the decision must not
+/// produce an approval.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a bad state, a missing evidence hash, an
+/// assignment that is already decided, or a reviewer who no longer holds the
+/// role, and [`AerieError::NotFound`] when the assignment is not there.
+pub async fn decide(
+    pool: &AnyPool,
+    assignment_id: &str,
+    decision: Decision,
+    evidence_hash: &str,
+) -> Result<()> {
+    if decision == Decision::Assigned {
+        return Err(AerieError::Invalid(
+            "a decision is approved or changes_requested, not assigned".to_owned(),
+        ));
+    }
+    let evidence_hash = evidence_hash.trim();
+    if decision == Decision::Approved && evidence_hash.is_empty() {
+        return Err(AerieError::Invalid(
+            "an approval names the evidence it read".to_owned(),
+        ));
+    }
+    let row = sqlx::query(
+        "SELECT a.assignee_member_id, a.required_role, a.state, p.project_id \
+         FROM review_assignments a JOIN review_processes p ON p.id = a.review_process_id \
+         WHERE a.id = $1",
+    )
+    .bind(assignment_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| AerieError::NotFound(format!("review assignment {assignment_id}")))?;
+    let state: String = row.try_get("state")?;
+    if Decision::parse(&state) != Some(Decision::Assigned) {
+        return Err(AerieError::Invalid(
+            "the assignment is already decided".to_owned(),
+        ));
+    }
+    let member: String = row.try_get("assignee_member_id")?;
+    let role: String = row.try_get("required_role")?;
+    let project: String = row.try_get("project_id")?;
+    let holds: Option<String> = sqlx::query_scalar(
+        "SELECT b.id FROM role_bindings b JOIN roles r ON r.id = b.role_id \
+         WHERE b.member_id = $1 AND r.name = $2 AND b.scope_type = 'project' \
+         AND b.scope_id = $3 AND (b.expires_at IS NULL OR b.expires_at > $4)",
+    )
+    .bind(&member)
+    .bind(&role)
+    .bind(&project)
+    .bind(now_unix())
+    .fetch_optional(pool)
+    .await?;
+    if holds.is_none() {
+        return Err(AerieError::Invalid(format!(
+            "the reviewer no longer holds the {role:?} role"
+        )));
+    }
+    sqlx::query(
+        "UPDATE review_assignments SET state = $2, signed_evidence_hash = $3, decided_at = $4 \
+         WHERE id = $1",
+    )
+    .bind(assignment_id)
+    .bind(decision.as_str())
+    .bind(evidence_hash)
+    .bind(now_unix())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Returns the review status of one job.
+///
+/// The quorum counts distinct members, so two assignments to one person are one
+/// approval. A required role is met when at least one approval carried it.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when a row cannot be read.
+pub async fn status(pool: &AnyPool, process_id: &str, job_id: &str) -> Result<Status> {
+    let row = sqlx::query("SELECT quorum, required_roles_json FROM review_processes WHERE id = $1")
+        .bind(process_id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| AerieError::NotFound(format!("review process {process_id}")))?;
+    let quorum = u32::try_from(row.try_get::<i64, _>("quorum")?)
+        .map_err(|e| AerieError::Storage(format!("the quorum is not a count: {e}")))?;
+    let roles: String = row.try_get("required_roles_json")?;
+    let required_roles: Vec<String> = serde_json::from_str(&roles)
+        .map_err(|e| AerieError::Storage(format!("the roles are not a list: {e}")))?;
+
+    let rows = sqlx::query(
+        "SELECT id, review_process_id, job_id, assignee_member_id, required_role, due_at, \
+         state, signed_evidence_hash FROM review_assignments \
+         WHERE review_process_id = $1 AND job_id = $2 ORDER BY created_at, id",
+    )
+    .bind(process_id)
+    .bind(job_id)
+    .fetch_all(pool)
+    .await?;
+    let mut assignments = Vec::with_capacity(rows.len());
+    let mut approvers: BTreeSet<String> = BTreeSet::new();
+    let mut approved_roles: BTreeSet<String> = BTreeSet::new();
+    for row in &rows {
+        let state: String = row.try_get("state")?;
+        let state = Decision::parse(&state)
+            .ok_or_else(|| AerieError::Storage(format!("{state:?} is not a review state")))?;
+        let member: String = row.try_get("assignee_member_id")?;
+        let role: String = row.try_get("required_role")?;
+        if state == Decision::Approved {
+            approvers.insert(member.clone());
+            approved_roles.insert(role.clone());
+        }
+        assignments.push(Assignment {
+            id: row.try_get("id")?,
+            review_process_id: row.try_get("review_process_id")?,
+            job_id: row.try_get("job_id")?,
+            assignee_member_id: member,
+            required_role: role,
+            due_at: row.try_get("due_at")?,
+            state,
+            signed_evidence_hash: row.try_get("signed_evidence_hash")?,
+        });
+    }
+    let approvals = u32::try_from(approvers.len())
+        .map_err(|e| AerieError::Storage(format!("the approvals are not a count: {e}")))?;
+    let missing_roles: Vec<String> = required_roles
+        .iter()
+        .filter(|role| !approved_roles.contains(*role))
+        .cloned()
+        .collect();
+    Ok(Status {
+        quorum,
+        approvals,
+        approved_roles,
+        satisfied: approvals >= quorum && missing_roles.is_empty(),
+        missing_roles,
+        assignments,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Store;
+    use crate::jobs::NewJob;
+
+    /// One store with a team, a shared project, and three people: the owner who
+    /// authors the jobs, a reviewer, and a stakeholder.
+    struct Fixture {
+        store: Store,
+        project: String,
+        author_member: String,
+        author_user: String,
+        reviewer: String,
+        stakeholder: String,
+    }
+
+    async fn fixture() -> Fixture {
+        let store = Store::open_memory().await.unwrap();
+        let owner = crate::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let author_user = owner.user_id.to_string();
+        let team = crate::teams::create(store.pool(), "Lab", "lab", &author_user)
+            .await
+            .unwrap();
+        let project = crate::projects::create(store.pool(), "shared")
+            .await
+            .unwrap();
+        sqlx::query("UPDATE projects SET team_id = $2 WHERE id = $1")
+            .bind(&project.id)
+            .bind(&team)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let author_member: String =
+            sqlx::query_scalar("SELECT id FROM team_members WHERE team_id = $1 AND user_id = $2")
+                .bind(&team)
+                .bind(&author_user)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        let reviewer_user = crate::users::create(
+            store.pool(),
+            "rev",
+            "a long password 2",
+            crate::users::Role::Member,
+        )
+        .await
+        .unwrap();
+        let stakeholder_user = crate::users::create(
+            store.pool(),
+            "sto",
+            "a long password 3",
+            crate::users::Role::Member,
+        )
+        .await
+        .unwrap();
+        let mut members = Vec::new();
+        for (user, role) in [
+            (reviewer_user.id.to_string(), "reviewer"),
+            (stakeholder_user.id.to_string(), "stakeholder"),
+        ] {
+            let member = crate::teams::add_member(store.pool(), &team, &user, "active")
+                .await
+                .unwrap();
+            crate::teams::bind(
+                store.pool(),
+                &team,
+                &member,
+                role,
+                "project",
+                &project.id,
+                &author_user,
+            )
+            .await
+            .unwrap();
+            members.push(member);
+        }
+        let stakeholder = members.pop().unwrap();
+        let reviewer = members.pop().unwrap();
+        Fixture {
+            store,
+            project: project.id,
+            author_member,
+            author_user,
+            reviewer,
+            stakeholder,
+        }
+    }
+
+    /// A queued job requested by the given user.
+    async fn job(store: &Store, requested_by: &str) -> String {
+        crate::jobs::ensure_local_machine(store.pool(), "machine-1")
+            .await
+            .unwrap();
+        let argv = vec!["true".to_owned()];
+        let new = NewJob {
+            machine_id: "machine-1",
+            conversation_id: None,
+            argv: &argv,
+            cwd: "/tmp",
+            env_json: "{}",
+            risk_class: "R0",
+            network_policy: "none",
+            requested_by: Some(requested_by),
+            container: None,
+        };
+        let id = uuid::Uuid::new_v4().to_string();
+        crate::jobs::create_job(store.pool(), &new, &id)
+            .await
+            .unwrap();
+        id
+    }
+
+    #[tokio::test]
+    async fn a_quorum_of_two_with_two_roles_needs_each_role() {
+        let f = fixture().await;
+        let process = define(
+            f.store.pool(),
+            &f.project,
+            &["review".to_owned(), "sign-off".to_owned()],
+            2,
+            &["reviewer".to_owned(), "stakeholder".to_owned()],
+            false,
+            &f.author_user,
+        )
+        .await
+        .unwrap();
+        let job = job(&f.store, &f.author_user).await;
+        let first = assign(
+            f.store.pool(),
+            &process,
+            &job,
+            &f.reviewer,
+            "reviewer",
+            None,
+        )
+        .await
+        .unwrap();
+        let second = assign(
+            f.store.pool(),
+            &process,
+            &job,
+            &f.stakeholder,
+            "stakeholder",
+            None,
+        )
+        .await
+        .unwrap();
+
+        decide(f.store.pool(), &first, Decision::Approved, "abcd")
+            .await
+            .unwrap();
+        let counted = status(f.store.pool(), &process, &job).await.unwrap();
+        assert_eq!(counted.approvals, 1);
+        assert!(!counted.satisfied);
+        assert_eq!(counted.missing_roles, vec!["stakeholder".to_owned()]);
+
+        decide(f.store.pool(), &second, Decision::Approved, "abcd")
+            .await
+            .unwrap();
+        let counted = status(f.store.pool(), &process, &job).await.unwrap();
+        assert_eq!(counted.approvals, 2);
+        assert!(counted.satisfied);
+        assert!(counted.missing_roles.is_empty());
+        f.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn one_member_approving_twice_is_one_approval() {
+        let f = fixture().await;
+        let process = define(
+            f.store.pool(),
+            &f.project,
+            &["review".to_owned()],
+            2,
+            &[],
+            false,
+            &f.author_user,
+        )
+        .await
+        .unwrap();
+        let job = job(&f.store, &f.author_user).await;
+        let first = assign(
+            f.store.pool(),
+            &process,
+            &job,
+            &f.reviewer,
+            "reviewer",
+            None,
+        )
+        .await
+        .unwrap();
+        let second = assign(
+            f.store.pool(),
+            &process,
+            &job,
+            &f.reviewer,
+            "reviewer",
+            None,
+        )
+        .await
+        .unwrap();
+        decide(f.store.pool(), &first, Decision::Approved, "abcd")
+            .await
+            .unwrap();
+        decide(f.store.pool(), &second, Decision::Approved, "abcd")
+            .await
+            .unwrap();
+        let counted = status(f.store.pool(), &process, &job).await.unwrap();
+        assert_eq!(counted.assignments.len(), 2);
+        assert_eq!(counted.approvals, 1, "one person approved twice");
+        assert!(!counted.satisfied);
+        f.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_author_cannot_be_the_reviewer() {
+        let f = fixture().await;
+        let process = define(
+            f.store.pool(),
+            &f.project,
+            &["review".to_owned()],
+            1,
+            &[],
+            false,
+            &f.author_user,
+        )
+        .await
+        .unwrap();
+        let job = job(&f.store, &f.author_user).await;
+        let refused = assign(
+            f.store.pool(),
+            &process,
+            &job,
+            &f.author_member,
+            "team_owner",
+            None,
+        )
+        .await;
+        assert!(refused.is_err(), "the author was assigned their own review");
+        f.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_role_that_is_not_bound_grants_no_assignment() {
+        let f = fixture().await;
+        let process = define(
+            f.store.pool(),
+            &f.project,
+            &["review".to_owned()],
+            1,
+            &[],
+            false,
+            &f.author_user,
+        )
+        .await
+        .unwrap();
+        let job = job(&f.store, &f.author_user).await;
+        let refused = assign(
+            f.store.pool(),
+            &process,
+            &job,
+            &f.stakeholder,
+            "reviewer",
+            None,
+        )
+        .await;
+        assert!(refused.is_err(), "a role nobody bound was accepted");
+        f.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_approval_without_evidence_is_refused() {
+        let f = fixture().await;
+        let process = define(
+            f.store.pool(),
+            &f.project,
+            &["review".to_owned()],
+            1,
+            &[],
+            false,
+            &f.author_user,
+        )
+        .await
+        .unwrap();
+        let job = job(&f.store, &f.author_user).await;
+        let assignment = assign(
+            f.store.pool(),
+            &process,
+            &job,
+            &f.reviewer,
+            "reviewer",
+            None,
+        )
+        .await
+        .unwrap();
+        let refused = decide(f.store.pool(), &assignment, Decision::Approved, "  ").await;
+        assert!(
+            refused.is_err(),
+            "an approval with no evidence was accepted"
+        );
+        decide(f.store.pool(), &assignment, Decision::ChangesRequested, "")
+            .await
+            .unwrap();
+        let counted = status(f.store.pool(), &process, &job).await.unwrap();
+        assert_eq!(counted.approvals, 0);
+        assert!(!counted.satisfied);
+        f.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_revoked_binding_cannot_approve() {
+        let f = fixture().await;
+        let process = define(
+            f.store.pool(),
+            &f.project,
+            &["review".to_owned()],
+            1,
+            &[],
+            false,
+            &f.author_user,
+        )
+        .await
+        .unwrap();
+        let job = job(&f.store, &f.author_user).await;
+        let assignment = assign(
+            f.store.pool(),
+            &process,
+            &job,
+            &f.reviewer,
+            "reviewer",
+            None,
+        )
+        .await
+        .unwrap();
+        let binding: String = sqlx::query_scalar(
+            "SELECT b.id FROM role_bindings b JOIN roles r ON r.id = b.role_id \
+             WHERE b.member_id = $1 AND r.name = 'reviewer'",
+        )
+        .bind(&f.reviewer)
+        .fetch_one(f.store.pool())
+        .await
+        .unwrap();
+        crate::teams::unbind(f.store.pool(), &binding)
+            .await
+            .unwrap();
+        let refused = decide(f.store.pool(), &assignment, Decision::Approved, "abcd").await;
+        assert!(refused.is_err(), "a revoked binding still approved");
+        f.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_personal_project_has_no_review_process() {
+        let store = Store::open_memory().await.unwrap();
+        let owner = crate::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let project = crate::projects::create(store.pool(), "mine").await.unwrap();
+        let refused = define(
+            store.pool(),
+            &project.id,
+            &["review".to_owned()],
+            1,
+            &[],
+            false,
+            &owner.user_id.to_string(),
+        )
+        .await;
+        assert!(refused.is_err(), "a personal project took a review process");
+        store.close().await;
+    }
+}

@@ -4345,6 +4345,8 @@ notification channel, and where fuzzing runs — are decided in
 | 148 | The first open-source network provider was a stored record that refused every reference, so the free path was a local file only. | ADR 0016 puts Vault/OpenBao KV v2 third, and the resolver refused it with `not built`. `crates/hub/src/http.rs` is now the one transport for a security-sensitive read: a loopback host is plaintext, a remote host is TLS with the public roots, a remote plaintext target cannot be expressed, and the response has a cap, a line cap, a timeout, and chunked framing. `crates/hub/src/vault.rs` reads KV v2 at `/v1/<mount>/data/<path>` with the token in `X-Vault-Token`, parses `<mount>/<path>#<field>` because KV v2 returns an object, refuses a non-string field, and reports 403, 404, and 5xx with the status and the server's message. Health is `/v1/sys/health`, with active and standby both healthy. 6 module tests over a real loopback server, and a live run that resolved a 7-byte field and reported health `ok`. | 7.21, 7.49.120 |
 | 151 | `cargo audit` failed on `main` on a crate no Aerie code calls, and the only fix was a new major of a dependency the crypto library does not accept. | RUSTSEC-2026-0387 is a timing-variability advisory in `crypto-bigint` 0.5.5, and 0.5.5 arrives through `age 0.12.1`'s default features: `p256 0.13` and `hpke` build `elliptic-curve 0.13`, which uses it. No patched 0.5.x exists; the fix is `crypto-bigint` 0.7.6, which needs `elliptic-curve` 0.14 and so a `p256` 0.14 that `age` does not yet accept, and `age` 0.12.1 is the newest release. The honest choice was an exception with a reason, not a silent pin. Aerie calls only `age::x25519`, in `crates/hub/src/secrets.rs`, and it decrypts with an X25519 identity, so a file carrying a p256 or HPKE stanza has no matching identity and is refused before any p256 arithmetic runs: the advisory is linked and unreachable. `.cargo/audit.toml` and `deny.toml` now ignore it with that note and with the removal trigger, which is `age` accepting `p256` 0.14 or newer. The other ignored advisory, RUSTSEC-2023-0071, is ignored for a different reason and says so: `rsa` is not in any binary at all. | 7.49.123 |
 | 152 | The gate failed on the placeholder check because a refusal message held the word "with". | `scripts/sql-placeholders.py` keeps every string literal that looks like SQL in order to fail on a `?` placeholder, and it decides "looks like SQL" with a search for `WITH`, `SELECT`, `UPDATE`, and their neighbours anywhere in the literal. The refusal in `crates/store/src/secrets.rs` reads "is not a secret reference; it must start with secret://", so it matches `WITH`, and the `{text:?}` beside it supplies the question mark the check counts: a message about a secret path failed a check about SQL dialects. The fix is to skip literals that hold a Rust format argument, which a query cannot have because its values are bound, and the rule was then proved on a real one: a temporary file holding both a `SELECT ... = ?` and a `format!` message reports exactly one hit and exits 1. The second half is the same lesson as the row above: `main` was red before the change, and the gate found it before the Teams work was committed. | 7.49.124 |
+| 153 | A shared project could say in a planning document who must approve its work, and the hub held no such fact. | §7.45.6 asks for a review process as data, and nothing implemented it. Migration `0065` adds `review_processes` — one per project, with steps, a quorum, the roles that must each hold an approval, and the holdout flag — and `review_assignments`, one person asked to decide one job under one role. `crates/store/src/reviews.rs` decides three rules that the schema cannot: the author of a job cannot be assigned to review it, an assignment needs a role binding on that project at the time it is made, and an approval needs the hash of the evidence it read. A revoked binding cannot approve afterwards, because the role is checked again at the decision. The quorum counts distinct members, so two assignments to one person are one approval, which is the failure mode a count-per-row would have. A project that belongs to no team is refused, because a process with no reviewers is a rule that can never be met. The surface is `aerie-hub review define|assign|decide|status` plus `aerie-hub project share`, and the smoke run proves the refusal on a personal project and an unmet quorum that names the missing role. | 7.45.6, 7.49.125 |
+
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -9972,3 +9974,44 @@ it is one line of code beside the comment that says why.
 Proving it took a temporary file with both shapes in it: a `SELECT` with a `?` and a `format!` message. The check
 found exactly one hit, in the query, and exited 1. Removing the file returned it to zero. A lint that has only
 ever been seen to pass is not known to work.
+
+#### 7.49.125 A review is a fact, not a paragraph
+
+§7.45.6 describes a review process precisely enough to implement and nothing implemented it: steps, a quorum,
+the roles that must be represented, a holdout check, and a status the hub computes from facts it holds. This
+slice is the first half — the process, the assignments, and the arithmetic. Holdout checking, reviewer load,
+model-family independence, and escalation are named as open and are not pretended.
+
+The shape follows the rest of the teams layer: the process is a row per project, because a quorum a team chose
+is a decision that a person is accountable for, and a number in a `match` cannot be reviewed. An assignment is
+one person, one job, one role; the role is recorded on the assignment rather than read from the member at the
+end, so "two approvals, one from `reviewer` and one from `stakeholder`" is a question about what was asked
+rather than about what a permission happened to be at the moment of the query.
+
+Three refusals carry the design, and each closes a way the count could lie.
+
+**The author cannot review.** A rule that lives in a caller is a rule that will be forgotten, so it lives in
+`assign`. The check reads `jobs.requested_by` and compares it with the membership's user, which is the only
+place the two identities meet.
+
+**An assignment needs the role.** The member must hold a binding for the named role on that project, with an
+expiry that has not passed. Without it the assignment is refused; an approval from a member with no binding
+would be an approval from nobody.
+
+**A decision needs the evidence.** An approval carries `signed_evidence_hash`, and an empty hash is refused,
+because an approval of nothing is not an approval. `changes_requested` needs no hash — a reviewer who read
+nothing may still say no.
+
+The fourth rule is arithmetic and it is the one a naive query gets wrong: the quorum counts **distinct members**,
+so two assignments to one person are one approval. A `COUNT(*)` over the approved rows would report two and the
+gate would open on a single reviewer. `status` counts a set of members, and a test assigns one reviewer twice and
+asserts the count stays at one.
+
+The status also names what is missing, because "not satisfied" is not an answer an operator can act on. It
+reports `missing_roles`, so a blocked review says `stakeholder` rather than nothing.
+
+The mechanism is proved at two levels. Seven store tests cover the quorum, the double approval, the author, an
+unbound role, the missing evidence, a binding revoked between the assignment and the decision, and a
+personal project. A CLI test
+covers `review define` and the unsatisfied status, and the smoke run covers the two refusals an operator will
+meet first: a personal project has no reviewers, and an unmet quorum names the role it is waiting for.
