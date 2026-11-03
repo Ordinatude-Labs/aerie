@@ -33,6 +33,7 @@ aerie-policy = { path = "crates/policy", version = "0.0.0" }
 aerie-store = { path = "crates/store", version = "0.0.0" }
 aerie-installer = { path = "crates/installer", version = "0.0.0" }
 aerie-llm = { path = "crates/llm", version = "0.0.0" }
+aerie-eval = { path = "crates/eval", version = "0.0.0" }
 aerie-mcp = { path = "crates/mcp", version = "0.0.0" }
 aerie-openai-api = { path = "crates/openai-api", version = "0.0.0" }
 aerie-orchestrator = { path = "crates/orchestrator", version = "0.0.0" }

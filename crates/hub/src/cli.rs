@@ -1091,6 +1091,16 @@ pub enum ReviewAction {
         #[arg(long, default_value = "")]
         evidence: String,
     },
+    /// Run the planted-defect holdout and record the verdict.
+    ///
+    /// A run passes only when every planted case is refused as expected. The row is
+    /// kept whatever the verdict: a failed holdout is the most important record there
+    /// is.
+    Holdout {
+        /// The project to record the run against.
+        #[arg(long)]
+        project: Option<String>,
+    },
     /// List the reviews that are past their due time.
     Overdue {
         /// Print one JSON object per assignment, for a script.
@@ -7781,6 +7791,47 @@ async fn run_review(pool: &sqlx::AnyPool, action: ReviewAction, actor: &str) -> 
             };
             aerie_store::reviews::decide(pool, &assignment, decision, &evidence).await?;
             println!("{assignment} {}", decision.as_str());
+            Ok(())
+        }
+        ReviewAction::Holdout { project } => {
+            let project_id = match project.as_deref() {
+                Some(name) => Some(aerie_store::projects::get(pool, name).await?.id),
+                None => None,
+            };
+            let record = crate::holdout::run(pool, project_id.as_deref(), Some(actor)).await?;
+            for line in &record.detail {
+                println!("{line}");
+            }
+            append_audit(
+                pool,
+                Some(actor),
+                None,
+                "review.holdout",
+                &json!({
+                    "project": project_id,
+                    "run": record.run.id,
+                    "cases": record.run.cases,
+                    "caught": record.run.caught,
+                    "missed": record.run.missed,
+                    "verdict": record.run.verdict.as_str(),
+                }),
+            )
+            .await?;
+            println!(
+                "{} of {} planted defects caught: {}",
+                record.run.caught,
+                record.run.cases,
+                record.run.verdict.as_str()
+            );
+            if record.run.verdict == aerie_store::holdout::Verdict::Failed {
+                // A failed holdout is an exit code and not a sentence: a script that
+                // runs this before a release has to stop.
+                return Err(AerieError::PolicyDenied(format!(
+                    "the holdout missed {} planted defect(s): {}",
+                    record.run.missed.len(),
+                    record.run.missed.join(", ")
+                )));
+            }
             Ok(())
         }
         ReviewAction::Overdue { json } => {

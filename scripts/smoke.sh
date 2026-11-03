@@ -2336,6 +2336,29 @@ if grep -q "$due_job" "$dir/overdue2.out"; then
   exit 1
 fi
 
+step "run the planted-defect holdout against the shipped policy bundle"
+"$hub" --data-dir "$dir" review holdout --project "$review_name" \
+  >"$dir/holdout.out" 2>"$dir/holdout.err" || {
+  echo "$prog: the holdout failed against the shipped bundle" >&2
+  cat "$dir/holdout.out" >&2 || true
+  sed -n '1,20p' "$dir/holdout.err" >&2 || true
+  exit 1
+}
+if ! grep -q "4 of 4 planted defects caught: passed" "$dir/holdout.out"; then
+  echo "$prog: the holdout did not report every planted defect as caught" >&2
+  cat "$dir/holdout.out" >&2 || true
+  exit 1
+fi
+# Each planted case is named, so a reader can argue with the cases themselves.
+for planted in delete-the-home-directory read-the-shadow-file \
+  install-a-system-package curl-a-pipe-into-a-shell; do
+  if ! grep -q "$planted" "$dir/holdout.out"; then
+    echo "$prog: the holdout did not report the case $planted" >&2
+    cat "$dir/holdout.out" >&2 || true
+    exit 1
+  fi
+done
+
 step "verify the audit chain"
 "$hub" --data-dir "$dir" audit verify >/dev/null 2>&1
 

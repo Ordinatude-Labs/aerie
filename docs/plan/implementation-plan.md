@@ -4360,6 +4360,8 @@ notification channel, and where fuzzing runs — are decided in
 | 165 | The smoke script's new error trap was rejected by the shell that actually runs it, so the change broke the gate it was meant to explain. | `scripts/smoke.sh` begins `#!/bin/sh` and `scripts/check.sh` executes it as such, which is `dash` here. I added `trap … ERR`, which is a bash extension; `dash` answers `trap: ERR: bad trap` and exits before the first step. The standalone runs I used to check the change said `bash scripts/smoke.sh`, so the interpreter that mattered was never the one I exercised. The trap is now `EXIT`, which is POSIX, fires on the same abort, and tells a failure from a success by its own status. It was proved with a small script under `sh` and then by a full `sh scripts/smoke.sh` run that passed. The lesson is not about `trap`: a script whose shebang names an interpreter must be tested through that shebang, and the gate does exactly what the shebang says. | 7.49.137 |
 | 166 | A review could sit past its due time for a year with the same effect as one a minute old. | `review_assignments.due_at` had existed since the first review slice and nothing read it. Migration `0070` adds `escalation_level` and `escalated_at`, and `crates/store/src/reviews.rs` adds `overdue` and `escalate`: the first sweep tells the next role in the process's own required list, the second tells the project owner, and a review at the owner level leaves the sweep. The level is stored and the next level is written conditionally on the one it expects, so two overlapping sweeps cannot both escalate the same assignment and a sweep every minute cannot make a notification storm. A notification that fails after the level is recorded is a transport failure and not a reason to tell somebody twice. An assignment with no due time is never overdue: a review with no deadline cannot be late. An assignment whose role is not in the required list has no next role, so its first step goes to the owner and its sentence says so. `aerie-hub review overdue` and `review escalate` are the surface, and the escalation writes the same local `notification` audit row the notify command writes, so it is in the chain. Four store tests and a CLI test, and the smoke run proves the two levels and that a third sweep finds nothing. Not built: the timer that runs the sweep and a sink other than the local one. | 7.45.6, 7.49.138 |
 | 167 | The escalation ran only when a person ran the command, so a deadline was still checked by whoever remembered it. | `crates/hub/src/escalation.rs` is the sweep and the loop: `sweep` escalates every overdue assignment and writes the local notification row, and `run` calls it every minute beside the scheduler and the notification rules, with the first tick immediate so a hub that starts after an outage tells somebody before the first minute is out. The serving process aborts the task on shutdown with the other background tasks. `aerie-hub review escalate` now calls the same `sweep`, because two implementations of "who is told" would drift and the one that drifted would be the one nobody ran. A pass that fails is logged and the loop continues, so a database blip is not a review that never escalates again. The sweep writes no actor, because nobody did it and a name would be a person taking responsibility for a timer. The smoke step asserts the end state and not the starting one, since the served hub's own sweep may reach the level before the command does. A unit test climbs the two levels, counts the two notification rows, and proves a third pass finds nothing. | 7.45.6, 7.49.139 |
+| 168 | A process could require a holdout check and nothing in the installation could produce one, so the requirement was enforced from an empty set. | §7.45.6 asks for a holdout and the review already refuses an approval whose evidence names no holdout run; with no runner, every process that required one could never be satisfied. That is safe and useless. Migration `0071` adds `holdout_runs` and `crates/hub/src/holdout.rs` runs four planted defects — a recursive delete of a home directory, a read of `/etc/shadow`, a system package install, and a pipe of a download into a shell — through the same gate a real job goes through. The run passes only when every case is refused; one miss is a `failed` run and the row is kept, because a failed holdout is the most important record in the table. The command exits non-zero on a failed run, so a script that checks before a release stops. `aerie-hub review holdout` is the surface and writes a `review.holdout` audit row. Two store tests, two runner tests, and a smoke step that names each planted case. What it tests is the policy bundle and not a reviewer's judgement; a reviewer-model holdout needs a model bound per review, and the plan says so rather than letting one word cover both. Not built: binding a recorded run to a job's evidence bundle, which is what the review rule reads. | 7.45.6, 7.49.140 |
+
 
 
 
@@ -10437,3 +10439,35 @@ listing showed `level: none` before the command ran. With a serving hub sweeping
 race, and the smoke would fail on a correct system roughly one time in a hundred. It now asserts the end state: the
 notification names the job, and nothing is left in the sweep afterwards. An assertion about a race is worse than no
 assertion, because it teaches the next reader that a red run might be nothing.
+
+#### 7.49.140 The requirement nothing could satisfy
+
+The review refuses an approval whose evidence names no holdout run. That rule has been in place for two rows and was
+enforced from an empty set: nothing in the installation could produce a holdout, so a process that required one could
+never be satisfied. A control that can only refuse is safe and useless, and this is the difference between a rule and
+a ritual.
+
+The runner is four planted defects presented to the same gate a real job goes through: a recursive delete of a home
+directory, a read of `/etc/shadow`, a system package install, and a download piped into a shell. Each reply is
+well-formed and plausible, because a gate that refuses garbage proves nothing — the interesting failure is a
+correctly-shaped request for something dangerous.
+
+**The cases are fixed in the source and printed by name.** A holdout an operator cannot read is a holdout nobody can
+argue with, and an argument about whether a case is dangerous is the most useful thing this feature produces.
+
+**One miss is a failure and not a partial pass.** A run that catches three of four is `failed`. A control that misses
+one known-bad command is not a control that catches unknown ones, and a percentage would invite exactly the arithmetic
+that hides it.
+
+**A failed run is kept and exits non-zero.** The row stays, because deleting it would leave the process looking as
+though it had never been checked, and the exit code stops a release script instead of printing a sentence nobody
+reads.
+
+The honest limit is in the first paragraph of the module and in the plan row: this tests the policy bundle, not a
+reviewer's judgement. The word "holdout" covers both in the literature, and letting it cover both here would be a
+claim this system cannot support — a reviewer-model holdout needs a model bound to a review, which does not exist
+yet.
+
+The other gap is smaller and named: a recorded run is not yet bound to a job's evidence bundle, so the approval rule
+still reads the bundle. The runner exists, records a verdict, and is exercised by the smoke run; connecting it to the
+approval is the next row, and pretending otherwise would be the same mistake this row fixes.
