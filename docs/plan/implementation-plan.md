@@ -4350,6 +4350,8 @@ notification channel, and where fuzzing runs — are decided in
 | 155 | The gate failed once on a terminal test that no change in the commit touched, and passed three times alone. | `transport::integration::a_machine_cannot_reach_another_machines_terminal` asserted `Some(Opened)` and got `None` while the machine was at load average 23, which means the hub had already dropped the machine's session and the event channel with it. The test passed three consecutive times when run alone, and the branch that failed touches only `crates/store/src/reviews.rs`, `crates/hub/src/cli.rs`, `scripts/smoke.sh`, and the plan, so the failure is recorded rather than explained: it is a race between a session ending and the `pty.opened` reply, and load makes it visible. It is not fixed here, and that is deliberate — a green gate from a re-run is not proof, so this row exists to be closed by the person who reproduces it under load with a session log. | 7.49.127 |
 | 156 | A process could require a holdout check and the requirement changed nothing, so an approval of ordinary evidence satisfied it. | `holdout_required` was stored and never read. `decide` now reads it, and an approval under such a process must cite the hash of an evidence bundle whose `holdout_run` metric is not empty: an approval of nothing, of evidence that does not exist, or of evidence that names no holdout run is refused with its own reason. `changes_requested` is unaffected, because a reviewer who read nothing may still say no. The bundle is found by the hash the approval already cites, so the rule added no field to the decision and no way for a caller to claim a holdout it did not run. Three store tests cover the three refusals and one acceptance. | 7.45.6, 7.49.128 |
 | 157 | Every member brings their own key, and there was nowhere to put one. | ADR 0019 says a provider is a row owned by one person with a sealed credential; nothing implemented it. Migration `0066` adds `model_providers`, whose row with no owner is the installation's own provider, and `crates/store/src/providers.rs` adds and lists it: the credential arrives already sealed and is never returned in plaintext, a remote plaintext base URL is refused so a key is never sent in the clear, a provider serves at least one model, and a name is unique per owner so two members can each call theirs `mine`. Disabling keeps the row, because a grant and a call history will point at it. `aerie-hub provider add|list|disable` is the surface, and adding one writes an audit row that names the provider and not its credential. The smoke run adds a loopback provider, proves a remote plaintext address is refused, and proves the list names the provider, holds no credential field, and reports a disabled row as disabled. Not built, and named so: grant rows, the router reading them, and the switch that would put the environment provider into this table. | 7.45.7, 7.49.129 |
+| 158 | A member could not use another member's provider at all, and there was no way to say how much. | §7.45.7 says sharing is granting use; migration `0067` adds `provider_grants` and `grant_usage`, and `crates/store/src/grants.rs` is the whole decision. A grant names one provider, the models, the purposes, hard caps, and an expiry; the grantee is a team or one member and exactly one of those columns is set. `permits` is what the router asks before a call and `charge` is the write half, in one transaction, so two calls cannot both read the old total. The refusals are distinct sentences because the caller can act on each: an ungranted model, an ungranted purpose (naming the purposes the grants do allow), and a spent cap that names the grantor to ask. An exhausted grant does not hide a second grant that still has room, and the owner needs no grant for their own provider. Two rules refuse an unbounded decision: no cap at all, and no expiry in the future. Money is an integer of millionths of a dollar rather than a float, because a cap compared with `>=` against a rounded sum can be passed by a fraction. Eleven store tests, a CLI test, and a smoke step that makes a grant, refuses an uncapped one and an unserved model, and revokes. Not built: the router reading `permits`, and cost attribution to the paying member. | 7.45.7, 7.49.130 |
+
 
 
 
@@ -10134,3 +10136,39 @@ searched for the words `credential` and `sealed` so a future column cannot quiet
 
 What is not here is the half that makes it a team feature: grant rows, the router reading them, and the caps.
 The table is the first step and the plan says which steps remain.
+
+#### 7.49.130 The caps that have to be right before the first call
+
+A grant is the only way one member uses another member's key, so the function that answers "may this call
+happen" is the whole feature. It is `permits`, and every refusal it produces is a sentence somebody can act on.
+
+**An ungranted model** names the model. **An ungranted purpose** names the purpose and the purposes the grants
+do allow, because "general is not allowed" is not actionable and "the grants allow verification" is. **A spent
+cap** names the grantor, because the person who hit the ceiling needs to know who to ask for more.
+
+Two of the decisions in that function are not obvious.
+
+The first is that an exhausted grant does not end the search. A member may hold two grants of the same model, and
+stopping at the first exhausted one would refuse a call the installation allows. So the loop records the cap
+refusal and continues, and only reports it after every matching grant is exhausted — at which point the answer is
+the cap and not "no grant", because the caller does have a grant and has used it up.
+
+The second is that the owner needs no grant for their own provider. A grant is how use is *shared*; the person who
+sealed the credential already has it. That is also why the lookup is by provider name and not by the caller's own
+rows: a provider the caller cannot see anywhere else is still usable through a grant, because the grant is the
+permission.
+
+The write half is `charge`, and it is a separate function because a cap has to be checked again when the tokens
+are known. It runs the check and the write in one transaction, so two calls cannot both read the old total and both
+pass. A test starts two charges against a cap of 100 tokens and asserts exactly one succeeds.
+
+Money is an integer of millionths of a dollar. A float cap compared with `>=` against a rounded sum can be passed
+by a fraction, and the rounding is invisible in the column type — which is exactly the kind of quiet overspend a
+cap exists to prevent. The plan names the column `cost_cap_month_usd`; the unit is in the name here instead,
+because a column called `_usd` holding micro-dollars would be a trap for the next reader.
+
+Two rules refuse an unbounded decision. A grant with no cap at all is refused, and so is one whose expiry is not in
+the future, for the same reason a standing approval is: a grant nobody revisits is a grant nobody revokes in time.
+
+What is not built is the half that spends it: the router does not call `permits` yet, and no `cross_user_calls` row
+attributes a cost to the paying member. The decision exists and is tested; the wiring is the next row.

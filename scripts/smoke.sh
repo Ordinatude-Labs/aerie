@@ -2079,7 +2079,16 @@ if grep -qi "credential\|sealed" "$dir/provider-list.out"; then
   cat "$dir/provider-list.out" >&2 || true
   exit 1
 fi
-if ! "$hub" --data-dir "$dir" provider disable local-ollama >/dev/null \
+# A second provider exists so the disable step does not take the one the grant
+# step needs. Disabling is a state and not a delete, and both are worth proving.
+if ! "$hub" --data-dir "$dir" provider add spare-ollama --kind ollama \
+  --base-url http://127.0.0.1:11435 --model qwen3-coder \
+  >/dev/null 2>"$dir/provider-add2.err"; then
+  echo "$prog: the second provider was not added" >&2
+  sed -n '1,20p' "$dir/provider-add2.err" >&2 || true
+  exit 1
+fi
+if ! "$hub" --data-dir "$dir" provider disable spare-ollama >/dev/null \
   2>"$dir/provider-disable.err"; then
   echo "$prog: the provider was not disabled" >&2
   sed -n '1,20p' "$dir/provider-disable.err" >&2 || true
@@ -2091,6 +2100,66 @@ fi
 if ! grep -q "disabled" "$dir/provider-list2.out"; then
   echo "$prog: the disabled provider does not say so" >&2
   cat "$dir/provider-list2.out" >&2 || true
+  exit 1
+fi
+
+step "grant a provider to a team with a cap, and revoke it"
+# The team already exists from the invitation step, and its creator is the owner.
+grant_id=$("$hub" --data-dir "$dir" provider grant local-ollama --team "$team_slug" \
+  --model qwen3-coder --purpose verification --tokens-per-day 1000 --lifetime 3600 \
+  2>"$dir/grant.err" | awk '{print $1}' | tr -d '\r')
+if [ -z "$grant_id" ]; then
+  echo "$prog: the grant was not made" >&2
+  sed -n '1,20p' "$dir/grant.err" >&2 || true
+  exit 1
+fi
+# A cap is required: an uncapped grant is a decision nobody revisits.
+if "$hub" --data-dir "$dir" provider grant local-ollama --team "$team_slug" \
+  --model qwen3-coder >/dev/null 2>"$dir/grant-uncapped.err"; then
+  echo "$prog: an uncapped grant was accepted" >&2
+  exit 1
+fi
+if ! grep -q "at least one cap" "$dir/grant-uncapped.err"; then
+  echo "$prog: the uncapped grant was refused for another reason" >&2
+  sed -n '1,5p' "$dir/grant-uncapped.err" >&2 || true
+  exit 1
+fi
+# A model the provider does not serve cannot be granted.
+if "$hub" --data-dir "$dir" provider grant local-ollama --team "$team_slug" \
+  --model gpt-4o --tokens-per-day 10 >/dev/null 2>"$dir/grant-model.err"; then
+  echo "$prog: a model the provider does not serve was granted" >&2
+  exit 1
+fi
+if ! grep -q "does not serve" "$dir/grant-model.err"; then
+  echo "$prog: the unknown model was refused for another reason" >&2
+  sed -n '1,5p' "$dir/grant-model.err" >&2 || true
+  exit 1
+fi
+"$hub" --data-dir "$dir" provider grants >"$dir/grants.out" 2>"$dir/grants.err" || {
+  echo "$prog: the grant listing failed" >&2
+  sed -n '1,20p' "$dir/grants.err" >&2 || true
+  exit 1
+}
+if ! grep -q "$grant_id" "$dir/grants.out"; then
+  echo "$prog: the grant listing does not name the grant" >&2
+  cat "$dir/grants.out" >&2 || true
+  exit 1
+fi
+if grep -qi "credential\|sealed" "$dir/grants.out"; then
+  echo "$prog: the grant listing holds a credential field" >&2
+  cat "$dir/grants.out" >&2 || true
+  exit 1
+fi
+if ! "$hub" --data-dir "$dir" provider revoke "$grant_id" >/dev/null \
+  2>"$dir/revoke.err"; then
+  echo "$prog: the grant was not revoked" >&2
+  sed -n '1,20p' "$dir/revoke.err" >&2 || true
+  exit 1
+fi
+"$hub" --data-dir "$dir" provider grants >"$dir/grants2.out" 2>/dev/null || true
+if ! grep -q "revoked" "$dir/grants2.out"; then
+  echo "$prog: the revoked grant is not recorded as revoked" >&2
+  cat "$dir/grants2.out" >&2 || true
   exit 1
 fi
 

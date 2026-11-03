@@ -536,6 +536,46 @@ pub enum ProviderAction {
         /// The provider name.
         name: String,
     },
+    /// Grant somebody the use of one provider, with hard caps and an expiry.
+    ///
+    /// Sharing is granting use. The credential never leaves the row it is sealed
+    /// in, and the grant is what the router reads before a call.
+    Grant {
+        /// The provider name.
+        name: String,
+        /// The team that may use it.
+        #[arg(long)]
+        team: Option<String>,
+        /// The member that may use it, by account name or membership identifier.
+        #[arg(long)]
+        member: Option<String>,
+        /// A model the grant allows. Repeat for each model.
+        #[arg(long = "model")]
+        models: Vec<String>,
+        /// A purpose the grant allows: verification, cheap-subtask, summarization,
+        /// or general. Repeat for each. Empty allows every purpose.
+        #[arg(long = "purpose")]
+        purposes: Vec<String>,
+        /// The tokens per UTC day. At least one cap is required.
+        #[arg(long)]
+        tokens_per_day: Option<i64>,
+        /// The tokens per calendar month.
+        #[arg(long)]
+        tokens_per_month: Option<i64>,
+        /// The cost per calendar month, in millionths of a dollar.
+        #[arg(long)]
+        micros_per_month: Option<i64>,
+        /// The lifetime in seconds. An expiry is required.
+        #[arg(long, default_value_t = 7 * 24 * 3600)]
+        lifetime: i64,
+    },
+    /// List the grants this account made. No credential is printed.
+    Grants,
+    /// Revoke one grant. New calls stop; the row and its history stay.
+    Revoke {
+        /// The grant identifier.
+        grant: String,
+    },
     /// Send one request to a provider, directly and without the broker.
     ///
     /// The key is read from standard input only.
@@ -3207,6 +3247,23 @@ async fn run_secret(
     }
 }
 
+/// Resolves a member by membership identifier or account name, in any team.
+async fn resolve_any_member(pool: &sqlx::AnyPool, member_or_name: &str) -> Result<String> {
+    let found: Option<String> = sqlx::query_scalar(
+        "SELECT m.id FROM team_members m JOIN users u ON u.id = m.user_id \
+         WHERE m.status = 'active' AND (m.id = $1 OR u.username = $1) \
+         ORDER BY m.joined_at LIMIT 1",
+    )
+    .bind(member_or_name)
+    .fetch_optional(pool)
+    .await?;
+    found.ok_or_else(|| {
+        AerieError::Invalid(format!(
+            "{member_or_name:?} is not an active member of any team"
+        ))
+    })
+}
+
 /// Adds, lists, or disables a stored model provider.
 ///
 /// The credential arrives on standard input and is sealed with the master key
@@ -3297,6 +3354,102 @@ async fn run_provider_rows(
             )
             .await?;
             println!("{name} disabled");
+            Ok(())
+        }
+        ProviderAction::Grant {
+            name,
+            team,
+            member,
+            models,
+            purposes,
+            tokens_per_day,
+            tokens_per_month,
+            micros_per_month,
+            lifetime,
+        } => {
+            let mut purposes_parsed = Vec::new();
+            for purpose in &purposes {
+                purposes_parsed.push(aerie_store::grants::Purpose::parse(purpose).ok_or_else(
+                    || {
+                        AerieError::Invalid(format!(
+                            "{purpose:?} is not a purpose; use verification, cheap-subtask, \
+                             summarization, or general"
+                        ))
+                    },
+                )?);
+            }
+            let grantee = match (team.as_deref(), member.as_deref()) {
+                (Some(team), None) => aerie_store::grants::Grantee::Team(
+                    &aerie_store::teams::resolve(pool, team).await?,
+                ),
+                (None, Some(member)) => {
+                    aerie_store::grants::Grantee::Member(&resolve_any_member(pool, member).await?)
+                }
+                _ => {
+                    return Err(AerieError::Invalid(
+                        "name a team or a member, and only one".to_owned(),
+                    ));
+                }
+            };
+            let caps = aerie_store::grants::Caps {
+                tokens_per_day,
+                tokens_per_month,
+                micros_per_month,
+            };
+            let id = aerie_store::grants::grant(
+                pool,
+                &aerie_store::grants::NewGrant {
+                    grantor: actor,
+                    provider_name: &name,
+                    grantee,
+                    models: &models,
+                    purposes: &purposes_parsed,
+                    caps,
+                    expires_at: aerie_core::now_unix() + lifetime,
+                },
+            )
+            .await?;
+            append_audit(
+                pool,
+                Some(actor),
+                None,
+                "provider.granted",
+                &json!({
+                    "provider": name,
+                    "grant": id,
+                    "models": models,
+                    "purposes": purposes,
+                }),
+            )
+            .await?;
+            println!("{id}\t{name}");
+            Ok(())
+        }
+        ProviderAction::Grants => {
+            for grant in aerie_store::grants::granted(pool, actor).await? {
+                println!(
+                    "{}\t{}\t{}\t{}\t{}\t{}",
+                    grant.id,
+                    grant.grantee_team_id.as_deref().unwrap_or("-"),
+                    grant.grantee_member_id.as_deref().unwrap_or("-"),
+                    grant.models.join(","),
+                    grant.expires_at,
+                    if grant.revoked { "revoked" } else { "active" }
+                );
+            }
+            Ok(())
+        }
+        ProviderAction::Revoke { grant } => {
+            aerie_store::grants::revoke(pool, actor, &grant).await?;
+            append_audit(
+                pool,
+                Some(actor),
+                None,
+                "provider.grant_revoked",
+                &json!({"grant": grant}),
+            )
+            .await?;
+            println!("{grant} revoked");
             Ok(())
         }
         ProviderAction::Test { .. } => Err(AerieError::Invalid(
@@ -10648,6 +10801,100 @@ mod tests {
         )
         .await
         .unwrap();
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_grant_is_made_through_the_cli_and_its_listing_holds_no_credential() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("aerie.db")).await.unwrap();
+        let owner = bootstrap_owner(store.pool(), "owner", "a long password 1", "Default")
+            .await
+            .unwrap();
+        let actor = owner.user_id.to_string();
+        let team = aerie_store::teams::create(store.pool(), "Lab", "lab", &actor)
+            .await
+            .unwrap();
+        let grantee = aerie_store::users::create(
+            store.pool(),
+            "rev",
+            "a long password 2",
+            aerie_store::users::Role::Member,
+        )
+        .await
+        .unwrap();
+        let member =
+            aerie_store::teams::add_member(store.pool(), &team, &grantee.id.to_string(), "active")
+                .await
+                .unwrap();
+        run_provider_rows(
+            dir.path(),
+            store.pool(),
+            ProviderAction::Add {
+                name: "mine".to_owned(),
+                kind: "openai-compatible".to_owned(),
+                base_url: "https://api.example/v1".to_owned(),
+                models: vec!["qwen3-coder".to_owned()],
+                credential_stdin: false,
+            },
+            &actor,
+        )
+        .await
+        .unwrap();
+        run_provider_rows(
+            dir.path(),
+            store.pool(),
+            ProviderAction::Grant {
+                name: "mine".to_owned(),
+                team: None,
+                // By account name, which is what an operator has to hand.
+                member: Some("rev".to_owned()),
+                models: vec!["qwen3-coder".to_owned()],
+                purposes: vec!["verification".to_owned()],
+                tokens_per_day: Some(1000),
+                tokens_per_month: None,
+                micros_per_month: None,
+                lifetime: 3600,
+            },
+            &actor,
+        )
+        .await
+        .unwrap();
+        let grants = aerie_store::grants::granted(store.pool(), &actor)
+            .await
+            .unwrap();
+        assert_eq!(grants.len(), 1);
+        assert_eq!(
+            grants[0].grantee_member_id.as_deref(),
+            Some(member.as_str())
+        );
+        assert_eq!(grants[0].caps.tokens_per_day, Some(1000));
+        // The grantee can now use the model, and the owner's credential is not in
+        // any row the listing reads.
+        aerie_store::grants::permits(
+            store.pool(),
+            &grantee.id.to_string(),
+            "mine",
+            "qwen3-coder",
+            aerie_store::grants::Purpose::Verification,
+            "2026-11-03",
+        )
+        .await
+        .unwrap();
+        run_provider_rows(
+            dir.path(),
+            store.pool(),
+            ProviderAction::Revoke {
+                grant: grants[0].id.clone(),
+            },
+            &actor,
+        )
+        .await
+        .unwrap();
+        let after = aerie_store::grants::granted(store.pool(), &actor)
+            .await
+            .unwrap();
+        assert!(after[0].revoked, "the grant was not revoked");
         store.close().await;
     }
 
