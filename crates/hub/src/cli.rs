@@ -6520,6 +6520,14 @@ async fn serve(
     // The reader that turns an audit action into a notification. It shares the
     // serving process with the scheduler and the listener, so a hub that serves
     // agents is a hub whose rules run.
+    // The escalation sweep runs beside the scheduler: a review past its due time
+    // reaches somebody whether or not a person runs a command about it.
+    let sweeper = {
+        let context = std::sync::Arc::clone(&context);
+        tokio::spawn(async move {
+            crate::escalation::run(context, crate::escalation::PERIOD).await;
+        })
+    };
     let notifier = {
         let context = std::sync::Arc::clone(&context);
         let data_dir = data_dir.to_path_buf();
@@ -6557,6 +6565,7 @@ async fn serve(
     });
     let result = crate::transport::serve_until(listener, context, tls, lease.watch()).await;
     scheduler.abort();
+    sweeper.abort();
     notifier.abort();
     admin.abort();
     if let Some(api) = api {
@@ -7804,47 +7813,14 @@ async fn run_review(pool: &sqlx::AnyPool, action: ReviewAction, actor: &str) -> 
         }
         ReviewAction::Escalate => {
             let now = aerie_core::now_unix();
-            let late = aerie_store::reviews::overdue(pool, now).await?;
-            if late.is_empty() {
+            // One implementation, two callers: the serving hub runs the same sweep on
+            // a timer, so a person who checks by hand and a hub that checks by itself
+            // cannot disagree about who is told.
+            let escalated = crate::escalation::sweep(pool, now).await?;
+            if escalated == 0 {
                 println!("no review is past its due time");
-                return Ok(());
-            }
-            for assignment in late {
-                let step =
-                    aerie_store::reviews::escalate(pool, &assignment.assignment, now).await?;
-                // The notification is the hub's own: the same audit row the local
-                // transport writes, and the same line on standard error. A sink is a
-                // deployment choice and this is the path that always exists.
-                let note = crate::notify::Notification::new(
-                    "review.escalated",
-                    crate::notify::Severity::Warning,
-                    &step.summary,
-                    None,
-                )?;
-                eprintln!("{}", note.line());
-                append_audit(
-                    pool,
-                    Some(actor),
-                    None,
-                    "notification",
-                    &json!({
-                        "event": note.event,
-                        "severity": note.severity.as_str(),
-                        "summary": note.summary,
-                        "transport": "local",
-                        "assignment": step.assignment,
-                        "level": step.level.as_str(),
-                        "role": step.role,
-                        "project_id": step.project_id,
-                    }),
-                )
-                .await?;
-                println!(
-                    "{}\t{}\t{}",
-                    step.assignment,
-                    step.level.as_str(),
-                    step.role.as_deref().unwrap_or("project owner")
-                );
+            } else {
+                println!("{escalated} overdue reviews escalated");
             }
             Ok(())
         }

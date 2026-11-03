@@ -4359,6 +4359,8 @@ notification channel, and where fuzzing runs — are decided in
 | 164 | A job whose leader the agent's own sweep collected came back as a runner failure. | The agent is `PR_SET_CHILD_SUBREAPER`, so its orphan sweep can reap the job's leader after a timeout kill; `child.wait()` then answers `ECHILD` and `run` returned `Storage("wait: No child processes")`, which reads as a broken runner and loses the job's real outcome. It surfaced once under load as a failed `a_timeout_kills_the_process`. `reaped_elsewhere` treats `ECHILD` as a leader that is gone: the status is absent, the job's status still comes from the timeout or the cancel, and the exit code and signal are `None` rather than invented. A leader collected by somebody else is not an error about the runner. A unit test pins the mapping and the timeout test passes. | 7.49.136 |
 | 165 | The smoke script's new error trap was rejected by the shell that actually runs it, so the change broke the gate it was meant to explain. | `scripts/smoke.sh` begins `#!/bin/sh` and `scripts/check.sh` executes it as such, which is `dash` here. I added `trap … ERR`, which is a bash extension; `dash` answers `trap: ERR: bad trap` and exits before the first step. The standalone runs I used to check the change said `bash scripts/smoke.sh`, so the interpreter that mattered was never the one I exercised. The trap is now `EXIT`, which is POSIX, fires on the same abort, and tells a failure from a success by its own status. It was proved with a small script under `sh` and then by a full `sh scripts/smoke.sh` run that passed. The lesson is not about `trap`: a script whose shebang names an interpreter must be tested through that shebang, and the gate does exactly what the shebang says. | 7.49.137 |
 | 166 | A review could sit past its due time for a year with the same effect as one a minute old. | `review_assignments.due_at` had existed since the first review slice and nothing read it. Migration `0070` adds `escalation_level` and `escalated_at`, and `crates/store/src/reviews.rs` adds `overdue` and `escalate`: the first sweep tells the next role in the process's own required list, the second tells the project owner, and a review at the owner level leaves the sweep. The level is stored and the next level is written conditionally on the one it expects, so two overlapping sweeps cannot both escalate the same assignment and a sweep every minute cannot make a notification storm. A notification that fails after the level is recorded is a transport failure and not a reason to tell somebody twice. An assignment with no due time is never overdue: a review with no deadline cannot be late. An assignment whose role is not in the required list has no next role, so its first step goes to the owner and its sentence says so. `aerie-hub review overdue` and `review escalate` are the surface, and the escalation writes the same local `notification` audit row the notify command writes, so it is in the chain. Four store tests and a CLI test, and the smoke run proves the two levels and that a third sweep finds nothing. Not built: the timer that runs the sweep and a sink other than the local one. | 7.45.6, 7.49.138 |
+| 167 | The escalation ran only when a person ran the command, so a deadline was still checked by whoever remembered it. | `crates/hub/src/escalation.rs` is the sweep and the loop: `sweep` escalates every overdue assignment and writes the local notification row, and `run` calls it every minute beside the scheduler and the notification rules, with the first tick immediate so a hub that starts after an outage tells somebody before the first minute is out. The serving process aborts the task on shutdown with the other background tasks. `aerie-hub review escalate` now calls the same `sweep`, because two implementations of "who is told" would drift and the one that drifted would be the one nobody ran. A pass that fails is logged and the loop continues, so a database blip is not a review that never escalates again. The sweep writes no actor, because nobody did it and a name would be a person taking responsibility for a timer. The smoke step asserts the end state and not the starting one, since the served hub's own sweep may reach the level before the command does. A unit test climbs the two levels, counts the two notification rows, and proves a third pass finds nothing. | 7.45.6, 7.49.139 |
+
 
 
 
@@ -10408,3 +10410,30 @@ escalation is in the audit chain and not only on standard error. A sink is a dep
 What is not built is the timer. `review escalate` runs the sweep once, and putting it on a schedule is the next row;
 the honest statement is that a review escalates when somebody or something runs the sweep, and today that is a
 person or a test.
+
+#### 7.49.139 The sweep that runs without being asked
+
+The escalation had a command and no timer, which means the deadline was still checked by the person who already
+remembered it. `crates/hub/src/escalation.rs` is the missing half: `sweep` does one pass, `run` calls it every
+minute beside the scheduler and the notification rules.
+
+**One implementation, two callers.** The command and the timer call the same function. Two implementations of "who
+is told" would drift, and the one that drifted would be whichever nobody exercised — the timer, in the usual case,
+because nothing watches it.
+
+**The first tick is immediate.** `tokio::time::interval` fires once at once, and that is the behaviour a hub that
+starts after an outage wants: the assignments that went overdue while nothing was serving are reached before the
+first minute is out rather than after it.
+
+**A failed pass does not stop the loop.** The error is logged and the next pass sees the same assignments. Stopping
+would turn one database blip into a review that never escalates again, and a deadline that is checked until
+something goes wrong is a deadline that stops being checked.
+
+**No actor on the row.** Every other escalation names the person who ran the command. This one writes `null`,
+because nobody did it — the hub did — and putting a name there would be a person taking responsibility for a timer.
+
+The smoke step had to change with the timer, and the change is the lesson. It used to assert that the overdue
+listing showed `level: none` before the command ran. With a serving hub sweeping every minute that assertion is a
+race, and the smoke would fail on a correct system roughly one time in a hundred. It now asserts the end state: the
+notification names the job, and nothing is left in the sweep afterwards. An assertion about a race is worse than no
+assertion, because it teaches the next reader that a red run might be nothing.
