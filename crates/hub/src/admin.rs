@@ -1614,9 +1614,9 @@ pub async fn call(data_dir: &Path, request: &Request) -> Result<Response> {
     #[cfg(not(unix))]
     {
         let _ = (data_dir, request);
-        return Err(AerieError::Config(
+        Err(AerieError::Config(
             "the admin channel needs a Unix socket, which this host does not have".to_owned(),
-        ));
+        ))
     }
     #[cfg(unix)]
     {
@@ -1670,9 +1670,9 @@ pub async fn pty_session(data_dir: &Path, request: &Request) -> Result<PtyConnec
     #[cfg(not(unix))]
     {
         let _ = (data_dir, request);
-        return Err(AerieError::Config(
+        Err(AerieError::Config(
             "the admin channel needs a Unix socket, which this host does not have".to_owned(),
-        ));
+        ))
     }
     #[cfg(unix)]
     {
@@ -1756,87 +1756,105 @@ pub struct DesktopConnection {
     pub control: tokio::sync::mpsc::UnboundedSender<DesktopControl>,
 }
 
+/// The same stream on a host without Unix sockets.
+///
+/// The relay is never opened there, because [`desktop_session`] refuses. The
+/// type still exists so the API route has one shape to compile against: a
+/// platform-specific type in a match arm would make the route a `cfg` puzzle
+/// for no benefit.
+#[cfg(not(unix))]
+pub struct DesktopConnection {
+    /// The events of the stream, in order.
+    pub events: tokio::sync::mpsc::UnboundedReceiver<DesktopEvent>,
+    /// The control lines to send.
+    pub control: tokio::sync::mpsc::UnboundedSender<DesktopControl>,
+}
+
 /// Opens a desktop stream through the admin channel.
 ///
 /// # Errors
 ///
 /// Returns [`AerieError::Config`] where there is no Unix socket, and
 /// [`AerieError::NotFound`] when no listener is running.
+#[cfg(unix)]
 pub async fn desktop_session(data_dir: &Path, request: &Request) -> Result<DesktopConnection> {
-    #[cfg(not(unix))]
-    {
-        let _ = (data_dir, request);
-        Err(AerieError::Config(
-            "the admin channel needs a Unix socket, which this host does not have".to_owned(),
+    let path = socket_path(data_dir);
+    let stream = tokio::net::UnixStream::connect(&path).await.map_err(|_| {
+        AerieError::NotFound(format!(
+            "no listener on {}; start the listener with `aerie-hub serve`",
+            path.display()
         ))
-    }
-    #[cfg(unix)]
-    {
-        let path = socket_path(data_dir);
-        let stream = tokio::net::UnixStream::connect(&path).await.map_err(|_| {
-            AerieError::NotFound(format!(
-                "no listener on {}; start the listener with `aerie-hub serve`",
-                path.display()
-            ))
-        })?;
-        let (read, mut write) = stream.into_split();
-        let mut text = serde_json::to_string(request)
-            .map_err(|e| AerieError::Protocol(format!("encode the request: {e}")))?;
-        text.push('\n');
-        write
-            .write_all(text.as_bytes())
-            .await
-            .map_err(|e| AerieError::Protocol(format!("send the request: {e}")))?;
-        let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
-        let (control, mut controls) = tokio::sync::mpsc::unbounded_channel();
-        tokio::spawn(async move {
-            let mut reader = BufReader::new(read);
-            let mut line = String::new();
-            loop {
-                tokio::select! {
-                    read = reader.read_line(&mut line) => {
-                        let read = match read {
-                            Ok(read) => read,
-                            Err(_) => return,
-                        };
-                        if read == 0 {
-                            return;
-                        }
-                        match serde_json::from_str::<DesktopEvent>(&line) {
-                            Ok(event) => {
-                                if events.send(event).is_err() {
-                                    return;
-                                }
-                            }
-                            Err(error) => {
-                                let _ = events.send(DesktopEvent::Error {
-                                    message: format!("the desktop event is not valid: {error}"),
-                                });
+    })?;
+    let (read, mut write) = stream.into_split();
+    let mut text = serde_json::to_string(request)
+        .map_err(|e| AerieError::Protocol(format!("encode the request: {e}")))?;
+    text.push('\n');
+    write
+        .write_all(text.as_bytes())
+        .await
+        .map_err(|e| AerieError::Protocol(format!("send the request: {e}")))?;
+    let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (control, mut controls) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(read);
+        let mut line = String::new();
+        loop {
+            tokio::select! {
+                read = reader.read_line(&mut line) => {
+                    let read = match read {
+                        Ok(read) => read,
+                        Err(_) => return,
+                    };
+                    if read == 0 {
+                        return;
+                    }
+                    match serde_json::from_str::<DesktopEvent>(&line) {
+                        Ok(event) => {
+                            if events.send(event).is_err() {
                                 return;
                             }
                         }
-                        line.clear();
-                    }
-                    control = controls.recv() => {
-                        let Some(control) = control else {
-                            return;
-                        };
-                        let Ok(mut text) = serde_json::to_string(&control) else {
-                            return;
-                        };
-                        text.push('\n');
-                        if write.write_all(text.as_bytes()).await.is_err() {
+                        Err(error) => {
+                            let _ = events.send(DesktopEvent::Error {
+                                message: format!("the desktop event is not valid: {error}"),
+                            });
                             return;
                         }
                     }
+                    line.clear();
+                }
+                control = controls.recv() => {
+                    let Some(control) = control else {
+                        return;
+                    };
+                    let Ok(mut text) = serde_json::to_string(&control) else {
+                        return;
+                    };
+                    text.push('\n');
+                    if write.write_all(text.as_bytes()).await.is_err() {
+                        return;
+                    }
                 }
             }
-        });
-        Ok(DesktopConnection {
-            events: receiver,
-            control,
-        })
-    }
+        }
+    });
+    Ok(DesktopConnection {
+        events: receiver,
+        control,
+    })
+}
+
+/// Refuses a desktop stream on a host without Unix sockets.
+///
+/// # Errors
+///
+/// Always returns [`AerieError::Config`], because the admin channel is a Unix
+/// stream and a relay with no socket would be a listener with no way to reach it.
+#[cfg(not(unix))]
+pub async fn desktop_session(_data_dir: &Path, _request: &Request) -> Result<DesktopConnection> {
+    Err(AerieError::Config(
+        "the admin channel needs a Unix socket, which this host does not have".to_owned(),
+    ))
 }
 
 /// Returns true when a listener owns the socket.

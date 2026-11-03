@@ -159,6 +159,9 @@ pub struct MachineRow {
     pub os: String,
     /// The CPU architecture.
     pub arch: String,
+    /// The binary integrity hash recorded on the first heartbeat, or empty
+    /// when none is recorded yet.
+    pub integrity_hash: String,
 }
 
 /// A job that the hub has queued for a machine.
@@ -568,7 +571,8 @@ pub async fn touch_machine(pool: &AnyPool, machine_id: &aerie_core::MachineId) -
 /// Returns [`AerieError::Storage`] when the query fails.
 pub async fn list_machines(pool: &AnyPool) -> Result<Vec<MachineRow>> {
     let rows = sqlx::query(
-        "SELECT id, status, hostname, os, arch FROM machines ORDER BY created_at DESC, id DESC",
+        "SELECT id, status, hostname, os, arch, COALESCE(integrity_hash, '') AS integrity_hash \
+         FROM machines ORDER BY created_at DESC, id DESC",
     )
     .fetch_all(pool)
     .await?;
@@ -580,6 +584,7 @@ pub async fn list_machines(pool: &AnyPool) -> Result<Vec<MachineRow>> {
             hostname: row.try_get("hostname")?,
             os: row.try_get("os")?,
             arch: row.try_get("arch")?,
+            integrity_hash: row.try_get("integrity_hash")?,
         });
     }
     Ok(machines)

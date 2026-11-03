@@ -84,6 +84,8 @@ function machineClient(desktops: AdminDesktop[] = [liveDesktop]): AdminClient {
           os: 'linux',
           arch: 'x86_64',
           status: 'active',
+          held: null,
+          integrity: 'abc',
         },
       ]),
     jobs: () => Promise.resolve([]),

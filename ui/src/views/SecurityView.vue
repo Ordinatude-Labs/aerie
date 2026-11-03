@@ -6,6 +6,7 @@ import {
   VCard,
   VCardText,
   VCardTitle,
+  VChip,
   VContainer,
   VProgressCircular,
   VTable,
@@ -22,6 +23,8 @@ import type {
 } from '../api/admin'
 import { apiConfig } from '../api/config'
 import DesktopPanel from '../desktop/DesktopPanel.vue'
+import { deriveAlerts, egressCounts, networkedJobs } from '../security/alerts'
+import type { AlertSeverity } from '../security/alerts'
 
 const props = defineProps<{ client?: AdminClient }>()
 
@@ -39,6 +42,17 @@ const loaded = ref<boolean>(false)
 const desktopMachine = ref<string | null>(null)
 
 const needsKey = computed<boolean>(() => props.client == null && client.value == null)
+
+// The page reads four facts and raises the ones that need a person. The
+// derivation lives in one function so the page and its test cannot disagree.
+const alerts = computed(() =>
+  status.value == null
+    ? []
+    : deriveAlerts(status.value, machines.value, jobs.value, events.value),
+)
+const egress = computed(() => egressCounts(jobs.value))
+const networked = computed(() => networkedJobs(jobs.value))
+const runningJobs = computed(() => jobs.value.filter((job) => job.status === 'running'))
 
 // A client handed in by the parent or a test already has its key, so the page
 // reads once it is mounted rather than waiting for a form nobody needs.
@@ -107,6 +121,21 @@ function short(value: string | null): string {
 function liveFor(machineId: string): AdminDesktop | undefined {
   return desktopList.value.find((desktop) => desktop.machine === machineId)
 }
+
+function runningFor(machineId: string): number {
+  return runningJobs.value.filter((job) => job.machine === machineId).length
+}
+
+function chipColor(severity: AlertSeverity): string {
+  switch (severity) {
+    case 'critical':
+      return 'error'
+    case 'warning':
+      return 'warning'
+    default:
+      return 'info'
+  }
+}
 </script>
 
 <template>
@@ -168,6 +197,60 @@ function liveFor(machineId: string): AdminDesktop | undefined {
 
     <template v-if="loaded">
       <VCard
+        class="mb-4"
+        data-test="admin-alerts"
+      >
+        <VCardTitle>Alerts</VCardTitle>
+        <VCardText>
+          <div
+            v-for="alert in alerts"
+            :key="alert.id"
+            class="d-flex align-center mb-2"
+            data-test="admin-alert"
+          >
+            <VChip
+              :color="chipColor(alert.severity)"
+              size="small"
+              class="mr-3"
+            >
+              {{ alert.severity }}
+            </VChip>
+            <div>
+              <div>{{ alert.title }}</div>
+              <div class="text-caption">
+                {{ alert.detail }}<span v-if="alert.machine"> · {{ short(alert.machine) }}</span>
+                <span v-if="alert.when"> · {{ when(alert.when) }}</span>
+              </div>
+            </div>
+          </div>
+          <div v-if="alerts.length === 0">
+            Nothing needs a person.
+          </div>
+        </VCardText>
+      </VCard>
+
+      <VCard
+        v-if="status"
+        class="mb-4"
+        data-test="admin-pause"
+      >
+        <VCardTitle>Global pause</VCardTitle>
+        <VCardText>
+          <div v-if="status.fleet_hold">
+            Paused: {{ status.fleet_hold.reason }} since
+            {{ when(status.fleet_hold.since) }}
+          </div>
+          <div v-else>
+            The fleet is not paused.
+          </div>
+          <div class="text-caption mt-2">
+            The hub dispatches no new work while the fleet is paused. Releasing it
+            is a command line act: <code>aerie-hub fleet release</code>.
+          </div>
+        </VCardText>
+      </VCard>
+
+      <VCard
         v-if="status"
         class="mb-4"
       >
@@ -220,6 +303,9 @@ function liveFor(machineId: string): AdminDesktop | undefined {
                 <th>Host</th>
                 <th>OS</th>
                 <th>Status</th>
+                <th>Hold</th>
+                <th>Integrity</th>
+                <th>Running</th>
                 <th>Desktop</th>
               </tr>
             </thead>
@@ -233,6 +319,15 @@ function liveFor(machineId: string): AdminDesktop | undefined {
                   <td>{{ machine.hostname }}</td>
                   <td>{{ machine.os }} {{ machine.arch }}</td>
                   <td>{{ machine.status }}</td>
+                  <td data-test="machine-hold">
+                    {{ machine.held ? machine.held.reason : '—' }}
+                  </td>
+                  <td data-test="machine-integrity">
+                    {{ machine.integrity === '' ? 'none' : short(machine.integrity) }}
+                  </td>
+                  <td data-test="machine-running">
+                    {{ runningFor(machine.id) }}
+                  </td>
                   <td>
                     <span
                       v-if="liveFor(machine.id)"
@@ -256,7 +351,7 @@ function liveFor(machineId: string): AdminDesktop | undefined {
                   </td>
                 </tr>
                 <tr v-if="desktopMachine === machine.id">
-                  <td colspan="5">
+                  <td colspan="8">
                     <DesktopPanel
                       :machine="machine.id"
                       :session="liveFor(machine.id)?.session"
@@ -265,7 +360,7 @@ function liveFor(machineId: string): AdminDesktop | undefined {
                 </tr>
               </template>
               <tr v-if="machines.length === 0">
-                <td colspan="5">
+                <td colspan="8">
                   No machine is enrolled.
                 </td>
               </tr>
@@ -287,6 +382,7 @@ function liveFor(machineId: string): AdminDesktop | undefined {
                 <th>Machine</th>
                 <th>Status</th>
                 <th>Risk</th>
+                <th>Network</th>
                 <th>Finished</th>
                 <th>Reason</th>
               </tr>
@@ -300,16 +396,86 @@ function liveFor(machineId: string): AdminDesktop | undefined {
                 <td>{{ short(job.machine) }}</td>
                 <td>{{ job.status }}</td>
                 <td>{{ job.risk_class }}</td>
+                <td>{{ job.network_policy }}</td>
                 <td>{{ when(job.finished_at) }}</td>
                 <td>{{ job.reason ?? '—' }}</td>
               </tr>
               <tr v-if="jobs.length === 0">
-                <td colspan="6">
+                <td colspan="7">
                   No job is recorded.
                 </td>
               </tr>
             </tbody>
           </VTable>
+        </VCardText>
+      </VCard>
+
+      <VCard
+        class="mb-4"
+        data-test="admin-processes"
+      >
+        <VCardTitle>Process monitor</VCardTitle>
+        <VCardText>
+          <VTable
+            v-if="runningJobs.length > 0"
+            density="compact"
+          >
+            <thead>
+              <tr>
+                <th>Job</th>
+                <th>Machine</th>
+                <th>Risk</th>
+                <th>Network</th>
+                <th>Started</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr
+                v-for="job in runningJobs"
+                :key="job.id"
+              >
+                <td>{{ short(job.id) }}</td>
+                <td>{{ short(job.machine) }}</td>
+                <td>{{ job.risk_class }}</td>
+                <td>{{ job.network_policy }}</td>
+                <td>{{ when(job.started_at) }}</td>
+              </tr>
+            </tbody>
+          </VTable>
+          <div v-else>
+            No job is running.
+          </div>
+          <div class="text-caption mt-2">
+            A process is stopped from the command line, with
+            <code>aerie-hub cancel</code> or the machine stop.
+          </div>
+        </VCardText>
+      </VCard>
+
+      <VCard
+        class="mb-4"
+        data-test="admin-egress"
+      >
+        <VCardTitle>Egress monitor</VCardTitle>
+        <VCardText>
+          <div
+            v-for="row in egress"
+            :key="row.policy"
+            data-test="egress-row"
+          >
+            {{ row.policy }}: {{ row.count }} job{{ row.count === 1 ? '' : 's' }}
+          </div>
+          <div v-if="egress.length === 0">
+            No job is recorded.
+          </div>
+          <div
+            v-if="networked.length > 0"
+            class="mt-2 text-caption"
+          >
+            {{ networked.length }} recent job{{ networked.length === 1 ? ' was' : 's were' }}
+            allowed past the loopback. The hub itself reaches no network except the
+            provider it is configured with.
+          </div>
         </VCardText>
       </VCard>
 

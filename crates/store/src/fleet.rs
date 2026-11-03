@@ -128,6 +128,44 @@ pub async fn machine_hold(pool: &AnyPool, machine_id: &str) -> Result<Option<Hol
     }))
 }
 
+/// Returns every machine hold that is set, with the machine identifier.
+///
+/// The interface shows the fleet as one table, and a hold is a property of a
+/// machine in it. Reading them one at a time would make the table's cost grow
+/// with the fleet, so this is one query.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn machine_holds(pool: &AnyPool) -> Result<Vec<(String, Hold)>> {
+    // The settings table is small, and `LIKE 'fleet_hold:%'` would treat the
+    // underscore in the prefix as a wildcard. The prefix is stripped in Rust
+    // instead, which is exact on both dialects.
+    let rows = sqlx::query("SELECT key, value, updated_at FROM settings")
+        .fetch_all(pool)
+        .await?;
+    let mut holds = Vec::with_capacity(rows.len());
+    for row in rows {
+        let key: String = row.try_get("key")?;
+        let value: String = row.try_get("value")?;
+        if !is_set(&value) {
+            continue;
+        }
+        let Some(machine_id) = key.strip_prefix(MACHINE_PREFIX) else {
+            continue;
+        };
+        holds.push((
+            machine_id.to_owned(),
+            Hold {
+                reason: value,
+                since: row.try_get("updated_at")?,
+            },
+        ));
+    }
+    holds.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(holds)
+}
+
 /// Sets the hold of one machine, replacing an earlier reason.
 ///
 /// # Errors
@@ -350,6 +388,25 @@ mod tests {
         hold_machine(&pool, "m1", "drill").await.unwrap();
         assert!(machine_hold(&pool, "m2").await.unwrap().is_none());
         assert!(hold(&pool).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn every_machine_hold_is_listed_and_a_cleared_one_is_not() {
+        // The security view reads the holds in one call. A cleared hold must not
+        // appear there as an empty reason, which would read as held.
+        let pool = pool().await;
+        machine(&pool, "m1").await;
+        machine(&pool, "m2").await;
+        hold_machine(&pool, "m1", "disk full").await.unwrap();
+        hold_machine(&pool, "m2", "drill").await.unwrap();
+        clear_machine_hold(&pool, "m2").await.unwrap();
+        set_hold(&pool, "a fleet stop").await.unwrap();
+        assert!(hold(&pool).await.unwrap().is_some());
+
+        let holds = machine_holds(&pool).await.unwrap();
+        assert_eq!(holds.len(), 1);
+        assert_eq!(holds[0].0, "m1");
+        assert_eq!(holds[0].1.reason, "disk full");
     }
 
     #[tokio::test]

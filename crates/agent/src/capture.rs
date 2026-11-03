@@ -143,7 +143,7 @@ fn decode_hex(text: &str) -> Option<Vec<u8>> {
     }
     let mut out = Vec::with_capacity(text.len() / 2);
     let bytes = text.as_bytes();
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let high = (pair[0] as char).to_digit(16)?;
         let low = (pair[1] as char).to_digit(16)?;
         out.push(u8::try_from(high * 16 + low).ok()?);
@@ -910,20 +910,13 @@ mod tests {
         assert!(encode_png(0, 4, &[]).is_err());
     }
 
-    /// Sets a file's modification time on Unix, so an old frame can be made.
+    /// Sets a file's modification time, so an old frame can be made.
+    ///
+    /// `File::set_modified` is the standard library call, not a `touch` child
+    /// process: the Windows suite runs this test too, and a Unix utility on
+    /// `PATH` is not something a test may assume.
     fn filetime_set(path: &Path, when: std::time::SystemTime) {
-        let seconds = when
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|value| value.as_secs())
-            .unwrap_or(0);
-        let status = std::process::Command::new("touch")
-            .arg("-d")
-            .arg(format!("@{seconds}"))
-            .arg(path)
-            .status();
-        assert!(
-            matches!(status, Ok(status) if status.success()),
-            "touch failed"
-        );
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(when).unwrap();
     }
 }

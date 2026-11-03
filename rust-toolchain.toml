@@ -1,3 +1,6 @@
 [toolchain]
-channel = "stable"
+# Pinned, not `stable`: a floating channel means a new lint can fail the gate on a
+# day nobody changed the code. Bump this deliberately, run the gate, and record the
+# bump in the same commit.
+channel = "1.99.1"
 components = ["rustfmt", "clippy"]

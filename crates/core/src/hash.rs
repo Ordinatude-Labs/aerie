@@ -71,7 +71,7 @@ pub fn hex_decode(text: &str) -> crate::Result<Vec<u8>> {
         ));
     }
     let mut out = Vec::with_capacity(text.len() / 2);
-    for pair in text.as_bytes().chunks_exact(2) {
+    for pair in text.as_bytes().as_chunks::<2>().0 {
         let high = hex_value(pair[0]).ok_or_else(|| {
             crate::AerieError::Invalid("the hex string holds a non-hex character".to_owned())
         })?;

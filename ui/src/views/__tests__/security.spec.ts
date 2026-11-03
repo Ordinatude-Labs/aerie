@@ -25,6 +25,8 @@ function fakeClient(overrides: Partial<AdminClient> = {}): AdminClient {
           os: 'linux',
           arch: 'x86_64',
           status: 'active',
+          held: null,
+          integrity: 'abcdef0123456789',
         },
       ]),
     desktops: () => Promise.resolve([]),
@@ -35,6 +37,7 @@ function fakeClient(overrides: Partial<AdminClient> = {}): AdminClient {
           machine: '11111111-2222-3333-4444-555555555555',
           status: 'exited',
           risk_class: 'R0',
+          network_policy: 'none',
           started_at: 1,
           finished_at: 2,
           reason: null,
@@ -122,5 +125,75 @@ describe('the security view', () => {
     expect(wrapper.find('[data-test="admin-error"]').text()).toContain(
       'Paste an admin API key first.',
     )
+  })
+
+  it('raises a quarantined machine as an alert and shows its hold and integrity', async () => {
+    const wrapper = await mountView(
+      fakeClient({
+        machines: () =>
+          Promise.resolve([
+            {
+              id: 'm-1',
+              hostname: 'one',
+              os: 'linux',
+              arch: 'x86_64',
+              status: 'quarantined',
+              held: { reason: 'disk full', since: 1_700_000_000 },
+              integrity: 'abcdef0123456789',
+            },
+            {
+              id: 'm-2',
+              hostname: 'two',
+              os: 'linux',
+              arch: 'x86_64',
+              status: 'active',
+              held: null,
+              integrity: '',
+            },
+          ]),
+      }),
+    )
+    const alerts = wrapper.find('[data-test="admin-alerts"]').text()
+    expect(alerts).toContain('Machine quarantined')
+    expect(alerts).toContain('Machine stopped')
+    expect(alerts).toContain('No integrity baseline')
+    expect(wrapper.find('[data-test="admin-alerts"]').findAll('[data-test="admin-alert"]')).toHaveLength(3)
+    expect(wrapper.find('[data-test="machine-hold"]').text()).toBe('disk full')
+    expect(wrapper.find('[data-test="machine-integrity"]').text()).toBe('abcdef01')
+  })
+
+  it('shows the running process and the egress policy of each job', async () => {
+    const wrapper = await mountView(
+      fakeClient({
+        jobs: () =>
+          Promise.resolve([
+            {
+              id: 'j-1',
+              machine: '11111111-2222-3333-4444-555555555555',
+              status: 'running',
+              risk_class: 'R1',
+              network_policy: 'allowlist',
+              started_at: 1,
+              finished_at: null,
+              reason: null,
+            },
+            {
+              id: 'j-2',
+              machine: '11111111-2222-3333-4444-555555555555',
+              status: 'exited',
+              risk_class: 'R0',
+              network_policy: 'none',
+              started_at: 1,
+              finished_at: 2,
+              reason: null,
+            },
+          ]),
+      }),
+    )
+    expect(wrapper.find('[data-test="admin-processes"]').text()).toContain('j-1')
+    expect(wrapper.find('[data-test="admin-egress"]').text()).toContain('allowlist: 1 job')
+    expect(wrapper.find('[data-test="admin-egress"]').text()).toContain('none: 1 job')
+    expect(wrapper.find('[data-test="machine-running"]').text()).toBe('1')
+    expect(wrapper.find('[data-test="admin-alerts"]').text()).toContain('1 job running')
   })
 })

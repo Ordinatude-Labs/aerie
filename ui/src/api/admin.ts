@@ -27,6 +27,10 @@ export interface AdminMachine {
   os: string
   arch: string
   status: string
+  /** The hold, when the machine is stopped. Null when it is ready. */
+  held: { reason: string; since: number } | null
+  /** The binary hash recorded on the first heartbeat, or empty when none is. */
+  integrity: string
 }
 
 /** One live desktop session. */
@@ -46,6 +50,8 @@ export interface AdminJob {
   machine: string
   status: string
   risk_class: string
+  /** The network policy the job ran under: `none`, `hub`, or `allowlist`. */
+  network_policy: string
   started_at: number | null
   finished_at: number | null
   reason: string | null

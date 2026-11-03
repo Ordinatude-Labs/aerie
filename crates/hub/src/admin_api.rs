@@ -116,17 +116,31 @@ async fn status(pool: &AnyPool) -> Result<Answer> {
 }
 
 /// The fleet, one row per machine.
+///
+/// The row carries the two facts the security view needs to draw a machine as a
+/// control surface: whether it is held, and the binary integrity hash the hub
+/// recorded. Both are reads; stopping the machine stays on the command line.
 async fn machines(pool: &AnyPool) -> Result<Answer> {
     let rows = aerie_store::jobs::list_machines(pool).await?;
+    let holds: std::collections::BTreeMap<String, aerie_store::fleet::Hold> =
+        aerie_store::fleet::machine_holds(pool)
+            .await?
+            .into_iter()
+            .collect();
     let machines: Vec<serde_json::Value> = rows
         .into_iter()
         .map(|row| {
+            let hold = holds
+                .get(&row.id)
+                .map(|hold| json!({ "reason": hold.reason.clone(), "since": hold.since }));
             json!({
                 "id": row.id,
                 "hostname": row.hostname,
                 "os": row.os,
                 "arch": row.arch,
                 "status": row.status,
+                "held": hold,
+                "integrity": row.integrity_hash,
             })
         })
         .collect();
@@ -162,7 +176,7 @@ async fn desktops(pool: &AnyPool) -> Result<Answer> {
 /// The recent jobs.
 async fn jobs(pool: &AnyPool) -> Result<Answer> {
     let rows = sqlx::query(
-        "SELECT id, machine_id, status, risk_class, started_at, finished_at, failure_reason \
+        "SELECT id, machine_id, status, risk_class, network_policy, started_at, finished_at, failure_reason \
          FROM jobs ORDER BY created_at DESC LIMIT $1",
     )
     .bind(MAX_ROWS)
@@ -176,6 +190,9 @@ async fn jobs(pool: &AnyPool) -> Result<Answer> {
             "machine": row.try_get::<String, _>("machine_id")?,
             "status": row.try_get::<String, _>("status")?,
             "risk_class": row.try_get::<String, _>("risk_class")?,
+            // The policy the job ran under is the egress monitor's fact: a job
+            // that may reach the network is a different row from one that may not.
+            "network_policy": row.try_get::<String, _>("network_policy")?,
             "started_at": row.try_get::<Option<i64>, _>("started_at")?,
             "finished_at": row.try_get::<Option<i64>, _>("finished_at")?,
             // The argv is deliberately absent: it can hold a secret.
@@ -247,6 +264,34 @@ mod tests {
         assert_eq!(answer.body["hub_lease"]["holder"], "hub-test");
         assert_eq!(answer.body["hub_lease"]["epoch"], epoch);
         assert_eq!(answer.body["database"], "sqlite");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_machine_route_carries_the_hold_and_the_integrity_baseline() {
+        // The security view draws one row per machine as a control surface. A
+        // hold and the recorded hash are the two facts it needs, and both must
+        // survive the read without a second request.
+        let store = Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        aerie_store::jobs::ensure_local_machine(store.pool(), "m1")
+            .await
+            .unwrap();
+        aerie_store::fleet::hold_machine(store.pool(), "m1", "drill")
+            .await
+            .unwrap();
+        aerie_store::jobs::record_integrity(store.pool(), "m1", "ab12")
+            .await
+            .unwrap();
+
+        let answer = route(store.pool(), MACHINES).await.unwrap().unwrap();
+        assert_eq!(answer.status, 200);
+        let row = &answer.body["machines"][0];
+        assert_eq!(row["id"], "m1");
+        assert_eq!(row["held"]["reason"], "drill");
+        assert_eq!(row["integrity"], "ab12");
         store.close().await;
     }
 
