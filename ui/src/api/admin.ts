@@ -67,6 +67,45 @@ export interface AdminAuditRow {
   detail: Record<string, unknown>
 }
 
+/** One member of a team. */
+export interface AdminTeamMember {
+  member: string
+  user: string
+  name: string
+  /** `invited`, `active`, `suspended`, or `left`. */
+  status: string
+  joined_at: number
+}
+
+/** One invitation. The token is never part of this. */
+export interface AdminTeamInvitation {
+  invitation: string
+  role: string
+  scope_type: string
+  scope_id: string
+  expires_at: number
+  accepted: boolean
+  revoked: boolean
+}
+
+/** One role a team can use. */
+export interface AdminTeamRole {
+  role: string
+  name: string
+  builtin: boolean
+  permissions: string[]
+}
+
+/** One team with its members, invitations, and roles. */
+export interface AdminTeam {
+  id: string
+  name: string
+  slug: string
+  members: AdminTeamMember[]
+  invitations: AdminTeamInvitation[]
+  roles: AdminTeamRole[]
+}
+
 /** The client that the security view uses. */
 export interface AdminClient {
   status(): Promise<AdminStatus>
@@ -74,6 +113,7 @@ export interface AdminClient {
   desktops(): Promise<AdminDesktop[]>
   jobs(): Promise<AdminJob[]>
   audit(limit?: number): Promise<AdminAuditRow[]>
+  teams(): Promise<AdminTeam[]>
 }
 
 /** The options for the HTTP admin client. */
@@ -156,6 +196,15 @@ export function createHttpAdminClient(options: HttpAdminClientOptions): AdminCli
         '/admin/jobs',
       )
       return body.jobs
+    },
+    async teams() {
+      const body = await read<{ teams: AdminTeam[] }>(
+        doFetch,
+        base,
+        options.token,
+        '/admin/teams',
+      )
+      return body.teams
     },
     async audit(limit = 50) {
       // The hub answers with its own cap, so the narrowing happens here and the

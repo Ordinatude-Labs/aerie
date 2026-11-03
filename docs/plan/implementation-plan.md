@@ -4334,6 +4334,7 @@ notification channel, and where fuzzing runs — are decided in
 | 139 | Teams existed as a design and not as a store, so nothing could hold a role or a visibility level. | §7.45 and Phase 13 describe teams, roles as data, role bindings, and visibility levels, and none of it existed: version 1 had one owner and one scope, and `conversations` carried neither a team nor a level. Migration `0062` adds `teams`, `team_members`, `roles`, and `role_bindings`, a `team_id` and a `visibility` on `projects` and `conversations`, and seeds the seven built-in roles as rows rather than as a `match` arm, because a role the accountable person cannot review is a rule hidden in code. `crates/store/src/teams.rs` is the store: a role grants nothing without a binding, a binding grants only on its scope and only while it has not expired and its member is active, a team keeps at least one owner, and `conversations_visible_to` is the single place that decides who reads a conversation — the owner, or an active member of a team the row is shared with, and never a `team_owner` reading another person's private row. Nine tests cover those rules. Not built yet: the UI, invitations, grants, review processes, and federation. | 7.45, 7.49.114 |
 | 140 | The term tests raced because the term is one slot per process. | `term::set` is a process-wide slot, and a test binary runs its tests at once, so an audit test that set a term and then appended a row could lose the term to another test clearing it in between — observed as `a row claimed format 2 and named no hub` passing alone and failing in the full suite. A test lock cannot close the gap, because the gap contains an `await` and a `std` mutex may not be held across one. `append_audit` and `create_job` now take the term through a private helper that names it, the public functions read the slot and pass it on, and the tests say which term they mean. The slot keeps exactly one caller in production and none in a test. | 7.31, 7.49.114 |
 | 141 | A team could be created and nobody could join it except by editing the database. | The first slice gave a team members, roles, and bindings and no way in: `add_member` and `bind` are store functions, and there was no invitation, so a second person joined by SQL or not at all. Migration `0063` adds `invitations` — a single-use token, stored as a SHA-256 and printed once, with a role, a scope, an optional account, and a lifetime between an hour and a fortnight — and `teams::invite|accept|revoke` write the member, the binding, and the spent token together, so an invitation cannot produce a member who holds nothing. Accepting reuses an existing membership instead of duplicating it, and reactivates a suspended one, because accepting is the person saying yes. `aerie-hub team create|list|invite|accept|invitations|revoke` is the surface, the smoke run creates a team, invites, accepts once, and proves the export holds no working token. | 7.45, 7.49.115 |
+| 149 | A team could be created, joined, and inspected only from a terminal. | The store was complete enough to be useful and there was no way to *see* it: `teams`, members, roles, and invitations existed, and the only reader was `aerie-hub team`. `GET /admin/teams` now returns every live team with its members, its invitations, and its roles, and `ui/src/views/TeamsView.vue` is a read-only page over it — a membership state as a chip, an invitation by state and expiry, a role by name, source, and permissions. The route carries no token and no token hash, and the test asserts both by searching the response body: a page that could show a token would be a page that had stored one. The page also has no conversation list, which is the other half of the same rule — who reads a conversation is decided in the store by `conversations_visible_to` and not by a template. | 7.45, 9, 7.49.121 |
 | 150 | `main` did not pass its own gate on the pinned toolchain: three lints in code nobody had changed. | The toolchain is pinned to 1.99.1 so a new lint cannot fail the gate on a day nobody edited the code, and `crates/agent/src/capture.rs` fails it anyway: `chunks_exact(4)` and `chunks_exact(3)` are now `as_chunks::<4>()` and `as_chunks::<3>()`, in the BGRX and RGB conversion and in the window-capture test. Found by pulling seven commits and running the gate before writing anything, which is the order that matters: a red gate on `main` is indistinguishable from a red gate caused by the next change. | 7.31, 7.49.122 |
 | 142 | The security centre showed the fleet and nothing that needed a person: no alerts, no pause, no hold, no process or egress view, and no integrity status. | Phase 4's work package lists the security centre as alerts, global pause, per-machine kill switch, process monitor, egress monitor, and integrity status; the page read `/admin/*` and drew status, machines, jobs, and audit only. `ui/src/security/alerts.ts` now derives the alerts from the four reads in one function â€” the fleet hold, a quarantined machine, a held machine, an active machine with no integrity baseline, a refused job, and the running count â€” and the view draws them in severity order, a global-pause card, a per-machine hold and integrity column, a process monitor, and an egress monitor grouped by the job's network policy. The admin route answers the two new facts as reads: `/admin/machines` carries `held` and `integrity`, and `/admin/jobs` carries `network_policy`. Nothing gained a write route, 12 UI tests and 2 hub route tests cover it, and the page still says a stop stays on the command line. | 7.45, 7.49.116 |
 | 143 | The hub did not compile on Windows after the desktop relay landed, because the relay type is Unix-only and the route named it everywhere. | `admin::DesktopConnection` and `desktop_session` were `#[cfg(unix)]`, and `api::Desktop::Relayed` and its match arms were not, so `cargo check -p aerie-hub` on Windows failed with `cannot find type DesktopConnection in this scope` twice. The type and the function now exist on both hosts, the function refusing on the one without a Unix socket, so the route has one shape to compile against and the relay remains closed where it cannot work. The change is a `cfg` pair and a doc comment; the Linux path is unchanged. | 7.49.117 |
@@ -9867,6 +9868,39 @@ The proof is six tests against a real loopback server — a header assertion, a 
 403, a missing field, a missing secret, malformed paths, and health — plus a live run that added
 the provider, resolved a 7-byte field, and checked `ok`. What is still missing is the wire from
 an agent to this resolver; the resolver, the allowlist, and the audit row are the parts it needs.
+
+#### 7.49.121 The page that cannot show a token
+
+Two slices of teams were usable from a terminal and invisible everywhere else. That is a real gap and not a
+cosmetic one: a feature whose only reader is `aerie-hub team` is a feature an operator has to remember, and
+the thing they will not remember is who is suspended and which invitation is still open.
+
+So there is a page. `GET /admin/teams` answers with every live team, its members, its invitations, and its
+roles; `TeamsView.vue` draws it. Nothing on it writes, because the admin surface is read only and a browser
+tab is the easiest thing in this system to leave open — a membership or a grant changes on the command line,
+where the operator is named and the change is audited.
+
+The interesting part of a page like this is what it refuses to show. Three things are absent on purpose.
+
+**The token.** An invitation appears by state, role, scope, and expiry. The token was printed once to the
+person who created it, and it is stored as a SHA-256 because a copy of the database must not be a folder of
+working invitations. A route that returned either value would undo that: the hash is not a secret, but a list
+of them is a list of things to try offline, and the token would be a working link in a page. The test
+searches the whole response body for both, which is a stronger assertion than checking the fields it expects.
+
+**Anybody else's private work.** The page lists members, and it lists no conversations. That is the other
+half of the rule from §7.49.114: who reads a conversation is decided in `conversations_visible_to`, and a
+view that listed conversations would be a second place that decides it — the place where a `team_owner`
+quietly gets to see everything because the query was convenient.
+
+**A token field that could ever be filled again.** There is no "show invitation" action and no copy button.
+An operator who lost a token issues another, which is a row with a new expiry, and the old one is expired or
+revoked. That is the only honest answer once a value is not stored.
+
+The rest of the page is deliberately plain: a chip for the membership state, a table for the roles with
+`seeded` or `this team` beside each name, and an empty state that names the command that makes a team. Three
+UI tests cover it — the names, the invitation state without a token, and the empty state — and the route has
+one of its own that asserts the response body holds neither the token nor its hash.
 
 #### 7.49.122 The gate that was red before the change
 

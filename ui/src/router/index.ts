@@ -4,12 +4,14 @@ import ChatView from '../views/ChatView.vue'
 import DesktopView from '../views/DesktopView.vue'
 import HomeView from '../views/HomeView.vue'
 import SecurityView from '../views/SecurityView.vue'
+import TeamsView from '../views/TeamsView.vue'
 
 /** The routes that the Aerie interface shows. */
 export const routes: RouteRecordRaw[] = [
   { path: '/', name: 'home', component: HomeView },
   { path: '/chat', name: 'chat', component: ChatView },
   { path: '/security', name: 'security', component: SecurityView },
+  { path: '/teams', name: 'teams', component: TeamsView },
   { path: '/desktop/:session', name: 'desktop', component: DesktopView },
 ]
 

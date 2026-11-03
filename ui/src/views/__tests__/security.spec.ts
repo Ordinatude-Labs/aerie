@@ -54,6 +54,7 @@ function fakeClient(overrides: Partial<AdminClient> = {}): AdminClient {
           detail: {},
         },
       ]),
+    teams: () => Promise.resolve([]),
     ...overrides,
   }
 }

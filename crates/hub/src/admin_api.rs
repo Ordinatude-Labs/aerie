@@ -21,6 +21,9 @@ pub const MACHINES: &str = "/admin/machines";
 /// The path of the desktop route.
 pub const DESKTOPS: &str = "/admin/desktops";
 
+/// The path of the team route.
+pub const TEAMS: &str = "/admin/teams";
+
 /// The path of the job route.
 pub const JOBS: &str = "/admin/jobs";
 
@@ -51,10 +54,77 @@ pub async fn route(pool: &AnyPool, path: &str) -> Result<Option<Answer>> {
         STATUS => Ok(Some(status(pool).await?)),
         MACHINES => Ok(Some(machines(pool).await?)),
         DESKTOPS => Ok(Some(desktops(pool).await?)),
+        TEAMS => Ok(Some(teams(pool).await?)),
         JOBS => Ok(Some(jobs(pool).await?)),
         AUDIT => Ok(Some(audit(pool).await?)),
         _ => Ok(None),
     }
+}
+
+/// Every team with its members, its invitations, and its roles.
+///
+/// An invitation is shown by state, role, scope, and expiry. Its token and its
+/// hash are not here: a hash is not a secret, but a list of them is a list of
+/// things to try offline, and nothing in this interface needs either.
+async fn teams(pool: &AnyPool) -> Result<Answer> {
+    let overview = aerie_store::teams::overview(pool).await?;
+    let teams: Vec<serde_json::Value> = overview
+        .into_iter()
+        .map(|row| {
+            let members: Vec<serde_json::Value> = row
+                .members
+                .into_iter()
+                .map(|member| {
+                    json!({
+                        "member": member.id,
+                        "user": member.user_id,
+                        "name": member.display_name,
+                        "status": member.status,
+                        "joined_at": member.joined_at,
+                    })
+                })
+                .collect();
+            let invitations: Vec<serde_json::Value> = row
+                .invitations
+                .into_iter()
+                .map(|invitation| {
+                    json!({
+                        "invitation": invitation.id,
+                        "role": invitation.role,
+                        "scope_type": invitation.scope_type,
+                        "scope_id": invitation.scope_id,
+                        "expires_at": invitation.expires_at,
+                        "accepted": invitation.accepted,
+                        "revoked": invitation.revoked,
+                    })
+                })
+                .collect();
+            let roles: Vec<serde_json::Value> = row
+                .roles
+                .into_iter()
+                .map(|role| {
+                    json!({
+                        "role": role.id,
+                        "name": role.name,
+                        "builtin": role.is_builtin,
+                        "permissions": role.permissions,
+                    })
+                })
+                .collect();
+            json!({
+                "id": row.team.id,
+                "name": row.team.name,
+                "slug": row.team.slug,
+                "members": members,
+                "invitations": invitations,
+                "roles": roles,
+            })
+        })
+        .collect();
+    Ok(Answer {
+        status: 200,
+        body: json!({ "teams": teams }),
+    })
 }
 
 /// Returns the refusal that a caller without the admin role receives.
@@ -292,6 +362,51 @@ mod tests {
         assert_eq!(row["id"], "m1");
         assert_eq!(row["held"]["reason"], "drill");
         assert_eq!(row["integrity"], "ab12");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_team_route_names_members_and_never_a_token() {
+        let store = Store::open_memory().await.unwrap();
+        let owner =
+            aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+                .await
+                .unwrap();
+        let owner_id = owner.user_id.to_string();
+        let team = aerie_store::teams::create(store.pool(), "Lab", "lab", &owner_id)
+            .await
+            .unwrap();
+        let (_invitation, token) = aerie_store::teams::invite(
+            store.pool(),
+            &team,
+            "reviewer",
+            "project",
+            "p-1",
+            "",
+            &owner_id,
+            3600,
+        )
+        .await
+        .unwrap();
+        let answer = route(store.pool(), TEAMS).await.unwrap().unwrap();
+        assert_eq!(answer.status, 200);
+        let rows = answer.body["teams"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["slug"], "lab");
+        let members = rows[0]["members"].as_array().unwrap();
+        assert_eq!(members.len(), 1, "the creator is the first member");
+        assert_eq!(members[0]["status"], "active");
+        let invitations = rows[0]["invitations"].as_array().unwrap();
+        assert_eq!(invitations.len(), 1);
+        assert_eq!(invitations[0]["role"], "reviewer");
+        assert_eq!(invitations[0]["accepted"], false);
+
+        // The overview is a list a person reads. Neither the token nor its hash
+        // belongs in it, and this is the assertion that keeps it that way.
+        let body = serde_json::to_string(&answer.body).unwrap();
+        assert!(!body.contains(&token), "the team route held the token");
+        let hash = aerie_core::hash::sha256_hex(token.as_bytes());
+        assert!(!body.contains(&hash), "the team route held the token hash");
         store.close().await;
     }
 

@@ -90,6 +90,7 @@ function machineClient(desktops: AdminDesktop[] = [liveDesktop]): AdminClient {
       ]),
     jobs: () => Promise.resolve([]),
     audit: () => Promise.resolve([]),
+    teams: () => Promise.resolve([]),
     desktops: () => Promise.resolve(desktops),
   }
 }

@@ -311,6 +311,45 @@ pub async fn unbind(pool: &AnyPool, binding_id: &str) -> Result<()> {
     Ok(())
 }
 
+/// One team with its members, its invitations, and its roles.
+///
+/// It is one query per part rather than a join, because the parts are different
+/// shapes and a join would either duplicate the team or hide a member. The
+/// invitations carry no token and no hash: an overview is a list a person reads,
+/// and a value that grants access is not something to put in one.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TeamOverview {
+    /// The team itself.
+    pub team: Team,
+    /// Its members, in the order they joined.
+    pub members: Vec<Member>,
+    /// Its invitations, newest first.
+    pub invitations: Vec<Invitation>,
+    /// The roles it can use: the seeded ones and its own.
+    pub roles: Vec<Role>,
+}
+
+/// Returns every live team with its members, invitations, and roles.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when a query fails.
+pub async fn overview(pool: &AnyPool) -> Result<Vec<TeamOverview>> {
+    let mut out = Vec::new();
+    for team in list(pool).await? {
+        let members = members(pool, &team.id).await?;
+        let invitations = invitations(pool, &team.id).await?;
+        let roles = roles(pool, &team.id).await?;
+        out.push(TeamOverview {
+            team,
+            members,
+            invitations,
+            roles,
+        });
+    }
+    Ok(out)
+}
+
 /// One team, as an operator sees it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Team {
