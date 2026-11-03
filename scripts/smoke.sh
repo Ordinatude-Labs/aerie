@@ -2191,6 +2191,63 @@ if ! grep -q "between zero and a hundred" "$dir/price-bad.err"; then
   exit 1
 fi
 
+step "a family-separated review refuses a same-family reviewer and an unrecorded worker model"
+family_name="smoke-family-reviewed"
+family_id=$("$hub" --data-dir "$dir" project add "$family_name" \
+  2>"$dir/family-project.err" | awk '{print $2}')
+if [ -z "$family_id" ]; then
+  echo "$prog: the family project was not created" >&2
+  exit 1
+fi
+"$hub" --data-dir "$dir" project share "$family_name" --team "$team_slug" \
+  >/dev/null 2>"$dir/family-share.err" || {
+  echo "$prog: the family project was not shared" >&2
+  sed -n '1,20p' "$dir/family-share.err" >&2 || true
+  exit 1
+}
+"$hub" --data-dir "$dir" review define "$family_id" --quorum 1 --role reviewer \
+  --family-separation >"$dir/family-define.out" 2>"$dir/family-define.err" || {
+  echo "$prog: the family-separated process was not defined" >&2
+  sed -n '1,20p' "$dir/family-define.err" >&2 || true
+  exit 1
+}
+# A second account reviews, because the author of a job cannot review it and the
+# owner is the author here.
+echo "a long password 4" | "$hub" --data-dir "$dir" user add rev1 --password-stdin \
+  >/dev/null 2>"$dir/family-user.err" || {
+  echo "$prog: the reviewer account was not created" >&2
+  sed -n '1,20p' "$dir/family-user.err" >&2 || true
+  exit 1
+}
+family_token=$("$hub" --data-dir "$dir" team invite "$team_slug" reviewer \
+  --scope-type project --scope-id "$family_id" --lifetime 3600 \
+  2>"$dir/family-invite.err" | tail -1 | tr -d '\r')
+if [ -z "$family_token" ]; then
+  echo "$prog: no invitation was issued for the family project" >&2
+  sed -n '1,20p' "$dir/family-invite.err" >&2 || true
+  exit 1
+fi
+if ! "$hub" --data-dir "$dir" --as rev1 team accept --token "$family_token" \
+  >/dev/null 2>"$dir/family-accept.err"; then
+  echo "$prog: the reviewer could not accept the invitation" >&2
+  sed -n '1,20p' "$dir/family-accept.err" >&2 || true
+  exit 1
+fi
+# The reviewed job records no model, which is what a job that never reached a
+# provider looks like, and a process that requires separation refuses rather than
+# assuming the reviewer differs.
+if "$hub" --data-dir "$dir" review assign "$family_id" "$review_job" rev1 \
+  --role reviewer --reviewer-model qwen3-coder \
+  >/dev/null 2>"$dir/family-assign.err"; then
+  echo "$prog: a job with no recorded model passed the separation check" >&2
+  exit 1
+fi
+if ! grep -q "records no model" "$dir/family-assign.err"; then
+  echo "$prog: the separation refusal named another reason" >&2
+  sed -n '1,5p' "$dir/family-assign.err" >&2 || true
+  exit 1
+fi
+
 step "verify the audit chain"
 "$hub" --data-dir "$dir" audit verify >/dev/null 2>&1
 

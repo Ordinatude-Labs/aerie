@@ -1053,6 +1053,9 @@ pub enum ReviewAction {
         /// Require a holdout check before the review counts.
         #[arg(long)]
         holdout: bool,
+        /// Require the reviewer to be on a different model family from the worker.
+        #[arg(long)]
+        family_separation: bool,
     },
     /// Ask one member to review one job, under one role.
     Assign {
@@ -1070,6 +1073,9 @@ pub enum ReviewAction {
         /// least-loaded.
         #[arg(long)]
         auto: Option<String>,
+        /// The model the reviewer would use, for the family check.
+        #[arg(long, default_value = "")]
+        reviewer_model: String,
         /// When the review is due, as a Unix timestamp.
         #[arg(long)]
         due_at: Option<i64>,
@@ -7668,6 +7674,7 @@ async fn run_review(pool: &sqlx::AnyPool, action: ReviewAction, actor: &str) -> 
             roles,
             steps,
             holdout,
+            family_separation,
         } => {
             let steps = if steps.is_empty() {
                 vec!["review".to_owned()]
@@ -7675,7 +7682,16 @@ async fn run_review(pool: &sqlx::AnyPool, action: ReviewAction, actor: &str) -> 
                 steps
             };
             let id = aerie_store::reviews::define(
-                pool, &project, &steps, quorum, &roles, holdout, actor,
+                pool,
+                &aerie_store::reviews::NewProcess {
+                    project_id: &project,
+                    steps: &steps,
+                    quorum,
+                    required_roles: &roles,
+                    holdout_required: holdout,
+                    require_family_separation: family_separation,
+                    updated_by: actor,
+                },
             )
             .await?;
             println!("{id} {project} quorum {quorum}");
@@ -7687,14 +7703,23 @@ async fn run_review(pool: &sqlx::AnyPool, action: ReviewAction, actor: &str) -> 
             member,
             role,
             auto,
+            reviewer_model,
             due_at,
         } => {
             let process = aerie_store::reviews::process_of(pool, &project).await?;
             let id = match (member, auto) {
                 (Some(member), None) => {
                     let member = resolve_member(pool, &process, &member).await?;
-                    aerie_store::reviews::assign(pool, &process.id, &job, &member, &role, due_at)
-                        .await?
+                    aerie_store::reviews::assign(
+                        pool,
+                        &process.id,
+                        &job,
+                        &member,
+                        &role,
+                        &reviewer_model,
+                        due_at,
+                    )
+                    .await?
                 }
                 (None, Some(name)) => {
                     let strategy =
@@ -7708,6 +7733,7 @@ async fn run_review(pool: &sqlx::AnyPool, action: ReviewAction, actor: &str) -> 
                         &process.id,
                         &job,
                         &role,
+                        &reviewer_model,
                         strategy,
                         due_at,
                     )
@@ -11046,6 +11072,7 @@ mod tests {
                 roles: vec![],
                 steps: vec!["review".to_owned()],
                 holdout: false,
+                family_separation: false,
             },
             &actor,
         )
@@ -11083,6 +11110,7 @@ mod tests {
                 member: None,
                 role: "reviewer".to_owned(),
                 auto: Some("round-robin".to_owned()),
+                reviewer_model: String::new(),
                 due_at: None,
             },
             &actor,
@@ -11122,6 +11150,7 @@ mod tests {
                 roles: vec!["reviewer".to_owned()],
                 steps: vec!["review".to_owned()],
                 holdout: false,
+                family_separation: false,
             },
             &actor,
         )

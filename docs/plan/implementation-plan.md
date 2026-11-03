@@ -4354,6 +4354,8 @@ notification channel, and where fuzzing runs — are decided in
 | 159 | A grant was a record and not an enforcement point, so a member used another member's key by not asking. | `grants::permits` existed and nothing called it. `crate::provider::Context` now carries an optional `Gate` — the pool, the caller, the provider name, the purpose, and the UTC day — and `call_with_usage` asks it before the broker admits the call and charges the grant after the reply, because the token count that passes a cap is the one the call just spent. `embed` asks the same question and is not charged, because a provider reports no token usage for an embedding. The gate is built in `Hub::ask` and `Hub::embed` from the provider row whose address matches the configured base URL, and only when that row belongs to somebody other than the caller. That is the line ADR 0013 draws: a pass-through request spending the hub's own key needs no grant, and a grant governs a member's key. `Api::embed` gained the caller, which it needed: without it the embeddings route was a way to spend another member's credential with no grant at all. Four tests prove the order — refused before any network attempt, permitted past the gate, an owner uncharged, and no gate when the hub spends its own key — and the 58 listening tests still pass. | 7.45.7, 7.49.131 |
 | 160 | A freeze test failed once under load because it asked the kernel a question that another test could answer first. | `the_egress_revoke_runs_before_the_stop` asserted that the kernel reported the stop, using `waitpid(UNTRACED)`. A stop notification is consumed by the first waiter that reaps it, and this test binary runs its tests in parallel threads that share the process, so the notification could be lost to — or taken from — another test's reaper. It passed three times alone and failed once while the machine was at load average 6 with two gates and a smoke run in flight. `wait_stopped` now reads the state from `/proc/<pid>/stat`, which is the same source the freeze report itself uses and has no coupling to who reaps what. Thirteen freeze tests pass five times in a row. | 7.49.132 |
 | 161 | A monthly cost cap could not be reached, because nothing priced a call. | The charge passed zero micro-dollars, so `cost_cap_month_micros` was a cap no call could ever touch. Migration `0068` adds `model_prices` — per provider and per model, in millionths of a dollar per million tokens, as integers — and `crates/store/src/prices.rs` computes one cost with a single multiply and a single divide over `i128`, so a rounding step never accumulates. A discount is a whole percent and is clamped at the write, not read. The call path now computes the cost before the audit row, so one `provider.call` row holds the tokens and the cost, and `priced` beside them: a model with no price is recorded as unpriced and not as free, which are different facts in the only place that spends money. The provider is named by identifier from the grant that permitted the call, because resolving it by name fails for exactly the caller a grant exists for. `aerie-hub provider price` is the surface. Five store tests, two gate tests, and a smoke step that prices a model and refuses a discount over a hundred. | 7.45.7, 7.49.133 |
+| 162 | A review could be given to a reviewer on the worker's own model family, which is not an independent review. | §7.44 and §7.45.6 require family separation and `families::independent` already answered the question; nothing asked it. Migration `0069` adds `jobs.model`, `review_processes.require_family_separation`, and `review_assignments.reviewer_model`, and `reviews::assign` now refuses a same-family reviewer when the process requires separation. Two nulls fail closed, as the family module's own doctrine requires: a job whose model nobody recorded and a reviewer who names no model are both refused rather than assumed to differ, because an unknown family cannot show that two models are apart. The reviewer's model is a parameter of the assignment rather than a stored binding, because this installation does not yet bind a reviewer to a model; the choice is recorded on the assignment so the decision can be audited afterwards. `review define --family-separation` and `review assign --reviewer-model` are the surface. Four store tests cover the refusal, the acceptance, both nulls, and a process without the rule; a smoke step proves the unrecorded-model refusal. | 7.44, 7.45.6, 7.49.134 |
+
 
 
 
@@ -10271,3 +10273,33 @@ times: a grant is the permission, so nothing downstream of it may re-ask a quest
 
 What this does not do is price a call that the hub makes on its own key. There is no grant, no charge, and no
 cost: that spend belongs to the installation and the project budgets already account for it in calls and tokens.
+
+#### 7.49.134 Two reviews by the same model is one review
+
+The family check has existed since §7.44 and nothing in the review path called it. A reviewer on the worker's own
+model family shares its training and its blind spots, so their approval is the worker checking its own work with a
+different name on the signature.
+
+The rule is a flag on the process, `require_family_separation`, and it defaults to off so every process that
+already exists keeps its behaviour. When it is on, `assign` reads the job's model and compares it with the
+reviewer's, and `families::independent` supplies the answer that is already tested, including its own fail-closed
+handling of an unknown family.
+
+Two nulls are the interesting part, and both refuse.
+
+**A job whose model nobody recorded.** That is what a job that never reached a provider looks like, and it is also
+what every job dispatched before this migration looks like. An unknown family cannot show that two models differ,
+so the answer is a refusal with a sentence that says which fact is missing.
+
+**A reviewer who names no model.** The same reasoning from the other side. The parameter exists because this
+installation does not yet bind a reviewer to a model, and a reviewer with no model cannot be shown to be
+independent of anything.
+
+That second parameter is the compromise in this slice and it should be named as one. A caller supplies the model
+the reviewer would use, which means a caller could lie. The mitigation is that the value is stored on the
+assignment, so the claim is auditable afterwards and the same claim cannot be made differently twice. The honest
+fix is to derive it from the credential the reviewer would spend, which needs the reviewer-to-credential binding
+that does not exist yet.
+
+The smoke run proves the refusal that a mixed fleet will meet first: a job recorded before the column existed, and
+a process that requires separation, produce "the job records no model" rather than a review that quietly passes.

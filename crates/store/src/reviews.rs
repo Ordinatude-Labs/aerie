@@ -76,6 +76,8 @@ pub struct Process {
     pub required_roles: Vec<String>,
     /// Whether a holdout check is required before the review counts.
     pub holdout_required: bool,
+    /// Whether the reviewer must be on a different model family from the worker.
+    pub require_family_separation: bool,
 }
 
 /// One assignment of one job to one member.
@@ -116,6 +118,29 @@ pub struct Status {
     pub assignments: Vec<Assignment>,
 }
 
+/// The arguments of [`define`].
+///
+/// A struct rather than seven parameters, because two of them are lists and a call
+/// site with seven positional arguments is a call site where a quorum and a flag get
+/// swapped.
+#[derive(Clone, Copy, Debug)]
+pub struct NewProcess<'a> {
+    /// The project the process governs.
+    pub project_id: &'a str,
+    /// The named steps, in order.
+    pub steps: &'a [String],
+    /// How many approvals are needed.
+    pub quorum: u32,
+    /// The roles that must each hold at least one approval.
+    pub required_roles: &'a [String],
+    /// Whether a holdout check is required.
+    pub holdout_required: bool,
+    /// Whether the reviewer must be on a different model family.
+    pub require_family_separation: bool,
+    /// The account that made the change.
+    pub updated_by: &'a str,
+}
+
 /// Defines, or replaces, the review process of one project.
 ///
 /// A personal project has no reviewers, so it is refused: a process on a project
@@ -127,15 +152,16 @@ pub struct Status {
 /// Returns [`AerieError::Invalid`] for an empty step list, a quorum below one, a
 /// role that the team does not have, or a project that belongs to no team, and
 /// [`AerieError::NotFound`] when the project is not there.
-pub async fn define(
-    pool: &AnyPool,
-    project_id: &str,
-    steps: &[String],
-    quorum: u32,
-    required_roles: &[String],
-    holdout_required: bool,
-    updated_by: &str,
-) -> Result<String> {
+pub async fn define(pool: &AnyPool, new: &NewProcess<'_>) -> Result<String> {
+    let NewProcess {
+        project_id,
+        steps,
+        quorum,
+        required_roles,
+        holdout_required,
+        require_family_separation,
+        updated_by,
+    } = *new;
     if steps.is_empty() {
         return Err(AerieError::Invalid(
             "a review process needs at least one step".to_owned(),
@@ -182,9 +208,11 @@ pub async fn define(
     sqlx::query(
         "INSERT INTO review_processes \
          (id, project_id, steps_json, quorum, required_roles_json, holdout_required, \
-         updated_by, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+         require_family_separation, updated_by, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
          ON CONFLICT (project_id) DO UPDATE SET steps_json = $3, quorum = $4, \
-         required_roles_json = $5, holdout_required = $6, updated_by = $7, updated_at = $8",
+         required_roles_json = $5, holdout_required = $6, require_family_separation = $7, \
+         updated_by = $8, updated_at = $9",
     )
     .bind(&id)
     .bind(project_id)
@@ -192,6 +220,7 @@ pub async fn define(
     .bind(i64::from(quorum))
     .bind(&roles_json)
     .bind(i64::from(u8::from(holdout_required)))
+    .bind(i64::from(u8::from(require_family_separation)))
     .bind(updated_by)
     .bind(now_unix())
     .execute(pool)
@@ -207,8 +236,8 @@ pub async fn define(
 /// [`AerieError::Storage`] when a row cannot be read.
 pub async fn process_of(pool: &AnyPool, project_id: &str) -> Result<Process> {
     let row = sqlx::query(
-        "SELECT id, project_id, steps_json, quorum, required_roles_json, holdout_required \
-         FROM review_processes WHERE project_id = $1",
+        "SELECT id, project_id, steps_json, quorum, required_roles_json, holdout_required, \
+         require_family_separation FROM review_processes WHERE project_id = $1",
     )
     .bind(project_id)
     .fetch_optional(pool)
@@ -226,6 +255,7 @@ pub async fn process_of(pool: &AnyPool, project_id: &str) -> Result<Process> {
         required_roles: serde_json::from_str(&roles)
             .map_err(|e| AerieError::Storage(format!("the roles are not a list: {e}")))?,
         holdout_required: row.try_get::<i64, _>("holdout_required")? == 1,
+        require_family_separation: row.try_get::<i64, _>("require_family_separation")? == 1,
     })
 }
 
@@ -242,6 +272,7 @@ pub async fn assign(
     job_id: &str,
     member_id: &str,
     required_role: &str,
+    reviewer_model: &str,
     due_at: Option<i64>,
 ) -> Result<String> {
     let scope: String = sqlx::query_scalar("SELECT project_id FROM review_processes WHERE id = $1")
@@ -284,11 +315,43 @@ pub async fn assign(
             "the reviewer holds no {required_role:?} binding on this project"
         )));
     }
+    // A process can require that the reviewer be on a different model family from
+    // the worker. `families::independent` fails closed on an unknown family, so a job
+    // whose model nobody recorded, or a reviewer with no model named, refuses rather
+    // than assuming they differ.
+    let requires_separation: i64 =
+        sqlx::query_scalar("SELECT require_family_separation FROM review_processes WHERE id = $1")
+            .bind(process_id)
+            .fetch_one(pool)
+            .await?;
+    let reviewer_model = reviewer_model.trim();
+    if requires_separation == 1 {
+        let worker_model: Option<String> =
+            sqlx::query_scalar("SELECT model FROM jobs WHERE id = $1")
+                .bind(job_id)
+                .fetch_optional(pool)
+                .await?
+                .flatten();
+        let Some(worker_model) = worker_model.filter(|model| !model.trim().is_empty()) else {
+            return Err(AerieError::PolicyDenied(
+                "this project requires family separation and the job records no model, so the \
+                 review cannot be shown to be independent"
+                    .to_owned(),
+            ));
+        };
+        if reviewer_model.is_empty() {
+            return Err(AerieError::PolicyDenied(
+                "this project requires family separation and the reviewer names no model"
+                    .to_owned(),
+            ));
+        }
+        crate::families::independent(pool, reviewer_model, &worker_model).await?;
+    }
     let id = uuid::Uuid::new_v4().to_string();
     sqlx::query(
         "INSERT INTO review_assignments \
          (id, review_process_id, job_id, assignee_member_id, required_role, due_at, state, \
-         created_at) VALUES ($1, $2, $3, $4, $5, $6, 'assigned', $7)",
+         reviewer_model, created_at) VALUES ($1, $2, $3, $4, $5, $6, 'assigned', $7, $8)",
     )
     .bind(&id)
     .bind(process_id)
@@ -296,6 +359,7 @@ pub async fn assign(
     .bind(member_id)
     .bind(required_role)
     .bind(due_at)
+    .bind(reviewer_model)
     .bind(now_unix())
     .execute(pool)
     .await?;
@@ -353,6 +417,7 @@ pub async fn assign_auto(
     process_id: &str,
     job_id: &str,
     required_role: &str,
+    reviewer_model: &str,
     strategy: Strategy,
     due_at: Option<i64>,
 ) -> Result<String> {
@@ -424,7 +489,16 @@ pub async fn assign_auto(
             "no active member holds {required_role:?} on this project"
         )));
     };
-    assign(pool, process_id, job_id, &member, required_role, due_at).await
+    assign(
+        pool,
+        process_id,
+        job_id,
+        &member,
+        required_role,
+        reviewer_model,
+        due_at,
+    )
+    .await
 }
 
 /// Records a decision on one assignment.
@@ -719,12 +793,15 @@ mod tests {
         let f = fixture().await;
         let process = define(
             f.store.pool(),
-            &f.project,
-            &["review".to_owned(), "sign-off".to_owned()],
-            2,
-            &["reviewer".to_owned(), "stakeholder".to_owned()],
-            false,
-            &f.author_user,
+            &NewProcess {
+                project_id: &f.project,
+                steps: &["review".to_owned(), "sign-off".to_owned()],
+                quorum: 2,
+                required_roles: &["reviewer".to_owned(), "stakeholder".to_owned()],
+                holdout_required: false,
+                require_family_separation: false,
+                updated_by: &f.author_user,
+            },
         )
         .await
         .unwrap();
@@ -735,6 +812,7 @@ mod tests {
             &job,
             &f.reviewer,
             "reviewer",
+            "",
             None,
         )
         .await
@@ -745,6 +823,7 @@ mod tests {
             &job,
             &f.stakeholder,
             "stakeholder",
+            "",
             None,
         )
         .await
@@ -773,12 +852,15 @@ mod tests {
         let f = fixture().await;
         let process = define(
             f.store.pool(),
-            &f.project,
-            &["review".to_owned()],
-            2,
-            &[],
-            false,
-            &f.author_user,
+            &NewProcess {
+                project_id: &f.project,
+                steps: &["review".to_owned()],
+                quorum: 2,
+                required_roles: &[],
+                holdout_required: false,
+                require_family_separation: false,
+                updated_by: &f.author_user,
+            },
         )
         .await
         .unwrap();
@@ -789,6 +871,7 @@ mod tests {
             &job,
             &f.reviewer,
             "reviewer",
+            "",
             None,
         )
         .await
@@ -799,6 +882,7 @@ mod tests {
             &job,
             &f.reviewer,
             "reviewer",
+            "",
             None,
         )
         .await
@@ -821,12 +905,15 @@ mod tests {
         let f = fixture().await;
         let process = define(
             f.store.pool(),
-            &f.project,
-            &["review".to_owned()],
-            1,
-            &[],
-            false,
-            &f.author_user,
+            &NewProcess {
+                project_id: &f.project,
+                steps: &["review".to_owned()],
+                quorum: 1,
+                required_roles: &[],
+                holdout_required: false,
+                require_family_separation: false,
+                updated_by: &f.author_user,
+            },
         )
         .await
         .unwrap();
@@ -837,6 +924,7 @@ mod tests {
             &job,
             &f.author_member,
             "team_owner",
+            "",
             None,
         )
         .await;
@@ -849,12 +937,15 @@ mod tests {
         let f = fixture().await;
         let process = define(
             f.store.pool(),
-            &f.project,
-            &["review".to_owned()],
-            1,
-            &[],
-            false,
-            &f.author_user,
+            &NewProcess {
+                project_id: &f.project,
+                steps: &["review".to_owned()],
+                quorum: 1,
+                required_roles: &[],
+                holdout_required: false,
+                require_family_separation: false,
+                updated_by: &f.author_user,
+            },
         )
         .await
         .unwrap();
@@ -865,6 +956,7 @@ mod tests {
             &job,
             &f.stakeholder,
             "reviewer",
+            "",
             None,
         )
         .await;
@@ -877,12 +969,15 @@ mod tests {
         let f = fixture().await;
         let process = define(
             f.store.pool(),
-            &f.project,
-            &["review".to_owned()],
-            1,
-            &[],
-            false,
-            &f.author_user,
+            &NewProcess {
+                project_id: &f.project,
+                steps: &["review".to_owned()],
+                quorum: 1,
+                required_roles: &[],
+                holdout_required: false,
+                require_family_separation: false,
+                updated_by: &f.author_user,
+            },
         )
         .await
         .unwrap();
@@ -893,6 +988,7 @@ mod tests {
             &job,
             &f.reviewer,
             "reviewer",
+            "",
             None,
         )
         .await
@@ -916,12 +1012,15 @@ mod tests {
         let f = fixture().await;
         let process = define(
             f.store.pool(),
-            &f.project,
-            &["review".to_owned()],
-            1,
-            &[],
-            false,
-            &f.author_user,
+            &NewProcess {
+                project_id: &f.project,
+                steps: &["review".to_owned()],
+                quorum: 1,
+                required_roles: &[],
+                holdout_required: false,
+                require_family_separation: false,
+                updated_by: &f.author_user,
+            },
         )
         .await
         .unwrap();
@@ -932,6 +1031,7 @@ mod tests {
             &job,
             &f.reviewer,
             "reviewer",
+            "",
             None,
         )
         .await
@@ -982,12 +1082,15 @@ mod tests {
         let f = fixture().await;
         let process = define(
             f.store.pool(),
-            &f.project,
-            &["review".to_owned()],
-            1,
-            &[],
-            false,
-            &f.author_user,
+            &NewProcess {
+                project_id: &f.project,
+                steps: &["review".to_owned()],
+                quorum: 1,
+                required_roles: &[],
+                holdout_required: false,
+                require_family_separation: false,
+                updated_by: &f.author_user,
+            },
         )
         .await
         .unwrap();
@@ -997,6 +1100,7 @@ mod tests {
             &process,
             &first,
             "reviewer",
+            "",
             Strategy::RoundRobin,
             None,
         )
@@ -1012,6 +1116,7 @@ mod tests {
             &process,
             &second,
             "stakeholder",
+            "",
             Strategy::RoundRobin,
             None,
         )
@@ -1057,12 +1162,15 @@ mod tests {
         .unwrap();
         let process = define(
             f.store.pool(),
-            &f.project,
-            &["review".to_owned()],
-            1,
-            &[],
-            false,
-            &f.author_user,
+            &NewProcess {
+                project_id: &f.project,
+                steps: &["review".to_owned()],
+                quorum: 1,
+                required_roles: &[],
+                holdout_required: false,
+                require_family_separation: false,
+                updated_by: &f.author_user,
+            },
         )
         .await
         .unwrap();
@@ -1073,6 +1181,7 @@ mod tests {
             &process,
             &job_one,
             "reviewer",
+            "",
             Strategy::RoundRobin,
             None,
         )
@@ -1083,6 +1192,7 @@ mod tests {
             &process,
             &job_two,
             "reviewer",
+            "",
             Strategy::RoundRobin,
             None,
         )
@@ -1104,12 +1214,15 @@ mod tests {
         let f = fixture().await;
         let process = define(
             f.store.pool(),
-            &f.project,
-            &["review".to_owned()],
-            1,
-            &[],
-            false,
-            &f.author_user,
+            &NewProcess {
+                project_id: &f.project,
+                steps: &["review".to_owned()],
+                quorum: 1,
+                required_roles: &[],
+                holdout_required: false,
+                require_family_separation: false,
+                updated_by: &f.author_user,
+            },
         )
         .await
         .unwrap();
@@ -1121,6 +1234,7 @@ mod tests {
             &first,
             &f.reviewer,
             "reviewer",
+            "",
             None,
         )
         .await
@@ -1149,6 +1263,7 @@ mod tests {
             &process,
             &second,
             "reviewer",
+            "",
             Strategy::LeastLoaded,
             None,
         )
@@ -1168,12 +1283,15 @@ mod tests {
         let f = fixture().await;
         let process = define(
             f.store.pool(),
-            &f.project,
-            &["review".to_owned()],
-            1,
-            &[],
-            false,
-            &f.author_user,
+            &NewProcess {
+                project_id: &f.project,
+                steps: &["review".to_owned()],
+                quorum: 1,
+                required_roles: &[],
+                holdout_required: false,
+                require_family_separation: false,
+                updated_by: &f.author_user,
+            },
         )
         .await
         .unwrap();
@@ -1183,6 +1301,7 @@ mod tests {
             &process,
             &job,
             "auditor",
+            "",
             Strategy::RoundRobin,
             None,
         )
@@ -1201,12 +1320,15 @@ mod tests {
         let f = fixture().await;
         let process = define(
             f.store.pool(),
-            &f.project,
-            &["review".to_owned()],
-            1,
-            &[],
-            false,
-            &f.author_user,
+            &NewProcess {
+                project_id: &f.project,
+                steps: &["review".to_owned()],
+                quorum: 1,
+                required_roles: &[],
+                holdout_required: false,
+                require_family_separation: false,
+                updated_by: &f.author_user,
+            },
         )
         .await
         .unwrap();
@@ -1216,6 +1338,7 @@ mod tests {
             &process,
             &job,
             "reviewer",
+            "",
             Strategy::Manual,
             None,
         )
@@ -1229,12 +1352,15 @@ mod tests {
         let f = fixture().await;
         let process = define(
             f.store.pool(),
-            &f.project,
-            &["review".to_owned()],
-            1,
-            &[],
-            true,
-            &f.author_user,
+            &NewProcess {
+                project_id: &f.project,
+                steps: &["review".to_owned()],
+                quorum: 1,
+                required_roles: &[],
+                holdout_required: true,
+                require_family_separation: false,
+                updated_by: &f.author_user,
+            },
         )
         .await
         .unwrap();
@@ -1245,6 +1371,7 @@ mod tests {
             &job,
             &f.reviewer,
             "reviewer",
+            "",
             None,
         )
         .await
@@ -1270,12 +1397,15 @@ mod tests {
         let f = fixture().await;
         let process = define(
             f.store.pool(),
-            &f.project,
-            &["review".to_owned()],
-            1,
-            &[],
-            true,
-            &f.author_user,
+            &NewProcess {
+                project_id: &f.project,
+                steps: &["review".to_owned()],
+                quorum: 1,
+                required_roles: &[],
+                holdout_required: true,
+                require_family_separation: false,
+                updated_by: &f.author_user,
+            },
         )
         .await
         .unwrap();
@@ -1286,6 +1416,7 @@ mod tests {
             &job,
             &f.reviewer,
             "reviewer",
+            "",
             None,
         )
         .await
@@ -1315,12 +1446,15 @@ mod tests {
         let f = fixture().await;
         let process = define(
             f.store.pool(),
-            &f.project,
-            &["review".to_owned()],
-            1,
-            &[],
-            true,
-            &f.author_user,
+            &NewProcess {
+                project_id: &f.project,
+                steps: &["review".to_owned()],
+                quorum: 1,
+                required_roles: &[],
+                holdout_required: true,
+                require_family_separation: false,
+                updated_by: &f.author_user,
+            },
         )
         .await
         .unwrap();
@@ -1331,6 +1465,7 @@ mod tests {
             &job,
             &f.reviewer,
             "reviewer",
+            "",
             None,
         )
         .await
@@ -1344,6 +1479,178 @@ mod tests {
         f.store.close().await;
     }
 
+    /// Records a job whose model is the given one.
+    async fn job_with_model(store: &Store, requested_by: &str, model: &str) -> String {
+        let id = job(store, requested_by).await;
+        sqlx::query("UPDATE jobs SET model = $2 WHERE id = $1")
+            .bind(&id)
+            .bind(model)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        id
+    }
+
+    /// Declares the family of two models.
+    async fn families(store: &Store, one: &str, family_one: &str, other: &str, family_two: &str) {
+        for (model, family) in [(one, family_one), (other, family_two)] {
+            crate::families::record(
+                store.pool(),
+                model,
+                Some(family),
+                crate::families::Source::OwnerOverride,
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_family_separated_review_refuses_a_reviewer_from_the_workers_family() {
+        let f = fixture().await;
+        families(&f.store, "worker-a", "acme", "reviewer-a", "acme").await;
+        let process = define(
+            f.store.pool(),
+            &NewProcess {
+                project_id: &f.project,
+                steps: &["review".to_owned()],
+                quorum: 1,
+                required_roles: &[],
+                holdout_required: false,
+                require_family_separation: true,
+                updated_by: &f.author_user,
+            },
+        )
+        .await
+        .unwrap();
+        let job = job_with_model(&f.store, &f.author_user, "worker-a").await;
+        let refused = assign(
+            f.store.pool(),
+            &process,
+            &job,
+            &f.reviewer,
+            "reviewer",
+            "reviewer-a",
+            None,
+        )
+        .await;
+        let error = refused.expect_err("a same-family reviewer was accepted");
+        assert!(
+            error.message().contains("not independent"),
+            "the refusal says something else: {}",
+            error.message()
+        );
+        f.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_family_separated_review_accepts_a_reviewer_from_another_family() {
+        let f = fixture().await;
+        families(&f.store, "worker-a", "acme", "reviewer-b", "other-lab").await;
+        let process = define(
+            f.store.pool(),
+            &NewProcess {
+                project_id: &f.project,
+                steps: &["review".to_owned()],
+                quorum: 1,
+                required_roles: &[],
+                holdout_required: false,
+                require_family_separation: true,
+                updated_by: &f.author_user,
+            },
+        )
+        .await
+        .unwrap();
+        let job = job_with_model(&f.store, &f.author_user, "worker-a").await;
+        assign(
+            f.store.pool(),
+            &process,
+            &job,
+            &f.reviewer,
+            "reviewer",
+            "reviewer-b",
+            None,
+        )
+        .await
+        .unwrap();
+        let counted = status(f.store.pool(), &process, &job).await.unwrap();
+        assert_eq!(counted.assignments.len(), 1);
+        f.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_family_separated_review_refuses_a_job_whose_model_nobody_recorded() {
+        let f = fixture().await;
+        families(&f.store, "reviewer-b", "other-lab", "worker-a", "acme").await;
+        let process = define(
+            f.store.pool(),
+            &NewProcess {
+                project_id: &f.project,
+                steps: &["review".to_owned()],
+                quorum: 1,
+                required_roles: &[],
+                holdout_required: false,
+                require_family_separation: true,
+                updated_by: &f.author_user,
+            },
+        )
+        .await
+        .unwrap();
+        // The job is recorded with no model, which is what a job that never reached a
+        // provider looks like.
+        let job = job(&f.store, &f.author_user).await;
+        let refused = assign(
+            f.store.pool(),
+            &process,
+            &job,
+            &f.reviewer,
+            "reviewer",
+            "reviewer-b",
+            None,
+        )
+        .await;
+        let error = refused.expect_err("an unknown worker model passed the separation check");
+        assert!(
+            error.message().contains("records no model"),
+            "the refusal says something else: {}",
+            error.message()
+        );
+        f.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_process_without_the_rule_accepts_a_same_family_reviewer() {
+        let f = fixture().await;
+        families(&f.store, "worker-a", "acme", "reviewer-a", "acme").await;
+        let process = define(
+            f.store.pool(),
+            &NewProcess {
+                project_id: &f.project,
+                steps: &["review".to_owned()],
+                quorum: 1,
+                required_roles: &[],
+                holdout_required: false,
+                require_family_separation: false,
+                updated_by: &f.author_user,
+            },
+        )
+        .await
+        .unwrap();
+        let job = job_with_model(&f.store, &f.author_user, "worker-a").await;
+        assign(
+            f.store.pool(),
+            &process,
+            &job,
+            &f.reviewer,
+            "reviewer",
+            "reviewer-a",
+            None,
+        )
+        .await
+        .unwrap();
+        f.store.close().await;
+    }
+
     #[tokio::test]
     async fn a_personal_project_has_no_review_process() {
         let store = Store::open_memory().await.unwrap();
@@ -1353,12 +1660,15 @@ mod tests {
         let project = crate::projects::create(store.pool(), "mine").await.unwrap();
         let refused = define(
             store.pool(),
-            &project.id,
-            &["review".to_owned()],
-            1,
-            &[],
-            false,
-            &owner.user_id.to_string(),
+            &NewProcess {
+                project_id: &project.id,
+                steps: &["review".to_owned()],
+                quorum: 1,
+                required_roles: &[],
+                holdout_required: false,
+                require_family_separation: false,
+                updated_by: &owner.user_id.to_string(),
+            },
         )
         .await;
         assert!(refused.is_err(), "a personal project took a review process");
