@@ -507,14 +507,14 @@ impl Capture for X11Capture {
         match channels {
             // BGRX, the layout of every 24-bit visual Xvfb and Xorg offer.
             4 => {
-                for pixel in image.data.chunks_exact(4) {
+                for pixel in image.data.as_chunks::<4>().0 {
                     rgb.push(pixel[2]);
                     rgb.push(pixel[1]);
                     rgb.push(pixel[0]);
                 }
             }
             3 => {
-                for pixel in image.data.chunks_exact(3) {
+                for pixel in image.data.as_chunks::<3>().0 {
                     rgb.push(pixel[2]);
                     rgb.push(pixel[1]);
                     rgb.push(pixel[0]);
@@ -874,7 +874,9 @@ mod tests {
         // The window was given a red background, so the frame is not the black root.
         assert!(
             buffer[..info.buffer_size()]
-                .chunks_exact(3)
+                .as_chunks::<3>()
+                .0
+                .iter()
                 .any(|pixel| pixel[0] > 200),
             "the window's own pixels are in the frame"
         );

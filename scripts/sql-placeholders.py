@@ -17,6 +17,10 @@ import sys
 
 SQL = re.compile(r"\b(SELECT|INSERT\s+INTO|INSERT\s+OR|UPDATE\s|DELETE\s+FROM|WITH\s)\b", re.I)
 ROOTS = ("crates", "scripts")
+# An error message can hold an SQL word by accident: "it must start with
+# secret://" matches WITH, and its `{text:?}` supplies the question mark. A query
+# never holds a Rust format argument, because the values are bound.
+FORMAT_ARGUMENT = re.compile(r"\{[^{}]*\}")
 
 
 def literals(text: str):
@@ -62,7 +66,7 @@ def main() -> int:
                 continue
             found = 0
             for body in literals(path.read_text(encoding="utf-8", errors="replace")):
-                if "?" in body and SQL.search(body):
+                if "?" in body and SQL.search(body) and not FORMAT_ARGUMENT.search(body):
                     found += 1
             if found:
                 hits[str(path)] = found

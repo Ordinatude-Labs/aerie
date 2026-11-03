@@ -4334,6 +4334,7 @@ notification channel, and where fuzzing runs — are decided in
 | 139 | Teams existed as a design and not as a store, so nothing could hold a role or a visibility level. | §7.45 and Phase 13 describe teams, roles as data, role bindings, and visibility levels, and none of it existed: version 1 had one owner and one scope, and `conversations` carried neither a team nor a level. Migration `0062` adds `teams`, `team_members`, `roles`, and `role_bindings`, a `team_id` and a `visibility` on `projects` and `conversations`, and seeds the seven built-in roles as rows rather than as a `match` arm, because a role the accountable person cannot review is a rule hidden in code. `crates/store/src/teams.rs` is the store: a role grants nothing without a binding, a binding grants only on its scope and only while it has not expired and its member is active, a team keeps at least one owner, and `conversations_visible_to` is the single place that decides who reads a conversation — the owner, or an active member of a team the row is shared with, and never a `team_owner` reading another person's private row. Nine tests cover those rules. Not built yet: the UI, invitations, grants, review processes, and federation. | 7.45, 7.49.114 |
 | 140 | The term tests raced because the term is one slot per process. | `term::set` is a process-wide slot, and a test binary runs its tests at once, so an audit test that set a term and then appended a row could lose the term to another test clearing it in between — observed as `a row claimed format 2 and named no hub` passing alone and failing in the full suite. A test lock cannot close the gap, because the gap contains an `await` and a `std` mutex may not be held across one. `append_audit` and `create_job` now take the term through a private helper that names it, the public functions read the slot and pass it on, and the tests say which term they mean. The slot keeps exactly one caller in production and none in a test. | 7.31, 7.49.114 |
 | 141 | A team could be created and nobody could join it except by editing the database. | The first slice gave a team members, roles, and bindings and no way in: `add_member` and `bind` are store functions, and there was no invitation, so a second person joined by SQL or not at all. Migration `0063` adds `invitations` — a single-use token, stored as a SHA-256 and printed once, with a role, a scope, an optional account, and a lifetime between an hour and a fortnight — and `teams::invite|accept|revoke` write the member, the binding, and the spent token together, so an invitation cannot produce a member who holds nothing. Accepting reuses an existing membership instead of duplicating it, and reactivates a suspended one, because accepting is the person saying yes. `aerie-hub team create|list|invite|accept|invitations|revoke` is the surface, the smoke run creates a team, invites, accepts once, and proves the export holds no working token. | 7.45, 7.49.115 |
+| 150 | `main` did not pass its own gate on the pinned toolchain: three lints in code nobody had changed. | The toolchain is pinned to 1.99.1 so a new lint cannot fail the gate on a day nobody edited the code, and `crates/agent/src/capture.rs` fails it anyway: `chunks_exact(4)` and `chunks_exact(3)` are now `as_chunks::<4>()` and `as_chunks::<3>()`, in the BGRX and RGB conversion and in the window-capture test. Found by pulling seven commits and running the gate before writing anything, which is the order that matters: a red gate on `main` is indistinguishable from a red gate caused by the next change. | 7.31, 7.49.122 |
 | 142 | The security centre showed the fleet and nothing that needed a person: no alerts, no pause, no hold, no process or egress view, and no integrity status. | Phase 4's work package lists the security centre as alerts, global pause, per-machine kill switch, process monitor, egress monitor, and integrity status; the page read `/admin/*` and drew status, machines, jobs, and audit only. `ui/src/security/alerts.ts` now derives the alerts from the four reads in one function â€” the fleet hold, a quarantined machine, a held machine, an active machine with no integrity baseline, a refused job, and the running count â€” and the view draws them in severity order, a global-pause card, a per-machine hold and integrity column, a process monitor, and an egress monitor grouped by the job's network policy. The admin route answers the two new facts as reads: `/admin/machines` carries `held` and `integrity`, and `/admin/jobs` carries `network_policy`. Nothing gained a write route, 12 UI tests and 2 hub route tests cover it, and the page still says a stop stays on the command line. | 7.45, 7.49.116 |
 | 143 | The hub did not compile on Windows after the desktop relay landed, because the relay type is Unix-only and the route named it everywhere. | `admin::DesktopConnection` and `desktop_session` were `#[cfg(unix)]`, and `api::Desktop::Relayed` and its match arms were not, so `cargo check -p aerie-hub` on Windows failed with `cannot find type DesktopConnection in this scope` twice. The type and the function now exist on both hosts, the function refusing on the one without a Unix socket, so the route has one shape to compile against and the relay remains closed where it cannot work. The change is a `cfg` pair and a doc comment; the Linux path is unchanged. | 7.49.117 |
 | 144 | The gate failed on the current stable toolchain, on code nobody had changed. | With Rust 1.99, `cargo clippy --workspace --all-targets` stopped on three lints the tree predates: `chunks_exact_to_as_chunks` in `crates/core/src/hash.rs` and `crates/agent/src/capture.rs`, and `needless_return` in the two non-Unix `cfg` blocks of `crates/hub/src/admin.rs`. The chunks now use `as_chunks::<2>().0`, which is stable since 1.88 and is the form the lint asks for, and the two blocks end in their value. `rust-toolchain.toml` now pins `1.99.1` instead of floating `stable`, so a future release cannot fail the gate on a day nobody touched the code; the bump is deliberate and runs the gate. | 7.49.117 |
@@ -4341,6 +4342,9 @@ notification channel, and where fuzzing runs — are decided in
 | 146 | The product had no way to resolve a secret from a backend, and the provider design was a paragraph. | §7.21 listed `1password`, `vault`, the cloud managers, `local_file`, and `env`, and the build had none of them: the injector could hand over a value a caller already held, and nothing could turn `secret://<provider>/<path>` into one. Migration `0064` adds `secret_providers` and `secret_provider_health`; `crates/store/src/secrets.rs` holds the record, the closed kind set, the reference parser, the allowlist rule, the health history, and the audit of every change; `crates/hub/src/secrets.rs` is the one resolver, with the age and `local_file` backends, a per-provider and per-path minute budget, and refusal reasons that name the rule. `aerie-hub secret add\|list\|enable\|disable\|check\|resolve` is the surface, and `resolve` prints the size and never the value. 14 store tests, 8 resolver tests, and a run that added a provider, resolved 7 bytes, refused an unlisted path, checked, disabled, and showed the export holds no plaintext. The network backends refuse by name until they are built. | 7.21, 7.49.118 |
 | 147 | The hub's debug binary overflowed its stack on Windows before it parsed anything, so every command failed there. | `aerie-hub.exe --version` panicked with "thread 'main' has overflowed its stack" on Windows, and `--help`, `machine --help`, and every subcommand did the same, while the release build worked. The crash was at the top of `main`, before a subcommand ran: the clap command tree for this binary does not fit the 1 MB Windows main-thread stack in a debug build. `main` now spawns one named thread with a stated 16 MiB stack and runs the parser and the command there, so the size is ours rather than the platform's, and a panic in the command still becomes a failed exit code. Proved on the debug binary: `--version`, `--help`, and a full `store init` → `secret add` → `secret resolve` run all answer on Windows. 339 hub tests, clippy, and fmt pass. | 7.49.119 |
 | 148 | The first open-source network provider was a stored record that refused every reference, so the free path was a local file only. | ADR 0016 puts Vault/OpenBao KV v2 third, and the resolver refused it with `not built`. `crates/hub/src/http.rs` is now the one transport for a security-sensitive read: a loopback host is plaintext, a remote host is TLS with the public roots, a remote plaintext target cannot be expressed, and the response has a cap, a line cap, a timeout, and chunked framing. `crates/hub/src/vault.rs` reads KV v2 at `/v1/<mount>/data/<path>` with the token in `X-Vault-Token`, parses `<mount>/<path>#<field>` because KV v2 returns an object, refuses a non-string field, and reports 403, 404, and 5xx with the status and the server's message. Health is `/v1/sys/health`, with active and standby both healthy. 6 module tests over a real loopback server, and a live run that resolved a 7-byte field and reported health `ok`. | 7.21, 7.49.120 |
+| 151 | `cargo audit` failed on `main` on a crate no Aerie code calls, and the only fix was a new major of a dependency the crypto library does not accept. | RUSTSEC-2026-0387 is a timing-variability advisory in `crypto-bigint` 0.5.5, and 0.5.5 arrives through `age 0.12.1`'s default features: `p256 0.13` and `hpke` build `elliptic-curve 0.13`, which uses it. No patched 0.5.x exists; the fix is `crypto-bigint` 0.7.6, which needs `elliptic-curve` 0.14 and so a `p256` 0.14 that `age` does not yet accept, and `age` 0.12.1 is the newest release. The honest choice was an exception with a reason, not a silent pin. Aerie calls only `age::x25519`, in `crates/hub/src/secrets.rs`, and it decrypts with an X25519 identity, so a file carrying a p256 or HPKE stanza has no matching identity and is refused before any p256 arithmetic runs: the advisory is linked and unreachable. `.cargo/audit.toml` and `deny.toml` now ignore it with that note and with the removal trigger, which is `age` accepting `p256` 0.14 or newer. The other ignored advisory, RUSTSEC-2023-0071, is ignored for a different reason and says so: `rsa` is not in any binary at all. | 7.49.123 |
+| 152 | The gate failed on the placeholder check because a refusal message held the word "with". | `scripts/sql-placeholders.py` keeps every string literal that looks like SQL in order to fail on a `?` placeholder, and it decides "looks like SQL" with a search for `WITH`, `SELECT`, `UPDATE`, and their neighbours anywhere in the literal. The refusal in `crates/store/src/secrets.rs` reads "is not a secret reference; it must start with secret://", so it matches `WITH`, and the `{text:?}` beside it supplies the question mark the check counts: a message about a secret path failed a check about SQL dialects. The fix is to skip literals that hold a Rust format argument, which a query cannot have because its values are bound, and the rule was then proved on a real one: a temporary file holding both a `SELECT ... = ?` and a `format!` message reports exactly one hit and exits 1. The second half is the same lesson as the row above: `main` was red before the change, and the gate found it before the Teams work was committed. | 7.49.124 |
+
 #### 7.49.3 Rules a later phase must not undo
 
 1. A job is an argument vector. A shell string goes to the classifier as a string and is R3 by default.
@@ -9863,3 +9867,74 @@ The proof is six tests against a real loopback server — a header assertion, a 
 403, a missing field, a missing secret, malformed paths, and health — plus a live run that added
 the provider, resolved a 7-byte field, and checked `ok`. What is still missing is the wire from
 an agent to this resolver; the resolver, the allowlist, and the audit row are the parts it needs.
+
+#### 7.49.122 The gate that was red before the change
+
+The first thing after a pull is the gate, and the reason is not ceremony: if it fails, the next hour is spent
+deciding whether the failure is yours. This pull had seven commits in it and the gate failed on three lints in
+a file none of them touched.
+
+The lints are new and the code is old. `chunks_exact(4)` on a byte buffer is now `as_chunks::<4>()`, which
+returns an array rather than a slice, so the three call sites in `capture.rs` change shape slightly: two loops
+over BGRX and RGB pixels, and one test that asks whether any pixel of a captured window is red. The
+replacement is not only quieter, it is stronger — `as_chunks` proves the length is a multiple of the chunk
+size at the type level, where `chunks_exact` silently drops a remainder.
+
+The interesting part is that the pin did not prevent this. `rust-toolchain.toml` says 1.99.1 and says why: a
+floating channel means a new lint can fail the gate on a day nobody changed the code. What it cannot prevent
+is a *pinned* toolchain that was never actually run, and the evidence says this one was not — the commit that
+pinned it says the 1.99 toolchain failed on three lints the tree predates, and the three are still here.
+
+So the rule this row adds is small and it is about order rather than code: after a pull, the gate runs before
+anything else, and a red gate is fixed as its own change with its own row. Otherwise the next commit carries
+somebody else's failure, and the record of which change broke what is gone.
+
+
+#### 7.49.123 An advisory we can name and cannot fix
+
+An audit failure has three honest answers: upgrade, remove the dependency, or write down why the finding cannot
+be reached and which event retires the exception. There is no fourth answer, and putting an identifier in an
+`ignore` list is none of the three unless it comes with the other two halves.
+
+`RUSTSEC-2026-0387` is timing variability in `crypto-bigint` 0.5.5. Upgrading is not available: the advisory is
+fixed in 0.7.6, `crypto-bigint` 0.7 needs `elliptic-curve` 0.14, and `p256` 0.14 would have to declare it, which
+`age` 0.12.1 -- the newest release -- does not. Removing the dependency is not available either, because `age` is
+how the hub reads an encrypted secret file, and the feature that brings `p256` is in its default set rather than
+an optional extra Aerie turned on.
+
+So the question becomes whether the affected code is reachable. It is brought in by `hpke`'s `p256` support, and
+Aerie's only use of `age` is `age::x25519`: `read_age_file` builds an X25519 identity from the provider's secret
+and hands it to `Decryptor::decrypt`. A stanza that wants p256 arithmetic needs a p256 identity in that iterator,
+and there is never one there. This is the difference between the two exceptions on the list. `rsa` is not in the
+graph any binary builds, so nothing of it can run. `crypto-bigint` is in the graph and its code is not entered by
+anything Aerie asks for. Both are exceptions; only the second needs the argument written out.
+
+The removal trigger sits in the same comment as the reason, because an exception without a retirement condition
+is a permanent exception. Here it is one dependency decision away -- a pull that moves `age` to a `p256` it
+accepts -- and the comment exists so that the next pull knows what to look for. Both files that hold the list
+carry the note, `.cargo/audit.toml` and `deny.toml`, and `scripts/check.sh` runs both tools, so an advisory
+ignored in one file and not the other fails the gate instead of sitting quiet.
+
+#### 7.49.124 A lint that read an error message as SQL
+
+`scripts/sql-placeholders.py` exists because the `Any` driver does not translate placeholders: a query written
+with `?` is a SQLite query, and PostgreSQL rejects it. The check walks every Rust string literal and keeps the
+ones that look like SQL, so that a new query cannot quietly choose the wrong dialect.
+
+"Looks like SQL" was a search for `SELECT`, `INSERT INTO`, `INSERT OR`, `UPDATE`, `DELETE FROM`, or `WITH`,
+anywhere in the literal, case-insensitively. That is wide enough to catch a query that starts with parentheses
+or a comment, and wide enough to catch a message. The refusal that broke the gate says a reference "must start
+with secret://", and `WITH` is in that sentence; the `{text:?}` in the same literal is where the `?` comes from.
+One refusal about a secret path became one SQL defect.
+
+A lint that fails on prose is worse than no lint, because the next person weakens it. It is also not fixable by
+editing the message: any refusal could contain one of those words, and picking words that a lint does not like is
+a strange way to write a sentence.
+
+The rule is now that a literal holding a Rust format argument is not SQL. A query cannot hold one — values are
+bound as `$1`, `$2` — while a message almost always does. That is a real distinction rather than a word list, and
+it is one line of code beside the comment that says why.
+
+Proving it took a temporary file with both shapes in it: a `SELECT` with a `?` and a `format!` message. The check
+found exactly one hit, in the query, and exited 1. Removing the file returned it to zero. A lint that has only
+ever been seen to pass is not known to work.
