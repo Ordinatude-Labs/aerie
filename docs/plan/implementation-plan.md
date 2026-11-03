@@ -4355,6 +4355,8 @@ notification channel, and where fuzzing runs — are decided in
 | 160 | A freeze test failed once under load because it asked the kernel a question that another test could answer first. | `the_egress_revoke_runs_before_the_stop` asserted that the kernel reported the stop, using `waitpid(UNTRACED)`. A stop notification is consumed by the first waiter that reaps it, and this test binary runs its tests in parallel threads that share the process, so the notification could be lost to — or taken from — another test's reaper. It passed three times alone and failed once while the machine was at load average 6 with two gates and a smoke run in flight. `wait_stopped` now reads the state from `/proc/<pid>/stat`, which is the same source the freeze report itself uses and has no coupling to who reaps what. Thirteen freeze tests pass five times in a row. | 7.49.132 |
 | 161 | A monthly cost cap could not be reached, because nothing priced a call. | The charge passed zero micro-dollars, so `cost_cap_month_micros` was a cap no call could ever touch. Migration `0068` adds `model_prices` — per provider and per model, in millionths of a dollar per million tokens, as integers — and `crates/store/src/prices.rs` computes one cost with a single multiply and a single divide over `i128`, so a rounding step never accumulates. A discount is a whole percent and is clamped at the write, not read. The call path now computes the cost before the audit row, so one `provider.call` row holds the tokens and the cost, and `priced` beside them: a model with no price is recorded as unpriced and not as free, which are different facts in the only place that spends money. The provider is named by identifier from the grant that permitted the call, because resolving it by name fails for exactly the caller a grant exists for. `aerie-hub provider price` is the surface. Five store tests, two gate tests, and a smoke step that prices a model and refuses a discount over a hundred. | 7.45.7, 7.49.133 |
 | 162 | A review could be given to a reviewer on the worker's own model family, which is not an independent review. | §7.44 and §7.45.6 require family separation and `families::independent` already answered the question; nothing asked it. Migration `0069` adds `jobs.model`, `review_processes.require_family_separation`, and `review_assignments.reviewer_model`, and `reviews::assign` now refuses a same-family reviewer when the process requires separation. Two nulls fail closed, as the family module's own doctrine requires: a job whose model nobody recorded and a reviewer who names no model are both refused rather than assumed to differ, because an unknown family cannot show that two models are apart. The reviewer's model is a parameter of the assignment rather than a stored binding, because this installation does not yet bind a reviewer to a model; the choice is recorded on the assignment so the decision can be audited afterwards. `review define --family-separation` and `review assign --reviewer-model` are the surface. Four store tests cover the refusal, the acceptance, both nulls, and a process without the rule; a smoke step proves the unrecorded-model refusal. | 7.44, 7.45.6, 7.49.134 |
+| 163 | A smoke run stopped after printing a step heading and nothing else, so the reason was unknowable. | `scripts/smoke.sh` runs under `set -eu`, and one command per step is unguarded with its output redirected: `machine capability grant … proc.pty >>hub.log 2>&1`. When that failed under load the shell exited, the reason went into a log the gate deletes, and the only evidence was a heading. Every other step prints its reason on failure and this one did not, and the difference is invisible until the run stops there. Two fixes, both about evidence rather than the failure: the capability step now prints the reason like its neighbours, and the script carries an ERR trap that names the step the run stopped in, so any unguarded command anywhere reports where it happened. The trap was proved with a four-line script that fails on purpose. | 7.49.135 |
+
 
 
 
@@ -10303,3 +10305,30 @@ that does not exist yet.
 
 The smoke run proves the refusal that a mixed fleet will meet first: a job recorded before the column existed, and
 a process that requires separation, produce "the job records no model" rather than a review that quietly passes.
+
+#### 7.49.135 The step that stopped without saying where
+
+The gate failed in the smoke stage and the log ended like this: a `step` heading, and then nothing. No error, no
+failed assertion, no exit line. The run had stopped and the script had not said where or why.
+
+The cause is two habits meeting. `scripts/smoke.sh` runs under `set -eu`, which is right: a smoke run that carries
+on after a failed setup is testing something other than the product. And almost every step guards its commands and
+prints the reason on failure — `|| { echo "... was not created"; sed -n '1,20p' err; exit 1; }` — except one, the
+capability grant, whose output goes to the hub log with `2>&1`. Under `set -e` that is an exit with its cause
+redirected into a file the gate deletes.
+
+So the run was honest and unreadable at the same time. The failure itself was load: the same script passed twice
+standalone. The defect is that a load-sensitive step could fail in a way nobody could diagnose afterwards, which is
+the same shape as the recorded flake: evidence that cannot be recovered is evidence that was never collected.
+
+Two changes, and only one of them is about that command.
+
+The command now prints its reason like every step around it. That fixes this one.
+
+The other change is systemic, because the next unguarded command would fail the same way and there are twenty of
+them. The script now keeps the name of the step it is in and installs an `ERR` trap that prints it. Four lines, and
+it turns any silent abort anywhere in a nine-hundred-line script into "the run stopped during X". It was proved on
+a four-line script that fails on purpose, because a trap that has never fired is a guess.
+
+Neither change makes a flaky step pass. What they change is that the next failure arrives with a place attached,
+and the reader starts from there instead of from a heading.

@@ -65,9 +65,19 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+# The step the run is in, so an unguarded command that fails under `set -e` names
+# where it happened. Without this, `set -eu` turns any command whose output is
+# redirected into a silent abort: the one time that happened, the log ended at a step
+# heading and the reason was in a file the gate had already deleted.
+current_step="(before the first step)"
+
 step() {
+  current_step=$1
   printf '%s: %s\n' "$prog" "$1" >&2
 }
+
+trap 'status=$?; printf "%s: the run stopped during \"%s\" (exit %s)\n" \
+  "$prog" "$current_step" "$status" >&2' ERR
 
 # Writes what a failed task left behind. An intermittent failure that prints
 # only "failed" costs the next reader a whole afternoon, so every branch that
@@ -965,8 +975,16 @@ fi
 # hour allows, so the approvals it needs for other steps say `--budget 0`. The
 # budget itself is proved by its own steps above.
 step "grant proc.pty and open a terminal on $machine"
-"$hub" --data-dir "$dir" machine capability grant "$machine" proc.pty \
-  >>"$dir/hub.log" 2>&1
+# The reason is printed and not only logged. `set -eu` means a failure here ends the
+# whole run, so a step without a handler turns a covered defect into a silent abort:
+# the one time this failed, the script stopped right after its own heading and the
+# reason was in a log the gate had already thrown away.
+if ! "$hub" --data-dir "$dir" machine capability grant "$machine" proc.pty \
+  >>"$dir/hub.log" 2>"$dir/capability.err"; then
+  echo "$prog: the proc.pty capability was not granted" >&2
+  sed -n '1,20p' "$dir/capability.err" >&2 || true
+  exit 1
+fi
 # The agent is about to restart, which is a machine arriving: a trigger that watches
 # `machine.online` must start work on the machine without anyone asking.
 "$hub" --data-dir "$dir" trigger add on-arrival --on machine.online --machine "$machine" \
