@@ -342,6 +342,15 @@ fn with_no_new_privs(
     Ok(wrapped)
 }
 
+/// True when the wait failed because the child was already collected.
+///
+/// `ECHILD` is 10 on Linux and on the BSDs. It is compared by number rather than by
+/// `ErrorKind`, because `ErrorKind` has no name for it and matching on
+/// `Uncategorized` would catch every unnamed error.
+fn reaped_elsewhere(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(10)
+}
+
 /// Runs a job and records it.
 ///
 /// # Errors
@@ -623,15 +632,20 @@ pub async fn run(
     let timed_out = matches!(stopped, Some(Stop::Timeout));
     let cancelled = matches!(stopped, Some(Stop::Cancel(_)));
 
-    let status = child
-        .wait()
-        .await
-        .map_err(|e| AerieError::Storage(format!("wait: {e}")))?;
+    // A leader somebody else reaped is a leader that is gone. The agent is a
+    // subreaper and sweeps orphaned processes, so its own sweep can be the one that
+    // collects this child after a kill; reporting that as a storage error would turn
+    // a finished job into a failure of the runner.
+    let status = match child.wait().await {
+        Ok(status) => Some(status),
+        Err(error) if reaped_elsewhere(&error) => None,
+        Err(error) => return Err(AerieError::Storage(format!("wait: {error}"))),
+    };
     let finished = if cancelled {
         JobStatus::Cancelled
     } else if timed_out {
         JobStatus::Failed
-    } else if status.success() {
+    } else if status.is_some_and(|status| status.success()) {
         JobStatus::Exited
     } else {
         JobStatus::Failed
@@ -710,21 +724,31 @@ pub async fn run(
         }
     }
 
+    // A job whose leader somebody else reaped has no status to report, so its exit
+    // code and signal are absent rather than invented. The status column still says
+    // what happened, because the timeout or the cancel decided it.
     #[cfg(unix)]
-    let signal = std::os::unix::process::ExitStatusExt::signal(&status);
+    let signal = status.and_then(|status| std::os::unix::process::ExitStatusExt::signal(&status));
     #[cfg(not(unix))]
     let signal = None;
-    jobs::finish_job(store.pool(), &job_id, finished, status.code(), signal).await?;
+    jobs::finish_job(
+        store.pool(),
+        &job_id,
+        finished,
+        status.and_then(|status| status.code()),
+        signal,
+    )
+    .await?;
 
     // A job that ends non-zero often ends with nothing on either stream, and the
     // exit code alone does not say whether the program was missing, a library
     // was missing, or the command refused. The environment the job ran with is
     // part of that answer, and this log line is the only place it survives.
-    if !status.success() && !cancelled && !timed_out {
+    if !status.is_some_and(|status| status.success()) && !cancelled && !timed_out {
         tracing::warn!(
             job_id = %job_id,
             program = %argv.first().map_or("", String::as_str),
-            exit_code = status.code(),
+            exit_code = status.and_then(|status| status.code()),
             signal,
             path = %std::env::var("PATH").unwrap_or_default(),
             output_bytes = chunks.load(std::sync::atomic::Ordering::Relaxed),
@@ -736,7 +760,7 @@ pub async fn run(
         "cancelled"
     } else if timed_out {
         "timeout"
-    } else if status.success() {
+    } else if status.is_some_and(|status| status.success()) {
         "exited"
     } else {
         "failed"
@@ -751,7 +775,7 @@ pub async fn run(
         &json!({
             "job_id": job_id,
             "status": outcome_status,
-            "exit_code": status.code(),
+            "exit_code": status.and_then(|status| status.code()),
         }),
     )
     .await
@@ -796,7 +820,7 @@ pub async fn run(
     }
 
     Ok(RunOutcome {
-        exit_code: status.code(),
+        exit_code: status.and_then(|status| status.code()),
         signal,
         timed_out,
         cancelled,
@@ -1177,6 +1201,15 @@ async fn hold_frozen_job(
     if let Err(error) = crate::hold::clear(data_dir, job_id) {
         tracing::warn!(%error, job_id = %job_id, "the hold files could not be cleared");
     }
+}
+
+#[test]
+fn a_child_collected_elsewhere_is_not_a_runner_failure() {
+    // ECHILD is 10. The agent is a subreaper, so its own sweep can collect a job's
+    // leader after a kill; that is a job that is gone and not a runner that broke.
+    assert!(reaped_elsewhere(&std::io::Error::from_raw_os_error(10)));
+    assert!(!reaped_elsewhere(&std::io::Error::from_raw_os_error(2)));
+    assert!(!reaped_elsewhere(&std::io::Error::other("something else")));
 }
 
 #[cfg(test)]

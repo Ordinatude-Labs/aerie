@@ -4356,6 +4356,8 @@ notification channel, and where fuzzing runs — are decided in
 | 161 | A monthly cost cap could not be reached, because nothing priced a call. | The charge passed zero micro-dollars, so `cost_cap_month_micros` was a cap no call could ever touch. Migration `0068` adds `model_prices` — per provider and per model, in millionths of a dollar per million tokens, as integers — and `crates/store/src/prices.rs` computes one cost with a single multiply and a single divide over `i128`, so a rounding step never accumulates. A discount is a whole percent and is clamped at the write, not read. The call path now computes the cost before the audit row, so one `provider.call` row holds the tokens and the cost, and `priced` beside them: a model with no price is recorded as unpriced and not as free, which are different facts in the only place that spends money. The provider is named by identifier from the grant that permitted the call, because resolving it by name fails for exactly the caller a grant exists for. `aerie-hub provider price` is the surface. Five store tests, two gate tests, and a smoke step that prices a model and refuses a discount over a hundred. | 7.45.7, 7.49.133 |
 | 162 | A review could be given to a reviewer on the worker's own model family, which is not an independent review. | §7.44 and §7.45.6 require family separation and `families::independent` already answered the question; nothing asked it. Migration `0069` adds `jobs.model`, `review_processes.require_family_separation`, and `review_assignments.reviewer_model`, and `reviews::assign` now refuses a same-family reviewer when the process requires separation. Two nulls fail closed, as the family module's own doctrine requires: a job whose model nobody recorded and a reviewer who names no model are both refused rather than assumed to differ, because an unknown family cannot show that two models are apart. The reviewer's model is a parameter of the assignment rather than a stored binding, because this installation does not yet bind a reviewer to a model; the choice is recorded on the assignment so the decision can be audited afterwards. `review define --family-separation` and `review assign --reviewer-model` are the surface. Four store tests cover the refusal, the acceptance, both nulls, and a process without the rule; a smoke step proves the unrecorded-model refusal. | 7.44, 7.45.6, 7.49.134 |
 | 163 | A smoke run stopped after printing a step heading and nothing else, so the reason was unknowable. | `scripts/smoke.sh` runs under `set -eu`, and one command per step is unguarded with its output redirected: `machine capability grant … proc.pty >>hub.log 2>&1`. When that failed under load the shell exited, the reason went into a log the gate deletes, and the only evidence was a heading. Every other step prints its reason on failure and this one did not, and the difference is invisible until the run stops there. Two fixes, both about evidence rather than the failure: the capability step now prints the reason like its neighbours, and the script carries an ERR trap that names the step the run stopped in, so any unguarded command anywhere reports where it happened. The trap was proved with a four-line script that fails on purpose. | 7.49.135 |
+| 164 | A job whose leader the agent's own sweep collected came back as a runner failure. | The agent is `PR_SET_CHILD_SUBREAPER`, so its orphan sweep can reap the job's leader after a timeout kill; `child.wait()` then answers `ECHILD` and `run` returned `Storage("wait: No child processes")`, which reads as a broken runner and loses the job's real outcome. It surfaced once under load as a failed `a_timeout_kills_the_process`. `reaped_elsewhere` treats `ECHILD` as a leader that is gone: the status is absent, the job's status still comes from the timeout or the cancel, and the exit code and signal are `None` rather than invented. A leader collected by somebody else is not an error about the runner. A unit test pins the mapping and the timeout test passes. | 7.49.136 |
+
 
 
 
@@ -10332,3 +10334,25 @@ a four-line script that fails on purpose, because a trap that has never fired is
 
 Neither change makes a flaky step pass. What they change is that the next failure arrives with a place attached,
 and the reader starts from there instead of from a heading.
+
+#### 7.49.136 The error about the runner that was a fact about the job
+
+A timeout kills the job's process group. The agent is a child subreaper, which is what makes its orphan sweep
+possible, and that sweep is allowed to collect a process the job left behind. When the sweep wins the race with the
+runner's own `wait`, `wait` answers `ECHILD` — and `run` turned that into `Storage("wait: No child processes")`.
+
+That message is wrong in a way that matters. It says the runner broke, and the job's own outcome — did it time out,
+was it cancelled, what did it exit with — is lost behind it. The job was killed exactly as asked.
+
+The fix names the fact: a leader somebody else collected is a leader that is gone. `reaped_elsewhere` checks for
+`ECHILD` by number, because `ErrorKind` has no name for it and matching `Uncategorized` would catch every unnamed
+error in the process. When it matches, the status is absent: the job's status still comes from the timeout or the
+cancel, and the exit code and the signal are `None` rather than invented. A job that was killed has no exit code,
+and writing zero would be a lie in the record the operator reads.
+
+Two smaller consequences follow. `RunOutcome.exit_code` was already `Option<i32>`, so nothing downstream had to
+change shape, and the audit row and the log line now carry `null` instead of a number for a job whose leader was
+collected. That is the honest value.
+
+The evidence is a unit test on the mapping and the timeout test passing. The race itself is not reproducible on
+demand, so the test pins the decision and the record says which fact it was decided from.
