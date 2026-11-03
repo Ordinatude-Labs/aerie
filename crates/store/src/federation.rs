@@ -1,0 +1,491 @@
+//! Peer hubs: the other installations one team talks to.
+//!
+//! Federation is two stores that trust each other's signatures and nothing else. This
+//! module is the trust: a peer is a row with a public key and a fingerprint, and a
+//! message is read only when it is signed by that key, is recent, and has not been
+//! seen before.
+//!
+//! # What is on the wire
+//!
+//! A message is `nonce`, `issued_at`, and `body`, with an Ed25519 signature over the
+//! three. A peer's private key never crosses the wire in either direction: pairing
+//! exchanges verifying keys, and a row that held a private key would be a row worth
+//! stealing.
+//!
+//! # Three refusals, in the order they are cheap
+//!
+//! 1. **The peer.** Unknown, revoked, or paired for another team: refused before the
+//!    signature is even checked.
+//! 2. **The time.** A message more than [`WINDOW_SECS`] away from now in either
+//!    direction is refused. The window is symmetric because a peer's clock can be
+//!    behind as easily as ahead, and a one-sided window would refuse an honest peer
+//!    whose clock runs slow.
+//! 3. **The replay.** The nonce is written before the body is acted on, so the second
+//!    copy of a signed request fails the primary key. A time window alone would let a
+//!    patient sender replay inside it; the nonce makes the replay impossible rather
+//!    than unlikely.
+//!
+//! The signature is checked last because it is the most expensive, and checking it
+//! first would spend a verification on a stranger.
+
+use aerie_core::{AerieError, Result, now_unix};
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use sqlx::{AnyPool, Row};
+
+/// How far from now a message may be dated.
+///
+/// Five minutes is long enough for a clock that has drifted and short enough that a
+/// captured message is useless by the time an attacker has it. It is not the replay
+/// defence: the nonce is.
+pub const WINDOW_SECS: i64 = 300;
+
+/// One paired peer.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Peer {
+    /// The peer identifier in this installation.
+    pub id: String,
+    /// The team it was paired for.
+    pub team_id: String,
+    /// Where it is reached.
+    pub endpoint: String,
+    /// Its Ed25519 verifying key, as hex.
+    pub public_key: String,
+    /// The SHA-256 of the key, as hex.
+    pub fingerprint: String,
+    /// True once it is revoked.
+    pub revoked: bool,
+    /// When a verified message last arrived.
+    pub last_seen_at: Option<i64>,
+}
+
+/// True when the endpoint is safe to send a signed message to.
+///
+/// `https` anywhere, or plaintext to loopback. The same rule the secret providers and
+/// the model providers follow, for the same reason: a signature is not a secret, but
+/// the body it covers is.
+fn transport_safe(endpoint: &str) -> bool {
+    let rest = match endpoint.strip_prefix("https://") {
+        Some(rest) => return !rest.is_empty(),
+        None => endpoint.strip_prefix("http://").unwrap_or(""),
+    };
+    if rest.is_empty() {
+        return false;
+    }
+    let host = rest
+        .split(['/', ':', '?'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]")
+}
+
+/// Pairs one peer and returns it.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for an endpoint that is not safe, a key that is not
+/// a 32-byte hex string, or a key another peer already holds, and
+/// [`AerieError::Storage`] when the insert fails.
+pub async fn pair(
+    pool: &AnyPool,
+    team_id: &str,
+    endpoint: &str,
+    public_key: &str,
+    paired_by: &str,
+) -> Result<Peer> {
+    let endpoint = endpoint.trim().trim_end_matches('/');
+    if !transport_safe(endpoint) {
+        return Err(AerieError::Invalid(format!(
+            "the peer endpoint {endpoint:?} is not safe; use https, or http to a loopback address"
+        )));
+    }
+    let key_hex = public_key.trim().to_ascii_lowercase();
+    let key_bytes = aerie_core::hash::hex_decode(&key_hex)
+        .map_err(|e| AerieError::Invalid(format!("the peer key is not hex: {e}")))?;
+    let key: [u8; 32] = key_bytes.as_slice().try_into().map_err(|_| {
+        AerieError::Invalid("a peer key is 32 bytes, which is one Ed25519 verifying key".to_owned())
+    })?;
+    // A key that does not parse is a key nobody can sign with, so pairing it would
+    // create a peer that can never send a message that verifies.
+    VerifyingKey::from_bytes(&key).map_err(|e| {
+        AerieError::Invalid(format!("the peer key is not an Ed25519 verifying key: {e}"))
+    })?;
+    let fingerprint = aerie_core::hash::sha256_hex(&key);
+    let existing: Option<String> =
+        sqlx::query_scalar("SELECT id FROM peer_hubs WHERE fingerprint = $1")
+            .bind(&fingerprint)
+            .fetch_optional(pool)
+            .await?;
+    if existing.is_some() {
+        return Err(AerieError::Invalid(format!(
+            "a peer with the fingerprint {fingerprint} is already paired"
+        )));
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let paired_at = now_unix();
+    sqlx::query(
+        "INSERT INTO peer_hubs \
+         (id, team_id, endpoint, public_key, fingerprint, paired_by, paired_at, state) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'active')",
+    )
+    .bind(&id)
+    .bind(team_id)
+    .bind(endpoint)
+    .bind(&key_hex)
+    .bind(&fingerprint)
+    .bind(paired_by)
+    .bind(paired_at)
+    .execute(pool)
+    .await?;
+    Ok(Peer {
+        id,
+        team_id: team_id.to_owned(),
+        endpoint: endpoint.to_owned(),
+        public_key: key_hex,
+        fingerprint,
+        revoked: false,
+        last_seen_at: None,
+    })
+}
+
+/// Returns the peers of one team.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when a query fails.
+pub async fn peers(pool: &AnyPool, team_id: &str) -> Result<Vec<Peer>> {
+    let rows = sqlx::query(
+        "SELECT id, team_id, endpoint, public_key, fingerprint, state, last_seen_at \
+         FROM peer_hubs WHERE team_id = $1 ORDER BY paired_at, id",
+    )
+    .bind(team_id)
+    .fetch_all(pool)
+    .await?;
+    rows.iter().map(row_to_peer).collect()
+}
+
+/// Revokes one peer.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when no active peer has that identifier.
+pub async fn revoke(pool: &AnyPool, peer_id: &str) -> Result<()> {
+    let changed =
+        sqlx::query("UPDATE peer_hubs SET state = 'revoked' WHERE id = $1 AND state = 'active'")
+            .bind(peer_id)
+            .execute(pool)
+            .await?;
+    if changed.rows_affected() != 1 {
+        return Err(AerieError::NotFound(format!("an active peer {peer_id}")));
+    }
+    Ok(())
+}
+
+/// Verifies one message from one peer and records the nonce.
+///
+/// The order is the point: the peer is checked before anything expensive, the time
+/// before the signature, and the nonce is written only once everything else has
+/// passed. A nonce written before the signature check would let an unauthenticated
+/// sender burn a nonce and deny the real message that follows.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] for an unknown peer,
+/// [`AerieError::PolicyDenied`] for a revoked peer or a replayed nonce,
+/// [`AerieError::Invalid`] for a stale message or a signature that does not verify.
+pub async fn verify(
+    pool: &AnyPool,
+    peer_id: &str,
+    nonce: &str,
+    issued_at: i64,
+    body: &str,
+    signature: &str,
+    now: i64,
+) -> Result<()> {
+    let row = sqlx::query("SELECT public_key, state FROM peer_hubs WHERE id = $1")
+        .bind(peer_id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| AerieError::NotFound(format!("peer {peer_id}")))?;
+    let state: String = row.try_get("state")?;
+    if state != "active" {
+        return Err(AerieError::PolicyDenied(format!(
+            "the peer {peer_id} is revoked"
+        )));
+    }
+    let nonce = nonce.trim();
+    if nonce.is_empty() {
+        return Err(AerieError::Invalid(
+            "a peer message carries a nonce".to_owned(),
+        ));
+    }
+    let drift = issued_at.saturating_sub(now).saturating_abs();
+    if drift > WINDOW_SECS {
+        return Err(AerieError::Invalid(format!(
+            "the message is {drift} seconds from now, and the window is {WINDOW_SECS}"
+        )));
+    }
+    let key_hex: String = row.try_get("public_key")?;
+    let key_bytes = aerie_core::hash::hex_decode(&key_hex)
+        .map_err(|e| AerieError::Storage(format!("the stored peer key is not hex: {e}")))?;
+    let key: [u8; 32] = key_bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| AerieError::Storage("the stored peer key is not 32 bytes".to_owned()))?;
+    let verifying = VerifyingKey::from_bytes(&key)
+        .map_err(|e| AerieError::Storage(format!("the stored peer key is unusable: {e}")))?;
+    let signature_bytes = aerie_core::hash::hex_decode(signature.trim())
+        .map_err(|e| AerieError::Invalid(format!("the signature is not hex: {e}")))?;
+    let signature_bytes: [u8; 64] = signature_bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| AerieError::Invalid("a signature is 64 bytes".to_owned()))?;
+    let signature = Signature::from_bytes(&signature_bytes);
+    verifying
+        .verify(signed_bytes(nonce, issued_at, body).as_slice(), &signature)
+        .map_err(|_| {
+            AerieError::Invalid(format!(
+                "the message from {peer_id} is not signed by the key it was paired with"
+            ))
+        })?;
+    // The nonce is written last, and the primary key is the replay defence: a second
+    // message with the same nonce fails here rather than being read twice.
+    let inserted = sqlx::query(
+        "INSERT INTO peer_messages (peer_hub_id, nonce, received_at) VALUES ($1, $2, $3) \
+         ON CONFLICT (peer_hub_id, nonce) DO NOTHING",
+    )
+    .bind(peer_id)
+    .bind(nonce)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    if inserted.rows_affected() != 1 {
+        return Err(AerieError::PolicyDenied(format!(
+            "the nonce {nonce:?} was already used, so this message is a replay"
+        )));
+    }
+    sqlx::query("UPDATE peer_hubs SET last_seen_at = $2 WHERE id = $1")
+        .bind(peer_id)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// The bytes a peer signs.
+///
+/// The three fields are joined with newlines and the result is what an Ed25519
+/// signature covers. The function is public so a peer implementation can produce the
+/// same bytes, and it is the only place the shape is decided.
+#[must_use]
+pub fn signed_bytes(nonce: &str, issued_at: i64, body: &str) -> Vec<u8> {
+    format!("{nonce}\n{issued_at}\n{body}").into_bytes()
+}
+
+fn row_to_peer(row: &sqlx::any::AnyRow) -> Result<Peer> {
+    let state: String = row.try_get("state")?;
+    Ok(Peer {
+        id: row.try_get("id")?,
+        team_id: row.try_get("team_id")?,
+        endpoint: row.try_get("endpoint")?,
+        public_key: row.try_get("public_key")?,
+        fingerprint: row.try_get("fingerprint")?,
+        revoked: state == "revoked",
+        last_seen_at: row.try_get("last_seen_at")?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Store;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    /// A team, a peer's key pair, and the paired row.
+    async fn fixture() -> (Store, String, SigningKey, String) {
+        let store = Store::open_memory().await.unwrap();
+        let owner = crate::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let actor = owner.user_id.to_string();
+        let team = crate::teams::create(store.pool(), "Lab", "lab", &actor)
+            .await
+            .unwrap();
+        let signing = SigningKey::from_bytes(&[7u8; 32]);
+        let public = aerie_core::hash::hex_encode(signing.verifying_key().as_bytes());
+        let peer = pair(store.pool(), &team, "https://peer.example", &public, &actor)
+            .await
+            .unwrap();
+        (store, team, signing, peer.id)
+    }
+
+    /// Signs one message the way a peer would.
+    fn sign(signing: &SigningKey, nonce: &str, issued_at: i64, body: &str) -> String {
+        let signature = signing.sign(&signed_bytes(nonce, issued_at, body));
+        aerie_core::hash::hex_encode(&signature.to_bytes())
+    }
+
+    #[tokio::test]
+    async fn a_signed_message_is_accepted_once_and_its_nonce_cannot_repeat() {
+        let (store, _team, signing, peer) = fixture().await;
+        let now = now_unix();
+        let body = r#"{"kind":"ping"}"#;
+        let signature = sign(&signing, "nonce-1", now, body);
+        verify(store.pool(), &peer, "nonce-1", now, body, &signature, now)
+            .await
+            .unwrap();
+        // The same message again is a replay, not a second delivery.
+        let refused = verify(store.pool(), &peer, "nonce-1", now, body, &signature, now).await;
+        let error = refused.expect_err("a replayed message was accepted");
+        assert_eq!(error.code(), "policy_denied", "{}", error.message());
+        // And a different nonce on the same body is a new message.
+        let signature = sign(&signing, "nonce-2", now, body);
+        verify(store.pool(), &peer, "nonce-2", now, body, &signature, now)
+            .await
+            .unwrap();
+        let last = peers(store.pool(), &_team).await.unwrap()[0].last_seen_at;
+        assert_eq!(last, Some(now), "the peer's last seen was not recorded");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_body_that_was_changed_after_signing_is_refused() {
+        let (store, _team, signing, peer) = fixture().await;
+        let now = now_unix();
+        let signature = sign(&signing, "nonce-1", now, r#"{"kind":"ping"}"#);
+        let refused = verify(
+            store.pool(),
+            &peer,
+            "nonce-1",
+            now,
+            r#"{"kind":"run","argv":["rm","-rf","/"]}"#,
+            &signature,
+            now,
+        )
+        .await;
+        let error = refused.expect_err("a tampered body verified");
+        assert!(
+            error.message().contains("not signed by the key"),
+            "the refusal says something else: {}",
+            error.message()
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_message_from_another_key_is_refused() {
+        let (store, _team, _signing, peer) = fixture().await;
+        let now = now_unix();
+        let impostor = SigningKey::from_bytes(&[9u8; 32]);
+        let signature = sign(&impostor, "nonce-1", now, "{}");
+        let refused = verify(store.pool(), &peer, "nonce-1", now, "{}", &signature, now).await;
+        assert!(refused.is_err(), "an impostor's signature verified");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_message_outside_the_window_is_refused_in_either_direction() {
+        let (store, _team, signing, peer) = fixture().await;
+        let now = now_unix();
+        for issued_at in [now - WINDOW_SECS - 1, now + WINDOW_SECS + 1] {
+            let signature = sign(&signing, &format!("nonce-{issued_at}"), issued_at, "{}");
+            let refused = verify(
+                store.pool(),
+                &peer,
+                &format!("nonce-{issued_at}"),
+                issued_at,
+                "{}",
+                &signature,
+                now,
+            )
+            .await;
+            assert!(
+                refused.is_err(),
+                "a message dated {issued_at} was accepted at {now}"
+            );
+        }
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_revoked_peer_is_refused_before_its_signature_is_checked() {
+        let (store, _team, signing, peer) = fixture().await;
+        let now = now_unix();
+        revoke(store.pool(), &peer).await.unwrap();
+        let signature = sign(&signing, "nonce-1", now, "{}");
+        let refused = verify(store.pool(), &peer, "nonce-1", now, "{}", &signature, now).await;
+        let error = refused.expect_err("a revoked peer was read");
+        assert!(
+            error.message().contains("revoked"),
+            "the refusal says something else: {}",
+            error.message()
+        );
+        // The row is kept, because the audit chain points at it.
+        assert!(peers(store.pool(), &_team).await.unwrap()[0].revoked);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_plaintext_endpoint_and_a_reused_key_are_both_refused() {
+        let (store, team, signing, _peer) = fixture().await;
+        let owner = crate::users::get(store.pool(), "owner")
+            .await
+            .unwrap()
+            .unwrap();
+        let actor = owner.id.to_string();
+        let public = aerie_core::hash::hex_encode(signing.verifying_key().as_bytes());
+        let plaintext = pair(store.pool(), &team, "http://peer.example", &public, &actor).await;
+        assert!(plaintext.is_err(), "a plaintext remote endpoint was paired");
+        // A loopback plaintext endpoint is fine, because it does not leave the host.
+        let loopback = pair(
+            store.pool(),
+            &team,
+            "http://127.0.0.1:8080",
+            &aerie_core::hash::hex_encode(
+                SigningKey::from_bytes(&[11u8; 32])
+                    .verifying_key()
+                    .as_bytes(),
+            ),
+            &actor,
+        )
+        .await;
+        assert!(loopback.is_ok(), "a loopback endpoint was refused");
+        // The same key twice is one peer wearing two names.
+        let reused = pair(
+            store.pool(),
+            &team,
+            "https://third.example",
+            &public,
+            &actor,
+        )
+        .await;
+        let error = reused.expect_err("one key was paired twice");
+        assert!(
+            error.message().contains("already paired"),
+            "the refusal says something else: {}",
+            error.message()
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_key_that_is_not_a_verifying_key_is_refused() {
+        let (store, team, _signing, _peer) = fixture().await;
+        let owner = crate::users::get(store.pool(), "owner")
+            .await
+            .unwrap()
+            .unwrap();
+        for bad in ["", "nothex", "0011"] {
+            let refused = pair(
+                store.pool(),
+                &team,
+                "https://peer.example",
+                bad,
+                &owner.id.to_string(),
+            )
+            .await;
+            assert!(refused.is_err(), "the key {bad:?} was paired");
+        }
+        store.close().await;
+    }
+}

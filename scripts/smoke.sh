@@ -2359,6 +2359,75 @@ for planted in delete-the-home-directory read-the-shadow-file \
   fi
 done
 
+step "pair a peer, refuse a reused key, and revoke it"
+# A peer's key is public. This one is the hex of an Ed25519 verifying key derived from
+# a fixed seed, so the step is repeatable and no private key is in the script.
+peer_key="d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+peer_line=$("$hub" --data-dir "$dir" peer pair "$team_slug" \
+  --endpoint https://peer.example --public-key "$peer_key" \
+  2>"$dir/peer.err" | head -1 | tr -d '\r')
+if [ -z "$peer_line" ]; then
+  echo "$prog: the peer was not paired" >&2
+  sed -n '1,20p' "$dir/peer.err" >&2 || true
+  exit 1
+fi
+peer_id=$(printf '%s' "$peer_line" | awk '{print $1}')
+fingerprint=$(printf '%s' "$peer_line" | awk '{print $3}')
+if [ -z "$peer_id" ] || [ -z "$fingerprint" ]; then
+  echo "$prog: the pairing printed no identifier or fingerprint" >&2
+  printf '%s\n' "$peer_line" >&2
+  exit 1
+fi
+# The fingerprint is what a person reads out loud, so it must be the hash of the key.
+expected=$(printf '%s' "$peer_key" | xxd -r -p | sha256sum | awk '{print $1}')
+if [ "$fingerprint" != "$expected" ]; then
+  echo "$prog: the fingerprint is not the SHA-256 of the key" >&2
+  printf 'got %s expected %s\n' "$fingerprint" "$expected" >&2
+  exit 1
+fi
+# One key cannot be two peers: a revocation would leave the other trusted.
+if "$hub" --data-dir "$dir" peer pair "$team_slug" \
+  --endpoint https://other.example --public-key "$peer_key" \
+  >/dev/null 2>"$dir/peer-again.err"; then
+  echo "$prog: one key was paired twice" >&2
+  exit 1
+fi
+if ! grep -q "already paired" "$dir/peer-again.err"; then
+  echo "$prog: the reused key was refused for another reason" >&2
+  sed -n '1,5p' "$dir/peer-again.err" >&2 || true
+  exit 1
+fi
+# A plaintext remote endpoint is refused; a signature is not a secret but the body is.
+if "$hub" --data-dir "$dir" peer pair "$team_slug" \
+  --endpoint http://peer.example --public-key \
+  3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c \
+  >/dev/null 2>"$dir/peer-plain.err"; then
+  echo "$prog: a plaintext remote peer was paired" >&2
+  exit 1
+fi
+"$hub" --data-dir "$dir" peer list "$team_slug" >"$dir/peer-list.out" \
+  2>"$dir/peer-list.err" || {
+  echo "$prog: the peer listing failed" >&2
+  sed -n '1,20p' "$dir/peer-list.err" >&2 || true
+  exit 1
+}
+if ! grep -q "$fingerprint" "$dir/peer-list.out"; then
+  echo "$prog: the peer listing does not name the fingerprint" >&2
+  cat "$dir/peer-list.out" >&2 || true
+  exit 1
+fi
+"$hub" --data-dir "$dir" peer revoke "$peer_id" >/dev/null 2>"$dir/peer-revoke.err" || {
+  echo "$prog: the peer was not revoked" >&2
+  sed -n '1,20p' "$dir/peer-revoke.err" >&2 || true
+  exit 1
+}
+"$hub" --data-dir "$dir" peer list "$team_slug" >"$dir/peer-list2.out" 2>/dev/null || true
+if ! grep -q "revoked" "$dir/peer-list2.out"; then
+  echo "$prog: the revoked peer does not say so, and its row must be kept" >&2
+  cat "$dir/peer-list2.out" >&2 || true
+  exit 1
+fi
+
 step "verify the audit chain"
 "$hub" --data-dir "$dir" audit verify >/dev/null 2>&1
 

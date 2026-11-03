@@ -471,6 +471,12 @@ pub enum Command {
         #[command(subcommand)]
         action: PkiAction,
     },
+    /// Federation commands: the other installations a team trusts.
+    Peer {
+        /// The peer action.
+        #[command(subcommand)]
+        action: PeerAction,
+    },
     /// Provider commands.
     Provider {
         /// The provider action.
@@ -506,6 +512,32 @@ pub enum Command {
         /// The goal. The words are joined with spaces.
         #[arg(required = true, trailing_var_arg = true)]
         goal: Vec<String>,
+    },
+}
+
+/// Federation actions.
+#[derive(Clone, Debug, Subcommand)]
+pub enum PeerAction {
+    /// Pair one peer for a team. Its key is public and its private key never moves.
+    Pair {
+        /// The team name or slug.
+        team: String,
+        /// The peer's base URL. `https`, or `http` to a loopback address.
+        #[arg(long)]
+        endpoint: String,
+        /// The peer's Ed25519 verifying key, as 64 hex characters.
+        #[arg(long)]
+        public_key: String,
+    },
+    /// List a team's peers, with the fingerprint of each key.
+    List {
+        /// The team name or slug.
+        team: String,
+    },
+    /// Revoke one peer. Its row is kept so the audit chain still has an answer.
+    Revoke {
+        /// The peer identifier.
+        peer: String,
     },
 }
 
@@ -2681,6 +2713,16 @@ impl Cli {
                 })?;
                 run_review(store.pool(), action, actor).await
             }
+            Command::Peer { action } => {
+                let actor = local_actor().ok_or_else(|| {
+                    AerieError::Config(
+                        "a peer command acts as an account; run it as the owner or name one \
+                         with --as"
+                            .to_owned(),
+                    )
+                })?;
+                run_peer(store.pool(), action, actor).await
+            }
             Command::Machine { action } => run_machine(&data_dir, store.pool(), action).await,
             Command::Desktop { action } => {
                 // Resolved here because only these actions name a person.
@@ -3287,6 +3329,64 @@ async fn run_secret(
                 resolved.path,
                 resolved.value.len()
             );
+            Ok(())
+        }
+    }
+}
+
+/// Pairs, lists, or revokes a federated peer.
+async fn run_peer(pool: &sqlx::AnyPool, action: PeerAction, actor: &str) -> Result<()> {
+    match action {
+        PeerAction::Pair {
+            team,
+            endpoint,
+            public_key,
+        } => {
+            let team_id = aerie_store::teams::resolve(pool, &team).await?;
+            let peer = aerie_store::federation::pair(pool, &team_id, &endpoint, &public_key, actor)
+                .await?;
+            append_audit(
+                pool,
+                Some(actor),
+                None,
+                "peer.paired",
+                &json!({
+                    "peer": peer.id,
+                    "team_id": team_id,
+                    "endpoint": peer.endpoint,
+                    // The fingerprint and never the key: a fingerprint is what a person
+                    // reads out loud to confirm a pairing, and the key is long.
+                    "fingerprint": peer.fingerprint,
+                }),
+            )
+            .await?;
+            println!("{}\t{}\t{}", peer.id, peer.endpoint, peer.fingerprint);
+            Ok(())
+        }
+        PeerAction::List { team } => {
+            let team_id = aerie_store::teams::resolve(pool, &team).await?;
+            for peer in aerie_store::federation::peers(pool, &team_id).await? {
+                println!(
+                    "{}\t{}\t{}\t{}",
+                    peer.id,
+                    peer.endpoint,
+                    peer.fingerprint,
+                    if peer.revoked { "revoked" } else { "active" }
+                );
+            }
+            Ok(())
+        }
+        PeerAction::Revoke { peer } => {
+            aerie_store::federation::revoke(pool, &peer).await?;
+            append_audit(
+                pool,
+                Some(actor),
+                None,
+                "peer.revoked",
+                &json!({"peer": peer}),
+            )
+            .await?;
+            println!("{peer} revoked");
             Ok(())
         }
     }

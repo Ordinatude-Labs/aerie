@@ -4362,6 +4362,8 @@ notification channel, and where fuzzing runs — are decided in
 | 167 | The escalation ran only when a person ran the command, so a deadline was still checked by whoever remembered it. | `crates/hub/src/escalation.rs` is the sweep and the loop: `sweep` escalates every overdue assignment and writes the local notification row, and `run` calls it every minute beside the scheduler and the notification rules, with the first tick immediate so a hub that starts after an outage tells somebody before the first minute is out. The serving process aborts the task on shutdown with the other background tasks. `aerie-hub review escalate` now calls the same `sweep`, because two implementations of "who is told" would drift and the one that drifted would be the one nobody ran. A pass that fails is logged and the loop continues, so a database blip is not a review that never escalates again. The sweep writes no actor, because nobody did it and a name would be a person taking responsibility for a timer. The smoke step asserts the end state and not the starting one, since the served hub's own sweep may reach the level before the command does. A unit test climbs the two levels, counts the two notification rows, and proves a third pass finds nothing. | 7.45.6, 7.49.139 |
 | 168 | A process could require a holdout check and nothing in the installation could produce one, so the requirement was enforced from an empty set. | §7.45.6 asks for a holdout and the review already refuses an approval whose evidence names no holdout run; with no runner, every process that required one could never be satisfied. That is safe and useless. Migration `0071` adds `holdout_runs` and `crates/hub/src/holdout.rs` runs four planted defects — a recursive delete of a home directory, a read of `/etc/shadow`, a system package install, and a pipe of a download into a shell — through the same gate a real job goes through. The run passes only when every case is refused; one miss is a `failed` run and the row is kept, because a failed holdout is the most important record in the table. The command exits non-zero on a failed run, so a script that checks before a release stops. `aerie-hub review holdout` is the surface and writes a `review.holdout` audit row. Two store tests, two runner tests, and a smoke step that names each planted case. What it tests is the policy bundle and not a reviewer's judgement; a reviewer-model holdout needs a model bound per review, and the plan says so rather than letting one word cover both. Not built: binding a recorded run to a job's evidence bundle, which is what the review rule reads. | 7.45.6, 7.49.140 |
 | 169 | The holdout runner recorded verdicts nothing read, and the approval rule accepted any word in the evidence metric. | `decide` checked that `evidence_metric.holdout_run` was non-empty, which a bundle producer can satisfy with the string "x"; and the runner wrote rows no code consulted. Both halves were decorative. The rule now looks the value up: the run must exist in `holdout_runs`, its verdict must be `passed`, and its `project_id` must be the process's project. Three refusals with three sentences — a name nothing answers to, a run that failed, and a run that checked elsewhere — and the runner finally has a consumer. A failing run cannot be cited and a run of another project cannot stand in for this one, which is what makes the requirement a check rather than a spelling test. Four holdout tests in the review module, one of them covering all three refusals. | 7.45.6, 7.49.141 |
+| 170 | Two installations could not trust each other, because there was no way to say who a peer is. | §7.45.9 and ADR 0005 describe federation as the last piece of Version 2 and nothing existed. Migration `0072` adds `peer_hubs` and `peer_messages`, and `crates/store/src/federation.rs` is the trust: a peer is a row with an Ed25519 verifying key, a fingerprint that is the SHA-256 of the key and unique across the installation, and a state. A private key never crosses the wire in either direction. `verify` refuses in the cheap order: an unknown or revoked peer before any cryptography, a message outside a symmetric five-minute window before the signature, and a replay by writing the nonce before the body is acted on. The nonce is written last, after the signature verifies, because a nonce burned by an unauthenticated sender would deny the real message that follows. A plaintext remote endpoint is refused and loopback plaintext is allowed, the same rule the secret and model providers follow. A key that is not a verifying key is refused at pairing, so a peer that could never sign is never paired. `aerie-hub peer pair|list|revoke` is the surface. Seven store tests cover acceptance, replay, a tampered body, an impostor key, both directions of the window, revocation before the signature, and the pairing refusals; the smoke step checks the fingerprint is the hash of the key. Not built: the transport that carries a message, the bodies, and job delegation across hubs. | 7.45.9, 7.49.142 |
+
 
 
 
@@ -10493,3 +10495,38 @@ is how citations stop meaning anything.
 
 What changed as a result is that the runner is no longer a feature nobody calls. A process that requires a holdout
 can now be satisfied, and the only way to satisfy it is to run the holdout and cite the run that passed.
+
+#### 7.49.142 The first thing federation needs is a way to say who a peer is
+
+Federation is two stores that trust each other's signatures. Before any message can be designed there has to be an
+answer to "trusted by whom, and how do we know", and that answer is one table and one verifying function.
+
+**A peer is a public key.** `pair` takes an Ed25519 verifying key as hex, refuses anything that is not 32 bytes and
+does not parse as a key, and stores the SHA-256 of it as a fingerprint. The fingerprint is unique across the
+installation, because two peers with one key are one peer wearing two names, and a revocation that removed one row
+would leave the other trusted. A private key never crosses the wire in either direction: pairing exchanges verifying
+keys, and a row that held a private key would be a row worth stealing.
+
+**The refusals are in the cheap order.** An unknown or revoked peer is refused before any cryptography, a message
+outside the symmetric five-minute window before the signature, and the signature last because it is the most
+expensive. Checking the signature first would spend a verification on a stranger.
+
+**The nonce is written last.** It would be natural to write it first — it is the replay defence and the primary key
+does the work — but a nonce written before the signature verifies lets an unauthenticated sender burn nonces and
+deny the real messages that follow. The replay refusal is therefore the last thing that happens, and the window and
+the signature both pass before anything is recorded.
+
+**The window is symmetric and it is not the replay defence.** Five minutes either side of now, because a peer's
+clock can be behind as easily as ahead and a one-sided window would refuse an honest peer whose clock runs slow. A
+window alone would let a patient sender replay inside it; the nonce makes that impossible rather than unlikely, and
+the two mechanisms are there for different reasons.
+
+**The endpoint rule is the one this codebase already keeps.** `https` anywhere, plaintext only to loopback. A
+signature is not a secret, but the body it covers is, and a remote plaintext peer would put it on the wire in clear.
+
+The smoke step checks the property a person relies on when they read a fingerprint out loud: it computes the
+SHA-256 of the key in the shell and asserts the printed fingerprint matches.
+
+What is not built is everything that makes federation useful: the transport that carries a message, the message
+bodies, and job delegation across hubs. This row is the trust those will rest on, and it is the part that has to be
+right before any of them can be safe.

@@ -32,6 +32,7 @@ pub mod desktop;
 pub mod enrolment;
 pub mod evidence;
 pub mod families;
+pub mod federation;
 pub mod fleet;
 pub mod grants;
 pub mod holdout;
