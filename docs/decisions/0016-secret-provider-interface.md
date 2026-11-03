@@ -1,7 +1,7 @@
 # 0016: Secret providers are one interface with several backends
 
-Status: accepted (Phase 4). The first two backends — the age file and the plain
-local file — are built; the network backends are not.
+Status: accepted (Phase 4). The age file, the plain local file, and Vault/OpenBao
+KV v2 are built; the other network backends are not.
 
 Parent: [docs/README.md](../README.md).
 

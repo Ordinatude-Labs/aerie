@@ -70,6 +70,12 @@ cat /etc/aerie/age-identity | aerie-hub --data-dir /var/lib/aerie secret add tea
 aerie-hub --data-dir /var/lib/aerie secret list
 aerie-hub --data-dir /var/lib/aerie secret check team-age
 aerie-hub --data-dir /var/lib/aerie secret resolve secret://team-age/DB/password
+
+# A Vault or OpenBao KV v2 secret. The token is the credential, and the field is
+# part of the reference because KV v2 returns an object.
+printf '%s\n' "$VAULT_TOKEN" | aerie-hub --data-dir /var/lib/aerie secret add team-vault \
+  --kind vault --host vault.internal:8200 --allow-vault DB --credential-stdin
+aerie-hub --data-dir /var/lib/aerie secret resolve 'secret://team-vault/DB/app#password'
 ```
 
 `resolve` prints the provider, the path, and the number of bytes. It never prints the value, so
@@ -81,9 +87,14 @@ a resolution is proved without a terminal becoming a copy of the secret.
 | Budget | `--rate-limit` resolutions a minute per provider and path, counted in this process |
 | Credential | Sealed with the master key, opened only to the backend, never part of a record |
 | Audit | `secret.resolved` holds the provider, the kind, the path, and the size; `secret.refused` adds the reason. Neither holds a value |
+| Transport | A loopback host is plaintext; a remote host is TLS with the public roots. A remote plaintext target cannot be configured |
 
 A backend that is not built refuses with that reason. The record is still stored, so the record
 does not have to be recreated when the backend lands.
+
+The Vault path is `<mount>/<path>#<field>`: the mount is the first segment and the field is
+what KV v2 returns inside its object. A Vault check calls `/v1/sys/health` and treats active and
+standby as healthy.
 
 The budget is per process, like an API key's bucket: a restart refills it, and two hubs on one
 store count separately.

@@ -4340,6 +4340,7 @@ notification channel, and where fuzzing runs — are decided in
 | 145 | Two capture tests failed on Windows because their helper ran `touch`. | `filetime_set` in `crates/agent/src/capture.rs` shelled out to `touch -d @<seconds>`, which Windows does not have, so `an_old_frame_is_pruned` and `a_quarantined_frame_has_minutes_and_a_kept_one_has_a_day` failed on that host and the Windows suite could not be trusted. The helper now opens the file and calls `File::set_modified`, which is the standard library call and works on both platforms; both tests pass on Windows. | 7.49.117 |
 | 146 | The product had no way to resolve a secret from a backend, and the provider design was a paragraph. | §7.21 listed `1password`, `vault`, the cloud managers, `local_file`, and `env`, and the build had none of them: the injector could hand over a value a caller already held, and nothing could turn `secret://<provider>/<path>` into one. Migration `0064` adds `secret_providers` and `secret_provider_health`; `crates/store/src/secrets.rs` holds the record, the closed kind set, the reference parser, the allowlist rule, the health history, and the audit of every change; `crates/hub/src/secrets.rs` is the one resolver, with the age and `local_file` backends, a per-provider and per-path minute budget, and refusal reasons that name the rule. `aerie-hub secret add\|list\|enable\|disable\|check\|resolve` is the surface, and `resolve` prints the size and never the value. 14 store tests, 8 resolver tests, and a run that added a provider, resolved 7 bytes, refused an unlisted path, checked, disabled, and showed the export holds no plaintext. The network backends refuse by name until they are built. | 7.21, 7.49.118 |
 | 147 | The hub's debug binary overflowed its stack on Windows before it parsed anything, so every command failed there. | `aerie-hub.exe --version` panicked with "thread 'main' has overflowed its stack" on Windows, and `--help`, `machine --help`, and every subcommand did the same, while the release build worked. The crash was at the top of `main`, before a subcommand ran: the clap command tree for this binary does not fit the 1 MB Windows main-thread stack in a debug build. `main` now spawns one named thread with a stated 16 MiB stack and runs the parser and the command there, so the size is ours rather than the platform's, and a panic in the command still becomes a failed exit code. Proved on the debug binary: `--version`, `--help`, and a full `store init` → `secret add` → `secret resolve` run all answer on Windows. 339 hub tests, clippy, and fmt pass. | 7.49.119 |
+| 148 | The first open-source network provider was a stored record that refused every reference, so the free path was a local file only. | ADR 0016 puts Vault/OpenBao KV v2 third, and the resolver refused it with `not built`. `crates/hub/src/http.rs` is now the one transport for a security-sensitive read: a loopback host is plaintext, a remote host is TLS with the public roots, a remote plaintext target cannot be expressed, and the response has a cap, a line cap, a timeout, and chunked framing. `crates/hub/src/vault.rs` reads KV v2 at `/v1/<mount>/data/<path>` with the token in `X-Vault-Token`, parses `<mount>/<path>#<field>` because KV v2 returns an object, refuses a non-string field, and reports 403, 404, and 5xx with the status and the server's message. Health is `/v1/sys/health`, with active and standby both healthy. 6 module tests over a real loopback server, and a live run that resolved a 7-byte field and reported health `ok`. | 7.21, 7.49.120 |
 #### 7.49.3 Rules a later phase must not undo
 
 1. A job is an argument vector. A shell string goes to the classifier as a string and is R3 by default.
@@ -9830,3 +9831,35 @@ that looked like a fix.
 
 The proof is the debug binary on Windows: `--version`, `--help`, and a real `store init` →
 `secret add` → `secret resolve` run all answer.
+
+#### 7.49.120 The provider that had to speak HTTP
+
+The first network secret backend was a record and a refusal. The resolver could read a file and
+could say "not built", and the free and open-source network path — Vault or OpenBao — was the
+one an operator with no SaaS account would reach for. Making it real meant writing the HTTP
+client the hub did not have for this purpose, and the client is where the security lives.
+
+The transport is one module, `crates/hub/src/http.rs`. It decides the scheme from the host: a
+loopback target is plaintext because the traffic never leaves the machine, and any other target
+is TLS with the public roots; a remote plaintext target cannot be expressed. It caps the
+response, the header line, and the time, and it decodes chunked framing rather than assuming a
+content length, because a proxy in front of Vault may choose either. A body above the cap is a
+refusal and never a truncation.
+
+The backend is `crates/hub/src/vault.rs`. KV version 2 answers one secret as an object with
+several fields, so the reference carries the field: `<mount>/<path>#<field>`. The mount is the
+first segment, which is what the provider's vault allowlist already matches, and the field is
+selected after the JSON parses. A field that is not a string is refused rather than serialized,
+because a secret that reaches a process as JSON is not the shape the injector writes. The token
+travels in `X-Vault-Token` and nowhere else; the URL, the error, and the audit row do not hold
+it. A 403, a 404, and a 5xx keep their status and the server's first message, so an operator can
+tell a wrong token from a missing path.
+
+Health is a separate request. `/v1/sys/health` is unauthenticated, so the check sends no token,
+and active and standby are both healthy: a standby that answers is a working provider, and
+calling it unhealthy would make a two-node deployment look broken.
+
+The proof is six tests against a real loopback server — a header assertion, a chunked body, a
+403, a missing field, a missing secret, malformed paths, and health — plus a live run that added
+the provider, resolved a 7-byte field, and checked `ok`. What is still missing is the wire from
+an agent to this resolver; the resolver, the allowlist, and the audit row are the parts it needs.

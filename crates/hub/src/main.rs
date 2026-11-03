@@ -18,6 +18,7 @@ mod caldav;
 mod cli;
 mod cron;
 mod hooks;
+mod http;
 mod hub_lease;
 mod imap;
 mod inject;
@@ -34,6 +35,7 @@ mod smtp;
 mod tasks;
 mod tls;
 mod transport;
+mod vault;
 mod whatif;
 
 use std::process::ExitCode;

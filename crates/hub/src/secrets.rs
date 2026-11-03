@@ -255,6 +255,12 @@ async fn read(
             let text = read_plain_file(&provider.path)?;
             lookup(&text, &reference.path)
         }
+        Kind::Vault => {
+            let token = credential.ok_or_else(|| {
+                AerieError::Invalid("a Vault provider needs its token".to_owned())
+            })?;
+            crate::vault::resolve(&provider.host, &token, &reference.path).await
+        }
         Kind::Env => std::env::var(&reference.path)
             .map(SecretValue::new)
             .map_err(|_| {
@@ -350,6 +356,7 @@ async fn check_one(
             read_age_file(&provider.path, &identity).map(|_| ())
         }
         Kind::LocalFile | Kind::Env => Ok(()),
+        Kind::Vault => crate::vault::health(&provider.host).await,
         other => Err(AerieError::Config(format!(
             "the {} backend is not built yet",
             other.as_str()
@@ -576,16 +583,16 @@ mod tests {
     async fn a_backend_that_is_not_built_refuses_by_name() {
         let store = Store::open_memory().await.unwrap();
         let sealer = sealer();
-        let sealed = sealer.seal("vault-token").unwrap();
+        let sealed = sealer.seal("bw-token").unwrap();
         secrets::create(
             store.pool(),
             &NewProvider {
-                name: "vault",
-                kind: Kind::Vault,
+                name: "bw",
+                kind: Kind::Bitwarden,
                 auth_mode: "",
                 sealed_credential: &sealed,
                 path: "",
-                host: "vault.test:8200",
+                host: "bw.test:443",
                 allowed_vaults: &["DB".to_owned()],
                 allowed_items: &[],
                 rate_limit_per_min: 30,
@@ -595,18 +602,12 @@ mod tests {
         .await
         .unwrap();
 
-        let error = resolve(
-            store.pool(),
-            &sealer,
-            "secret://vault/DB/password",
-            None,
-            None,
-        )
-        .await
-        .unwrap_err();
+        let error = resolve(store.pool(), &sealer, "secret://bw/DB/password", None, None)
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("not built"), "{error}");
         assert_eq!(
-            check(store.pool(), &sealer, "vault").await.unwrap(),
+            check(store.pool(), &sealer, "bw").await.unwrap(),
             HealthStatus::Refused
         );
         store.close().await;

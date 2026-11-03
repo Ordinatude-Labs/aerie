@@ -1,0 +1,430 @@
+//! One HTTP request, with the limits a security-sensitive read needs.
+//!
+//! The hub reaches a few services itself: a CalDAV collection, an SMTP and an IMAP
+//! server, and now a Vault or OpenBao. Each has its own protocol code, but the
+//! transport questions are the same, and they are the ones that go wrong: a
+//! remote host must be TLS, a plaintext remote target is refused, the response has
+//! a cap and never a truncation, and a request has a timeout.
+//!
+//! This module is the transport only. It does not decide what a status means to
+//! the caller; it returns the code and the body.
+
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use aerie_core::{AerieError, Result};
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, RootCertStore};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+use tokio_rustls::TlsConnector;
+
+/// The default time that a connection attempt may take.
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// The default time that one request and its response may take.
+pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+/// The default maximum length of a response, in bytes.
+pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+/// The default maximum length of one header line, in bytes.
+pub const DEFAULT_MAX_LINE: usize = 8 * 1024;
+
+/// Where one request goes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Target {
+    /// The host name or address.
+    pub host: String,
+    /// The port.
+    pub port: u16,
+    /// True when the connection uses TLS.
+    pub tls: bool,
+}
+
+impl Target {
+    /// Parses one `host:port` authority.
+    ///
+    /// A loopback host is reached in plaintext, because the traffic never leaves
+    /// the machine. Any other host is reached over TLS with the public roots. A
+    /// remote plaintext target cannot be expressed, and that is the point.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AerieError::Config`] when the authority has no port, a port that
+    /// is not a number, port zero, or a scheme.
+    pub fn parse(authority: &str) -> Result<Self> {
+        let authority = authority.trim();
+        if authority.contains("://") || authority.contains('/') {
+            return Err(AerieError::Config(
+                "a target is host:port, with no scheme and no path".to_owned(),
+            ));
+        }
+        let (host, port) = authority.rsplit_once(':').ok_or_else(|| {
+            AerieError::Config(format!("{authority:?} names no port; use host:port"))
+        })?;
+        if host.is_empty() {
+            return Err(AerieError::Config(format!("{authority:?} names no host")));
+        }
+        let port: u16 = port.parse().map_err(|_| {
+            AerieError::Config(format!("{authority:?} has a port that is not a number"))
+        })?;
+        if port == 0 {
+            return Err(AerieError::Config(format!("{authority:?} has port zero")));
+        }
+        let tls = !is_loopback_host(host);
+        Ok(Self {
+            host: host.to_owned(),
+            port,
+            tls,
+        })
+    }
+}
+
+/// The limits of one exchange.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Limits {
+    /// The time that the connection and the TLS handshake may take.
+    pub connect_timeout: Duration,
+    /// The time that the request and its response may take.
+    pub command_timeout: Duration,
+    /// The maximum length of the response, in bytes.
+    pub max_response_bytes: usize,
+    /// The maximum length of one line in the response head, in bytes.
+    pub max_line: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            command_timeout: DEFAULT_COMMAND_TIMEOUT,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            max_line: DEFAULT_MAX_LINE,
+        }
+    }
+}
+
+/// One response from the server.
+pub struct Response {
+    /// The status code.
+    pub status: u16,
+    /// The body, after the framing is removed.
+    pub body: Vec<u8>,
+}
+
+/// Builds one `GET` request with no body.
+///
+/// The headers are written in the order given, so a caller cannot smuggle a line
+/// break into a name or a value: both are checked here.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when a header name or value holds a control
+/// character, or when the path holds a space or a control character.
+pub fn get_request(target: &Target, path: &str, headers: &[(&str, &str)]) -> Result<Vec<u8>> {
+    if path
+        .chars()
+        .any(|c| c.is_control() || c == ' ' || c == '\r' || c == '\n')
+    {
+        return Err(AerieError::Invalid(
+            "a request path holds a space or a control character".to_owned(),
+        ));
+    }
+    let host = if target.host.contains(':') {
+        format!("[{}]:{}", target.host, target.port)
+    } else {
+        format!("{}:{}", target.host, target.port)
+    };
+    let mut request = format!(
+        "GET {path} HTTP/1.1\r\n\
+         Host: {host}\r\n\
+         Accept: application/json\r\n\
+         Connection: close\r\n"
+    );
+    for (name, value) in headers {
+        if name.is_empty()
+            || name.chars().any(|c| c.is_control() || c == ':')
+            || value.chars().any(char::is_control)
+        {
+            return Err(AerieError::Invalid(
+                "a request header holds a character it cannot carry".to_owned(),
+            ));
+        }
+        request.push_str(name);
+        request.push_str(": ");
+        request.push_str(value);
+        request.push_str("\r\n");
+    }
+    request.push_str("\r\n");
+    Ok(request.into_bytes())
+}
+
+/// Sends one request and reads the response, within the limits.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Config`] when the host cannot be a TLS server name,
+/// [`AerieError::Storage`] when the connection fails, and
+/// [`AerieError::Protocol`] when the response is malformed or above a cap.
+pub async fn exchange(target: &Target, limits: &Limits, request: &[u8]) -> Result<Response> {
+    let mut stream = connect(target, limits).await?;
+    timeout(limits.command_timeout, async {
+        stream
+            .write_all(request)
+            .await
+            .map_err(|error| io_error("send the request", &error))?;
+        stream
+            .flush()
+            .await
+            .map_err(|error| io_error("send the request", &error))?;
+        read_response(&mut stream, limits).await
+    })
+    .await
+    .map_err(|_| timeout_error("read the response", limits))?
+}
+
+/// A stream that may or may not be encrypted.
+trait IoStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> IoStream for T {}
+
+async fn connect(target: &Target, limits: &Limits) -> Result<Box<dyn IoStream>> {
+    let host = target.host.clone();
+    let port = target.port;
+    let tls = target.tls;
+    let attempt = async move {
+        let tcp = TcpStream::connect((host.as_str(), port))
+            .await
+            .map_err(|error| io_error("connect", &error))?;
+        let _ = tcp.set_nodelay(true);
+        if !tls {
+            // The host is loopback, so the traffic never leaves the machine.
+            return Ok(Box::new(tcp) as Box<dyn IoStream>);
+        }
+        let connector = TlsConnector::from(Arc::new(client_config()?));
+        let name = ServerName::try_from(host.clone()).map_err(|error| {
+            AerieError::Config(format!("{host} is not a TLS server name: {error}"))
+        })?;
+        let stream = connector
+            .connect(name, tcp)
+            .await
+            .map_err(|error| io_error("TLS", &error))?;
+        Ok(Box::new(stream) as Box<dyn IoStream>)
+    };
+    timeout(limits.connect_timeout, attempt)
+        .await
+        .map_err(|_| timeout_error("connect", limits))?
+}
+
+fn client_config() -> Result<ClientConfig> {
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    Ok(ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth())
+}
+
+/// Returns true when a host is the loopback address or `localhost`.
+#[must_use]
+pub fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<IpAddr>()
+        .is_ok_and(|address| address.is_loopback())
+}
+
+async fn read_response(stream: &mut Box<dyn IoStream>, limits: &Limits) -> Result<Response> {
+    let mut remaining = limits.max_response_bytes;
+    let status_line = read_line(stream, limits, &mut remaining).await?;
+    let mut fields = status_line.split_whitespace();
+    let version = fields.next().unwrap_or_default();
+    if !version.starts_with("HTTP/1.") {
+        return Err(AerieError::Protocol(format!(
+            "the server sent a status line that does not start with HTTP/1.: {}",
+            shorten(&status_line)
+        )));
+    }
+    let status = fields
+        .next()
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| {
+            AerieError::Protocol(format!(
+                "the server sent a status line without a code: {}",
+                shorten(&status_line)
+            ))
+        })?;
+    let mut content_length = None;
+    let mut chunked = false;
+    loop {
+        let line = read_line(stream, limits, &mut remaining).await?;
+        if line.is_empty() {
+            break;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            return Err(AerieError::Protocol(format!(
+                "the server sent a header without a colon: {}",
+                shorten(&line)
+            )));
+        };
+        let name = name.trim().to_ascii_lowercase();
+        if name == "content-length" {
+            content_length = Some(value.trim().parse::<usize>().map_err(|_| {
+                AerieError::Protocol(format!(
+                    "the server sent a content length that does not parse: {}",
+                    shorten(value)
+                ))
+            })?);
+        } else if name == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked") {
+            chunked = true;
+        }
+    }
+    let body = if chunked {
+        read_chunks(stream, limits, &mut remaining).await?
+    } else if let Some(length) = content_length {
+        if length > remaining {
+            return Err(over_cap(limits));
+        }
+        let mut body = vec![0_u8; length];
+        stream
+            .read_exact(&mut body)
+            .await
+            .map_err(|error| io_error("read the body", &error))?;
+        body
+    } else {
+        read_until_close(stream, limits, &mut remaining).await?
+    };
+    Ok(Response { status, body })
+}
+
+async fn read_line(
+    stream: &mut Box<dyn IoStream>,
+    limits: &Limits,
+    remaining: &mut usize,
+) -> Result<String> {
+    let mut line = Vec::new();
+    loop {
+        let mut byte = [0_u8; 1];
+        let read = stream
+            .read(&mut byte)
+            .await
+            .map_err(|error| io_error("read the response", &error))?;
+        if read == 0 {
+            return Err(AerieError::Protocol(
+                "the server closed the connection before a line ended".to_owned(),
+            ));
+        }
+        if *remaining == 0 {
+            return Err(over_cap(limits));
+        }
+        *remaining -= 1;
+        if byte[0] == b'\n' {
+            break;
+        }
+        line.push(byte[0]);
+        if line.len() > limits.max_line {
+            return Err(AerieError::Protocol(format!(
+                "the server sent a line above the cap of {} bytes",
+                limits.max_line
+            )));
+        }
+    }
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    Ok(String::from_utf8_lossy(&line).into_owned())
+}
+
+async fn read_chunks(
+    stream: &mut Box<dyn IoStream>,
+    limits: &Limits,
+    remaining: &mut usize,
+) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    loop {
+        let line = read_line(stream, limits, remaining).await?;
+        let size_text = line.split(';').next().unwrap_or_default().trim();
+        let size = usize::from_str_radix(size_text, 16).map_err(|_| {
+            AerieError::Protocol(format!(
+                "the server sent a chunk size that does not parse: {}",
+                shorten(size_text)
+            ))
+        })?;
+        if size == 0 {
+            loop {
+                let trailer = read_line(stream, limits, remaining).await?;
+                if trailer.is_empty() {
+                    return Ok(body);
+                }
+            }
+        }
+        if size > *remaining {
+            return Err(over_cap(limits));
+        }
+        let mut chunk = vec![0_u8; size];
+        stream
+            .read_exact(&mut chunk)
+            .await
+            .map_err(|error| io_error("read the body", &error))?;
+        *remaining -= size;
+        body.extend_from_slice(&chunk);
+        let ending = read_line(stream, limits, remaining).await?;
+        if !ending.is_empty() {
+            return Err(AerieError::Protocol(
+                "the server sent a chunk that does not end with a line break".to_owned(),
+            ));
+        }
+    }
+}
+
+async fn read_until_close(
+    stream: &mut Box<dyn IoStream>,
+    limits: &Limits,
+    remaining: &mut usize,
+) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    let mut buffer = [0_u8; 8192];
+    loop {
+        let read = stream
+            .read(&mut buffer)
+            .await
+            .map_err(|error| io_error("read the body", &error))?;
+        if read == 0 {
+            return Ok(body);
+        }
+        if read > *remaining {
+            return Err(over_cap(limits));
+        }
+        *remaining -= read;
+        body.extend_from_slice(&buffer[..read]);
+    }
+}
+
+fn over_cap(limits: &Limits) -> AerieError {
+    AerieError::Protocol(format!(
+        "the response is larger than the cap of {} bytes",
+        limits.max_response_bytes
+    ))
+}
+
+fn io_error(step: &str, error: &std::io::Error) -> AerieError {
+    AerieError::Storage(format!("{step}: {error}"))
+}
+
+fn timeout_error(step: &str, limits: &Limits) -> AerieError {
+    AerieError::Storage(format!(
+        "the server did not answer within {:?} while trying to {step}",
+        limits.command_timeout
+    ))
+}
+
+fn shorten(text: &str) -> String {
+    const MAX: usize = 200;
+    if text.len() <= MAX {
+        return text.to_owned();
+    }
+    let mut end = MAX;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &text[..end])
+}
