@@ -4365,6 +4365,8 @@ notification channel, and where fuzzing runs — are decided in
 | 170 | Two installations could not trust each other, because there was no way to say who a peer is. | §7.45.9 and ADR 0005 describe federation as the last piece of Version 2 and nothing existed. Migration `0072` adds `peer_hubs` and `peer_messages`, and `crates/store/src/federation.rs` is the trust: a peer is a row with an Ed25519 verifying key, a fingerprint that is the SHA-256 of the key and unique across the installation, and a state. A private key never crosses the wire in either direction. `verify` refuses in the cheap order: an unknown or revoked peer before any cryptography, a message outside a symmetric five-minute window before the signature, and a replay by writing the nonce before the body is acted on. The nonce is written last, after the signature verifies, because a nonce burned by an unauthenticated sender would deny the real message that follows. A plaintext remote endpoint is refused and loopback plaintext is allowed, the same rule the secret and model providers follow. A key that is not a verifying key is refused at pairing, so a peer that could never sign is never paired. `aerie-hub peer pair|list|revoke` is the surface. Seven store tests cover acceptance, replay, a tampered body, an impostor key, both directions of the window, revocation before the signature, and the pairing refusals; the smoke step checks the fingerprint is the hash of the key. Not built: the transport that carries a message, the bodies, and job delegation across hubs. | 7.45.9, 7.49.142 |
 | 171 | The holdout test asserted an ordering the schema cannot provide, and the gate found it. | `latest` ordered by `created_at DESC, id` and the test wrote two runs in the same second, so which one came back depended on a random UUID: the test passed alone and failed in the gate where the second happened to land differently. Sorting by a random identifier is not a tie-break, it is a coin. `latest` now orders by `created_at DESC, id DESC` and says in its own documentation that two runs made in the same second have no order between them, because the timestamp counts seconds and that is the schema's only clock. A caller that must identify one run cites its identifier, which is what the review rule does; `latest` is for a person reading a project's state. The test now asserts what the table holds — a passed run and a failed run with its missed case — instead of an order it cannot get. | 7.49.143 |
 | 172 | A peer had a key and no way to send it anything. | The trust layer verified a message and no listener accepted one. `POST /federation/message` on the API listener reads an envelope of `peer`, `nonce`, `issued_at`, `body`, and `signature`, verifies it, and dispatches on the `kind` inside the body. The body is a JSON **string** and not a nested object, because the signature covers exact bytes and a nested object would have to be canonicalised identically on both sides before it could be signed; a string makes the bytes signed the bytes verified, with nothing to disagree about. The route sits outside `/v1/`, because that namespace authenticates a client with an API key and a peer authenticates with a signature: they share a listener and nothing else. An unknown `kind` is refused by name, so the surface stays closed by default — `ping` is the only kind this installation accepts, and every future kind has to be added deliberately. The refusal names the reason and never the body. Two tests drive the real listener: a signed ping is answered and its replay refused with the word `replay`, and an unsigned body, a forged signature, and a signed unknown kind are each refused. | 7.45.9, 7.49.144 |
+| 173 | A peer could ping and could not ask or do anything. | Two bodies beyond `ping`. `status` answers with counts — active machines, open jobs, the version — and deliberately no machine identifier: a peer asking whether this installation is alive and busy is not the same request as a machine list, and the second is a privilege nobody has decided to grant. `job.run` carries a machine, an argv, a cwd, and the origin's job identifier. The peer classifies the argv with **its own** bundle, so a peer cannot lower a command's class by asking; a hard deny is refused. Delegation carries R0 and R1 only. R2 and R3 need a per-action approval issued by the hub that owns the machine, and a peer cannot present one this installation issued; queueing the job and letting it wait for an approval nobody will give would leave a job that never runs and a peer that thinks it was accepted. The peer writes the job under its own store and its own audit chain, with `requested_by` empty because a peer is not an account here, and a `job.delegated_in` row naming the origin's job identifier — that pair is what joins two chains, one on each side. A refusal is a 200 with `refused` inside the body, because the message was authentic and the answer is no. Four tests drive the real listener: a status with counts and no identifier, a queued delegation with the origin in the chain, an R2 refusal that leaves no job behind, and a machine that is not active here. | 7.45.9, 7.49.145 |
+
 
 
 
@@ -10583,3 +10585,34 @@ tokens, applied to message contents.
 Both tests drive the real listener rather than calling the handler, because the interesting failures here are in the
 HTTP path: a body over the cap, a method that is not POST, a listener with no store. A handler tested directly would
 prove the logic and not the endpoint.
+
+#### 7.49.145 The delegation that carries only what needs no approval anywhere
+
+A peer could ping. Two bodies change that, and each one is mostly a decision about what *not* to carry.
+
+**`status` answers with counts.** Active machines, open jobs, the version. It does not list machines, and the
+restriction is the interesting part: "is this installation alive and busy" and "what machines does it have" are
+different requests, and only the first is something a pairing implies. A test asserts the answer contains no machine
+identifier, because a leak here would be the kind that looks like a feature request.
+
+**`job.run` carries a job, and only one class of job.** The peer classifies the argv with its own bundle, so a peer
+cannot lower a command's class by asking; a hard deny is refused. But the real line is drawn above that: delegation
+carries R0 and R1 only.
+
+R2 and R3 need a per-action approval issued by the hub that owns the machine. A peer cannot present one this
+installation issued, and the alternative to refusing is worse than it looks — queue the job, let it sit in `queued`
+for ever, and return a job identifier that says it was accepted. The peer would believe it had delegated work, the
+work would never run, and nothing would say why. So the refusal is immediate and names the remedy: ask the owner here
+to allow it.
+
+**Two chains, joined by a row on each side.** The peer writes the job under its own store and its own hash-chained
+audit, with `requested_by` empty because a peer is not an account here — borrowing the owner's name would put a person
+on a row they did not write. The origin's job identifier goes into a `job.delegated_in` row, and that pair is the
+join. Neither chain claims the other's custody, which is the only arrangement that survives one hub being offline.
+
+**A refusal is a 200 with `refused` in the body.** The message was authentic and the answer is "no". Returning an
+HTTP error would make a policy decision look like a transport failure, and a peer would retry it.
+
+What is not built is the client that sends these bodies and the `peer_jobs` table that records what was delegated. The
+serving half is complete and tested through the real listener; the sending half is the next row, and until it exists
+these bodies are reachable by anything that can sign, which is the honest description.

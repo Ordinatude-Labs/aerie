@@ -1940,11 +1940,151 @@ async fn federation_message(pool: Option<&AnyPool>, raw: &[u8], end: usize) -> R
     };
     match kind.kind.as_str() {
         "ping" => json_response(200, &json!({"ok": true, "peer": envelope.peer})),
+        "status" => match peer_status(pool).await {
+            Ok(answer) => json_response(200, &answer),
+            Err(error) => error_response(ApiErrorCode::Internal, error.message()),
+        },
+        "job.run" => match delegate(pool, &envelope.body).await {
+            Ok(answer) => json_response(200, &answer),
+            // A refused delegation is a 200 with a refusal inside it: the message was
+            // authentic and the answer is "no", which is not an HTTP error.
+            Err(error) => json_response(200, &json!({"refused": error.message()})),
+        },
         other => error_response(
             ApiErrorCode::InvalidRequest,
             format!("{other:?} is not a message kind this installation accepts"),
         ),
     }
+}
+
+/// Counts what a peer may ask about without naming anything it does not own.
+///
+/// The answer is deliberately coarse: a number of machines and a number of open jobs.
+/// A peer that wants to see a machine list is asking for a privilege this installation
+/// has not decided to give, and a count answers "are you alive and busy" without it.
+async fn peer_status(pool: &AnyPool) -> aerie_core::Result<serde_json::Value> {
+    let machines: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM machines WHERE status = 'active'")
+        .fetch_one(pool)
+        .await?;
+    let jobs: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM jobs WHERE status IN ('queued', 'running')")
+            .fetch_one(pool)
+            .await?;
+    Ok(json!({
+        "machines": machines,
+        "jobs_open": jobs,
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
+}
+
+/// What one peer asks another to run.
+#[derive(serde::Deserialize)]
+struct DelegateRequest {
+    /// The machine on this installation that should run it.
+    machine: String,
+    /// The argument vector. Never a shell string.
+    argv: Vec<String>,
+    /// The working directory on this installation.
+    cwd: String,
+    /// The requesting hub's job identifier, echoed back so a log can be joined.
+    #[serde(default)]
+    origin_job: String,
+}
+
+/// Accepts a delegated job and queues it on this installation.
+///
+/// # The policy is this installation's
+///
+/// A peer cannot raise a job's class by asking. The argv is classified here, by this
+/// hub's bundle, and the answer is a refusal for anything a hard deny covers.
+///
+/// # Only work that needs no approval anywhere
+///
+/// R2 and R3 need a per-action approval from the owner of the machine. An approval is
+/// issued by the hub that owns the machine, and a peer cannot present one that this
+/// installation issued; queueing the job and letting it wait for an approval nobody
+/// will give would leave a job that never runs and a peer that thinks it was accepted.
+/// So delegation carries R0 and R1 only, and an R2 request is refused with a sentence
+/// that says the peer must ask a person here.
+///
+/// # Errors
+///
+/// Returns the refusal when the body is not a request, when the argv is refused, when
+/// the class needs an approval, or when the machine is not active here.
+async fn delegate(pool: &AnyPool, body: &str) -> aerie_core::Result<serde_json::Value> {
+    use aerie_policy::{CapabilitySet, Classified, PolicyBundle, PolicyEngine};
+    let request: DelegateRequest = serde_json::from_str(body)
+        .map_err(|e| AerieError::Invalid(format!("the job.run body is not a request: {e}")))?;
+    if request.argv.is_empty() {
+        return Err(AerieError::Invalid(
+            "a delegated job names an argument vector".to_owned(),
+        ));
+    }
+    if request.cwd.trim().is_empty() {
+        return Err(AerieError::Invalid(
+            "a delegated job names a working directory".to_owned(),
+        ));
+    }
+    let bundle = PolicyBundle::from_json(crate::cli::DEFAULT_POLICY_BUNDLE)?;
+    let capabilities = CapabilitySet::baseline();
+    let engine = PolicyEngine::new(&bundle, &capabilities);
+    let classified = engine.classify(&request.argv)?;
+    if let Classified::HardDeny(reason) = classified {
+        return Err(AerieError::PolicyDenied(format!(
+            "this installation refuses that command: {reason}"
+        )));
+    }
+    let risk = classified.risk();
+    if risk.always_needs_approval() {
+        return Err(AerieError::PolicyDenied(format!(
+            "the command is {} and needs an approval issued by this installation; a peer              cannot present one, so ask the owner here to allow it",
+            risk.label()
+        )));
+    }
+    let active: Option<String> =
+        sqlx::query_scalar("SELECT id FROM machines WHERE id = $1 AND status = 'active'")
+            .bind(&request.machine)
+            .fetch_optional(pool)
+            .await?;
+    if active.is_none() {
+        return Err(AerieError::NotFound(format!(
+            "an active machine {} on this installation",
+            request.machine
+        )));
+    }
+    let job_id = uuid::Uuid::new_v4().to_string();
+    aerie_store::jobs::create_job(
+        pool,
+        &aerie_store::jobs::NewJob {
+            machine_id: &request.machine,
+            conversation_id: None,
+            argv: &request.argv,
+            cwd: &request.cwd,
+            env_json: "{}",
+            risk_class: risk.as_str(),
+            network_policy: "none",
+            // The peer is not an account here, so the row names nobody rather than
+            // borrowing the owner's name. `origin_job` is what joins the two chains.
+            requested_by: None,
+            container: None,
+        },
+        &job_id,
+    )
+    .await?;
+    aerie_store::append_audit(
+        pool,
+        None,
+        None,
+        "job.delegated_in",
+        &json!({
+            "job_id": job_id,
+            "origin_job": request.origin_job,
+            "machine": request.machine,
+            "risk_class": risk.as_str(),
+        }),
+    )
+    .await?;
+    Ok(json!({"job": job_id, "risk_class": risk.as_str()}))
 }
 
 /// The envelope a peer sends.
@@ -1959,6 +2099,9 @@ struct FederationEnvelope {
 }
 
 /// The part of the body this installation dispatches on.
+///
+/// The rest of the body is parsed by the handler that needs it, so a kind that does not
+/// exist cannot fail a parse that a real kind would pass.
 #[derive(serde::Deserialize)]
 struct FederationBody {
     kind: String,
@@ -3090,6 +3233,162 @@ mod tests {
                 .as_str()
                 .unwrap_or_default()
                 .contains("not a message kind"),
+            "the refusal says something else: {answer}"
+        );
+        store.close().await;
+    }
+
+    /// A listener over a store with one paired peer and one active machine.
+    async fn federation_listener() -> (
+        aerie_store::Store,
+        ed25519_dalek::SigningKey,
+        String,
+        SocketAddr,
+    ) {
+        let (store, signing, peer) = paired_peer().await;
+        aerie_store::jobs::ensure_local_machine(store.pool(), "machine-1")
+            .await
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut state = Fake::with_reply("unused");
+        state.pool = Some(store.pool().clone());
+        let state = std::sync::Arc::new(state);
+        let options = std::sync::Arc::new(canonical_options(Options::default()).await.unwrap());
+        tokio::spawn(serve_listener(listener, state, None, options));
+        (store, signing, peer, address)
+    }
+
+    /// Posts one signed body and returns the answer.
+    async fn post_signed(
+        address: SocketAddr,
+        signing: &ed25519_dalek::SigningKey,
+        peer: &str,
+        nonce: &str,
+        body: &str,
+    ) -> serde_json::Value {
+        let now = aerie_core::now_unix();
+        let envelope = envelope(signing, peer, nonce, now, body);
+        let request = head("POST", FEDERATION_PATH, None, envelope.len());
+        let (_, answer) = send(address, &request, envelope.as_bytes()).await;
+        answer
+    }
+
+    #[tokio::test]
+    async fn a_peer_can_ask_for_a_status_and_gets_counts_and_not_a_machine_list() {
+        let (store, signing, peer, address) = federation_listener().await;
+        let answer = post_signed(
+            address,
+            &signing,
+            &peer,
+            "nonce-status",
+            r#"{"kind":"status"}"#,
+        )
+        .await;
+        assert_eq!(
+            answer["machines"], 1,
+            "the status did not count the machine: {answer}"
+        );
+        assert_eq!(answer["jobs_open"], 0);
+        assert!(answer["version"].is_string());
+        // The answer holds no machine identifier, because a count is what this
+        // installation decided to tell a peer.
+        assert!(
+            !answer.to_string().contains("machine-1"),
+            "the status leaked a machine identifier: {answer}"
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_delegated_job_is_queued_under_this_installations_own_chain() {
+        let (store, signing, peer, address) = federation_listener().await;
+        let body = json!({
+            "kind": "job.run",
+            "machine": "machine-1",
+            "argv": ["uname", "-a"],
+            "cwd": "/tmp",
+            "origin_job": "origin-job-7",
+        })
+        .to_string();
+        let answer = post_signed(address, &signing, &peer, "nonce-job", &body).await;
+        let job = answer["job"].as_str().unwrap_or_default().to_owned();
+        assert!(!job.is_empty(), "the delegated job was refused: {answer}");
+        assert_eq!(answer["risk_class"], "R0");
+        // The job exists here, queued, and names no account: a peer is not one.
+        let row =
+            sqlx::query("SELECT machine_id, requested_by, status, model FROM jobs WHERE id = $1")
+                .bind(&job)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        use sqlx::Row as _;
+        assert_eq!(row.try_get::<String, _>("machine_id").unwrap(), "machine-1");
+        assert!(
+            row.try_get::<Option<String>, _>("requested_by")
+                .unwrap()
+                .is_none(),
+            "a delegated job borrowed an account"
+        );
+        assert_eq!(row.try_get::<String, _>("status").unwrap(), "queued");
+        // The origin's identifier is in this installation's audit chain, which is what
+        // joins the two records.
+        let detail: String = sqlx::query_scalar(
+            "SELECT detail_json FROM audit_events WHERE action = 'job.delegated_in'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert!(
+            detail.contains("origin-job-7"),
+            "the chain lost the origin: {detail}"
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn delegation_refuses_work_that_needs_an_approval_issued_here() {
+        let (store, signing, peer, address) = federation_listener().await;
+        // `pip install` is R2: it needs a per-action approval from this installation's
+        // owner, which a peer cannot present.
+        let body = json!({
+            "kind": "job.run",
+            "machine": "machine-1",
+            "argv": ["pip", "install", "requests"],
+            "cwd": "/tmp",
+            "origin_job": "origin-job-8",
+        })
+        .to_string();
+        let answer = post_signed(address, &signing, &peer, "nonce-r2", &body).await;
+        let refused = answer["refused"].as_str().unwrap_or_default();
+        assert!(
+            refused.contains("needs an approval issued by this installation"),
+            "the refusal says something else: {answer}"
+        );
+        // And nothing was queued.
+        let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM jobs")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(queued, 0, "a refused delegation left a job behind");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn delegation_refuses_a_machine_that_is_not_active_here() {
+        let (store, signing, peer, address) = federation_listener().await;
+        let body = json!({
+            "kind": "job.run",
+            "machine": "someone-elses-machine",
+            "argv": ["uname", "-a"],
+            "cwd": "/tmp",
+            "origin_job": "origin-job-9",
+        })
+        .to_string();
+        let answer = post_signed(address, &signing, &peer, "nonce-machine", &body).await;
+        let refused = answer["refused"].as_str().unwrap_or_default();
+        assert!(
+            refused.contains("an active machine"),
             "the refusal says something else: {answer}"
         );
         store.close().await;
