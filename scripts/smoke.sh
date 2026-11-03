@@ -2275,6 +2275,73 @@ if ! grep -q "records no model" "$dir/family-assign.err"; then
   exit 1
 fi
 
+step "an overdue review is escalated once per level and told to somebody"
+# The reviewed project, not the family-separated one: that one refuses an assignment
+# whose job records no model, which is the point of its own step.
+due_job=$review_job
+due_token=$("$hub" --data-dir "$dir" team invite "$team_slug" reviewer \
+  --scope-type project --scope-id "$review_id" --lifetime 3600 \
+  2>"$dir/due-invite.err" | tail -1 | tr -d '\r')
+if [ -z "$due_token" ]; then
+  echo "$prog: no invitation was issued for the reviewed project" >&2
+  sed -n '1,20p' "$dir/due-invite.err" >&2 || true
+  exit 1
+fi
+if ! "$hub" --data-dir "$dir" --as rev1 team accept --token "$due_token" \
+  >/dev/null 2>"$dir/due-accept.err"; then
+  echo "$prog: the reviewer could not take the reviewed project" >&2
+  sed -n '1,20p' "$dir/due-accept.err" >&2 || true
+  exit 1
+fi
+if ! "$hub" --data-dir "$dir" review assign "$review_id" "$due_job" rev1 \
+  --role reviewer --due-at 1 >"$dir/due.out" 2>"$dir/due.err"; then
+  echo "$prog: the overdue assignment was not made" >&2
+  sed -n '1,20p' "$dir/due.err" >&2 || true
+  exit 1
+fi
+"$hub" --data-dir "$dir" review overdue --json >"$dir/overdue.out" \
+  2>"$dir/overdue.err" || {
+  echo "$prog: the overdue listing failed" >&2
+  sed -n '1,20p' "$dir/overdue.err" >&2 || true
+  exit 1
+}
+if ! grep -q '"level":"none"' "$dir/overdue.out"; then
+  echo "$prog: the overdue review was not listed at level none" >&2
+  cat "$dir/overdue.out" >&2 || true
+  exit 1
+fi
+"$hub" --data-dir "$dir" review escalate >"$dir/escalate.out" \
+  2>"$dir/escalate.err" || {
+  echo "$prog: the escalation failed" >&2
+  sed -n '1,20p' "$dir/escalate.err" >&2 || true
+  exit 1
+}
+if ! grep -q "review of job" "$dir/escalate.err"; then
+  echo "$prog: the escalation told nobody" >&2
+  cat "$dir/escalate.err" >&2 || true
+  exit 1
+fi
+if ! grep -q "$due_job" "$dir/escalate.err"; then
+  echo "$prog: the notification does not name the job" >&2
+  cat "$dir/escalate.err" >&2 || true
+  exit 1
+fi
+"$hub" --data-dir "$dir" review escalate >"$dir/escalate2.out" \
+  2>"$dir/escalate2.err" || {
+  echo "$prog: the second escalation failed" >&2
+  sed -n '1,20p' "$dir/escalate2.err" >&2 || true
+  exit 1
+}
+# The second pass reaches the owner, and the third finds nothing: a level is reached
+# once, so a sweep every minute cannot produce a notification storm.
+"$hub" --data-dir "$dir" review escalate >"$dir/escalate3.out" \
+  2>/dev/null || true
+if ! grep -q "no review is past its due time" "$dir/escalate3.out"; then
+  echo "$prog: a fully escalated review was swept again" >&2
+  cat "$dir/escalate3.out" >&2 || true
+  exit 1
+fi
+
 step "verify the audit chain"
 "$hub" --data-dir "$dir" audit verify >/dev/null 2>&1
 

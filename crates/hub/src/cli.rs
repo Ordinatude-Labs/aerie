@@ -1091,6 +1091,18 @@ pub enum ReviewAction {
         #[arg(long, default_value = "")]
         evidence: String,
     },
+    /// List the reviews that are past their due time.
+    Overdue {
+        /// Print one JSON object per assignment, for a script.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Move every overdue review up one level and tell somebody.
+    ///
+    /// The first pass tells the next required role, the second the project owner, and
+    /// a review at the owner level leaves the sweep. Running it twice in a row is
+    /// safe: a level is reached once.
+    Escalate,
     /// Print the review status of one job.
     Status {
         /// The project identifier.
@@ -7762,6 +7774,80 @@ async fn run_review(pool: &sqlx::AnyPool, action: ReviewAction, actor: &str) -> 
             println!("{assignment} {}", decision.as_str());
             Ok(())
         }
+        ReviewAction::Overdue { json } => {
+            for late in aerie_store::reviews::overdue(pool, aerie_core::now_unix()).await? {
+                if json {
+                    println!(
+                        "{}",
+                        json!({
+                            "assignment": late.assignment,
+                            "project_id": late.project_id,
+                            "job_id": late.job_id,
+                            "required_role": late.required_role,
+                            "assignee_user_id": late.assignee_user_id,
+                            "due_at": late.due_at,
+                            "level": late.level.as_str(),
+                        })
+                    );
+                } else {
+                    println!(
+                        "{}\t{}\t{}\t{}\t{}",
+                        late.assignment,
+                        late.job_id,
+                        late.required_role,
+                        late.due_at,
+                        late.level.as_str()
+                    );
+                }
+            }
+            Ok(())
+        }
+        ReviewAction::Escalate => {
+            let now = aerie_core::now_unix();
+            let late = aerie_store::reviews::overdue(pool, now).await?;
+            if late.is_empty() {
+                println!("no review is past its due time");
+                return Ok(());
+            }
+            for assignment in late {
+                let step =
+                    aerie_store::reviews::escalate(pool, &assignment.assignment, now).await?;
+                // The notification is the hub's own: the same audit row the local
+                // transport writes, and the same line on standard error. A sink is a
+                // deployment choice and this is the path that always exists.
+                let note = crate::notify::Notification::new(
+                    "review.escalated",
+                    crate::notify::Severity::Warning,
+                    &step.summary,
+                    None,
+                )?;
+                eprintln!("{}", note.line());
+                append_audit(
+                    pool,
+                    Some(actor),
+                    None,
+                    "notification",
+                    &json!({
+                        "event": note.event,
+                        "severity": note.severity.as_str(),
+                        "summary": note.summary,
+                        "transport": "local",
+                        "assignment": step.assignment,
+                        "level": step.level.as_str(),
+                        "role": step.role,
+                        "project_id": step.project_id,
+                    }),
+                )
+                .await?;
+                println!(
+                    "{}\t{}\t{}",
+                    step.assignment,
+                    step.level.as_str(),
+                    step.role.as_deref().unwrap_or("project owner")
+                );
+            }
+            Ok(())
+        }
         ReviewAction::Status { project, job, json } => {
             let process = aerie_store::reviews::process_of(pool, &project).await?;
             let status = aerie_store::reviews::status(pool, &process.id, &job).await?;
@@ -11121,6 +11207,123 @@ mod tests {
             error.message().contains("reviewer"),
             "the refusal did not name the role: {}",
             error.message()
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_overdue_review_is_escalated_through_the_cli_and_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("aerie.db")).await.unwrap();
+        let owner = bootstrap_owner(store.pool(), "owner", "a long password 1", "Default")
+            .await
+            .unwrap();
+        let actor = owner.user_id.to_string();
+        let team = aerie_store::teams::create(store.pool(), "Lab", "lab", &actor)
+            .await
+            .unwrap();
+        let project = aerie_store::projects::create(store.pool(), "shared")
+            .await
+            .unwrap();
+        aerie_store::teams::share_project(store.pool(), &project.id, &team)
+            .await
+            .unwrap();
+        let reviewer = aerie_store::users::create(
+            store.pool(),
+            "rev",
+            "a long password 2",
+            aerie_store::users::Role::Member,
+        )
+        .await
+        .unwrap();
+        let member =
+            aerie_store::teams::add_member(store.pool(), &team, &reviewer.id.to_string(), "active")
+                .await
+                .unwrap();
+        aerie_store::teams::bind(
+            store.pool(),
+            &team,
+            &member,
+            "reviewer",
+            "project",
+            &project.id,
+            &actor,
+        )
+        .await
+        .unwrap();
+        run_review(
+            store.pool(),
+            ReviewAction::Define {
+                project: project.id.clone(),
+                quorum: 1,
+                roles: vec![],
+                steps: vec!["review".to_owned()],
+                holdout: false,
+                family_separation: false,
+            },
+            &actor,
+        )
+        .await
+        .unwrap();
+        aerie_store::jobs::ensure_local_machine(store.pool(), "machine-1")
+            .await
+            .unwrap();
+        let argv = vec!["true".to_owned()];
+        aerie_store::jobs::create_job(
+            store.pool(),
+            &aerie_store::jobs::NewJob {
+                machine_id: "machine-1",
+                conversation_id: None,
+                argv: &argv,
+                cwd: "/tmp",
+                env_json: "{}",
+                risk_class: "R0",
+                network_policy: "none",
+                requested_by: Some(&actor),
+                container: None,
+            },
+            "job-1",
+        )
+        .await
+        .unwrap();
+        let process = aerie_store::reviews::process_of(store.pool(), &project.id)
+            .await
+            .unwrap();
+        aerie_store::reviews::assign(
+            store.pool(),
+            &process.id,
+            "job-1",
+            &member,
+            "reviewer",
+            "",
+            Some(aerie_core::now_unix() - 60),
+        )
+        .await
+        .unwrap();
+
+        // The sweep reports nothing before it runs and something after.
+        let before = aerie_store::reviews::overdue(store.pool(), aerie_core::now_unix())
+            .await
+            .unwrap();
+        assert_eq!(before.len(), 1);
+        run_review(store.pool(), ReviewAction::Escalate, &actor)
+            .await
+            .unwrap();
+        let after = aerie_store::reviews::overdue(store.pool(), aerie_core::now_unix())
+            .await
+            .unwrap();
+        assert_eq!(after[0].level, aerie_store::reviews::Level::Role);
+        // The notification is a row in the chain, so the escalation is not silent.
+        let note: String = sqlx::query_scalar(
+            "SELECT detail_json FROM audit_events WHERE action = 'notification' \
+             AND detail_json LIKE '%review.escalated%' LIMIT 1",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert!(
+            note.contains("job-1"),
+            "the notification names no job: {note}"
         );
         store.close().await;
     }

@@ -4358,6 +4358,8 @@ notification channel, and where fuzzing runs — are decided in
 | 163 | A smoke run stopped after printing a step heading and nothing else, so the reason was unknowable. | `scripts/smoke.sh` runs under `set -eu`, and one command per step is unguarded with its output redirected: `machine capability grant … proc.pty >>hub.log 2>&1`. When that failed under load the shell exited, the reason went into a log the gate deletes, and the only evidence was a heading. Every other step prints its reason on failure and this one did not, and the difference is invisible until the run stops there. Two fixes, both about evidence rather than the failure: the capability step now prints the reason like its neighbours, and the script carries an ERR trap that names the step the run stopped in, so any unguarded command anywhere reports where it happened. The trap was proved with a four-line script that fails on purpose. | 7.49.135 |
 | 164 | A job whose leader the agent's own sweep collected came back as a runner failure. | The agent is `PR_SET_CHILD_SUBREAPER`, so its orphan sweep can reap the job's leader after a timeout kill; `child.wait()` then answers `ECHILD` and `run` returned `Storage("wait: No child processes")`, which reads as a broken runner and loses the job's real outcome. It surfaced once under load as a failed `a_timeout_kills_the_process`. `reaped_elsewhere` treats `ECHILD` as a leader that is gone: the status is absent, the job's status still comes from the timeout or the cancel, and the exit code and signal are `None` rather than invented. A leader collected by somebody else is not an error about the runner. A unit test pins the mapping and the timeout test passes. | 7.49.136 |
 | 165 | The smoke script's new error trap was rejected by the shell that actually runs it, so the change broke the gate it was meant to explain. | `scripts/smoke.sh` begins `#!/bin/sh` and `scripts/check.sh` executes it as such, which is `dash` here. I added `trap … ERR`, which is a bash extension; `dash` answers `trap: ERR: bad trap` and exits before the first step. The standalone runs I used to check the change said `bash scripts/smoke.sh`, so the interpreter that mattered was never the one I exercised. The trap is now `EXIT`, which is POSIX, fires on the same abort, and tells a failure from a success by its own status. It was proved with a small script under `sh` and then by a full `sh scripts/smoke.sh` run that passed. The lesson is not about `trap`: a script whose shebang names an interpreter must be tested through that shebang, and the gate does exactly what the shebang says. | 7.49.137 |
+| 166 | A review could sit past its due time for a year with the same effect as one a minute old. | `review_assignments.due_at` had existed since the first review slice and nothing read it. Migration `0070` adds `escalation_level` and `escalated_at`, and `crates/store/src/reviews.rs` adds `overdue` and `escalate`: the first sweep tells the next role in the process's own required list, the second tells the project owner, and a review at the owner level leaves the sweep. The level is stored and the next level is written conditionally on the one it expects, so two overlapping sweeps cannot both escalate the same assignment and a sweep every minute cannot make a notification storm. A notification that fails after the level is recorded is a transport failure and not a reason to tell somebody twice. An assignment with no due time is never overdue: a review with no deadline cannot be late. An assignment whose role is not in the required list has no next role, so its first step goes to the owner and its sentence says so. `aerie-hub review overdue` and `review escalate` are the surface, and the escalation writes the same local `notification` audit row the notify command writes, so it is in the chain. Four store tests and a CLI test, and the smoke run proves the two levels and that a third sweep finds nothing. Not built: the timer that runs the sweep and a sink other than the local one. | 7.45.6, 7.49.138 |
+
 
 
 
@@ -10378,3 +10380,31 @@ interpreter the shebang names rather than a fragment.
 The rule worth keeping is narrow and it is about verification rather than about shells: when a script declares an
 interpreter, exercise it through that declaration. `bash scripts/x` is a different program from `scripts/x`, and for
 this file it was different enough to fail the gate on a change that passed locally.
+
+#### 7.49.138 The deadline nobody checked
+
+`due_at` has been on a review assignment since the first review slice and no code read it. A review with a deadline
+was indistinguishable from one without, which makes the deadline a note to nobody.
+
+The rule §7.45.6 asks for has three parts and each one is a decision.
+
+**What "overdue" means.** Past `due_at`, still `assigned`, and not already at the owner level. An assignment with no
+due time is never overdue: a review nobody gave a deadline to cannot be late, and inventing one would notify people
+about a promise they never made.
+
+**Who is told.** The next role in the process's own required list, then the project owner. The list is the process's
+order, so "next" is whatever the people who wrote the process meant rather than an order this code invents. When the
+assignment's role is not in that list there is no next role, and the first step goes to the owner with a sentence
+that says so instead of naming a role nobody wrote down.
+
+**How often.** Never twice at the same level. The level is a column, and the update is conditional on the level it
+expects, so two sweeps that overlap produce one escalation and a "busy" refusal for the loser. That matters more
+than it looks: a sweep is the kind of thing that gets put on a one-minute timer, and a notification storm is how
+people learn to ignore notifications.
+
+The notification is the same local one the `notify` command writes — the same audit row with the same fields — so an
+escalation is in the audit chain and not only on standard error. A sink is a deployment choice; the chain is not.
+
+What is not built is the timer. `review escalate` runs the sweep once, and putting it on a schedule is the next row;
+the honest statement is that a review escalates when somebody or something runs the sweep, and today that is a
+person or a test.

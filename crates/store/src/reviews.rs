@@ -603,6 +603,216 @@ pub async fn decide(
     Ok(())
 }
 
+/// How far one assignment has been escalated.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Level {
+    /// Inside its due time, or it has none.
+    None,
+    /// The next required role of the process has been told.
+    Role,
+    /// The project owner has been told.
+    Owner,
+}
+
+impl Level {
+    /// The level as the schema spells it.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Role => "role",
+            Self::Owner => "owner",
+        }
+    }
+
+    /// Reads a level, or `None` when the text is not one.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "none" => Some(Self::None),
+            "role" => Some(Self::Role),
+            "owner" => Some(Self::Owner),
+            _ => None,
+        }
+    }
+
+    /// The level after this one, if there is one.
+    #[must_use]
+    pub fn next(self) -> Option<Self> {
+        match self {
+            Self::None => Some(Self::Role),
+            Self::Role => Some(Self::Owner),
+            Self::Owner => None,
+        }
+    }
+}
+
+/// One assignment that is past its due time.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Overdue {
+    /// The assignment.
+    pub assignment: String,
+    /// The process it belongs to.
+    pub review_process_id: String,
+    /// The project under review.
+    pub project_id: String,
+    /// The job under review.
+    pub job_id: String,
+    /// The role the assignment was made under.
+    pub required_role: String,
+    /// The account that will decide.
+    pub assignee_user_id: String,
+    /// When the review was due.
+    pub due_at: i64,
+    /// How far it has already been escalated.
+    pub level: Level,
+}
+
+/// Returns the assignments that are past due and still undecided, oldest first.
+///
+/// An assignment with no due time is never overdue: a review that was not given a
+/// deadline cannot be late. The level is whatever the last sweep recorded, so the
+/// caller can tell an assignment that has never been escalated from one that has.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when a query fails.
+pub async fn overdue(pool: &AnyPool, now: i64) -> Result<Vec<Overdue>> {
+    let rows = sqlx::query(
+        "SELECT a.id, a.review_process_id, p.project_id, a.job_id, a.required_role, \
+         a.due_at, a.escalation_level, m.user_id AS assignee_user_id \
+         FROM review_assignments a \
+         JOIN review_processes p ON p.id = a.review_process_id \
+         JOIN team_members m ON m.id = a.assignee_member_id \
+         WHERE a.state = 'assigned' AND a.due_at IS NOT NULL AND a.due_at < $1 \
+         AND a.escalation_level != 'owner' \
+         ORDER BY a.due_at, a.id",
+    )
+    .bind(now)
+    .fetch_all(pool)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let level: String = row.try_get("escalation_level")?;
+        out.push(Overdue {
+            assignment: row.try_get("id")?,
+            review_process_id: row.try_get("review_process_id")?,
+            project_id: row.try_get("project_id")?,
+            job_id: row.try_get("job_id")?,
+            required_role: row.try_get("required_role")?,
+            assignee_user_id: row.try_get("assignee_user_id")?,
+            due_at: row.try_get("due_at")?,
+            level: Level::parse(&level)
+                .ok_or_else(|| AerieError::Storage(format!("{level:?} is not a level")))?,
+        });
+    }
+    Ok(out)
+}
+
+/// Who one escalation step tells, and what it says.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Escalation {
+    /// The assignment that was escalated.
+    pub assignment: String,
+    /// The level it moved to.
+    pub level: Level,
+    /// The role to notify, when the step tells a role rather than the owner.
+    pub role: Option<String>,
+    /// The project the review belongs to.
+    pub project_id: String,
+    /// The job under review.
+    pub job_id: String,
+    /// A sentence for a person.
+    pub summary: String,
+}
+
+/// Moves one overdue assignment up one level and returns who to tell.
+///
+/// The move is written before the notification is attempted, and the write is
+/// conditional on the level it expects, so two sweeps that overlap cannot both
+/// escalate the same assignment to the same level. A notification that then fails is
+/// a failure of the transport and not a reason to notify twice: the record says the
+/// level was reached, and the caller reports the delivery failure.
+///
+/// The next role up is the role after the assignment's own role in the process's
+/// required list. When there is none, or when the level is already `role`, the answer
+/// is the owner of the project's team.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when the assignment is not there,
+/// [`AerieError::Invalid`] when it is already at the last level, and
+/// [`AerieError::Storage`] when a query fails.
+pub async fn escalate(pool: &AnyPool, assignment_id: &str, now: i64) -> Result<Escalation> {
+    let row = sqlx::query(
+        "SELECT a.review_process_id, a.job_id, a.required_role, a.escalation_level, \
+         p.project_id, p.required_roles_json \
+         FROM review_assignments a JOIN review_processes p ON p.id = a.review_process_id \
+         WHERE a.id = $1",
+    )
+    .bind(assignment_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| AerieError::NotFound(format!("review assignment {assignment_id}")))?;
+    let current: String = row.try_get("escalation_level")?;
+    let current = Level::parse(&current)
+        .ok_or_else(|| AerieError::Storage(format!("{current:?} is not a level")))?;
+    let Some(next) = current.next() else {
+        return Err(AerieError::Invalid(
+            "the assignment is already with the project owner".to_owned(),
+        ));
+    };
+    let roles: String = row.try_get("required_roles_json")?;
+    let roles: Vec<String> = serde_json::from_str(&roles)
+        .map_err(|e| AerieError::Storage(format!("the roles are not a list: {e}")))?;
+    let required_role: String = row.try_get("required_role")?;
+    // A step down the required list, when the assignment's role is in it and there is
+    // another role after it. The list is the process's own order, so "next" is
+    // whatever the people who wrote the process meant.
+    let role = if next == Level::Role {
+        roles
+            .iter()
+            .position(|observed| *observed == required_role)
+            .and_then(|at| roles.get(at + 1))
+            .cloned()
+    } else {
+        None
+    };
+    let changed = sqlx::query(
+        "UPDATE review_assignments SET escalation_level = $2, escalated_at = $3 \
+         WHERE id = $1 AND escalation_level = $4",
+    )
+    .bind(assignment_id)
+    .bind(next.as_str())
+    .bind(now)
+    .bind(current.as_str())
+    .execute(pool)
+    .await?;
+    if changed.rows_affected() != 1 {
+        return Err(AerieError::Busy(format!(
+            "another sweep escalated {assignment_id} first"
+        )));
+    }
+    let project_id: String = row.try_get("project_id")?;
+    let job_id: String = row.try_get("job_id")?;
+    let summary = match &role {
+        Some(role) => format!(
+            "the review of job {job_id} is past due and the {role} role has been asked to take it"
+        ),
+        None => format!(
+            "the review of job {job_id} is past due and has reached the project owner of              {project_id}"
+        ),
+    };
+    Ok(Escalation {
+        assignment: assignment_id.to_owned(),
+        level: next,
+        role,
+        project_id,
+        job_id,
+        summary,
+    })
+}
+
 /// Returns the review status of one job.
 ///
 /// The quorum counts distinct members, so two assignments to one person are one
@@ -1648,6 +1858,192 @@ mod tests {
         )
         .await
         .unwrap();
+        f.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_review_past_its_due_time_is_overdue_and_is_escalated_once_per_level() {
+        let f = fixture().await;
+        let process = define(
+            f.store.pool(),
+            &NewProcess {
+                project_id: &f.project,
+                steps: &["review".to_owned(), "sign-off".to_owned()],
+                quorum: 1,
+                required_roles: &["reviewer".to_owned(), "stakeholder".to_owned()],
+                holdout_required: false,
+                require_family_separation: false,
+                updated_by: &f.author_user,
+            },
+        )
+        .await
+        .unwrap();
+        let job = job(&f.store, &f.author_user).await;
+        let due = now_unix() - 60;
+        let assignment = assign(
+            f.store.pool(),
+            &process,
+            &job,
+            &f.reviewer,
+            "reviewer",
+            "",
+            Some(due),
+        )
+        .await
+        .unwrap();
+
+        let late = overdue(f.store.pool(), now_unix()).await.unwrap();
+        assert_eq!(late.len(), 1);
+        assert_eq!(late[0].assignment, assignment);
+        assert_eq!(late[0].level, Level::None);
+
+        // The first step tells the next required role, which is the stakeholder.
+        let step = escalate(f.store.pool(), &assignment, now_unix())
+            .await
+            .unwrap();
+        assert_eq!(step.level, Level::Role);
+        assert_eq!(step.role.as_deref(), Some("stakeholder"));
+        // The same assignment is not overdue at the same level twice.
+        let late = overdue(f.store.pool(), now_unix()).await.unwrap();
+        assert_eq!(late[0].level, Level::Role);
+
+        let step = escalate(f.store.pool(), &assignment, now_unix())
+            .await
+            .unwrap();
+        assert_eq!(step.level, Level::Owner);
+        assert!(step.role.is_none(), "the owner step named a role");
+        // The owner is the last level, so the assignment leaves the sweep.
+        let late = overdue(f.store.pool(), now_unix()).await.unwrap();
+        assert!(late.is_empty(), "a fully escalated review stayed overdue");
+        let refused = escalate(f.store.pool(), &assignment, now_unix()).await;
+        assert!(
+            refused.is_err(),
+            "the assignment was escalated past the owner"
+        );
+        f.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_review_with_no_due_time_is_never_overdue() {
+        let f = fixture().await;
+        let process = define(
+            f.store.pool(),
+            &NewProcess {
+                project_id: &f.project,
+                steps: &["review".to_owned()],
+                quorum: 1,
+                required_roles: &[],
+                holdout_required: false,
+                require_family_separation: false,
+                updated_by: &f.author_user,
+            },
+        )
+        .await
+        .unwrap();
+        let job = job(&f.store, &f.author_user).await;
+        assign(
+            f.store.pool(),
+            &process,
+            &job,
+            &f.reviewer,
+            "reviewer",
+            "",
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            overdue(f.store.pool(), now_unix() + 86_400)
+                .await
+                .unwrap()
+                .is_empty(),
+            "a review with no deadline was overdue"
+        );
+        f.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_decided_review_is_not_overdue() {
+        let f = fixture().await;
+        let process = define(
+            f.store.pool(),
+            &NewProcess {
+                project_id: &f.project,
+                steps: &["review".to_owned()],
+                quorum: 1,
+                required_roles: &[],
+                holdout_required: false,
+                require_family_separation: false,
+                updated_by: &f.author_user,
+            },
+        )
+        .await
+        .unwrap();
+        let job = job(&f.store, &f.author_user).await;
+        let assignment = assign(
+            f.store.pool(),
+            &process,
+            &job,
+            &f.reviewer,
+            "reviewer",
+            "",
+            Some(now_unix() - 60),
+        )
+        .await
+        .unwrap();
+        decide(f.store.pool(), &assignment, Decision::ChangesRequested, "")
+            .await
+            .unwrap();
+        assert!(
+            overdue(f.store.pool(), now_unix())
+                .await
+                .unwrap()
+                .is_empty(),
+            "a decided review was still overdue"
+        );
+        f.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_assignment_whose_role_is_not_in_the_required_list_goes_to_the_owner() {
+        let f = fixture().await;
+        let process = define(
+            f.store.pool(),
+            &NewProcess {
+                project_id: &f.project,
+                steps: &["review".to_owned()],
+                quorum: 1,
+                // The assignment is made under `reviewer`, which this list does not
+                // mention, so there is no "next role" and the owner is the answer.
+                required_roles: &["stakeholder".to_owned()],
+                holdout_required: false,
+                require_family_separation: false,
+                updated_by: &f.author_user,
+            },
+        )
+        .await
+        .unwrap();
+        let job = job(&f.store, &f.author_user).await;
+        let assignment = assign(
+            f.store.pool(),
+            &process,
+            &job,
+            &f.reviewer,
+            "reviewer",
+            "",
+            Some(now_unix() - 60),
+        )
+        .await
+        .unwrap();
+        let step = escalate(f.store.pool(), &assignment, now_unix())
+            .await
+            .unwrap();
+        assert_eq!(step.level, Level::Role);
+        assert!(
+            step.role.is_none(),
+            "a role outside the required list was named"
+        );
+        assert!(step.summary.contains("project owner"));
         f.store.close().await;
     }
 
