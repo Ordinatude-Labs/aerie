@@ -576,6 +576,23 @@ pub enum ProviderAction {
         /// The grant identifier.
         grant: String,
     },
+    /// Set what one model on one provider costs, so a cost cap can be a cap.
+    Price {
+        /// The provider name.
+        name: String,
+        /// The model.
+        #[arg(long)]
+        model: String,
+        /// Millionths of a dollar per million input tokens.
+        #[arg(long)]
+        input_micros_per_million: i64,
+        /// Millionths of a dollar per million output tokens.
+        #[arg(long)]
+        output_micros_per_million: i64,
+        /// A discount in whole percent.
+        #[arg(long, default_value_t = 0)]
+        discount_percent: i64,
+    },
     /// Send one request to a provider, directly and without the broker.
     ///
     /// The key is read from standard input only.
@@ -3450,6 +3467,42 @@ async fn run_provider_rows(
             )
             .await?;
             println!("{grant} revoked");
+            Ok(())
+        }
+        ProviderAction::Price {
+            name,
+            model,
+            input_micros_per_million,
+            output_micros_per_million,
+            discount_percent,
+        } => {
+            let provider = aerie_store::providers::resolve(pool, Some(actor), &name).await?;
+            aerie_store::prices::set(
+                pool,
+                &provider.id,
+                &model,
+                aerie_store::prices::Price {
+                    input_micros_per_million,
+                    output_micros_per_million,
+                    discount_percent,
+                },
+            )
+            .await?;
+            append_audit(
+                pool,
+                Some(actor),
+                None,
+                "provider.priced",
+                &json!({
+                    "provider": name,
+                    "model": model,
+                    "input_micros_per_million": input_micros_per_million,
+                    "output_micros_per_million": output_micros_per_million,
+                    "discount_percent": discount_percent,
+                }),
+            )
+            .await?;
+            println!("{name}\t{model}\tpriced");
             Ok(())
         }
         ProviderAction::Test { .. } => Err(AerieError::Invalid(

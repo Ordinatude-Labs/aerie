@@ -136,11 +136,27 @@ pub async fn call_with_usage(
     }
     .await;
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    // The cost is computed before the audit row so that one row carries both facts:
+    // what the call used and what it will be charged. `None` means the model has no
+    // price, which is a different statement from a price of zero.
+    let cost = match (&result, context.gate, &permit) {
+        (Ok((_, usage)), Some(gate), Some(permit)) => {
+            cost_of(
+                gate.pool,
+                &permit.provider_id,
+                &context.config.model,
+                *usage,
+            )
+            .await
+        }
+        _ => None,
+    };
     audit(
         &context.config.model,
         duration_ms,
         result.is_ok(),
         result.as_ref().ok().map(|(_, usage)| *usage),
+        cost,
     )
     .await;
     let (reply, usage) = result?;
@@ -151,11 +167,32 @@ pub async fn call_with_usage(
     if let (Some(gate), Some(permit)) = (context.gate, &permit)
         && !permit.id.is_empty()
     {
-        let tokens = i64::try_from(usage.input_tokens.saturating_add(usage.output_tokens))
-            .unwrap_or(i64::MAX);
-        aerie_store::grants::charge(gate.pool, &permit.id, tokens, 0, gate.day).await?;
+        let input = i64::try_from(usage.input_tokens).unwrap_or(i64::MAX);
+        let output = i64::try_from(usage.output_tokens).unwrap_or(i64::MAX);
+        let tokens = input.saturating_add(output);
+        let micros = cost.map_or(0, |(micros, _)| micros);
+        aerie_store::grants::charge(gate.pool, &permit.id, tokens, micros, gate.day).await?;
     }
     Ok((reply, usage))
+}
+
+/// Returns the cost of one call and whether a price was found.
+///
+/// The provider is named by its identifier, which comes from the grant that
+/// permitted the call. Resolving it by name would fail for exactly the caller a grant
+/// exists for: the grantee does not own the provider and cannot see it anywhere else.
+async fn cost_of(
+    pool: &AnyPool,
+    provider_id: &str,
+    model: &str,
+    usage: aerie_llm::TokenUsage,
+) -> Option<(i64, bool)> {
+    let input = i64::try_from(usage.input_tokens).unwrap_or(i64::MAX);
+    let output = i64::try_from(usage.output_tokens).unwrap_or(i64::MAX);
+    let micros = aerie_store::prices::cost_micros(pool, provider_id, model, input, output)
+        .await
+        .ok()?;
+    Some((micros.unwrap_or_default(), micros.is_some()))
 }
 
 /// Returns one embedding vector per input through one provider instance.
@@ -181,7 +218,14 @@ pub async fn embed(context: &Context<'_>, input: &[String]) -> Result<Vec<Vec<f3
     }
     .await;
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    audit(&context.config.model, duration_ms, result.is_ok(), None).await;
+    audit(
+        &context.config.model,
+        duration_ms,
+        result.is_ok(),
+        None,
+        None,
+    )
+    .await;
     result
 }
 
@@ -189,17 +233,27 @@ pub async fn embed(context: &Context<'_>, input: &[String]) -> Result<Vec<Vec<f3
 ///
 /// A call with no installed pool writes no row. A failed row write is a
 /// warning, so a provider reply is not lost because the audit log is busy.
-async fn audit(model: &str, duration_ms: u64, ok: bool, usage: Option<aerie_llm::TokenUsage>) {
+async fn audit(
+    model: &str,
+    duration_ms: u64,
+    ok: bool,
+    usage: Option<aerie_llm::TokenUsage>,
+    cost: Option<(i64, bool)>,
+) {
     let Some(pool) = AUDIT_POOL.get() else {
         return;
     };
     let usage = usage.unwrap_or_default();
+    // `priced` is present because "no price" and "a price of zero" are different
+    // facts and the row is the only place the difference survives.
     let detail = json!({
         "model": model,
         "duration_ms": duration_ms,
         "ok": ok,
         "input_tokens": usage.input_tokens,
         "output_tokens": usage.output_tokens,
+        "cost_micros": cost.map_or(0, |(micros, _)| micros),
+        "priced": cost.is_some_and(|(_, priced)| priced),
     });
     if let Err(error) = aerie_store::append_audit(pool, None, None, "provider.call", &detail).await
     {
@@ -362,6 +416,104 @@ mod tests {
             "the owner was refused their own provider: {}",
             error.message()
         );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_priced_call_is_charged_what_the_price_says() {
+        let (store, owner, other) = fixture().await;
+        let team = aerie_store::teams::create(store.pool(), "Lab", "lab", &owner)
+            .await
+            .unwrap();
+        aerie_store::teams::add_member(store.pool(), &team, &other, "active")
+            .await
+            .unwrap();
+        let grant_id = aerie_store::grants::grant(
+            store.pool(),
+            &aerie_store::grants::NewGrant {
+                grantor: &owner,
+                provider_name: "mine",
+                grantee: aerie_store::grants::Grantee::Team(&team),
+                models: &["qwen3-coder".to_owned()],
+                purposes: &[],
+                caps: aerie_store::grants::Caps {
+                    tokens_per_day: None,
+                    tokens_per_month: Some(10_000_000),
+                    // Exactly the cost of one call, so the second is refused.
+                    micros_per_month: Some(3_000_000),
+                },
+                expires_at: aerie_core::now_unix() + 3600,
+            },
+        )
+        .await
+        .unwrap();
+        let provider = aerie_store::providers::resolve(store.pool(), Some(&owner), "mine")
+            .await
+            .unwrap();
+        aerie_store::prices::set(
+            store.pool(),
+            &provider.id,
+            "qwen3-coder",
+            aerie_store::prices::Price {
+                input_micros_per_million: 1_000_000,
+                output_micros_per_million: 2_000_000,
+                discount_percent: 0,
+            },
+        )
+        .await
+        .unwrap();
+        let usage = aerie_llm::TokenUsage {
+            input_tokens: 1_000_000,
+            output_tokens: 1_000_000,
+        };
+        let cost = cost_of(store.pool(), &provider.id, "qwen3-coder", usage)
+            .await
+            .expect("a priced model reported no cost");
+        assert_eq!(cost, (3_000_000, true));
+        aerie_store::grants::charge(store.pool(), &grant_id, 2_000_000, cost.0, DAY)
+            .await
+            .unwrap();
+        let spent: i64 =
+            sqlx::query_scalar("SELECT COALESCE(SUM(cost_micros), 0) FROM grant_usage")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(
+            spent, 3_000_000,
+            "the cost was not recorded against the grant"
+        );
+        // And the monthly cost cap now refuses the next call of that size.
+        let refused = aerie_store::grants::permits(
+            store.pool(),
+            &other,
+            "mine",
+            "qwen3-coder",
+            aerie_store::grants::Purpose::General,
+            DAY,
+        )
+        .await;
+        assert!(refused.is_err(), "the cost cap was not reached");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_unpriced_model_reports_no_cost_rather_than_zero() {
+        let (store, owner, _other) = fixture().await;
+        let provider = aerie_store::providers::resolve(store.pool(), Some(&owner), "mine")
+            .await
+            .unwrap();
+        let cost = cost_of(
+            store.pool(),
+            &provider.id,
+            "qwen3-coder",
+            aerie_llm::TokenUsage {
+                input_tokens: 10,
+                output_tokens: 10,
+            },
+        )
+        .await
+        .expect("the provider is there");
+        assert_eq!(cost, (0, false), "an unpriced model claimed a price");
         store.close().await;
     }
 

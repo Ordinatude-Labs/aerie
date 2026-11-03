@@ -4353,6 +4353,8 @@ notification channel, and where fuzzing runs — are decided in
 | 158 | A member could not use another member's provider at all, and there was no way to say how much. | §7.45.7 says sharing is granting use; migration `0067` adds `provider_grants` and `grant_usage`, and `crates/store/src/grants.rs` is the whole decision. A grant names one provider, the models, the purposes, hard caps, and an expiry; the grantee is a team or one member and exactly one of those columns is set. `permits` is what the router asks before a call and `charge` is the write half, in one transaction, so two calls cannot both read the old total. The refusals are distinct sentences because the caller can act on each: an ungranted model, an ungranted purpose (naming the purposes the grants do allow), and a spent cap that names the grantor to ask. An exhausted grant does not hide a second grant that still has room, and the owner needs no grant for their own provider. Two rules refuse an unbounded decision: no cap at all, and no expiry in the future. Money is an integer of millionths of a dollar rather than a float, because a cap compared with `>=` against a rounded sum can be passed by a fraction. Eleven store tests, a CLI test, and a smoke step that makes a grant, refuses an uncapped one and an unserved model, and revokes. Not built: the router reading `permits`, and cost attribution to the paying member. | 7.45.7, 7.49.130 |
 | 159 | A grant was a record and not an enforcement point, so a member used another member's key by not asking. | `grants::permits` existed and nothing called it. `crate::provider::Context` now carries an optional `Gate` — the pool, the caller, the provider name, the purpose, and the UTC day — and `call_with_usage` asks it before the broker admits the call and charges the grant after the reply, because the token count that passes a cap is the one the call just spent. `embed` asks the same question and is not charged, because a provider reports no token usage for an embedding. The gate is built in `Hub::ask` and `Hub::embed` from the provider row whose address matches the configured base URL, and only when that row belongs to somebody other than the caller. That is the line ADR 0013 draws: a pass-through request spending the hub's own key needs no grant, and a grant governs a member's key. `Api::embed` gained the caller, which it needed: without it the embeddings route was a way to spend another member's credential with no grant at all. Four tests prove the order — refused before any network attempt, permitted past the gate, an owner uncharged, and no gate when the hub spends its own key — and the 58 listening tests still pass. | 7.45.7, 7.49.131 |
 | 160 | A freeze test failed once under load because it asked the kernel a question that another test could answer first. | `the_egress_revoke_runs_before_the_stop` asserted that the kernel reported the stop, using `waitpid(UNTRACED)`. A stop notification is consumed by the first waiter that reaps it, and this test binary runs its tests in parallel threads that share the process, so the notification could be lost to — or taken from — another test's reaper. It passed three times alone and failed once while the machine was at load average 6 with two gates and a smoke run in flight. `wait_stopped` now reads the state from `/proc/<pid>/stat`, which is the same source the freeze report itself uses and has no coupling to who reaps what. Thirteen freeze tests pass five times in a row. | 7.49.132 |
+| 161 | A monthly cost cap could not be reached, because nothing priced a call. | The charge passed zero micro-dollars, so `cost_cap_month_micros` was a cap no call could ever touch. Migration `0068` adds `model_prices` — per provider and per model, in millionths of a dollar per million tokens, as integers — and `crates/store/src/prices.rs` computes one cost with a single multiply and a single divide over `i128`, so a rounding step never accumulates. A discount is a whole percent and is clamped at the write, not read. The call path now computes the cost before the audit row, so one `provider.call` row holds the tokens and the cost, and `priced` beside them: a model with no price is recorded as unpriced and not as free, which are different facts in the only place that spends money. The provider is named by identifier from the grant that permitted the call, because resolving it by name fails for exactly the caller a grant exists for. `aerie-hub provider price` is the surface. Five store tests, two gate tests, and a smoke step that prices a model and refuses a discount over a hundred. | 7.45.7, 7.49.133 |
+
 
 
 
@@ -10239,3 +10241,33 @@ The evidence is thin and it is stated as thin: one failure at load average 6 wit
 flight, three passes alone, and thirteen freeze tests five times in a row afterwards. A flake that is fixed and a
 flake that stopped appearing look the same from here, so the window is widened by reading the state rather than by
 waiting longer.
+
+#### 7.49.133 The cap that nothing could reach
+
+`cost_cap_month_micros` has been in the schema since the grant table and no call could ever touch it, because
+every charge passed zero for the cost. A cap that is structurally unreachable is worse than no cap: it appears in
+the listing, an operator sets one, and it never fires.
+
+The missing input is a price. `model_prices` holds one row per provider and model, in millionths of a dollar per
+million tokens, and the arithmetic is a single multiply and a single divide over `i128`. That is the whole reason
+the column is an integer: `aerie_llm::Pricing` uses `f64` because a published price is a display value, but here
+the result is added to a column and compared with a cap, and a float that rounds down on every call is a cap that
+is passed slowly and by a little. A test multiplies a small call by ten and asserts the integer total, where ten
+float roundings would drift.
+
+Unpriced is not free. A model with no row returns `None`, the charge records zero, and the audit row carries
+`priced: false` beside `cost_micros: 0`. Recording it as a price of zero would make an unpriced model
+indistinguishable from a free local one in the only place that spends money.
+
+The cost is computed before the audit row rather than after the call, so one `provider.call` row holds the tokens
+and the cost together. Splitting them across a row and a usage table would mean an auditor adding two numbers that
+were written at different times.
+
+One detail is worth recording because it was the second time the same mistake appeared. The cost function first
+resolved the provider by name from the gate — and a grantee cannot see the provider by name, because the grant is
+the only reason they can reach it at all. The provider is now named by the identifier on the grant that permitted
+the call. The first occurrence of that mistake was in `permits` itself, which is why the reasoning is the same both
+times: a grant is the permission, so nothing downstream of it may re-ask a question the grant already answered.
+
+What this does not do is price a call that the hub makes on its own key. There is no grant, no charge, and no
+cost: that spend belongs to the installation and the project budgets already account for it in calls and tokens.

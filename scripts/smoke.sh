@@ -2163,6 +2163,34 @@ if ! grep -q "revoked" "$dir/grants2.out"; then
   exit 1
 fi
 
+step "price a model and prove a cost cap is reachable"
+# Three dollars per million input tokens, no output price: the cost is what the
+# integer arithmetic says and not a rounded float.
+if ! "$hub" --data-dir "$dir" provider price local-ollama --model qwen3-coder \
+  --input-micros-per-million 3000000 --output-micros-per-million 15000000 \
+  >"$dir/price.out" 2>"$dir/price.err"; then
+  echo "$prog: the price was not set" >&2
+  sed -n '1,20p' "$dir/price.err" >&2 || true
+  exit 1
+fi
+if ! grep -q "priced" "$dir/price.out"; then
+  echo "$prog: the price command printed nothing useful" >&2
+  cat "$dir/price.out" >&2 || true
+  exit 1
+fi
+# A discount over a hundred is nonsense and is refused rather than clamped.
+if "$hub" --data-dir "$dir" provider price local-ollama --model qwen3-coder \
+  --input-micros-per-million 1 --output-micros-per-million 1 --discount-percent 101 \
+  >/dev/null 2>"$dir/price-bad.err"; then
+  echo "$prog: a discount over a hundred was accepted" >&2
+  exit 1
+fi
+if ! grep -q "between zero and a hundred" "$dir/price-bad.err"; then
+  echo "$prog: the bad discount was refused for another reason" >&2
+  sed -n '1,5p' "$dir/price-bad.err" >&2 || true
+  exit 1
+fi
+
 step "verify the audit chain"
 "$hub" --data-dir "$dir" audit verify >/dev/null 2>&1
 

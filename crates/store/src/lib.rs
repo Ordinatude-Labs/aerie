@@ -48,6 +48,7 @@ pub mod passkey;
 pub mod pki;
 pub mod plugins;
 pub mod pool;
+pub mod prices;
 pub mod projects;
 pub mod providers;
 pub mod recovery;
