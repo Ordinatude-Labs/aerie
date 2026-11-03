@@ -4366,6 +4366,7 @@ notification channel, and where fuzzing runs — are decided in
 | 171 | The holdout test asserted an ordering the schema cannot provide, and the gate found it. | `latest` ordered by `created_at DESC, id` and the test wrote two runs in the same second, so which one came back depended on a random UUID: the test passed alone and failed in the gate where the second happened to land differently. Sorting by a random identifier is not a tie-break, it is a coin. `latest` now orders by `created_at DESC, id DESC` and says in its own documentation that two runs made in the same second have no order between them, because the timestamp counts seconds and that is the schema's only clock. A caller that must identify one run cites its identifier, which is what the review rule does; `latest` is for a person reading a project's state. The test now asserts what the table holds — a passed run and a failed run with its missed case — instead of an order it cannot get. | 7.49.143 |
 | 172 | A peer had a key and no way to send it anything. | The trust layer verified a message and no listener accepted one. `POST /federation/message` on the API listener reads an envelope of `peer`, `nonce`, `issued_at`, `body`, and `signature`, verifies it, and dispatches on the `kind` inside the body. The body is a JSON **string** and not a nested object, because the signature covers exact bytes and a nested object would have to be canonicalised identically on both sides before it could be signed; a string makes the bytes signed the bytes verified, with nothing to disagree about. The route sits outside `/v1/`, because that namespace authenticates a client with an API key and a peer authenticates with a signature: they share a listener and nothing else. An unknown `kind` is refused by name, so the surface stays closed by default — `ping` is the only kind this installation accepts, and every future kind has to be added deliberately. The refusal names the reason and never the body. Two tests drive the real listener: a signed ping is answered and its replay refused with the word `replay`, and an unsigned body, a forged signature, and a signed unknown kind are each refused. | 7.45.9, 7.49.144 |
 | 173 | A peer could ping and could not ask or do anything. | Two bodies beyond `ping`. `status` answers with counts — active machines, open jobs, the version — and deliberately no machine identifier: a peer asking whether this installation is alive and busy is not the same request as a machine list, and the second is a privilege nobody has decided to grant. `job.run` carries a machine, an argv, a cwd, and the origin's job identifier. The peer classifies the argv with **its own** bundle, so a peer cannot lower a command's class by asking; a hard deny is refused. Delegation carries R0 and R1 only. R2 and R3 need a per-action approval issued by the hub that owns the machine, and a peer cannot present one this installation issued; queueing the job and letting it wait for an approval nobody will give would leave a job that never runs and a peer that thinks it was accepted. The peer writes the job under its own store and its own audit chain, with `requested_by` empty because a peer is not an account here, and a `job.delegated_in` row naming the origin's job identifier — that pair is what joins two chains, one on each side. A refusal is a 200 with `refused` inside the body, because the message was authentic and the answer is no. Four tests drive the real listener: a status with counts and no identifier, a queued delegation with the origin in the chain, an R2 refusal that leaves no job behind, and a machine that is not active here. | 7.45.9, 7.49.145 |
+| 174 | The message named a peer by an identifier only the receiver knew. | `POST /federation/message` resolved `peer` against `peer_hubs.id`, which is the receiver's own name for the peer: a value the peer has no way to learn, because pairing exchanges verifying keys and nothing else. So a peer could sign a message and could not address one, and every test passed only because the test held the receiver's row identifier in hand. The envelope now carries `fingerprint`, the SHA-256 of the sending key, and the row is found by it. A fingerprint is computable on both sides from the key pairing already exchanged, so each direction stays one exchange; the uniqueness constraint on `fingerprint` is what makes it name at most one row. The order of the refusals is unchanged — unknown fingerprint, then revoked, then time, then signature, then nonce — and the nonce and last-seen writes use the row identifier the lookup returned. A test asserts that the row identifier no longer verifies, because that address was the defect. | 7.45.9, 7.49.146 |
 
 
 
@@ -10616,3 +10617,27 @@ HTTP error would make a policy decision look like a transport failure, and a pee
 What is not built is the client that sends these bodies and the `peer_jobs` table that records what was delegated. The
 serving half is complete and tested through the real listener; the sending half is the next row, and until it exists
 these bodies are reachable by anything that can sign, which is the honest description.
+
+#### 7.49.146 The peer a message could not name
+
+The endpoint worked and every test passed, and none of it could have been sent by a peer.
+
+The envelope carried `peer`, and the handler resolved it against `peer_hubs.id`. That identifier is the
+*receiver's* name for the peer, minted when the receiver ran `peer pair`. The peer never sees it: pairing exchanges
+verifying keys, and the row identifier of the other side is not in that exchange. A message addressed to it is a
+message addressed to a fact only the receiver holds, so the only code that could ever send one was a test that had
+the receiver's database open.
+
+The fix is to name the sender by something the sender can compute. `fingerprint` is the SHA-256 of the verifying key,
+it is already stored and already constrained to be unique, and both sides can derive it from the key that pairing
+exchanged. The receiver looks the row up by it, and everything after that — state, key, signature, nonce, last seen —
+is unchanged.
+
+The test that would have caught this is the one asserting the bug: a message addressed by the row identifier is
+refused with `not_found`, and the same message addressed by the fingerprint is accepted. Both are in the store's
+tests now. The old tests passed a row identifier because they had one; a test is only as good as the vantage point it
+takes, and these took the receiver's.
+
+There is a second thing the row made easy to miss. A fingerprint is stable across a re-pairing of the same key, so a
+peer that is re-paired keeps addressing the same row, and a revoked row keeps refusing. A row identifier would have
+been a new row and a new address every time.

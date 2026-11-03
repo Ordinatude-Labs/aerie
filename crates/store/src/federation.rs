@@ -183,34 +183,49 @@ pub async fn revoke(pool: &AnyPool, peer_id: &str) -> Result<()> {
 
 /// Verifies one message from one peer and records the nonce.
 ///
-/// The order is the point: the peer is checked before anything expensive, the time
-/// before the signature, and the nonce is written only once everything else has
-/// passed. A nonce written before the signature check would let an unauthenticated
-/// sender burn a nonce and deny the real message that follows.
+/// # The sender is named by its fingerprint
+///
+/// A message says which key signed it, and the row is found by the SHA-256 of that key.
+/// A row identifier would not work: it is this installation's name for the peer, and
+/// the peer cannot know it. A fingerprint is computable on both sides from the keys
+/// that pairing already exchanged, so a peer can address a message to an installation
+/// it has never heard from, and the pairing stays a single exchange in each direction.
+///
+/// # The order is the point
+///
+/// The peer is checked before anything expensive, the time before the signature, and
+/// the nonce is written only once everything else has passed. A nonce written before
+/// the signature check would let an unauthenticated sender burn a nonce and deny the
+/// real message that follows.
 ///
 /// # Errors
 ///
-/// Returns [`AerieError::NotFound`] for an unknown peer,
+/// Returns [`AerieError::NotFound`] for a fingerprint that names no peer,
 /// [`AerieError::PolicyDenied`] for a revoked peer or a replayed nonce,
 /// [`AerieError::Invalid`] for a stale message or a signature that does not verify.
 pub async fn verify(
     pool: &AnyPool,
-    peer_id: &str,
+    fingerprint: &str,
     nonce: &str,
     issued_at: i64,
     body: &str,
     signature: &str,
     now: i64,
 ) -> Result<()> {
-    let row = sqlx::query("SELECT public_key, state FROM peer_hubs WHERE id = $1")
-        .bind(peer_id)
+    let fingerprint = fingerprint.trim().to_ascii_lowercase();
+    // The fingerprint is unique across the table, so this names at most one row.
+    let row = sqlx::query("SELECT id, public_key, state FROM peer_hubs WHERE fingerprint = $1")
+        .bind(&fingerprint)
         .fetch_optional(pool)
         .await?
-        .ok_or_else(|| AerieError::NotFound(format!("peer {peer_id}")))?;
+        .ok_or_else(|| {
+            AerieError::NotFound(format!("a paired peer with the fingerprint {fingerprint}"))
+        })?;
+    let peer_id: String = row.try_get("id")?;
     let state: String = row.try_get("state")?;
     if state != "active" {
         return Err(AerieError::PolicyDenied(format!(
-            "the peer {peer_id} is revoked"
+            "the peer {fingerprint} is revoked"
         )));
     }
     let nonce = nonce.trim();
@@ -254,7 +269,7 @@ pub async fn verify(
         "INSERT INTO peer_messages (peer_hub_id, nonce, received_at) VALUES ($1, $2, $3) \
          ON CONFLICT (peer_hub_id, nonce) DO NOTHING",
     )
-    .bind(peer_id)
+    .bind(&peer_id)
     .bind(nonce)
     .bind(now)
     .execute(pool)
@@ -265,7 +280,7 @@ pub async fn verify(
         )));
     }
     sqlx::query("UPDATE peer_hubs SET last_seen_at = $2 WHERE id = $1")
-        .bind(peer_id)
+        .bind(&peer_id)
         .bind(now)
         .execute(pool)
         .await?;
@@ -302,7 +317,7 @@ mod tests {
     use ed25519_dalek::{Signer, SigningKey};
 
     /// A team, a peer's key pair, and the paired row.
-    async fn fixture() -> (Store, String, SigningKey, String) {
+    async fn fixture() -> (Store, String, SigningKey, Peer) {
         let store = Store::open_memory().await.unwrap();
         let owner = crate::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
             .await
@@ -316,7 +331,7 @@ mod tests {
         let peer = pair(store.pool(), &team, "https://peer.example", &public, &actor)
             .await
             .unwrap();
-        (store, team, signing, peer.id)
+        (store, team, signing, peer)
     }
 
     /// Signs one message the way a peer would.
@@ -331,18 +346,43 @@ mod tests {
         let now = now_unix();
         let body = r#"{"kind":"ping"}"#;
         let signature = sign(&signing, "nonce-1", now, body);
-        verify(store.pool(), &peer, "nonce-1", now, body, &signature, now)
-            .await
-            .unwrap();
+        verify(
+            store.pool(),
+            &peer.fingerprint,
+            "nonce-1",
+            now,
+            body,
+            &signature,
+            now,
+        )
+        .await
+        .unwrap();
         // The same message again is a replay, not a second delivery.
-        let refused = verify(store.pool(), &peer, "nonce-1", now, body, &signature, now).await;
+        let refused = verify(
+            store.pool(),
+            &peer.fingerprint,
+            "nonce-1",
+            now,
+            body,
+            &signature,
+            now,
+        )
+        .await;
         let error = refused.expect_err("a replayed message was accepted");
         assert_eq!(error.code(), "policy_denied", "{}", error.message());
         // And a different nonce on the same body is a new message.
         let signature = sign(&signing, "nonce-2", now, body);
-        verify(store.pool(), &peer, "nonce-2", now, body, &signature, now)
-            .await
-            .unwrap();
+        verify(
+            store.pool(),
+            &peer.fingerprint,
+            "nonce-2",
+            now,
+            body,
+            &signature,
+            now,
+        )
+        .await
+        .unwrap();
         let last = peers(store.pool(), &_team).await.unwrap()[0].last_seen_at;
         assert_eq!(last, Some(now), "the peer's last seen was not recorded");
         store.close().await;
@@ -355,7 +395,7 @@ mod tests {
         let signature = sign(&signing, "nonce-1", now, r#"{"kind":"ping"}"#);
         let refused = verify(
             store.pool(),
-            &peer,
+            &peer.fingerprint,
             "nonce-1",
             now,
             r#"{"kind":"run","argv":["rm","-rf","/"]}"#,
@@ -378,7 +418,16 @@ mod tests {
         let now = now_unix();
         let impostor = SigningKey::from_bytes(&[9u8; 32]);
         let signature = sign(&impostor, "nonce-1", now, "{}");
-        let refused = verify(store.pool(), &peer, "nonce-1", now, "{}", &signature, now).await;
+        let refused = verify(
+            store.pool(),
+            &peer.fingerprint,
+            "nonce-1",
+            now,
+            "{}",
+            &signature,
+            now,
+        )
+        .await;
         assert!(refused.is_err(), "an impostor's signature verified");
         store.close().await;
     }
@@ -391,7 +440,7 @@ mod tests {
             let signature = sign(&signing, &format!("nonce-{issued_at}"), issued_at, "{}");
             let refused = verify(
                 store.pool(),
-                &peer,
+                &peer.fingerprint,
                 &format!("nonce-{issued_at}"),
                 issued_at,
                 "{}",
@@ -411,9 +460,18 @@ mod tests {
     async fn a_revoked_peer_is_refused_before_its_signature_is_checked() {
         let (store, _team, signing, peer) = fixture().await;
         let now = now_unix();
-        revoke(store.pool(), &peer).await.unwrap();
+        revoke(store.pool(), &peer.id).await.unwrap();
         let signature = sign(&signing, "nonce-1", now, "{}");
-        let refused = verify(store.pool(), &peer, "nonce-1", now, "{}", &signature, now).await;
+        let refused = verify(
+            store.pool(),
+            &peer.fingerprint,
+            "nonce-1",
+            now,
+            "{}",
+            &signature,
+            now,
+        )
+        .await;
         let error = refused.expect_err("a revoked peer was read");
         assert!(
             error.message().contains("revoked"),
@@ -422,6 +480,52 @@ mod tests {
         );
         // The row is kept, because the audit chain points at it.
         assert!(peers(store.pool(), &_team).await.unwrap()[0].revoked);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_peer_is_found_by_its_fingerprint_and_not_by_the_row_identifier() {
+        let (store, _team, signing, peer) = fixture().await;
+        let now = now_unix();
+        let signature = sign(&signing, "nonce-1", now, "{}");
+        // The row identifier is this installation's private name for the peer, and a
+        // peer cannot know it, so it must not be what a message is addressed to.
+        let by_id = verify(
+            store.pool(),
+            &peer.id,
+            "nonce-1",
+            now,
+            "{}",
+            &signature,
+            now,
+        )
+        .await;
+        let error = by_id.expect_err("a message addressed by row identifier was accepted");
+        assert_eq!(error.code(), "not_found", "{}", error.message());
+        // A fingerprint nobody paired names no row either.
+        let stranger = verify(
+            store.pool(),
+            &aerie_core::hash::sha256_hex(&[1u8; 32]),
+            "nonce-1",
+            now,
+            "{}",
+            &signature,
+            now,
+        )
+        .await;
+        assert!(stranger.is_err(), "an unpaired fingerprint was accepted");
+        // And the fingerprint the peer can compute from its own key is the one that works.
+        verify(
+            store.pool(),
+            &peer.fingerprint,
+            "nonce-1",
+            now,
+            "{}",
+            &signature,
+            now,
+        )
+        .await
+        .unwrap();
         store.close().await;
     }
 

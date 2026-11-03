@@ -1918,7 +1918,7 @@ async fn federation_message(pool: Option<&AnyPool>, raw: &[u8], end: usize) -> R
     };
     if let Err(error) = aerie_store::federation::verify(
         pool,
-        &envelope.peer,
+        &envelope.fingerprint,
         &envelope.nonce,
         envelope.issued_at,
         &envelope.body,
@@ -1939,7 +1939,10 @@ async fn federation_message(pool: Option<&AnyPool>, raw: &[u8], end: usize) -> R
         );
     };
     match kind.kind.as_str() {
-        "ping" => json_response(200, &json!({"ok": true, "peer": envelope.peer})),
+        "ping" => json_response(
+            200,
+            &json!({"ok": true, "fingerprint": envelope.fingerprint}),
+        ),
         "status" => match peer_status(pool).await {
             Ok(answer) => json_response(200, &answer),
             Err(error) => error_response(ApiErrorCode::Internal, error.message()),
@@ -2037,7 +2040,8 @@ async fn delegate(pool: &AnyPool, body: &str) -> aerie_core::Result<serde_json::
     let risk = classified.risk();
     if risk.always_needs_approval() {
         return Err(AerieError::PolicyDenied(format!(
-            "the command is {} and needs an approval issued by this installation; a peer              cannot present one, so ask the owner here to allow it",
+            "the command is {} and needs an approval issued by this installation; a peer \
+             cannot present one, so ask the owner here to allow it",
             risk.label()
         )));
     }
@@ -2088,9 +2092,14 @@ async fn delegate(pool: &AnyPool, body: &str) -> aerie_core::Result<serde_json::
 }
 
 /// The envelope a peer sends.
+///
+/// `fingerprint` names the sender: the SHA-256 of the key that signed it. It is not the
+/// sender's row identifier, because that identifier is this installation's name for the
+/// peer and the peer cannot know it. A fingerprint is computable on both sides from the
+/// keys pairing already exchanged.
 #[derive(serde::Deserialize)]
 struct FederationEnvelope {
-    peer: String,
+    fingerprint: String,
     nonce: String,
     issued_at: i64,
     /// The signed body as a string, so the bytes verified are the bytes signed.
@@ -3128,9 +3137,11 @@ mod tests {
     }
 
     /// Builds the envelope a peer would POST.
+    ///
+    /// The sender is named by the fingerprint of its own key, which is what a peer can
+    /// compute without knowing anything this installation stored.
     fn envelope(
         signing: &ed25519_dalek::SigningKey,
-        peer: &str,
         nonce: &str,
         issued_at: i64,
         body: &str,
@@ -3140,7 +3151,7 @@ mod tests {
             nonce, issued_at, body,
         ));
         json!({
-            "peer": peer,
+            "fingerprint": aerie_core::hash::sha256_hex(signing.verifying_key().as_bytes()),
             "nonce": nonce,
             "issued_at": issued_at,
             "body": body,
@@ -3151,7 +3162,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_signed_peer_message_is_answered_and_a_replay_is_refused() {
-        let (store, signing, peer) = paired_peer().await;
+        let (store, signing, _peer) = paired_peer().await;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let mut state = Fake::with_reply("unused");
@@ -3166,12 +3177,15 @@ mod tests {
         ));
 
         let now = aerie_core::now_unix();
-        let body = envelope(&signing, &peer, "nonce-1", now, r#"{"kind":"ping"}"#);
+        let body = envelope(&signing, "nonce-1", now, r#"{"kind":"ping"}"#);
         let request = head("POST", FEDERATION_PATH, None, body.len());
         let (status, answer) = send(address, &request, body.as_bytes()).await;
         assert_eq!(status, 200, "the signed ping was refused: {answer}");
         assert_eq!(answer["ok"], true);
-        assert_eq!(answer["peer"], peer);
+        assert_eq!(
+            answer["fingerprint"],
+            aerie_core::hash::sha256_hex(signing.verifying_key().as_bytes())
+        );
 
         // The same envelope again is a replay, and the answer says so.
         let request = head("POST", FEDERATION_PATH, None, body.len());
@@ -3189,7 +3203,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_unsigned_message_and_an_unknown_kind_are_both_refused() {
-        let (store, signing, peer) = paired_peer().await;
+        let (store, signing, _peer) = paired_peer().await;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let mut state = Fake::with_reply("unused");
@@ -3212,19 +3226,13 @@ mod tests {
         // A signature by a key that was never paired.
         let impostor = ed25519_dalek::SigningKey::from_bytes(&[6u8; 32]);
         let now = aerie_core::now_unix();
-        let forged = envelope(&impostor, &peer, "nonce-9", now, r#"{"kind":"ping"}"#);
+        let forged = envelope(&impostor, "nonce-9", now, r#"{"kind":"ping"}"#);
         let request = head("POST", FEDERATION_PATH, None, forged.len());
         let (status, _) = send(address, &request, forged.as_bytes()).await;
         assert_ne!(status, 200, "a forged signature was answered");
 
         // A properly signed message whose kind nobody implements.
-        let unknown = envelope(
-            &signing,
-            &peer,
-            "nonce-10",
-            now,
-            r#"{"kind":"delete-everything"}"#,
-        );
+        let unknown = envelope(&signing, "nonce-10", now, r#"{"kind":"delete-everything"}"#);
         let request = head("POST", FEDERATION_PATH, None, unknown.len());
         let (status, answer) = send(address, &request, unknown.as_bytes()).await;
         assert_ne!(status, 200, "an unknown kind was answered");
@@ -3239,13 +3247,8 @@ mod tests {
     }
 
     /// A listener over a store with one paired peer and one active machine.
-    async fn federation_listener() -> (
-        aerie_store::Store,
-        ed25519_dalek::SigningKey,
-        String,
-        SocketAddr,
-    ) {
-        let (store, signing, peer) = paired_peer().await;
+    async fn federation_listener() -> (aerie_store::Store, ed25519_dalek::SigningKey, SocketAddr) {
+        let (store, signing, _peer) = paired_peer().await;
         aerie_store::jobs::ensure_local_machine(store.pool(), "machine-1")
             .await
             .unwrap();
@@ -3256,19 +3259,18 @@ mod tests {
         let state = std::sync::Arc::new(state);
         let options = std::sync::Arc::new(canonical_options(Options::default()).await.unwrap());
         tokio::spawn(serve_listener(listener, state, None, options));
-        (store, signing, peer, address)
+        (store, signing, address)
     }
 
     /// Posts one signed body and returns the answer.
     async fn post_signed(
         address: SocketAddr,
         signing: &ed25519_dalek::SigningKey,
-        peer: &str,
         nonce: &str,
         body: &str,
     ) -> serde_json::Value {
         let now = aerie_core::now_unix();
-        let envelope = envelope(signing, peer, nonce, now, body);
+        let envelope = envelope(signing, nonce, now, body);
         let request = head("POST", FEDERATION_PATH, None, envelope.len());
         let (_, answer) = send(address, &request, envelope.as_bytes()).await;
         answer
@@ -3276,15 +3278,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_peer_can_ask_for_a_status_and_gets_counts_and_not_a_machine_list() {
-        let (store, signing, peer, address) = federation_listener().await;
-        let answer = post_signed(
-            address,
-            &signing,
-            &peer,
-            "nonce-status",
-            r#"{"kind":"status"}"#,
-        )
-        .await;
+        let (store, signing, address) = federation_listener().await;
+        let answer = post_signed(address, &signing, "nonce-status", r#"{"kind":"status"}"#).await;
         assert_eq!(
             answer["machines"], 1,
             "the status did not count the machine: {answer}"
@@ -3302,7 +3297,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_delegated_job_is_queued_under_this_installations_own_chain() {
-        let (store, signing, peer, address) = federation_listener().await;
+        let (store, signing, address) = federation_listener().await;
         let body = json!({
             "kind": "job.run",
             "machine": "machine-1",
@@ -3311,7 +3306,7 @@ mod tests {
             "origin_job": "origin-job-7",
         })
         .to_string();
-        let answer = post_signed(address, &signing, &peer, "nonce-job", &body).await;
+        let answer = post_signed(address, &signing, "nonce-job", &body).await;
         let job = answer["job"].as_str().unwrap_or_default().to_owned();
         assert!(!job.is_empty(), "the delegated job was refused: {answer}");
         assert_eq!(answer["risk_class"], "R0");
@@ -3348,7 +3343,7 @@ mod tests {
 
     #[tokio::test]
     async fn delegation_refuses_work_that_needs_an_approval_issued_here() {
-        let (store, signing, peer, address) = federation_listener().await;
+        let (store, signing, address) = federation_listener().await;
         // `pip install` is R2: it needs a per-action approval from this installation's
         // owner, which a peer cannot present.
         let body = json!({
@@ -3359,7 +3354,7 @@ mod tests {
             "origin_job": "origin-job-8",
         })
         .to_string();
-        let answer = post_signed(address, &signing, &peer, "nonce-r2", &body).await;
+        let answer = post_signed(address, &signing, "nonce-r2", &body).await;
         let refused = answer["refused"].as_str().unwrap_or_default();
         assert!(
             refused.contains("needs an approval issued by this installation"),
@@ -3376,7 +3371,7 @@ mod tests {
 
     #[tokio::test]
     async fn delegation_refuses_a_machine_that_is_not_active_here() {
-        let (store, signing, peer, address) = federation_listener().await;
+        let (store, signing, address) = federation_listener().await;
         let body = json!({
             "kind": "job.run",
             "machine": "someone-elses-machine",
@@ -3385,7 +3380,7 @@ mod tests {
             "origin_job": "origin-job-9",
         })
         .to_string();
-        let answer = post_signed(address, &signing, &peer, "nonce-machine", &body).await;
+        let answer = post_signed(address, &signing, "nonce-machine", &body).await;
         let refused = answer["refused"].as_str().unwrap_or_default();
         assert!(
             refused.contains("an active machine"),
