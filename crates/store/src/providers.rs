@@ -228,6 +228,30 @@ pub async fn resolve(pool: &AnyPool, owner: Option<&str>, name: &str) -> Result<
     }
 }
 
+/// Returns the enabled provider whose address matches, if any.
+///
+/// The hub's configuration names an address and not a row, so this is how a
+/// configured provider is connected to the row that decides who may use it. When
+/// two rows share an address the first by name wins, and the caller is expected to
+/// have made the addresses distinct.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when a row cannot be read.
+pub async fn by_base_url(pool: &AnyPool, base_url: &str) -> Result<Option<Provider>> {
+    let rows = sqlx::query(
+        "SELECT id, owner_user_id, name, kind, base_url, allowed_models_json, enabled \
+         FROM model_providers WHERE base_url = $1 AND enabled = 1 ORDER BY name, id LIMIT 1",
+    )
+    .bind(base_url.trim().trim_end_matches('/'))
+    .fetch_all(pool)
+    .await?;
+    match rows.first() {
+        Some(row) => row_to_provider(row).map(Some),
+        None => Ok(None),
+    }
+}
+
 /// Returns the sealed credential of one provider.
 ///
 /// The caller opens it with the master key. This function returns bytes that are

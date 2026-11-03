@@ -227,7 +227,11 @@ pub trait Api: Send + Sync {
     ) -> impl Future<Output = Result<(String, aerie_llm::TokenUsage)>> + Send;
 
     /// Returns one embedding vector per input.
-    fn embed(&self, input: &[String]) -> impl Future<Output = Result<Vec<Vec<f32>>>> + Send;
+    fn embed(
+        &self,
+        user_id: &str,
+        input: &[String],
+    ) -> impl Future<Output = Result<Vec<Vec<f32>>>> + Send;
 
     /// Returns the configured model name that a reply reports.
     fn model(&self) -> &str;
@@ -316,10 +320,33 @@ impl Api for Hub {
             api_key: aerie_llm::SecretKey::new(configured.api_key.expose()),
             model: configured.model.clone(),
         };
+        // A grant gate applies when the configured credential belongs to another
+        // account. The hub's own configured key needs none: ADR 0013 says a
+        // pass-through request spends the hub's budget, and a grant governs a
+        // member's key. The provider is matched by address because the hub's
+        // configuration names an address and not a row.
+        let day = crate::cli::utc_day(aerie_core::now_unix());
+        let provider_row =
+            aerie_store::providers::by_base_url(&self.pool, &configured.base_url).await?;
+        let gate = provider_row
+            .as_ref()
+            .filter(|row| {
+                row.owner_user_id
+                    .as_deref()
+                    .is_some_and(|owner| owner != user_id)
+            })
+            .map(|row| crate::provider::Gate {
+                pool: &self.pool,
+                user_id,
+                provider_name: &row.name,
+                purpose: aerie_store::grants::Purpose::General,
+                day: &day,
+            });
         let provider = crate::provider::Context {
             broker: &self.broker,
             key: crate::broker::InstanceKey::new("api", "configured"),
             pace: crate::broker::Pace::default(),
+            gate: gate.as_ref(),
             config,
         };
         let context = crate::ask::Context {
@@ -336,7 +363,7 @@ impl Api for Hub {
             .map_or("no-provider", |config| config.model.as_str())
     }
 
-    async fn embed(&self, input: &[String]) -> Result<Vec<Vec<f32>>> {
+    async fn embed(&self, user_id: &str, input: &[String]) -> Result<Vec<Vec<f32>>> {
         let Some(configured) = self.config.as_ref() else {
             return Err(AerieError::Config(
                 "this hub has no model provider, so it cannot embed; set AERIE_BASE_URL".to_owned(),
@@ -347,10 +374,31 @@ impl Api for Hub {
             api_key: aerie_llm::SecretKey::new(configured.api_key.expose()),
             model: configured.model.clone(),
         };
+        // An embedding spends the same credential a completion does, so it asks
+        // the same question. This is why `embed` takes the caller: without it the
+        // route would be a way to spend another member's key with no grant.
+        let day = crate::cli::utc_day(aerie_core::now_unix());
+        let provider_row =
+            aerie_store::providers::by_base_url(&self.pool, &configured.base_url).await?;
+        let gate = provider_row
+            .as_ref()
+            .filter(|row| {
+                row.owner_user_id
+                    .as_deref()
+                    .is_some_and(|owner| owner != user_id)
+            })
+            .map(|row| crate::provider::Gate {
+                pool: &self.pool,
+                user_id,
+                provider_name: &row.name,
+                purpose: aerie_store::grants::Purpose::General,
+                day: &day,
+            });
         let provider = crate::provider::Context {
             broker: &self.broker,
             key: crate::broker::InstanceKey::new("api", "configured"),
             pace: crate::broker::Pace::default(),
+            gate: gate.as_ref(),
             config,
         };
         crate::provider::embed(&provider, input).await
@@ -1686,7 +1734,7 @@ async fn embeddings<A: Api>(
             ApiErrorCode::InvalidRequest,
             "the request body is not a valid embedding request",
         ),
-        Some(input) => match state.embed(&input).await {
+        Some(input) => match state.embed(&user_id, &input).await {
             Ok(vectors) => json_response(200, &EmbeddingResponse::new(state.model(), vectors)),
             Err(error) => {
                 tracing::error!(%error, "the embedding request failed");
@@ -2747,6 +2795,7 @@ mod tests {
                 broker: &endpoint.broker,
                 key: crate::broker::InstanceKey::new("fake", "test"),
                 pace: crate::broker::Pace::default(),
+                gate: None,
                 config: Config {
                     base_url: endpoint.base_url.clone(),
                     api_key: aerie_llm::SecretKey::new("provider-key-secret"),
@@ -2763,7 +2812,7 @@ mod tests {
             "test-model"
         }
 
-        async fn embed(&self, input: &[String]) -> Result<Vec<Vec<f32>>> {
+        async fn embed(&self, _user_id: &str, input: &[String]) -> Result<Vec<Vec<f32>>> {
             Ok(input
                 .iter()
                 .enumerate()

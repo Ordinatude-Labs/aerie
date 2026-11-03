@@ -3509,6 +3509,7 @@ async fn run_ask(store: &Store, conversation: Option<String>, prompt: Vec<String
         broker: &broker,
         key: crate::broker::InstanceKey::new("cli", "configured"),
         pace: crate::broker::Pace::default(),
+        gate: None,
         config,
     };
     let context = crate::ask::Context {
@@ -3557,6 +3558,7 @@ async fn run_plan(
         broker: &broker,
         key: crate::broker::InstanceKey::new("cli", "configured"),
         pace: crate::broker::Pace::default(),
+        gate: None,
         config,
     };
     let context = crate::planner::Context {
@@ -8088,7 +8090,7 @@ async fn criteria_count(pool: &sqlx::AnyPool, project: &str) -> Result<usize> {
 }
 
 /// Returns the UTC day a timestamp falls in, as `YYYY-MM-DD`.
-pub fn utc_day(now: i64) -> String {
+pub(crate) fn utc_day(now: i64) -> String {
     let seconds = now.rem_euclid(24 * 60 * 60);
     let days = (now - seconds) / (24 * 60 * 60);
     // 1970-01-01 is day 0, and the civil-from-days conversion is the inverse of the

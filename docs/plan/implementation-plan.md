@@ -4351,6 +4351,8 @@ notification channel, and where fuzzing runs — are decided in
 | 156 | A process could require a holdout check and the requirement changed nothing, so an approval of ordinary evidence satisfied it. | `holdout_required` was stored and never read. `decide` now reads it, and an approval under such a process must cite the hash of an evidence bundle whose `holdout_run` metric is not empty: an approval of nothing, of evidence that does not exist, or of evidence that names no holdout run is refused with its own reason. `changes_requested` is unaffected, because a reviewer who read nothing may still say no. The bundle is found by the hash the approval already cites, so the rule added no field to the decision and no way for a caller to claim a holdout it did not run. Three store tests cover the three refusals and one acceptance. | 7.45.6, 7.49.128 |
 | 157 | Every member brings their own key, and there was nowhere to put one. | ADR 0019 says a provider is a row owned by one person with a sealed credential; nothing implemented it. Migration `0066` adds `model_providers`, whose row with no owner is the installation's own provider, and `crates/store/src/providers.rs` adds and lists it: the credential arrives already sealed and is never returned in plaintext, a remote plaintext base URL is refused so a key is never sent in the clear, a provider serves at least one model, and a name is unique per owner so two members can each call theirs `mine`. Disabling keeps the row, because a grant and a call history will point at it. `aerie-hub provider add|list|disable` is the surface, and adding one writes an audit row that names the provider and not its credential. The smoke run adds a loopback provider, proves a remote plaintext address is refused, and proves the list names the provider, holds no credential field, and reports a disabled row as disabled. Not built, and named so: grant rows, the router reading them, and the switch that would put the environment provider into this table. | 7.45.7, 7.49.129 |
 | 158 | A member could not use another member's provider at all, and there was no way to say how much. | §7.45.7 says sharing is granting use; migration `0067` adds `provider_grants` and `grant_usage`, and `crates/store/src/grants.rs` is the whole decision. A grant names one provider, the models, the purposes, hard caps, and an expiry; the grantee is a team or one member and exactly one of those columns is set. `permits` is what the router asks before a call and `charge` is the write half, in one transaction, so two calls cannot both read the old total. The refusals are distinct sentences because the caller can act on each: an ungranted model, an ungranted purpose (naming the purposes the grants do allow), and a spent cap that names the grantor to ask. An exhausted grant does not hide a second grant that still has room, and the owner needs no grant for their own provider. Two rules refuse an unbounded decision: no cap at all, and no expiry in the future. Money is an integer of millionths of a dollar rather than a float, because a cap compared with `>=` against a rounded sum can be passed by a fraction. Eleven store tests, a CLI test, and a smoke step that makes a grant, refuses an uncapped one and an unserved model, and revokes. Not built: the router reading `permits`, and cost attribution to the paying member. | 7.45.7, 7.49.130 |
+| 159 | A grant was a record and not an enforcement point, so a member used another member's key by not asking. | `grants::permits` existed and nothing called it. `crate::provider::Context` now carries an optional `Gate` — the pool, the caller, the provider name, the purpose, and the UTC day — and `call_with_usage` asks it before the broker admits the call and charges the grant after the reply, because the token count that passes a cap is the one the call just spent. `embed` asks the same question and is not charged, because a provider reports no token usage for an embedding. The gate is built in `Hub::ask` and `Hub::embed` from the provider row whose address matches the configured base URL, and only when that row belongs to somebody other than the caller. That is the line ADR 0013 draws: a pass-through request spending the hub's own key needs no grant, and a grant governs a member's key. `Api::embed` gained the caller, which it needed: without it the embeddings route was a way to spend another member's credential with no grant at all. Four tests prove the order — refused before any network attempt, permitted past the gate, an owner uncharged, and no gate when the hub spends its own key — and the 58 listening tests still pass. | 7.45.7, 7.49.131 |
+
 
 
 
@@ -10172,3 +10174,41 @@ the future, for the same reason a standing approval is: a grant nobody revisits 
 
 What is not built is the half that spends it: the router does not call `permits` yet, and no `cross_user_calls` row
 attributes a cost to the paying member. The decision exists and is tested; the wiring is the next row.
+
+#### 7.49.131 The permission that had no caller
+
+The grant decision was tested and nothing called it. That is the most dangerous state a permission can be in,
+because the code reads as though the control exists: there is a table, a function, and eleven tests, and a call
+goes through none of them.
+
+The wiring is a `Gate` on the provider context: the pool, the caller, the provider name, the purpose, and the UTC
+day. It is `Option`, and the two meanings are kept apart rather than merged. `None` is the hub spending its own
+configured key, which is what ADR 0013 already describes and which needs no grant. `Some(gate)` that cannot find a
+permission is an error, never a silent pass.
+
+Two points in the call path ask, and they ask different questions.
+
+**Before the call** the grant must permit the model and the purpose. This is the point that stops a caller
+without a grant, and it happens before the broker admits the call, so nothing is spent at the provider. A test
+proves the order by pointing at an address nothing listens on: the error is `policy_denied` and not a transport
+failure, which can only happen if the gate ran first.
+
+**After the reply** the call is charged. The cap cannot be fully applied before the call because the token count
+is not known until the provider answers, and a cap checked only beforehand is advisory: the tokens that pass it
+are the ones the call just spent. A charge that would pass the cap therefore withholds the reply. A test asserts
+that a call which produced no tokens charges nothing, which is the other half of the same rule.
+
+`embed` asks the same question. It is not charged, because no provider reports token usage for an embedding, and
+the honest statement is that an embedding spends the credential but cannot be capped by tokens. Covering it
+needed a change to the `Api` trait: `embed` took no caller, so there was no way to know whose grant to ask. That
+was a hole and not an oversight in the trait's design — the embeddings route authenticated the caller and then
+threw the identity away.
+
+The gate is built from the provider row whose address matches the configured base URL, and only when that row
+belongs to somebody other than the caller. That is the line ADR 0013 draws and it is worth restating: a
+pass-through request that spends the hub's key spends the hub's budget, which the project budgets already govern.
+A grant governs a member's credential. Gating the hub's own key would be a second, weaker copy of a control that
+already exists.
+
+What is still missing is cost attribution. The charge records tokens and passes zero micro-dollars, because the
+hub does not price a call yet; the pricing table exists and nothing reads it on this path. That is the next row.

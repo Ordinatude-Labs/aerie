@@ -9,8 +9,9 @@
 //! the duration, and the outcome. It never holds the key, the prompt, or the
 //! reply.
 
-// The orchestrator is the caller. Until it lands, the command line is the only
-// caller, so the module allows dead code rather than pretending it is reachable.
+// The listener and the command line are both callers now, and a call that spends
+// another account's credential goes through the grant gate first. The module still
+// allows dead code because several helpers are reached only by one of the two.
 #![allow(dead_code)]
 
 use std::sync::OnceLock;
@@ -49,6 +50,31 @@ pub struct Context<'a> {
     pub pace: Pace,
     /// The endpoint and the key.
     pub config: Config,
+    /// The grant gate, when the credential this call spends belongs to somebody
+    /// else. `None` means the hub is spending its own provider, which needs no
+    /// grant: a grant governs another member's key and not the installation's.
+    pub gate: Option<&'a Gate<'a>>,
+}
+
+/// What a call must be permitted by, and what it is charged to.
+///
+/// The gate exists because a grant is only real if the path that spends the
+/// credential asks. It holds the two facts a permission needs — who is calling and
+/// which provider's key would be spent — and the purpose, which is the part of a
+/// grant that a model name alone cannot express.
+#[derive(Debug)]
+pub struct Gate<'a> {
+    /// The store that holds the grants.
+    pub pool: &'a AnyPool,
+    /// The account the call is for.
+    pub user_id: &'a str,
+    /// The provider whose credential would be spent, by name.
+    pub provider_name: &'a str,
+    /// What the call is for.
+    pub purpose: aerie_store::grants::Purpose,
+    /// The current UTC day, which the caller supplies because the store does no
+    /// calendar arithmetic.
+    pub day: &'a str,
 }
 
 /// Calls one provider instance through the broker.
@@ -71,10 +97,38 @@ pub async fn call(context: &Context<'_>, messages: &[Message]) -> Result<String>
 /// # Errors
 ///
 /// Returns the same errors as [`call`].
+/// Asks the gate whether this call may happen, and returns the grant it will be
+/// charged to.
+///
+/// `None` means there is no gate, which is the hub spending its own key. `Ok(None)`
+/// from a present gate would be wrong, so the two cases are kept apart by the
+/// caller: a gate that cannot find a permission is an error, and a gate whose
+/// provider the caller owns returns a grant with no identifier.
+async fn admit(context: &Context<'_>) -> Result<Option<aerie_store::grants::Grant>> {
+    let Some(gate) = context.gate else {
+        return Ok(None);
+    };
+    let permit = aerie_store::grants::permits(
+        gate.pool,
+        gate.user_id,
+        gate.provider_name,
+        &context.config.model,
+        gate.purpose,
+        gate.day,
+    )
+    .await?;
+    Ok(Some(permit))
+}
+
 pub async fn call_with_usage(
     context: &Context<'_>,
     messages: &[Message],
 ) -> Result<(String, aerie_llm::TokenUsage)> {
+    // The grant is checked before the call, so a caller without one learns it
+    // without spending anything at the provider. The token count is not known yet,
+    // so the cap cannot be fully applied here; that is what the charge after the
+    // reply is for.
+    let permit = admit(context).await?;
     let started = Instant::now();
     let result = async {
         let _permit = context.broker.admit(&context.key, context.pace).await?;
@@ -89,7 +143,19 @@ pub async fn call_with_usage(
         result.as_ref().ok().map(|(_, usage)| *usage),
     )
     .await;
-    result
+    let (reply, usage) = result?;
+    // The charge is the second half of the cap. A cap that is only checked before a
+    // call is advisory, because the tokens that pass it are the ones this call just
+    // spent; refusing here withholds the reply so the caller cannot proceed on a
+    // grant that is spent.
+    if let (Some(gate), Some(permit)) = (context.gate, &permit)
+        && !permit.id.is_empty()
+    {
+        let tokens = i64::try_from(usage.input_tokens.saturating_add(usage.output_tokens))
+            .unwrap_or(i64::MAX);
+        aerie_store::grants::charge(gate.pool, &permit.id, tokens, 0, gate.day).await?;
+    }
+    Ok((reply, usage))
 }
 
 /// Returns one embedding vector per input through one provider instance.
@@ -103,6 +169,11 @@ pub async fn call_with_usage(
 /// the instance is quarantined. Returns the client error when the provider
 /// call fails.
 pub async fn embed(context: &Context<'_>, input: &[String]) -> Result<Vec<Vec<f32>>> {
+    // An embedding spends the same credential a completion does, so it asks the
+    // same question. It is not charged, because the provider reports no token
+    // usage for one; a provider that does not report usage cannot be capped and the
+    // row says so.
+    let _permit = admit(context).await?;
     let started = Instant::now();
     let result = async {
         let _permit = context.broker.admit(&context.key, context.pace).await?;
@@ -133,5 +204,181 @@ async fn audit(model: &str, duration_ms: u64, ok: bool, usage: Option<aerie_llm:
     if let Err(error) = aerie_store::append_audit(pool, None, None, "provider.call", &detail).await
     {
         tracing::warn!(%error, "cannot write the provider audit row");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aerie_store::Store;
+
+    const DAY: &str = "2026-11-03";
+
+    /// A store with one provider owned by `owner`, and one other account.
+    async fn fixture() -> (Store, String, String) {
+        let store = Store::open_memory().await.unwrap();
+        let owner =
+            aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+                .await
+                .unwrap();
+        let owner_id = owner.user_id.to_string();
+        let other = aerie_store::users::create(
+            store.pool(),
+            "other",
+            "a long password 2",
+            aerie_store::users::Role::Member,
+        )
+        .await
+        .unwrap();
+        aerie_store::providers::add(
+            store.pool(),
+            Some(&owner_id),
+            "mine",
+            aerie_store::providers::Kind::OpenAICompatible,
+            // A port nothing listens on, so a call that gets past the gate fails
+            // with a transport error and not a permission error.
+            "http://127.0.0.1:9/v1",
+            "sealed",
+            &["qwen3-coder".to_owned()],
+        )
+        .await
+        .unwrap();
+        (store, owner_id, other.id.to_string())
+    }
+
+    fn context<'a>(broker: &'a Broker, gate: Option<&'a Gate<'a>>) -> Context<'a> {
+        Context {
+            broker,
+            key: InstanceKey::new("test", "configured"),
+            pace: Pace::default(),
+            config: Config {
+                base_url: "http://127.0.0.1:9/v1".to_owned(),
+                api_key: aerie_llm::SecretKey::new("test".to_owned()),
+                model: "qwen3-coder".to_owned(),
+            },
+            gate,
+        }
+    }
+
+    fn messages() -> Vec<Message> {
+        vec![Message::User {
+            content: "hello".to_owned(),
+        }]
+    }
+
+    #[tokio::test]
+    async fn a_call_without_a_grant_is_refused_before_the_provider_is_reached() {
+        let (store, _owner, other) = fixture().await;
+        let broker = Broker::new();
+        let gate = Gate {
+            pool: store.pool(),
+            user_id: &other,
+            provider_name: "mine",
+            purpose: aerie_store::grants::Purpose::General,
+            day: DAY,
+        };
+        let error = call_with_usage(&context(&broker, Some(&gate)), &messages())
+            .await
+            .expect_err("a call with no grant reached the provider");
+        assert_eq!(error.code(), "policy_denied", "{}", error.message());
+        assert!(
+            error.message().contains("qwen3-coder"),
+            "the refusal does not name the model: {}",
+            error.message()
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_call_with_a_grant_gets_past_the_gate_and_fails_on_the_transport() {
+        let (store, owner, other) = fixture().await;
+        let team = aerie_store::teams::create(store.pool(), "Lab", "lab", &owner)
+            .await
+            .unwrap();
+        aerie_store::teams::add_member(store.pool(), &team, &other, "active")
+            .await
+            .unwrap();
+        aerie_store::grants::grant(
+            store.pool(),
+            &aerie_store::grants::NewGrant {
+                grantor: &owner,
+                provider_name: "mine",
+                grantee: aerie_store::grants::Grantee::Team(&team),
+                models: &["qwen3-coder".to_owned()],
+                purposes: &[],
+                caps: aerie_store::grants::Caps {
+                    tokens_per_day: Some(1000),
+                    tokens_per_month: None,
+                    micros_per_month: None,
+                },
+                expires_at: aerie_core::now_unix() + 3600,
+            },
+        )
+        .await
+        .unwrap();
+        let broker = Broker::new();
+        let gate = Gate {
+            pool: store.pool(),
+            user_id: &other,
+            provider_name: "mine",
+            purpose: aerie_store::grants::Purpose::General,
+            day: DAY,
+        };
+        let error = call_with_usage(&context(&broker, Some(&gate)), &messages())
+            .await
+            .expect_err("the test endpoint answers");
+        assert_ne!(
+            error.code(),
+            "policy_denied",
+            "the call was refused by the grant and not by the transport: {}",
+            error.message()
+        );
+        // A call that produced no tokens charges nothing, so the cap is untouched.
+        let spent: i64 = sqlx::query_scalar("SELECT COALESCE(SUM(tokens), 0) FROM grant_usage")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(spent, 0, "a failed call was charged tokens");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_owner_needs_no_grant_and_is_charged_nothing() {
+        let (store, owner, _other) = fixture().await;
+        let broker = Broker::new();
+        let gate = Gate {
+            pool: store.pool(),
+            user_id: &owner,
+            provider_name: "mine",
+            purpose: aerie_store::grants::Purpose::General,
+            day: DAY,
+        };
+        let error = call_with_usage(&context(&broker, Some(&gate)), &messages())
+            .await
+            .expect_err("the test endpoint answers");
+        assert_ne!(
+            error.code(),
+            "policy_denied",
+            "the owner was refused their own provider: {}",
+            error.message()
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_gate_is_absent_for_the_installation_provider() {
+        let (store, _owner, _other) = fixture().await;
+        let broker = Broker::new();
+        // No gate at all is the hub spending its own key, which needs no grant.
+        let error = call_with_usage(&context(&broker, None), &messages())
+            .await
+            .expect_err("the test endpoint answers");
+        assert_ne!(
+            error.code(),
+            "policy_denied",
+            "a call with no gate was refused: {}",
+            error.message()
+        );
+        store.close().await;
     }
 }
