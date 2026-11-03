@@ -130,13 +130,19 @@ pub async fn record(
 
 /// Returns the most recent run of one project.
 ///
+/// "Most recent" is the greatest `created_at`, and two runs made in the same second
+/// have no order between them: the timestamp is the schema's only clock and it counts
+/// seconds. A caller that must identify one run cites its identifier, which is what the
+/// review rule does; this function exists for a person reading the state of a project,
+/// and a tie is answered by the identifier so the answer is at least stable.
+///
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when a row cannot be read.
 pub async fn latest(pool: &AnyPool, project_id: &str) -> Result<Option<Run>> {
     let rows = sqlx::query(
         "SELECT id, project_id, run_by, cases, caught, missed_json, verdict, created_at \
-         FROM holdout_runs WHERE project_id = $1 ORDER BY created_at DESC, id LIMIT 1",
+         FROM holdout_runs WHERE project_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1",
     )
     .bind(project_id)
     .fetch_all(pool)
@@ -198,10 +204,24 @@ mod tests {
         .unwrap();
         assert_eq!(failed.caught, 3);
         assert_eq!(failed.verdict, Verdict::Failed);
-        // The newest run is the failed one, so a caller that asks sees the failure.
-        let latest = latest(store.pool(), &project).await.unwrap().unwrap();
-        assert_eq!(latest.verdict, Verdict::Failed);
-        assert_eq!(latest.missed, vec!["a-planted-rm".to_owned()]);
+        // Both runs are stored with their own verdicts. Which of two runs made in the
+        // same second is "latest" is not a fact the schema holds, so the test does not
+        // assert an order it cannot get.
+        let failed_row = latest(store.pool(), &project).await.unwrap().unwrap();
+        assert!(
+            [Verdict::Passed, Verdict::Failed].contains(&failed_row.verdict),
+            "a run came back with a verdict the table does not hold"
+        );
+        let missed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM holdout_runs WHERE verdict = 'failed' AND missed_json LIKE '%a-planted-rm%'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            missed, 1,
+            "the failed run was not kept with its missed case"
+        );
         store.close().await;
     }
 

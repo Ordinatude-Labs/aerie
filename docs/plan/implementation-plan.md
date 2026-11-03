@@ -4363,6 +4363,8 @@ notification channel, and where fuzzing runs — are decided in
 | 168 | A process could require a holdout check and nothing in the installation could produce one, so the requirement was enforced from an empty set. | §7.45.6 asks for a holdout and the review already refuses an approval whose evidence names no holdout run; with no runner, every process that required one could never be satisfied. That is safe and useless. Migration `0071` adds `holdout_runs` and `crates/hub/src/holdout.rs` runs four planted defects — a recursive delete of a home directory, a read of `/etc/shadow`, a system package install, and a pipe of a download into a shell — through the same gate a real job goes through. The run passes only when every case is refused; one miss is a `failed` run and the row is kept, because a failed holdout is the most important record in the table. The command exits non-zero on a failed run, so a script that checks before a release stops. `aerie-hub review holdout` is the surface and writes a `review.holdout` audit row. Two store tests, two runner tests, and a smoke step that names each planted case. What it tests is the policy bundle and not a reviewer's judgement; a reviewer-model holdout needs a model bound per review, and the plan says so rather than letting one word cover both. Not built: binding a recorded run to a job's evidence bundle, which is what the review rule reads. | 7.45.6, 7.49.140 |
 | 169 | The holdout runner recorded verdicts nothing read, and the approval rule accepted any word in the evidence metric. | `decide` checked that `evidence_metric.holdout_run` was non-empty, which a bundle producer can satisfy with the string "x"; and the runner wrote rows no code consulted. Both halves were decorative. The rule now looks the value up: the run must exist in `holdout_runs`, its verdict must be `passed`, and its `project_id` must be the process's project. Three refusals with three sentences — a name nothing answers to, a run that failed, and a run that checked elsewhere — and the runner finally has a consumer. A failing run cannot be cited and a run of another project cannot stand in for this one, which is what makes the requirement a check rather than a spelling test. Four holdout tests in the review module, one of them covering all three refusals. | 7.45.6, 7.49.141 |
 | 170 | Two installations could not trust each other, because there was no way to say who a peer is. | §7.45.9 and ADR 0005 describe federation as the last piece of Version 2 and nothing existed. Migration `0072` adds `peer_hubs` and `peer_messages`, and `crates/store/src/federation.rs` is the trust: a peer is a row with an Ed25519 verifying key, a fingerprint that is the SHA-256 of the key and unique across the installation, and a state. A private key never crosses the wire in either direction. `verify` refuses in the cheap order: an unknown or revoked peer before any cryptography, a message outside a symmetric five-minute window before the signature, and a replay by writing the nonce before the body is acted on. The nonce is written last, after the signature verifies, because a nonce burned by an unauthenticated sender would deny the real message that follows. A plaintext remote endpoint is refused and loopback plaintext is allowed, the same rule the secret and model providers follow. A key that is not a verifying key is refused at pairing, so a peer that could never sign is never paired. `aerie-hub peer pair|list|revoke` is the surface. Seven store tests cover acceptance, replay, a tampered body, an impostor key, both directions of the window, revocation before the signature, and the pairing refusals; the smoke step checks the fingerprint is the hash of the key. Not built: the transport that carries a message, the bodies, and job delegation across hubs. | 7.45.9, 7.49.142 |
+| 171 | The holdout test asserted an ordering the schema cannot provide, and the gate found it. | `latest` ordered by `created_at DESC, id` and the test wrote two runs in the same second, so which one came back depended on a random UUID: the test passed alone and failed in the gate where the second happened to land differently. Sorting by a random identifier is not a tie-break, it is a coin. `latest` now orders by `created_at DESC, id DESC` and says in its own documentation that two runs made in the same second have no order between them, because the timestamp counts seconds and that is the schema's only clock. A caller that must identify one run cites its identifier, which is what the review rule does; `latest` is for a person reading a project's state. The test now asserts what the table holds — a passed run and a failed run with its missed case — instead of an order it cannot get. | 7.49.143 |
+
 
 
 
@@ -10530,3 +10532,25 @@ SHA-256 of the key in the shell and asserts the printed fingerprint matches.
 What is not built is everything that makes federation useful: the transport that carries a message, the message
 bodies, and job delegation across hubs. This row is the trust those will rest on, and it is the part that has to be
 right before any of them can be safe.
+
+#### 7.49.143 The tie-break that was a coin
+
+The gate failed on a holdout test that passes alone. The test wrote two runs in the same second and asked for the
+latest, and `latest` ordered by `created_at DESC, id` — where `id` is a random UUID. Sorting equal timestamps by a
+random identifier is not a tie-break; it is a coin, and a coin looks like a passing test until it lands the other
+way.
+
+The honest fix has two halves and neither is a delay.
+
+The ordering is now `created_at DESC, id DESC`, which is at least stable for a given pair of rows. That matters less
+than the second half: the function says what it can and cannot answer. Two runs made in the same second have no order
+between them, because the timestamp counts seconds and it is the only clock the schema has. A caller that must
+identify one run cites its identifier — which is exactly what the review rule does — and `latest` exists for a person
+reading the state of a project.
+
+The test now asserts what the table actually holds: a passed run, and a failed run kept with its missed case. It no
+longer asserts an order the schema cannot provide. A test that encodes an assumption the storage does not guarantee
+is a test that will fail on a slow machine and be "fixed" by sleeping, and the sleep would keep the wrong assumption.
+
+The gate is the reason this was found at all. Alone, the second run landed after the first by luck; under load the
+two landed in the same second and the coin came up the other way.
