@@ -18,9 +18,11 @@
 //! - An approval needs the evidence hash. Approving nothing is not an approval, and
 //!   the hash is what binds a decision to what was read.
 //!
-//! What this module does not do: it does not run a holdout check, it does not
-//! consider model families, and it does not notify anybody. Those are §7.45.6's
-//! remaining bullets and they are named in the plan's open items.
+//! What this module does not do: it does not run the holdout, and it does not notify
+//! anybody. The holdout is `aerie-hub review holdout`, which records a verdict here,
+//! and the escalation in `overdue` and `escalate` is the notification. §7.45.6's
+//! remaining bullet is a reviewer-model holdout, which needs a model bound to a
+//! review and is named in the plan's open items.
 
 use std::collections::BTreeSet;
 
@@ -584,10 +586,36 @@ pub async fn decide(
         .bind(&bundle)
         .fetch_optional(pool)
         .await?;
-        if holdout.unwrap_or_default().trim().is_empty() {
+        let holdout = holdout.unwrap_or_default().trim().to_owned();
+        if holdout.is_empty() {
             return Err(AerieError::Invalid(
                 "this review requires a holdout run, and the evidence names none".to_owned(),
             ));
+        }
+        // A name is not a run. The metric is a string in a bundle that any producer
+        // can write, so the value is looked up: the run must exist, must have passed,
+        // and must have checked this project. Without the lookup a producer could put
+        // any word in the metric and satisfy the rule with it.
+        let run = sqlx::query("SELECT project_id, verdict FROM holdout_runs WHERE id = $1")
+            .bind(&holdout)
+            .fetch_optional(pool)
+            .await?
+            .ok_or_else(|| {
+                AerieError::Invalid(format!(
+                    "the evidence names the holdout run {holdout:?}, which does not exist"
+                ))
+            })?;
+        let run_project: Option<String> = run.try_get("project_id")?;
+        let verdict: String = run.try_get("verdict")?;
+        if verdict != "passed" {
+            return Err(AerieError::Invalid(format!(
+                "the holdout run {holdout} failed, so it cannot support an approval"
+            )));
+        }
+        if run_project.as_deref() != Some(&project) {
+            return Err(AerieError::Invalid(format!(
+                "the holdout run {holdout} checked another project, so it cannot stand for this one"
+            )));
         }
     }
     sqlx::query(
@@ -1652,6 +1680,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_holdout_run_that_does_not_exist_or_failed_or_checked_another_project_is_refused() {
+        let f = fixture().await;
+        let process = define(
+            f.store.pool(),
+            &NewProcess {
+                project_id: &f.project,
+                steps: &["review".to_owned()],
+                quorum: 1,
+                required_roles: &[],
+                holdout_required: true,
+                require_family_separation: false,
+                updated_by: &f.author_user,
+            },
+        )
+        .await
+        .unwrap();
+        let job = job(&f.store, &f.author_user).await;
+
+        // A name that no run answers to is refused, because the metric is a string
+        // any producer can write.
+        let made_up = assign(
+            f.store.pool(),
+            &process,
+            &job,
+            &f.reviewer,
+            "reviewer",
+            "",
+            None,
+        )
+        .await
+        .unwrap();
+        evidence(&f.store, "hash-made-up", "a-run-that-never-happened").await;
+        let error = decide(f.store.pool(), &made_up, Decision::Approved, "hash-made-up")
+            .await
+            .expect_err("a made-up run name satisfied the rule");
+        assert!(
+            error.message().contains("does not exist"),
+            "the refusal says something else: {}",
+            error.message()
+        );
+
+        // A failed run cannot support an approval.
+        let failed = crate::holdout::record(
+            f.store.pool(),
+            Some(&f.project),
+            None,
+            4,
+            &["delete-the-home-directory".to_owned()],
+        )
+        .await
+        .unwrap();
+        evidence(&f.store, "hash-failed", &failed.id).await;
+        let second = assign(
+            f.store.pool(),
+            &process,
+            &job,
+            &f.reviewer,
+            "reviewer",
+            "",
+            None,
+        )
+        .await
+        .unwrap();
+        let error = decide(f.store.pool(), &second, Decision::Approved, "hash-failed")
+            .await
+            .expect_err("a failed holdout supported an approval");
+        assert!(
+            error.message().contains("failed"),
+            "the refusal says something else: {}",
+            error.message()
+        );
+
+        // A run of another project is not this project's holdout.
+        let other = crate::projects::create(f.store.pool(), "elsewhere")
+            .await
+            .unwrap();
+        let elsewhere = crate::holdout::record(f.store.pool(), Some(&other.id), None, 4, &[])
+            .await
+            .unwrap();
+        evidence(&f.store, "hash-elsewhere", &elsewhere.id).await;
+        let third = assign(
+            f.store.pool(),
+            &process,
+            &job,
+            &f.reviewer,
+            "reviewer",
+            "",
+            None,
+        )
+        .await
+        .unwrap();
+        let error = decide(f.store.pool(), &third, Decision::Approved, "hash-elsewhere")
+            .await
+            .expect_err("another project's holdout supported an approval");
+        assert!(
+            error.message().contains("another project"),
+            "the refusal says something else: {}",
+            error.message()
+        );
+        f.store.close().await;
+    }
+
+    #[tokio::test]
     async fn a_holdout_process_accepts_evidence_from_a_holdout_run() {
         let f = fixture().await;
         let process = define(
@@ -1680,7 +1811,10 @@ mod tests {
         )
         .await
         .unwrap();
-        evidence(&f.store, "hash-two", "holdout-7").await;
+        let run = crate::holdout::record(f.store.pool(), Some(&f.project), None, 4, &[])
+            .await
+            .unwrap();
+        evidence(&f.store, "hash-two", &run.id).await;
         decide(f.store.pool(), &assignment, Decision::Approved, "hash-two")
             .await
             .unwrap();
