@@ -470,6 +470,12 @@ pub enum Command {
         #[command(subcommand)]
         action: ProviderAction,
     },
+    /// Secret provider commands.
+    Secret {
+        /// The secret action.
+        #[command(subcommand)]
+        action: SecretAction,
+    },
     /// Ask one question and print the reply.
     Ask {
         /// Continue a conversation. Without it, a new conversation starts.
@@ -509,6 +515,64 @@ pub enum ProviderAction {
         /// The model identifier.
         #[arg(long)]
         model: String,
+    },
+}
+
+/// Secret provider actions.
+#[derive(Clone, Debug, Subcommand)]
+pub enum SecretAction {
+    /// Add one secret provider.
+    Add {
+        /// The name a reference uses.
+        name: String,
+        /// The backend kind: age, keepass, vault, bitwarden, onepassword,
+        /// aws_secrets_manager, azure_key_vault, gcp_secret_manager, local_file,
+        /// env, or manual.
+        #[arg(long)]
+        kind: String,
+        /// The file path of a local backend.
+        #[arg(long)]
+        path: Option<String>,
+        /// The host:port of a network backend.
+        #[arg(long)]
+        host: Option<String>,
+        /// The authentication mode of a backend that has more than one.
+        #[arg(long = "auth-mode", default_value = "")]
+        auth_mode: String,
+        /// Allow a path or its first segment. Repeat.
+        #[arg(long = "allow-vault")]
+        allow_vault: Vec<String>,
+        /// Allow an exact path. Repeat.
+        #[arg(long = "allow-item")]
+        allow_item: Vec<String>,
+        /// The resolutions allowed in a minute.
+        #[arg(long = "rate-limit", default_value_t = 30)]
+        rate_limit: i64,
+        /// Read the credential from standard input and seal it.
+        #[arg(long = "credential-stdin")]
+        credential_stdin: bool,
+    },
+    /// List the providers and the last health check of each.
+    List,
+    /// Disable a provider, so its references are refused.
+    Disable {
+        /// The provider name.
+        name: String,
+    },
+    /// Enable a provider.
+    Enable {
+        /// The provider name.
+        name: String,
+    },
+    /// Check a provider and record the result.
+    Check {
+        /// The provider name.
+        name: String,
+    },
+    /// Resolve a reference and print its size, never its value.
+    Resolve {
+        /// The `secret://<provider>/<path>` reference.
+        reference: String,
     },
 }
 
@@ -2461,6 +2525,10 @@ impl Cli {
             Command::Doctor { json } => doctor(&data_dir, &store, json).await,
             // The provider command returned before the store opened.
             Command::Provider { action } => run_provider(action).await,
+            Command::Secret { action } => {
+                let actor = acting_account(store.pool(), acting_as.as_deref()).await?;
+                run_secret(&data_dir, store.pool(), action, &actor.id.to_string()).await
+            }
             Command::Ask {
                 conversation,
                 prompt,
@@ -2879,6 +2947,138 @@ async fn scoped_machine(pool: &sqlx::AnyPool, machine: Option<String>) -> Result
     let machine_id = aerie_core::MachineId::parse(&machine)?.to_string();
     aerie_store::jobs::machine_status(pool, &machine_id).await?;
     Ok(Some(machine_id))
+}
+
+/// Runs one secret provider action.
+///
+/// A provider is a record plus a backend. Adding one reads the credential from
+/// standard input and seals it, the same way a trigger credential is stored;
+/// resolving one prints the size and never the value.
+async fn run_secret(
+    data_dir: &Path,
+    pool: &sqlx::AnyPool,
+    action: SecretAction,
+    actor: &str,
+) -> Result<()> {
+    let master = open_master_key(data_dir)?;
+    let sealer = aerie_store::SecretStore::new(&master)?;
+    match action {
+        SecretAction::Add {
+            name,
+            kind,
+            path,
+            host,
+            auth_mode,
+            allow_vault,
+            allow_item,
+            rate_limit,
+            credential_stdin,
+        } => {
+            let kind = aerie_store::secrets::Kind::parse(&kind)?;
+            let credential = if credential_stdin {
+                let value = read_provider_key()?;
+                if value.is_empty() {
+                    return Err(AerieError::Invalid(
+                        "the credential is empty; pipe it on standard input".to_owned(),
+                    ));
+                }
+                value
+            } else {
+                String::new()
+            };
+            let sealed = if credential.is_empty() {
+                String::new()
+            } else {
+                sealer.seal(&credential)?
+            };
+            let provider = aerie_store::secrets::create(
+                pool,
+                &aerie_store::secrets::NewProvider {
+                    name: &name,
+                    kind,
+                    auth_mode: &auth_mode,
+                    sealed_credential: &sealed,
+                    path: path.as_deref().unwrap_or_default(),
+                    host: host.as_deref().unwrap_or_default(),
+                    allowed_vaults: &allow_vault,
+                    allowed_items: &allow_item,
+                    rate_limit_per_min: rate_limit,
+                    created_by: Some(actor),
+                },
+            )
+            .await?;
+            println!(
+                "added secret://{} ({}, {} allowed path{})",
+                provider.name,
+                provider.kind.as_str(),
+                provider.allowed_vaults.len() + provider.allowed_items.len(),
+                if provider.allowed_vaults.len() + provider.allowed_items.len() == 1 {
+                    ""
+                } else {
+                    "s"
+                }
+            );
+            Ok(())
+        }
+        SecretAction::List => {
+            let providers = aerie_store::secrets::list(pool).await?;
+            if providers.is_empty() {
+                println!("no secret provider is configured");
+                return Ok(());
+            }
+            for provider in providers {
+                let health = aerie_store::secrets::latest_health(pool, &provider.name).await?;
+                let target = if provider.kind.is_network() {
+                    provider.host.clone()
+                } else {
+                    provider.path.clone()
+                };
+                println!(
+                    "{}\t{}\t{}\t{}\t{}",
+                    provider.name,
+                    provider.kind.as_str(),
+                    if provider.enabled {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    },
+                    target,
+                    health
+                        .map(|health| health.status.as_str().to_owned())
+                        .unwrap_or_else(|| "never checked".to_owned())
+                );
+            }
+            Ok(())
+        }
+        SecretAction::Disable { name } => {
+            aerie_store::secrets::set_enabled(pool, &name, false, Some(actor)).await?;
+            println!("disabled secret://{name}");
+            Ok(())
+        }
+        SecretAction::Enable { name } => {
+            aerie_store::secrets::set_enabled(pool, &name, true, Some(actor)).await?;
+            println!("enabled secret://{name}");
+            Ok(())
+        }
+        SecretAction::Check { name } => {
+            let status = crate::secrets::check(pool, &sealer, &name).await?;
+            println!("{}: {}", name, status.as_str());
+            Ok(())
+        }
+        SecretAction::Resolve { reference } => {
+            let resolved =
+                crate::secrets::resolve(pool, &sealer, &reference, Some(actor), None).await?;
+            // The value is deliberately not printed: a resolution is proved by
+            // its size, and a terminal is a log.
+            println!(
+                "resolved secret://{}/{} ({} bytes)",
+                resolved.provider,
+                resolved.path,
+                resolved.value.len()
+            );
+            Ok(())
+        }
+    }
 }
 
 /// Sends one request to a provider and prints the reply.

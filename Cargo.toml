@@ -46,6 +46,9 @@ zbus = { version = "5", features = ["blocking-api"] }
 # Rust and writes into a buffer, which is all this needs.
 jpeg-encoder = "0.7"
 hkdf = "0.12"
+# A local secret file is age-encrypted. The crate is pure Rust and reads an
+# identity without a child process, so the value never reaches an argument list.
+age = "0.12"
 clap = { version = "4", features = ["derive", "env"] }
 hex = "0.4"
 rand = "0.8"

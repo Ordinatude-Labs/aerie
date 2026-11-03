@@ -52,6 +52,7 @@ pub mod recovery;
 pub mod retrospective;
 pub mod schedules;
 pub mod secret_store;
+pub mod secrets;
 pub mod tasks;
 pub mod teams;
 pub mod term;

@@ -22,6 +22,7 @@ aerie-openai-api.workspace = true
 aerie-policy.workspace = true
 aerie-protocol.workspace = true
 aerie-store.workspace = true
+age.workspace = true
 base64 = "0.22"
 clap.workspace = true
 serde.workspace = true

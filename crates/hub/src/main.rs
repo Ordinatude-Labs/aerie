@@ -28,6 +28,7 @@ mod poll;
 mod prompt;
 mod provider;
 mod scheduler;
+mod secrets;
 mod session;
 mod smtp;
 mod tasks;
