@@ -4357,6 +4357,8 @@ notification channel, and where fuzzing runs — are decided in
 | 162 | A review could be given to a reviewer on the worker's own model family, which is not an independent review. | §7.44 and §7.45.6 require family separation and `families::independent` already answered the question; nothing asked it. Migration `0069` adds `jobs.model`, `review_processes.require_family_separation`, and `review_assignments.reviewer_model`, and `reviews::assign` now refuses a same-family reviewer when the process requires separation. Two nulls fail closed, as the family module's own doctrine requires: a job whose model nobody recorded and a reviewer who names no model are both refused rather than assumed to differ, because an unknown family cannot show that two models are apart. The reviewer's model is a parameter of the assignment rather than a stored binding, because this installation does not yet bind a reviewer to a model; the choice is recorded on the assignment so the decision can be audited afterwards. `review define --family-separation` and `review assign --reviewer-model` are the surface. Four store tests cover the refusal, the acceptance, both nulls, and a process without the rule; a smoke step proves the unrecorded-model refusal. | 7.44, 7.45.6, 7.49.134 |
 | 163 | A smoke run stopped after printing a step heading and nothing else, so the reason was unknowable. | `scripts/smoke.sh` runs under `set -eu`, and one command per step is unguarded with its output redirected: `machine capability grant … proc.pty >>hub.log 2>&1`. When that failed under load the shell exited, the reason went into a log the gate deletes, and the only evidence was a heading. Every other step prints its reason on failure and this one did not, and the difference is invisible until the run stops there. Two fixes, both about evidence rather than the failure: the capability step now prints the reason like its neighbours, and the script carries an ERR trap that names the step the run stopped in, so any unguarded command anywhere reports where it happened. The trap was proved with a four-line script that fails on purpose. | 7.49.135 |
 | 164 | A job whose leader the agent's own sweep collected came back as a runner failure. | The agent is `PR_SET_CHILD_SUBREAPER`, so its orphan sweep can reap the job's leader after a timeout kill; `child.wait()` then answers `ECHILD` and `run` returned `Storage("wait: No child processes")`, which reads as a broken runner and loses the job's real outcome. It surfaced once under load as a failed `a_timeout_kills_the_process`. `reaped_elsewhere` treats `ECHILD` as a leader that is gone: the status is absent, the job's status still comes from the timeout or the cancel, and the exit code and signal are `None` rather than invented. A leader collected by somebody else is not an error about the runner. A unit test pins the mapping and the timeout test passes. | 7.49.136 |
+| 165 | The smoke script's new error trap was rejected by the shell that actually runs it, so the change broke the gate it was meant to explain. | `scripts/smoke.sh` begins `#!/bin/sh` and `scripts/check.sh` executes it as such, which is `dash` here. I added `trap … ERR`, which is a bash extension; `dash` answers `trap: ERR: bad trap` and exits before the first step. The standalone runs I used to check the change said `bash scripts/smoke.sh`, so the interpreter that mattered was never the one I exercised. The trap is now `EXIT`, which is POSIX, fires on the same abort, and tells a failure from a success by its own status. It was proved with a small script under `sh` and then by a full `sh scripts/smoke.sh` run that passed. The lesson is not about `trap`: a script whose shebang names an interpreter must be tested through that shebang, and the gate does exactly what the shebang says. | 7.49.137 |
+
 
 
 
@@ -10356,3 +10358,23 @@ collected. That is the honest value.
 
 The evidence is a unit test on the mapping and the timeout test passing. The race itself is not reproducible on
 demand, so the test pins the decision and the record says which fact it was decided from.
+
+#### 7.49.137 The interpreter the shebang names
+
+I added an `ERR` trap to the smoke script to make a silent abort name its step. I checked it twice, with a small
+script that fails on purpose and with the whole smoke run, and both said `bash`. The script begins `#!/bin/sh`, and
+`scripts/check.sh` runs `scripts/smoke.sh` — so the gate ran it under `dash`, which rejects `ERR` with
+`trap: ERR: bad trap` and exits before the first step of work.
+
+The change meant to make failures legible produced a failure that was less legible than the one it replaced, and it
+did so in the gate rather than on my terminal. The two interpreters agree on almost everything in this script, which
+is exactly why the assumption survived two rounds of checking: nothing I ran could have told me.
+
+The trap is now `EXIT`. It is in POSIX, it fires on the same `set -e` abort, and it can distinguish a failure from a
+successful exit by its own status, which is all the `ERR` version was doing. Proving it took a small script under
+`sh` and then a full `sh scripts/smoke.sh` run — the second matters more, because it is the whole script under the
+interpreter the shebang names rather than a fragment.
+
+The rule worth keeping is narrow and it is about verification rather than about shells: when a script declares an
+interpreter, exercise it through that declaration. `bash scripts/x` is a different program from `scripts/x`, and for
+this file it was different enough to fail the gate on a change that passed locally.

@@ -76,8 +76,17 @@ step() {
   printf '%s: %s\n' "$prog" "$1" >&2
 }
 
-trap 'status=$?; printf "%s: the run stopped during \"%s\" (exit %s)\n" \
-  "$prog" "$current_step" "$status" >&2' ERR
+# `EXIT` and not `ERR`: this script is `/bin/sh`, and `ERR` is a bash extension that
+# `dash` rejects with "bad trap" before the first line of work runs. An `EXIT` trap is
+# POSIX, fires on the same abort, and can tell a failure from a success by its status.
+on_exit() {
+  status=$?
+  if [ "$status" -ne 0 ]; then
+    printf '%s: the run stopped during "%s" (exit %s)\n' \
+      "$prog" "$current_step" "$status" >&2
+  fi
+}
+trap on_exit EXIT
 
 # Writes what a failed task left behind. An intermittent failure that prints
 # only "failed" costs the next reader a whole afternoon, so every branch that
