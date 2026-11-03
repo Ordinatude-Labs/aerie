@@ -4352,6 +4352,8 @@ notification channel, and where fuzzing runs — are decided in
 | 157 | Every member brings their own key, and there was nowhere to put one. | ADR 0019 says a provider is a row owned by one person with a sealed credential; nothing implemented it. Migration `0066` adds `model_providers`, whose row with no owner is the installation's own provider, and `crates/store/src/providers.rs` adds and lists it: the credential arrives already sealed and is never returned in plaintext, a remote plaintext base URL is refused so a key is never sent in the clear, a provider serves at least one model, and a name is unique per owner so two members can each call theirs `mine`. Disabling keeps the row, because a grant and a call history will point at it. `aerie-hub provider add|list|disable` is the surface, and adding one writes an audit row that names the provider and not its credential. The smoke run adds a loopback provider, proves a remote plaintext address is refused, and proves the list names the provider, holds no credential field, and reports a disabled row as disabled. Not built, and named so: grant rows, the router reading them, and the switch that would put the environment provider into this table. | 7.45.7, 7.49.129 |
 | 158 | A member could not use another member's provider at all, and there was no way to say how much. | §7.45.7 says sharing is granting use; migration `0067` adds `provider_grants` and `grant_usage`, and `crates/store/src/grants.rs` is the whole decision. A grant names one provider, the models, the purposes, hard caps, and an expiry; the grantee is a team or one member and exactly one of those columns is set. `permits` is what the router asks before a call and `charge` is the write half, in one transaction, so two calls cannot both read the old total. The refusals are distinct sentences because the caller can act on each: an ungranted model, an ungranted purpose (naming the purposes the grants do allow), and a spent cap that names the grantor to ask. An exhausted grant does not hide a second grant that still has room, and the owner needs no grant for their own provider. Two rules refuse an unbounded decision: no cap at all, and no expiry in the future. Money is an integer of millionths of a dollar rather than a float, because a cap compared with `>=` against a rounded sum can be passed by a fraction. Eleven store tests, a CLI test, and a smoke step that makes a grant, refuses an uncapped one and an unserved model, and revokes. Not built: the router reading `permits`, and cost attribution to the paying member. | 7.45.7, 7.49.130 |
 | 159 | A grant was a record and not an enforcement point, so a member used another member's key by not asking. | `grants::permits` existed and nothing called it. `crate::provider::Context` now carries an optional `Gate` — the pool, the caller, the provider name, the purpose, and the UTC day — and `call_with_usage` asks it before the broker admits the call and charges the grant after the reply, because the token count that passes a cap is the one the call just spent. `embed` asks the same question and is not charged, because a provider reports no token usage for an embedding. The gate is built in `Hub::ask` and `Hub::embed` from the provider row whose address matches the configured base URL, and only when that row belongs to somebody other than the caller. That is the line ADR 0013 draws: a pass-through request spending the hub's own key needs no grant, and a grant governs a member's key. `Api::embed` gained the caller, which it needed: without it the embeddings route was a way to spend another member's credential with no grant at all. Four tests prove the order — refused before any network attempt, permitted past the gate, an owner uncharged, and no gate when the hub spends its own key — and the 58 listening tests still pass. | 7.45.7, 7.49.131 |
+| 160 | A freeze test failed once under load because it asked the kernel a question that another test could answer first. | `the_egress_revoke_runs_before_the_stop` asserted that the kernel reported the stop, using `waitpid(UNTRACED)`. A stop notification is consumed by the first waiter that reaps it, and this test binary runs its tests in parallel threads that share the process, so the notification could be lost to — or taken from — another test's reaper. It passed three times alone and failed once while the machine was at load average 6 with two gates and a smoke run in flight. `wait_stopped` now reads the state from `/proc/<pid>/stat`, which is the same source the freeze report itself uses and has no coupling to who reaps what. Thirteen freeze tests pass five times in a row. | 7.49.132 |
+
 
 
 
@@ -10212,3 +10214,28 @@ already exists.
 
 What is still missing is cost attribution. The charge records tokens and passes zero micro-dollars, because the
 hub does not price a call yet; the pricing table exists and nothing reads it on this path. That is the next row.
+
+#### 7.49.132 The notification somebody else could read
+
+`the_egress_revoke_runs_before_the_stop` waits for the kernel to say the child stopped, and it asked with
+`waitpid(UNTRACED)`. That call does not merely ask: it consumes the notification. In a test binary whose tests run
+in parallel threads over one process, the child is shared state, so a stop notification raised for this test can
+be consumed by another test's reaper, and this one then waits for a notification that has already been delivered
+to somebody else.
+
+The failure looks like a kernel that never stopped the process, which sends the reader to the signal code. The
+signal code is fine. The test was asking a shared channel a question only it was allowed to answer.
+
+The fix is to stop asking through that channel. `/proc/<pid>/stat` reports the process state directly, it is what
+`verify` already reads to build the freeze report, and nothing about it depends on who calls `waitpid`. So
+`wait_stopped` is now `wait_for(limit, || proc_state(pid) == Some('T'))`, three lines instead of eighteen, and it
+reads the same fact the production code reads.
+
+That is also why the row is worth writing: the old helper had a comment-free eighteen lines of `rustix` calls that
+looked careful and were the one part of the test coupled to the rest of the binary. The replacement is shorter,
+and its correctness is the reason it is shorter.
+
+The evidence is thin and it is stated as thin: one failure at load average 6 with two gates and a smoke run in
+flight, three passes alone, and thirteen freeze tests five times in a row afterwards. A flake that is fixed and a
+flake that stopped appearing look the same from here, so the window is widened by reading the state rather than by
+waiting longer.

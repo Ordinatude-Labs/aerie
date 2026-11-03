@@ -721,24 +721,13 @@ mod tests {
     /// as a stop that did not happen (plan §7.49.108).
     #[cfg(target_os = "linux")]
     fn wait_stopped(pid: u32, limit: Duration) -> bool {
-        let Some(child) = i32::try_from(pid)
-            .ok()
-            .and_then(rustix::process::Pid::from_raw)
-        else {
-            return false;
-        };
-        let deadline = Instant::now() + limit;
-        while Instant::now() < deadline {
-            match rustix::process::waitpid(
-                Some(child),
-                rustix::process::WaitOptions::UNTRACED | rustix::process::WaitOptions::NOHANG,
-            ) {
-                Ok(Some((_, status))) => return status.stopped(),
-                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
-                Err(_) => return false,
-            }
-        }
-        false
+        // The state comes from `/proc` and not from `waitpid`. A stop notification
+        // is consumed by the first waiter that reaps it, and this test binary runs
+        // its tests in parallel threads that share the process: a `waitpid` here can
+        // lose the notification to another test's reaper, or consume one that
+        // belongs to another test. Reading the state has no such coupling, and it is
+        // the same source `verify` reports from.
+        wait_for(limit, || proc_state(pid) == Some('T'))
     }
 
     #[cfg(target_os = "linux")]
