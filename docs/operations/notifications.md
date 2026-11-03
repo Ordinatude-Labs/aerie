@@ -4,6 +4,12 @@ Status: delivery, the rules over audit actions, quiet hours, the digest at a cho
 the retry with backoff are built. A channel table is not, and this page says so rather than
 implying otherwise.
 
+The channel scope and the egress rule are decided in
+[ADR 0017](../decisions/0017-notification-transports.md): 1.0 carries in-app, desktop, push,
+email, Slack, Teams, and webhook; a network destination is a per-rule URL on the rule's
+allowlist; and the payload is fixed and never carries an argv, output, prompt, reply, or secret.
+Push carries a device-token store until a mobile client exists.
+
 A notification leaves the machine, so it is a fixed shape and a signed request. One command
 sends it, and the receiver can verify it with the same recipe a trigger uses.
 

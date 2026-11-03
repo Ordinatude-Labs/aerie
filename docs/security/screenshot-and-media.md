@@ -1,7 +1,9 @@
 # Screenshots and media
 
-Status: screenshots are built and proved; the clipboard and input injection are built and proved
-under Xvfb; audio and video are not built, and this page says what each needs.
+Status: screenshots, clipboard, input injection, audio, and video are built and proved; the
+visible indicator and the consent confirmation are the remaining Phase 4 work, and the owner
+decided on 2026-11-02 that a running capture shows a banner in the interface and a line on the
+terminal.
 
 Capture is visible and audited. A capture that holds sensitive data is quarantined and the owner decides to delete it or keep it. Audio, video, clipboard, and input events are off by default.
 
@@ -75,16 +77,18 @@ brought back.
 
 - Audio consent beyond the command. The plan asks for a visible recording indicator and a
   confirmation about the consent of anyone else recorded. A recording here is one command with a
-  duration, so the act is explicit; the indicator and the confirmation are the interface's, and the
-  interface has no recording surface yet. The recorder is also an external program, which is the
-  one place this agent does not speak a protocol itself: a sound server has no wire format an agent
-  can join, and the alternative is a C binding in a binary whose job is to be small.
+  duration, so the act is explicit; the indicator and the confirmation are the interface's. The
+  owner decided on 2026-11-02 that a running capture shows a banner in the interface and a line on
+  the terminal, so this is now work rather than an open question. The recorder is also an external
+  program, which is the one place this agent does not speak a protocol itself: a sound server has
+  no wire format an agent can join, and the alternative is a C binding in a binary whose job is to
+  be small.
 - Video on a Wayland session through the portal. The recorder takes its frames from the same
   backend as a screenshot, so a portal frame rate is whatever the portal answers; the proof of a
   recording is an X11 one and this page says so.
 - A recording indicator and a consent confirmation for audio and video. The plan asks for a visible
-  indicator; a recording here is one command with a duration, and the indicator belongs to an
-  interface that has no recording surface yet.
+  indicator. The owner decided on 2026-11-02: a banner in the interface while any capture, audio, or
+  video job runs, plus the terminal line the command already prints. The banner is not built.
 - Clipboard quarantine for a secret. A match is refused and audited; it is not moved into the
   sealed quarantine directory that a screenshot uses, because the person who copied it is still
   holding it in the window it came from.

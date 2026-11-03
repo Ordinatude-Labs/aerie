@@ -22,6 +22,10 @@ An ADR records one decision, its context, and its consequences. A decision that 
 | [0012](0012-only-the-hub-holds-the-approval-key.md) | Only the hub holds the approval signing key | accepted |
 | [0013](0013-a-passthrough-request-goes-to-the-configured-provider.md) | A pass-through request goes to the configured provider | accepted |
 | [0014](0014-postgres-and-two-hub-failover.md) | Postgres, two hubs, and a failover that is a lease | accepted |
+| [0015](0015-desktop-container.md) | The desktop container | accepted |
+| [0016](0016-secret-provider-interface.md) | Secret providers are one interface with several backends | accepted |
+| [0017](0017-notification-transports.md) | Notification transports and what they may carry | accepted |
+| [0018](0018-persistence-approval-by-hash.md) | An approved persistence change is a single-use approval bound to the hash | accepted |
 
 ## Format
 

@@ -38,6 +38,23 @@ A baseline that names a copy that cannot be read is an error, not a silent
 success. A baseline without its copy cannot restore anything, and pretending
 otherwise is how a guard becomes decoration.
 
+## An approved change
+
+The guard would revert a legitimate edit forever without an approval path.
+[ADR 0018](../decisions/0018-persistence-approval-by-hash.md) decides the path:
+
+- `aerie-hub persist approve <machine> <path>` reads the live file's hash, shows the diff and
+  the exact hash, and issues the existing R2 approval grant.
+- The agent reverts a changed file unless it holds an unspent grant that names that path and
+  that live hash. The grant is single-use and expires like any other.
+- On use the agent writes a new baseline and copy for that path and audits
+  `persist.approved` with the path, the hash, and the approval identifier.
+- A file that changes again is a new change and needs a new grant. There is no standing
+  allowlist in 1.0.
+
+This is not built: the store has no `persist approve` command, and the check does not consult
+a grant.
+
 ## What it does not do
 
 - **It does not watch.** There is no file-watch dependency in this workspace, so

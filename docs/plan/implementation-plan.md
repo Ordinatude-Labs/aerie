@@ -2282,7 +2282,7 @@ The hub can resolve a secret from a provider instead of manual entry. The user s
 - Provider kinds: `manual`, `1password`, `vault`, `aws_secrets_manager`, `azure_key_vault`, `gcp_secret_manager`, `local_file`, and `env`.
 - A provider is a first-party plugin with a declared permission set and a signed manifest.
 - The provider credential (for example a 1Password service account token) is stored encrypted in the hub. It is never sent to an agent and never shown in the UI after entry.
-- The model sees a reference such as `op://Infra/Defender Admin/password`, never a value.
+- The model sees a reference such as `secret://infra/Defender Admin/password`, never a value. The provider name is a configured record, and the path is parsed by that backend.
 - The model cannot list a vault, search items, or read an unapproved item. It can only resolve a reference that the user approved or that matches an allowlist rule.
 - Resolution is audited with the reference, the lease, the job, and the result. Never with the value.
 
@@ -2314,7 +2314,7 @@ Both modes store a single provider record with `auth_mode`, an encrypted credent
 
 Resolution:
 
-- Reference format: `op://<vault>/<item>/<field>` with optional section, for example `op://Infra/DB/password` or `op://Infra/DB/connection/host`.
+- Reference format: `secret://<provider>/<vault>/<item>/<field>` with an optional section, for example `secret://onepassword/Infra/DB/password` or `secret://onepassword/Infra/DB/connection/host`, where `onepassword` is the configured provider record.
 - The hub parses the reference strictly. It rejects a malformed reference, a vault outside the allowlist, and an item outside the allowlist.
 - The hub resolves the value with the official 1Password SDK or a Connect server call. Do not shell out to the `op` CLI, because the value could appear in a process environment or a child process.
 - The value is held in a locked buffer, injected, and zeroized. It is never cached by default.
@@ -2324,7 +2324,7 @@ Resolution:
 
 Flow with the agent:
 
-1. The agent calls `request_secret` with `source: provider:1password` and the reference.
+1. The agent calls `request_secret` with the provider record and the reference.
 2. The hub checks the allowlist, the user, the machine, the job, and the egress policy.
 3. If the user pre-approved this reference for this task, the hub resolves it without a prompt. Otherwise it prompts.
 4. The prompt shows the vault, the item title, the field, and the target process. It never shows the value.
@@ -4334,6 +4334,11 @@ notification channel, and where fuzzing runs — are decided in
 | 139 | Teams existed as a design and not as a store, so nothing could hold a role or a visibility level. | §7.45 and Phase 13 describe teams, roles as data, role bindings, and visibility levels, and none of it existed: version 1 had one owner and one scope, and `conversations` carried neither a team nor a level. Migration `0062` adds `teams`, `team_members`, `roles`, and `role_bindings`, a `team_id` and a `visibility` on `projects` and `conversations`, and seeds the seven built-in roles as rows rather than as a `match` arm, because a role the accountable person cannot review is a rule hidden in code. `crates/store/src/teams.rs` is the store: a role grants nothing without a binding, a binding grants only on its scope and only while it has not expired and its member is active, a team keeps at least one owner, and `conversations_visible_to` is the single place that decides who reads a conversation — the owner, or an active member of a team the row is shared with, and never a `team_owner` reading another person's private row. Nine tests cover those rules. Not built yet: the UI, invitations, grants, review processes, and federation. | 7.45, 7.49.114 |
 | 140 | The term tests raced because the term is one slot per process. | `term::set` is a process-wide slot, and a test binary runs its tests at once, so an audit test that set a term and then appended a row could lose the term to another test clearing it in between — observed as `a row claimed format 2 and named no hub` passing alone and failing in the full suite. A test lock cannot close the gap, because the gap contains an `await` and a `std` mutex may not be held across one. `append_audit` and `create_job` now take the term through a private helper that names it, the public functions read the slot and pass it on, and the tests say which term they mean. The slot keeps exactly one caller in production and none in a test. | 7.31, 7.49.114 |
 | 141 | A team could be created and nobody could join it except by editing the database. | The first slice gave a team members, roles, and bindings and no way in: `add_member` and `bind` are store functions, and there was no invitation, so a second person joined by SQL or not at all. Migration `0063` adds `invitations` — a single-use token, stored as a SHA-256 and printed once, with a role, a scope, an optional account, and a lifetime between an hour and a fortnight — and `teams::invite|accept|revoke` write the member, the binding, and the spent token together, so an invitation cannot produce a member who holds nothing. Accepting reuses an existing membership instead of duplicating it, and reactivates a suspended one, because accepting is the person saying yes. `aerie-hub team create|list|invite|accept|invitations|revoke` is the surface, the smoke run creates a team, invites, accepts once, and proves the export holds no working token. | 7.45, 7.49.115 |
+| 142 | The security centre showed the fleet and nothing that needed a person: no alerts, no pause, no hold, no process or egress view, and no integrity status. | Phase 4's work package lists the security centre as alerts, global pause, per-machine kill switch, process monitor, egress monitor, and integrity status; the page read `/admin/*` and drew status, machines, jobs, and audit only. `ui/src/security/alerts.ts` now derives the alerts from the four reads in one function â€” the fleet hold, a quarantined machine, a held machine, an active machine with no integrity baseline, a refused job, and the running count â€” and the view draws them in severity order, a global-pause card, a per-machine hold and integrity column, a process monitor, and an egress monitor grouped by the job's network policy. The admin route answers the two new facts as reads: `/admin/machines` carries `held` and `integrity`, and `/admin/jobs` carries `network_policy`. Nothing gained a write route, 12 UI tests and 2 hub route tests cover it, and the page still says a stop stays on the command line. | 7.45, 7.49.116 |
+| 143 | The hub did not compile on Windows after the desktop relay landed, because the relay type is Unix-only and the route named it everywhere. | `admin::DesktopConnection` and `desktop_session` were `#[cfg(unix)]`, and `api::Desktop::Relayed` and its match arms were not, so `cargo check -p aerie-hub` on Windows failed with `cannot find type DesktopConnection in this scope` twice. The type and the function now exist on both hosts, the function refusing on the one without a Unix socket, so the route has one shape to compile against and the relay remains closed where it cannot work. The change is a `cfg` pair and a doc comment; the Linux path is unchanged. | 7.49.117 |
+| 144 | The gate failed on the current stable toolchain, on code nobody had changed. | With Rust 1.99, `cargo clippy --workspace --all-targets` stopped on three lints the tree predates: `chunks_exact_to_as_chunks` in `crates/core/src/hash.rs` and `crates/agent/src/capture.rs`, and `needless_return` in the two non-Unix `cfg` blocks of `crates/hub/src/admin.rs`. The chunks now use `as_chunks::<2>().0`, which is stable since 1.88 and is the form the lint asks for, and the two blocks end in their value. `rust-toolchain.toml` now pins `1.99.1` instead of floating `stable`, so a future release cannot fail the gate on a day nobody touched the code; the bump is deliberate and runs the gate. | 7.49.117 |
+| 145 | Two capture tests failed on Windows because their helper ran `touch`. | `filetime_set` in `crates/agent/src/capture.rs` shelled out to `touch -d @<seconds>`, which Windows does not have, so `an_old_frame_is_pruned` and `a_quarantined_frame_has_minutes_and_a_kept_one_has_a_day` failed on that host and the Windows suite could not be trusted. The helper now opens the file and calls `File::set_modified`, which is the standard library call and works on both platforms; both tests pass on Windows. | 7.49.117 |
+| 146 | The product had no way to resolve a secret from a backend, and the provider design was a paragraph. | §7.21 listed `1password`, `vault`, the cloud managers, `local_file`, and `env`, and the build had none of them: the injector could hand over a value a caller already held, and nothing could turn `secret://<provider>/<path>` into one. Migration `0064` adds `secret_providers` and `secret_provider_health`; `crates/store/src/secrets.rs` holds the record, the closed kind set, the reference parser, the allowlist rule, the health history, and the audit of every change; `crates/hub/src/secrets.rs` is the one resolver, with the age and `local_file` backends, a per-provider and per-path minute budget, and refusal reasons that name the rule. `aerie-hub secret add\|list\|enable\|disable\|check\|resolve` is the surface, and `resolve` prints the size and never the value. 14 store tests, 8 resolver tests, and a run that added a provider, resolved 7 bytes, refused an unlisted path, checked, disabled, and showed the export holds no plaintext. The network backends refuse by name until they are built. | 7.21, 7.49.118 |
 #### 7.49.3 Rules a later phase must not undo
 
 1. A job is an argument vector. A shell string goes to the classifier as a string and is R3 by default.
@@ -5787,7 +5792,7 @@ This plan covers all phases before implementation starts. Work starts only after
 
 Every phase below ships in release 1.0 except Phase 7 (squads) and Phase 11 (mobile), which are optional tracks. The quality gate is Phase 9 and is required for the release.
 
-Phase 13 (teams and cross-user collaboration) is Version 2 and is not part of 1.0. It is specified in §7.45 and starts only after the 1.0 release and after the two open design questions in Appendix D are answered.
+Phase 13 (teams and cross-user collaboration) is Version 2 and is not part of 1.0. It is specified in §7.45. The two design questions Appendix D once left open are answered in ADR 0005.
 
 ### Phase 0: Foundation and security baseline
 
@@ -5992,7 +5997,7 @@ Work packages:
 - Agent-initiated setting changes: catalog, warning card with impact, scope and expiry, step-up for sensitive settings, one-click revert.
 - Workspace self-management: usage report, thresholds, consolidated notices, dry-run cleanup proposals, protected current-task set, trash with restore, retention, and audit.
 - Optional audio, video, clipboard, and input-event capture: off by default, explicit consent, visible indicator, duration limits, secret quarantine, and 7-day retention.
-- 1Password secret provider: service account token or Connect server, vault and item allowlists, strict `op://` references, rate limits, health, rotation.
+- Secret providers behind one interface ([ADR 0016](../decisions/0016-secret-provider-interface.md)): an age file, KeePass KDBX, Vault/OpenBao KV v2, Bitwarden Secrets Manager, and 1Password service account or Connect; a generic `secret://<provider>/<path>` reference, vault and item allowlists, per-provider host allowlist for direct HTTPS, rate limits, health, and rotation.
 - Injector component with one-way pipe injection, lease validation, and zeroization.
 - Egress enforcement on Linux and best-effort controls on the other platforms.
 - Sandbox rule UI: toggles, groups, badges, risk notes, effective preview, diff and history, apply-to-matching-machines, drift view, and test console.
@@ -6414,7 +6419,7 @@ Depends on: Phase 10 and Phase 9. When the optional Phase 7 or Phase 11 tracks a
 
 Goal: let an owner invite other people to a shared project without ever sharing a credential or spending another person's tokens without consent.
 
-This phase is not part of the first release. It starts only after 1.0 is shipped and the two open design questions in Appendix D are answered.
+This phase is not part of the first release. It starts only after 1.0 is shipped; the two design questions Appendix D once left open are answered in ADR 0005.
 
 Work packages:
 
@@ -6981,10 +6986,10 @@ Version 1 is single-owner. Teams and cross-user collaboration are specified in �
 - GitHub team or Tailscale group mapping.
 - Tenancy isolation and org-level audit export.
 
-Two design questions are open and must be answered before Phase 13 starts:
+Two design questions were open before Phase 13 could start. Both are answered:
 
-- Federated hubs or a shared hub. The plan assumes federated hubs with explicit pairing (§7.45.9).
-- Whether the invitee needs a local hub at all, or can join through a hosted account on a peer hub.
+- **Federated hubs or a shared hub.** Federated hubs with explicit, signed pairing (§7.45.9). A shared hub stays a later deployment option with its own tenancy review, per [ADR 0005](../decisions/0005-federated-teams-v2.md).
+- **Whether the invitee needs a local hub at all.** Yes. An invited person joins through a local account on their own hub, paired to the team; a hosted account on a peer hub is not in the first slice.
 
 The v1 seams that make this additive: the owner account table, `workspace_id` on every user-facing table, the scoped repository layer, the grant-based approval engine, and the provider broker.
 
@@ -9720,3 +9725,83 @@ What this row records is not a bug in code that ran. It is the gap between a sch
 is the kind of gap that stays invisible while every test passes and the only thing missing is the reason
 anybody wanted the feature.
 
+#### 7.49.116 The page that reads, and the facts it raises
+
+The security centre existed as a fleet table and an audit list, and the plan asked it for six things: alerts, a
+global pause, a per-machine kill switch, a process monitor, an egress monitor, and integrity status. Five of the
+six are reads, and the sixth is a control that the admin surface deliberately does not have, because a browser tab
+is the easiest thing in this system to leave open. The gap was not a missing route. Every fact was already
+answered by `/admin/status`, `/admin/machines`, `/admin/jobs`, and `/admin/audit`; what was missing was the page
+that raises them.
+
+One rule decided the shape. An alert is not a new record, and adding an `alerts` table would have made the page a
+second place to decide what matters. `deriveAlerts` takes the four reads and returns a closed set in a fixed
+order: the fleet hold, a quarantined machine, a held machine, an active machine with no integrity baseline, a
+refused job, and the count of running work. It is a pure function with a test per rule, so the page and the test
+cannot disagree about whether a machine is in trouble.
+
+Two facts had to cross the route to make the page honest. `/admin/machines` now carries `held` and `integrity`,
+and `/admin/jobs` carries `network_policy`. Both are reads of columns the hub already wrote. Without them the page
+would have had to say "a hold may exist" or "integrity unknown", and a security page that cannot see the state
+it describes is a diagram.
+
+The egress monitor is a count of jobs by the policy they ran under, not a packet log. The hub has no egress path
+of its own except the provider it is configured with, and the agent's namespace is where the enforcement happens;
+what the page can prove from the hub's rows is which jobs were allowed past the loopback and how many. Saying more
+would be a claim the data does not support.
+
+The kill switch is the one place the page stops and points at the command line, and that is the design rather
+than a missing button. The header says it, the process card says it, and the admin surface still refuses every
+write. A stolen browser session cannot stop the fleet; the same session can see that it is stopped.
+
+#### 7.49.117 The platform the relay forgot
+
+The desktop relay made the admin channel carry a stream, and `DesktopConnection` and `desktop_session` were
+correctly gated to Unix, because the channel is a Unix stream. The route that consumes them was not: `api.rs`
+named the type in an enum variant, four match arms, and one constructor. On Linux that compiles. On Windows it
+does not, and it failed twice with the same message about a type that is not in scope.
+
+The first fix considered was a `cfg` on the variant and every arm. That turns the route into a puzzle for a
+benefit no reader can see, and the arms would have to come back if the channel ever gained a Windows transport.
+The type now exists on both hosts, with the same two public fields, and the function refuses on the host without a
+socket. The relay stays closed where it cannot work, and the route has one shape to read.
+
+The finding is worth a row because the Windows suite is a Phase 12 gate. A `cfg` that is right on the machine
+where the feature was written is not a portability answer; the check has to run on the platform that would fail.
+
+#### 7.49.118 The reference that had nothing behind it
+
+The secret feature had two halves and one of them was a sentence. The injector was built and
+proved: a value goes down a pipe the child inherits, and the child's environment and argument
+list do not hold it. Everything before that was missing. A caller had to have the value already,
+there was no provider record, no reference parser, no allowlist, no audit row, and no backend.
+`secret://` did not appear in the workspace.
+
+The first slice is the record and the path, not every backend. Migration `0064` adds
+`secret_providers` and `secret_provider_health`. The provider name in a reference is a configured
+record rather than a backend kind, so two servers of one kind can coexist and a reference does
+not change when a backend moves. The record deliberately has no field for the credential: the
+sealed value is selected by one function, opened by the caller, and handed to a backend that
+returns only the value. A struct that carried it would reach a log line or a JSON answer by
+accident.
+
+The rules live above the backends, so a backend cannot skip one. The enabled flag is checked
+before the credential is opened. The allowlist is checked before the backend is called: an entry
+matches the reference path exactly or its first segment, and two empty lists resolve nothing
+because an absent allowlist is not a wildcard. The minute budget is checked per provider and
+path, in the process, and the operations page says it is not global. Every outcome writes one
+row: `secret.resolved` with the provider, the kind, the path, and the size; `secret.refused` with
+a reason from a closed set. The test that matters is not that a value came back. It is that the
+audit row does not contain it, which is checked by searching the exported rows for the value.
+
+Two backends are built and two are not, and the difference is visible. The age file decrypts
+with an x25519 identity held as the sealed credential, in process, with no child process and no
+argument list. The plain local file reads `key=value` and refuses a file over a megabyte.
+Vault, Bitwarden, 1Password, and the cloud managers refuse with the reason `not built`; the
+record is stored, so the provider does not have to be recreated when the backend lands. That is
+the honest state: a feature that says which half it has is easier to finish than one that
+pretends a configuration error is a network error.
+
+What is still missing is the wire from an agent to the resolver: the `request_secret` tool, the
+lease, and the call into the injector. The pieces now meet at one function, which is what makes
+that the next slice rather than a redesign.

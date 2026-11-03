@@ -8,16 +8,17 @@ Aerie runs agent work on your own machines and coordinates them from one place.
 - The hub also exposes an OpenAI-compatible API, so other tools can use the fleet as a provider.
 - Destructive actions need a per-action human approval. The model cannot approve its own work.
 
-Aerie is pre-release. There is no code yet. The design is complete and the phases are planned.
+Aerie is pre-release. The design is complete and the build is in progress.
 
 ## Status
 
 | Area | State |
 |---|---|
 | Design | Complete, `Status: draft` |
-| Code | Not started; Phase 0 is the first slice |
+| Toolchain | Pinned to Rust `1.99.1` in `rust-toolchain.toml`; bump deliberately |
+| Code | In progress: Phases 0, 1, 2, 6, and 9 complete; Phases 3, 4, 5, 8, 10, and 12 partly built; see [phases.md](docs/plan/phases.md) |
 | Release 1.0 | Phases 0 to 12; Phases 7 and 11 are optional tracks |
-| Teams | Version 2 (Phase 13), design only |
+| Teams | Version 2 (Phase 13): schema, roles and bindings, and invitations are built; the interface, provider grants, reviews, and federation are not |
 
 ## Read the plan
 

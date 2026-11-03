@@ -52,6 +52,42 @@ The test proves all four: the child prints what it reads from the descriptor, co
 occurrences of the secret in `/proc/self/environ`, and counts them in `/proc/self/cmdline`. The
 first is the secret and the other two are zero.
 
+## Resolving from a provider
+
+A provider is a record that turns a reference into a value, so a caller does not hold the
+secret. The reference is `secret://<provider>/<path>`; the provider name is the record, and the
+path is parsed by that backend.
+
+```bash
+# Add a plain file provider that may read the DB vault only.
+aerie-hub --data-dir /var/lib/aerie secret add team-file \
+  --kind local_file --path /etc/aerie/secrets.env --allow-vault DB
+
+# Add an age file. The identity is the credential and it is read from standard input.
+cat /etc/aerie/age-identity | aerie-hub --data-dir /var/lib/aerie secret add team-age \
+  --kind age --path /etc/aerie/secrets.age --allow-vault DB --credential-stdin
+
+aerie-hub --data-dir /var/lib/aerie secret list
+aerie-hub --data-dir /var/lib/aerie secret check team-age
+aerie-hub --data-dir /var/lib/aerie secret resolve secret://team-age/DB/password
+```
+
+`resolve` prints the provider, the path, and the number of bytes. It never prints the value, so
+a resolution is proved without a terminal becoming a copy of the secret.
+
+| Rule | Meaning |
+|---|---|
+| Allowlist | An entry matches the path exactly or its first segment. Both lists empty resolves nothing |
+| Budget | `--rate-limit` resolutions a minute per provider and path, counted in this process |
+| Credential | Sealed with the master key, opened only to the backend, never part of a record |
+| Audit | `secret.resolved` holds the provider, the kind, the path, and the size; `secret.refused` adds the reason. Neither holds a value |
+
+A backend that is not built refuses with that reason. The record is still stored, so the record
+does not have to be recreated when the backend lands.
+
+The budget is per process, like an API key's bucket: a restart refills it, and two hubs on one
+store count separately.
+
 ## What this does not do
 
 - It does not prompt, unlock, or store anything. The caller reads the secret; this hands it

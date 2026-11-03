@@ -22,14 +22,15 @@ Version 2 adds teams as an optional layer above the owner account, with a federa
 - A provider grant is scoped: one provider instance, a model allowlist, and hard caps. A grant can allow a local Ollama instance and deny a hosted paid provider.
 - Roles are data, not code: `team_owner`, `project_owner`, `maintainer`, `contributor`, `reviewer`, `stakeholder`, and `guest`.
 - Separation of duties is enforced by the hub. An author cannot sign the review of their own change. A `team_owner` cannot read another member's private conversations or credentials.
-- The preferred deployment is federation between hubs. A shared hub is supported with a scoped repository layer and a tenancy lint test.
+- Federation is the model: hubs pair explicitly, and every peer message is signed and replay-protected (§7.45.9). A shared hub is not part of the first slice; it remains a later deployment option with its own tenancy review.
+- An invited person joins through a **local account on their own hub**, paired to the team. A hosted account on a peer hub is not supported in the first slice. Both answers close the two questions Appendix D left open.
 - Private data stays unreadable even by `team_owner`.
 
 ## Consequences
 
 - The v1 seam is used: every object already carries `workspace_id`, and the repository layer is scoped.
 - v1 does not configure teams at setup and does not show team surfaces.
-- The change is additive. Phase 13 starts only after 1.0 and after the two open design questions in Appendix D are answered.
+- The change is additive. Phase 13 starts only after 1.0; the two questions Appendix D left open are now answered above.
 - The audit record for a cross-user call names both the requesting user and the paying user.
 
 ## Alternatives considered
@@ -37,6 +38,7 @@ Version 2 adds teams as an optional layer above the owner account, with a federa
 - **Shared hub with pooled keys.** Rejected: one key pays for all, and the operator can read the traffic.
 - **Team-owned credentials with per-member access.** Rejected: it still lets one person consume another person's budget without a bound approval.
 - **Email-based collaboration outside the product.** Rejected: it loses the approval, evidence, and audit trail.
+- **A hosted account on a peer hub for an invitee.** Not in the first slice: the invitee's own hub is the identity boundary, and a hosted account needs the federation revocation and key-publication path to exist first.
 
 ## References
 
