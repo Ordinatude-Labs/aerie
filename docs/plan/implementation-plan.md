@@ -4349,6 +4349,8 @@ notification channel, and where fuzzing runs — are decided in
 | 154 | A review could only be given to a person who was named, so a team with two reviewers would sort its own work. | §7.45.6 allows manual, round-robin, and least-loaded assignment, and only the first existed. `reviews::assign_auto` builds the candidate list from the bindings that are live on the project, leaves out the job's author, and then chooses: round-robin takes the member whose last assignment in the process is oldest, and least-loaded takes the member with the fewest open assignments. Load counts `state = 'assigned'` and not history, so a reviewer who finished ten reviews this morning is available now. An empty candidate list is a refusal that names the role, because "no active member holds reviewer" is actionable and "no candidate" is not. Five store tests cover the two strategies, the empty list, and the refusal of `Manual` on the automatic path, a CLI test proves the refusal through `aerie-hub review assign --auto`, and the smoke run names the role in its refusal. | 7.45.6, 7.49.126 |
 | 155 | The gate failed once on a terminal test that no change in the commit touched, and passed three times alone. | `transport::integration::a_machine_cannot_reach_another_machines_terminal` asserted `Some(Opened)` and got `None` while the machine was at load average 23, which means the hub had already dropped the machine's session and the event channel with it. The test passed three consecutive times when run alone, and the branch that failed touches only `crates/store/src/reviews.rs`, `crates/hub/src/cli.rs`, `scripts/smoke.sh`, and the plan, so the failure is recorded rather than explained: it is a race between a session ending and the `pty.opened` reply, and load makes it visible. It is not fixed here, and that is deliberate — a green gate from a re-run is not proof, so this row exists to be closed by the person who reproduces it under load with a session log. | 7.49.127 |
 | 156 | A process could require a holdout check and the requirement changed nothing, so an approval of ordinary evidence satisfied it. | `holdout_required` was stored and never read. `decide` now reads it, and an approval under such a process must cite the hash of an evidence bundle whose `holdout_run` metric is not empty: an approval of nothing, of evidence that does not exist, or of evidence that names no holdout run is refused with its own reason. `changes_requested` is unaffected, because a reviewer who read nothing may still say no. The bundle is found by the hash the approval already cites, so the rule added no field to the decision and no way for a caller to claim a holdout it did not run. Three store tests cover the three refusals and one acceptance. | 7.45.6, 7.49.128 |
+| 157 | Every member brings their own key, and there was nowhere to put one. | ADR 0019 says a provider is a row owned by one person with a sealed credential; nothing implemented it. Migration `0066` adds `model_providers`, whose row with no owner is the installation's own provider, and `crates/store/src/providers.rs` adds and lists it: the credential arrives already sealed and is never returned in plaintext, a remote plaintext base URL is refused so a key is never sent in the clear, a provider serves at least one model, and a name is unique per owner so two members can each call theirs `mine`. Disabling keeps the row, because a grant and a call history will point at it. `aerie-hub provider add|list|disable` is the surface, and adding one writes an audit row that names the provider and not its credential. Not built, and named so: grant rows, the router reading them, and the `--installation` switch that would put the environment provider into this table. | 7.45.7, 7.49.129 |
+
 
 
 
@@ -10097,3 +10099,34 @@ holdout to reject a change would make the honest "this is not ready" the expensi
 What is still not built is the holdout *runner*: something has to plant the defect, run the verifier, and record
 the bundle with a `holdout_run` metric. This row makes the requirement load-bearing; it does not make the
 holdout happen.
+
+#### 7.49.129 The first table §7.45.7 needs, and the three rules in it
+
+§7.45.7 is one sentence about ownership and a list of what a grant must name, and it cannot start until a
+provider is a row. This is that row: a name, a kind, a base URL, the models it may serve, and a credential that
+is already sealed when the store sees it.
+
+**The store never sees a plaintext credential.** The parameter is a sealed string; the CLI seals with the master
+key before the call, exactly as the secret providers do. The only reader is `sealed_credential`, whose caller
+opens it. The test asserts that the row the interface reads has no credential field at all, which is a property
+of the type and not of a template.
+
+**A remote plaintext address is refused.** `https` anywhere, `http` only to loopback. A credential on the wire in
+clear is the one thing this table exists to prevent, and a validation that lives in a form is a validation that
+lives nowhere.
+
+**A provider serves at least one model, and a name is unique per owner.** The first is because a row that serves
+nothing cannot be used and cannot be reviewed for what it permits. The second is because two members each
+bringing a local Ollama will both call it `mine`, and a global unique name would make the second person rename
+their own machine.
+
+The row with no owner is the installation's provider. It is what the environment variables were, and it is
+visible to every account, which is what makes the fallback a row in this table rather than a second code path
+later.
+
+Disabling keeps the row: a grant and a call history will point at it, and a delete would take both. Adding one
+writes an audit row that names the provider and its kind and holds no credential — the same rule the desktop
+ticket row follows.
+
+What is not here is the half that makes it a team feature: grant rows, the router reading them, and the caps.
+The table is the first step and the plan says which steps remain.

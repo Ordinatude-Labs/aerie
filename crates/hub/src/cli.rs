@@ -512,6 +512,30 @@ pub enum Command {
 /// Provider actions.
 #[derive(Clone, Debug, Subcommand)]
 pub enum ProviderAction {
+    /// Add a provider to the acting account and seal its credential.
+    Add {
+        /// The provider name, unique for this account.
+        name: String,
+        /// What it speaks: openai-compatible, ollama, or neuralwatt.
+        #[arg(long, default_value = "openai-compatible")]
+        kind: String,
+        /// Where it is. `https`, or `http` to a loopback address.
+        #[arg(long)]
+        base_url: String,
+        /// A model it may serve. Repeat for each model.
+        #[arg(long = "model")]
+        models: Vec<String>,
+        /// Read the credential from standard input and seal it.
+        #[arg(long)]
+        credential_stdin: bool,
+    },
+    /// List the providers this account can use. No credential is printed.
+    List,
+    /// Stop using a provider. The row and its history are kept.
+    Disable {
+        /// The provider name.
+        name: String,
+    },
     /// Send one request to a provider, directly and without the broker.
     ///
     /// The key is read from standard input only.
@@ -2379,8 +2403,12 @@ impl Cli {
             command,
         } = self;
         // A provider test needs no store, so it returns before the data
-        // directory is created.
-        if let Command::Provider { action } = &command {
+        // directory is created. The other provider actions read and write rows,
+        // so they fall through to the store-backed dispatcher.
+        if let Command::Provider {
+            action: action @ ProviderAction::Test { .. },
+        } = &command
+        {
             return run_provider(action.clone()).await;
         }
         std::fs::create_dir_all(&data_dir)
@@ -2613,7 +2641,16 @@ impl Cli {
             } => restore(&data_dir, &store, &from, &to, &signing_key, json).await,
             Command::Doctor { json } => doctor(&data_dir, &store, json).await,
             // The provider command returned before the store opened.
-            Command::Provider { action } => run_provider(action).await,
+            Command::Provider { action } => {
+                let actor = local_actor().ok_or_else(|| {
+                    AerieError::Config(
+                        "a provider command acts as an account; run it as the owner or name one \
+                         with --as"
+                            .to_owned(),
+                    )
+                })?;
+                run_provider_rows(&data_dir, store.pool(), action, actor).await
+            }
             Command::Secret { action } => {
                 let actor = acting_account(store.pool(), acting_as.as_deref()).await?;
                 run_secret(&data_dir, store.pool(), action, &actor.id.to_string()).await
@@ -3170,6 +3207,104 @@ async fn run_secret(
     }
 }
 
+/// Adds, lists, or disables a stored model provider.
+///
+/// The credential arrives on standard input and is sealed with the master key
+/// before it is stored, so a database copy holds no plaintext key. The row itself
+/// is what a grant will point at.
+async fn run_provider_rows(
+    data_dir: &std::path::Path,
+    pool: &sqlx::AnyPool,
+    action: ProviderAction,
+    actor: &str,
+) -> Result<()> {
+    match action {
+        ProviderAction::Add {
+            name,
+            kind,
+            base_url,
+            models,
+            credential_stdin,
+        } => {
+            let kind = aerie_store::providers::Kind::parse(&kind).ok_or_else(|| {
+                AerieError::Invalid(format!(
+                    "{kind:?} is not a provider kind; use {}",
+                    aerie_store::providers::Kind::names()
+                ))
+            })?;
+            let sealed = if credential_stdin {
+                let master = open_master_key(data_dir)?;
+                let mut credential = String::new();
+                std::io::stdin()
+                    .read_to_string(&mut credential)
+                    .map_err(|e| AerieError::Invalid(format!("read the credential: {e}")))?;
+                let trimmed = credential.trim();
+                if trimmed.is_empty() {
+                    return Err(AerieError::Invalid(
+                        "the credential is empty; pipe it on standard input".to_owned(),
+                    ));
+                }
+                aerie_store::secret_store::SecretStore::new(&master)?.seal(trimmed)?
+            } else {
+                String::new()
+            };
+            let id = aerie_store::providers::add(
+                pool,
+                Some(actor),
+                &name,
+                kind,
+                &base_url,
+                &sealed,
+                &models,
+            )
+            .await?;
+            append_audit(
+                pool,
+                Some(actor),
+                None,
+                "provider.added",
+                &json!({"provider": name, "provider_id": id, "kind": kind.as_str()}),
+            )
+            .await?;
+            println!("{id}\t{name}");
+            Ok(())
+        }
+        ProviderAction::List => {
+            for provider in aerie_store::providers::list(pool, Some(actor)).await? {
+                println!(
+                    "{}\t{}\t{}\t{}\t{}",
+                    provider.name,
+                    provider.kind.as_str(),
+                    provider.base_url,
+                    provider.models.join(","),
+                    if provider.enabled {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    }
+                );
+            }
+            Ok(())
+        }
+        ProviderAction::Disable { name } => {
+            aerie_store::providers::set_enabled(pool, Some(actor), &name, false).await?;
+            append_audit(
+                pool,
+                Some(actor),
+                None,
+                "provider.disabled",
+                &json!({"provider": name}),
+            )
+            .await?;
+            println!("{name} disabled");
+            Ok(())
+        }
+        ProviderAction::Test { .. } => Err(AerieError::Invalid(
+            "a provider test opens no store".to_owned(),
+        )),
+    }
+}
+
 /// Sends one request to a provider and prints the reply.
 async fn run_provider(action: ProviderAction) -> Result<()> {
     match action {
@@ -3198,6 +3333,11 @@ async fn run_provider(action: ProviderAction) -> Result<()> {
             println!("{reply}");
             Ok(())
         }
+        // The store-backed actions are dispatched after the store opens; this
+        // path exists for `provider test`, which needs no database.
+        other => Err(AerieError::Invalid(format!(
+            "{other:?} reads the store, so it does not run here"
+        ))),
     }
 }
 
@@ -10508,6 +10648,74 @@ mod tests {
         )
         .await
         .unwrap();
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_provider_is_added_through_the_cli_and_its_credential_is_sealed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("aerie.db")).await.unwrap();
+        let owner = bootstrap_owner(store.pool(), "owner", "a long password 1", "Default")
+            .await
+            .unwrap();
+        let actor = owner.user_id.to_string();
+        aerie_store::secret_store::MasterKey::from_bytes([21u8; 32])
+            .write_new(&dir.path().join("master.key"))
+            .unwrap();
+        run_provider_rows(
+            dir.path(),
+            store.pool(),
+            ProviderAction::Add {
+                name: "local".to_owned(),
+                kind: "ollama".to_owned(),
+                base_url: "http://127.0.0.1:11434".to_owned(),
+                models: vec!["qwen3-coder".to_owned()],
+                // No credential: a loopback server needs none.
+                credential_stdin: false,
+            },
+            &actor,
+        )
+        .await
+        .unwrap();
+        let listed = aerie_store::providers::list(store.pool(), Some(&actor))
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "local");
+        assert!(listed[0].enabled);
+        // The audit row names the provider and not its credential.
+        let detail: String = sqlx::query_scalar(
+            "SELECT detail_json FROM audit_events WHERE action = 'provider.added'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert!(
+            detail.contains("local"),
+            "the row does not name the provider"
+        );
+        assert!(
+            detail.contains("provider_id"),
+            "the row names no provider id"
+        );
+        assert!(
+            !detail.contains("credential") && !detail.contains("sealed"),
+            "the row holds a credential field: {detail}"
+        );
+        run_provider_rows(
+            dir.path(),
+            store.pool(),
+            ProviderAction::Disable {
+                name: "local".to_owned(),
+            },
+            &actor,
+        )
+        .await
+        .unwrap();
+        let after = aerie_store::providers::resolve(store.pool(), Some(&actor), "local")
+            .await
+            .unwrap();
+        assert!(!after.enabled, "the provider was not disabled");
         store.close().await;
     }
 

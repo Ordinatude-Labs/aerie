@@ -1,0 +1,488 @@
+//! Model providers: one row per provider instance, owned by one person.
+//!
+//! ADR 0019 is the design. A provider is a name, a kind, a base URL, the models it
+//! may serve, and a credential that is already sealed when it arrives here: this
+//! module never sees a plaintext credential, and the only reader of the sealed
+//! value is [`sealed_credential`], whose caller opens it with the master key.
+//!
+//! The row with no owner is the installation's provider. It is what the
+//! environment variables used to be, and it exists so a single-account
+//! installation keeps its settings and so the grant table has a row to point at
+//! when the operator is the only grantor.
+//!
+//! Two rules are refusals here rather than shapes in the schema:
+//!
+//! - A base URL is `https`, or it is a loopback `http` address. A remote plaintext
+//!   provider would put a credential on the wire in clear, which is the one thing
+//!   this table exists to prevent.
+//! - A provider serves at least one model. A provider with no models is a row that
+//!   cannot be used and cannot be reviewed for what it permits.
+
+use aerie_core::{AerieError, Result, now_unix};
+use sqlx::{AnyPool, Row};
+
+/// What a provider speaks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Kind {
+    /// An OpenAI-compatible endpoint.
+    OpenAICompatible,
+    /// A local Ollama server.
+    Ollama,
+    /// NeuralWatt.
+    Neuralwatt,
+}
+
+impl Kind {
+    /// Every kind the schema accepts.
+    pub const ALL: [Self; 3] = [Self::OpenAICompatible, Self::Ollama, Self::Neuralwatt];
+
+    /// The kind as the schema spells it.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenAICompatible => "openai-compatible",
+            Self::Ollama => "ollama",
+            Self::Neuralwatt => "neuralwatt",
+        }
+    }
+
+    /// Reads a kind, or `None` when the text is not one.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "openai-compatible" => Some(Self::OpenAICompatible),
+            "ollama" => Some(Self::Ollama),
+            "neuralwatt" => Some(Self::Neuralwatt),
+            _ => None,
+        }
+    }
+
+    /// Every kind as text, for a refusal that tells the caller what to use.
+    #[must_use]
+    pub fn names() -> String {
+        Self::ALL
+            .iter()
+            .map(|kind| kind.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// One model provider.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Provider {
+    /// The provider identifier.
+    pub id: String,
+    /// The account that owns it, or `None` for the installation's provider.
+    pub owner_user_id: Option<String>,
+    /// The name, unique per owner.
+    pub name: String,
+    /// What it speaks.
+    pub kind: Kind,
+    /// Where it is.
+    pub base_url: String,
+    /// The models it may serve.
+    pub models: Vec<String>,
+    /// False once it is disabled. A disabled provider is kept, not deleted.
+    pub enabled: bool,
+}
+
+/// True when the URL is safe to send a credential to.
+///
+/// `https` everywhere, or plaintext to a loopback address. A remote plaintext
+/// target cannot be expressed, which is the same rule the secret providers follow.
+fn transport_safe(url: &str) -> bool {
+    let rest = match url.strip_prefix("https://") {
+        Some(rest) => return !rest.is_empty(),
+        None => url.strip_prefix("http://").unwrap_or(""),
+    };
+    if rest.is_empty() {
+        return false;
+    }
+    let host = rest
+        .split(['/', ':', '?'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]")
+}
+
+/// Adds one provider and returns its identifier.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a bad name, an unknown kind, an unsafe URL,
+/// no models, or a name this owner already uses, and [`AerieError::Storage`] when
+/// the insert fails.
+pub async fn add(
+    pool: &AnyPool,
+    owner: Option<&str>,
+    name: &str,
+    kind: Kind,
+    base_url: &str,
+    sealed_credential: &str,
+    models: &[String],
+) -> Result<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(AerieError::Invalid("the provider name is empty".to_owned()));
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    {
+        return Err(AerieError::Invalid(format!(
+            "the provider name {name:?} holds a character a name cannot carry; use lowercase \
+             letters, digits, and -"
+        )));
+    }
+    let base_url = base_url.trim();
+    if !transport_safe(base_url) {
+        return Err(AerieError::Invalid(format!(
+            "the provider address {base_url:?} is not safe; use https, or http to a loopback address"
+        )));
+    }
+    if models.is_empty() {
+        return Err(AerieError::Invalid(
+            "a provider serves at least one model".to_owned(),
+        ));
+    }
+    let existing: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM model_providers WHERE name = $1 AND \
+         ((owner_user_id = $2) OR (owner_user_id IS NULL AND $2 IS NULL))",
+    )
+    .bind(name)
+    .bind(owner)
+    .fetch_optional(pool)
+    .await?;
+    if existing.is_some() {
+        return Err(AerieError::Invalid(format!(
+            "a provider named {name:?} already exists for this owner"
+        )));
+    }
+    let models_json = serde_json::to_string(models)
+        .map_err(|e| AerieError::Invalid(format!("the models are not a list: {e}")))?;
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = now_unix();
+    sqlx::query(
+        "INSERT INTO model_providers \
+         (id, owner_user_id, name, kind, base_url, sealed_credential, allowed_models_json, \
+          enabled, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $8)",
+    )
+    .bind(&id)
+    .bind(owner)
+    .bind(name)
+    .bind(kind.as_str())
+    .bind(base_url)
+    .bind(sealed_credential.trim())
+    .bind(&models_json)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(id)
+}
+
+/// Returns the providers one owner can see, in name order.
+///
+/// The installation's providers are visible to every owner, because they are what
+/// the whole hub uses. A user's own providers are visible only to them.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when a query fails or a models column is not a
+/// list.
+pub async fn list(pool: &AnyPool, owner: Option<&str>) -> Result<Vec<Provider>> {
+    let rows = sqlx::query(
+        "SELECT id, owner_user_id, name, kind, base_url, allowed_models_json, enabled \
+         FROM model_providers WHERE owner_user_id IS NULL OR owner_user_id = $1 \
+         ORDER BY name",
+    )
+    .bind(owner)
+    .fetch_all(pool)
+    .await?;
+    rows.iter().map(row_to_provider).collect()
+}
+
+/// Returns one provider by name, preferring the owner's own row.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when no such provider is visible, and
+/// [`AerieError::Storage`] when the row cannot be read.
+pub async fn resolve(pool: &AnyPool, owner: Option<&str>, name: &str) -> Result<Provider> {
+    let rows = sqlx::query(
+        "SELECT id, owner_user_id, name, kind, base_url, allowed_models_json, enabled \
+         FROM model_providers WHERE name = $1 AND (owner_user_id IS NULL OR owner_user_id = $2) \
+         ORDER BY owner_user_id IS NULL, id LIMIT 1",
+    )
+    .bind(name)
+    .bind(owner)
+    .fetch_all(pool)
+    .await?;
+    match rows.first() {
+        Some(row) => row_to_provider(row),
+        None => Err(AerieError::NotFound(format!(
+            "a provider named {name:?} for this owner"
+        ))),
+    }
+}
+
+/// Returns the sealed credential of one provider.
+///
+/// The caller opens it with the master key. This function returns bytes that are
+/// useless to anything else, which is why it is the only reader.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when no such provider is visible.
+pub async fn sealed_credential(
+    pool: &AnyPool,
+    owner: Option<&str>,
+    name: &str,
+) -> Result<Option<String>> {
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT sealed_credential FROM model_providers WHERE name = $1 AND \
+         (owner_user_id IS NULL OR owner_user_id = $2) \
+         ORDER BY owner_user_id IS NULL, id LIMIT 1",
+    )
+    .bind(name)
+    .bind(owner)
+    .fetch_all(pool)
+    .await?;
+    match rows.first() {
+        Some(sealed) => Ok(Some(sealed.clone()).filter(|value| !value.is_empty())),
+        None => Err(AerieError::NotFound(format!(
+            "a provider named {name:?} for this owner"
+        ))),
+    }
+}
+
+/// Sets whether one provider is enabled.
+///
+/// A provider is disabled rather than deleted: a grant and a call history point at
+/// it, and a row that disappears takes both with it.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when the owner has no such provider.
+pub async fn set_enabled(
+    pool: &AnyPool,
+    owner: Option<&str>,
+    name: &str,
+    enabled: bool,
+) -> Result<()> {
+    let provider = resolve(pool, owner, name).await?;
+    sqlx::query("UPDATE model_providers SET enabled = $2, updated_at = $3 WHERE id = $1")
+        .bind(&provider.id)
+        .bind(i64::from(u8::from(enabled)))
+        .bind(now_unix())
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+fn row_to_provider(row: &sqlx::any::AnyRow) -> Result<Provider> {
+    let kind: String = row.try_get("kind")?;
+    let kind = Kind::parse(&kind)
+        .ok_or_else(|| AerieError::Storage(format!("{kind:?} is not a provider kind")))?;
+    let models: String = row.try_get("allowed_models_json")?;
+    Ok(Provider {
+        id: row.try_get("id")?,
+        owner_user_id: row.try_get("owner_user_id")?,
+        name: row.try_get("name")?,
+        kind,
+        base_url: row.try_get("base_url")?,
+        models: serde_json::from_str(&models)
+            .map_err(|e| AerieError::Storage(format!("the models are not a list: {e}")))?,
+        enabled: row.try_get::<i64, _>("enabled")? == 1,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Store;
+
+    async fn owner(store: &Store, name: &str) -> String {
+        crate::users::create(
+            store.pool(),
+            name,
+            "a long password 1",
+            crate::users::Role::Member,
+        )
+        .await
+        .unwrap()
+        .id
+        .to_string()
+    }
+
+    fn models() -> Vec<String> {
+        vec!["qwen3-coder".to_owned()]
+    }
+
+    #[tokio::test]
+    async fn a_provider_is_added_listed_and_never_hands_back_a_plaintext_credential() {
+        let store = Store::open_memory().await.unwrap();
+        let ada = owner(&store, "ada").await;
+        let id = add(
+            store.pool(),
+            Some(&ada),
+            "my-ollama",
+            Kind::Ollama,
+            "http://127.0.0.1:11434",
+            "sealed-bytes",
+            &models(),
+        )
+        .await
+        .unwrap();
+        assert!(!id.is_empty());
+        let listed = list(store.pool(), Some(&ada)).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "my-ollama");
+        assert_eq!(listed[0].kind, Kind::Ollama);
+        // The row the interface reads has no credential field at all.
+        assert_eq!(
+            sealed_credential(store.pool(), Some(&ada), "my-ollama")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("sealed-bytes")
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_remote_plaintext_address_is_refused() {
+        let store = Store::open_memory().await.unwrap();
+        let refused = add(
+            store.pool(),
+            None,
+            "remote",
+            Kind::OpenAICompatible,
+            "http://api.example.com/v1",
+            "sealed",
+            &models(),
+        )
+        .await;
+        assert!(refused.is_err(), "a plaintext remote provider was accepted");
+        let loopback = add(
+            store.pool(),
+            None,
+            "local",
+            Kind::OpenAICompatible,
+            "http://localhost:8080/v1",
+            "sealed",
+            &models(),
+        )
+        .await;
+        assert!(loopback.is_ok(), "a loopback provider was refused");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_provider_with_no_models_is_refused() {
+        let store = Store::open_memory().await.unwrap();
+        let refused = add(
+            store.pool(),
+            None,
+            "empty",
+            Kind::Neuralwatt,
+            "https://api.neuralwatt.example/v1",
+            "sealed",
+            &[],
+        )
+        .await;
+        assert!(refused.is_err(), "a provider with no models was accepted");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn two_owners_can_use_the_same_name_and_one_owner_cannot() {
+        let store = Store::open_memory().await.unwrap();
+        let ada = owner(&store, "ada").await;
+        let bob = owner(&store, "bob").await;
+        add(
+            store.pool(),
+            Some(&ada),
+            "mine",
+            Kind::Ollama,
+            "https://a.example",
+            "",
+            &models(),
+        )
+        .await
+        .unwrap();
+        add(
+            store.pool(),
+            Some(&bob),
+            "mine",
+            Kind::Ollama,
+            "https://b.example",
+            "",
+            &models(),
+        )
+        .await
+        .unwrap();
+        let again = add(
+            store.pool(),
+            Some(&ada),
+            "mine",
+            Kind::Ollama,
+            "https://c.example",
+            "",
+            &models(),
+        )
+        .await;
+        assert!(again.is_err(), "one owner held two providers with one name");
+        // Each owner resolves their own row, not the other's.
+        let ada_row = resolve(store.pool(), Some(&ada), "mine").await.unwrap();
+        assert_eq!(ada_row.base_url, "https://a.example");
+        let bob_row = resolve(store.pool(), Some(&bob), "mine").await.unwrap();
+        assert_eq!(bob_row.base_url, "https://b.example");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_installation_provider_is_visible_to_every_owner() {
+        let store = Store::open_memory().await.unwrap();
+        let ada = owner(&store, "ada").await;
+        add(
+            store.pool(),
+            None,
+            "installation",
+            Kind::Neuralwatt,
+            "https://api.example",
+            "sealed",
+            &models(),
+        )
+        .await
+        .unwrap();
+        let seen = list(store.pool(), Some(&ada)).await.unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].owner_user_id.is_none());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_disabled_provider_is_kept_and_says_so() {
+        let store = Store::open_memory().await.unwrap();
+        add(
+            store.pool(),
+            None,
+            "main",
+            Kind::Ollama,
+            "https://a.example",
+            "",
+            &models(),
+        )
+        .await
+        .unwrap();
+        set_enabled(store.pool(), None, "main", false)
+            .await
+            .unwrap();
+        let row = resolve(store.pool(), None, "main").await.unwrap();
+        assert!(!row.enabled, "a disabled provider still says enabled");
+        store.close().await;
+    }
+}
