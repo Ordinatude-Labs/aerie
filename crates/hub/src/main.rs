@@ -40,7 +40,32 @@ use std::process::ExitCode;
 
 use clap::Parser;
 
+/// The stack the command gets, in bytes.
+///
+/// Windows reserves 1 MB for the main thread, and the clap command tree for this
+/// binary does not fit in that in a debug build: `--version` overflows before a
+/// subcommand runs. The parser and the command therefore run on a thread whose
+/// stack is stated here, rather than on one the platform happens to give it.
+const COMMAND_STACK: usize = 16 * 1024 * 1024;
+
 fn main() -> ExitCode {
+    let thread = match std::thread::Builder::new()
+        .name("aerie-hub".to_owned())
+        .stack_size(COMMAND_STACK)
+        .spawn(run)
+    {
+        Ok(thread) => thread,
+        Err(error) => {
+            eprintln!("aerie-hub: cannot start the command thread: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // A panic in the command prints its own message through the panic hook; the
+    // join only has to turn it into a failed exit code.
+    thread.join().unwrap_or(ExitCode::FAILURE)
+}
+
+fn run() -> ExitCode {
     // Logs go to standard error, so standard output holds data only: a token,
     // a secret, or a challenge that a caller pipes into another command.
     tracing_subscriber::fmt()

@@ -4339,7 +4339,7 @@ notification channel, and where fuzzing runs — are decided in
 | 144 | The gate failed on the current stable toolchain, on code nobody had changed. | With Rust 1.99, `cargo clippy --workspace --all-targets` stopped on three lints the tree predates: `chunks_exact_to_as_chunks` in `crates/core/src/hash.rs` and `crates/agent/src/capture.rs`, and `needless_return` in the two non-Unix `cfg` blocks of `crates/hub/src/admin.rs`. The chunks now use `as_chunks::<2>().0`, which is stable since 1.88 and is the form the lint asks for, and the two blocks end in their value. `rust-toolchain.toml` now pins `1.99.1` instead of floating `stable`, so a future release cannot fail the gate on a day nobody touched the code; the bump is deliberate and runs the gate. | 7.49.117 |
 | 145 | Two capture tests failed on Windows because their helper ran `touch`. | `filetime_set` in `crates/agent/src/capture.rs` shelled out to `touch -d @<seconds>`, which Windows does not have, so `an_old_frame_is_pruned` and `a_quarantined_frame_has_minutes_and_a_kept_one_has_a_day` failed on that host and the Windows suite could not be trusted. The helper now opens the file and calls `File::set_modified`, which is the standard library call and works on both platforms; both tests pass on Windows. | 7.49.117 |
 | 146 | The product had no way to resolve a secret from a backend, and the provider design was a paragraph. | §7.21 listed `1password`, `vault`, the cloud managers, `local_file`, and `env`, and the build had none of them: the injector could hand over a value a caller already held, and nothing could turn `secret://<provider>/<path>` into one. Migration `0064` adds `secret_providers` and `secret_provider_health`; `crates/store/src/secrets.rs` holds the record, the closed kind set, the reference parser, the allowlist rule, the health history, and the audit of every change; `crates/hub/src/secrets.rs` is the one resolver, with the age and `local_file` backends, a per-provider and per-path minute budget, and refusal reasons that name the rule. `aerie-hub secret add\|list\|enable\|disable\|check\|resolve` is the surface, and `resolve` prints the size and never the value. 14 store tests, 8 resolver tests, and a run that added a provider, resolved 7 bytes, refused an unlisted path, checked, disabled, and showed the export holds no plaintext. The network backends refuse by name until they are built. | 7.21, 7.49.118 |
-| 147 | The hub's debug binary overflows its stack on Windows before it parses anything, so every command fails there. | `cargo build -p aerie-hub` then `aerie-hub.exe --version` panics with "thread 'main' has overflowed its stack" on Windows; the release build of the same source works. The crash is at the top of `main`, before a subcommand runs, which points at the size of the clap command tree in a debug build against the 1 MB Windows main-thread stack rather than at one parser path. It is not fixed: the candidates are a larger reserved stack for the Windows link, or building the command tree behind a boxed value, and the second is the one that does not spend address space to hide a size. The release CLI is the one that runs, and the manual secret-provider run used it. | 7.49.119 |
+| 147 | The hub's debug binary overflowed its stack on Windows before it parsed anything, so every command failed there. | `aerie-hub.exe --version` panicked with "thread 'main' has overflowed its stack" on Windows, and `--help`, `machine --help`, and every subcommand did the same, while the release build worked. The crash was at the top of `main`, before a subcommand ran: the clap command tree for this binary does not fit the 1 MB Windows main-thread stack in a debug build. `main` now spawns one named thread with a stated 16 MiB stack and runs the parser and the command there, so the size is ours rather than the platform's, and a panic in the command still becomes a failed exit code. Proved on the debug binary: `--version`, `--help`, and a full `store init` → `secret add` → `secret resolve` run all answer on Windows. 339 hub tests, clippy, and fmt pass. | 7.49.119 |
 #### 7.49.3 Rules a later phase must not undo
 
 1. A job is an argument vector. A shell string goes to the classifier as a string and is R3 by default.
@@ -9809,19 +9809,24 @@ that the next slice rather than a redesign.
 
 #### 7.49.119 The command tree that did not fit the stack
 
-The Windows debug binary of the hub fails before it does anything. `aerie-hub.exe --version`,
-`--help`, and `machine --help` all panic with "thread 'main' has overflowed its stack", while the
-release build of the same source answers normally. A command that fails on `--version` is not
-failing in a parser branch; it is failing while the command tree is built.
+The Windows debug binary of the hub failed before it did anything. `aerie-hub.exe --version`,
+`--help`, and `machine --help` all panicked with "thread 'main' has overflowed its stack", while
+the release build of the same source answered normally. A command that fails on `--version` is
+not failing in a parser branch; it is failing while the command tree is built.
 
 The tree is one `clap` derive enum with every subcommand and every argument, and a debug build
 lays it out with frames the optimizer would otherwise fold. The Windows main thread reserves
-1 MB by default; the release build fits and the debug build does not. This is the reason the
-manual secret-provider run in row 146 used `target\release`, and it is worth writing down:
-a tester who reaches for the debug binary on Windows will conclude the product is broken.
+1 MB by default; the release build fits and the debug build does not. A tester who reaches for
+the debug binary on Windows would conclude the product is broken.
 
-It is not fixed here. The two honest fixes are a larger reserved stack for the Windows link, or
-building the clap command behind a boxed value so the tree is not on the main thread's stack.
-The second does not spend address space to hide a size, and it is the one to try first. Until
-then the documented run path on Windows is the release binary, and the unit tests (which do not
-parse the whole tree) are unaffected.
+The fix is to stop letting the platform choose the stack for the command. `main` spawns one
+named thread with 16 MiB and runs both the parser and the command there; the size is a constant
+in the source, the failure path turns a panicking command into a failed exit code, and nothing
+else about the process changes. Two other fixes were considered. A linker flag reserves a larger
+stack for one platform and target only, invisible to the next reader and absent from the Windows
+build the release script cross-compiles. Boxing the derived enum does not reach clap's own
+builder frames, which are where the tree is actually assembled, so it would have been a change
+that looked like a fix.
+
+The proof is the debug binary on Windows: `--version`, `--help`, and a real `store init` →
+`secret add` → `secret resolve` run all answer.
