@@ -42,6 +42,9 @@ pub const BASELINE_DIR: &str = "persist-baseline";
 /// The file that lists the protected paths and their hashes.
 pub const BASELINE_FILE: &str = "persist-baseline.json";
 
+/// The file that holds the persistence grants this machine received from the hub.
+pub const GRANTS_FILE: &str = "persist-grants.json";
+
 /// One protected file and the copy of it that the agent restores.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -68,6 +71,10 @@ pub struct Change {
     pub reverted: bool,
     /// Why the revert did not happen, when it did not.
     pub problem: Option<String>,
+    /// The approval that allowed the change, when one did. A change with this set
+    /// became the new baseline and was not reverted.
+    #[serde(default)]
+    pub approved: Option<String>,
 }
 
 /// Returns the baseline directory.
@@ -173,6 +180,195 @@ pub fn record(data_dir: &Path, paths: &[String]) -> Result<Vec<Entry>> {
     Ok(entries)
 }
 
+/// Reads the persistence grants this machine received, dropping the expired ones.
+///
+/// An expired grant is dropped rather than kept for a report: it can never be
+/// spent, and a list that held it would suggest the approval still stands.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the file exists and cannot be read, and
+/// [`AerieError::Invalid`] when it is not a list of grants.
+pub fn grants(data_dir: &Path) -> Result<Vec<aerie_policy::grant::ApprovalGrant>> {
+    let path = data_dir.join(GRANTS_FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(AerieError::Storage(format!(
+                "read {}: {error}",
+                path.display()
+            )));
+        }
+    };
+    let held: Vec<aerie_policy::grant::ApprovalGrant> = serde_json::from_str(&text)
+        .map_err(|e| AerieError::Invalid(format!("{} is not a grant list: {e}", path.display())))?;
+    let now = aerie_core::now_unix();
+    Ok(held
+        .into_iter()
+        .filter(|grant| grant.body.expires_at > now)
+        .collect())
+}
+
+/// Adds the grants the hub sent and returns how many were new.
+///
+/// A grant that is already held is not added twice, because a reconnect resends
+/// the same approvals. The file is written with mode `0600`: a grant is a
+/// capability, and a copy of one is as good as the original.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the file cannot be written.
+pub fn add_grants(
+    data_dir: &Path,
+    incoming: &[aerie_policy::grant::ApprovalGrant],
+) -> Result<usize> {
+    let mut held = grants(data_dir)?;
+    let before = held.len();
+    for grant in incoming {
+        if held
+            .iter()
+            .any(|have| have.body.approval_id == grant.body.approval_id)
+        {
+            continue;
+        }
+        held.push(grant.clone());
+    }
+    held.sort_by(|left, right| left.body.approval_id.cmp(&right.body.approval_id));
+    write_grants(data_dir, &held)?;
+    Ok(held.len() - before)
+}
+
+/// Writes the grant list with mode `0600`.
+fn write_grants(data_dir: &Path, held: &[aerie_policy::grant::ApprovalGrant]) -> Result<()> {
+    let path = data_dir.join(GRANTS_FILE);
+    let text = serde_json::to_string_pretty(held)
+        .map_err(|e| AerieError::Internal(format!("render the grants: {e}")))?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|e| AerieError::Storage(format!("open {}: {e}", path.display())))?;
+    file.write_all(text.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|e| AerieError::Storage(format!("write {}: {e}", path.display())))?;
+    std::fs::set_permissions(&path, PermissionsExt::from_mode(0o600))
+        .map_err(|e| AerieError::Storage(format!("set the mode of {}: {e}", path.display())))?;
+    Ok(())
+}
+
+/// Removes one grant after it was spent.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the file cannot be written.
+pub fn forget_grant(data_dir: &Path, approval_id: &str) -> Result<()> {
+    let held = grants(data_dir)?;
+    let kept: Vec<_> = held
+        .into_iter()
+        .filter(|grant| grant.body.approval_id != approval_id)
+        .collect();
+    write_grants(data_dir, &kept)
+}
+
+/// Compares every protected file with its baseline and reports what differs.
+///
+/// Unlike [`check`], this changes nothing. It is what the agent reports to the
+/// hub so an operator can see a pending change, and it is what a check reads
+/// before it decides.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when a protected file cannot be read for a
+/// reason other than absence.
+pub fn scan(data_dir: &Path) -> Result<Vec<Change>> {
+    let entries = read_baseline(data_dir)?;
+    let mut changes = Vec::new();
+    for entry in entries {
+        let found = match std::fs::read(&entry.path) {
+            Ok(bytes) => Some(aerie_core::hash::sha256_hex(&bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                changes.push(Change {
+                    path: entry.path,
+                    expected: entry.sha256,
+                    found: None,
+                    reverted: false,
+                    problem: Some(format!("read the file: {error}")),
+                    approved: None,
+                });
+                continue;
+            }
+        };
+        if found.as_deref() == Some(entry.sha256.as_str()) {
+            continue;
+        }
+        changes.push(Change {
+            path: entry.path,
+            expected: entry.sha256,
+            found,
+            reverted: false,
+            problem: None,
+            approved: None,
+        });
+    }
+    Ok(changes)
+}
+
+/// Makes the live content of one path the protected content.
+///
+/// This is what an approved change does: the file stays as it is, and the
+/// baseline and its copy become the live bytes, so the next check finds a match.
+/// A path that was gone cannot be approved this way, because there is no content
+/// to protect.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the path has no baseline entry, and
+/// [`AerieError::Storage`] when the file or the baseline cannot be written.
+pub fn approve(data_dir: &Path, path: &str) -> Result<Entry> {
+    let mut entries = read_baseline(data_dir)?;
+    if !entries.iter().any(|entry| entry.path == path) {
+        return Err(AerieError::Invalid(format!(
+            "{path} is not a protected path on this machine"
+        )));
+    }
+    let bytes = std::fs::read(path).map_err(|error| {
+        AerieError::Invalid(format!(
+            "{path} was approved and cannot be read, so there is no content to protect: {error}"
+        ))
+    })?;
+    let sha256 = aerie_core::hash::sha256_hex(&bytes);
+    let base = dir(data_dir);
+    std::fs::create_dir_all(&base)
+        .map_err(|e| AerieError::Storage(format!("create {}: {e}", base.display())))?;
+    let copy = base.join(&sha256);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&copy)
+        .map_err(|e| AerieError::Storage(format!("open {}: {e}", copy.display())))?;
+    file.write_all(&bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| AerieError::Storage(format!("write {}: {e}", copy.display())))?;
+    let entry = Entry {
+        path: path.to_owned(),
+        copy: sha256.clone(),
+        sha256,
+    };
+    for held in &mut entries {
+        if held.path == path {
+            *held = entry.clone();
+        }
+    }
+    write_baseline(data_dir, &entries)?;
+    Ok(entry)
+}
+
 /// Compares every protected file with its baseline and restores what changed.
 ///
 /// # Errors
@@ -195,6 +391,7 @@ pub fn check(data_dir: &Path) -> Result<Vec<Change>> {
                     found: None,
                     reverted: false,
                     problem: Some(format!("read the file: {error}")),
+                    approved: None,
                 });
                 continue;
             }
@@ -217,6 +414,7 @@ pub fn check(data_dir: &Path) -> Result<Vec<Change>> {
             found,
             reverted: outcome.is_ok(),
             problem: outcome.err().map(|error| error.to_string()),
+            approved: None,
         });
     }
     Ok(changes)

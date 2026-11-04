@@ -41,19 +41,30 @@ otherwise is how a guard becomes decoration.
 ## An approved change
 
 The guard would revert a legitimate edit forever without an approval path.
-[ADR 0018](../decisions/0018-persistence-approval-by-hash.md) decides the path:
+[ADR 0018](../decisions/0018-persistence-approval-by-hash.md) decides the path, and it is
+built:
 
-- `aerie-hub persist approve <machine> <path>` reads the live file's hash, shows the diff and
-  the exact hash, and issues the existing R2 approval grant.
-- The agent reverts a changed file unless it holds an unspent grant that names that path and
-  that live hash. The grant is single-use and expires like any other.
-- On use the agent writes a new baseline and copy for that path and audits
-  `persist.approved` with the path, the hash, and the approval identifier.
-- A file that changes again is a new change and needs a new grant. There is no standing
-  allowlist in 1.0.
+1. The agent reports each protected file that differs, with its baseline hash and its live
+   hash, when it connects and once a minute after. `aerie-hub persist list --machine` shows
+   the report, so a pending change is visible without logging into the machine.
+2. `aerie-hub persist approve --machine <machine> --path <path>` issues the ordinary signed
+   approval for that path and that hash. Without `--hash` it uses the hash from the last
+   report, which must be less than five minutes old, because the file could have changed
+   since.
+3. The agent picks the grant up on its next report, verifies the signature against the key it
+   pinned at enrolment, checks the machine and the expiry, and checks its own ledger of spent
+   approvals.
+4. A verified grant that names a change's live hash makes that content the new baseline and
+   copy, and writes `persist.approved` with the path, the hashes, and the approval identifier.
+5. Every other change is put back. A grant that does not match is kept until it expires, so a
+   file that somebody restores still matches the grant it was approved for.
 
-This is not built: the store has no `persist approve` command, and the check does not consult
-a grant.
+The grant is single use and expires with every other approval. A file that changes again
+after approval is a new change and needs a new grant; there is no standing allowlist in 1.0.
+
+What an approver cannot see is the content. The report carries hashes and not bytes, so an
+approval is a decision about a hash; the diff the decision names is not built, and sending the
+content to the hub is an exposure decision nobody has taken.
 
 ## What it does not do
 
@@ -102,4 +113,19 @@ $ aerie-agent --config /etc/aerie/agent.json persist check
 /home/owner/.bashrc  reverted  the file matches the baseline again
 ```
 
-`persist check` exits non-zero when a change could not be restored.
+`persist check` exits non-zero when a change could not be restored. A change that a grant
+covered prints as `approved` with the approval identifier, and the file keeps its new content.
+
+`persist status` prints the watch interval first, then the baseline, so the answer to "is the
+watch on" is one line.
+
+To approve a change:
+
+```console
+$ aerie-hub persist list --machine <machine>
+/home/owner/.bashrc  41ab…  9f2c…  reported 12 s ago
+$ aerie-hub persist approve --machine <machine> --path /home/owner/.bashrc
+3f9c2f1e-…
+the agent picks this up on its next report, within a minute; it makes the live content the
+baseline and records persist.approved
+```

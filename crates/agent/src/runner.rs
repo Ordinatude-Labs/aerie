@@ -790,24 +790,11 @@ pub async fn run(
     if let Some(data_dir) = config.data_dir.as_deref()
         && !config.persist.paths.is_empty()
     {
-        match crate::persist::check(data_dir) {
-            Ok(changes) => {
-                for change in changes {
-                    if let Err(error) = audit(
-                        store,
-                        machine_id,
-                        "persist.reverted",
-                        &json!({
-                            "path": change.path,
-                            "expected": change.expected,
-                            "found": change.found,
-                            "reverted": change.reverted,
-                            "problem": change.problem,
-                        }),
-                    )
-                    .await
-                    {
-                        tracing::warn!(%error, "audit row for persist.reverted failed");
+        match crate::persist_approval::settle(config, machine_id, data_dir) {
+            Ok(settled) => {
+                for (action, detail) in crate::persist_approval::audit_rows(&settled) {
+                    if let Err(error) = audit(store, machine_id, action, &detail).await {
+                        tracing::warn!(%error, action, "the persistence audit row failed");
                     }
                 }
             }

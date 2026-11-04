@@ -41,6 +41,7 @@ mod landlock_sandbox;
 mod nft;
 #[cfg(unix)]
 mod persist;
+mod persist_approval;
 mod pinned;
 mod rfb;
 mod runner;
@@ -592,21 +593,30 @@ fn agent_persist(config_path: Option<&std::path::Path>, action: PersistAction) -
             Ok(())
         }
         PersistAction::Check => {
-            let changes = persist::check(&data_dir)?;
-            if changes.is_empty() {
+            // The check consults the grants this machine holds before it reverts, so a
+            // manual check is the same path the watch and the job runner take.
+            let machine_id = config.machine_id.clone().unwrap_or_default();
+            let settled = crate::persist_approval::settle(&config, &machine_id, &data_dir)?;
+            if settled.is_empty() {
                 println!("no protected file changed");
                 return Ok(());
             }
-            // The same row the runner writes after a job, so a manual check and
+            // The same rows the runner writes after a job, so a manual check and
             // an automatic one leave the same record. A store that will not open
-            // is a warning and not a failure: the revert already happened.
-            if let Some(machine_id) = config.machine_id.clone()
-                && let Err(error) =
-                    runtime()?.block_on(audit_persist_changes(&data_dir, &machine_id, &changes))
+            // is a warning and not a failure: the change already happened.
+            if let Err(error) =
+                runtime()?.block_on(audit_persist_changes(&data_dir, &machine_id, &settled))
             {
-                tracing::warn!(%error, "the store did not open, so the revert is not audited");
+                tracing::warn!(%error, "the store did not open, so the change is not audited");
             }
-            for change in &changes {
+            for change in &settled.approved {
+                println!(
+                    "{}\tapproved\t{}",
+                    change.path,
+                    change.approved.as_deref().unwrap_or("no approval")
+                );
+            }
+            for change in &settled.reverted {
                 println!(
                     "{}\t{}\t{}",
                     change.path,
@@ -621,7 +631,7 @@ fn agent_persist(config_path: Option<&std::path::Path>, action: PersistAction) -
                         .unwrap_or("the file matches the baseline again")
                 );
             }
-            if changes.iter().any(|change| !change.reverted) {
+            if settled.reverted.iter().any(|change| !change.reverted) {
                 return Err(AerieError::Storage(
                     "a protected file changed and could not be restored".to_owned(),
                 ));
@@ -657,27 +667,14 @@ fn agent_persist(config_path: Option<&std::path::Path>, action: PersistAction) -
 async fn audit_persist_changes(
     data_dir: &std::path::Path,
     machine_id: &str,
-    changes: &[persist::Change],
+    settled: &crate::persist_approval::Settled,
 ) -> Result<()> {
     let store = aerie_store::Store::open(&data_dir.join("aerie.db")).await?;
-    for change in changes {
-        let detail = serde_json::json!({
-            "path": change.path,
-            "expected": change.expected,
-            "found": change.found,
-            "reverted": change.reverted,
-            "problem": change.problem,
-        });
-        if let Err(error) = aerie_store::append_audit(
-            store.pool(),
-            None,
-            Some(machine_id),
-            "persist.reverted",
-            &detail,
-        )
-        .await
+    for (action, detail) in crate::persist_approval::audit_rows(settled) {
+        if let Err(error) =
+            aerie_store::append_audit(store.pool(), None, Some(machine_id), action, &detail).await
         {
-            tracing::warn!(%error, "audit row for persist.reverted failed");
+            tracing::warn!(%error, action, "the persistence audit row failed");
         }
     }
     store.close().await;

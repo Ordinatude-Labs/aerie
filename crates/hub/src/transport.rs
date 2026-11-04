@@ -1314,6 +1314,9 @@ where
                             Payload::CertRenew(request) => {
                                 on_cert_renew(context, &mut sink, handle, &request).await?;
                             }
+                            Payload::PersistStatus(report) => {
+                                on_persist_status(context, &mut sink, handle, &report).await?;
+                            }
                             other => {
                                 tracing::warn!(family = ?std::mem::discriminant(&other), "message family not handled yet");
                             }
@@ -1339,6 +1342,76 @@ where
             }
         }
     }
+}
+
+/// Records the protected files an agent reported and answers with the grants it may use.
+///
+/// The report is stored so an operator can see a pending change without logging into the
+/// machine, and so `aerie-hub persist approve` can name the hash the machine sent. The answer is
+/// every unspent persistence grant for this machine: the agent matches one by computing the
+/// action hash of a path and its live content, so the hub does not have to guess which one it
+/// will use.
+async fn on_persist_status<S>(
+    context: &Arc<HubContext>,
+    sink: &mut futures_util::stream::SplitSink<tokio_tungstenite::WebSocketStream<S>, Message>,
+    handle: &crate::session::SessionHandle,
+    report: &aerie_protocol::messages::PersistStatus,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let rows: Vec<(String, Option<String>, Option<String>)> = report
+        .pending
+        .iter()
+        .map(|entry| {
+            (
+                entry.path.clone(),
+                entry.baseline_hash.clone(),
+                entry.live_hash.clone(),
+            )
+        })
+        .collect();
+    if let Err(error) = aerie_store::persist_approvals::record_report(
+        context.store.pool(),
+        &handle.machine_id,
+        &rows,
+    )
+    .await
+    {
+        // A report that cannot be stored is not a reason to end a session: the grants
+        // below are read from their own table.
+        tracing::warn!(%error, "the persistence report could not be stored");
+    }
+    let mut grants = Vec::new();
+    for grant in
+        aerie_store::persist_approvals::usable(context.store.pool(), &handle.machine_id).await?
+    {
+        match aerie_store::approvals::get(context.store.pool(), &grant.approval_id).await? {
+            Some(row) => match aerie_store::approvals::grant_for(&row) {
+                Ok(grant) => grants.push(grant),
+                Err(error) => {
+                    tracing::warn!(%error, approval_id = %grant.approval_id, "a persistence grant cannot be read back")
+                }
+            },
+            None => {
+                tracing::warn!(
+                    approval_id = %grant.approval_id,
+                    "a persistence grant names an approval that is gone"
+                );
+            }
+        }
+    }
+    let reply = Envelope::new(Payload::PersistGrants(
+        aerie_protocol::messages::PersistGrants { grants },
+    ));
+    sink.send(Message::Text(
+        String::from_utf8_lossy(&reply.to_bytes()?)
+            .into_owned()
+            .into(),
+    ))
+    .await
+    .map_err(|e| AerieError::Protocol(format!("send persistence grants: {e}")))?;
+    Ok(())
 }
 
 /// Sends one `job.cancel` for each job with a pending request.
@@ -2177,6 +2250,106 @@ mod integration {
             ended.is_ok(),
             "a drained hub must close the session it was serving"
         );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_persist_report_is_stored_and_answered_with_its_grant() {
+        // The exchange that makes an approved persistence change work: the agent reports the
+        // hash that is live, the hub records it, an operator approves that hash, and the next
+        // report is answered with a signed grant the agent can verify.
+        let (context, store, owner) = context().await;
+        let listener = bind("127.0.0.1:0", false).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (drain, signal) = tokio::sync::watch::channel(false);
+        let server = tokio::spawn(serve_until(listener, Arc::clone(&context), None, signal));
+        let token = aerie_store::enrolment::issue_token(store.pool(), &owner, 600)
+            .await
+            .unwrap();
+        let (machine_id, secret) = enrolled(address, &token.token).await;
+        let mut socket = connect(address, &format!("Aerie {machine_id}:{secret}")).await;
+        socket.send(text(&hello())).await.unwrap();
+        let welcome = Envelope::from_bytes(next_text(&mut socket).await.as_bytes()).unwrap();
+        assert!(matches!(welcome.message, Payload::Welcome(_)));
+
+        let path = "/etc/ssh/sshd_config".to_owned();
+        let live = "ab".repeat(32);
+        socket
+            .send(text(&Envelope::new(Payload::PersistStatus(
+                aerie_protocol::messages::PersistStatus {
+                    pending: vec![aerie_protocol::messages::PersistPending {
+                        path: path.clone(),
+                        baseline_hash: Some("cd".repeat(32)),
+                        live_hash: Some(live.clone()),
+                    }],
+                },
+            ))))
+            .await
+            .unwrap();
+        let answer = Envelope::from_bytes(next_text(&mut socket).await.as_bytes()).unwrap();
+        let Payload::PersistGrants(grants) = answer.message else {
+            panic!("the report must be answered with the grants");
+        };
+        assert!(grants.grants.is_empty(), "nothing is approved yet");
+        let reported =
+            aerie_store::persist_approvals::pending(store.pool(), &machine_id.to_string())
+                .await
+                .unwrap();
+        assert_eq!(reported.len(), 1);
+        assert_eq!(reported[0].live_hash.as_deref(), Some(live.as_str()));
+
+        // The operator approves the reported hash.
+        let master = aerie_store::MasterKey::from_bytes([9u8; 32]);
+        let argv = aerie_policy::grant::persist_argv(&path, &live);
+        let approval = aerie_store::approvals::issue(
+            store.pool(),
+            &master,
+            &machine_id.to_string(),
+            &aerie_policy::grant::action_hash(&argv),
+            &owner.to_string(),
+            600,
+        )
+        .await
+        .unwrap();
+        aerie_store::persist_approvals::record_grant(
+            store.pool(),
+            &approval,
+            &machine_id.to_string(),
+            &path,
+            &live,
+            aerie_core::now_unix() + 600,
+        )
+        .await
+        .unwrap();
+
+        // The next report carries the grant, and it is the grant for this path and hash.
+        socket
+            .send(text(&Envelope::new(Payload::PersistStatus(
+                aerie_protocol::messages::PersistStatus::default(),
+            ))))
+            .await
+            .unwrap();
+        let answer = Envelope::from_bytes(next_text(&mut socket).await.as_bytes()).unwrap();
+        let Payload::PersistGrants(grants) = answer.message else {
+            panic!("the second report must be answered with the grants");
+        };
+        assert_eq!(grants.grants.len(), 1);
+        assert_eq!(grants.grants[0].body.approval_id, approval);
+        assert_eq!(
+            grants.grants[0].body.action_hash,
+            aerie_policy::grant::action_hash(&argv),
+            "the grant is bound to the path and the hash"
+        );
+        assert!(
+            aerie_store::persist_approvals::pending(store.pool(), &machine_id.to_string())
+                .await
+                .unwrap()
+                .is_empty(),
+            "an empty report clears the pending list"
+        );
+
+        drain.send(true).unwrap();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
         store.close().await;
     }
 

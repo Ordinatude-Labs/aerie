@@ -1644,13 +1644,25 @@ Users sometimes need the agent to create `authorized_keys`, a shell profile entr
 
 #### 7.14.1 What the guard does today
 
-The baseline and the revert are built; the approved-change workflow above is not.
 `persist.paths` in the agent config names the files, the agent records a private
-copy of each, and a check after every job and on demand puts the copy back when a
-file differs or is gone. The check is a poll and not a watch, and every change is
-reverted because nothing can approve one yet. Whether the `write_persistence` step
-in the workflow above can approve a change, and how, is the open question this
-section leaves.
+copy of each, and a check puts the copy back when a file differs or is gone. Three
+things run that check: a watch task on a `persist.interval_secs` timer (default 5)
+for as long as the agent serves, a check after every job, and
+`aerie-agent persist check` on demand (§7.49.161).
+
+An approved change is built as [ADR 0018](../decisions/0018-persistence-approval-by-hash.md)
+decides it (§7.49.162). The agent reports the path and the live hash on every
+connection and once a minute after, so `aerie-hub persist list --machine` shows what
+differs without logging into the machine. `aerie-hub persist approve --machine
+<machine> --path <path>` issues the ordinary signed approval for that path and that
+hash, the agent picks it up on its next report, verifies it against the key it
+pinned, and makes the live content the baseline, recording `persist.approved`. The
+grant is single use and expires with every other approval.
+
+What is not built at the time of writing: the approver sees the path and the hash
+and not the content, so an approval is a decision about a hash. The diff the
+decision names in 7.14 needs the report to carry content, which is a decision about
+exposure that has not been taken.
 
 Page: [docs/security/persistence-guard.md](../security/persistence-guard.md).
 
@@ -4382,6 +4394,7 @@ notification channel, and where fuzzing runs — are decided in
 | 187 | A base64url token that began with `-` was read as a flag, so `team accept` failed for one token in sixty-four. | `team accept --token` took the token as an ordinary argument, and clap reads a value that starts with `-` as an option, so a valid invitation whose token happened to start with `-` was refused with "unexpected argument". It was found by the smoke run, which is the only place a token is generated fresh on every run, and it would have been reported as a broken invitation by whoever hit it. The argument now allows hyphen values, and the store still decides whether the value is a token. | 7.49.159 |
 | 188 | A capture asked nobody, and said nothing while it ran. | §7.49.158's sibling row: `crates/agent/src/consent.rs` records consent for one kind of capture — screen, audio, video, clipboard, input — in the agent's own data directory, with the account, the grant time, and an expiry no longer than thirty days. A capture refuses without a live record for its own kind, and the refusal names the command that grants it; a consent for the screen does not unlock the microphone. `aerie-agent consent record\|list\|revoke` writes and reads the record, which is mode 0600. Every capture prints `capture in progress: <kind> for <account>, consent until <time>` to standard error before it reads anything, and the check is made before a backend is chosen, so a refused capture never opens a display. The capture, video, and audio checks now prove both halves: a capture without consent fails, and a consented one prints the indicator. The row stays partial because the interface banner the owner asked for needs a live-state channel from the agent, which is the desktop-app work. | 7.49.160 |
 | 189 | The persistence guard only looked when a job arrived, so a change on an idle machine stayed for as long as the machine was idle. | The guard's only trigger was the check after a job, and the security page said so: a change made between two jobs was reverted at the next job or at `persist check`, which on an idle machine could be tomorrow. `connect_forever` now spawns a watch task before the first session, so it survives a reconnect, and every `persist.interval_secs` — five by default, `0` for the check-after-a-job alone — it runs the same `persist::check` and writes the same `persist.reverted` row with `"watcher": true` in the detail, so a reader can tell the three triggers apart. The task opens the store once and holds it. The pass is `watch_once`, which returns how many files it put back, and two tests call it once against a temporary store: one proves a changed file is restored, the row carries the marker, and the second pass is quiet; the other proves a machine with no baseline watches nothing. `watch_interval` decides whether the task starts, and `PersistConfig` gained a hand-written `Default` because `#[serde(default)]` on `persist` would otherwise have left every machine that never mentions the block with the watch off. `aerie-agent persist status` prints the interval. The guard is still a window and not a prevention, now measured in seconds instead of jobs, and the approved-change path of ADR 0018 is still not built. | 7.49.161 |
+| 190 | The guard knew only how to say no, so the owner could not change a protected file through the product. | Phase 4's `partial` row said the approved-change path was decided in ADR 0018 and not built, and every change was reverted whether or not somebody meant it. It is built: the agent reports each changed path with its baseline and live hash on connect and once a minute after (`Payload::PersistStatus`, protocol 2.1); the hub records the report in `persist_pending` (migration 0078) so `aerie-hub persist list --machine` shows it; `aerie-hub persist approve --machine --path [--hash]` issues the ordinary signed approval for the action hash of `persist_argv(path, live)` and records a `persist_grants` row; the next report is answered with every unspent grant (`Payload::PersistGrants`); and the agent stores a grant only when the signature verifies under the key it pinned, then in `persist_approval::settle` makes the approved content the new baseline, spends the grant in its own ledger, and writes `persist.approved` with the path, both hashes, and the approval id. A grant for content that has changed again, for another machine, or from another key is refused and the change reverted. The row is what the phase row still calls `partial`: the report carries hashes and not bytes, so an approver sees no diff, and sending content to the hub is an exposure decision nobody has taken. | 7.14.1, 7.49.162 |
 
 
 
@@ -11129,3 +11142,64 @@ What this does not do: it does not make the guard a prevention. The interval is 
 rather than in jobs, and an attacker who writes, uses, and restores inside five seconds is not seen. There is no
 inotify dependency in the workspace and adding one would not change that, because the copy is restored after the fact
 either way. The approved-change path of ADR 0018 is still not built, so every change the watcher finds is reverted.
+
+#### 7.49.162 The guard that knew only how to say no
+
+§7.49.161 gave the guard a timer. It still had one answer, and the answer was no: every change
+was reverted, so the product could not add a key through its own interface, and a control that
+cannot be used is a control the owner turns off. The phase plan said so in the same sentence as
+the baseline — "the approved-change path is decided in ADR 0018 and not built" — and ADR 0018
+decided it by hash: a single-use grant that names one path and the SHA-256 of the content that
+was live when a person approved it.
+
+**The exchange, and why it starts at the agent.** The hub cannot read a file on a machine it
+does not control, so the agent reports: `Payload::PersistStatus` carries the path, the baseline
+hash, and the live hash of every protected file that differs. It goes out when the session
+opens and once a minute after, and the hub answers with `Payload::PersistGrants`, the unspent
+grants it holds for that machine. Protocol 2.1 adds the pair. Both frames are additive and the
+agent speaks first, so a 2.0 hub and a 2.0 agent are each other's problem only in the direction
+the compatibility rule already refuses: an older side refuses a newer minor.
+
+**The hub keeps two rows.** A signed grant carries an opaque action hash, so the hub cannot
+answer "which of these approvals is a persistence one" from `approvals` alone, and it cannot
+show a pending change it never saw. Migration 0078 adds `persist_pending`, the last report from
+each machine, and `persist_grants`, which names the approval, the path, the hash, and the
+expiry. `aerie-hub persist list` reads the first and `persist grants` the second.
+
+**`persist approve` refuses rather than guesses.** Without `--hash` it uses the hash in the
+last report and refuses a report older than five minutes, because a file that changed after the
+report would make the approval cover content nobody saw; the message says to wait for the next
+report or to pass the hash from `aerie-agent persist status`. It refuses a path that the machine
+has not reported, and refuses a reported file that is gone, because there is no content to
+protect. `--hash` is checked as 64 hex characters before an approval exists.
+
+**The agent verifies twice.** A grant is checked when it arrives — the machine, the expiry, the
+key identifier against the pinned key, and the signature — so an unverifiable grant never reaches
+disk, where it would read like an approval to whoever opened the file. It is checked again when
+it is spent, by the same `pty::verify_grant` a terminal approval goes through, and a third time
+against the machine's own ledger of spent approvals: a hub that resent the same list would
+otherwise be able to re-approve.
+
+**A refusal is not a failure.** The hub sends every unspent grant, so most of them do not match
+the change in front of the agent — they are for other paths, or for content that has changed
+again. Each one is left in place until it expires instead of being dropped, because a file that
+somebody restores matches the grant it was approved for, and dropping it would turn a restore
+into a second approval.
+
+**What the tests prove.** Six tests on the settlement cover the whole decision: a grant bound to
+the live hash lets the change stand and moves the baseline, the grant is spent and gone
+afterwards; a grant for other content, a grant from another key, a grant for another machine, and
+a grant already spent each revert the change; and no grant leaves the guard exactly as it was.
+Two tests on the receipt path prove that only a grant this machine pinned is stored and that the
+file lands with mode 0600. A hub integration test drives the exchange over a real socket: it
+reports a change, sees an empty grant list, approves the reported hash, reports again, and gets
+one grant whose action hash is the path and the live content.
+
+**What this does not do.** The report carries hashes and not bytes, so the approver sees no
+diff, and ADR 0018's own sentence — an approval is a decision about content and not about a
+path — is only half kept: the grant is bound to content, and the person approving cannot read it.
+Sending content to the hub is a decision about exposure with its own threat model, so the phase
+row stays `partial` and this paragraph is the honest reason. Budget accounting is the other gap:
+`aerie-hub approve` counts approvals per hour and warns past the budget, and `persist approve`
+does not, because the budget protects a flow that asks repeatedly and this one is started by a
+hand.

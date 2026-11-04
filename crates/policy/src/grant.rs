@@ -31,6 +31,22 @@ pub fn action_hash(argv: &[String]) -> String {
     sha256_hex(&joined)
 }
 
+/// Returns the argument vector that names one approved persistence change.
+///
+/// A persistence approval is bound to a path and to the SHA-256 of the content that was live
+/// when it was issued, and nothing else. The pair is written as an argument vector so that it
+/// goes through [`action_hash`] like every other approval: one hashing rule, one place that
+/// can be wrong. The first part is a word a command cannot be, so a grant for a path and a
+/// hash never verifies as a grant for a program called `persist-approve`.
+#[must_use]
+pub fn persist_argv(path: &str, live_hash: &str) -> Vec<String> {
+    vec![
+        "persist-approve".to_owned(),
+        path.to_owned(),
+        live_hash.to_owned(),
+    ]
+}
+
 /// Signs the parts with the key and returns the hex HMAC-SHA256.
 ///
 /// The parts are joined with one NUL byte, the same rule as
@@ -335,6 +351,26 @@ mod tests {
             expires_at,
             single_use: true,
         }
+    }
+
+    #[test]
+    fn a_persistence_approval_names_one_path_and_one_hash() {
+        let first = action_hash(&persist_argv("/etc/ssh/sshd_config", "aa"));
+        let same = action_hash(&persist_argv("/etc/ssh/sshd_config", "aa"));
+        let other_hash = action_hash(&persist_argv("/etc/ssh/sshd_config", "ab"));
+        let other_path = action_hash(&persist_argv("/etc/cron.d/x", "aa"));
+        assert_eq!(first, same, "the same pair must hash the same");
+        assert_ne!(
+            first, other_hash,
+            "a different content needs a different approval"
+        );
+        assert_ne!(
+            first, other_path,
+            "a different path needs a different approval"
+        );
+        // The leading word keeps a persistence approval out of the space of commands:
+        // no program is called this, and the policy bundle would classify it as unknown.
+        assert_eq!(persist_argv("/a", "b")[0], "persist-approve");
     }
 
     #[test]

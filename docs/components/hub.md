@@ -190,6 +190,25 @@ and is what the agent pins. The store verifies a stored signature before it send
 a grant, so a row that somebody edits by hand is refused with `the approval is
 not signed by this hub`, and an agent holds no key that could sign one.
 
+### Persistence approvals
+
+A change to a protected file is approved by hash, not by path, because a path can
+hold different content by the time the agent looks
+([ADR 0018](../decisions/0018-persistence-approval-by-hash.md)). The agent reports
+each changed path with its baseline and live hash when it connects and once a
+minute after; `aerie-hub persist list --machine <id>` shows the report and
+`persist grants --machine <id>` the approvals issued for it.
+`persist approve --machine <id> --path <path>` issues the same signed grant an R2
+job needs, bound to `(path, live hash)`, and refuses a report older than five
+minutes unless `--hash` names the content itself. The next report is answered with
+the unspent grants, and the agent makes the approved content the baseline when it
+verifies one.
+
+The hub records the approval in two tables of its own — the last report per
+machine, and which approval rows are persistence ones with the path and hash they
+cover — because a signed grant carries an opaque action hash. What it does not have
+is the content: the report carries hashes, so an approver decides about a hash.
+
 ## The fleet hold
 
 `aerie-hub fleet stop --reason <text>` is the emergency stop. It writes a row,

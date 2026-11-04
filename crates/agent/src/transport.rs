@@ -1768,6 +1768,100 @@ fn desktop_is_ready(stream: &std::net::TcpStream) -> bool {
     matches!(stream.peek(&mut byte), Ok(1..))
 }
 
+/// How often an open session resends the report of the pending changes.
+///
+/// An approval is issued by a person, so a minute is prompt. A shorter interval would send the
+/// same list every few seconds for a machine that has nothing to report.
+const PERSIST_REPORT_EVERY: Duration = Duration::from_secs(60);
+
+/// Builds the report of the protected files that differ, or `None` when this machine protects
+/// nothing.
+///
+/// A baseline that cannot be read is a warning and not a session failure: the report is how an
+/// operator sees a change, and a machine that cannot report must still run jobs.
+fn persist_report(
+    config: &AgentConfig,
+    data_dir: &Path,
+) -> Option<aerie_protocol::messages::PersistStatus> {
+    if config.persist.paths.is_empty() {
+        return None;
+    }
+    match crate::persist::scan(data_dir) {
+        Ok(changes) => Some(aerie_protocol::messages::PersistStatus {
+            pending: changes
+                .into_iter()
+                .map(|change| aerie_protocol::messages::PersistPending {
+                    path: change.path,
+                    baseline_hash: Some(change.expected),
+                    live_hash: change.found,
+                })
+                .collect(),
+        }),
+        Err(error) => {
+            tracing::warn!(%error, "the persistence report could not be built");
+            None
+        }
+    }
+}
+
+/// Sends one report.
+fn send_persist_report(
+    outgoing: &tokio::sync::mpsc::UnboundedSender<String>,
+    report: aerie_protocol::messages::PersistStatus,
+) -> Result<()> {
+    let frame = Envelope::new(Payload::PersistStatus(report));
+    let _ = outgoing.send(String::from_utf8_lossy(&frame.to_bytes()?).into_owned());
+    Ok(())
+}
+
+/// Stores the grants the hub sent, keeping only the ones this machine can verify.
+///
+/// A grant is verified here as well as when it is spent. The session is authenticated and a
+/// grant that fails now would fail then, so this is a second check on the same fact — worth it
+/// because what it prevents is an unverifiable grant sitting on disk for a week, which reads
+/// like an approval to whoever opens the file.
+fn store_persist_grants(
+    data_dir: &Path,
+    machine_id: &str,
+    grants: &[aerie_policy::grant::ApprovalGrant],
+) -> Result<usize> {
+    let mut accepted = Vec::new();
+    let pinned = crate::pinned::load(data_dir)?;
+    for grant in grants {
+        if grant.body.machine_id != machine_id {
+            tracing::warn!(
+                approval_id = %grant.body.approval_id,
+                "a persistence grant names another machine"
+            );
+            continue;
+        }
+        if grant.body.expires_at <= aerie_core::now_unix() {
+            continue;
+        }
+        let Some(pinned) = pinned.as_ref() else {
+            tracing::warn!("this machine has pinned no approval key, so no grant is stored");
+            return Ok(0);
+        };
+        if pinned.key_id != grant.key_id {
+            tracing::warn!(
+                key = %grant.key_id,
+                pinned = %pinned.key_id,
+                "a persistence grant names a key this machine did not pin"
+            );
+            continue;
+        }
+        if grant.verify_signature(&pinned.verifying_key()?).is_err() {
+            tracing::warn!(
+                approval_id = %grant.body.approval_id,
+                "a persistence grant failed its signature check"
+            );
+            continue;
+        }
+        accepted.push(grant.clone());
+    }
+    crate::persist::add_grants(data_dir, &accepted)
+}
+
 /// Runs one session: hello, welcome, then heartbeat until the hub closes.
 ///
 /// A job runs in its own task, so a long job does not stop the heartbeat and a
@@ -1859,6 +1953,14 @@ pub async fn session(
         })
     };
 
+    // The report of a pending change is the agent's opening move in the approval exchange:
+    // the hub cannot offer an approval for a file it has not been told about, and it answers
+    // this frame with the grants it holds.
+    let mut last_report = std::time::Instant::now();
+    if let Some(report) = persist_report(config, data_dir) {
+        send_persist_report(&outgoing, report)?;
+    }
+
     let running = RunningJobs::new();
     // A desktop is one VNC stream per session. The map is dropped with the
     // session, and every connection then stops its container.
@@ -1884,6 +1986,15 @@ pub async fn session(
                     load1: 0.0,
                 }));
                 let _ = outgoing.send(String::from_utf8_lossy(&beat.to_bytes()?).into_owned());
+                // An approval issued while this session is open reaches the machine on
+                // the next report. Once a minute is fast enough for a decision a person
+                // made by hand, and slow enough to be free.
+                if last_report.elapsed() >= PERSIST_REPORT_EVERY
+                    && let Some(report) = persist_report(config, data_dir)
+                {
+                    send_persist_report(&outgoing, report)?;
+                    last_report = std::time::Instant::now();
+                }
                 if pending_renewal.is_none() && renewal_due(not_after) {
                     let reply_to = RequestId::new();
                     let request = Envelope {
@@ -1938,6 +2049,24 @@ pub async fn session(
                                     })
                                     .await;
                                 });
+                            }
+                            Payload::PersistGrants(grants) => {
+                                let machine_id = identity.machine_id.to_string();
+                                match store_persist_grants(
+                                    data_dir,
+                                    &machine_id,
+                                    &grants.grants,
+                                ) {
+                                    Ok(0) => {}
+                                    Ok(stored) => tracing::info!(
+                                        stored,
+                                        offered = grants.grants.len(),
+                                        "persistence grants stored"
+                                    ),
+                                    Err(error) => {
+                                        tracing::warn!(%error, "the grants could not be stored");
+                                    }
+                                }
                             }
                             Payload::JobCancel(stop) => {
                                 // An unknown code must never freeze or hold a
@@ -2127,6 +2256,7 @@ pub fn watch_interval(config: &crate::config::PersistConfig) -> Option<Duration>
 /// A baseline that does not exist is not an error: [`crate::persist::check`] returns nothing
 /// to do for a path this machine has not been told to protect.
 pub async fn watch_persistence(
+    config: AgentConfig,
     store: aerie_store::Store,
     data_dir: PathBuf,
     machine_id: String,
@@ -2136,9 +2266,9 @@ pub async fn watch_persistence(
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         ticker.tick().await;
-        match watch_once(&store, &data_dir, &machine_id).await {
+        match watch_once(&config, &store, &data_dir, &machine_id).await {
             Ok(0) => {}
-            Ok(count) => tracing::warn!(count, "a protected file was put back between jobs"),
+            Ok(count) => tracing::warn!(count, "a protected file changed between jobs"),
             Err(error) => {
                 tracing::warn!(%error, "the persistence watch failed; the next tick retries")
             }
@@ -2155,32 +2285,23 @@ pub async fn watch_persistence(
 /// Returns [`aerie_core::AerieError::Invalid`] when the baseline names a copy that is missing,
 /// and [`aerie_core::AerieError::Storage`] when an audit row cannot be written.
 pub async fn watch_once(
+    config: &AgentConfig,
     store: &aerie_store::Store,
     data_dir: &Path,
     machine_id: &str,
 ) -> Result<usize> {
-    let changes = crate::persist::check(data_dir)?;
-    for change in &changes {
-        // The same detail the check after a job writes, so two readers of the chain see one
-        // shape whatever found the change.
-        let detail = serde_json::json!({
-            "path": change.path,
-            "expected": change.expected,
-            "found": change.found,
-            "reverted": change.reverted,
-            "problem": change.problem,
-            "watcher": true,
-        });
-        aerie_store::append_audit(
-            store.pool(),
-            None,
-            Some(machine_id),
-            "persist.reverted",
-            &detail,
-        )
-        .await?;
+    let settled = crate::persist_approval::settle(config, machine_id, data_dir)?;
+    let count = settled.approved.len() + settled.reverted.len();
+    for (action, detail) in crate::persist_approval::audit_rows(&settled) {
+        // The same rows the check after a job writes, so two readers of the chain see one
+        // shape whatever found the change. `watcher` says which of the three triggers it was.
+        let mut detail = detail;
+        if let Some(object) = detail.as_object_mut() {
+            object.insert("watcher".to_owned(), serde_json::Value::Bool(true));
+        }
+        aerie_store::append_audit(store.pool(), None, Some(machine_id), action, &detail).await?;
     }
-    Ok(changes.len())
+    Ok(count)
 }
 
 pub async fn connect_forever(
@@ -2197,8 +2318,9 @@ pub async fn connect_forever(
         let store = store.clone();
         let dir = data_dir.to_path_buf();
         let machine_id = identity.machine_id.to_string();
+        let watched = config.clone();
         tokio::spawn(async move {
-            watch_persistence(store, dir, machine_id, interval).await;
+            watch_persistence(watched, store, dir, machine_id, interval).await;
         });
     }
     let mut backoff = Duration::from_millis(500);
@@ -2225,6 +2347,82 @@ pub async fn connect_forever(
 }
 
 #[cfg(test)]
+mod persist_grant_tests {
+    use super::*;
+    use aerie_core::Nonce;
+    use aerie_policy::grant::{ApprovalGrant, GrantBody};
+
+    /// A seed, so the same key is used for the pin and the signature.
+    const SEED: [u8; 32] = [3u8; 32];
+
+    fn key() -> ed25519_dalek::SigningKey {
+        ed25519_dalek::SigningKey::from_bytes(&SEED)
+    }
+
+    fn pin(dir: &Path) {
+        let pinned = crate::pinned::PinnedKey {
+            key_id: "key-1".to_owned(),
+            public_key: aerie_core::hash::hex_encode(key().verifying_key().as_bytes()),
+        };
+        crate::pinned::save(dir, &pinned).unwrap();
+    }
+
+    fn grant(signing: &ed25519_dalek::SigningKey, machine: &str, id: &str) -> ApprovalGrant {
+        let body = GrantBody {
+            approval_id: id.to_owned(),
+            machine_id: machine.to_owned(),
+            action_hash: aerie_policy::grant::action_hash(&aerie_policy::grant::persist_argv(
+                "/etc/ssh/sshd_config",
+                "aa",
+            )),
+            approver_user_id: aerie_core::UserId::new(),
+            nonce: Nonce::new(),
+            expires_at: aerie_core::now_unix() + 600,
+            single_use: true,
+        };
+        ApprovalGrant::sign(signing, "key-1", body).unwrap()
+    }
+
+    #[test]
+    fn only_a_grant_this_machine_pinned_is_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        pin(dir.path());
+        let forged = ed25519_dalek::SigningKey::from_bytes(&[4u8; 32]);
+        let offered = vec![
+            grant(&key(), "m-1", "good"),
+            grant(&forged, "m-1", "forged"),
+            grant(&key(), "m-2", "other-machine"),
+        ];
+        let stored = store_persist_grants(dir.path(), "m-1", &offered).unwrap();
+        assert_eq!(stored, 1, "one grant is good, two are not");
+        let held = crate::persist::grants(dir.path()).unwrap();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].body.approval_id, "good");
+
+        // The file is the machine's own capability list, so it is not readable by
+        // another user.
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(dir.path().join(crate::persist::GRANTS_FILE))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn a_machine_with_no_pinned_key_stores_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let offered = vec![grant(&key(), "m-1", "good")];
+        assert_eq!(
+            store_persist_grants(dir.path(), "m-1", &offered).unwrap(),
+            0
+        );
+        assert!(crate::persist::grants(dir.path()).unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
 mod watch_tests {
     use super::*;
 
@@ -2241,10 +2439,24 @@ mod watch_tests {
             .await
             .unwrap();
         // Nothing changed, so nothing is reported.
-        assert_eq!(watch_once(&store, &data, "machine-1").await.unwrap(), 0);
+        let config = AgentConfig {
+            data_dir: Some(data.clone()),
+            ..AgentConfig::default()
+        };
+        assert_eq!(
+            watch_once(&config, &store, &data, "machine-1")
+                .await
+                .unwrap(),
+            0
+        );
 
         std::fs::write(&protected, b"ssh-ed25519 AAAA intruder\n").unwrap();
-        assert_eq!(watch_once(&store, &data, "machine-1").await.unwrap(), 1);
+        assert_eq!(
+            watch_once(&config, &store, &data, "machine-1")
+                .await
+                .unwrap(),
+            1
+        );
         assert_eq!(
             std::fs::read(&protected).unwrap(),
             b"ssh-ed25519 AAAA owner\n",
@@ -2261,7 +2473,12 @@ mod watch_tests {
         assert!(detail.contains("authorized_keys"), "{detail}");
 
         // A second pass has nothing to do, which is what makes the loop quiet.
-        assert_eq!(watch_once(&store, &data, "machine-1").await.unwrap(), 0);
+        assert_eq!(
+            watch_once(&config, &store, &data, "machine-1")
+                .await
+                .unwrap(),
+            0
+        );
         store.close().await;
     }
 
@@ -2289,7 +2506,16 @@ mod watch_tests {
         let store = aerie_store::Store::open(&dir.path().join("aerie.db"))
             .await
             .unwrap();
-        assert_eq!(watch_once(&store, &data, "machine-1").await.unwrap(), 0);
+        let config = AgentConfig {
+            data_dir: Some(data.clone()),
+            ..AgentConfig::default()
+        };
+        assert_eq!(
+            watch_once(&config, &store, &data, "machine-1")
+                .await
+                .unwrap(),
+            0
+        );
         store.close().await;
     }
 }

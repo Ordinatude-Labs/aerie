@@ -14,7 +14,17 @@ use serde::{Deserialize, Serialize};
 /// addition: a 1.x agent rejects the new grant, so the major number moves and
 /// both sides refuse each other at the hello instead of failing mid-session on
 /// a frame neither can parse.
-pub const PROTOCOL_VERSION: Version = Version::new(2, 0);
+///
+/// Version 2.1 adds `persist.status` and `persist.grants`: the report of a
+/// pending persistence change, and the approvals for it. The pair is additive,
+/// and the agent sends the report before the hub can answer, so a 2.0 agent
+/// never receives a frame it cannot parse.
+///
+/// An additive bump is not free in the other direction. [`Version::is_compatible_with`]
+/// refuses a peer whose minor is newer, because that peer may send a field this
+/// side rejects, so a 2.0 agent refuses a 2.1 hub at the hello. The order of a
+/// rolling upgrade is therefore the agents first, and then the hub.
+pub const PROTOCOL_VERSION: Version = Version::new(2, 1);
 
 /// A protocol version.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -55,7 +65,7 @@ mod tests {
 
     #[test]
     fn the_build_speaks_the_version_it_documents() {
-        assert_eq!(PROTOCOL_VERSION, Version::new(2, 0));
+        assert_eq!(PROTOCOL_VERSION, Version::new(2, 1));
     }
 
     #[test]

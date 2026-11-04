@@ -168,6 +168,12 @@ pub enum Payload {
     /// The hub issues a renewed client certificate.
     #[serde(rename = "cert.issued")]
     CertIssued(CertIssued),
+    /// The agent reports the protected files whose content differs from the baseline.
+    #[serde(rename = "persist.status")]
+    PersistStatus(PersistStatus),
+    /// The hub sends the persistence approvals it holds for this machine.
+    #[serde(rename = "persist.grants")]
+    PersistGrants(PersistGrants),
 }
 
 /// First message from an agent.
@@ -933,6 +939,51 @@ pub struct CertIssued {
     pub not_after: i64,
 }
 
+/// A report of the protected files that no longer match the baseline.
+///
+/// The agent sends this when it connects, so an operator can see a pending change without
+/// logging into the machine, and the hub answers with [`PersistGrants`]. The report carries
+/// hashes and not content: a diff of `authorized_keys` is a list of keys, and the hub does not
+/// need the keys to ask the owner whether the change was meant.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersistStatus {
+    /// One entry for each protected file whose live content differs. Empty when
+    /// every file matches.
+    #[serde(default)]
+    pub pending: Vec<PersistPending>,
+}
+
+/// One protected file that differs from its baseline.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersistPending {
+    /// The absolute path on the machine.
+    pub path: String,
+    /// The SHA-256 of the content the baseline holds, in hex. Absent when the
+    /// baseline has no entry for the path, which is the first report after a path
+    /// is added.
+    #[serde(default)]
+    pub baseline_hash: Option<String>,
+    /// The SHA-256 of the live content, in hex. Absent when the file is gone.
+    #[serde(default)]
+    pub live_hash: Option<String>,
+}
+
+/// The persistence approvals that the hub holds for this machine.
+///
+/// A grant binds a path and a live hash, so the agent matches one by computing the action hash
+/// of each pending change. The hub cannot tell which grant the agent will spend: an approval
+/// for a file that changed again does not match, and is refused as an action mismatch.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersistGrants {
+    /// Every unspent grant for this machine. Empty when there is none, which is
+    /// the ordinary case.
+    #[serde(default)]
+    pub grants: Vec<ApprovalGrant>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1150,6 +1201,22 @@ mod tests {
         round_trip(Payload::AgentRestart(AgentRestart {
             reason: "config".to_owned(),
         }));
+        round_trip(Payload::PersistStatus(PersistStatus {
+            pending: vec![
+                PersistPending {
+                    path: "/etc/ssh/sshd_config".to_owned(),
+                    baseline_hash: Some("aa".to_owned()),
+                    live_hash: Some("bb".to_owned()),
+                },
+                PersistPending {
+                    path: "/etc/cron.d/x".to_owned(),
+                    baseline_hash: None,
+                    live_hash: None,
+                },
+            ],
+        }));
+        round_trip(Payload::PersistStatus(PersistStatus::default()));
+        round_trip(Payload::PersistGrants(PersistGrants::default()));
         let reply_to = RequestId::new();
         round_trip(Payload::CertRenew(CertRenew { reply_to }));
         round_trip(Payload::CertIssued(CertIssued {

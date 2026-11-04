@@ -307,7 +307,7 @@ fn read_used_grants(path: &Path) -> Result<String> {
 }
 
 /// Returns true when this machine has already accepted the grant.
-fn grant_used(config: &AgentConfig, id: &str) -> Result<bool> {
+pub(crate) fn grant_used(config: &AgentConfig, id: &str) -> Result<bool> {
     let path = used_grants_path(config)?;
     let _guard = USED_GRANTS_LOCK
         .lock()

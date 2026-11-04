@@ -209,9 +209,14 @@ gone. Three things run the check: a watch task on a `persist.interval_secs`
 timer (default 5, `0` turns the watch off) for as long as the agent serves, the
 check after every job, and `aerie-agent persist check` on demand. Every change
 writes a `persist.reverted` audit row; a row the watch wrote carries
-`"watcher": true`, so a reader can tell which of the three found it. The timer is
-still a poll and not an inotify watch, and there is no approved-change path yet,
-so every change is reverted; the page
+`"watcher": true`, so a reader can tell which of the three found it.
+
+A change that the owner approved is not reverted. The agent reports each changed
+path and hash to the hub, `aerie-hub persist approve` issues a grant bound to that
+path and that hash, and the agent verifies it against the key it pinned before it
+makes the live content the baseline and writes `persist.approved`. The grant is
+single use. The timer is still a poll and not an inotify watch, and an approver
+sees a hash and not the content; the page
 [docs/security/persistence-guard.md](../security/persistence-guard.md) states both
 limits.
 

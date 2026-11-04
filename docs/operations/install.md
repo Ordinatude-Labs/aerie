@@ -223,7 +223,9 @@ agent keeps a private copy of and puts back when it changes: a watch runs every
 `persist.interval_secs` (default 5) while the agent serves, and a check also runs
 after every job and on demand. Set `"interval_secs": 0` to keep the check after a
 job and drop the watch. Run `aerie-agent persist baseline` after the first start,
-or the list protects nothing. See
+or the list protects nothing. A change made by hand is reverted unless the owner
+approves it from the hub with `aerie-hub persist approve --machine <id> --path
+<path>`, which is bound to the content the agent reported. See
 [docs/security/persistence-guard.md](../security/persistence-guard.md) for the
 latency it does not hide.
 

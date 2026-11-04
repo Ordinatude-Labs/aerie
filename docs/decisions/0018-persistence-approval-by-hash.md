@@ -1,6 +1,8 @@
 # 0018: An approved persistence change is a single-use approval bound to the hash
 
-Status: accepted (Phase 4).
+Status: accepted (Phase 4), built in §7.49.162. The approver sees the path and the hash and
+not the content; the diff named above is not built, because the agent's report carries hashes
+and not bytes.
 
 Parent: [docs/README.md](../README.md).
 

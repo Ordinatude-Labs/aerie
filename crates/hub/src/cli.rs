@@ -297,6 +297,16 @@ pub enum Command {
         #[arg(required = true, trailing_var_arg = true)]
         argv: Vec<String>,
     },
+    /// Show and approve a change to a protected file on one machine.
+    ///
+    /// An approval is bound to the path and to the SHA-256 of the content that was
+    /// live when it was issued, and it is single use. The agent spends it by making
+    /// that content the new baseline, so the file keeps the change.
+    Persist {
+        /// The persistence action.
+        #[command(subcommand)]
+        action: PersistAction,
+    },
     /// Refuse one exact command on one machine, and record the refusal.
     Deny {
         /// The machine identifier.
@@ -2831,6 +2841,7 @@ impl Cli {
                 argv,
             } => inject(store.pool(), &provider, &allow, secret_stdin, &argv).await,
             Command::Approvals { machine } => list_approvals(store.pool(), machine).await,
+            Command::Persist { action } => persist(&data_dir, store.pool(), action).await,
             Command::Notify { action } => run_notify(&data_dir, store.pool(), action).await,
             Command::ApprovalKey { action } => {
                 run_approval_key(&data_dir, store.pool(), action).await
@@ -4381,6 +4392,199 @@ async fn approve(
         "approval issued and signed"
     );
     println!("{id}");
+    Ok(())
+}
+
+/// Persistence actions.
+#[derive(Debug, Subcommand)]
+pub enum PersistAction {
+    /// List the protected files that a machine reported as changed.
+    List {
+        /// The machine identifier.
+        #[arg(long)]
+        machine: String,
+    },
+    /// List the persistence approvals this hub issued for one machine.
+    Grants {
+        /// The machine identifier.
+        #[arg(long)]
+        machine: String,
+    },
+    /// Approve one reported change, by the hash the machine sent.
+    Approve {
+        /// The machine identifier.
+        #[arg(long)]
+        machine: String,
+        /// The absolute path on that machine.
+        #[arg(long)]
+        path: String,
+        /// The SHA-256 of the live content, in hex.
+        ///
+        /// Without it the hash from the machine's last report is used, which must be
+        /// less than five minutes old: the file could have changed since.
+        #[arg(long)]
+        hash: Option<String>,
+        /// How long the approval stays valid, in seconds.
+        #[arg(long, default_value_t = 3600)]
+        ttl: u64,
+    },
+}
+
+/// The age at which a report no longer names the live content.
+///
+/// The agent reports once a minute, so five minutes is four missed reports. Past that the file
+/// could have changed twice and the hash in the report would be an approval for content nobody
+/// can see.
+const PERSIST_REPORT_MAX_AGE: i64 = 300;
+
+/// Runs one persistence action.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the path is not one the machine reported, when the
+/// report is too old, or when the reported file is gone, and [`AerieError::Storage`] when a row
+/// cannot be read or written.
+async fn persist(data_dir: &Path, pool: &sqlx::AnyPool, action: PersistAction) -> Result<()> {
+    match action {
+        PersistAction::List { machine } => {
+            let machine_id = aerie_core::MachineId::parse(&machine)?.to_string();
+            let rows = aerie_store::persist_approvals::pending(pool, &machine_id).await?;
+            if rows.is_empty() {
+                println!("no protected file on {machine_id} differs from its baseline");
+                return Ok(());
+            }
+            for row in rows {
+                println!(
+                    "{}\t{}\t{}\treported {} s ago",
+                    row.path,
+                    row.baseline_hash.as_deref().unwrap_or("-"),
+                    row.live_hash.as_deref().unwrap_or("gone"),
+                    aerie_core::now_unix().saturating_sub(row.reported_at)
+                );
+            }
+            Ok(())
+        }
+        PersistAction::Grants { machine } => {
+            let machine_id = aerie_core::MachineId::parse(&machine)?.to_string();
+            let rows = aerie_store::persist_approvals::list(pool, &machine_id).await?;
+            if rows.is_empty() {
+                println!("no persistence approval was issued for {machine_id}");
+                return Ok(());
+            }
+            let now = aerie_core::now_unix();
+            for row in rows {
+                println!(
+                    "{}\t{}\t{}\t{}\t{}",
+                    row.approval_id,
+                    row.path,
+                    row.live_hash,
+                    if row.expires_at <= now {
+                        "expired"
+                    } else {
+                        "live"
+                    },
+                    row.expires_at
+                );
+            }
+            Ok(())
+        }
+        PersistAction::Approve {
+            machine,
+            path,
+            hash,
+            ttl,
+        } => persist_approve(data_dir, pool, &machine, &path, hash, ttl).await,
+    }
+}
+
+/// Issues one persistence approval.
+async fn persist_approve(
+    data_dir: &Path,
+    pool: &sqlx::AnyPool,
+    machine: &str,
+    path: &str,
+    hash: Option<String>,
+    ttl: u64,
+) -> Result<()> {
+    let machine_id = aerie_core::MachineId::parse(machine)?.to_string();
+    aerie_store::jobs::machine_status(pool, &machine_id).await?;
+    if !path.starts_with('/') {
+        return Err(AerieError::Invalid(format!(
+            "{path} is not an absolute path, and a baseline holds absolute paths only"
+        )));
+    }
+    let ttl = i64::try_from(ttl)
+        .map_err(|_| AerieError::Invalid("the lifetime is too large".to_owned()))?;
+    let live_hash = match hash {
+        Some(hash) => {
+            let hash = hash.trim().to_ascii_lowercase();
+            if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err(AerieError::Invalid(
+                    "the hash is not a SHA-256 in hex".to_owned(),
+                ));
+            }
+            hash
+        }
+        None => {
+            let Some(reported) =
+                aerie_store::persist_approvals::reported(pool, &machine_id, path).await?
+            else {
+                return Err(AerieError::Invalid(format!(
+                    "{machine_id} has not reported a change at {path}; run `aerie-agent persist \
+                     check` there, or `aerie-hub persist list --machine {machine_id}` to see what \
+                     it reported"
+                )));
+            };
+            let age = aerie_core::now_unix().saturating_sub(reported.reported_at);
+            if age > PERSIST_REPORT_MAX_AGE {
+                return Err(AerieError::Invalid(format!(
+                    "the report for {path} is {age} s old; wait for the agent to report again, \
+                     which it does every minute, or pass --hash with the value from \
+                     `aerie-agent persist status` on the machine"
+                )));
+            }
+            reported.live_hash.ok_or_else(|| {
+                AerieError::Invalid(format!(
+                    "{path} is gone on {machine_id}; restore the file and approve its content,                      because there is no content to protect"
+                ))
+            })?
+        }
+    };
+    let owner = current_owner(pool).await?;
+    let argv = aerie_policy::grant::persist_argv(path, &live_hash);
+    let action_hash = aerie_policy::grant::action_hash(&argv);
+    let master = open_master_key(data_dir)?;
+    let id = aerie_store::approvals::issue(
+        pool,
+        &master,
+        &machine_id,
+        &action_hash,
+        &owner.user_id.to_string(),
+        ttl,
+    )
+    .await?;
+    let expires_at = aerie_core::now_unix().saturating_add(ttl);
+    aerie_store::persist_approvals::record_grant(
+        pool,
+        &id,
+        &machine_id,
+        path,
+        &live_hash,
+        expires_at,
+    )
+    .await?;
+    tracing::info!(
+        approval_id = %id,
+        machine_id = %machine_id,
+        path,
+        live_hash = %live_hash,
+        "persistence approval issued"
+    );
+    println!("{id}");
+    eprintln!(
+        "the agent picks this up on its next report, within a minute; it makes the live content \
+         the baseline and records persist.approved"
+    );
     Ok(())
 }
 

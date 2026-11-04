@@ -48,6 +48,7 @@ pub mod master_key;
 pub mod notification_channels;
 pub mod notification_rules;
 pub mod passkey;
+pub mod persist_approvals;
 pub mod pki;
 pub mod plugins;
 pub mod pool;
