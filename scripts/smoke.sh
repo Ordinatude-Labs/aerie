@@ -49,9 +49,10 @@ dir=$(mktemp -d)
 hub_pid=""
 agent_pid=""
 api_pid=""
+fed_pid=""
 cleanup() {
   # A pid from a shell job is the child, and the child is what must stop.
-  for pid in $api_pid $agent_pid $hub_pid; do
+  for pid in $api_pid $fed_pid $agent_pid $hub_pid; do
     if [ -n "$pid" ]; then
       kill "$pid" 2>/dev/null || true
       wait "$pid" 2>/dev/null || true
@@ -1616,6 +1617,138 @@ fi
 kill "$api_pid" 2>/dev/null || true
 wait "$api_pid" 2>/dev/null || true
 api_pid=""
+step "sign a message with this hub's own key and read a peer's answer"
+# The federation route lives on the API listener, which is not the agent socket and not
+# running any more, so this step starts one of its own.
+fed_port=$(python3 - <<'PY'
+import socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+s.close()
+PY
+)
+"$hub" --data-dir "$dir" api --bind "127.0.0.1:$fed_port" >"$dir/federation-api.log" 2>&1 &
+fed_pid=$!
+fed_ready=0
+for _ in $(seq 1 100); do
+  if [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$fed_port/healthz" || true)" = 200 ]; then
+    fed_ready=1
+    break
+  fi
+  sleep 0.1
+done
+if [ "$fed_ready" != 1 ]; then
+  echo "$prog: the federation listener never answered /healthz" >&2
+  kill "$fed_pid" 2>/dev/null || true
+  sed -n '1,40p' "$dir/federation-api.log" >&2 || true
+  exit 1
+fi
+# The sending half. This hub's federation key is what another installation pairs, and
+# `peer identity` is how a person gets hold of it: the private half never moves.
+federation_team=$("$hub" --data-dir "$dir" team create Federation federation \
+  2>"$dir/federation-team.err" | head -1 | tr -d '\r' | awk '{print $2}')
+if [ -z "$federation_team" ]; then
+  echo "$prog: the federation team was not created" >&2
+  sed -n '1,20p' "$dir/federation-team.err" >&2 || true
+  exit 1
+fi
+identity=$("$hub" --data-dir "$dir" peer identity 2>"$dir/peer-identity.err" | head -1 | tr -d '\r')
+own_fingerprint=$(printf '%s' "$identity" | awk '{print $1}')
+own_key=$(printf '%s' "$identity" | awk '{print $2}')
+if [ -z "$own_fingerprint" ] || [ -z "$own_key" ]; then
+  echo "$prog: the hub printed no federation identity" >&2
+  sed -n '1,20p' "$dir/peer-identity.err" >&2 || true
+  exit 1
+fi
+expected=$(printf '%s' "$own_key" | xxd -r -p | sha256sum | awk '{print $1}')
+if [ "$own_fingerprint" != "$expected" ]; then
+  echo "$prog: the identity fingerprint is not the SHA-256 of its key" >&2
+  printf 'got %s expected %s\n' "$own_fingerprint" "$expected" >&2
+  exit 1
+fi
+# The listener is paired as a peer of itself: the message is signed here, posted to the
+# real socket, verified there against the row pairing wrote, and answered. The only thing
+# it does not exercise is a second machine.
+self_line=$("$hub" --data-dir "$dir" peer pair "$federation_team" \
+  --endpoint "http://127.0.0.1:$fed_port" --public-key "$own_key" \
+  2>"$dir/peer-self.err" | head -1 | tr -d '\r')
+self_id=$(printf '%s' "$self_line" | awk '{print $1}')
+if [ -z "$self_id" ]; then
+  echo "$prog: the hub could not pair its own listener" >&2
+  sed -n '1,20p' "$dir/peer-self.err" >&2 || true
+  exit 1
+fi
+pong=$("$hub" --data-dir "$dir" peer ping "$self_id" 2>"$dir/peer-ping.err" || true)
+case "$pong" in
+  *"$own_fingerprint"*) ;;
+  *)
+    echo "$prog: the answer does not name the key that signed it: $pong" >&2
+    sed -n '1,20p' "$dir/peer-ping.err" >&2 || true
+    exit 1
+    ;;
+esac
+status=$("$hub" --data-dir "$dir" peer status "$self_id" 2>"$dir/peer-status.err" || true)
+case "$status" in
+  *'"machines"'*) ;;
+  *)
+    echo "$prog: the status answer holds no counts: $status" >&2
+    sed -n '1,20p' "$dir/peer-status.err" >&2 || true
+    exit 1
+    ;;
+esac
+case "$status" in
+  *"$machine"*)
+    echo "$prog: the status answer names a machine: $status" >&2
+    exit 1
+    ;;
+esac
+# A delegation is queued on the peer and recorded here, which is one row on each side of
+# the two chains §7.49.145 describes.
+delegated=$("$hub" --data-dir "$dir" peer run "$self_id" --machine "$machine" \
+  --cwd "$dir" -- uname -a 2>"$dir/peer-run.err" || true)
+case "$delegated" in
+  *refused*)
+    echo "$prog: an R0 delegation was refused: $delegated" >&2
+    sed -n '1,20p' "$dir/peer-run.err" >&2 || true
+    exit 1
+    ;;
+esac
+origin=$(printf '%s' "$delegated" | awk '{print $1}')
+remote=$(printf '%s' "$delegated" | awk '{print $2}')
+if [ -z "$origin" ] || [ -z "$remote" ]; then
+  echo "$prog: the delegation printed no identifiers: $delegated" >&2
+  sed -n '1,20p' "$dir/peer-run.err" >&2 || true
+  exit 1
+fi
+"$hub" --data-dir "$dir" peer outbound "$self_id" >"$dir/peer-outbound.out" \
+  2>"$dir/peer-outbound.err" || {
+  echo "$prog: the outbound listing failed" >&2
+  sed -n '1,20p' "$dir/peer-outbound.err" >&2 || true
+  exit 1
+}
+for wanted in "$origin" "$remote"; do
+  if ! grep -q "$wanted" "$dir/peer-outbound.out"; then
+    echo "$prog: the outbound listing lost $wanted" >&2
+    cat "$dir/peer-outbound.out" >&2 || true
+    exit 1
+  fi
+done
+# A revoked peer is not sent to, so revocation means something on both halves.
+"$hub" --data-dir "$dir" peer revoke "$self_id" >/dev/null 2>&1 || true
+if "$hub" --data-dir "$dir" peer ping "$self_id" >/dev/null 2>"$dir/peer-ping-revoked.err"; then
+  echo "$prog: a message was sent to a revoked peer" >&2
+  exit 1
+fi
+if ! grep -q "revoked" "$dir/peer-ping-revoked.err"; then
+  echo "$prog: the refusal does not say the peer is revoked" >&2
+  sed -n '1,5p' "$dir/peer-ping-revoked.err" >&2 || true
+  exit 1
+fi
+kill "$fed_pid" 2>/dev/null || true
+wait "$fed_pid" 2>/dev/null || true
+fed_pid=""
+
 step "the accepted webhook queued a job on the machine"
 
 # A rule turns an audit action into a notification. The reader runs in the

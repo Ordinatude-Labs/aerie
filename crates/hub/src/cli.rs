@@ -539,6 +539,45 @@ pub enum PeerAction {
         /// The peer identifier.
         peer: String,
     },
+    /// Print this hub's federation key: its fingerprint and its public key.
+    ///
+    /// This is the value the other installation passes to `peer pair`, and it is printed
+    /// here rather than found in the store because pairing is an exchange between two
+    /// people. The private half never leaves this hub.
+    Identity,
+    /// Ask one peer whether it is there. The message is signed with this hub's key.
+    Ping {
+        /// The peer identifier.
+        peer: String,
+    },
+    /// Ask one peer for its counts: active machines, open jobs, and its version.
+    Status {
+        /// The peer identifier.
+        peer: String,
+    },
+    /// Ask one peer to run one command, and record the answer.
+    ///
+    /// The peer classifies the argv with its own policy bundle and accepts R0 and R1
+    /// only: anything that needs an approval issued there is refused, and the refusal is
+    /// printed and recorded.
+    Run {
+        /// The peer identifier.
+        peer: String,
+        /// The machine on the peer that should run it.
+        #[arg(long)]
+        machine: String,
+        /// The working directory on the peer.
+        #[arg(long, default_value = ".")]
+        cwd: String,
+        /// The argument vector, after `--`. Never a shell string.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        argv: Vec<String>,
+    },
+    /// List what this installation asked one peer to do, newest first.
+    Outbound {
+        /// The peer identifier.
+        peer: String,
+    },
 }
 
 /// Provider actions.
@@ -2721,7 +2760,7 @@ impl Cli {
                             .to_owned(),
                     )
                 })?;
-                run_peer(store.pool(), action, actor).await
+                run_peer(&data_dir, store.pool(), action, actor).await
             }
             Command::Machine { action } => run_machine(&data_dir, store.pool(), action).await,
             Command::Desktop { action } => {
@@ -3334,8 +3373,13 @@ async fn run_secret(
     }
 }
 
-/// Pairs, lists, or revokes a federated peer.
-async fn run_peer(pool: &sqlx::AnyPool, action: PeerAction, actor: &str) -> Result<()> {
+/// Pairs, lists, or revokes a federated peer, and sends one a message.
+async fn run_peer(
+    data_dir: &Path,
+    pool: &sqlx::AnyPool,
+    action: PeerAction,
+    actor: &str,
+) -> Result<()> {
     match action {
         PeerAction::Pair {
             team,
@@ -3387,6 +3431,116 @@ async fn run_peer(pool: &sqlx::AnyPool, action: PeerAction, actor: &str) -> Resu
             )
             .await?;
             println!("{peer} revoked");
+            Ok(())
+        }
+        PeerAction::Identity => {
+            let master = open_master_key(data_dir)?;
+            let key = aerie_store::hub_keys::ensure_for(
+                pool,
+                &master,
+                aerie_store::hub_keys::FEDERATION_ROLE,
+            )
+            .await?;
+            let fingerprint = aerie_store::hub_keys::fingerprint(&key.public_key)?;
+            append_audit(
+                pool,
+                Some(actor),
+                None,
+                "peer.identity_read",
+                &json!({"fingerprint": fingerprint, "key_id": key.key_id}),
+            )
+            .await?;
+            println!("{fingerprint}\t{}", key.public_key);
+            Ok(())
+        }
+        PeerAction::Ping { peer } => {
+            let master = open_master_key(data_dir)?;
+            let answer =
+                crate::federation::send(pool, &master, &peer, &crate::federation::ping_body())
+                    .await?;
+            append_audit(
+                pool,
+                Some(actor),
+                None,
+                "peer.pinged",
+                &json!({"peer": peer, "answer": answer.body}),
+            )
+            .await?;
+            println!("{}", answer.body);
+            Ok(())
+        }
+        PeerAction::Status { peer } => {
+            let master = open_master_key(data_dir)?;
+            let answer =
+                crate::federation::send(pool, &master, &peer, &crate::federation::status_body())
+                    .await?;
+            append_audit(
+                pool,
+                Some(actor),
+                None,
+                "peer.status",
+                &json!({"peer": peer, "answer": answer.body}),
+            )
+            .await?;
+            println!("{}", answer.body);
+            Ok(())
+        }
+        PeerAction::Run {
+            peer,
+            machine,
+            cwd,
+            argv,
+        } => {
+            let master = open_master_key(data_dir)?;
+            // The identifier this side mints. It is not a job row: the work runs on the
+            // peer, and a local row would be a job that never starts. It is what the
+            // peer echoes back and what joins the two audit chains.
+            let origin_job = uuid::Uuid::new_v4().to_string();
+            let body = crate::federation::run_body(&machine, &cwd, &argv, &origin_job)?;
+            let answer = crate::federation::send(pool, &master, &peer, &body).await?;
+            let outbound = aerie_store::federation::record_outbound(
+                pool,
+                &peer,
+                &origin_job,
+                "job.run",
+                &body,
+                &answer.body,
+            )
+            .await?;
+            append_audit(
+                pool,
+                Some(actor),
+                None,
+                "peer.job_run",
+                &json!({
+                    "peer": peer,
+                    "origin_job": origin_job,
+                    "remote_job": outbound.remote_job,
+                    "accepted": outbound.accepted,
+                    "refusal": outbound.detail,
+                }),
+            )
+            .await?;
+            match (&outbound.remote_job, &outbound.detail) {
+                (Some(remote), _) => println!("{origin_job}\t{remote}"),
+                (None, Some(refusal)) => println!("{origin_job}\trefused\t{refusal}"),
+                // record_outbound refuses an answer that is neither, so this cannot be
+                // reached; printing the identifier is still better than saying nothing.
+                (None, None) => println!("{origin_job}"),
+            }
+            Ok(())
+        }
+        PeerAction::Outbound { peer } => {
+            for row in aerie_store::federation::outbound(pool, &peer).await? {
+                println!(
+                    "{}\t{}\t{}\t{}\t{}",
+                    row.origin_job,
+                    row.remote_job.unwrap_or_else(|| "-".to_owned()),
+                    row.kind,
+                    if row.accepted { "accepted" } else { "refused" },
+                    row.detail.unwrap_or_else(|| "-".to_owned())
+                );
+            }
             Ok(())
         }
     }

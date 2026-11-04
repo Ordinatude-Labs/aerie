@@ -4367,6 +4367,7 @@ notification channel, and where fuzzing runs — are decided in
 | 172 | A peer had a key and no way to send it anything. | The trust layer verified a message and no listener accepted one. `POST /federation/message` on the API listener reads an envelope of `peer`, `nonce`, `issued_at`, `body`, and `signature`, verifies it, and dispatches on the `kind` inside the body. The body is a JSON **string** and not a nested object, because the signature covers exact bytes and a nested object would have to be canonicalised identically on both sides before it could be signed; a string makes the bytes signed the bytes verified, with nothing to disagree about. The route sits outside `/v1/`, because that namespace authenticates a client with an API key and a peer authenticates with a signature: they share a listener and nothing else. An unknown `kind` is refused by name, so the surface stays closed by default — `ping` is the only kind this installation accepts, and every future kind has to be added deliberately. The refusal names the reason and never the body. Two tests drive the real listener: a signed ping is answered and its replay refused with the word `replay`, and an unsigned body, a forged signature, and a signed unknown kind are each refused. | 7.45.9, 7.49.144 |
 | 173 | A peer could ping and could not ask or do anything. | Two bodies beyond `ping`. `status` answers with counts — active machines, open jobs, the version — and deliberately no machine identifier: a peer asking whether this installation is alive and busy is not the same request as a machine list, and the second is a privilege nobody has decided to grant. `job.run` carries a machine, an argv, a cwd, and the origin's job identifier. The peer classifies the argv with **its own** bundle, so a peer cannot lower a command's class by asking; a hard deny is refused. Delegation carries R0 and R1 only. R2 and R3 need a per-action approval issued by the hub that owns the machine, and a peer cannot present one this installation issued; queueing the job and letting it wait for an approval nobody will give would leave a job that never runs and a peer that thinks it was accepted. The peer writes the job under its own store and its own audit chain, with `requested_by` empty because a peer is not an account here, and a `job.delegated_in` row naming the origin's job identifier — that pair is what joins two chains, one on each side. A refusal is a 200 with `refused` inside the body, because the message was authentic and the answer is no. Four tests drive the real listener: a status with counts and no identifier, a queued delegation with the origin in the chain, an R2 refusal that leaves no job behind, and a machine that is not active here. | 7.45.9, 7.49.145 |
 | 174 | The message named a peer by an identifier only the receiver knew. | `POST /federation/message` resolved `peer` against `peer_hubs.id`, which is the receiver's own name for the peer: a value the peer has no way to learn, because pairing exchanges verifying keys and nothing else. So a peer could sign a message and could not address one, and every test passed only because the test held the receiver's row identifier in hand. The envelope now carries `fingerprint`, the SHA-256 of the sending key, and the row is found by it. A fingerprint is computable on both sides from the key pairing already exchanged, so each direction stays one exchange; the uniqueness constraint on `fingerprint` is what makes it name at most one row. The order of the refusals is unchanged — unknown fingerprint, then revoked, then time, then signature, then nonce — and the nonce and last-seen writes use the row identifier the lookup returned. A test asserts that the row identifier no longer verifies, because that address was the defect. | 7.45.9, 7.49.146 |
+| 175 | The bodies had no sender. | §7.49.145 added `status` and `job.run` to a listener and left the sending half out, so the only code that could produce a message was a test. `crates/hub/src/federation.rs` signs a body with this hub's **federation** key — a second role in `hub_keys`, not the approval key, because an agent pins the approval key and a peer pins this one, and one key for both would mean retiring approvals to stop a peer — and posts it with `http::post_request`, a new body-carrying form of the existing exchange. The endpoint is parsed and checked again on the way out: `https`, or `http` to loopback, so a row edited outside this code cannot turn into a plaintext message to a remote host. `peer identity` prints this hub's fingerprint and public key, which is what the other installation passes to `peer pair`; without it a pairing has no way to start. `peer ping`, `peer status`, and `peer run` send, and `peer run` records the answer in `peer_jobs` (migration `0073`): one row per request, the peer's job identifier when accepted, the peer's sentence when refused, and the exact signed body, with the origin identifier minted here because the work runs elsewhere and a local job row would be a job that never starts. An answer that is neither an acceptance nor a refusal is an error and not a row. `peer outbound` lists them. Five tests send through a real listener the hub pairs against itself, and five cover the endpoint parse; a smoke step does the same through the CLI, including that a revoked peer is refused. | 7.45.9, 7.49.147 |
 
 
 
@@ -10614,9 +10615,9 @@ join. Neither chain claims the other's custody, which is the only arrangement th
 **A refusal is a 200 with `refused` in the body.** The message was authentic and the answer is "no". Returning an
 HTTP error would make a policy decision look like a transport failure, and a peer would retry it.
 
-What is not built is the client that sends these bodies and the `peer_jobs` table that records what was delegated. The
-serving half is complete and tested through the real listener; the sending half is the next row, and until it exists
-these bodies are reachable by anything that can sign, which is the honest description.
+What was missing when this row landed is the client that sends these bodies and the `peer_jobs` table that records
+what was delegated, so these bodies were reachable only by anything that could sign — which is a description of a
+test, not of a product. §7.49.147 builds that half.
 
 #### 7.49.146 The peer a message could not name
 
@@ -10641,3 +10642,44 @@ takes, and these took the receiver's.
 There is a second thing the row made easy to miss. A fingerprint is stable across a re-pairing of the same key, so a
 peer that is re-paired keeps addressing the same row, and a revoked row keeps refusing. A row identifier would have
 been a new row and a new address every time.
+
+#### 7.49.147 The half that sends
+
+§7.49.145 ended with an honest sentence: the listener could read a signed message and nothing could send one, so the
+bodies were reachable only by code that could already sign. This row is the sender, and most of it is decisions about
+what a sender needs and must not need.
+
+**A second key, in a table that already had roles.** `hub_keys` holds the approval key that an agent pins and a grant
+is checked against. Federation gets a row of its own role. One key for both would tie two independent questions
+together — retiring the approval key would stop every peer, and a peer installation would hold the key that authorises
+work on a machine here — and the store already had a `role` column, so this is what the column was for.
+
+**`peer identity`, because a pairing needs somewhere to start.** `peer pair` takes the other installation's public
+key, and until this row there was no command that printed one. The output is the fingerprint and the key, in that
+order, so the value a person reads down a telephone line is the short one and the value they paste is the long one.
+The private half never leaves the hub that owns it.
+
+**The endpoint is checked twice, and the second check is the one that connects.** `pair` refuses an endpoint that is
+not `https` or loopback plaintext. The sender parses it again, because a row can be edited by something that is not
+this code, and a parse is where a scheme becomes a connection. The parser keeps a path prefix so a hub behind a
+reverse proxy at `/aerie` works, keeps an IPv6 literal's colons inside its brackets, and refuses port zero, a port
+that is not a number, and plaintext to anything that is not loopback.
+
+**`peer_jobs` records the request, not the work.** The row holds the identifier this side minted, the peer's
+identifier for the job when it accepted, the peer's sentence when it refused, and the exact signed body. The
+identifier is minted here and is not a `jobs` row: the work runs on the other installation, and a local row would be
+a job that never starts. The unique index on the pair of peer and identifier means a retry cannot double the log.
+
+**A refusal is stored, and an unreadable answer is an error.** A peer that says no is a decision, and dropping it
+would leave the sender unable to say why nothing happened. An answer that is neither `job` nor `refused` is a peer
+this installation does not understand, and writing it as one of the two states would make a protocol mismatch look
+like a decision.
+
+**The tests send to the installation they run in.** Each one pairs the hub's own federation key as a peer and points
+that peer at a listener over the same store, so the message is signed, posted to a real socket, verified against the
+row pairing wrote, and answered. The only thing it does not exercise is a second machine, and the smoke run covers
+that with a real agent and a real machine identifier.
+
+What is still missing is the third thing a federation needs: results. A peer can be asked to run something and this
+side learns whether it was accepted, and not what it printed. That is the next row, and it needs a body that carries
+back rather than one that only asks.

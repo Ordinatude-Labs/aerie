@@ -3246,6 +3246,208 @@ mod tests {
         store.close().await;
     }
 
+    /// Pairs this installation's own federation key as a peer of the listener, so the
+    /// client can send a message to itself through the real socket.
+    ///
+    /// A self-send is not a shortcut around the protocol: the message is signed by the
+    /// key, posted to the listener, verified by the listener against the row that pairing
+    /// wrote, and answered. The only thing it does not exercise is a second machine.
+    async fn pair_self(
+        store: &aerie_store::Store,
+        master: &aerie_store::secret_store::MasterKey,
+        address: SocketAddr,
+    ) -> (String, String) {
+        let key = aerie_store::hub_keys::ensure_for(
+            store.pool(),
+            master,
+            aerie_store::hub_keys::FEDERATION_ROLE,
+        )
+        .await
+        .unwrap();
+        let owner: String = sqlx::query_scalar("SELECT id FROM users LIMIT 1")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        let team: String = sqlx::query_scalar("SELECT id FROM teams LIMIT 1")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        let endpoint = format!("http://127.0.0.1:{}", address.port());
+        let peer =
+            aerie_store::federation::pair(store.pool(), &team, &endpoint, &key.public_key, &owner)
+                .await
+                .unwrap();
+        // The fingerprint the receiver looks the sender up by is the one the sender
+        // computes from its own key.
+        (peer.id, peer.fingerprint)
+    }
+
+    #[tokio::test]
+    async fn the_client_signs_a_message_the_listener_verifies() {
+        let (store, _signing, address) = federation_listener().await;
+        let master = aerie_store::secret_store::MasterKey::from_bytes([7u8; 32]);
+        let (peer, fingerprint) = pair_self(&store, &master, address).await;
+        let answer = crate::federation::send(
+            store.pool(),
+            &master,
+            &peer,
+            &crate::federation::ping_body(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            answer.body["ok"], true,
+            "the ping was refused: {:?}",
+            answer.body
+        );
+        // The listener names the sender by the fingerprint of the key that signed it,
+        // which is the value the sender computed and nothing it had to be told.
+        assert_eq!(answer.body["fingerprint"], json!(fingerprint));
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_status_from_the_client_is_the_same_counts_a_peer_sees() {
+        let (store, _signing, address) = federation_listener().await;
+        let master = aerie_store::secret_store::MasterKey::from_bytes([7u8; 32]);
+        let (peer, _fingerprint) = pair_self(&store, &master, address).await;
+        let answer = crate::federation::send(
+            store.pool(),
+            &master,
+            &peer,
+            &crate::federation::status_body(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(answer.body["machines"], 1);
+        assert_eq!(answer.body["jobs_open"], 0);
+        assert!(
+            !answer.body.to_string().contains("machine-1"),
+            "the status leaked a machine identifier: {:?}",
+            answer.body
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_delegation_through_the_client_is_recorded_on_both_sides() {
+        let (store, _signing, address) = federation_listener().await;
+        let master = aerie_store::secret_store::MasterKey::from_bytes([7u8; 32]);
+        let (peer, _fingerprint) = pair_self(&store, &master, address).await;
+        let argv = vec!["uname".to_owned(), "-a".to_owned()];
+        let body = crate::federation::run_body("machine-1", "/tmp", &argv, "origin-1").unwrap();
+        let answer = crate::federation::send(store.pool(), &master, &peer, &body)
+            .await
+            .unwrap();
+        let remote = answer.body["job"].as_str().unwrap_or_default().to_owned();
+        assert!(
+            !remote.is_empty(),
+            "the delegation was refused: {:?}",
+            answer.body
+        );
+        // This side records what it asked, and the peer's identifier for it.
+        let outbound = aerie_store::federation::record_outbound(
+            store.pool(),
+            &peer,
+            "origin-1",
+            "job.run",
+            &body,
+            &answer.body,
+        )
+        .await
+        .unwrap();
+        assert!(
+            outbound.accepted,
+            "the answer was not read as an acceptance"
+        );
+        assert_eq!(outbound.remote_job.as_deref(), Some(remote.as_str()));
+        let recorded = aerie_store::federation::outbound(store.pool(), &peer)
+            .await
+            .unwrap();
+        assert_eq!(recorded.len(), 1, "the request was not recorded once");
+        // The peer's side is real: the job exists, queued, on the machine that was named.
+        let machine_id: String = sqlx::query_scalar("SELECT machine_id FROM jobs WHERE id = $1")
+            .bind(&remote)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(machine_id, "machine-1");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_delegation_is_a_row_and_not_an_error() {
+        let (store, _signing, address) = federation_listener().await;
+        let master = aerie_store::secret_store::MasterKey::from_bytes([7u8; 32]);
+        let (peer, _fingerprint) = pair_self(&store, &master, address).await;
+        // `pip install` is R2 here, so the peer refuses it.
+        let argv = vec![
+            "pip".to_owned(),
+            "install".to_owned(),
+            "requests".to_owned(),
+        ];
+        let body = crate::federation::run_body("machine-1", "/tmp", &argv, "origin-2").unwrap();
+        let answer = crate::federation::send(store.pool(), &master, &peer, &body)
+            .await
+            .unwrap();
+        assert!(
+            answer.body.get("refused").is_some(),
+            "the delegation was not refused: {:?}",
+            answer.body
+        );
+        let outbound = aerie_store::federation::record_outbound(
+            store.pool(),
+            &peer,
+            "origin-2",
+            "job.run",
+            &body,
+            &answer.body,
+        )
+        .await
+        .unwrap();
+        assert!(!outbound.accepted);
+        assert!(
+            outbound
+                .detail
+                .as_deref()
+                .unwrap_or_default()
+                .contains("needs an approval issued by this installation"),
+            "the refusal lost its sentence: {:?}",
+            outbound.detail
+        );
+        // A refusal that named no job left no job here.
+        let jobs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM jobs")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(jobs, 0, "a refused delegation queued a job anyway");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_revoked_peer_is_never_sent_to() {
+        let (store, _signing, address) = federation_listener().await;
+        let master = aerie_store::secret_store::MasterKey::from_bytes([7u8; 32]);
+        let (peer, _fingerprint) = pair_self(&store, &master, address).await;
+        aerie_store::federation::revoke(store.pool(), &peer)
+            .await
+            .unwrap();
+        let refused = crate::federation::send(
+            store.pool(),
+            &master,
+            &peer,
+            &crate::federation::ping_body(),
+        )
+        .await;
+        let error = refused.expect_err("a message was sent to a revoked peer");
+        assert!(
+            error.message().contains("revoked"),
+            "the refusal says something else: {}",
+            error.message()
+        );
+        store.close().await;
+    }
+
     /// A listener over a store with one paired peer and one active machine.
     async fn federation_listener() -> (aerie_store::Store, ed25519_dalek::SigningKey, SocketAddr) {
         let (store, signing, _peer) = paired_peer().await;

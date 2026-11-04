@@ -21,6 +21,15 @@ use crate::secret_store::{MasterKey, SecretStore};
 /// The role that an approval key carries in `hub_keys`.
 pub const APPROVAL_ROLE: &str = "approval";
 
+/// The role that the key signing a federated message carries.
+///
+/// It is a second key rather than the approval key, because the two answer different
+/// questions. An agent pins the approval key and checks a grant with it; a peer pins the
+/// federation key and checks a message with it. One key for both would mean retiring the
+/// approval key to stop a peer, or trusting a peer's installation with the key that
+/// authorises work on a machine here.
+pub const FEDERATION_ROLE: &str = "federation";
+
 /// One signing key, as a caller may see it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HubKey {
@@ -28,6 +37,20 @@ pub struct HubKey {
     pub key_id: String,
     /// The public key, in hex.
     pub public_key: String,
+}
+
+/// The fingerprint of one public key: the SHA-256 of its 32 bytes.
+///
+/// This is the value pairing stores, prints, and looks a peer up by, so it is computed in
+/// one place. It is over the bytes and not over the hex text, because two installations
+/// must hash the same 32 bytes to arrive at the same value.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the text is not hex.
+pub fn fingerprint(public_key_hex: &str) -> Result<String> {
+    let bytes = aerie_core::hash::hex_decode(public_key_hex.trim())?;
+    Ok(aerie_core::hash::sha256_hex(&bytes))
 }
 
 /// Returns the key that signs a new grant, creating it on first use.
@@ -40,7 +63,17 @@ pub struct HubKey {
 /// Returns [`AerieError::Crypto`] when a new key cannot be generated or sealed,
 /// and [`AerieError::Storage`] when the query fails.
 pub async fn ensure(pool: &AnyPool, master: &MasterKey) -> Result<HubKey> {
-    if let Some(key) = active(pool).await? {
+    ensure_for(pool, master, APPROVAL_ROLE).await
+}
+
+/// Returns the key of one role that signs a new object, creating it on first use.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Crypto`] when a new key cannot be generated or sealed, and
+/// [`AerieError::Storage`] when the query fails.
+pub async fn ensure_for(pool: &AnyPool, master: &MasterKey, role: &str) -> Result<HubKey> {
+    if let Some(key) = active_for(pool, role).await? {
         return Ok(key);
     }
     let signing = SigningKey::generate(&mut rand::rngs::OsRng);
@@ -57,14 +90,14 @@ pub async fn ensure(pool: &AnyPool, master: &MasterKey) -> Result<HubKey> {
          ON CONFLICT (key_id) DO NOTHING",
     )
     .bind(&key_id)
-    .bind(APPROVAL_ROLE)
+    .bind(role)
     .bind(&public_key)
     .bind(&sealed)
     .bind(now)
     .execute(pool)
     .await?;
-    active(pool).await?.ok_or_else(|| {
-        AerieError::Internal("the approval key vanished after it was written".to_owned())
+    active_for(pool, role).await?.ok_or_else(|| {
+        AerieError::Internal(format!("the {role} key vanished after it was written"))
     })
 }
 
@@ -74,12 +107,21 @@ pub async fn ensure(pool: &AnyPool, master: &MasterKey) -> Result<HubKey> {
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
 pub async fn active(pool: &AnyPool) -> Result<Option<HubKey>> {
+    active_for(pool, APPROVAL_ROLE).await
+}
+
+/// Returns the key of one role that signs a new object, when the store has one.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn active_for(pool: &AnyPool, role: &str) -> Result<Option<HubKey>> {
     let row = sqlx::query(
         "SELECT key_id, public_key FROM hub_keys \
          WHERE role = $1 AND revoked = 0 AND (valid_until IS NULL OR valid_until > $2) \
          ORDER BY valid_from DESC, key_id DESC LIMIT 1",
     )
-    .bind(APPROVAL_ROLE)
+    .bind(role)
     .bind(aerie_core::now_unix())
     .fetch_optional(pool)
     .await?;
@@ -126,8 +168,31 @@ pub async fn sign_grant(
     body: GrantBody,
 ) -> Result<ApprovalGrant> {
     let key = ensure(pool, master).await?;
-    let signing = signing_key(pool, master, &key.key_id).await?;
+    let signing = signing_key(pool, master, &key.key_id, APPROVAL_ROLE).await?;
     ApprovalGrant::sign(&signing, &key.key_id, body)
+}
+
+/// Signs one message with the key of one role and returns the key identifier and the
+/// signature, both as hex.
+///
+/// The caller passes the bytes because the shape of what is signed belongs to the
+/// protocol that decided it, not to the key store.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Crypto`] when the sealed private key cannot be opened, and
+/// [`AerieError::Storage`] when the query fails.
+pub async fn sign_bytes_for(
+    pool: &AnyPool,
+    master: &MasterKey,
+    role: &str,
+    bytes: &[u8],
+) -> Result<(HubKey, String)> {
+    use ed25519_dalek::Signer as _;
+    let key = ensure_for(pool, master, role).await?;
+    let signing = signing_key(pool, master, &key.key_id, role).await?;
+    let signature = signing.sign(bytes);
+    Ok((key, aerie_core::hash::hex_encode(&signature.to_bytes())))
 }
 
 /// Returns the private key for one identifier, opened with the master key.
@@ -138,16 +203,21 @@ pub async fn sign_grant(
 ///
 /// Returns [`AerieError::Crypto`] when the row is absent or the sealed value
 /// does not open, and [`AerieError::Storage`] when the query fails.
-async fn signing_key(pool: &AnyPool, master: &MasterKey, key_id: &str) -> Result<SigningKey> {
+async fn signing_key(
+    pool: &AnyPool,
+    master: &MasterKey,
+    key_id: &str,
+    role: &str,
+) -> Result<SigningKey> {
     let row =
         sqlx::query("SELECT private_key_encrypted FROM hub_keys WHERE key_id = $1 AND role = $2")
             .bind(key_id)
-            .bind(APPROVAL_ROLE)
+            .bind(role)
             .fetch_optional(pool)
             .await?;
     let Some(row) = row else {
         return Err(AerieError::Crypto(format!(
-            "no approval key {key_id} in this store"
+            "no {role} key {key_id} in this store"
         )));
     };
     use sqlx::Row as _;

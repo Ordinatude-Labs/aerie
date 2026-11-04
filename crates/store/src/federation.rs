@@ -164,6 +164,148 @@ pub async fn peers(pool: &AnyPool, team_id: &str) -> Result<Vec<Peer>> {
     rows.iter().map(row_to_peer).collect()
 }
 
+/// Returns one peer by its identifier, revoked or not.
+///
+/// The sender needs the endpoint and the state, and it needs them for a peer it is about
+/// to talk to, so this does not filter on state: [`crate::federation::revoke`] leaves the
+/// row, and a sender must be able to read the row in order to say "revoked" rather than
+/// "unknown".
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when no peer has that identifier, and
+/// [`AerieError::Storage`] when the query fails.
+pub async fn peer(pool: &AnyPool, peer_id: &str) -> Result<Peer> {
+    let row = sqlx::query(
+        "SELECT id, team_id, endpoint, public_key, fingerprint, state, last_seen_at \
+         FROM peer_hubs WHERE id = $1",
+    )
+    .bind(peer_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| AerieError::NotFound(format!("peer {peer_id}")))?;
+    row_to_peer(&row)
+}
+
+/// One piece of work this installation asked a peer to run.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Outbound {
+    /// The row identifier here.
+    pub id: String,
+    /// The peer it was asked of.
+    pub peer_hub_id: String,
+    /// The identifier this side minted for the request.
+    pub origin_job: String,
+    /// The peer's own job identifier, when the answer accepted the work.
+    pub remote_job: Option<String>,
+    /// The message kind, so a log does not have to parse `body_json`.
+    pub kind: String,
+    /// True when the peer accepted the work.
+    pub accepted: bool,
+    /// The peer's sentence when it refused.
+    pub detail: Option<String>,
+    /// When the request was answered.
+    pub created_at: i64,
+}
+
+/// Records one answered delegation.
+///
+/// The answer is the peer's JSON. A body with `remote_job` was accepted; a body with
+/// `refused` was not, and its sentence is kept. Anything else is an answer this
+/// installation does not understand, and that is an error rather than a row: writing a
+/// row with a state nobody decided would make an unreadable answer look like a decision.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the answer is neither an acceptance nor a
+/// refusal, and [`AerieError::Storage`] when the insert fails.
+pub async fn record_outbound(
+    pool: &AnyPool,
+    peer_hub_id: &str,
+    origin_job: &str,
+    kind: &str,
+    body_json: &str,
+    answer: &serde_json::Value,
+) -> Result<Outbound> {
+    let (accepted, remote_job, detail) = match answer.get("refused") {
+        Some(refusal) => (
+            false,
+            None,
+            Some(refusal.as_str().unwrap_or("the peer refused").to_owned()),
+        ),
+        None => match answer.get("job").and_then(serde_json::Value::as_str) {
+            Some(job) => (true, Some(job.to_owned()), None),
+            None => {
+                return Err(AerieError::Invalid(format!(
+                    "the peer's answer is neither an acceptance nor a refusal: {answer}"
+                )));
+            }
+        },
+    };
+    let id = uuid::Uuid::new_v4().to_string();
+    let created_at = now_unix();
+    sqlx::query(
+        "INSERT INTO peer_jobs \
+         (id, peer_hub_id, origin_job, remote_job, kind, body_json, state, detail, created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+    )
+    .bind(&id)
+    .bind(peer_hub_id)
+    .bind(origin_job)
+    .bind(remote_job.as_deref())
+    .bind(kind)
+    .bind(body_json)
+    .bind(if accepted { "accepted" } else { "refused" })
+    .bind(detail.as_deref())
+    .bind(created_at)
+    .execute(pool)
+    .await?;
+    Ok(Outbound {
+        id,
+        peer_hub_id: peer_hub_id.to_owned(),
+        origin_job: origin_job.to_owned(),
+        remote_job,
+        kind: kind.to_owned(),
+        accepted,
+        detail,
+        created_at,
+    })
+}
+
+/// Returns what this installation asked one peer, newest first.
+///
+/// "Newest first" is by a column that counts seconds, so two rows written in the same
+/// second have no order between them. A caller that needs one must sort by something the
+/// schema can provide.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn outbound(pool: &AnyPool, peer_hub_id: &str) -> Result<Vec<Outbound>> {
+    let rows = sqlx::query(
+        "SELECT id, peer_hub_id, origin_job, remote_job, kind, state, detail, created_at \
+         FROM peer_jobs WHERE peer_hub_id = $1 ORDER BY created_at DESC, id DESC",
+    )
+    .bind(peer_hub_id)
+    .fetch_all(pool)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            let state: String = row.try_get("state")?;
+            Ok(Outbound {
+                id: row.try_get("id")?,
+                peer_hub_id: row.try_get("peer_hub_id")?,
+                origin_job: row.try_get("origin_job")?,
+                remote_job: row.try_get("remote_job")?,
+                kind: row.try_get("kind")?,
+                accepted: state == "accepted",
+                detail: row.try_get("detail")?,
+                created_at: row.try_get("created_at")?,
+            })
+        })
+        .collect()
+}
+
 /// Revokes one peer.
 ///
 /// # Errors
@@ -480,6 +622,88 @@ mod tests {
         );
         // The row is kept, because the audit chain points at it.
         assert!(peers(store.pool(), &_team).await.unwrap()[0].revoked);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_peer_is_read_by_identifier_even_after_it_is_revoked() {
+        // The sender has to read the row in order to refuse to send to it; a lookup that
+        // filtered on state would answer "no such peer" and hide the reason.
+        let (store, _team, _signing, paired) = fixture().await;
+        assert_eq!(peer(store.pool(), &paired.id).await.unwrap(), paired);
+        revoke(store.pool(), &paired.id).await.unwrap();
+        assert!(peer(store.pool(), &paired.id).await.unwrap().revoked);
+        assert!(peer(store.pool(), "no-such-peer").await.is_err());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_accepted_delegation_is_one_row_and_a_refusal_is_another() {
+        let (store, _team, _signing, peer) = fixture().await;
+        let accepted = record_outbound(
+            store.pool(),
+            &peer.id,
+            "origin-1",
+            "job.run",
+            r#"{"kind":"job.run"}"#,
+            &serde_json::json!({"job": "remote-1", "risk_class": "R0"}),
+        )
+        .await
+        .unwrap();
+        assert!(accepted.accepted);
+        assert_eq!(accepted.remote_job.as_deref(), Some("remote-1"));
+        assert!(accepted.detail.is_none());
+
+        let refused = record_outbound(
+            store.pool(),
+            &peer.id,
+            "origin-2",
+            "job.run",
+            r#"{"kind":"job.run"}"#,
+            &serde_json::json!({"refused": "the command is R2"}),
+        )
+        .await
+        .unwrap();
+        assert!(!refused.accepted);
+        assert!(refused.remote_job.is_none());
+        assert_eq!(refused.detail.as_deref(), Some("the command is R2"));
+
+        // An answer that is neither is not written as either.
+        let unreadable = record_outbound(
+            store.pool(),
+            &peer.id,
+            "origin-3",
+            "job.run",
+            r#"{"kind":"job.run"}"#,
+            &serde_json::json!({"something": "else"}),
+        )
+        .await;
+        assert!(unreadable.is_err(), "an unreadable answer became a row");
+
+        let mut rows = outbound(store.pool(), &peer.id).await.unwrap();
+        assert_eq!(rows.len(), 2, "the request rows are not two: {rows:?}");
+        // Sorted here rather than asserted in order: both rows were written in the same
+        // second and `created_at` counts seconds, so the schema cannot say which came
+        // first. This side records what it asked, not what happened elsewhere.
+        rows.sort_by(|a, b| a.origin_job.cmp(&b.origin_job));
+        assert_eq!(rows[0].origin_job, "origin-1");
+        assert_eq!(rows[1].origin_job, "origin-2");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_same_request_identifier_is_recorded_once_per_peer() {
+        let (store, _team, _signing, peer) = fixture().await;
+        let answer = serde_json::json!({"job": "remote-1"});
+        record_outbound(store.pool(), &peer.id, "origin-1", "job.run", "{}", &answer)
+            .await
+            .unwrap();
+        let twice =
+            record_outbound(store.pool(), &peer.id, "origin-1", "job.run", "{}", &answer).await;
+        assert!(
+            twice.is_err(),
+            "one request identifier was recorded twice, so a retry would double the log"
+        );
         store.close().await;
     }
 

@@ -18,6 +18,7 @@ mod caldav;
 mod cli;
 mod cron;
 mod escalation;
+mod federation;
 mod holdout;
 mod hooks;
 mod http;

@@ -114,14 +114,52 @@ pub struct Response {
 
 /// Builds one `GET` request with no body.
 ///
-/// The headers are written in the order given, so a caller cannot smuggle a line
-/// break into a name or a value: both are checked here.
-///
 /// # Errors
 ///
 /// Returns [`AerieError::Invalid`] when a header name or value holds a control
 /// character, or when the path holds a space or a control character.
 pub fn get_request(target: &Target, path: &str, headers: &[(&str, &str)]) -> Result<Vec<u8>> {
+    build_request("GET", target, path, headers, None)
+}
+
+/// Builds one `POST` request with a body.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a header, a path, or a content type that holds a
+/// character it cannot carry.
+pub fn post_request(
+    target: &Target,
+    path: &str,
+    headers: &[(&str, &str)],
+    content_type: &str,
+    body: &[u8],
+) -> Result<Vec<u8>> {
+    if content_type.is_empty() || content_type.chars().any(char::is_control) {
+        return Err(AerieError::Invalid(
+            "a content type holds a character it cannot carry".to_owned(),
+        ));
+    }
+    build_request("POST", target, path, headers, Some((content_type, body)))
+}
+
+/// Builds one request.
+///
+/// The headers are written in the order given, so a caller cannot smuggle a line
+/// break into a name or a value: both are checked here. The body is written last and
+/// its length is the one stated in `Content-Length`, so the two cannot disagree.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when a header name or value holds a control
+/// character, or when the path holds a space or a control character.
+fn build_request(
+    method: &str,
+    target: &Target,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<(&str, &[u8])>,
+) -> Result<Vec<u8>> {
     if path
         .chars()
         .any(|c| c.is_control() || c == ' ' || c == '\r' || c == '\n')
@@ -136,11 +174,18 @@ pub fn get_request(target: &Target, path: &str, headers: &[(&str, &str)]) -> Res
         format!("{}:{}", target.host, target.port)
     };
     let mut request = format!(
-        "GET {path} HTTP/1.1\r\n\
+        "{method} {path} HTTP/1.1\r\n\
          Host: {host}\r\n\
          Accept: application/json\r\n\
          Connection: close\r\n"
     );
+    if let Some((content_type, body)) = body {
+        request.push_str("Content-Type: ");
+        request.push_str(content_type);
+        request.push_str("\r\nContent-Length: ");
+        request.push_str(&body.len().to_string());
+        request.push_str("\r\n");
+    }
     for (name, value) in headers {
         if name.is_empty()
             || name.chars().any(|c| c.is_control() || c == ':')
@@ -156,6 +201,9 @@ pub fn get_request(target: &Target, path: &str, headers: &[(&str, &str)]) -> Res
         request.push_str("\r\n");
     }
     request.push_str("\r\n");
+    if let Some((_, body)) = body {
+        return Ok([request.into_bytes(), body.to_vec()].concat());
+    }
     Ok(request.into_bytes())
 }
 
