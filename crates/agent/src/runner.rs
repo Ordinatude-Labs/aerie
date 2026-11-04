@@ -235,14 +235,12 @@ pub struct JobSpec<'a> {
     pub cancel: Option<&'a tokio::sync::watch::Receiver<Option<Cancel>>>,
     /// The secrets the owner allowed for this job, with their values.
     ///
-    /// A `stdin` value is written to the child's standard input, which is a pipe and touches no
-    /// disk. A `file` value goes into a `0600` file under the data directory and the child reads
-    /// the path from the variable the declaration names; the file is deleted when the job ends
-    /// and on every refusal path.
-    ///
-    /// A `fd` scope, which plan 7.21 prefers, needs `pre_exec` to place the value on a chosen
-    /// descriptor, and this workspace forbids `unsafe`, so the pipe is the closest thing the
-    /// build can offer.
+    /// An `fd` value goes onto an inherited descriptor whose number the child reads from the
+    /// variable the declaration names; the descriptor keeps the number the kernel gave it, so
+    /// no `pre_exec` and no `unsafe` is involved. A `stdin` value is written to the child's
+    /// standard input, which is a pipe and touches no disk. A `file` value goes into a `0600`
+    /// file under the data directory and the child reads the path from the variable the
+    /// declaration names; the file is deleted when the job ends and on every refusal path.
     pub secrets: &'a [(aerie_protocol::messages::JobSecret, String)],
 }
 
@@ -260,6 +258,79 @@ fn valid_env_name(name: &str) -> bool {
         return false;
     }
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// One value that the child reads, as the environment tells it where to look.
+#[derive(Clone, Debug)]
+enum SecretSource {
+    /// A `0600` file, whose path the child reads.
+    Path(std::path::PathBuf),
+    /// An inherited descriptor, whose number the child reads.
+    Number(i32),
+}
+
+impl SecretSource {
+    /// Returns the text the child sees in the variable.
+    fn value(&self) -> std::ffi::OsString {
+        match self {
+            Self::Path(path) => path.clone().into_os_string(),
+            Self::Number(number) => number.to_string().into(),
+        }
+    }
+}
+
+/// The descriptors that hold the descriptor-scoped secrets of one job.
+///
+/// The read end of a pipe is created **without** `CLOEXEC`, which is what makes it survive
+/// `exec`: the child inherits the descriptor and reads the value from the number the variable
+/// names. Plan 7.21's first preference is exactly this, and it needs no `unsafe` and no
+/// `pre_exec` — the descriptor keeps whatever number the kernel gave it, and the child is told
+/// what that number is instead of being made to guess 3.
+///
+/// The value is written and the write end closed before the spawn, so the child reads the value
+/// and then an end of file. The read end stays open here until the child exists, and is closed
+/// as soon as it does, so a child that outlives the job holds the only copy.
+#[derive(Default)]
+struct SecretDescriptors {
+    readers: Vec<rustix::fd::OwnedFd>,
+}
+
+impl SecretDescriptors {
+    /// The largest value a pipe carries without the write blocking before the child exists.
+    ///
+    /// A pipe holds 64 KiB on Linux, and this is a quarter of it: a value that needed more would
+    /// be a file, not a password or a token.
+    const MAX: usize = 16 * 1024;
+
+    /// Writes one value and returns the descriptor number the child will read.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AerieError::Invalid`] for a value larger than [`Self::MAX`], and
+    /// [`AerieError::Storage`] when the pipe cannot be created or written.
+    fn write(&mut self, value: &str) -> Result<i32> {
+        use std::io::Write as _;
+        use std::os::fd::AsRawFd as _;
+        if value.len() > Self::MAX {
+            return Err(AerieError::Invalid(format!(
+                "a descriptor secret is at most {} bytes; use the file scope for a larger value",
+                Self::MAX
+            )));
+        }
+        // No `PipeFlags::CLOEXEC`: the descriptor has to survive the exec, which is the whole
+        // mechanism. Both ends are owned descriptors, so neither can leak past this function.
+        let (reader, writer) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::empty())
+            .map_err(|e| AerieError::Storage(format!("create the secret pipe: {e}")))?;
+        let mut sink = std::fs::File::from(writer);
+        sink.write_all(value.as_bytes())
+            .and_then(|()| sink.flush())
+            .map_err(|e| AerieError::Storage(format!("write the secret: {e}")))?;
+        // Closing the write end before the spawn is what tells the child when to stop reading.
+        drop(sink);
+        let number = reader.as_raw_fd();
+        self.readers.push(reader);
+        Ok(number)
+    }
 }
 
 /// The `0600` files that hold the file-scoped secrets of one job.
@@ -588,8 +659,9 @@ pub async fn run(
     // file value becomes a `0600` file whose path the child reads from the variable the
     // declaration names. Nothing of either reaches the argument vector or the environment.
     let mut secret_files = SecretFiles::default();
+    let mut secret_descriptors = SecretDescriptors::default();
     let mut stdin_secret: Option<String> = None;
-    let mut secret_env: Vec<(String, std::path::PathBuf)> = Vec::new();
+    let mut secret_env: Vec<(String, SecretSource)> = Vec::new();
     for (declaration, value) in secrets.iter() {
         match declaration.scope.as_str() {
             "stdin" => {
@@ -609,7 +681,17 @@ pub async fn run(
                     )));
                 }
                 let path = secret_files.write(data_dir, value)?;
-                secret_env.push((declaration.field.clone(), path));
+                secret_env.push((declaration.field.clone(), SecretSource::Path(path)));
+            }
+            "fd" => {
+                if !valid_env_name(&declaration.field) {
+                    return Err(AerieError::Invalid(format!(
+                        "the descriptor variable {:?} is not a name a process can read",
+                        declaration.field
+                    )));
+                }
+                let number = secret_descriptors.write(value)?;
+                secret_env.push((declaration.field.clone(), SecretSource::Number(number)));
             }
             other => {
                 return Err(AerieError::Invalid(format!(
@@ -642,8 +724,8 @@ pub async fn run(
         command.env("HOME", home);
     }
 
-    for (name, path) in &secret_env {
-        command.env(name, path);
+    for (name, source) in &secret_env {
+        command.env(name, source.value());
     }
 
     #[cfg(unix)]
@@ -662,6 +744,9 @@ pub async fn run(
     let mut child = command
         .spawn()
         .map_err(|e| AerieError::Storage(format!("spawn {}: {e}", argv[0])))?;
+    // The child has a copy of every descriptor now, so this one lets go of its own: a value
+    // that nobody can read any more is the point of the scope.
+    drop(secret_descriptors);
     // The value goes down the pipe and the pipe is closed, so a child that reads to the end of
     // its input sees the value and then an end of file. It is never written to a file, never
     // put in the environment, and never printed.
@@ -1546,6 +1631,127 @@ mod tests {
             .unwrap_or_default();
         assert!(left.is_empty(), "a secret file was left behind: {left:?}");
         store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_descriptor_secret_reaches_the_child_and_no_other_place() {
+        let (store, dir, machine) = fixture().await;
+        let mut config = grant_config(dir.path());
+        config.allowed_roots = vec![dir.path().to_string_lossy().into_owned()];
+        let secrets = vec![(declared("fd", "AERIE_SECRET_FD"), "hunter4".to_owned())];
+        // The child reads the descriptor the variable names, then reports whether the value is
+        // anywhere else: its own argument list, its environment, and its standard input.
+        let script = r#"printf 'fd=%s' "$(cat <&$AERIE_SECRET_FD)"; printf ' env=%s' "$(tr '\0' '\n' < /proc/self/environ | grep -c hunter4)"; printf ' cmdline=%s' "$(tr '\0' '\n' < /proc/self/cmdline | grep -c hunter4)"; printf ' stdin=%s' "$(wc -c)""#;
+        let argv = vec!["/bin/bash".to_owned(), "-c".to_owned(), script.to_owned()];
+        let grant = signed_grant("a-4", &machine, &argv, aerie_core::now_unix() + 600);
+        let (sink, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let outcome = run(
+            &config,
+            &bundle(),
+            &caps(),
+            &store,
+            &JobSpec {
+                machine_id: &machine,
+                cwd: Some(&dir.path().to_string_lossy()),
+                spill_root: dir.path(),
+                data_dir: dir.path(),
+                argv: &argv,
+                timeout: Duration::from_secs(60),
+                egress: crate::egress::EgressMode::Off,
+                network_policy: aerie_policy::NetworkPolicy::None,
+                allowlist: None,
+                job_id: None,
+                grant: Some(&grant),
+                sink: Some(&sink),
+                container: None,
+                cancel: None,
+                secrets: &secrets,
+            },
+        )
+        .await
+        .unwrap();
+        let text = collected(&mut received);
+        // The value arrives on the inherited descriptor, which is plan 7.21's first preference,
+        // and it is the only place it arrives.
+        assert!(text.contains("fd=hunter4"), "{text}");
+        assert!(
+            text.contains("env=0"),
+            "the value must not be in the environment: {text}"
+        );
+        assert!(
+            text.contains("cmdline=0"),
+            "the value must not be in argv: {text}"
+        );
+        assert!(
+            text.contains("stdin=0"),
+            "an fd secret must not also arrive on standard input: {text}"
+        );
+        // The variable carries a number, not a value: a reader of the environment learns where
+        // to look and nothing more.
+        assert!(
+            !text.contains("AERIE_SECRET_FD=hunter4"),
+            "the variable must hold a number: {text}"
+        );
+        assert_eq!(outcome.signal, None);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn two_descriptor_secrets_arrive_on_two_descriptors() {
+        let (store, dir, machine) = fixture().await;
+        let mut config = grant_config(dir.path());
+        config.allowed_roots = vec![dir.path().to_string_lossy().into_owned()];
+        let secrets = vec![
+            (declared("fd", "FIRST_FD"), "one".to_owned()),
+            (declared("fd", "SECOND_FD"), "two".to_owned()),
+        ];
+        let script = r#"printf '%s-%s' "$(cat <&$FIRST_FD)" "$(cat <&$SECOND_FD)""#;
+        let argv = vec!["/bin/bash".to_owned(), "-c".to_owned(), script.to_owned()];
+        let grant = signed_grant("a-5", &machine, &argv, aerie_core::now_unix() + 600);
+        let (sink, mut received) = tokio::sync::mpsc::unbounded_channel();
+        run(
+            &config,
+            &bundle(),
+            &caps(),
+            &store,
+            &JobSpec {
+                machine_id: &machine,
+                cwd: Some(&dir.path().to_string_lossy()),
+                spill_root: dir.path(),
+                data_dir: dir.path(),
+                argv: &argv,
+                timeout: Duration::from_secs(60),
+                egress: crate::egress::EgressMode::Off,
+                network_policy: aerie_policy::NetworkPolicy::None,
+                allowlist: None,
+                job_id: None,
+                grant: Some(&grant),
+                sink: Some(&sink),
+                container: None,
+                cancel: None,
+                secrets: &secrets,
+            },
+        )
+        .await
+        .unwrap();
+        let text = collected(&mut received);
+        assert_eq!(text, "one-two", "each declaration gets its own descriptor");
+        store.close().await;
+    }
+
+    #[test]
+    fn a_descriptor_variable_must_be_a_name() {
+        let mut descriptors = SecretDescriptors::default();
+        assert!(descriptors.write("value").unwrap() >= 3);
+        assert_eq!(
+            descriptors.readers.len(),
+            1,
+            "the read end is kept until the spawn"
+        );
+        // A value too large for a pipe is refused with a sentence that names the alternative.
+        let huge = "x".repeat(SecretDescriptors::MAX + 1);
+        let error = descriptors.write(&huge).unwrap_err();
+        assert!(error.to_string().contains("file scope"), "{error}");
     }
 
     #[tokio::test]

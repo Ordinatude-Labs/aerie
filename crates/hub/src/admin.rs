@@ -628,47 +628,81 @@ async fn terminal_grant(
     aerie_store::approvals::grant_for(&row)
 }
 
+/// Splits one `--secret` declaration into its reference, scope, and variable.
+///
+/// A reference contains a colon of its own — `secret://` — so a split at the first colon would
+/// read the scheme as the reference and the path as a scope. The entry is split at the first
+/// colon whose remainder starts with a scope this build has, which is the only colon that can be
+/// the separator. A path that itself contains `:` and is followed by the word `fd`, `stdin`, or
+/// `file` would be misread; no provider in this build has such a path.
+fn split_declaration(entry: &str) -> Result<(&str, &str, &str)> {
+    let after_scheme = entry.find("://").map_or(0, |at| at + 3);
+    for (offset, _) in entry[after_scheme..].match_indices(':') {
+        let at = after_scheme + offset;
+        let (head, tail) = entry.split_at(at);
+        let tail = &tail[1..];
+        let (scope, field) = match tail.split_once(':') {
+            Some((scope, field)) => (scope, field),
+            None => (tail, ""),
+        };
+        // A colon whose head is not a reference is part of the reference, so the scan moves on.
+        // A colon whose head *is* a reference separates the scope, and the word after it must be
+        // one this build has: a misspelled scope is a mistake worth naming rather than a suffix
+        // that silently becomes part of a path.
+        let head_is_reference = head == "-" || aerie_store::secrets::parse_reference(head).is_ok();
+        if !head_is_reference {
+            continue;
+        }
+        if matches!(scope, "stdin" | "fd" | "file") {
+            return Ok((head, scope, field));
+        }
+        return Err(AerieError::Invalid(format!(
+            "{scope:?} is not a secret scope this build can inject; the scopes are fd, stdin, \
+             and file"
+        )));
+    }
+    Ok((entry, "stdin", ""))
+}
+
 /// Parses the `--secret` declarations of one job.
 ///
 /// The value is `<reference or ->[:<scope>[:<field>]]`. `-` names no provider, for a job whose
-/// purpose is enough and whose owner will type the value. The scope is `stdin` (the default) or
-/// `file`, and a `file` secret must name the variable the child reads.
+/// purpose is enough and whose owner will type the value. The scope is `stdin` (the default),
+/// `fd`, or `file`. An `fd` secret must name the variable that holds the descriptor number, and
+/// a `file` secret the variable that holds the path; `stdin` names nothing because there is only
+/// one standard input.
 ///
 /// # Errors
 ///
-/// Returns [`AerieError::Invalid`] for a scope this build cannot inject, a `file` declaration
-/// without a variable, or a reference that is not a `secret://` reference.
+/// Returns [`AerieError::Invalid`] for a scope this build cannot inject, an `fd` or `file`
+/// declaration without a variable, or a reference that is not a `secret://` reference.
 fn declared_secrets(entries: &[String]) -> Result<Vec<aerie_store::jobs::JobSecret>> {
     let mut declared = Vec::with_capacity(entries.len());
     for entry in entries {
-        let (reference, rest) = match entry.split_once(':') {
-            Some((reference, rest)) => (reference, rest),
-            None => (entry.as_str(), ""),
-        };
-        let (scope, field) = match rest.split_once(':') {
-            Some((scope, field)) => (scope, field),
-            None => (rest, ""),
-        };
-        let scope = if scope.is_empty() { "stdin" } else { scope };
+        let (reference, scope, field) = split_declaration(entry)?;
         let reference = if reference == "-" { "" } else { reference };
         if !reference.is_empty() {
             aerie_store::secrets::parse_reference(reference)?;
         }
         match scope {
             "stdin" => {}
-            "file" => {
+            "file" | "fd" => {
                 if field.is_empty() {
-                    return Err(AerieError::Invalid(
-                        "a file secret names the variable the child reads: \
-                         --secret <reference>:file:DB_PASSWORD_FILE"
-                            .to_owned(),
-                    ));
+                    return Err(AerieError::Invalid(format!(
+                        "a {scope} secret names the variable the child reads: \
+                         --secret <reference>:{scope}:{}",
+                        if scope == "fd" {
+                            "AERIE_SECRET_FD"
+                        } else {
+                            "DB_PASSWORD_FILE"
+                        }
+                    )));
                 }
             }
             other => {
                 return Err(AerieError::Invalid(format!(
-                    "{other:?} is not a secret scope this build can inject; the scopes are stdin \
-                     and file, because a chosen descriptor needs unsafe code this workspace forbids"
+                    "{other:?} is not a secret scope this build can inject; the scopes are fd, \
+                     stdin, and file"
                 )));
             }
         }
@@ -1956,6 +1990,52 @@ pub fn remove_socket(data_dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_run_request_with_a_secret_round_trips() {
+        // The declaration travels to the listener as part of the request, so a field that is
+        // dropped in serialisation would look like a job that asked for nothing.
+        request_round_trips(Request::Run {
+            machine: "m-1".to_owned(),
+            argv: vec!["uname".to_owned()],
+            cwd: "/tmp".to_owned(),
+            timeout_secs: 30,
+            approval: None,
+            secrets: vec!["secret://vault/db#password:fd:AERIE_SECRET_FD".to_owned()],
+            container: None,
+        });
+    }
+
+    #[test]
+    fn a_secret_declaration_is_parsed_before_the_machine_is_woken() {
+        // The three scopes, and the default: a declaration without a scope is standard input.
+        let parsed = declared_secrets(&[
+            "secret://vault/db#password".to_owned(),
+            "secret://vault/db#token:fd:AERIE_SECRET_FD".to_owned(),
+            "-:file:DB_PASSWORD_FILE".to_owned(),
+        ])
+        .unwrap();
+        assert_eq!(parsed[0].scope, "stdin");
+        assert_eq!(parsed[0].reference, "secret://vault/db#password");
+        assert_eq!(parsed[1].scope, "fd");
+        assert_eq!(parsed[1].field, "AERIE_SECRET_FD");
+        assert_eq!(parsed[2].reference, "", "a dash names no provider");
+        assert_eq!(parsed[2].scope, "file");
+
+        // A descriptor or file secret without a variable cannot be read by any child, and a
+        // scope this build has no injector for is refused here rather than on the machine.
+        for bad in [
+            "secret://vault/db#token:fd",
+            "secret://vault/db#token:file",
+            "secret://vault/db#token:mqueue",
+            "not-a-reference:stdin",
+        ] {
+            assert!(
+                declared_secrets(&[bad.to_owned()]).is_err(),
+                "{bad} must be refused"
+            );
+        }
+    }
 
     fn request_round_trips(request: Request) {
         let text = serde_json::to_string(&request).unwrap();

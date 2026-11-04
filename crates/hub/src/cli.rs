@@ -278,8 +278,9 @@ pub enum Command {
         /// Declare a secret the job needs: `<reference or ->[:<scope>[:<field>]]`.
         ///
         /// The owner is asked when the job reaches the machine, and the value reaches the
-        /// child on standard input (the default) or through a `0600` file whose path the
-        /// variable names. No value is ever an argument.
+        /// child on standard input (the default), on an inherited descriptor where `fd` names
+        /// the variable holding its number, or through a `0600` file where `file` names the
+        /// variable holding its path. No value is ever an argument.
         #[arg(long = "secret")]
         secret: Vec<String>,
         /// The command and its arguments. No shell is involved.

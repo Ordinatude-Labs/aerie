@@ -60,7 +60,7 @@ queue, a log, or a model's context.
 1. `aerie-hub run --machine <id> --secret '<reference>[:<scope>[:<field>]]' -- <argv>` stores
    the declaration on the job row. The reference is checked as a `secret://` reference and the
    scope is checked here, so a declaration this build cannot honour is refused before a machine
-   is woken.
+   is woken. The scopes are `stdin`, `fd`, and `file`.
 2. When the job reaches the machine, the agent sends `secret.request` and **does not start the
    process**. The hub records a `pending` lease (migration `0079`) and answers `pending`.
 3. `aerie-hub secret lease list` shows what is waiting; `secret lease allow <id>
@@ -68,9 +68,16 @@ queue, a log, or a model's context.
    reference through the one resolver instead. `secret lease refuse <id> --reason` records a no.
 4. The next dispatcher tick sends `secret.answer` with the value on the session the agent
    authenticated, once: the delivery is written to the row before the frame is sent.
-5. The agent places the value: `stdin` writes it to the child's standard input through a pipe
-   and closes it, and `file` writes a `0600` file under `<data-dir>/secret-files` and gives the
-   child the path in the variable the declaration names. The file is deleted when the job ends.
+5. The agent places the value, one of three ways:
+   - `fd` — an inherited descriptor. The read end of a pipe is created **without** `CLOEXEC`, so
+     it survives `exec`; the value is written and the write end closed before the spawn, and the
+     descriptor's *number* travels in the variable the declaration names. The child reads
+     `cat <&$AERIE_SECRET_FD`. This is plan 7.21's first preference and it needs no `unsafe`:
+     the descriptor keeps the number the kernel gave it, and the child is told what that number
+     is instead of being made to assume 3.
+   - `stdin` — the child's standard input, a pipe that is written and closed.
+   - `file` — a `0600` file under `<data-dir>/secret-files`, with its path in the variable the
+     declaration names. The file is deleted when the job ends.
 6. The agent sends `secret.used`, audits `secret.injected` with the reference, scope, and size,
    and the hub marks the lease `used` and drops its sealed copy.
 
@@ -78,9 +85,8 @@ A lease is single use: `used_at` is written once, a lease that was not delivered
 spent, and one machine cannot spend another machine's lease. An owner who does not answer in
 two minutes does not hold the machine: the job fails with that sentence.
 
-`stdin` and `file` are the scopes. A chosen descriptor, which plan 7.21 prefers, needs
-`pre_exec` to place the value on fd 3 and this workspace forbids `unsafe`, so the pipe is the
-closest thing the build can offer and is the plan's own second preference.
+Of the three, `fd` is the one to reach for: it leaves the child's standard input free, it puts
+nothing on disk, and the value is the only thing on that descriptor.
 
 Not built here: redaction of the value out of the job's output stream, which the plan requires
 and which needs the value in the redactor. The value does not reach the audit chain or the

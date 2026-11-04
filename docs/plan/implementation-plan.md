@@ -2370,8 +2370,9 @@ The flow above is built from the job's declaration to the child's process, with 
 answering on the command line: `aerie-hub run --secret`, `Payload::SecretRequest`,
 `Payload::SecretAnswer`, `Payload::SecretUsed` (protocol 2.2), the `secret_leases` row, and the
 injection on standard input or through a 0600 file. §7.49.164 has the details and the gaps: no
-interface prompt, no model tool, no output redaction, and no descriptor scope because this
-workspace forbids `unsafe`.
+interface prompt, no model tool, and no output redaction. All three of the plan's injection
+orders are built — an inherited descriptor, a pipe, and a `0600` file — and the descriptor needs
+no `unsafe` (§7.49.165).
 
 ### 7.22 Message queue, steering, stop, and multiple messages
 
@@ -4405,7 +4406,9 @@ notification channel, and where fuzzing runs — are decided in
 | 189 | The persistence guard only looked when a job arrived, so a change on an idle machine stayed for as long as the machine was idle. | The guard's only trigger was the check after a job, and the security page said so: a change made between two jobs was reverted at the next job or at `persist check`, which on an idle machine could be tomorrow. `connect_forever` now spawns a watch task before the first session, so it survives a reconnect, and every `persist.interval_secs` — five by default, `0` for the check-after-a-job alone — it runs the same `persist::check` and writes the same `persist.reverted` row with `"watcher": true` in the detail, so a reader can tell the three triggers apart. The task opens the store once and holds it. The pass is `watch_once`, which returns how many files it put back, and two tests call it once against a temporary store: one proves a changed file is restored, the row carries the marker, and the second pass is quiet; the other proves a machine with no baseline watches nothing. `watch_interval` decides whether the task starts, and `PersistConfig` gained a hand-written `Default` because `#[serde(default)]` on `persist` would otherwise have left every machine that never mentions the block with the watch off. `aerie-agent persist status` prints the interval. The guard is still a window and not a prevention, now measured in seconds instead of jobs, and the approved-change path of ADR 0018 is still not built. | 7.49.161 |
 | 190 | The guard knew only how to say no, so the owner could not change a protected file through the product. | Phase 4's `partial` row said the approved-change path was decided in ADR 0018 and not built, and every change was reverted whether or not somebody meant it. It is built: the agent reports each changed path with its baseline and live hash on connect and once a minute after (`Payload::PersistStatus`, protocol 2.1); the hub records the report in `persist_pending` (migration 0078) so `aerie-hub persist list --machine` shows it; `aerie-hub persist approve --machine --path [--hash]` issues the ordinary signed approval for the action hash of `persist_argv(path, live)` and records a `persist_grants` row; the next report is answered with every unspent grant (`Payload::PersistGrants`); and the agent stores a grant only when the signature verifies under the key it pinned, then in `persist_approval::settle` makes the approved content the new baseline, spends the grant in its own ledger, and writes `persist.approved` with the path, both hashes, and the approval id. A grant for content that has changed again, for another machine, or from another key is refused and the change reverted. The row is what the phase row still calls `partial`: the report carries hashes and not bytes, so an approver sees no diff, and sending content to the hub is an exposure decision nobody has taken. | 7.14.1, 7.49.162 |
 | 191 | Two of the five backends the secret record accepts refused every reference by name. | The phase row said it: `bitwarden`, `onepassword`, and the cloud managers each stored a record and refused a reference with `not built`, so a provider the interface offers could not do anything. Two are built now. `crates/hub/src/bitwarden.rs` reads `secret://<provider>/<secret-id>` from Bitwarden Secrets Manager: the identifier is checked as a lowercase UUID before a request exists, the access token travels in `Authorization: Bearer` and never in the URL, and 401/403 is a configuration error while 404 is not-found. `crates/hub/src/onepassword.rs` reads `secret://<provider>/<vault>/<item>#<field>` from 1Password Connect, matching the field by identifier and then by label because the two disagree between items. Both refuse a reference that carries a character a request cannot carry, and both have fake-server tests over loopback that assert the request line, the header, a refusal, and a missing secret. `check_one` reports such a provider `ok` when it has a host and a credential, because neither service has an unauthenticated health endpoint and a request that guessed a path would read a secret to prove a token; the first resolve proves the token. The `not built` test now uses KeePass, so the message is still covered by a backend that still gives it. KeePass and the three cloud managers remain refused by name. | 7.49.118, 7.49.120, 7.49.163 |
-| 192 | A job could not obtain a secret at all: the resolver existed and no agent could reach it. | Phase 4's row said it: "the `request_secret` tool and the protocol path from an agent to the resolver" were not built, so the injector and the five backends had no caller. The path is built from the job's declaration to the child's pipe. `aerie-hub run --secret '<ref>[:stdin\|file[:VAR]]'` stores the declaration on the job (migration `0080`), the agent sends `secret.request` and holds the job instead of starting it, the hub records a `pending` lease (migration `0079`) and answers `pending`, `aerie-hub secret lease list\|allow\|refuse` is the prompt, the dispatcher tick sends `secret.answer` once on the authenticated session, and the runner writes the value to the child's standard input through a pipe or to a `0600` file that is deleted when the job ends. The agent sends `secret.used`, audits `secret.injected` with the reference, scope, and size, and the hub marks the lease used and drops its sealed copy. A lease is single use, a lease that was not delivered cannot be spent, and one machine cannot spend another's. Protocol 2.2 adds the three frames. Two scopes only: a chosen descriptor needs `pre_exec` and this workspace forbids `unsafe`. Not built: the interface prompt (the CLI is the prompt), the model's `request_secret` tool, and redaction of the value out of the job's output. | 7.21, 7.49.164 |
+| 192 | A job could not obtain a secret at all: the resolver existed and no agent could reach it. | Phase 4's row said it: "the `request_secret` tool and the protocol path from an agent to the resolver" were not built, so the injector and the five backends had no caller. The path is built from the job's declaration to the child's pipe. `aerie-hub run --secret '<ref>[:stdin\|file[:VAR]]'` stores the declaration on the job (migration `0080`), the agent sends `secret.request` and holds the job instead of starting it, the hub records a `pending` lease (migration `0079`) and answers `pending`, `aerie-hub secret lease list\|allow\|refuse` is the prompt, the dispatcher tick sends `secret.answer` once on the authenticated session, and the runner writes the value to the child's standard input through a pipe or to a `0600` file that is deleted when the job ends. The agent sends `secret.used`, audits `secret.injected` with the reference, scope, and size, and the hub marks the lease used and drops its sealed copy. A lease is single use, a lease that was not delivered cannot be spent, and one machine cannot spend another's. Protocol 2.2 adds the three frames. It shipped two scopes and claimed a descriptor needed `pre_exec`; §7.49.165 corrects that, and the `fd` scope is built. Not built: the interface prompt (the CLI is the prompt), the model's `request_secret` tool, and redaction of the value out of the job's output. | 7.21, 7.49.164 |
+| 193 | The build claimed plan 7.21's preferred injection was impossible, and the injector in the same workspace already did it. | The story for §7.49.164 said a chosen descriptor needs `pre_exec` and that `unsafe_code = "forbid"` rules it out, so the agent shipped two scopes and called the third unbuildable. `crates/hub/src/inject.rs` had been passing a secret on an inherited descriptor since §7.49.120 without `unsafe`: a pipe created without `CLOEXEC` survives `exec`, and the descriptor's number travels in `AERIE_SECRET_FD`. The agent now has the same scope as `fd`: `SecretDescriptors` creates the pipe without `CLOEXEC`, writes the value, closes the write end before the spawn, puts the number in the variable the declaration names, and drops its own read end once the child exists. No descriptor is assumed to be 3 and nothing is guessed. The value is capped at 16 KiB with a message that names the file scope, because a pipe write before the child exists would block. Three tests: a child reads `<$AERIE_SECRET_FD` and proves the value is not in its environment, its argument list, or its standard input; two declarations arrive on two descriptors; and the guard keeps its read end until the spawn and refuses a value larger than a pipe. `--secret <ref>:fd:AERIE_SECRET_FD` is the surface, and the scope set is now `fd`, `stdin`, and `file`. | 7.21, 7.49.165 |
+| 194 | Every `--secret` declaration was split at the colon inside `secret://`, so no reference could be declared at all. | `declared_secrets` used `split_once(':')` to separate the reference from the scope, and a reference begins `secret://`, so `secret://vault/db#password` became the reference `secret` and the scope `//vault/db#password`: every real declaration was refused, and the one shape that worked was a reference with no scheme. The commit that shipped it had no test of the parser, which is why the gate was green. The split now scans the colons after the scheme and takes the first one whose head is `-` or a parseable reference; the word after it must be `stdin`, `fd`, or `file`, and a misspelling is refused by name instead of being folded into the path — so `secret://vault/db#token:mqueue` says what is wrong rather than running as standard input. A parser test covers the three scopes, the default, a reference with no provider, and four declarations that must be refused; a second test proves the declaration survives the round trip to the listener, since a field dropped in serialisation would look like a job that asked for nothing. | 7.21, 7.49.166 |
 
 
 
@@ -11289,15 +11292,16 @@ another. The agent reports `secret.used`, and only then does the hub drop its se
 mark the lease used. A lease that was never delivered cannot be spent, and one machine cannot
 spend another machine's lease — both are tested.
 
-**Where the value lands.** Two scopes, and neither is a file descriptor. Plan 7.21 prefers a
-memfd on fd 3, and the workspace sets `unsafe_code = "forbid"`; `pre_exec` is the only safe
-route to a chosen descriptor and it is unsafe, so the pipe is the honest answer: `stdin` writes
-the value to the child's standard input and closes it, which is the plan's own second
-preference. `file` writes a `0600` file under `<data-dir>/secret-files`, gives the child the
-path in the variable the declaration names, and deletes it when the job ends through a `Drop`
-that runs on every exit path. A test spawns a child that prints the file's mode and its content
-and then asserts the directory is empty, which is what makes the deletion a claim and not an
-intention.
+**Where the value lands.** Two scopes in this change: `stdin` writes the value to the child's
+standard input and closes it, and `file` writes a `0600` file under `<data-dir>/secret-files`,
+gives the child the path in the variable the declaration names, and deletes it when the job ends
+through a `Drop` that runs on every exit path. A test spawns a child that prints the file's mode
+and its content and then asserts the directory is empty, which is what makes the deletion a
+claim and not an intention.
+
+Plan 7.21's first preference, a descriptor, was left out with a reason that turned out to be
+wrong — `pre_exec` is not needed and `unsafe_code = "forbid"` does not block it. §7.49.165 adds
+it, and the paragraph that used to stand here is recorded there rather than deleted.
 
 **Two minutes, then no.** An owner who is asleep has not said yes. The hold fails after two
 minutes with that sentence and the job exits without a process, so a prompt nobody sees does not
@@ -11318,7 +11322,72 @@ as the rest of the gate's work, and a loaded machine made the limit real. The te
 minute and reports the exit code and signal in the assertion, so a failure says what happened.
 
 **What this is not.** It is not the model's `request_secret` tool: the caller is a job's
-declaration and not a planner's decision. It is not the interface prompt: `secret lease` is the
+declaration and not a planner's decision. (The third scope arrived in §7.49.165.) It is not the interface prompt: `secret lease` is the
 prompt, and the panel that shows it is the remaining piece of the setup form. And it is not
 output redaction: a child that prints its own stdin puts the value in the job's output, and the
 redactor that would catch it does not know the value yet.
+
+#### 7.49.165 The descriptor that was never impossible
+
+The story above said it plainly: plan 7.21 prefers a memfd on fd 3, `pre_exec` is the only route
+to a chosen descriptor, and the workspace sets `unsafe_code = "forbid"`, so the pipe is the
+closest thing the build can offer. Every clause of that is true and the conclusion was wrong, in
+the way that only a conclusion can be wrong: `crates/hub/src/inject.rs` had been handing a secret
+to a child on an inherited descriptor since §7.49.120, without `unsafe`, in the same workspace.
+The claim was not a limit of the platform. It was a limit of what I had read before writing it
+down.
+
+**The mechanism, which is older than the claim.** A pipe created without `CLOEXEC` survives
+`exec`. Nothing needs to be placed on a chosen descriptor: the descriptor keeps the number the
+kernel gave it, and the child is *told* the number — `AERIE_SECRET_FD=7` — instead of being made
+to assume 3. No `pre_exec`, no `unsafe`, no audit of a fork handler's async-signal safety. The
+hub's injector proved this for its own child; the agent now does it for a job's.
+
+**What was added.** `SecretDescriptors` holds the read ends of the pipes for one job, so they
+outlive the spawn and are dropped once the child exists. The scope is `fd`, the declaration names
+the variable, and the value is capped at 16 KiB with a message that names the file scope, because
+writing more than a pipe holds before the child exists would block the agent on its own write.
+
+**What the tests prove, and why they are shaped that way.** The test child reads
+`<$AERIE_SECRET_FD`, then counts the value in its own `/proc/self/environ`, in
+`/proc/self/cmdline`, and on its standard input — four claims in one child, so an implementation
+that quietly also wrote the value to stdin or to the environment fails rather than passes. A
+second test declares two `fd` secrets and asserts each arrives on its own descriptor, because
+"one descriptor" and "any number of descriptors" are different features. A third covers the guard
+itself: it keeps its read end until the spawn, and it refuses a value larger than a pipe.
+
+**The lesson, stated where it can be found.** The wrong sentence was written in a story, in a
+test comment, in `docs/components/secrets.md`, and in the phase row, and it was repeated in the
+summary that closed the session. A limitation claimed in four places is not four times as true;
+it is one unchecked reading with four copies. The check that would have caught it is a search:
+before writing "this workspace cannot", search the workspace for the thing.
+
+**What this does not do.** It does not make the value invisible to the child — the child is
+supposed to read it — and it does not add the output redaction that §7.21 asks for and this
+build still lacks. The interface prompt and the model's tool are still missing.
+
+#### 7.49.166 The declaration that could never be parsed
+
+`declared_secrets` separated a `--secret` entry into its reference and its scope with
+`split_once(':')`. A reference begins `secret://`. So `secret://vault/db#password` split into the
+reference `secret` and the scope `//vault/db#password`, `parse_reference` refused `secret`, and
+every real declaration failed — while `-:file:DB_PASSWORD_FILE` worked, because a dash has no
+scheme to be confused with. The scope test in the same function then reported the *scope* problem
+first for some entries, which is why the messages looked plausible.
+
+The parser is a scanning function now. It walks the colons after the scheme, ignores a colon
+whose head is not a reference (that colon is part of the path), and takes the first colon whose
+head is `-` or a parseable reference. The word after it must be a scope this build has. A
+misspelling is refused by name — `secret://vault/db#token:mqueue` says "mqueue is not a secret
+scope" — rather than silently becoming standard input with `:mqueue` folded into the path, which
+is the failure that a "only known words count" rule would have produced. A path that contains a
+colon and is followed by the word `fd`, `stdin`, or `file` would be misread; no provider in this
+build has such a path, and the function says so.
+
+The lesson is the same one §7.49.165 wrote down and this row repeats because it landed the same
+way: the commit shipped with no test of the parser. The receiver had a test for the delivery, the
+agent had tests for the injection, and the one function between an operator's flag and the job
+row had none — so the gate was green with a feature that could not be used. Two tests now:
+the parser over the three scopes, the default, a dash, and four refusals; and a round trip of
+`Request::Run` carrying a declaration, because a field dropped in serialisation would look like a
+job that asked for nothing.
