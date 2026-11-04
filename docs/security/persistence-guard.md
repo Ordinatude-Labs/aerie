@@ -57,10 +57,12 @@ a grant.
 
 ## What it does not do
 
-- **It does not watch.** There is no file-watch dependency in this workspace, so
-  the check is a poll: after each job and on demand. A change made between jobs is
-  reverted at the next job or the next `persist check`. The latency is one job or
-  one command, and this page states it rather than implying a watch.
+- **It polls instead of watching the directory.** There is no inotify dependency in this
+  workspace, so the check runs on a timer: every `persist.interval_secs` (default 5) while
+  the agent serves, after each job, and on demand. A change survives at most one interval,
+  one job, or one command — usually seconds, but not the instant of the write, so a fast
+  attacker can act and finish inside the window. The timer catches a change that outlives
+  it; it is not a prevention. This page states the window rather than implying a watch.
 - **It does not approve anything.** There is no approved-change path yet, so
   every change is reverted whether or not somebody meant it. An operator who
   means to change a protected file runs `aerie-agent persist baseline` afterwards,

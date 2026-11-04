@@ -205,9 +205,13 @@ the four checks, so an operator can see which line broke the start.
 
 `persist.paths` lists the files that decide what runs later. The agent records a
 private copy of each and puts the copy back when the live file differs or is
-gone, after every job and on demand with `aerie-agent persist check`. Every change
-writes a `persist.reverted` audit row. The check is a poll and not a watch, and
-there is no approved-change path yet, so every change is reverted; the page
+gone. Three things run the check: a watch task on a `persist.interval_secs`
+timer (default 5, `0` turns the watch off) for as long as the agent serves, the
+check after every job, and `aerie-agent persist check` on demand. Every change
+writes a `persist.reverted` audit row; a row the watch wrote carries
+`"watcher": true`, so a reader can tell which of the three found it. The timer is
+still a poll and not an inotify watch, and there is no approved-change path yet,
+so every change is reverted; the page
 [docs/security/persistence-guard.md](../security/persistence-guard.md) states both
 limits.
 

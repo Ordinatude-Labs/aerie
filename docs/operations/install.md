@@ -219,9 +219,11 @@ start on a config that contradicts the choice. See
 [docs/components/agent.md](../components/agent.md).
 
 `persist.paths` is optional and empty by default. A path listed there is one the
-agent keeps a private copy of and puts back when it changes, after every job and
-on demand. Run `aerie-agent persist baseline` after the first start, or the list
-protects nothing. See
+agent keeps a private copy of and puts back when it changes: a watch runs every
+`persist.interval_secs` (default 5) while the agent serves, and a check also runs
+after every job and on demand. Set `"interval_secs": 0` to keep the check after a
+job and drop the watch. Run `aerie-agent persist baseline` after the first start,
+or the list protects nothing. See
 [docs/security/persistence-guard.md](../security/persistence-guard.md) for the
 latency it does not hide.
 

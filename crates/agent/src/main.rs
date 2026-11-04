@@ -629,6 +629,16 @@ fn agent_persist(config_path: Option<&std::path::Path>, action: PersistAction) -
             Ok(())
         }
         PersistAction::Status => {
+            // The interval is part of the answer: an operator asking what the guard
+            // covers also wants to know how long a change survives.
+            if config.persist.interval_secs == 0 {
+                println!("watch off; the check runs after each job and on demand");
+            } else {
+                println!(
+                    "watch every {} s while the agent serves",
+                    config.persist.interval_secs
+                );
+            }
             let entries = persist::read_baseline(&data_dir)?;
             if entries.is_empty() {
                 println!("no persistence baseline on this machine");

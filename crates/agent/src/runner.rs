@@ -2332,6 +2332,7 @@ mod tests {
             data_dir: Some(dir.path().to_path_buf()),
             persist: crate::config::PersistConfig {
                 paths: vec![path.clone()],
+                interval_secs: 5,
             },
             ..AgentConfig::default()
         };

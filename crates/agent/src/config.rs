@@ -260,13 +260,38 @@ impl ContainerConfig {
 }
 
 /// The files whose unapproved changes the agent reverts.
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PersistConfig {
     /// Absolute paths. An empty list turns the check off, which is the default:
     /// a machine that has not been told what to protect protects nothing.
     #[serde(default)]
     pub paths: Vec<String>,
+    /// How often the running agent checks the protected paths, in seconds.
+    ///
+    /// Five seconds, because the check is a stat and a hash per file and the window a
+    /// change can stay in place is the thing being shortened. Zero turns the watch off and
+    /// leaves only the check after a job, which is what this machine did before the watcher
+    /// existed.
+    #[serde(default = "default_persist_interval")]
+    pub interval_secs: u64,
+}
+
+/// The default watch interval: five seconds.
+fn default_persist_interval() -> u64 {
+    5
+}
+
+impl Default for PersistConfig {
+    /// Hand-written so that a config with no `persist` block still carries the
+    /// default interval: `#[serde(default)]` on the field would have used the
+    /// derived default and left the watch at zero, which is off.
+    fn default() -> Self {
+        Self {
+            paths: Vec::new(),
+            interval_secs: default_persist_interval(),
+        }
+    }
 }
 
 impl AgentConfig {
@@ -500,6 +525,7 @@ mod tests {
             sandbox: crate::sandbox::Rules::hardened(),
             persist: PersistConfig {
                 paths: vec!["/etc/ssh/sshd_config".to_owned()],
+                interval_secs: 5,
             },
             containers: ContainerConfig {
                 desktop_image: None,
@@ -521,6 +547,21 @@ mod tests {
         assert!(
             parsed.persist.paths.is_empty(),
             "a machine that was not told what to protect protects nothing"
+        );
+    }
+
+    #[test]
+    fn the_watch_interval_defaults_to_five_seconds_and_zero_turns_it_off() {
+        let absent: AgentConfig = serde_json::from_str(r#"{"egress":"off"}"#).unwrap();
+        assert_eq!(
+            absent.persist.interval_secs, 5,
+            "an agent that was not told an interval should watch every five seconds"
+        );
+        let off: AgentConfig =
+            serde_json::from_str(r#"{"egress":"off","persist":{"interval_secs":0}}"#).unwrap();
+        assert_eq!(
+            off.persist.interval_secs, 0,
+            "zero is the way back to the check after a job only"
         );
     }
 

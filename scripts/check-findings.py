@@ -5,6 +5,12 @@ The rule is in CONTRIBUTING.md: a defect gets a numbered row in plan 7.49.2, and
 the commit that fixes it says which row. This script is the mechanical part of
 that rule, so the table cannot quietly fall behind the history.
 
+It also checks that every Markdown table in the plan and the phase page has the
+same number of cells on every row as on its header. An unescaped `|` inside a
+cell ends the cell, so the rest of the row disappears from the rendered table
+while the source still looks like a row. Seven register rows carried that damage
+before this check existed, and §7.49.161 repaired them.
+
 A commit is in scope when its body holds a line that starts with "Defect:". Such
 a commit must also hold a line "Plan: 7.49.2 #<number>", and <number> must exist
 as a row in the table.
@@ -35,6 +41,36 @@ def row_numbers() -> set[int]:
     if start == -1 or end == -1:
         raise SystemExit("check-findings: cannot find the 7.49.2 table in the plan")
     return {int(match.group(1)) for match in ROW.finditer(text[start:end])}
+
+
+def cells(line: str) -> int:
+    """Counts the cells a table row renders as, honouring an escaped pipe."""
+    return line.count("|") - line.count("\\|")
+
+
+def table_problems(path: Path) -> list[str]:
+    """Reports table rows whose cell count differs from their header's."""
+    problems = []
+    lines = path.read_text(encoding="utf-8").splitlines()
+    index = 0
+    while index < len(lines):
+        header = lines[index]
+        divider = lines[index + 1] if index + 1 < len(lines) else ""
+        if not (header.strip().startswith("|") and re.match(r"^\|[\s:|-]+\|\s*$", divider)):
+            index += 1
+            continue
+        want = cells(header)
+        row = index + 2
+        while row < len(lines) and lines[row].strip().startswith("|"):
+            got = cells(lines[row])
+            if got != want:
+                problems.append(
+                    f"{path.name}:{row + 1}: the row has {got} cells, the header has {want};"
+                    " an unescaped `|` inside a cell ends it"
+                )
+            row += 1
+        index = row
+    return problems
 
 
 def commits(git_range: str) -> list[tuple[str, str]]:
@@ -79,13 +115,18 @@ def main() -> int:
         for number in references:
             if int(number) not in rows:
                 problems.append(f"{sha}: names 7.49.2 #{number}, which is not a row")
+    for path in (PLAN, ROOT / "docs" / "plan" / "phases.md"):
+        problems.extend(table_problems(path))
     if problems:
         print("check-findings: a defect must have a row in plan 7.49.2")
         for problem in problems:
             print(f"  {problem}")
         print("  add `Defect: <one line>` and `Plan: 7.49.2 #<row>` to the commit body")
         return 1
-    print(f"check-findings: {len(rows)} plan rows, no unreferenced defect")
+    print(
+        f"check-findings: {len(rows)} plan rows, no unreferenced defect,"
+        " every table row has its header's cell count"
+    )
     return 0
 
 

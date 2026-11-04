@@ -5,13 +5,15 @@
 //! files are how an intruder keeps a foothold, so the agent keeps a copy of each
 //! one it protects and puts the copy back when the live file no longer matches.
 //!
-//! # Polling, not watching
+//! # A timer, not a watch
 //!
 //! There is no file-watch dependency in this workspace, so the check reads the
-//! files and compares hashes. It runs after every job that the agent finishes and
-//! on demand with `aerie-agent persist check`. The latency between a change and
-//! its revert is therefore one job or one command, and this paragraph is the
-//! promise: an interval that a watcher would give is not claimed here.
+//! files and compares hashes. Three things run it: the watch task that
+//! `connect_forever` starts, every `persist.interval_secs` while the agent
+//! serves; the check after every job the agent finishes; and `aerie-agent persist
+//! check` on demand. The latency between a change and its revert is therefore one
+//! interval, one job, or one command — seconds on a serving agent, which is the
+//! promise this paragraph makes, and not the instant of the write.
 //!
 //! # Every change is reverted
 //!

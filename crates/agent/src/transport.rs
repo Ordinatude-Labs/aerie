@@ -2104,6 +2104,85 @@ pub async fn session(
 ///
 /// Returns [`AerieError::PolicyDenied`] only when the hub refuses the machine,
 /// because a refusal is permanent. Every other failure is retried.
+/// The interval the watch runs at, or `None` when it does not start.
+///
+/// Two ways to want no watch: nothing is protected, or the operator set the interval to zero.
+/// Both are the state this agent was in before the watch existed, and both are quiet on
+/// purpose — a guard that warns about not being asked to guard is noise.
+#[must_use]
+pub fn watch_interval(config: &crate::config::PersistConfig) -> Option<Duration> {
+    if config.paths.is_empty() || config.interval_secs == 0 {
+        return None;
+    }
+    Some(Duration::from_secs(config.interval_secs))
+}
+
+/// Watches the protected paths for as long as the agent runs.
+///
+/// The check after a job was the whole of this machine's persistence guard, so a change made
+/// between two jobs was reverted at the next job — hours later, or never on an idle machine.
+/// This task looks at the same paths on a short interval and writes the same audit row, so
+/// what a person reads does not depend on which loop found the change.
+///
+/// A baseline that does not exist is not an error: [`crate::persist::check`] returns nothing
+/// to do for a path this machine has not been told to protect.
+pub async fn watch_persistence(
+    store: aerie_store::Store,
+    data_dir: PathBuf,
+    machine_id: String,
+    interval: Duration,
+) {
+    let mut ticker = tokio::time::interval(interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticker.tick().await;
+        match watch_once(&store, &data_dir, &machine_id).await {
+            Ok(0) => {}
+            Ok(count) => tracing::warn!(count, "a protected file was put back between jobs"),
+            Err(error) => {
+                tracing::warn!(%error, "the persistence watch failed; the next tick retries")
+            }
+        }
+    }
+}
+
+/// Runs one pass of the watch and returns how many files it put back.
+///
+/// Split out of the loop so a test can call it once instead of waiting for an interval.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError::Invalid`] when the baseline names a copy that is missing,
+/// and [`aerie_core::AerieError::Storage`] when an audit row cannot be written.
+pub async fn watch_once(
+    store: &aerie_store::Store,
+    data_dir: &Path,
+    machine_id: &str,
+) -> Result<usize> {
+    let changes = crate::persist::check(data_dir)?;
+    for change in &changes {
+        // The same detail the check after a job writes, so two readers of the chain see one
+        // shape whatever found the change.
+        let detail = serde_json::json!({
+            "path": change.path,
+            "expected": change.expected,
+            "found": change.found,
+            "reverted": change.reverted,
+            "problem": change.problem,
+            "watcher": true,
+        });
+        aerie_store::append_audit(
+            store.pool(),
+            None,
+            Some(machine_id),
+            "persist.reverted",
+            &detail,
+        )
+        .await?;
+    }
+    Ok(changes.len())
+}
+
 pub async fn connect_forever(
     config: &AgentConfig,
     identity: &Identity,
@@ -2112,6 +2191,16 @@ pub async fn connect_forever(
     bundle: &aerie_policy::PolicyBundle,
 ) -> Result<()> {
     use rand::Rng as _;
+    // The watch outlives a session: a change made while the agent is reconnecting is still a
+    // change somebody should know about.
+    if let Some(interval) = watch_interval(&config.persist) {
+        let store = store.clone();
+        let dir = data_dir.to_path_buf();
+        let machine_id = identity.machine_id.to_string();
+        tokio::spawn(async move {
+            watch_persistence(store, dir, machine_id, interval).await;
+        });
+    }
     let mut backoff = Duration::from_millis(500);
     loop {
         match session(config, identity, store, data_dir, bundle).await {
@@ -2132,6 +2221,76 @@ pub async fn connect_forever(
         let wait = backoff + Duration::from_millis(jitter);
         tokio::time::sleep(wait).await;
         backoff = (backoff * 2).min(MAX_BACKOFF);
+    }
+}
+
+#[cfg(test)]
+mod watch_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_watch_puts_a_changed_file_back_and_records_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let protected = dir.path().join("authorized_keys");
+        std::fs::write(&protected, b"ssh-ed25519 AAAA owner\n").unwrap();
+        crate::persist::record(&data, &[protected.display().to_string()]).unwrap();
+
+        let store = aerie_store::Store::open(&dir.path().join("aerie.db"))
+            .await
+            .unwrap();
+        // Nothing changed, so nothing is reported.
+        assert_eq!(watch_once(&store, &data, "machine-1").await.unwrap(), 0);
+
+        std::fs::write(&protected, b"ssh-ed25519 AAAA intruder\n").unwrap();
+        assert_eq!(watch_once(&store, &data, "machine-1").await.unwrap(), 1);
+        assert_eq!(
+            std::fs::read(&protected).unwrap(),
+            b"ssh-ed25519 AAAA owner\n",
+            "the watcher did not put the file back"
+        );
+        // The row says a watcher found it, so a reader can tell it from the check after a job.
+        let detail: String = sqlx::query_scalar(
+            "SELECT detail_json FROM audit_events WHERE action = 'persist.reverted'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert!(detail.contains("\"watcher\":true"), "{detail}");
+        assert!(detail.contains("authorized_keys"), "{detail}");
+
+        // A second pass has nothing to do, which is what makes the loop quiet.
+        assert_eq!(watch_once(&store, &data, "machine-1").await.unwrap(), 0);
+        store.close().await;
+    }
+
+    #[test]
+    fn the_watch_starts_only_when_there_is_something_to_watch_and_an_interval() {
+        let mut config = crate::config::PersistConfig::default();
+        assert_eq!(watch_interval(&config), None, "nothing is protected");
+        config.paths = vec!["/etc/ssh/sshd_config".to_owned()];
+        assert_eq!(watch_interval(&config), Some(Duration::from_secs(5)));
+        config.interval_secs = 0;
+        assert_eq!(
+            watch_interval(&config),
+            None,
+            "zero is the way to turn it off"
+        );
+        config.interval_secs = 30;
+        assert_eq!(watch_interval(&config), Some(Duration::from_secs(30)));
+    }
+
+    #[tokio::test]
+    async fn a_machine_with_no_baseline_watches_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let store = aerie_store::Store::open(&dir.path().join("aerie.db"))
+            .await
+            .unwrap();
+        assert_eq!(watch_once(&store, &data, "machine-1").await.unwrap(), 0);
+        store.close().await;
     }
 }
 
