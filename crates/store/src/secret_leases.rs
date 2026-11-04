@@ -276,6 +276,45 @@ pub async fn in_state(pool: &AnyPool, state: State) -> Result<Vec<Lease>> {
     Ok(leases)
 }
 
+/// Returns the lease a job already has for one secret, when it has one that can still be used.
+///
+/// A request can come from two places: the agent, when a job reaches the machine, and a caller
+/// that asked before the job ran — the tool a model uses, for instance. Without this the second
+/// one would create a second lease, the owner would be asked twice, and the value delivered for
+/// one would never be spent for the other. The newest usable lease wins, and a lease that was
+/// denied, expired, or used is not reused: the owner's answer is not overridden by a new request.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the read fails.
+pub async fn reusable(
+    pool: &AnyPool,
+    machine_id: &str,
+    job_id: &str,
+    reference: &str,
+    scope: Scope,
+    field: &str,
+) -> Result<Option<Lease>> {
+    let now = now_unix();
+    let id: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM secret_leases WHERE machine_id = $1 AND job_id = $2 AND reference = $3 \
+         AND scope = $4 AND field = $5 AND state IN ('pending', 'granted') \
+         AND (expires_at IS NULL OR expires_at > $6) ORDER BY requested_at DESC LIMIT 1",
+    )
+    .bind(machine_id)
+    .bind(job_id)
+    .bind(reference)
+    .bind(scope.as_str())
+    .bind(field)
+    .bind(now)
+    .fetch_optional(pool)
+    .await?;
+    match id {
+        Some(id) => get(pool, &id).await,
+        None => Ok(None),
+    }
+}
+
 /// Grants one pending lease, with the value already sealed.
 ///
 /// The state moves from `pending` to `granted` and nowhere else: a lease that the owner already
@@ -505,6 +544,59 @@ mod tests {
         assert_eq!(held.scope, Scope::Fd);
         assert_eq!(Scope::parse("fd").unwrap(), Scope::Fd);
         assert_eq!(Scope::Fd.as_str(), "fd");
+    }
+
+    #[tokio::test]
+    async fn a_job_that_already_has_a_lease_reuses_it() {
+        // Two callers ask for the same secret of the same job: the agent when the job arrives,
+        // and the tool a model used before it ran. One lease, one prompt.
+        let store = store().await;
+        let first = request(store.pool(), &new_lease()).await.unwrap();
+        let again = reusable(
+            store.pool(),
+            "m-1",
+            "job-1",
+            "secret://vault/db#password",
+            Scope::Stdin,
+            "DB_PASSWORD",
+        )
+        .await
+        .unwrap();
+        assert_eq!(again.map(|lease| lease.id), Some(first.id.clone()));
+
+        // A different variable is a different secret, and a used lease is not reused.
+        assert!(
+            reusable(
+                store.pool(),
+                "m-1",
+                "job-1",
+                "secret://vault/db#password",
+                Scope::Stdin,
+                "OTHER",
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+        grant(store.pool(), &first.id, "sealed", "owner", 300)
+            .await
+            .unwrap();
+        deliver(store.pool(), "m-1").await.unwrap();
+        mark_used(store.pool(), &first.id, "m-1").await.unwrap();
+        assert!(
+            reusable(
+                store.pool(),
+                "m-1",
+                "job-1",
+                "secret://vault/db#password",
+                Scope::Stdin,
+                "DB_PASSWORD",
+            )
+            .await
+            .unwrap()
+            .is_none(),
+            "a spent lease is not reused"
+        );
     }
 
     #[tokio::test]

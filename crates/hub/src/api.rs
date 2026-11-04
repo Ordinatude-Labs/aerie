@@ -50,6 +50,12 @@ const MODELS_PATH: &str = "/v1/models";
 /// The prefix of one approval request. The identifier is the rest of the path.
 const APPROVAL_PATH_PREFIX: &str = "/v1/approvals/";
 
+/// The path a caller asks for a secret on.
+const SECRET_REQUEST_PATH: &str = "/v1/secrets/request";
+
+/// The prefix of the route that reports one secret request's state.
+const SECRET_LEASE_PATH_PREFIX: &str = "/v1/secrets/leases/";
+
 /// The prefix of one model path.
 const MODEL_PATH_PREFIX: &str = "/v1/models/";
 
@@ -723,6 +729,30 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAd
             return preflight(origin);
         }
         let mut response = embeddings(state, method, &headers, raw, end, peer).await;
+        if let Some(origin) = origin {
+            response
+                .headers
+                .push(("Access-Control-Allow-Origin", origin.to_owned()));
+        }
+        return response;
+    }
+    if path == SECRET_REQUEST_PATH {
+        if method == "OPTIONS" {
+            return preflight(origin);
+        }
+        let mut response = secret_request(state, &headers, raw, end, peer).await;
+        if let Some(origin) = origin {
+            response
+                .headers
+                .push(("Access-Control-Allow-Origin", origin.to_owned()));
+        }
+        return response;
+    }
+    if let Some(id) = path.strip_prefix(SECRET_LEASE_PATH_PREFIX) {
+        if method == "OPTIONS" {
+            return preflight(origin);
+        }
+        let mut response = secret_state(state, id, &headers, peer).await;
         if let Some(origin) = origin {
             response
                 .headers
@@ -2857,6 +2887,145 @@ async fn approval<A: Api>(state: &A, id: &str, headers: &[&str], peer: SocketAdd
     )
 }
 
+/// One request for a secret, as a caller sends it.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SecretRequestBody {
+    /// The machine whose job needs the value.
+    machine: String,
+    /// The job that needs it.
+    job: String,
+    /// The `secret://` reference, or an empty string when only a purpose is known.
+    #[serde(default)]
+    reference: String,
+    /// `fd`, `stdin`, or `file`.
+    #[serde(default = "default_scope")]
+    scope: String,
+    /// The variable the child reads, for `fd` and `file`.
+    #[serde(default)]
+    field: String,
+    /// Why the job needs it. Shown to the owner.
+    purpose: String,
+}
+
+/// The scope a request gets when it names none.
+///
+/// A descriptor is the scope plan 7.21 prefers: it leaves the child's standard input alone and
+/// puts nothing on disk. A caller that does not know what the program expects has a better
+/// chance of being right with it than with a standard input the program may already use.
+fn default_scope() -> String {
+    "fd".to_owned()
+}
+
+/// Creates the lease for one secret request, or reports the one the job already has.
+///
+/// This is the route a caller uses when the model asks for a secret: the model proposes a tool
+/// call, the client sends it here, and the answer is a lease identifier and a state. The value
+/// never appears on this route in either direction — the owner types it on the command line, and
+/// the agent receives it on its own session when the job runs.
+async fn secret_request<A: Api>(
+    state: &A,
+    headers: &[&str],
+    raw: &[u8],
+    end: usize,
+    peer: SocketAddr,
+) -> Response {
+    let Some(pool) = state.pool() else {
+        return error_response(ApiErrorCode::NotFound, "this hub has no API surface");
+    };
+    if let Err(response) = authenticate(state, headers, peer, SECRET_REQUEST_PATH).await {
+        return response;
+    }
+    let Ok(body) = serde_json::from_slice::<SecretRequestBody>(&raw[end..]) else {
+        return error_response(
+            ApiErrorCode::InvalidRequest,
+            "a secret request needs machine, job, purpose, and optionally reference, scope, field",
+        );
+    };
+    // The machine and the job are checked before a person is asked, so a typo does not
+    // become a prompt somebody has to refuse.
+    let machine = match aerie_core::MachineId::parse(&body.machine) {
+        Ok(machine) => machine.to_string(),
+        Err(_) => {
+            return error_response(
+                ApiErrorCode::InvalidRequest,
+                "the machine is not an identifier",
+            );
+        }
+    };
+    if aerie_store::jobs::machine_status(pool, &machine)
+        .await
+        .is_err()
+    {
+        return error_response(ApiErrorCode::NotFound, "no such machine");
+    }
+    match crate::secret_leases::accept(
+        pool,
+        &machine,
+        &body.job,
+        &body.reference,
+        &body.scope,
+        &body.field,
+        &body.purpose,
+    )
+    .await
+    {
+        Ok(lease) => json_response(
+            201,
+            &json!({
+                "lease": lease.id,
+                "state": lease.state.as_str(),
+                "machine": lease.machine_id,
+                "job": lease.job_id,
+                "scope": lease.scope.as_str(),
+                "field": lease.field,
+            }),
+        ),
+        Err(error) => {
+            tracing::warn!(%error, "a secret request was refused");
+            // A refusal is the caller's to fix: a scope this build has, a reference its
+            // allowlist covers, and a purpose the owner can read.
+            error_response(ApiErrorCode::InvalidRequest, error.to_string())
+        }
+    }
+}
+
+/// Reports the state of one secret request, and never the value.
+async fn secret_state<A: Api>(state: &A, id: &str, headers: &[&str], peer: SocketAddr) -> Response {
+    if id.is_empty() || id.contains('/') {
+        return error_response(ApiErrorCode::NotFound, "no such secret request");
+    }
+    let Some(pool) = state.pool() else {
+        return error_response(ApiErrorCode::NotFound, "this hub has no API surface");
+    };
+    if let Err(response) = authenticate(state, headers, peer, SECRET_LEASE_PATH_PREFIX).await {
+        return response;
+    }
+    let found = match aerie_store::secret_leases::get(pool, id).await {
+        Ok(found) => found,
+        Err(error) => {
+            tracing::error!(%error, "a secret request could not be read");
+            return error_response(ApiErrorCode::Internal, "the read failed");
+        }
+    };
+    let Some(lease) = found else {
+        return error_response(ApiErrorCode::NotFound, "no such secret request");
+    };
+    json_response(
+        200,
+        &json!({
+            "lease": lease.id,
+            "state": lease.state.as_str(),
+            "machine": lease.machine_id,
+            "job": lease.job_id,
+            "reference": lease.reference,
+            "scope": lease.scope.as_str(),
+            "field": lease.field,
+            "expires_at": lease.expires_at,
+        }),
+    )
+}
+
 /// Returns true when the gate refused the proposal because it needs an approval.
 ///
 /// The classifier is the authority on the class, so the answer is the class and
@@ -4158,6 +4327,107 @@ mod tests {
             !names.contains(&shared.id),
             "the answer leaked a project identifier: {:?}",
             answer.body
+        );
+        store.close().await;
+    }
+
+    /// The machine identifier the secret routes are tested with. A machine identifier is a
+    /// UUID, so a short name would be refused before the store is reached.
+    const SECRET_MACHINE: &str = "00000000-0000-0000-0000-000000000001";
+
+    /// A listener over a store with one active machine, for the secret routes.
+    async fn secret_listener() -> (aerie_store::Store, SocketAddr) {
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        aerie_store::test_support::insert_machine(store.pool(), SECRET_MACHINE).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut state = Fake::with_reply("unused");
+        state.pool = Some(store.pool().clone());
+        let state = std::sync::Arc::new(state);
+        let options = std::sync::Arc::new(canonical_options(Options::default()).await.unwrap());
+        tokio::spawn(serve_listener(listener, state, None, options));
+        (store, address)
+    }
+
+    #[tokio::test]
+    async fn a_secret_request_becomes_a_pending_lease_and_never_a_value() {
+        // The shape a model's tool call takes: the client posts the request, and the answer is
+        // a lease and a state. The value is not in either direction.
+        let (store, address) = secret_listener().await;
+        let body = format!(
+            r#"{{"machine":"{SECRET_MACHINE}","job":"job-1","reference":"","scope":"fd","field":"AERIE_SECRET_FD","purpose":"the migration needs the database password"}}"#
+        )
+        .into_bytes();
+        let body = body.as_slice();
+        let (status, answer) = send(
+            address,
+            &head("POST", SECRET_REQUEST_PATH, Some(GOOD_TOKEN), body.len()),
+            body,
+        )
+        .await;
+        assert_eq!(status, 201, "{answer}");
+        assert_eq!(answer["state"], "pending");
+        assert_eq!(answer["scope"], "fd");
+        assert_eq!(answer["field"], "AERIE_SECRET_FD");
+        let lease = answer["lease"].as_str().unwrap().to_owned();
+        assert!(!answer.to_string().contains("password"), "{answer}");
+
+        // The state route reports the same lease and no value, before and after an answer.
+        let (status, state) = send(
+            address,
+            &head(
+                "GET",
+                &format!("{SECRET_LEASE_PATH_PREFIX}{lease}"),
+                Some(GOOD_TOKEN),
+                0,
+            ),
+            b"",
+        )
+        .await;
+        assert_eq!(status, 200, "{state}");
+        assert_eq!(state["state"], "pending");
+        assert!(state.get("value").is_none(), "{state}");
+
+        // The second request from the agent, when the job reaches the machine, is the same
+        // lease: one request, one prompt.
+        let again = aerie_store::secret_leases::reusable(
+            store.pool(),
+            SECRET_MACHINE,
+            "job-1",
+            "",
+            aerie_store::secret_leases::Scope::Fd,
+            "AERIE_SECRET_FD",
+        )
+        .await
+        .unwrap()
+        .expect("the lease is reusable");
+        assert_eq!(again.id, lease);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_secret_request_for_another_machine_is_refused_before_a_prompt() {
+        let (store, address) = secret_listener().await;
+        let body = br#"{"machine":"00000000-0000-0000-0000-000000000009","job":"job-1","purpose":"anything"}"#;
+        let (status, answer) = send(
+            address,
+            &head("POST", SECRET_REQUEST_PATH, Some(GOOD_TOKEN), body.len()),
+            body,
+        )
+        .await;
+        assert_eq!(status, 404, "{answer}");
+        assert!(
+            aerie_store::secret_leases::in_state(
+                store.pool(),
+                aerie_store::secret_leases::State::Pending
+            )
+            .await
+            .unwrap()
+            .is_empty(),
+            "a refused request must leave no lease"
         );
         store.close().await;
     }

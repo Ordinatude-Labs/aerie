@@ -34,6 +34,13 @@ pub async fn accept(
 ) -> Result<Lease> {
     let scope = Scope::parse(scope)?;
     let reference = reference.trim();
+    // A job may already have a lease for this secret: a caller asked before the job reached
+    // the machine, or a reconnect asked again. Reusing it keeps one prompt and one value.
+    if let Some(held) =
+        secret_leases::reusable(pool, machine_id, job_id, reference, scope, field).await?
+    {
+        return Ok(held);
+    }
     if reference.is_empty() {
         // A job may ask for "a database password" without naming a provider, and the owner
         // then types the value. The lease records the purpose as its subject.

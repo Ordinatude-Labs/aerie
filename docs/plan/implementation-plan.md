@@ -4411,6 +4411,7 @@ notification channel, and where fuzzing runs — are decided in
 | 194 | Every `--secret` declaration was split at the colon inside `secret://`, so no reference could be declared at all. | `declared_secrets` used `split_once(':')` to separate the reference from the scope, and a reference begins `secret://`, so `secret://vault/db#password` became the reference `secret` and the scope `//vault/db#password`: every real declaration was refused, and the one shape that worked was a reference with no scheme. The commit that shipped it had no test of the parser, which is why the gate was green. The split now scans the colons after the scheme and takes the first one whose head is `-` or a parseable reference; the word after it must be `stdin`, `fd`, or `file`, and a misspelling is refused by name instead of being folded into the path — so `secret://vault/db#token:mqueue` says what is wrong rather than running as standard input. A parser test covers the three scopes, the default, a reference with no provider, and four declarations that must be refused; a second test proves the declaration survives the round trip to the listener, since a field dropped in serialisation would look like a job that asked for nothing. | 7.21, 7.49.166 |
 | 195 | A job that printed its own secret put the value in the job's output, so the injection's care stopped at the child. | Plan 7.21 requires that stdout and stderr be scanned for the value before streaming, and the injection shipped without it: the value was kept out of argv, the environment, and every log the agent writes, and a child that echoed its input defeated all of it in one line — and the output is stored in the job's rows, sent to the hub, and read by a model. `crates/agent/src/redact_value.rs` removes the value from each chunk before the store and before the event, replacing it with `[REDACTED]`. It covers the raw bytes, hex in either case, base64 with and without padding, base64url, and percent-encoding in either case — the forms a program produces without trying — and it holds back the last `longest form - 1` bytes of a chunk so a value split across two reads is still found, which is the case a per-chunk scan misses. The raw form is removed from two bytes, the encoded forms are added from eight, and a form longer than 4 KiB is not a pattern because the hold-back is also a delay. `RunnerEvent::Chunk` and `JobOutput` carry `redacted`, so a reader knows the output is not the whole of what the child printed. Nine unit tests on the redactor, including a value split across chunks, every encoding, a repeated value, a value too short to distinguish, and a held tail that turns out not to match; the four injection tests now prove delivery by hashing what the child read, because a test that printed the value could no longer tell delivery from redaction. | 7.21, 7.49.167 |
 | 196 | A job could wait for a secret that nobody could see, because the prompt was a command line on the hub's machine. | The phase row said the setup form and the prompt were not built, and the lease path shipped with `aerie-hub secret lease list` as the only way to see a request. `GET /admin/secrets` returns the providers with their kind, host or path, allowlist, rate limit, and last health, and the pending requests with their purpose, machine, job, scope, variable, and waiting time. `ui/src/views/SecretsView.vue` is the page: a banner that counts the waiting jobs and says nothing starts until one is answered, one card per request with the `secret lease allow` and `secret lease refuse` commands filled in, and a provider table with the health chip. It takes no value and has no button that answers anything: the admin surface is read only because a browser tab is the easiest thing to leave open, and a field that took a secret would put the value in a tab's memory and history. For the same reason there is no provider form yet, which is the part of the phase row this does not close. Five view tests, including one that asserts the page has no input and no button at all, and a hub test that the route never carries a sealed credential. | 7.21, 7.49.168 |
+| 197 | A model could not ask for a secret, because there was no route for it to call. | §7.21 makes `request_secret` the model's tool, and this hub is an OpenAI-compatible endpoint that answers a proposal and leaves execution to the client, so there was no place to add it: the lease path only accepted a request over an agent's session, from a job that had already reached a machine. Two routes exist now. `POST /v1/secrets/request` takes `{machine, job, reference, scope, field, purpose}`, checks the machine and the job before a person is asked, creates the lease, and answers `201 {lease, state}`; `GET /v1/secrets/leases/<id>` reports the state and never the value. The scope defaults to `fd`, because a caller that does not know what the program expects is more likely to be right with a descriptor than with a standard input the program may already use. `aerie_store::secret_leases::reusable` makes a second request for the same secret of the same job the same lease, so the agent adopts the one the tool created and the owner is asked once. The tool schema is in `docs/components/secrets.md` for a client to offer, and two API tests cover the request, the state, the reuse, and the refusal that leaves no lease. | 7.21, 7.49.169 |
 
 
 
@@ -11473,3 +11474,44 @@ prompt — and this row does not pretend to have made it.
 **What a reader of the page learns.** Which providers this hub can resolve and whether they last
 answered; what a job is asking for and why; how long it has waited; and how to answer it. Which is
 everything except the value, and the value is the only thing that must not be there.
+
+#### 7.49.169 The tool that had nowhere to run
+
+§7.21 says the agent determines that it needs a secret and calls `request_secret`. This
+architecture has no agent that executes tools: the hub is an OpenAI-compatible endpoint, it
+answers a proposal, and the client decides what to do with it. So the tool cannot be a function
+inside the hub — there is nothing to call. It has to be a route the client calls with the
+arguments the model produced, and the answer has to be the shape the plan allows a model to see:
+"secret granted, lease <id>, injected as <scope>".
+
+**Two routes.** `POST /v1/secrets/request` takes the machine, the job, an optional reference, an
+optional scope and variable, and the purpose. It checks that the machine is an identifier the
+store knows and that the job names something, so a typo becomes a refusal rather than a prompt
+somebody has to read and deny. Then it creates the lease through the same `accept` the agent's
+frame uses, and answers `201` with the lease and its state. `GET /v1/secrets/leases/<id>` reports
+the state — `pending`, `granted`, `denied`, `expired`, `used` — and never the value; the value
+does not exist in either response, and cannot, because the owner has not typed it yet.
+
+**One lease, not two.** The interesting failure was not the route but the collision: a caller asks
+before the job runs, and the agent asks again when the job reaches the machine. Two leases means
+two prompts, and worse, the value delivered for the first lease would never be spent by the job
+that holds the second. `secret_leases::reusable` finds the lease a job already has for one
+secret — machine, job, reference, scope, and variable, newest first, still pending or granted and
+not expired — and `accept` returns it instead of creating another. A lease that was denied,
+expired, or used is not reusable: an owner's refusal is not undone by the next request.
+
+**The default scope is a descriptor.** A caller that does not know what the program expects is
+more likely to be right with `fd` than with a standard input the program may already read. The
+default is set in one function so the route and its documentation cannot drift.
+
+**What the tests prove.** Two API tests: a request becomes a pending lease whose answer carries no
+value, the state route reports the same lease before any answer, and the agent's later request
+finds that lease; and a request for a machine the store does not know answers 404 and leaves no
+lease behind, which is the difference between a refusal and a prompt. One store test covers the
+reuse rule and the three states that must not be reused.
+
+**What this does not do.** It does not wait. The plan's flow pauses the job and shows a prompt;
+here the caller polls the state route, and the pause is the agent's, which holds the job until the
+answer arrives. It also does not extend the request past the owner's command line: the route
+creates the question, and answering it is still `aerie-hub secret lease allow`. An interface that
+could answer would be the write the read-only admin surface does not have (§7.49.168).

@@ -48,11 +48,48 @@ several backends, and a generic `secret://<provider>/<path>` reference.
 - The KeePass and cloud-manager backends. Each record can be created and each reference
   is refused with the reason `not built`, rather than failing as though the credential
   were wrong.
-- The model's `request_secret` tool. The path is a job's declaration, not a model's call:
-  `aerie-hub run --secret <reference>:fd:AERIE_SECRET_FD` declares it before the job is queued.
 - The setup form. The interface shows the providers and the queue — see below — and adding a
   provider or answering a request stays on the command line, because the admin surface is read
   only on purpose.
+
+## The tool a model calls
+
+This hub is an OpenAI-compatible endpoint: it answers a proposal and the client executes it, so
+`request_secret` is a route the client calls rather than a function this process runs. The tool
+schema a client offers the model:
+
+```json
+{
+  "type": "function",
+  "function": {
+    "name": "request_secret",
+    "description": "Ask the owner for a secret that one job needs. Returns a lease and its state. Never returns the value; the job receives it when it runs.",
+    "parameters": {
+      "type": "object",
+      "required": ["machine", "job", "purpose"],
+      "properties": {
+        "machine": { "type": "string", "description": "The machine whose job needs it." },
+        "job": { "type": "string", "description": "The job that needs it." },
+        "reference": { "type": "string", "description": "A secret:// reference, or empty when only the purpose is known." },
+        "scope": { "type": "string", "enum": ["fd", "stdin", "file"], "description": "How the value reaches the child. fd is the default." },
+        "field": { "type": "string", "description": "The variable that holds the descriptor number or the file path." },
+        "purpose": { "type": "string", "description": "One line the owner reads before answering." }
+      }
+    }
+  }
+}
+```
+
+The client sends the call to `POST /v1/secrets/request` with an API key, and gets back `201` with
+`{lease, state, machine, job, scope, field}`. `GET /v1/secrets/leases/<lease>` reports the state —
+`pending`, `granted`, `denied`, `expired`, or `used` — and never the value. The tool's answer to
+the model is "secret granted, lease <id>, injected as <scope>", which is the whole of what the plan
+allows a model to know (§7.21).
+
+A request for the same secret of the same job is the same lease: the agent asks when the job
+reaches the machine, and `aerie_store::secret_leases::reusable` finds the lease the tool already
+created, so the owner is asked once and the value delivered for that lease is the one the job
+spends.
 
 ## The interface panel
 
