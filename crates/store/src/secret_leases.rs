@@ -24,6 +24,12 @@ pub const DEFAULT_TTL_SECS: i64 = 300;
 /// How the value is handed to the child.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Scope {
+    /// On an inherited descriptor, whose number the child reads from a variable.
+    ///
+    /// This is the scope to reach for: it leaves the child's standard input free, it puts
+    /// nothing on disk, and the value is the only thing on the descriptor. Plan 7.21 lists it
+    /// first.
+    Fd,
     /// Written to the child's standard input, which is a pipe.
     Stdin,
     /// Written to a file that the child is told about, and deleted when the job ends.
@@ -35,6 +41,7 @@ impl Scope {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Fd => "fd",
             Self::Stdin => "stdin",
             Self::File => "file",
         }
@@ -47,10 +54,11 @@ impl Scope {
     /// Returns [`AerieError::Invalid`] for a name that is not a scope.
     pub fn parse(text: &str) -> Result<Self> {
         match text {
+            "fd" => Ok(Self::Fd),
             "stdin" => Ok(Self::Stdin),
             "file" => Ok(Self::File),
             other => Err(AerieError::Invalid(format!(
-                "{other:?} is not a secret scope; the scopes are stdin and file"
+                "{other:?} is not a secret scope; the scopes are fd, stdin, and file"
             ))),
         }
     }
@@ -483,6 +491,20 @@ mod tests {
                 .await
                 .unwrap();
         assert!(sealed.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_descriptor_scope_is_a_scope_the_table_accepts() {
+        // The table used to allow only `stdin` and `file`, so a `fd` declaration became a
+        // lease the store refused and a job that failed on the machine. The constraint and the
+        // enum have to agree, and this is the test that says so.
+        let store = store().await;
+        let mut lease = new_lease();
+        lease.scope = Scope::Fd;
+        let held = request(store.pool(), &lease).await.unwrap();
+        assert_eq!(held.scope, Scope::Fd);
+        assert_eq!(Scope::parse("fd").unwrap(), Scope::Fd);
+        assert_eq!(Scope::Fd.as_str(), "fd");
     }
 
     #[tokio::test]

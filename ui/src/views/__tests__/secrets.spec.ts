@@ -1,0 +1,111 @@
+import { describe, expect, it } from 'vitest'
+import { flushPromises, mount } from '@vue/test-utils'
+import SecretsView from '../SecretsView.vue'
+import { vuetify } from '../../plugins/vuetify'
+import type { AdminClient, AdminSecrets } from '../../api/admin'
+
+function page(overrides: Partial<AdminSecrets> = {}): AdminSecrets {
+  return {
+    providers: [
+      {
+        name: 'vault',
+        kind: 'vault',
+        enabled: true,
+        host: '127.0.0.1:8200',
+        path: '',
+        allowed_vaults: ['db'],
+        allowed_items: [],
+        rate_limit_per_min: 30,
+        health: { status: 'ok', at: 1_700_000_000, error_class: '', latency_ms: 4 },
+      },
+    ],
+    requests: [
+      {
+        lease: 'lease-1',
+        machine: 'm-1',
+        job: 'job-1',
+        reference: 'secret://vault/db#password',
+        scope: 'fd',
+        field: 'AERIE_SECRET_FD',
+        purpose: 'the migration needs the database password',
+        requested_at: 1_700_000_000,
+        waiting_secs: 12,
+      },
+    ],
+    ...overrides,
+  }
+}
+
+function fakeClient(secrets: AdminSecrets): AdminClient {
+  return {
+    status: () => Promise.reject(new Error('the secrets page does not read the status')),
+    machines: () => Promise.reject(new Error('the secrets page does not read machines')),
+    desktops: () => Promise.reject(new Error('the secrets page does not read desktops')),
+    jobs: () => Promise.reject(new Error('the secrets page does not read jobs')),
+    audit: () => Promise.reject(new Error('the secrets page does not read the audit log')),
+    teams: () => Promise.reject(new Error('the secrets page does not read teams')),
+    secrets: () => Promise.resolve(secrets),
+  }
+}
+
+async function mountView(client: AdminClient): Promise<ReturnType<typeof mount>> {
+  const wrapper = mount(SecretsView, {
+    props: { client },
+    global: { plugins: [vuetify] },
+  })
+  await flushPromises()
+  return wrapper
+}
+
+describe('the secrets view', () => {
+  it('names the request, its scope, and the command that answers it', async () => {
+    const wrapper = await mountView(fakeClient(page()))
+    const text = wrapper.text()
+    expect(text).toContain('the migration needs the database password')
+    expect(text).toContain('m-1')
+    expect(text).toContain('job-1')
+    expect(text).toContain('fd')
+    expect(text).toContain('AERIE_SECRET_FD')
+    expect(text).toContain('waiting 12 s')
+    expect(wrapper.find('[data-test="secrets-allow-command"]').text()).toContain(
+      'aerie-hub secret lease allow lease-1 --value-stdin',
+    )
+    expect(wrapper.find('[data-test="secrets-refuse-command"]').text()).toContain(
+      'secret lease refuse lease-1',
+    )
+  })
+
+  it('says a number of waiting jobs, and that nothing starts until one is answered', async () => {
+    const wrapper = await mountView(fakeClient(page()))
+    const banner = wrapper.find('[data-test="secrets-waiting"]')
+    expect(banner.text()).toContain('1 job is waiting')
+    expect(banner.text()).toContain('does not start until somebody answers')
+  })
+
+  it('shows each provider with its health and its allowlist', async () => {
+    const wrapper = await mountView(fakeClient(page()))
+    const row = wrapper.find('[data-test="secrets-provider"]')
+    expect(row.text()).toContain('vault')
+    expect(row.text()).toContain('127.0.0.1:8200')
+    expect(row.text()).toContain('db')
+    expect(wrapper.find('[data-test="secrets-health"]').text()).toBe('ok')
+  })
+
+  it('has no field that takes a value and no button that allows one', async () => {
+    // The page reads. A field bound to a secret, or a button that answered a request, would be
+    // the one write on a surface that is read-only on purpose.
+    const wrapper = await mountView(fakeClient(page()))
+    const fields = wrapper.findAll('input')
+    expect(fields.length).toBe(0)
+    const buttons = wrapper.findAll('button')
+    expect(buttons.length).toBe(0)
+  })
+
+  it('says what is missing when nothing is waiting and no provider exists', async () => {
+    const wrapper = await mountView(fakeClient(page({ providers: [], requests: [] })))
+    expect(wrapper.find('[data-test="secrets-none-waiting"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="secrets-no-providers"]').text()).toContain(
+      'aerie-hub secret add',
+    )
+  })
+})

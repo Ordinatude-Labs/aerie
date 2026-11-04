@@ -38,6 +38,12 @@ import { RouterView } from 'vue-router'
         >
           Teams
         </VBtn>
+        <VBtn
+          to="/secrets"
+          variant="text"
+        >
+          Secrets
+        </VBtn>
       </div>
     </VAppBar>
     <VMain>

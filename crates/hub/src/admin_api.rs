@@ -30,6 +30,9 @@ pub const JOBS: &str = "/admin/jobs";
 /// The path of the audit route.
 pub const AUDIT: &str = "/admin/audit";
 
+/// The path of the secrets route.
+pub const SECRETS: &str = "/admin/secrets";
+
 /// How many rows a list route returns at most.
 pub const MAX_ROWS: i64 = 100;
 
@@ -57,8 +60,69 @@ pub async fn route(pool: &AnyPool, path: &str) -> Result<Option<Answer>> {
         TEAMS => Ok(Some(teams(pool).await?)),
         JOBS => Ok(Some(jobs(pool).await?)),
         AUDIT => Ok(Some(audit(pool).await?)),
+        SECRETS => Ok(Some(secrets(pool).await?)),
         _ => Ok(None),
     }
+}
+
+/// The secret providers and the requests that are waiting for an answer.
+///
+/// The page that reads this exists so an owner can see what a machine is asking for without
+/// logging into the machine. Two things are deliberately absent.
+///
+/// The answer is not a route. This surface is read only, and a form that typed a secret into a
+/// browser tab would be the one write on it: a tab left open would then be able to allow a
+/// request, and a route that stored a provider credential would be able to add a provider whose
+/// host is somebody else's. The command to answer is printed instead, and the operator runs it
+/// where the value never touches a page.
+///
+/// Nothing here holds a value. A provider is named by its kind, its host or path, its allowlist,
+/// and its last health status; its sealed credential is not read. A pending request is named by
+/// its purpose, its machine, its job, and its scope; the value does not exist yet, which is what
+/// `pending` means.
+async fn secrets(pool: &AnyPool) -> Result<Answer> {
+    let mut providers = Vec::new();
+    for provider in aerie_store::secrets::list(pool).await? {
+        let health = aerie_store::secrets::latest_health(pool, &provider.name).await?;
+        providers.push(json!({
+            "name": provider.name,
+            "kind": provider.kind.as_str(),
+            "enabled": provider.enabled,
+            "host": provider.host,
+            "path": provider.path,
+            "allowed_vaults": provider.allowed_vaults,
+            "allowed_items": provider.allowed_items,
+            "rate_limit_per_min": provider.rate_limit_per_min,
+            "health": health.map(|health| json!({
+                "status": health.status.as_str(),
+                "at": health.checked_at,
+                "error_class": health.error_class,
+                "latency_ms": health.latency_ms,
+            })),
+        }));
+    }
+    let now = aerie_core::now_unix();
+    let mut requests = Vec::new();
+    for lease in
+        aerie_store::secret_leases::in_state(pool, aerie_store::secret_leases::State::Pending)
+            .await?
+    {
+        requests.push(json!({
+            "lease": lease.id,
+            "machine": lease.machine_id,
+            "job": lease.job_id,
+            "reference": lease.reference,
+            "scope": lease.scope.as_str(),
+            "field": lease.field,
+            "purpose": lease.purpose,
+            "requested_at": lease.requested_at,
+            "waiting_secs": now.saturating_sub(lease.requested_at),
+        }));
+    }
+    Ok(Answer {
+        status: 200,
+        body: json!({ "providers": providers, "requests": requests }),
+    })
 }
 
 /// Every team with its members, its invitations, and its roles.
@@ -362,6 +426,73 @@ mod tests {
         assert_eq!(row["id"], "m1");
         assert_eq!(row["held"]["reason"], "drill");
         assert_eq!(row["integrity"], "ab12");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_secret_route_names_the_queue_and_never_a_credential() {
+        let store = Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        aerie_store::test_support::insert_machine(store.pool(), "m-1").await;
+        let sealer =
+            aerie_store::SecretStore::new(&aerie_store::MasterKey::from_bytes([3u8; 32])).unwrap();
+        let sealed = sealer.seal("provider-credential").unwrap();
+        aerie_store::secrets::create(
+            store.pool(),
+            &aerie_store::secrets::NewProvider {
+                name: "vault",
+                kind: aerie_store::secrets::Kind::Vault,
+                auth_mode: "",
+                sealed_credential: &sealed,
+                path: "",
+                host: "127.0.0.1:8200",
+                allowed_vaults: &["db".to_owned()],
+                allowed_items: &[],
+                rate_limit_per_min: 30,
+                created_by: None,
+            },
+        )
+        .await
+        .unwrap();
+        aerie_store::secret_leases::request(
+            store.pool(),
+            &aerie_store::secret_leases::NewLease {
+                machine_id: "m-1",
+                job_id: "job-1",
+                reference: "secret://vault/db#password",
+                scope: aerie_store::secret_leases::Scope::Fd,
+                field: "AERIE_SECRET_FD",
+                purpose: "the migration needs the database password",
+                requested_by: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let answer = route(store.pool(), SECRETS).await.unwrap().unwrap();
+        assert_eq!(answer.status, 200);
+        let providers = answer.body["providers"].as_array().unwrap();
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0]["name"], "vault");
+        assert_eq!(providers[0]["kind"], "vault");
+        assert_eq!(providers[0]["allowed_vaults"][0], "db");
+        let requests = answer.body["requests"].as_array().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["scope"], "fd");
+        assert_eq!(requests[0]["field"], "AERIE_SECRET_FD");
+        assert!(
+            requests[0]["purpose"]
+                .as_str()
+                .unwrap()
+                .contains("database password")
+        );
+
+        // What a page must never carry: the sealed credential, and any value at all.
+        let text = answer.body.to_string();
+        assert!(!text.contains("provider-credential"), "{text}");
+        assert!(!text.contains(&sealed), "{text}");
         store.close().await;
     }
 

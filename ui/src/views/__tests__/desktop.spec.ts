@@ -90,6 +90,7 @@ function machineClient(desktops: AdminDesktop[] = [liveDesktop]): AdminClient {
       ]),
     jobs: () => Promise.resolve([]),
     audit: () => Promise.resolve([]),
+    secrets: () => Promise.reject(new Error('this page does not read secrets')),
     teams: () => Promise.resolve([]),
     desktops: () => Promise.resolve(desktops),
   }

@@ -54,6 +54,7 @@ function fakeClient(overrides: Partial<AdminClient> = {}): AdminClient {
           detail: {},
         },
       ]),
+    secrets: () => Promise.reject(new Error('this page does not read secrets')),
     teams: () => Promise.resolve([]),
     ...overrides,
   }

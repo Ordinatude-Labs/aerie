@@ -4410,6 +4410,7 @@ notification channel, and where fuzzing runs — are decided in
 | 193 | The build claimed plan 7.21's preferred injection was impossible, and the injector in the same workspace already did it. | The story for §7.49.164 said a chosen descriptor needs `pre_exec` and that `unsafe_code = "forbid"` rules it out, so the agent shipped two scopes and called the third unbuildable. `crates/hub/src/inject.rs` had been passing a secret on an inherited descriptor since §7.49.120 without `unsafe`: a pipe created without `CLOEXEC` survives `exec`, and the descriptor's number travels in `AERIE_SECRET_FD`. The agent now has the same scope as `fd`: `SecretDescriptors` creates the pipe without `CLOEXEC`, writes the value, closes the write end before the spawn, puts the number in the variable the declaration names, and drops its own read end once the child exists. No descriptor is assumed to be 3 and nothing is guessed. The value is capped at 16 KiB with a message that names the file scope, because a pipe write before the child exists would block. Three tests: a child reads `<$AERIE_SECRET_FD` and proves the value is not in its environment, its argument list, or its standard input; two declarations arrive on two descriptors; and the guard keeps its read end until the spawn and refuses a value larger than a pipe. `--secret <ref>:fd:AERIE_SECRET_FD` is the surface, and the scope set is now `fd`, `stdin`, and `file`. | 7.21, 7.49.165 |
 | 194 | Every `--secret` declaration was split at the colon inside `secret://`, so no reference could be declared at all. | `declared_secrets` used `split_once(':')` to separate the reference from the scope, and a reference begins `secret://`, so `secret://vault/db#password` became the reference `secret` and the scope `//vault/db#password`: every real declaration was refused, and the one shape that worked was a reference with no scheme. The commit that shipped it had no test of the parser, which is why the gate was green. The split now scans the colons after the scheme and takes the first one whose head is `-` or a parseable reference; the word after it must be `stdin`, `fd`, or `file`, and a misspelling is refused by name instead of being folded into the path — so `secret://vault/db#token:mqueue` says what is wrong rather than running as standard input. A parser test covers the three scopes, the default, a reference with no provider, and four declarations that must be refused; a second test proves the declaration survives the round trip to the listener, since a field dropped in serialisation would look like a job that asked for nothing. | 7.21, 7.49.166 |
 | 195 | A job that printed its own secret put the value in the job's output, so the injection's care stopped at the child. | Plan 7.21 requires that stdout and stderr be scanned for the value before streaming, and the injection shipped without it: the value was kept out of argv, the environment, and every log the agent writes, and a child that echoed its input defeated all of it in one line — and the output is stored in the job's rows, sent to the hub, and read by a model. `crates/agent/src/redact_value.rs` removes the value from each chunk before the store and before the event, replacing it with `[REDACTED]`. It covers the raw bytes, hex in either case, base64 with and without padding, base64url, and percent-encoding in either case — the forms a program produces without trying — and it holds back the last `longest form - 1` bytes of a chunk so a value split across two reads is still found, which is the case a per-chunk scan misses. The raw form is removed from two bytes, the encoded forms are added from eight, and a form longer than 4 KiB is not a pattern because the hold-back is also a delay. `RunnerEvent::Chunk` and `JobOutput` carry `redacted`, so a reader knows the output is not the whole of what the child printed. Nine unit tests on the redactor, including a value split across chunks, every encoding, a repeated value, a value too short to distinguish, and a held tail that turns out not to match; the four injection tests now prove delivery by hashing what the child read, because a test that printed the value could no longer tell delivery from redaction. | 7.21, 7.49.167 |
+| 196 | A job could wait for a secret that nobody could see, because the prompt was a command line on the hub's machine. | The phase row said the setup form and the prompt were not built, and the lease path shipped with `aerie-hub secret lease list` as the only way to see a request. `GET /admin/secrets` returns the providers with their kind, host or path, allowlist, rate limit, and last health, and the pending requests with their purpose, machine, job, scope, variable, and waiting time. `ui/src/views/SecretsView.vue` is the page: a banner that counts the waiting jobs and says nothing starts until one is answered, one card per request with the `secret lease allow` and `secret lease refuse` commands filled in, and a provider table with the health chip. It takes no value and has no button that answers anything: the admin surface is read only because a browser tab is the easiest thing to leave open, and a field that took a secret would put the value in a tab's memory and history. For the same reason there is no provider form yet, which is the part of the phase row this does not close. Five view tests, including one that asserts the page has no input and no button at all, and a hub test that the route never carries a sealed credential. | 7.21, 7.49.168 |
 
 
 
@@ -11436,3 +11437,39 @@ output would have hidden it.
 the value out of the *hub's* copy of anything else — a model's context, an artefact, or a
 conversation — because the hub never receives the value in the first place. The interface prompt
 and the model's `request_secret` tool are still to come.
+
+#### 7.49.168 The request that nobody could see
+
+The lease path works: a job declares a secret, the hub records a pending lease, the dispatcher
+sends the value once the owner answers. The owner's view of all that was `aerie-hub secret lease
+list` on the hub's own machine, so a request from a machine in another room was a line in a
+terminal somebody had to remember to look at. The plan's own words are "the hub pauses the job and
+shows a secure prompt in the authenticated UI".
+
+**What the page is.** `GET /admin/secrets` returns the providers — kind, host or path, allowlist,
+rate limit, last health — and the pending requests — purpose, machine, job, scope, variable,
+waiting time. `SecretsView.vue` shows both: a banner that counts the waiting jobs and says the job
+does not start until one is answered, a card per request with the exact `secret lease allow` and
+`secret lease refuse` commands, and a provider table with a health chip.
+
+**What the page is not, and why that is the harder decision.** It does not accept a value, and it
+has no button that answers a request. The admin surface is read only — every route there is a
+`GET`, and the hub refuses a `POST` to `/admin/` with a sentence that names the command line — and
+that rule was written for a reason a secret makes sharper rather than weaker: a browser tab is the
+easiest thing in this system to leave open, and the two writes that matter here are "hand over the
+value" and "decide where a value may come from". A field bound to a secret would also put the
+value into the tab's memory, its history, and whatever the browser does with form fields.
+
+So the page shows the command. The operator runs it where the value is, pipes it on standard
+input, and `secret.granted` names the account. One test asserts the page has no `input` and no
+`button` at all, which is a strange test to write and the only one that keeps a well-meaning
+change from adding one.
+
+**The part that is not built.** The setup form. Adding a provider is a state change with the same
+argument against it, and the phase row keeps saying so. Making that form safe needs its own
+decision — a write route with a confirmation that is not a session cookie, or a desktop-app
+prompt — and this row does not pretend to have made it.
+
+**What a reader of the page learns.** Which providers this hub can resolve and whether they last
+answered; what a job is asking for and why; how long it has waited; and how to answer it. Which is
+everything except the value, and the value is the only thing that must not be there.

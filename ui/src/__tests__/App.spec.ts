@@ -3,7 +3,7 @@ import { mount } from '@vue/test-utils'
 import App from '../App.vue'
 import { vuetify } from '../plugins/vuetify'
 import { phaseStatus } from '../status'
-import { router } from '../router'
+import { router, routes } from '../router'
 
 async function mountApp(): Promise<ReturnType<typeof mount>> {
   await router.push('/')
@@ -21,6 +21,19 @@ describe('App', () => {
     const wrapper = await mountApp()
     for (const line of phaseStatus) {
       expect(wrapper.text()).toContain(line.value)
+    }
+  })
+
+  it('offers a way into every page the router serves', async () => {
+    // A page nobody can reach is a page nobody uses, and the rule is about the router rather
+    // than a list written twice: every route without a parameter needs a link in the bar.
+    const wrapper = await mountApp()
+    const links = wrapper.findAll('a').map((link) => link.attributes('href') ?? '')
+    for (const route of routes) {
+      if (route.path.includes(':')) {
+        continue
+      }
+      expect(links).toContain(route.path)
     }
   })
 

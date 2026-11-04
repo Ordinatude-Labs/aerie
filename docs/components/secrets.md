@@ -49,8 +49,29 @@ several backends, and a generic `secret://<provider>/<path>` reference.
   is refused with the reason `not built`, rather than failing as though the credential
   were wrong.
 - The model's `request_secret` tool. The path is a job's declaration, not a model's call:
-  `aerie-hub run --secret <reference>:stdin` declares it before the job is queued.
-- The setup form and the health display in the interface.
+  `aerie-hub run --secret <reference>:fd:AERIE_SECRET_FD` declares it before the job is queued.
+- The setup form. The interface shows the providers and the queue — see below — and adding a
+  provider or answering a request stays on the command line, because the admin surface is read
+  only on purpose.
+
+## The interface panel
+
+`/admin/secrets` is a read: the providers with their kind, host or path, allowlist, and last
+health, and the requests that are waiting for an answer with their purpose, machine, job, scope,
+variable, and how long they have waited. The page in `ui/src/views/SecretsView.vue` shows both
+and, for each waiting request, prints the command that answers it with the lease identifier
+filled in.
+
+It does not take a value, and that is a decision and not an omission. The admin routes are reads
+because a browser tab is the easiest thing in this system to leave open; a field that accepted a
+secret would put the value in a tab's memory and its history, and a button that answered a
+request would put the ability to allow a secret into any tab somebody forgot to close. The
+operator runs `aerie-hub secret lease allow <id> --value-stdin` instead, and the audit chain
+names who allowed it.
+
+The same reason is why there is no provider form: adding a provider is a decision about where a
+value may come from, and a form that stored a credential through a browser tab is the one write
+that could quietly redirect every later request to somebody else's host.
 
 ## A secret that a job needs
 

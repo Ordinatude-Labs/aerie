@@ -284,6 +284,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_descriptor_scope_reaches_a_pending_lease() {
+        // The whole chain from a declaration to a lease: `fd` must survive the parse, because a
+        // scope the store does not know is a request the hub answers with `denied`.
+        let (dir, store, _owner) = store().await;
+        key_file(dir.path());
+        let lease = accept(
+            store.pool(),
+            "m-1",
+            "job-1",
+            "",
+            "fd",
+            "AERIE_SECRET_FD",
+            "the job needs a token",
+        )
+        .await
+        .unwrap();
+        assert_eq!(lease.scope, Scope::Fd);
+        assert_eq!(lease.field, "AERIE_SECRET_FD");
+    }
+
+    #[tokio::test]
     async fn a_reference_no_provider_serves_is_refused_before_anybody_is_asked() {
         let (dir, store, _owner) = store().await;
         key_file(dir.path());

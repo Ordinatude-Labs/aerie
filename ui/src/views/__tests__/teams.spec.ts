@@ -48,6 +48,7 @@ function fakeClient(teams: AdminTeam[]): AdminClient {
     desktops: () => Promise.reject(new Error('the teams page does not read desktops')),
     jobs: () => Promise.reject(new Error('the teams page does not read jobs')),
     audit: () => Promise.reject(new Error('the teams page does not read the audit log')),
+    secrets: () => Promise.reject(new Error('this page does not read secrets')),
     teams: () => Promise.resolve(teams),
   }
 }

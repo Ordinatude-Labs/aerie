@@ -106,6 +106,50 @@ export interface AdminTeam {
   roles: AdminTeamRole[]
 }
 
+/** One secret provider, as the interface shows it. The credential is never here. */
+export interface AdminSecretProvider {
+  name: string
+  /** The backend: `age`, `vault`, `bitwarden`, `onepassword`, and so on. */
+  kind: string
+  enabled: boolean
+  /** The host of a network backend, or empty. */
+  host: string
+  /** The path of a local backend, or empty. */
+  path: string
+  allowed_vaults: string[]
+  allowed_items: string[]
+  rate_limit_per_min: number
+  /** The last check, or null when it was never checked. */
+  health: {
+    status: string
+    at: number
+    error_class: string
+    latency_ms: number
+  } | null
+}
+
+/** One secret a job asked for, waiting for an answer. There is no value yet. */
+export interface AdminSecretRequest {
+  lease: string
+  machine: string
+  job: string
+  /** The `secret://` reference, or empty when the job named only a purpose. */
+  reference: string
+  /** How the value will be handed to the child: `fd`, `stdin`, or `file`. */
+  scope: string
+  /** The variable the child reads, for `fd` and `file`. */
+  field: string
+  purpose: string
+  requested_at: number
+  waiting_secs: number
+}
+
+/** The secrets page: the providers, and the queue of requests. */
+export interface AdminSecrets {
+  providers: AdminSecretProvider[]
+  requests: AdminSecretRequest[]
+}
+
 /** The client that the security view uses. */
 export interface AdminClient {
   status(): Promise<AdminStatus>
@@ -114,6 +158,7 @@ export interface AdminClient {
   jobs(): Promise<AdminJob[]>
   audit(limit?: number): Promise<AdminAuditRow[]>
   teams(): Promise<AdminTeam[]>
+  secrets(): Promise<AdminSecrets>
 }
 
 /** The options for the HTTP admin client. */
@@ -196,6 +241,9 @@ export function createHttpAdminClient(options: HttpAdminClientOptions): AdminCli
         '/admin/jobs',
       )
       return body.jobs
+    },
+    async secrets() {
+      return read<AdminSecrets>(doFetch, base, options.token, '/admin/secrets')
     },
     async teams() {
       const body = await read<{ teams: AdminTeam[] }>(
