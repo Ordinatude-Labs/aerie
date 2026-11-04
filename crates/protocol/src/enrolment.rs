@@ -75,7 +75,16 @@ mod tests {
         };
         let text = format!("{receipt:?}");
         assert!(text.contains("[redacted]"));
-        assert!(!text.contains("abab"));
+        // The whole secret must be absent, and this is the value that must be absent rather
+        // than a four-character piece of it: the machine identifier is a random hex string,
+        // and "abab" appears in one by chance about once in two thousand runs. An assertion
+        // that fails when the secret is safe is a test that reports the wrong problem.
+        assert!(
+            !text.contains(&receipt.secret),
+            "the debug form published the secret: {text}"
+        );
+        // A prefix would be a leak too, so the first sixteen characters are checked as well.
+        assert!(!text.contains(&receipt.secret[..16]), "{text}");
     }
 
     #[test]

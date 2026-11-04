@@ -4375,6 +4375,7 @@ notification channel, and where fuzzing runs — are decided in
 | 180 | A paired hub could not see which projects a team shares, and sharing a project made its name visible without saying so. | §7.45.10 makes a project name the artifact a team may show and keeps everything else behind a binding, and nothing implemented that: `share_project` set the team and left `visibility` at `private`, with no command to change it and no way for a peer to read the result. `aerie-hub project visibility <name> team|private` is the second decision, and it refuses `team` for a project in no team, the same rule conversations already follow. The `team.projects` body answers with the names of the `team`-visible projects of the team on the **peer's own row**, so a peer cannot ask about a team it was not paired for — there is no field for it on purpose — and the query filters on the level rather than trusting the caller. The answer carries names and nothing else: no identifiers, no repository, no budget, because a peer that wants work done delegates a job and a name is what a person reads. `peer projects` prints it. A store test proves a shared-but-private project stays hidden and one team's answer never holds another team's project; an API test drives the real listener, and the smoke run shows the name appear only after the level is set. | 7.45.9, 7.45.10, 7.49.152 |
 | 181 | A peer could see which projects a team shares and not whether anybody is reviewing them. | The project name was the only cross-hub fact, so a federated team could see that work existed and not whether it was being checked. `team.reviews` answers with one entry per team-visible project that has a process: the quorum, the required roles, and counts of assignments by state. The scope is the team on the peer's row, as it is for the project list, and `peer_visible_reviews` filters on visibility where the rows are read, so a project the team keeps private has no entry even though its process exists. The answer carries counts and role names and no member identifier: "how is the review going" and "who is reviewing" are different questions, and a pairing implies the first. A project with no process has no entry, because that is a fact the project list already carries. `peer reviews` prints it. Three tests: the store's, which proves a private project's review is invisible, that the counts are right, and that no member identifier appears; the API's, driving the real listener before and after the level is set and asserting no project or team identifier is in the answer; and the smoke run, which defines a process on the shared project and reads the counts from the peer. | 7.45.9, 7.45.10, 7.49.153 |
 | 182 | A desktop test assumed two sessions were opened in the same second. | `desktop::tests::the_recent_list_is_newest_first` opened two sessions, closed one, and asserted the answer sorted by identifier alone, on the stated assumption that both rows tie on `started_at` because they were written in the same second. `recent` sorts by `started_at DESC, id DESC`, so when the two rows fall either side of a second boundary the correct answer is the newer row first and the test's expectation is wrong — a coin flip decided by where the clock happened to be, and it came up the wrong way in a gate run that changed nothing in `desktop.rs`. The expectation is now built from the rows' own `started_at` and sorted by the contract the query implements, so the test asserts the rule instead of an assumption about the clock. | 7.49.154 |
+| 183 | A debug-form test failed when a random identifier happened to contain the pattern it searched for. | `enrolment::tests::the_debug_form_hides_the_secret` built a receipt with `"ab".repeat(32)` and asserted the debug text did not contain `abab`. The assertion is about the secret and the four characters are not the secret: the printed machine identifier is a random hex string, and a four-character window of a UUID contains `abab` about once in two thousand runs, so the test failed on a value that was safe. It now asserts the whole secret is absent, and its first sixteen characters with it, so a prefix would fail too. The two false-pass risks are different: the old form could pass on a Debug that printed a secret without that particular four characters, and the new one cannot. | 7.49.155 |
 
 
 
@@ -10913,3 +10914,25 @@ wrong.
 
 What it does not fix: any other test that leans on a clock. Only this one is known, and a sweep for the pattern would
 be its own row.
+
+#### 7.49.155 The pattern a random identifier contained
+
+`enrolment::tests::the_debug_form_hides_the_secret` built a receipt whose secret was `"ab".repeat(32)` and asserted
+that the hand-written `Debug` output did not contain `abab`. The debug form prints the machine identifier, and the
+machine identifier is a random UUID in hex: a four-character window of one contains `abab` about once in two thousand
+runs. One of those runs was a gate.
+
+**The assertion was about the wrong string.** The secret is 64 characters of `ab`, and `abab` is a pattern that appears
+in it — and in a great many other strings. The test now asserts that the *whole secret* is absent, and its first
+sixteen characters as well, so a `Debug` that printed a prefix would fail too. Both halves matter, because the two
+failure modes are opposite: the old form could fail on a safe value, and it could also pass on an unsafe one that
+printed a secret without that particular four characters.
+
+**This is the third test in three rows to assert something the data does not provide.** §7.49.143 ordered two holdout
+runs by a random identifier, §7.49.154 assumed where the clock was, and this one searched a random string for a
+pattern that belongs to the value it was protecting. The common shape is a test whose assertion is about a *sample*
+rather than about the *rule*, and the common fix is to assert the property the code promises: a stable order, a
+contract the query implements, and a value that must not appear.
+
+What is not built: a sweep for the pattern. Three have been found by gates, which is a poor discovery mechanism, and a
+search for assertions that name literal fragments of values the test itself generates would find the rest of them.
