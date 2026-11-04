@@ -1957,6 +1957,10 @@ async fn federation_message(pool: Option<&AnyPool>, raw: &[u8], end: usize) -> R
             Ok(answer) => json_response(200, &answer),
             Err(error) => json_response(200, &json!({"refused": error.message()})),
         },
+        "team.reviews" => match peer_reviews(pool, &envelope.fingerprint).await {
+            Ok(answer) => json_response(200, &answer),
+            Err(error) => json_response(200, &json!({"refused": error.message()})),
+        },
         "team.projects" => match peer_projects(pool, &envelope.fingerprint).await {
             Ok(answer) => json_response(200, &answer),
             Err(error) => json_response(200, &json!({"refused": error.message()})),
@@ -2002,6 +2006,32 @@ async fn peer_projects(pool: &AnyPool, fingerprint: &str) -> aerie_core::Result<
     let peer = aerie_store::federation::peer_by_fingerprint(pool, fingerprint).await?;
     let names = aerie_store::teams::peer_visible_projects(pool, &peer.team_id).await?;
     Ok(json!({"projects": names}))
+}
+
+/// Answers with the review state of the projects one peer's team may see.
+///
+/// Counts and role names. A peer can see that a project is shared, and asking how its review is
+/// going is the next question; asking who is reviewing is a different one, and this answer
+/// carries no member identifier. The team is the one on the peer's row, as it is for the project
+/// list, so the scope is decided by pairing.
+async fn peer_reviews(pool: &AnyPool, fingerprint: &str) -> aerie_core::Result<serde_json::Value> {
+    let peer = aerie_store::federation::peer_by_fingerprint(pool, fingerprint).await?;
+    let reviews = aerie_store::reviews::peer_visible_reviews(pool, &peer.team_id).await?;
+    let rows: Vec<serde_json::Value> = reviews
+        .iter()
+        .map(|review| {
+            json!({
+                "project": review.project,
+                "quorum": review.quorum,
+                "required_roles": review.required_roles,
+                "assignments": review.assignments,
+                "pending": review.pending,
+                "approved": review.approved,
+                "changes_requested": review.changes_requested,
+            })
+        })
+        .collect();
+    Ok(json!({"reviews": rows}))
 }
 
 /// What one peer asks another to run.
@@ -3975,6 +4005,96 @@ mod tests {
                 .await
                 .unwrap()
                 .is_empty()
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_peer_can_ask_how_a_shared_projects_review_stands_without_learning_who_reviews() {
+        let (store, _signing, address) = federation_listener().await;
+        let master = aerie_store::secret_store::MasterKey::from_bytes([7u8; 32]);
+        let (peer, _fingerprint) = pair_self(&store, &master, address).await;
+        let team: String = sqlx::query_scalar("SELECT team_id FROM peer_hubs WHERE id = $1")
+            .bind(&peer)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        let owner: String = sqlx::query_scalar("SELECT id FROM users LIMIT 1")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        let project = aerie_store::projects::create(store.pool(), "shared-one")
+            .await
+            .unwrap();
+        aerie_store::teams::share_project(store.pool(), &project.id, &team)
+            .await
+            .unwrap();
+        aerie_store::reviews::define(
+            store.pool(),
+            &aerie_store::reviews::NewProcess {
+                project_id: &project.id,
+                steps: &["review".to_owned()],
+                quorum: 2,
+                required_roles: &[],
+                holdout_required: false,
+                require_family_separation: false,
+                updated_by: &owner,
+            },
+        )
+        .await
+        .unwrap();
+
+        // Nothing is visible until the project is, which is what makes the level a decision.
+        let answer = crate::federation::send(
+            store.pool(),
+            &master,
+            &peer,
+            &crate::federation::reviews_body(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            answer.body["reviews"].to_string(),
+            "[]",
+            "a private project's review was shown: {:?}",
+            answer.body
+        );
+
+        aerie_store::teams::set_project_visibility(
+            store.pool(),
+            &project.id,
+            aerie_store::teams::Visibility::Team,
+        )
+        .await
+        .unwrap();
+        let answer = crate::federation::send(
+            store.pool(),
+            &master,
+            &peer,
+            &crate::federation::reviews_body(),
+        )
+        .await
+        .unwrap();
+        let rows = answer.body["reviews"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(
+            rows.len(),
+            1,
+            "the review was not reported: {:?}",
+            answer.body
+        );
+        assert_eq!(rows[0]["project"], "shared-one");
+        assert_eq!(rows[0]["quorum"], 2);
+        assert_eq!(rows[0]["assignments"], 0);
+        assert_eq!(rows[0]["pending"], 0);
+        // The answer is counts and role names. An identifier from this installation would be
+        // a handle on a row a peer has no business addressing.
+        let text = answer.body.to_string();
+        assert!(
+            !text.contains(&project.id) && !text.contains(&team),
+            "the answer leaked an identifier: {text}"
         );
         store.close().await;
     }

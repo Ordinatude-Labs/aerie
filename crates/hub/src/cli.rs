@@ -591,6 +591,11 @@ pub enum PeerAction {
         /// The peer identifier.
         peer: String,
     },
+    /// Ask one peer how the reviews of its shared projects stand, and print the counts.
+    Reviews {
+        /// The peer identifier.
+        peer: String,
+    },
     /// Report the requests a peer has not answered, and print them.
     Overdue,
     /// Send the answers to delegated jobs that were never delivered.
@@ -3572,6 +3577,22 @@ async fn run_peer(
                 Some(actor),
                 None,
                 "peer.projects",
+                &json!({"peer": peer, "answer": answer.body}),
+            )
+            .await?;
+            println!("{}", answer.body);
+            Ok(())
+        }
+        PeerAction::Reviews { peer } => {
+            let master = open_master_key(data_dir)?;
+            let answer =
+                crate::federation::send(pool, &master, &peer, &crate::federation::reviews_body())
+                    .await?;
+            append_audit(
+                pool,
+                Some(actor),
+                None,
+                "peer.reviews",
                 &json!({"peer": peer, "answer": answer.body}),
             )
             .await?;

@@ -103,6 +103,104 @@ pub struct Assignment {
     pub signed_evidence_hash: String,
 }
 
+/// One project's review state, as a peer may see it.
+///
+/// Counts and role names, and no member identifiers: a peer already knows which projects the
+/// team shows it, and asking "how is the review going" is a different question from "who is
+/// reviewing". The second belongs to this installation's own team scope, and a pairing does not
+/// imply it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProjectReview {
+    /// The project name, which is what a peer was shown.
+    pub project: String,
+    /// How many approvals the process needs.
+    pub quorum: u32,
+    /// The roles that must each hold one.
+    pub required_roles: Vec<String>,
+    /// How many assignments exist across every job under review.
+    pub assignments: u32,
+    /// How many are waiting for a decision.
+    pub pending: u32,
+    /// How many approved.
+    pub approved: u32,
+    /// How many asked for changes.
+    pub changes_requested: u32,
+}
+
+/// Returns the review state of every project one team may show a peer.
+///
+/// The scope comes from the caller, which took it from the peer's own row, and the visibility
+/// filter is applied here with the read: a project the team keeps private has no entry, even
+/// though its process exists. A project with no process has no entry either, because "this
+/// project has no review" is a fact the peer learned from the project list rather than one the
+/// review answer should repeat.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when a query fails.
+pub async fn peer_visible_reviews(pool: &AnyPool, team_id: &str) -> Result<Vec<ProjectReview>> {
+    let projects = sqlx::query(
+        "SELECT id, name FROM projects WHERE team_id = $1 AND visibility = 'team' ORDER BY name",
+    )
+    .bind(team_id)
+    .fetch_all(pool)
+    .await?;
+    let mut out = Vec::new();
+    for project in &projects {
+        let project_id: String = project.try_get("id")?;
+        let name: String = project.try_get("name")?;
+        let process = sqlx::query(
+            "SELECT id, quorum, required_roles_json FROM review_processes WHERE project_id = $1",
+        )
+        .bind(&project_id)
+        .fetch_optional(pool)
+        .await?;
+        let Some(process) = process else {
+            continue;
+        };
+        let process_id: String = process.try_get("id")?;
+        let quorum = u32::try_from(process.try_get::<i64, _>("quorum")?)
+            .map_err(|e| AerieError::Storage(format!("the quorum is not a count: {e}")))?;
+        let roles: String = process.try_get("required_roles_json")?;
+        let required_roles: Vec<String> = serde_json::from_str(&roles)
+            .map_err(|e| AerieError::Storage(format!("the roles are not a list: {e}")))?;
+        let counts = sqlx::query(
+            "SELECT state, COUNT(*) AS total FROM review_assignments \
+             WHERE review_process_id = $1 GROUP BY state",
+        )
+        .bind(&process_id)
+        .fetch_all(pool)
+        .await?;
+        let mut review = ProjectReview {
+            project: name,
+            quorum,
+            required_roles,
+            assignments: 0,
+            pending: 0,
+            approved: 0,
+            changes_requested: 0,
+        };
+        for row in &counts {
+            let state: String = row.try_get("state")?;
+            let total = u32::try_from(row.try_get::<i64, _>("total")?)
+                .map_err(|e| AerieError::Storage(format!("a count is not a count: {e}")))?;
+            review.assignments += total;
+            match state.as_str() {
+                "assigned" => review.pending += total,
+                "approved" => review.approved += total,
+                "changes_requested" => review.changes_requested += total,
+                other => {
+                    return Err(AerieError::Storage(format!(
+                        "{other:?} is not a review state"
+                    )));
+                }
+            }
+        }
+        out.push(review);
+    }
+    Ok(out)
+}
+
 /// The status of one job's review.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Status {
@@ -1024,6 +1122,75 @@ mod tests {
             .await
             .unwrap();
         id
+    }
+
+    #[tokio::test]
+    async fn a_peer_sees_a_review_as_counts_and_only_for_a_team_visible_project() {
+        let f = fixture().await;
+        let team: String = sqlx::query_scalar("SELECT team_id FROM projects WHERE id = $1")
+            .bind(&f.project)
+            .fetch_one(f.store.pool())
+            .await
+            .unwrap();
+        let process = define(
+            f.store.pool(),
+            &NewProcess {
+                project_id: &f.project,
+                steps: &["review".to_owned()],
+                quorum: 1,
+                required_roles: &["reviewer".to_owned()],
+                holdout_required: false,
+                require_family_separation: false,
+                updated_by: &f.author_user,
+            },
+        )
+        .await
+        .unwrap();
+        let job = job(&f.store, &f.author_user).await;
+        assign(
+            f.store.pool(),
+            &process,
+            &job,
+            &f.reviewer,
+            "reviewer",
+            "ict-70b",
+            None,
+        )
+        .await
+        .unwrap();
+
+        // A shared project that is still private is not in a peer's answer, even though its
+        // review exists: the level is enforced with the read.
+        assert!(
+            peer_visible_reviews(f.store.pool(), &team)
+                .await
+                .unwrap()
+                .is_empty(),
+            "a private project's review was shown to a peer"
+        );
+
+        crate::teams::set_project_visibility(
+            f.store.pool(),
+            &f.project,
+            crate::teams::Visibility::Team,
+        )
+        .await
+        .unwrap();
+        let rows = peer_visible_reviews(f.store.pool(), &team).await.unwrap();
+        assert_eq!(rows.len(), 1, "the review is not in the answer: {rows:?}");
+        assert_eq!(rows[0].project, "shared");
+        assert_eq!(rows[0].quorum, 1);
+        assert_eq!(rows[0].required_roles, vec!["reviewer".to_owned()]);
+        assert_eq!(rows[0].assignments, 1);
+        assert_eq!(rows[0].pending, 1);
+        assert_eq!(rows[0].approved, 0);
+        // And no member identifier is anywhere in it, because a count is not a person.
+        let text = format!("{rows:?}");
+        assert!(
+            !text.contains(&f.reviewer),
+            "the answer names a member: {text}"
+        );
+        f.store.close().await;
     }
 
     #[tokio::test]

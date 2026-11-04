@@ -1705,12 +1705,13 @@ case "$status" in
 esac
 # The names a team shows another installation: shared with the team is one decision and
 # visible to the team is a second, so a project that is shared and private stays private.
-"$hub" --data-dir "$dir" project add fed-shared >"$dir/fed-shared.out" \
-  2>"$dir/fed-shared.err" || {
+fed_shared_id=$("$hub" --data-dir "$dir" project add fed-shared \
+  2>"$dir/fed-shared.err" | head -1 | tr -d '\r' | awk '{print $2}')
+if [ -z "$fed_shared_id" ]; then
   echo "$prog: the shared project was not created" >&2
   sed -n '1,20p' "$dir/fed-shared.err" >&2 || true
   exit 1
-}
+fi
 "$hub" --data-dir "$dir" project share fed-shared --team "$federation_team" \
   >/dev/null 2>"$dir/fed-share.err" || {
   echo "$prog: the project was not shared with the federation team" >&2
@@ -1749,6 +1750,30 @@ case "$shown" in
     ;;
 esac
 step "a peer sees the team-visible project names and not the private ones"
+# A shared project's review is a count a peer may see and a person it may not. The process is
+# defined here so the answer has something to report.
+"$hub" --data-dir "$dir" review define "$fed_shared_id" --quorum 1 --role reviewer \
+  >/dev/null 2>"$dir/fed-review.err" || {
+  echo "$prog: the review process on the shared project was refused" >&2
+  sed -n '1,20p' "$dir/fed-review.err" >&2 || true
+  exit 1
+}
+seen=$("$hub" --data-dir "$dir" peer reviews "$self_id" 2>"$dir/peer-reviews.err" || true)
+case "$seen" in
+  *fed-shared*) ;;
+  *)
+    echo "$prog: the peer was not told the review state: $seen" >&2
+    sed -n '1,20p' "$dir/peer-reviews.err" >&2 || true
+    exit 1
+    ;;
+esac
+case "$seen" in
+  *"$fed_shared_id"*)
+    echo "$prog: the review answer leaked the project identifier: $seen" >&2
+    exit 1
+    ;;
+esac
+step "a peer sees the review counts and not the identifiers"
 # A delegation is queued on the peer and recorded here, which is one row on each side of
 # the two chains §7.49.145 describes.
 delegated=$("$hub" --data-dir "$dir" peer run "$self_id" --machine "$machine" \

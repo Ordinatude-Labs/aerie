@@ -131,6 +131,12 @@ pub fn projects_body() -> String {
     r#"{"kind":"team.projects"}"#.to_owned()
 }
 
+/// The body of a message that asks a peer how the reviews of its shared projects stand.
+#[must_use]
+pub fn reviews_body() -> String {
+    r#"{"kind":"team.reviews"}"#.to_owned()
+}
+
 /// The body of a message that asks a peer to run one command.
 ///
 /// # Errors

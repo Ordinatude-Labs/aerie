@@ -4373,6 +4373,7 @@ notification channel, and where fuzzing runs — are decided in
 | 178 | An answer that could not be delivered was lost with nothing to say so. | §7.49.149 sends the answer from a task when a job ends, so a peer that is offline at that moment is told nothing and the asking installation waits for a result that will never come. `delegated_jobs.answered_at` (migration `0075`) is written only after the peer answers, so a null means "this installation has not delivered an answer" — a peer switched off, a wrong endpoint, and a missing master key are different causes with the same consequence, and the consequence is what a retry needs. `unanswered` lists what is pending, and it filters on the job being terminal rather than on time, because "waiting for a job to finish" and "owing an answer for a job that finished" are different things and only the second is a failure to send; a delegation from a hub with no row here is excluded, because a retry could not address it either. `aerie-hub peer resend` rebuilds each answer from the job's own row and output, through the same builder the first send uses, so the two cannot disagree, and prints what it managed: one peer being offline must not stop the others, and a peer that answers `refused` leaves the row pending. `peer outbound` now says `answered` or `awaiting`. | 7.45.9, 7.49.150 |
 | 179 | A request a peer never answered waited for ever and told nobody. | `peer resend` fixes an answer that could not be delivered; a request the peer accepted and never answered was invisible. `peer_jobs.overdue_notified_at` (migration `0076`) is written by a sweep that runs in the serving hub every minute and by `aerie-hub peer overdue`, both through the same function, and the write is conditional on the column being null so two processes that sweep at once cannot both report one request. The deadline is fifteen minutes: longer than a command takes and shorter than a working afternoon, a constant because it is a policy of this installation rather than a property of the schema, and a parameter of the store query so a test does not wait for it. A refused request is never reported — it is not waiting for anything — and an answered one is never a candidate however long it sits. The report is a `notification` audit row with the peer, both identifiers, when the wait started, and the deadline, which is the shape §7.49.139 already uses, so the notification rules read it without a new transport. | 7.45.9, 7.49.151 |
 | 180 | A paired hub could not see which projects a team shares, and sharing a project made its name visible without saying so. | §7.45.10 makes a project name the artifact a team may show and keeps everything else behind a binding, and nothing implemented that: `share_project` set the team and left `visibility` at `private`, with no command to change it and no way for a peer to read the result. `aerie-hub project visibility <name> team|private` is the second decision, and it refuses `team` for a project in no team, the same rule conversations already follow. The `team.projects` body answers with the names of the `team`-visible projects of the team on the **peer's own row**, so a peer cannot ask about a team it was not paired for — there is no field for it on purpose — and the query filters on the level rather than trusting the caller. The answer carries names and nothing else: no identifiers, no repository, no budget, because a peer that wants work done delegates a job and a name is what a person reads. `peer projects` prints it. A store test proves a shared-but-private project stays hidden and one team's answer never holds another team's project; an API test drives the real listener, and the smoke run shows the name appear only after the level is set. | 7.45.9, 7.45.10, 7.49.152 |
+| 181 | A peer could see which projects a team shares and not whether anybody is reviewing them. | The project name was the only cross-hub fact, so a federated team could see that work existed and not whether it was being checked. `team.reviews` answers with one entry per team-visible project that has a process: the quorum, the required roles, and counts of assignments by state. The scope is the team on the peer's row, as it is for the project list, and `peer_visible_reviews` filters on visibility where the rows are read, so a project the team keeps private has no entry even though its process exists. The answer carries counts and role names and no member identifier: "how is the review going" and "who is reviewing" are different questions, and a pairing implies the first. A project with no process has no entry, because that is a fact the project list already carries. `peer reviews` prints it. Three tests: the store's, which proves a private project's review is invisible, that the counts are right, and that no member identifier appears; the API's, driving the real listener before and after the level is set and asserting no project or team identifier is in the answer; and the smoke run, which defines a process on the shared project and reads the counts from the peer. | 7.45.9, 7.45.10, 7.49.153 |
 
 
 
@@ -10852,3 +10853,37 @@ present after.
 What is not built: anything a peer may read beyond a name. Review status, evidence, job history, and machine lists are
 all still this installation's own, and each one needs its own decision about what a pairing implies — the same decision
 this row made for names, taken once per artifact rather than once for federation.
+
+#### 7.49.153 The review a peer may count and the reviewer it may not name
+
+A peer could see which projects a team shows it and nothing about the work in them. The next question a federated
+team asks is "is anybody reviewing this", and the answer to that question is counts.
+
+**One entry per project that has a process.** A project with no review process has no entry, because "there is no
+process here" is a fact the project list already carries: the peer knows the name, and an entry with four zeroes would
+say the same thing twice and invite a reader to think a review was configured.
+
+**Counts and role names, and no member identifier.** "How is the review going" and "who is reviewing" are different
+questions. A pairing implies the first: two teams coordinating on a shared project need to know whether their quorum is
+met, whether anything is waiting, and whether somebody asked for changes. It does not imply the second — a member
+identifier is a handle on a row in this installation's own team scope, and there is no request a peer makes that needs
+it. So the answer holds `assignments`, `pending`, `approved`, `changes_requested`, and the roles the process requires,
+because a role is a rule and not a person.
+
+**The visibility filter is where the rows are read.** `peer_visible_reviews` takes the team from the caller — which
+took it from the peer's row — and selects projects where the team matches and the visibility is `team`. The test that
+matters asserts the negative: a project whose review exists and whose level is `private` produces an empty answer.
+That is the case a handler that read first and filtered second would get wrong.
+
+**One query per project, deliberately.** The aggregate is a loop over the team's visible projects with a count per
+process. A single joined query would be faster and would also be the query somebody later optimises by dropping the
+visibility predicate; keeping the two steps separate means the filter is on the statement that selects the projects,
+where it is the only thing the statement does.
+
+Three tests: the store's for the counts and the private case, the API's through the real listener (empty before the
+level is set, one entry after, no identifier in the body), and the smoke run, which defines a process on the shared
+project and reads the counts back through the CLI.
+
+What is not built: anything that would let a peer *act*. A peer can read the counts and cannot assign, decide, or
+escalate; every one of those is a decision made by the installation that owns the reviewer. That is the same line as
+the delegation rule in §7.49.145, and it will not move without a decision about which installation's approval counts.
