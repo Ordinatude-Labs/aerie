@@ -2172,6 +2172,107 @@ if value["severity"] != "critical" or value["event"] != "job.failed":
 PYBODY
 step "the notification body holds five fields and no command line"
 
+# A channel is where a notification goes, as a row. A Slack webhook takes one `text` field,
+# so this drives a receiver that plays the part of one: the body is the control, and a
+# channel that posted the webhook envelope to Slack would render as nothing.
+step "a rule that names a channel posts the channel body"
+slack_port=$(python3 - <<'PYCHANNEL'
+import socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+s.close()
+PYCHANNEL
+)
+python3 - "$slack_port" "$dir/slack-body.json" <<'PYSLACK' &
+import http.server
+import sys
+port = int(sys.argv[1])
+path = sys.argv[2]
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        length = int(self.headers.get("content-length", 0))
+        body = self.rfile.read(length)
+        with open(path, "wb") as handle:
+            handle.write(body)
+        self.send_response(200)
+        self.send_header("content-length", "0")
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+server = http.server.HTTPServer(("127.0.0.1", port), Handler)
+server.handle_request()
+PYSLACK
+slack_pid=$!
+sleep 0.3
+"$hub" --data-dir "$dir" notify channel add ops-slack --kind slack \
+  --target "http://127.0.0.1:$slack_port/hook" >"$dir/channel.out" 2>"$dir/channel.err" || {
+  echo "$prog: the slack channel was not added" >&2
+  sed -n '1,20p' "$dir/channel.err" >&2 || true
+  exit 1
+}
+# A channel that is not there, and a kind this build cannot reach, are both refused by name.
+if "$hub" --data-dir "$dir" notify channel add nowhere --kind desktop --target local \
+  >/dev/null 2>"$dir/channel-desktop.err"; then
+  echo "$prog: a desktop channel was stored" >&2
+  exit 1
+fi
+if ! grep -q "desktop app" "$dir/channel-desktop.err"; then
+  echo "$prog: the refusal did not name the phase that supplies the desktop channel" >&2
+  sed -n '1,5p' "$dir/channel-desktop.err" >&2 || true
+  exit 1
+fi
+# The listing masks the path, because a Slack URL is the credential.
+"$hub" --data-dir "$dir" notify channel list >"$dir/channel-list.out" 2>/dev/null || true
+if grep -q "/hook" "$dir/channel-list.out"; then
+  echo "$prog: the channel listing published the webhook path" >&2
+  cat "$dir/channel-list.out" >&2 || true
+  exit 1
+fi
+"$hub" --data-dir "$dir" notify rule add slack-jobs --action job.finished \
+  --channel ops-slack >"$dir/slack-rule.out" 2>"$dir/slack-rule.err" || {
+  echo "$prog: the rule that names the channel was refused" >&2
+  sed -n '1,20p' "$dir/slack-rule.err" >&2 || true
+  exit 1
+}
+# One notification sent through the channel by hand, because the machine is revoked by this
+# point in the run and a rule that watches a job would have nothing to watch.
+"$hub" --data-dir "$dir" notify send job.finished --severity warning \
+  --summary "a job finished in the smoke run" --channel ops-slack \
+  >"$dir/slack-send.out" 2>"$dir/slack-send.err" || {
+  echo "$prog: the notification was not sent through the channel" >&2
+  sed -n '1,20p' "$dir/slack-send.err" >&2 || true
+  exit 1
+}
+for _ in $(seq 1 100); do
+  if [ -s "$dir/slack-body.json" ]; then
+    break
+  fi
+  sleep 0.1
+done
+kill "$slack_pid" 2>/dev/null || true
+wait "$slack_pid" 2>/dev/null || true
+if [ ! -s "$dir/slack-body.json" ]; then
+  echo "$prog: the channel delivered nothing" >&2
+  exit 1
+fi
+python3 - "$dir/slack-body.json" <<'PYCHECK'
+import json
+import sys
+value = json.load(open(sys.argv[1]))
+keys = sorted(value)
+if keys != ["text"]:
+    raise SystemExit(f"the slack body holds {keys}")
+if "job.finished" not in value["text"]:
+    raise SystemExit(f"the slack body says {value['text']!r}")
+PYCHECK
+"$hub" --data-dir "$dir" notify rule remove slack-jobs >/dev/null 2>&1 || true
+"$hub" --data-dir "$dir" notify channel remove ops-slack >/dev/null 2>&1 || true
+step "the channel posted one text field and the listing hid the path"
+
 step "a notification with a newline in its summary is refused"
 if "$hub" --data-dir "$dir" notify send job.failed --summary "two
 lines" >"$dir/notify-bad.out" 2>"$dir/notify-bad.err"; then

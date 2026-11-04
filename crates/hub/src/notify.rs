@@ -205,6 +205,81 @@ pub async fn post(url: &str, secret: &str, timestamp: i64, body: &str) -> Result
     .await
 }
 
+/// Posts one body to a URL with no signature and returns the status code.
+///
+/// A Slack or Teams incoming webhook authenticates with the URL itself: the path is the
+/// credential, which is why a channel listing masks it. Adding a signature the receiver does
+/// not check would be theatre, so the body is posted as it is.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a URL the transport will not use and
+/// [`AerieError::Storage`] when the connection fails.
+pub async fn post_json(url: &str, body: &str) -> Result<u16> {
+    crate::poll::post(url, &[], body.as_bytes()).await
+}
+
+/// Returns the body a Slack incoming webhook takes.
+///
+/// One `text` field, because that is the only field a plain incoming webhook renders. The
+/// line is the same one the local transport prints, so an operator reading two places sees
+/// one sentence.
+#[must_use]
+pub fn slack_body(note: &Notification) -> String {
+    serde_json::json!({ "text": note.line() }).to_string()
+}
+
+/// Returns the body a Teams incoming webhook takes.
+///
+/// A message card needs a `summary` for the notification centre and a `text` for the card,
+/// and both come from the same one-line notification.
+#[must_use]
+pub fn teams_body(note: &Notification) -> String {
+    serde_json::json!({
+        "@type": "MessageCard",
+        "@context": "https://schema.org/extensions",
+        "summary": note.summary,
+        "text": note.line(),
+    })
+    .to_string()
+}
+
+/// Returns the subject and the body an email notification carries.
+///
+/// The subject is the severity and the event, and the body is the line plus the link. No
+/// header is taken from the notification without being checked first: an event name may not
+/// hold a control character and the replace is the second guard, because a subject with a
+/// newline in it would be two headers.
+#[must_use]
+pub fn mail_subject_and_body(note: &Notification) -> (String, String) {
+    let subject = format!("[{}] {}", note.severity.as_str(), note.event).replace(['\r', '\n'], " ");
+    let mut body = note.line();
+    if let Some(link) = &note.link {
+        body.push_str("\r\n\r\n");
+        body.push_str(link);
+    }
+    (subject, body)
+}
+
+/// Returns one complete RFC 5322 message for an email notification.
+///
+/// The headers are written here and nowhere else, so a value that reaches a header has been
+/// through the checks above. The body is plain UTF-8 text: a notification is one line, and a
+/// message that needs markup is a report rather than a notification.
+#[must_use]
+pub fn mail_message(note: &Notification, from: &str, to: &str, timestamp: i64) -> Vec<u8> {
+    let (subject, body) = mail_subject_and_body(note);
+    let date = chrono::DateTime::from_timestamp(timestamp, 0)
+        .map(|stamp| stamp.to_rfc2822())
+        .unwrap_or_default();
+    format!(
+        "From: {from}\r\nTo: {to}\r\nSubject: {subject}\r\nDate: {date}\r\n\
+         MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\
+         Content-Transfer-Encoding: 8bit\r\n\r\n{body}\r\n"
+    )
+    .into_bytes()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,6 +291,37 @@ mod tests {
         assert!(Notification::new(".job", Severity::Info, "one", None).is_err());
         assert!(Notification::new("", Severity::Info, "one", None).is_err());
         assert!(Notification::new("job failed", Severity::Info, "one", None).is_err());
+    }
+
+    #[test]
+    fn a_channel_body_carries_one_line_and_no_header_break() {
+        let note = Notification::new(
+            "job.finished",
+            Severity::Warning,
+            "job.finished: failed",
+            Some("https://hub.example/jobs/1"),
+        )
+        .unwrap();
+        let slack: serde_json::Value = serde_json::from_str(&slack_body(&note)).unwrap();
+        assert_eq!(slack["text"], note.line());
+        assert_eq!(slack.as_object().unwrap().len(), 1);
+
+        let teams: serde_json::Value = serde_json::from_str(&teams_body(&note)).unwrap();
+        assert_eq!(teams["text"], note.line());
+        assert_eq!(teams["summary"], note.summary);
+
+        let (subject, body) = mail_subject_and_body(&note);
+        assert_eq!(subject, "[warning] job.finished");
+        assert!(!subject.contains(['\r', '\n']));
+        assert!(body.contains("https://hub.example/jobs/1"));
+
+        let message = String::from_utf8(mail_message(&note, "aerie@host", "ops@host", 0)).unwrap();
+        assert!(message.starts_with("From: aerie@host\r\nTo: ops@host\r\n"));
+        assert!(message.contains("Subject: [warning] job.finished\r\n"));
+        // The body follows one empty line, and the link is in it.
+        let (head, body) = message.split_once("\r\n\r\n").unwrap();
+        assert!(!head.contains("https://hub.example/jobs/1"));
+        assert!(body.contains("https://hub.example/jobs/1"));
     }
 
     #[test]

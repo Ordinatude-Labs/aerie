@@ -4378,6 +4378,8 @@ notification channel, and where fuzzing runs — are decided in
 | 183 | A debug-form test failed when a random identifier happened to contain the pattern it searched for. | `enrolment::tests::the_debug_form_hides_the_secret` built a receipt with `"ab".repeat(32)` and asserted the debug text did not contain `abab`. The assertion is about the secret and the four characters are not the secret: the printed machine identifier is a random hex string, and a four-character window of a UUID contains `abab` about once in two thousand runs, so the test failed on a value that was safe. It now asserts the whole secret is absent, and its first sixteen characters with it, so a prefix would fail too. The two false-pass risks are different: the old form could pass on a Debug that printed a secret without that particular four characters, and the new one cannot. | 7.49.155 |
 | 184 | The phase plan claimed four things were unbuilt that are built, and six of its tables rendered wrong. | `docs/plan/phases.md` said Phase 4 had no notifier, quiet hours, digest, or channel transport while all four exist; it carried a second Phase 5 row saying the API approval flow was not built beside the row that says it is; it said Phase 13 lacked escalation, the holdout runner, and federation, all of which have landed since; and the team-accounts row said roles, team scope, visibility levels, and federation were unbuilt. It also had a `### Phase 4 status` heading nested inside Phase 1, so every Phase 4 row read as Phase 1 work, and a status line that still called Phase 5 `partial` when all twenty-one of its rows are `done`. Six rows in this file and six in the phase plan carried an unescaped `\|` inside a cell, which ends the cell early and drops the rest of the row from the rendered table — row 88 of this register had folded two cells into one instead. The claims are corrected to what the tree does, the heading is a section heading, and every table row in both files now has the number of cells its header declares. | 7.49.156 |
 | 185 | The threat model named a phase instead of the test for five invariants, so nobody could tell what was proved. | Five of the fourteen rows in `docs/security/threat-model.md` said `Plan: Phase 1` or `Plan: Phase 4` and named no evidence, and four of those phases had been built since the rows were written: the agent's local policy enforcement, job network isolation, capture audit and quarantine, and the process-tree cleanup. A row that names a phase is a row that cannot fail, so the review could not tell a control from an intention. Every row now names the test that proves it, each named test was run for the review, and the two rows that are genuinely waiting on work say `Partial` and name what they wait on — invariant 9 on the approved persistence change (issue #4) and invariant 12 on a signature-gated configuration change (Phase 2 and Phase 10). The review is recorded under `## Review` and accepted by the owner, which is what the Phase 0 gate item required. | 7.49.157 |
+| 186 | A channel was a URL on a rule, and half the channels the plan names did not exist. | `notification_channels` (migration `0077`) makes a channel a row: a name, a kind, a target, an optional SMTP account and recipient, and a sealed secret. `aerie-hub notify channel add|list\|enable\|disable\|remove`, and `notify rule add --channel` makes a rule name one. The kinds this build delivers to are `local`, `webhook`, `slack`, `teams`, and `email`; `desktop` and `push` are refused by name with the phase that supplies them, so the absence is a sentence and not a row nothing reads. A target is checked against its kind — https or loopback http for the three HTTP kinds, `smtp(s)://host:port` with plaintext only to loopback for email — and a listing masks the path, because a Slack or Teams webhook URL is itself the credential. `notify send --channel` delivers one by hand through the same function the reader uses, so the two cannot disagree about a body. A rule whose channel was removed or disabled says so and sends nothing. The row also corrected a stale claim: the digest at a chosen hour was already built. \| 7.45.9, 7.49.158 |
+| 187 | A base64url token that began with `-` was read as a flag, so `team accept` failed for one token in sixty-four. | `team accept --token` took the token as an ordinary argument, and clap reads a value that starts with `-` as an option, so a valid invitation whose token happened to start with `-` was refused with "unexpected argument". It was found by the smoke run, which is the only place a token is generated fresh on every run, and it would have been reported as a broken invitation by whoever hit it. The argument now allows hyphen values, and the store still decides whether the value is a token. | 7.49.159 |
 
 
 
@@ -10999,3 +11001,61 @@ independent review is its own issue, and this row does not claim to be one.
 **What it does not fix.** Nothing checks that a row naming a test names one that exists. A renamed test leaves a row
 pointing at nothing, which is the same failure as naming a phase, one rename later. A check belongs beside
 `check-findings.py`, which already reads the register, and it is not in this row.
+
+#### 7.49.158 The channel that was a URL on a rule
+
+A rule was two decisions in one row: what to tell somebody, and how to reach them. The address
+was a `target` column, the secret was a sealed column beside it, and every rule carried its own
+copy. A Slack incoming webhook makes that arrangement worse than untidy, because the URL *is* the
+credential: changing it meant changing every rule, and each copy was a copy of a secret.
+
+**A channel is a row.** `notification_channels` (migration `0077`) holds a name, a kind, a target,
+an optional SMTP account and recipient, and a sealed secret. `notify channel add|list|enable|disable|remove`
+manages them, and `notify rule add --channel` makes a rule name one. A rule that names none keeps
+exactly the behaviour it had, so nothing that exists today changed meaning.
+
+**The kinds are a closed set, and the two that are missing say why.** `local`, `webhook`, `slack`,
+`teams`, `email`. `desktop` is refused with "arrives with the desktop app, which is deferred to a
+later version" and `push` with "needs a device, which is Phase 11", because "unknown kind" would
+send an operator looking for a typo in a word that is spelled correctly.
+
+**A target is checked against its kind.** https anywhere, or http to loopback, for the three HTTP
+kinds — the rule every outbound path in this workspace follows. `smtp://host:port` or
+`smtps://host:port` for email, with plaintext allowed only to loopback. `local` takes no target at
+all. The check lives in the store's `add`, so a row cannot be created by another caller that
+skipped it.
+
+**A listing masks the path.** A Slack or Teams webhook URL carries its credential in the path, so
+`notify channel list` prints `https://host/…` and a delivery reads the whole value from the store.
+That is the same rule the audit chain follows about a token: the value that is the secret is not
+the value a reader is shown.
+
+**One delivery function, two callers.** The audit reader sends for a rule and `notify send
+--channel` sends one by hand, and both go through `deliver_channel`, so the two cannot disagree
+about what a Slack body is, which audit row a delivery writes, or whether a disabled channel
+delivers (it does not, and it says so).
+
+Three store tests cover the rows and the target rules; two hub tests deliver through a real
+listener and prove the Slack body holds exactly one field and that a disabled channel writes
+nothing; and the smoke run adds a channel, refuses a desktop one by name, proves the listing hides
+the path, and reads a one-field body from a receiver playing Slack.
+
+What is not built: the desktop and push channels, which are issues of their own phases. The row
+stays `partial` for exactly those two and says so.
+
+#### 7.49.159 The token that started with a hyphen
+
+`team accept --token` took the token as an ordinary argument. A token is base64url, so one in sixty-four begins with
+`-`, and clap reads a value that starts with `-` as an option. The invitation was refused with "unexpected argument
+'-b' found", which is a sentence about the parser and not about the token, and it names a flag nobody typed.
+
+It was the smoke run that found it, because the smoke run is the only place a token is minted fresh on every run: every
+unit test builds its own token in code and passes it as a string the store checks, so no test ever went through the
+parser with a value that begins with a hyphen.
+
+The argument now allows hyphen values. The store still decides whether the value is a token, so nothing is weakened: a
+value that is not a token is refused by the code that reads tokens, with a sentence about the token.
+
+What this does not fix: the same shape in any other argument that carries a generated value. A token is the only one
+today, and a review of the argument list for values that can begin with `-` is worth doing when the next such value
+arrives.

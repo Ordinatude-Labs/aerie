@@ -1115,7 +1115,11 @@ pub enum TeamAction {
         #[arg(long)]
         token_stdin: bool,
         /// The token itself. A token in an argument is in the process list.
-        #[arg(long)]
+        ///
+        /// `allow_hyphen_values` is not cosmetic: a token is base64url and one in sixty-four
+        /// starts with `-`, which the parser would otherwise read as a flag. The token is
+        /// checked by the store, so a value that is not a token is refused there.
+        #[arg(long, allow_hyphen_values = true)]
         token: Option<String>,
     },
     /// List a team's invitations. A token is never printed again.
@@ -1339,6 +1343,10 @@ pub enum NotifyAction {
         /// Read the shared secret from standard input.
         #[arg(long)]
         secret_stdin: bool,
+        /// Send through this channel instead of `--url`. The channel decides the kind, the
+        /// address, and the secret, so `--secret-stdin` is refused with it.
+        #[arg(long)]
+        channel: Option<String>,
     },
     /// Manage the rules that watch audit actions.
     Rule {
@@ -1346,9 +1354,68 @@ pub enum NotifyAction {
         #[command(subcommand)]
         action: RuleAction,
     },
+    /// Manage the channels a rule sends through.
+    ///
+    /// A channel is where a notification goes and a rule is what to tell somebody. The
+    /// kinds this build delivers to are `local`, `webhook`, `slack`, `teams`, and `email`;
+    /// `desktop` arrives with the desktop app and `push` needs a device, so both are
+    /// refused by name.
+    Channel {
+        /// The channel action.
+        #[command(subcommand)]
+        action: ChannelAction,
+    },
+}
+
+/// Notification channel actions.
+#[derive(Debug, Subcommand)]
+pub enum ChannelAction {
+    /// Add a channel.
+    Add {
+        /// The channel name, with no spaces.
+        name: String,
+        /// `local`, `webhook`, `slack`, `teams`, or `email`.
+        #[arg(long)]
+        kind: String,
+        /// `local` for the local kind, an http(s) URL for the HTTP kinds, or
+        /// `smtp://host:port` for email.
+        #[arg(long)]
+        target: String,
+        /// The address an email goes to. Required for `--kind email`.
+        #[arg(long)]
+        recipient: Option<String>,
+        /// The SMTP account name, for a relay that authenticates the sender.
+        #[arg(long)]
+        username: Option<String>,
+        /// Read the secret from standard input. A webhook channel needs one; Slack and
+        /// Teams carry their secret in the URL and do not.
+        #[arg(long)]
+        secret_stdin: bool,
+    },
+    /// List the channels, with the target masked.
+    List,
+    /// Stop a channel from delivering, keeping it.
+    Disable {
+        /// The channel name.
+        name: String,
+    },
+    /// Let a channel deliver again.
+    Enable {
+        /// The channel name.
+        name: String,
+    },
+    /// Remove a channel. A rule that named it keeps the rule.
+    Remove {
+        /// The channel name.
+        name: String,
+    },
 }
 
 /// Notification rule actions.
+// The `Add` variant carries eleven fields because a rule is eleven decisions, and it is
+// parsed once at startup and dropped. Boxing it would move the box into every call site to
+// save stack on a value that lives for microseconds.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Subcommand)]
 pub enum RuleAction {
     /// Add a rule.
@@ -1385,6 +1452,10 @@ pub enum RuleAction {
         /// quiet window closes.
         #[arg(long)]
         digest: Option<String>,
+        /// Send through this channel instead of `--target`. The channel decides the kind,
+        /// the address, and the secret.
+        #[arg(long)]
+        channel: Option<String>,
     },
     /// List the rules.
     List,
@@ -4494,17 +4565,39 @@ async fn run_notify(data_dir: &Path, pool: &sqlx::AnyPool, action: NotifyAction)
             link,
             url,
             secret_stdin,
+            channel,
         } => {
-            notify(
-                pool,
-                &event,
-                &severity,
-                &summary,
-                link.as_deref(),
-                url.as_deref(),
-                secret_stdin,
-            )
-            .await
+            let Some(channel) = channel else {
+                return notify(
+                    pool,
+                    &event,
+                    &severity,
+                    &summary,
+                    link.as_deref(),
+                    url.as_deref(),
+                    secret_stdin,
+                )
+                .await;
+            };
+            if url.is_some() || secret_stdin {
+                return Err(AerieError::Invalid(
+                    "a notification goes to --channel or to --url, and the channel already \
+                     holds the address and the secret"
+                        .to_owned(),
+                ));
+            }
+            let severity = crate::notify::Severity::parse(&severity)?;
+            let note =
+                crate::notify::Notification::new(&event, severity, &summary, link.as_deref())?;
+            let found = aerie_store::notification_channels::get(pool, &channel).await?;
+            if crate::notify_rules::deliver_channel(pool, data_dir, &found.id, &note, None).await? {
+                println!("sent");
+                Ok(())
+            } else {
+                Err(AerieError::Storage(format!(
+                    "the channel {channel:?} did not accept the notification"
+                )))
+            }
         }
         NotifyAction::Rule { action } => match action {
             RuleAction::Add {
@@ -4518,6 +4611,7 @@ async fn run_notify(data_dir: &Path, pool: &sqlx::AnyPool, action: NotifyAction)
                 quiet,
                 timezone,
                 digest,
+                channel,
             } => {
                 if filter.as_deref().is_some_and(|text| !text.contains('=')) {
                     return Err(AerieError::Invalid(
@@ -4549,6 +4643,27 @@ async fn run_notify(data_dir: &Path, pool: &sqlx::AnyPool, action: NotifyAction)
                 };
                 let quiet = quiet_from(&quiet)?;
                 let digest_at = digest_from(&digest)?;
+                // A rule that names a channel takes its kind and address from that row, so
+                // the target and the secret belong to the channel and not to this copy.
+                let channel_id = match channel.as_deref() {
+                    Some(name) => {
+                        let found = aerie_store::notification_channels::get(pool, name).await?;
+                        if !found.enabled {
+                            return Err(AerieError::Invalid(format!(
+                                "the channel {name:?} is disabled, so a rule that names it would \
+                                 never deliver"
+                            )));
+                        }
+                        Some(found.id)
+                    }
+                    None => None,
+                };
+                let sealed = if channel_id.is_some() { None } else { sealed };
+                let target = if channel_id.is_some() {
+                    "channel".to_owned()
+                } else {
+                    target.clone()
+                };
                 let id = aerie_store::notification_rules::add(
                     pool,
                     &aerie_store::notification_rules::NewRule {
@@ -4561,6 +4676,7 @@ async fn run_notify(data_dir: &Path, pool: &sqlx::AnyPool, action: NotifyAction)
                         cooldown_secs: cooldown,
                         quiet: quiet.map(|(start, end)| (start, end, timezone.as_str())),
                         digest_at,
+                        channel_id: channel_id.as_deref(),
                     },
                 )
                 .await?;
@@ -4580,6 +4696,7 @@ async fn run_notify(data_dir: &Path, pool: &sqlx::AnyPool, action: NotifyAction)
                         "cooldown_secs": cooldown,
                         "quiet": quiet.map(|(start, end)| format!("{start}-{end}")),
                         "timezone": timezone,
+                        "channel": channel,
                     }),
                 )
                 .await?;
@@ -4637,6 +4754,140 @@ async fn run_notify(data_dir: &Path, pool: &sqlx::AnyPool, action: NotifyAction)
                 Ok(())
             }
         },
+        NotifyAction::Channel { action } => run_notify_channel(data_dir, pool, action).await,
+    }
+}
+
+/// Adds, lists, enables, disables, or removes one notification channel.
+async fn run_notify_channel(
+    data_dir: &Path,
+    pool: &sqlx::AnyPool,
+    action: ChannelAction,
+) -> Result<()> {
+    let owner = current_owner(pool).await?;
+    match action {
+        ChannelAction::Add {
+            name,
+            kind,
+            target,
+            recipient,
+            username,
+            secret_stdin,
+        } => {
+            // The kind is parsed here so a kind this build cannot deliver to is refused by
+            // name, with the phase that supplies it, and never stored.
+            let kind = aerie_store::notification_channels::Kind::parse(&kind)?;
+            let sealed = if secret_stdin {
+                let mut secret = String::new();
+                std::io::stdin()
+                    .read_to_string(&mut secret)
+                    .map_err(|e| AerieError::Storage(format!("read the secret: {e}")))?;
+                let secret = secret.trim_end_matches(['\r', '\n']);
+                if secret.is_empty() {
+                    return Err(AerieError::Invalid(
+                        "the secret on standard input is empty".to_owned(),
+                    ));
+                }
+                let master = open_master_key(data_dir)?;
+                Some(aerie_store::secret_store::SecretStore::new(&master)?.seal(secret)?)
+            } else {
+                None
+            };
+            if kind == aerie_store::notification_channels::Kind::Webhook && sealed.is_none() {
+                return Err(AerieError::Invalid(
+                    "a webhook channel needs --secret-stdin; a notification is never posted \
+                     unsigned"
+                        .to_owned(),
+                ));
+            }
+            let id = aerie_store::notification_channels::add(
+                pool,
+                &aerie_store::notification_channels::NewChannel {
+                    name: &name,
+                    kind,
+                    target: &target,
+                    username: username.as_deref(),
+                    recipient: recipient.as_deref(),
+                    secret_encrypted: sealed.as_deref(),
+                },
+            )
+            .await?;
+            append_audit(
+                pool,
+                Some(&owner.user_id.to_string()),
+                None,
+                "notification_channel.added",
+                &json!({
+                    "channel_id": id,
+                    "name": name,
+                    "kind": kind.as_str(),
+                    // The host and never the path.
+                    "target": aerie_store::notification_channels::mask(&target),
+                    "recipient": recipient,
+                }),
+            )
+            .await?;
+            println!("{id}");
+            Ok(())
+        }
+        ChannelAction::List => {
+            let channels = aerie_store::notification_channels::list(pool).await?;
+            if channels.is_empty() {
+                tracing::info!("no notification channel");
+                return Ok(());
+            }
+            for channel in channels {
+                println!(
+                    "{} {} {} target={} recipient={}",
+                    channel.name,
+                    if channel.enabled {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    },
+                    channel.kind,
+                    channel.target,
+                    channel.recipient.unwrap_or_else(|| "-".to_owned()),
+                );
+            }
+            Ok(())
+        }
+        ChannelAction::Enable { name } => {
+            aerie_store::notification_channels::set_enabled(pool, &name, true).await?;
+            append_audit(
+                pool,
+                Some(&owner.user_id.to_string()),
+                None,
+                "notification_channel.enabled",
+                &json!({ "name": name }),
+            )
+            .await?;
+            Ok(())
+        }
+        ChannelAction::Disable { name } => {
+            aerie_store::notification_channels::set_enabled(pool, &name, false).await?;
+            append_audit(
+                pool,
+                Some(&owner.user_id.to_string()),
+                None,
+                "notification_channel.disabled",
+                &json!({ "name": name }),
+            )
+            .await?;
+            Ok(())
+        }
+        ChannelAction::Remove { name } => {
+            aerie_store::notification_channels::remove(pool, &name).await?;
+            append_audit(
+                pool,
+                Some(&owner.user_id.to_string()),
+                None,
+                "notification_channel.removed",
+                &json!({ "name": name }),
+            )
+            .await?;
+            Ok(())
+        }
     }
 }
 

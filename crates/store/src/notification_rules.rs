@@ -44,6 +44,8 @@ pub struct Rule {
     pub attempts: i64,
     /// The earliest time a retry may run, in Unix seconds.
     pub retry_after: Option<i64>,
+    /// The channel this rule sends through, when it names one.
+    pub channel_id: Option<String>,
 }
 
 impl Rule {
@@ -164,6 +166,9 @@ pub struct NewRule<'a> {
     pub quiet: Option<(i64, i64, &'a str)>,
     /// The minute of the day a digest is sent, when the rule sends one.
     pub digest_at: Option<i64>,
+    /// The channel this rule sends through. A rule with a channel uses the channel's kind
+    /// and target instead of its own.
+    pub channel_id: Option<&'a str>,
 }
 
 impl Default for NewRule<'_> {
@@ -178,6 +183,7 @@ impl Default for NewRule<'_> {
             cooldown_secs: 60,
             quiet: None,
             digest_at: None,
+            channel_id: None,
         }
     }
 }
@@ -200,7 +206,10 @@ pub async fn add(pool: &AnyPool, rule: &NewRule<'_>) -> Result<String> {
             "a rule needs an audit action to watch".to_owned(),
         ));
     }
-    if rule.target != "local"
+    // A rule that names a channel takes its address from that row, so its own target is
+    // the word `channel` and there is nothing to validate here.
+    if rule.channel_id.is_none()
+        && rule.target != "local"
         && !(rule.target.starts_with("https://") || rule.target.starts_with("http://"))
     {
         return Err(AerieError::Invalid(
@@ -239,7 +248,8 @@ pub async fn add(pool: &AnyPool, rule: &NewRule<'_>) -> Result<String> {
     sqlx::query(
         "INSERT INTO notification_rules (id, name, action, filter, severity, target, \
          secret_encrypted, cooldown_secs, last_sent_at, enabled, created_at, quiet_start, \
-         quiet_end, timezone, digest_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, 1, $9, $10, $11, $12, $13)",
+         quiet_end, timezone, digest_at, channel_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, 1, $9, $10, $11, $12, $13, $14)",
     )
     .bind(&id)
     .bind(name)
@@ -254,6 +264,7 @@ pub async fn add(pool: &AnyPool, rule: &NewRule<'_>) -> Result<String> {
     .bind(rule.quiet.map(|(_, end, _)| end))
     .bind(rule.quiet.map(|(_, _, zone)| zone))
     .bind(rule.digest_at)
+    .bind(rule.channel_id)
     .execute(pool)
     .await?;
     // An audit row names the rule and the pattern; it never holds the secret, and
@@ -286,8 +297,8 @@ pub async fn add(pool: &AnyPool, rule: &NewRule<'_>) -> Result<String> {
 pub async fn list(pool: &AnyPool) -> Result<Vec<Rule>> {
     let rows = sqlx::query(
         "SELECT id, name, action, filter, severity, target, cooldown_secs, last_sent_at, \
-         enabled, quiet_start, quiet_end, timezone, attempts, retry_after, digest_at \
-         FROM notification_rules ORDER BY created_at, name",
+         enabled, quiet_start, quiet_end, timezone, attempts, retry_after, digest_at, \
+         channel_id FROM notification_rules ORDER BY created_at, name",
     )
     .fetch_all(pool)
     .await?;
@@ -315,8 +326,8 @@ pub async fn enabled(pool: &AnyPool) -> Result<Vec<Rule>> {
 pub async fn get(pool: &AnyPool, name: &str) -> Result<Option<Rule>> {
     let row = sqlx::query(
         "SELECT id, name, action, filter, severity, target, cooldown_secs, last_sent_at, \
-         enabled, quiet_start, quiet_end, timezone, attempts, retry_after, digest_at \
-         FROM notification_rules WHERE name = $1",
+         enabled, quiet_start, quiet_end, timezone, attempts, retry_after, digest_at, \
+         channel_id FROM notification_rules WHERE name = $1",
     )
     .bind(name)
     .fetch_optional(pool)
@@ -539,6 +550,7 @@ fn row_from_sql(row: &sqlx::any::AnyRow) -> Result<Rule> {
         quiet_end: row.try_get("quiet_end")?,
         timezone: row.try_get("timezone")?,
         digest_at: row.try_get("digest_at")?,
+        channel_id: row.try_get("channel_id")?,
         attempts: row.try_get("attempts")?,
         retry_after: row.try_get("retry_after")?,
     })

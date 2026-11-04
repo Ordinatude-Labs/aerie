@@ -136,6 +136,9 @@ async fn send(
     rule: &Rule,
     note: &Notification,
 ) -> Result<bool> {
+    if let Some(channel_id) = rule.channel_id.as_deref() {
+        return send_via_channel(pool, data_dir, rule, note, channel_id).await;
+    }
     if !rule.is_webhook() {
         tracing::info!(rule = %rule.name, "{}", note.line());
         aerie_store::append_audit(
@@ -194,10 +197,211 @@ async fn send(
             Ok(false)
         }
         Err(error) => {
-            tracing::warn!(rule = %rule.name, %error, "the notification was not delivered");
+            tracing::warn!(rule = ?rule, %error, "the notification was not delivered");
             Ok(false)
         }
     }
+}
+
+/// Sends one notification through the channel its rule names.
+///
+/// The channel decides the kind, the address, and the secret. A channel that was removed or
+/// disabled after the rule was written is a warning and not a failure: the rule is still a
+/// decision about what to tell somebody, and the way to reach them is the part that changed.
+async fn send_via_channel(
+    pool: &sqlx::AnyPool,
+    data_dir: &Path,
+    rule: &Rule,
+    note: &Notification,
+    channel_id: &str,
+) -> Result<bool> {
+    deliver_channel(pool, data_dir, channel_id, note, Some(&rule.name)).await
+}
+
+/// Delivers one notification through one channel.
+///
+/// The reader calls this for a rule and the command line calls it for `notify send
+/// --channel`, so the two cannot disagree about what a Slack body is or which audit row a
+/// delivery writes. `rule` is the name to record, and it is absent when a person sent one by
+/// hand.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when a query or the master key fails. A delivery the
+/// receiver refused is `Ok(false)` and a sentence in the log, because a rule that fails to
+/// send is retried by the next tick and a person who typed the command sees the line.
+pub async fn deliver_channel(
+    pool: &sqlx::AnyPool,
+    data_dir: &Path,
+    channel_id: &str,
+    note: &Notification,
+    rule: Option<&str>,
+) -> Result<bool> {
+    use aerie_store::notification_channels::{self, Kind};
+    let Some(channel) = notification_channels::by_id(pool, channel_id).await? else {
+        tracing::warn!(
+            rule = ?rule,
+            "the channel this rule names is gone, so the notification is not sent"
+        );
+        return Ok(false);
+    };
+    if !channel.enabled {
+        tracing::warn!(
+            rule = ?rule,
+            channel = %channel.name,
+            "the channel this rule names is disabled, so the notification is not sent"
+        );
+        return Ok(false);
+    }
+    let kind = Kind::parse(&channel.kind)?;
+    if kind == Kind::Local {
+        tracing::info!(rule = ?rule, channel = %channel.name, "{}", note.line());
+        record(pool, rule, note, "local", None).await?;
+        return Ok(true);
+    }
+    let Some(target) = notification_channels::target_of(pool, channel_id).await? else {
+        return Ok(false);
+    };
+    let timestamp = aerie_core::now_unix();
+    match kind {
+        Kind::Webhook => {
+            let Some(sealed) = notification_channels::secret_of(pool, channel_id).await? else {
+                tracing::warn!(
+                    rule = ?rule,
+                    channel = %channel.name,
+                    "a webhook channel with no secret is not sent unsigned"
+                );
+                return Ok(false);
+            };
+            let master = load_master(data_dir)?;
+            let secret = aerie_store::secret_store::SecretStore::new(&master)?.open(&sealed)?;
+            let body = note.body(timestamp);
+            match crate::notify::post(&target, secret.expose(), timestamp, &body).await {
+                Ok(status) if accepted(status) => {
+                    record(pool, rule, note, "webhook", Some((&channel.name, status))).await?;
+                    Ok(true)
+                }
+                Ok(status) => {
+                    tracing::warn!(rule = ?rule, status, "the webhook refused the notification");
+                    Ok(false)
+                }
+                Err(error) => {
+                    tracing::warn!(rule = ?rule, %error, "the notification was not delivered");
+                    Ok(false)
+                }
+            }
+        }
+        Kind::Slack | Kind::Teams => {
+            let body = if kind == Kind::Slack {
+                crate::notify::slack_body(note)
+            } else {
+                crate::notify::teams_body(note)
+            };
+            match crate::notify::post_json(&target, &body).await {
+                Ok(status) if accepted(status) => {
+                    record(
+                        pool,
+                        rule,
+                        note,
+                        kind.as_str(),
+                        Some((&channel.name, status)),
+                    )
+                    .await?;
+                    Ok(true)
+                }
+                Ok(status) => {
+                    tracing::warn!(rule = ?rule, status, "the channel refused the notification");
+                    Ok(false)
+                }
+                Err(error) => {
+                    tracing::warn!(rule = ?rule, %error, "the notification was not delivered");
+                    Ok(false)
+                }
+            }
+        }
+        Kind::Email => {
+            let Some(recipient) = channel.recipient.clone() else {
+                tracing::warn!(
+                    rule = ?rule,
+                    channel = %channel.name,
+                    "an email channel with no recipient cannot send"
+                );
+                return Ok(false);
+            };
+            let from = channel
+                .username
+                .clone()
+                .unwrap_or_else(|| "aerie@localhost".to_owned());
+            let credentials = match notification_channels::secret_of(pool, channel_id).await? {
+                Some(sealed) => {
+                    let master = load_master(data_dir)?;
+                    let secret =
+                        aerie_store::secret_store::SecretStore::new(&master)?.open(&sealed)?;
+                    Some(crate::smtp::Credentials {
+                        user: channel.username.clone().unwrap_or_else(|| from.clone()),
+                        secret: aerie_core::SecretValue::new(secret.expose().to_owned()),
+                    })
+                }
+                None => None,
+            };
+            let message =
+                crate::notify::mail_message(note, &from, &recipient, aerie_core::now_unix());
+            match crate::smtp::submit(
+                &target,
+                credentials.as_ref(),
+                &from,
+                std::slice::from_ref(&recipient),
+                &message,
+                crate::smtp::Limits::default(),
+            )
+            .await
+            {
+                Ok(_remote) => {
+                    record(pool, rule, note, "email", None).await?;
+                    Ok(true)
+                }
+                Err(error) => {
+                    tracing::warn!(rule = ?rule, %error, "the message was not accepted");
+                    Ok(false)
+                }
+            }
+        }
+        // The local kind is handled above; this arm keeps the match closed if a kind is
+        // added to the store and not to this function.
+        Kind::Local => Ok(false),
+    }
+}
+
+/// True when an HTTP delivery is one the receiver accepted.
+fn accepted(status: u16) -> bool {
+    status == 200 || status == 204
+}
+
+/// Writes the audit row that records one delivery.
+async fn record(
+    pool: &sqlx::AnyPool,
+    rule: Option<&str>,
+    note: &Notification,
+    transport: &str,
+    channel: Option<(&str, u16)>,
+) -> Result<()> {
+    aerie_store::append_audit(
+        pool,
+        None,
+        None,
+        "notification",
+        &serde_json::json!({
+            "rule": rule,
+            "event": note.event,
+            "severity": note.severity.as_str(),
+            "summary": note.summary,
+            "transport": transport,
+            "channel": channel.map(|(name, _)| name),
+            "status": channel.map(|(_, status)| status),
+        }),
+    )
+    .await?;
+    Ok(())
 }
 
 /// Returns the line that a notification carries for one audit row.
@@ -409,6 +613,150 @@ mod tests {
         );
     }
 
+    /// A rule that names a channel, over a real listener that records one request.
+    async fn rule_with_channel(
+        kind: aerie_store::notification_channels::Kind,
+    ) -> (
+        aerie_store::Store,
+        tempfile::TempDir,
+        Rule,
+        tokio::task::JoinHandle<Vec<u8>>,
+    ) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 1024];
+            loop {
+                let read = socket.read(&mut buffer).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+                let text = String::from_utf8_lossy(&request).to_string();
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let length: usize = text[..end]
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse().ok())?
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= end + 4 + length {
+                        break;
+                    }
+                }
+            }
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            request
+        });
+
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let target = format!("http://{address}/hook");
+        let channel_id = aerie_store::notification_channels::add(
+            store.pool(),
+            &aerie_store::notification_channels::NewChannel {
+                name: "ops",
+                kind,
+                target: &target,
+                username: None,
+                recipient: None,
+                secret_encrypted: None,
+            },
+        )
+        .await
+        .unwrap();
+        let rule = Rule {
+            id: "r".to_owned(),
+            name: "channel-rule".to_owned(),
+            action: "job.finished".to_owned(),
+            filter: None,
+            severity: "warning".to_owned(),
+            // A rule that names a channel carries neither a target nor a secret of its own.
+            target: "channel".to_owned(),
+            cooldown_secs: 0,
+            last_sent_at: None,
+            enabled: true,
+            quiet_start: None,
+            quiet_end: None,
+            timezone: Some("UTC".to_owned()),
+            digest_at: None,
+            attempts: 0,
+            retry_after: None,
+            channel_id: Some(channel_id),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        (store, dir, rule, server)
+    }
+
+    #[tokio::test]
+    async fn a_rule_that_names_a_slack_channel_posts_the_slack_body() {
+        let (store, dir, rule, server) =
+            rule_with_channel(aerie_store::notification_channels::Kind::Slack).await;
+        let note = Notification::new(
+            "job.finished",
+            Severity::Warning,
+            "job.finished: failed",
+            None,
+        )
+        .unwrap();
+        let sent = send(store.pool(), dir.path(), &rule, &note).await.unwrap();
+        assert!(
+            sent,
+            "the delivery through the channel was reported as refused"
+        );
+        let request = String::from_utf8_lossy(&server.await.unwrap()).to_string();
+        let body = request
+            .split_once("\r\n\r\n")
+            .map(|(_, body)| body.to_owned());
+        let body: serde_json::Value =
+            serde_json::from_str(body.unwrap_or_default().trim()).unwrap();
+        assert_eq!(body["text"], note.line());
+        assert_eq!(
+            body.as_object().unwrap().len(),
+            1,
+            "a Slack body holds one field: {body}"
+        );
+        // The audit row says which channel delivered, so a reader can tell two channels apart.
+        let detail: String = sqlx::query_scalar(
+            "SELECT detail_json FROM audit_events WHERE action = 'notification'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert!(detail.contains("\"channel\":\"ops\""), "{detail}");
+        assert!(detail.contains("\"transport\":\"slack\""), "{detail}");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_rule_whose_channel_is_disabled_sends_nothing() {
+        let (store, dir, rule, _server) =
+            rule_with_channel(aerie_store::notification_channels::Kind::Teams).await;
+        aerie_store::notification_channels::set_enabled(store.pool(), "ops", false)
+            .await
+            .unwrap();
+        let note = Notification::new("job.finished", Severity::Warning, "one line", None).unwrap();
+        let sent = send(store.pool(), dir.path(), &rule, &note).await.unwrap();
+        assert!(!sent, "a disabled channel delivered");
+        let rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM audit_events WHERE action = 'notification'")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(rows, 0, "a disabled channel wrote a delivery row");
+        store.close().await;
+    }
+
     #[test]
     fn a_digest_waits_for_its_hour_and_then_goes_once() {
         use chrono::{TimeZone as _, Utc};
@@ -433,6 +781,7 @@ mod tests {
             digest_at: Some(9 * 60),
             attempts: 0,
             retry_after: None,
+            channel_id: None,
         };
         // 12:00 is past 09:00 and nothing has been sent today, so it is due.
         assert!(digest_due(&rule, noon));
