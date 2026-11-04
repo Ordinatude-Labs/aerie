@@ -60,7 +60,7 @@ not a control.
 
 ## Phase 0 status
 
-Status: draft. Last update 2026-10-25.
+Status: done, gate closed on 2026-11-04 by the owner's acceptance of the threat-model review.
 
 | Work package | State | Evidence |
 |---|---|---|
@@ -92,11 +92,11 @@ Status: draft. Last update 2026-10-25.
 | The workspace builds on Linux | pass |
 | Protocol and policy crates have unit tests | pass, 72 policy tests and 12 protocol tests |
 | Fuzz targets exist | pass, `fuzz/`. CI runs them later. |
-| Every invariant has a test or a tracked plan | pass, see the threat model table |
+| Every invariant has a test or a tracked plan | pass, with two partial rows that name their missing work: see [threat-model.md#review](../../docs/security/threat-model.md) |
 | No plaintext secret in the repository | pass |
 | The default policy denies an unknown action | pass |
 | The protocol rejects an unknown field and an oversized message | pass |
-| The threat model review | pending, needs the owner |
+| The threat model review | pass, reviewed against the tree at `af47ccf` and accepted by the owner on 2026-11-04. The record is [threat-model.md#review](../../docs/security/threat-model.md): every invariant names a test, all of them were run for the review, and the two that are partial name the work they wait on (invariant 9 is issue #4, invariant 12 is Phase 2 and Phase 10) |
 
 ## Phase 1 status
 

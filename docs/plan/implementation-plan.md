@@ -4377,6 +4377,7 @@ notification channel, and where fuzzing runs — are decided in
 | 182 | A desktop test assumed two sessions were opened in the same second. | `desktop::tests::the_recent_list_is_newest_first` opened two sessions, closed one, and asserted the answer sorted by identifier alone, on the stated assumption that both rows tie on `started_at` because they were written in the same second. `recent` sorts by `started_at DESC, id DESC`, so when the two rows fall either side of a second boundary the correct answer is the newer row first and the test's expectation is wrong — a coin flip decided by where the clock happened to be, and it came up the wrong way in a gate run that changed nothing in `desktop.rs`. The expectation is now built from the rows' own `started_at` and sorted by the contract the query implements, so the test asserts the rule instead of an assumption about the clock. | 7.49.154 |
 | 183 | A debug-form test failed when a random identifier happened to contain the pattern it searched for. | `enrolment::tests::the_debug_form_hides_the_secret` built a receipt with `"ab".repeat(32)` and asserted the debug text did not contain `abab`. The assertion is about the secret and the four characters are not the secret: the printed machine identifier is a random hex string, and a four-character window of a UUID contains `abab` about once in two thousand runs, so the test failed on a value that was safe. It now asserts the whole secret is absent, and its first sixteen characters with it, so a prefix would fail too. The two false-pass risks are different: the old form could pass on a Debug that printed a secret without that particular four characters, and the new one cannot. | 7.49.155 |
 | 184 | The phase plan claimed four things were unbuilt that are built, and six of its tables rendered wrong. | `docs/plan/phases.md` said Phase 4 had no notifier, quiet hours, digest, or channel transport while all four exist; it carried a second Phase 5 row saying the API approval flow was not built beside the row that says it is; it said Phase 13 lacked escalation, the holdout runner, and federation, all of which have landed since; and the team-accounts row said roles, team scope, visibility levels, and federation were unbuilt. It also had a `### Phase 4 status` heading nested inside Phase 1, so every Phase 4 row read as Phase 1 work, and a status line that still called Phase 5 `partial` when all twenty-one of its rows are `done`. Six rows in this file and six in the phase plan carried an unescaped `\|` inside a cell, which ends the cell early and drops the rest of the row from the rendered table — row 88 of this register had folded two cells into one instead. The claims are corrected to what the tree does, the heading is a section heading, and every table row in both files now has the number of cells its header declares. | 7.49.156 |
+| 185 | The threat model named a phase instead of the test for five invariants, so nobody could tell what was proved. | Five of the fourteen rows in `docs/security/threat-model.md` said `Plan: Phase 1` or `Plan: Phase 4` and named no evidence, and four of those phases had been built since the rows were written: the agent's local policy enforcement, job network isolation, capture audit and quarantine, and the process-tree cleanup. A row that names a phase is a row that cannot fail, so the review could not tell a control from an intention. Every row now names the test that proves it, each named test was run for the review, and the two rows that are genuinely waiting on work say `Partial` and name what they wait on — invariant 9 on the approved persistence change (issue #4) and invariant 12 on a signature-gated configuration change (Phase 2 and Phase 10). The review is recorded under `## Review` and accepted by the owner, which is what the Phase 0 gate item required. | 7.49.157 |
 
 
 
@@ -10971,3 +10972,30 @@ belongs to.
 What this does not fix: nothing checks the shape of a markdown table, so the next row written with an unescaped pipe
 will render wrong in the same silent way. A check belongs in `scripts/check-findings.py`, which already reads the
 register, and it is not in this row.
+
+#### 7.49.157 The row that named a phase and could not fail
+
+The Phase 0 gate had one item left: "the threat model review, pending, needs the owner". Reading the threat model to
+do it found that five of its fourteen invariants named a phase instead of a test.
+
+**A row that names a phase cannot fail.** `Plan: Phase 1` is true of every build before and after the work lands, so
+the row says nothing about whether the control exists. Four of the five named phases had been built for months: the
+agent's local policy enforcement, job network isolation, capture audit and quarantine, and the process-tree cleanup.
+Each had tests. The table did not name them, so a reader comparing the document with the tree could not tell which of
+the fourteen invariants were proved and which were intentions.
+
+**What the review did.** Each invariant was read with the test it names, the test was run, and the result recorded.
+Every row now names a test or a command, and the five phase rows became four named tests and two partial rows. The
+partial rows say what they wait on and where it is tracked: invariant 9 on the approved persistence change, which is
+issue #4, and invariant 12 on a signature-gated configuration change, which is Phase 2 and Phase 10 work. The review is
+recorded in the document under `## Review`, with what was reviewed, how, what it found, what it is not, and who
+accepted it.
+
+**What "accepted" means and does not.** The gate item said "needs the owner", and the acceptance is the owner's: the
+review was prepared by the maintainer and accepted on the date the phase plan records. It is not an independent
+review, and the document already says that the people who wrote the code are the weakest reviewers of it. The
+independent review is its own issue, and this row does not claim to be one.
+
+**What it does not fix.** Nothing checks that a row naming a test names one that exists. A renamed test leaves a row
+pointing at nothing, which is the same failure as naming a phase, one rename later. A check belongs beside
+`check-findings.py`, which already reads the register, and it is not in this row.

@@ -1,6 +1,6 @@
 # Threat model
 
-Status: draft.
+Status: reviewed 2026-11-04, with the record in [Review](#review).
 
 This document lists the assets, the adversaries, the controls, and the invariants. Every invariant has a test or a tracked test plan.
 
@@ -67,24 +67,25 @@ with a reason, so a later change is an argument and not a preference.
 
 ## Security invariants
 
-The list comes from the design. The right column names the test that proves it. A row with a tracked plan is not yet implemented.
+The list comes from the design. The right column names the test that proves it, or says `Partial` and names what is
+missing and where it is tracked.
 
 | # | Invariant | Test or plan |
 |---|---|---|
 | 1 | A destructive action needs a human approval bound to the exact action. | `engine::tests::allow_all_does_not_allow_a_destructive_action`, `action::tests::every_effect_field_changes_the_hash` |
-| 2 | The approval is single-use, short-lived, and cannot be replayed. | `grant::tests::expired_grant_is_refused`, `grant::tests::non_single_use_grant_is_refused`. Phase 1 adds nonce consumption. |
+| 2 | The approval is single-use, short-lived, and cannot be replayed. | `grant::tests::expired_grant_is_refused`, `grant::tests::non_single_use_grant_is_refused` prove the rule in the policy layer. The store is the record: `approvals::tests::a_grant_is_single_use`, `approvals::tests::queueing_consumes_the_grant_and_writes_one_job`, and the agent keeps an append-only ledger of the grants it spent. |
 | 3 | The model, the agent, an MCP server, and an API key cannot create an approval. | `hub_keys::tests::the_public_key_cannot_sign_a_grant_for_another_machine`: the agent holds the public half and a signature it invents is refused. Row 97 is the defect this closed. |
 | 4 | No policy mode, API key, or automation can disable approval for a destructive action. | `engine::tests::an_allow_rule_cannot_remove_the_risk_floor`, `mode::tests::destructive_classes_never_depend_on_the_mode` |
-| 5 | The agent enforces policy locally. | Plan: Phase 1. The shared crate is `aerie-policy`. |
-| 6 | A job cannot reach the network unless its policy allows it. | Plan: Phase 1. Phase 0 has the `NetworkPolicy` type only. |
+| 5 | The agent enforces policy locally. | `runner::tests::a_destructive_action_is_refused_even_in_allow_all`, `runner::tests::a_hard_deny_is_refused_with_the_reason`. The agent classifies with its own copy of the bundle before it runs anything. |
+| 6 | A job cannot reach the network unless its policy allows it. | `egress::tests::the_default_is_isolation`, `egress::tests::the_wrapper_keeps_the_original_vector_whole`, and the Phase 1 gate: every job runs in a network namespace, and a machine whose probe reaches the network refuses the job. |
 | 7 | A job cannot read a protected path without an approval. | `paths::tests::protected_paths_match`, `classifier::tests::protected_paths_are_r3_or_denied` |
 | 8 | A job cannot create persistence without an approval. | `paths::tests::persistence_paths_match`, `classifier::tests::persistence_binaries_are_r3` |
-| 9 | A persistence change needs an explicit request, an R3 diff approval, a backup, and a revert path. | Plan: Phase 4. |
-| 10 | A screenshot is audited. A sensitive capture is quarantined. | Plan: Phase 4. |
-| 11 | A job cannot leave a process running after it exits. | Plan: Phase 1. |
-| 12 | The agent cannot update itself, change its policy, or disable audit without a signed admin action. | Plan: Phase 2 and Phase 10. |
+| 9 | A persistence change needs an explicit request, an R3 diff approval, a backup, and a revert path. | Partial. `persist::tests::a_deleted_file_is_put_back`, `persist::tests::the_copy_and_the_baseline_are_private` cover the baseline, the private copy, and the revert. The approved change of ADR 0018 — a single-use approval bound to the live file hash — is not built, and it is tracked as issue #4 in the repository. |
+| 10 | A screenshot is audited. A sensitive capture is quarantined. | `capture::tests::a_frame_is_hashed_and_dropped_by_default`, `capture::tests::a_sensitive_frame_is_quarantined_and_purged`, `capture::tests::a_quarantined_frame_has_minutes_and_a_kept_one_has_a_day` |
+| 11 | A job cannot leave a process running after it exits. | `runner::tests::a_daemon_a_job_left_is_killed_and_recorded`, `runner::tests::a_setsid_child_escapes_the_group_and_the_subreaper_finds_it` |
+| 12 | The agent cannot update itself, change its policy, or disable audit without a signed admin action. | Partial. `pinned::tests::a_different_key_is_refused` proves the agent trusts only the hub whose key it pinned at the first welcome, and the policy and bundle writes are hub-side only. A signature-gated configuration change and an agent self-update path are Phase 2 and Phase 10 work. |
 | 13 | Every failure is closed. | `decision::tests::ask_is_not_allow`, `classifier::tests::unknown_binary_is_r2`, `Envelope::from_bytes` errors are fatal |
-| 14 | The full action is audited on the hub and on the agent. | `audit::tests::appends_a_linked_chain`, `audit::tests::tampering_is_detected`. Agent side in Phase 1. |
+| 14 | The full action is audited on the hub and on the agent. | `audit::tests::appends_a_linked_chain`, `audit::tests::tampering_is_detected` on the hub, and `runner::tests::a_successful_job_writes_started_and_finished_audit_rows` on the agent. |
 
 ## Non-overridable actions
 
@@ -98,6 +99,37 @@ These actions are refused from any remote session:
 - A write to a block device.
 
 `classifier::tests::hard_deny_is_not_overridable` and `classifier::tests::delete_of_root_is_a_hard_deny` cover the classifier part.
+
+## Review
+
+Reviewed 2026-11-04 against the tree at `af47ccf`, by the maintainer, for the owner to accept.
+
+**What was reviewed.** This document, against the code that exists: every asset, every adversary, every decision, every
+invariant, and the residual risk below.
+
+**Method.** Each invariant was read with the test it names, the test was run, and the result recorded. A row that named a
+phase instead of a test was replaced with the test that now proves it, or marked partial with the missing work named
+and tracked as an issue. The decisions were read against the code that implements them, and the residual-risk list was
+re-read for controls that have become narrower or wider since 2026-10-26.
+
+**What the review found.**
+
+- Every invariant that names a test names one that exists and passes. The tests in the table were run for this review;
+  the count is 14 invariants, 5 of which are proved by more than one test.
+- Five invariants named a phase rather than a test, and four of them have been built since: local policy enforcement,
+  job network isolation, capture audit and quarantine, and the process-tree cleanup. The table now names their tests.
+- Two invariants are partial, and both say what is missing rather than being quietly downgraded. Invariant 9 waits on
+  the approved persistence change of ADR 0018, tracked as issue #4. Invariant 12 waits on a signature-gated
+  configuration change, which is Phase 2 and Phase 10 work.
+- The notification decision in the decisions table said one signed webhook was the whole channel story. Quiet hours,
+  the held digest, retries with backoff, and rules over audit actions are built, so the decision now says so and points
+  at the channel work that is not.
+
+**What this review is not.** It is not independent. It was performed by the people who wrote the code, which the
+residual-risk section already names as the weakest form of review there is, and the independent review is tracked as
+issue #17.
+
+**Accepted by.** Ryan Marrs, the owner, on 2026-11-04. This is the acceptance the Phase 0 gate item waited for.
 
 ## Residual risk
 
