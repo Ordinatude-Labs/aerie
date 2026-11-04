@@ -265,6 +265,144 @@ pub async fn send(pool: &AnyPool, master: &MasterKey, peer_id: &str, body: &str)
     Ok(Answer { body })
 }
 
+/// Builds the answer to one delegation from the job's own row and output.
+///
+/// The first send and a retry both come through here, so they cannot disagree about a job that
+/// was read in a different order or an output tail that was cut twice.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the job row cannot be read, and
+/// [`AerieError::Invalid`] when the status is not one a job can end in.
+async fn answer_body(
+    pool: &AnyPool,
+    origin_job: &str,
+    job_id: &str,
+    status: &str,
+    exit_code: Option<i32>,
+    signal: Option<i32>,
+    reason: Option<&str>,
+) -> Result<(String, bool)> {
+    let tail = match aerie_store::jobs::read_tail(
+        pool,
+        job_id,
+        aerie_store::jobs::Stream::Stdout,
+        MAX_RESULT_TAIL + 1,
+    )
+    .await
+    {
+        Ok(tail) => tail,
+        Err(error) => {
+            // An unreadable output is worth a loud line and still an answer: the status is
+            // the part the asking installation cannot get anywhere else.
+            tracing::warn!(job_id = %job_id, %error, "cannot read the output of a finished job");
+            String::new()
+        }
+    };
+    let truncated = tail.len() > MAX_RESULT_TAIL;
+    let tail = if truncated {
+        // Cut on a character boundary, because the body is JSON and half a character is not
+        // a string.
+        let mut cut = MAX_RESULT_TAIL;
+        while cut > 0 && !tail.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        tail[..cut].to_owned()
+    } else {
+        tail
+    };
+    let body = result_body(&Outcome {
+        origin_job,
+        remote_job: job_id,
+        status,
+        exit_code,
+        signal,
+        reason,
+        output_tail: &tail,
+        truncated,
+    })?;
+    Ok((body, truncated))
+}
+
+/// Sends the answers that never arrived, and returns how many did.
+///
+/// The first answer is sent from a task when a job ends, and a peer that is offline at that
+/// moment is told nothing. This is the other end of that: every delegation whose job has ended
+/// and whose answer was never delivered is answered now, from the job's own row, so the answer
+/// describes what happened rather than what this hub remembers of it.
+///
+/// It is synchronous on purpose. A retry is a command somebody ran, and its output is the
+/// report of what it managed; a task per request would answer a question nobody waits for.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the pending list cannot be read. A send that fails is
+/// counted and printed, not returned: one peer being offline must not stop the others.
+pub async fn resend(pool: &AnyPool, master: &MasterKey) -> Result<(usize, usize, Vec<String>)> {
+    use sqlx::Row as _;
+    let pending = aerie_store::federation::unanswered(pool).await?;
+    let mut sent = 0;
+    let mut refused = 0;
+    let mut failures = Vec::new();
+    for delegation in pending {
+        let Some(peer) = delegation.peer_hub_id.as_deref() else {
+            continue;
+        };
+        let row =
+            sqlx::query("SELECT status, exit_code, signal, failure_reason FROM jobs WHERE id = $1")
+                .bind(&delegation.job_id)
+                .fetch_optional(pool)
+                .await?;
+        let Some(row) = row else {
+            failures.push(format!(
+                "{} has no job row any more, so there is nothing to report",
+                delegation.job_id
+            ));
+            continue;
+        };
+        let status: String = row.try_get("status")?;
+        let exit_code: Option<i64> = row.try_get("exit_code")?;
+        let signal: Option<i64> = row.try_get("signal")?;
+        let reason: Option<String> = row.try_get("failure_reason")?;
+        let body = match answer_body(
+            pool,
+            &delegation.origin_job,
+            &delegation.job_id,
+            &status,
+            exit_code.and_then(|code| i32::try_from(code).ok()),
+            signal.and_then(|signal| i32::try_from(signal).ok()),
+            reason.as_deref(),
+        )
+        .await
+        {
+            Ok((body, _truncated)) => body,
+            Err(error) => {
+                failures.push(format!("{}: {}", delegation.job_id, error.message()));
+                continue;
+            }
+        };
+        match send(pool, master, peer, &body).await {
+            Ok(answer) => {
+                if let Some(refusal) = answer.body.get("refused").and_then(|v| v.as_str()) {
+                    // The peer answered and would not take the result. Counting that as a
+                    // failure and keeping the row unanswered is the honest reading: this
+                    // installation still has not delivered an answer.
+                    refused += 1;
+                    failures.push(format!(
+                        "{}: the peer refused it: {refusal}",
+                        delegation.job_id
+                    ));
+                    continue;
+                }
+                aerie_store::federation::mark_answered(pool, &delegation.job_id).await?;
+                sent += 1;
+            }
+            Err(error) => failures.push(format!("{}: {}", delegation.job_id, error.message())),
+        }
+    }
+    Ok((sent, refused, failures))
+}
+
 /// Answers the installation that delegated one job, if this job was delegated in.
 ///
 /// Called when a job ends. It does nothing for the jobs this installation started itself,
@@ -300,43 +438,18 @@ pub async fn announce(
         );
         return;
     };
-    let tail = match aerie_store::jobs::read_tail(
+    let (body, truncated) = match answer_body(
         pool,
+        &delegation.origin_job,
         job_id,
-        aerie_store::jobs::Stream::Stdout,
-        MAX_RESULT_TAIL + 1,
-    )
-    .await
-    {
-        Ok(tail) => tail,
-        Err(error) => {
-            tracing::warn!(job_id = %job_id, %error, "cannot read the output of a finished job");
-            String::new()
-        }
-    };
-    let truncated = tail.len() > MAX_RESULT_TAIL;
-    let tail = if truncated {
-        // Cut on a character boundary, because the body is JSON and half a character is not
-        // a string.
-        let mut cut = MAX_RESULT_TAIL;
-        while cut > 0 && !tail.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        tail[..cut].to_owned()
-    } else {
-        tail
-    };
-    let body = match result_body(&Outcome {
-        origin_job: &delegation.origin_job,
-        remote_job: &delegation.job_id,
         status,
         exit_code,
         signal,
         reason,
-        output_tail: &tail,
-        truncated,
-    }) {
-        Ok(body) => body,
+    )
+    .await
+    {
+        Ok(answer) => answer,
         Err(error) => {
             tracing::error!(job_id = %job_id, %error, "the answer to a delegation cannot be built");
             return;
@@ -362,6 +475,9 @@ pub async fn announce(
                 return;
             }
         };
+        if let Err(error) = aerie_store::federation::mark_answered(&pool, &job_id).await {
+            tracing::warn!(job_id = %job_id, %error, "the answer arrived and could not be recorded");
+        }
         tracing::info!(job_id = %job_id, peer = %peer, "the answer to a delegation was delivered");
         if let Err(error) = aerie_store::append_audit(
             &pool,

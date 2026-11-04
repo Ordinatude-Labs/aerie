@@ -4370,6 +4370,7 @@ notification channel, and where fuzzing runs — are decided in
 | 175 | The bodies had no sender. | §7.49.145 added `status` and `job.run` to a listener and left the sending half out, so the only code that could produce a message was a test. `crates/hub/src/federation.rs` signs a body with this hub's **federation** key — a second role in `hub_keys`, not the approval key, because an agent pins the approval key and a peer pins this one, and one key for both would mean retiring approvals to stop a peer — and posts it with `http::post_request`, a new body-carrying form of the existing exchange. The endpoint is parsed and checked again on the way out: `https`, or `http` to loopback, so a row edited outside this code cannot turn into a plaintext message to a remote host. `peer identity` prints this hub's fingerprint and public key, which is what the other installation passes to `peer pair`; without it a pairing has no way to start. `peer ping`, `peer status`, and `peer run` send, and `peer run` records the answer in `peer_jobs` (migration `0073`): one row per request, the peer's job identifier when accepted, the peer's sentence when refused, and the exact signed body, with the origin identifier minted here because the work runs elsewhere and a local job row would be a job that never starts. An answer that is neither an acceptance nor a refusal is an error and not a row. `peer outbound` lists them. Five tests send through a real listener the hub pairs against itself, and five cover the endpoint parse; a smoke step does the same through the CLI, including that a revoked peer is refused. | 7.45.9, 7.49.147 |
 | 176 | The smoke run failed once in a step that counts notifications over a two-second wait. | On the first run of the tree that adds the federation sender, `scripts/smoke.sh` stopped at "a rule with quiet hours holds its notification" with "a notification was sent during quiet hours": the step counts lines matching `job.finished: failed` in the hub's log before and after a failing job, two seconds apart. The count rose. A second run of the same tree, with and without `--keep`, passed, including the new step. What the step can see is that the count rose; not which job's notification arrived, and a successful job cannot produce the counted line, so this row does not name a cause. What it does say is that the step's guard is a fixed two-second wait against a reader that writes the line asynchronously, which is a race whatever the load, and that the delegated job this tree adds finished early with exit 0 and is therefore not a candidate. Recorded rather than re-run to green, so it can be closed by whoever reproduces it with a kept log. | 7.49.148 |
 | 177 | A peer could be asked to run something and could not say what happened. | The delegation ended at "accepted": the asking installation learned that the work was queued and nothing about its result, so a delegated job was a job nobody could read. Two tables hold the two halves. `delegated_jobs` (migration `0074`) is the runner's memory of who asked, keyed by the local job because the job ending is what triggers the answer; `peer_hub_id` is nullable on purpose, because pairing is an exchange and a hub that paired an installation which never paired back can be given work and not an answer, and a null says so instead of inventing an address. `peer_job_results` is the asking side's memory of the answer, one per request, holding the peer's own status word, exit code, signal, and reason rather than a translation of them. The `job.result` body carries the origin identifier, the peer's job identifier, the status, and the newest bytes of standard output. The receiver refuses a status a job cannot end in, a tail above 16 KiB rather than cutting it silently, and an answer that names no request this installation made; the sender cuts at 8 KiB on a character boundary and says it cut. A second answer to one request is refused, because a job ends once. `announce` sends from a task of its own when a delegated job finishes, so a peer that is slow or switched off cannot hold the agent session that ended the job, and its failure is a log line. `peer results` prints them. | 7.45.9, 7.49.149 |
+| 178 | An answer that could not be delivered was lost with nothing to say so. | §7.49.149 sends the answer from a task when a job ends, so a peer that is offline at that moment is told nothing and the asking installation waits for a result that will never come. `delegated_jobs.answered_at` (migration `0075`) is written only after the peer answers, so a null means "this installation has not delivered an answer" — a peer switched off, a wrong endpoint, and a missing master key are different causes with the same consequence, and the consequence is what a retry needs. `unanswered` lists what is pending, and it filters on the job being terminal rather than on time, because "waiting for a job to finish" and "owing an answer for a job that finished" are different things and only the second is a failure to send; a delegation from a hub with no row here is excluded, because a retry could not address it either. `aerie-hub peer resend` rebuilds each answer from the job's own row and output, through the same builder the first send uses, so the two cannot disagree, and prints what it managed: one peer being offline must not stop the others, and a peer that answers `refused` leaves the row pending. `peer outbound` now says `answered` or `awaiting`. | 7.45.9, 7.49.150 |
 
 
 
@@ -10747,6 +10748,39 @@ would let a peer that is slow, or switched off, hold the session open, and a tra
 either a job in the wrong state or an error that aborts the session. So the announcement is spawned, its failure is a
 log line, and the audit row `job.result_sent` records what was delivered.
 
-What is not built: a retry. If the asking hub is offline when the answer is sent, the answer is gone, and the asking
-side's request stays unanswered with nothing that says why. A pending state with a deadline is the next piece, and it
-is a decision about who owns the record of work that happened while nobody was listening.
+What is not built here: a retry. If the asking hub is offline when the answer is sent, the answer was gone, and the
+asking side's request stayed unanswered with nothing that said why. §7.49.150 is that piece.
+
+#### 7.49.150 The answer that went nowhere
+
+A delegation ends, an answer is sent from a task, and the peer is not there. §7.49.149 recorded the attempt in the log
+and nothing else: the asking installation waited for a result that would never arrive, and the installation that ran
+the work had no way to say which answers it still owed.
+
+**A timestamp, not a boolean.** `delegated_jobs.answered_at` is written only after the peer answers. A null therefore
+means "not delivered", which covers a peer switched off, a row pointing at the wrong endpoint, and a hub that had no
+master key when the job ended. Those are different causes and the same consequence, and the consequence is what a
+retry needs. A boolean would have said the same and would not answer the next question, which is when.
+
+**Pending is a job that has ended, not a job that is old.** The list is `answered_at IS NULL` and the job in a
+terminal state. A job still running has nothing to report and is not a failure to send; a job that ended and was never
+answered is. Filtering on a duration would have made the two look the same after a while.
+
+**A delegation with no peer row is not pending.** Pairing is an exchange, and a hub with no row here cannot be
+addressed by a retry either. It is excluded rather than retried forever, and the row still says who asked.
+
+**The retry rebuilds the answer from the job.** `answer_body` is shared by the first send and the retry, so the two
+cannot disagree about a status or cut an output tail twice. It also means the retried answer describes what happened
+rather than what the hub remembers: the status, exit code, signal, and reason come from the job's own row, which is
+where the agent's report landed.
+
+**A retry is a command, not a task.** Somebody runs it and reads its output. It sends what it can, counts what failed,
+prints a line for each, and leaves the failed rows pending: one peer being offline must not stop the others, and a
+peer that answers `refused` has not been told anything, so its row stays pending too.
+
+`peer outbound` now says `answered` or `awaiting`, which is the state before the retry and the state after it.
+
+What is not built: a deadline. Nothing says how long an unanswered request may stay unanswered, and nothing escalates
+one. That is the same shape as the review escalation in §7.49.139 — a sweep, a threshold, and a person told — and it
+needs a decision about who is told when a peer stops answering, which is a question about teams rather than about
+protocols.

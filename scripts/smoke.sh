@@ -1758,6 +1758,26 @@ case "$answered" in
     ;;
 esac
 step "the delegated job reported what it did"
+# The request row says the answer arrived, and the retry has nothing left to send: the two
+# together are what make a pending answer a state somebody can act on.
+"$hub" --data-dir "$dir" peer outbound "$self_id" >"$dir/peer-outbound2.out" \
+  2>"$dir/peer-outbound2.err" || {
+  echo "$prog: the outbound listing failed" >&2
+  sed -n '1,20p' "$dir/peer-outbound2.err" >&2 || true
+  exit 1
+}
+if ! grep -q "answered" "$dir/peer-outbound2.out"; then
+  echo "$prog: the answered request does not say so" >&2
+  cat "$dir/peer-outbound2.out" >&2 || true
+  exit 1
+fi
+resent=$("$hub" --data-dir "$dir" peer resend 2>"$dir/peer-resend.err" | tail -1 | tr -d '\r')
+if [ "$resent" != "0 sent, 0 refused, 0 failed" ]; then
+  echo "$prog: the retry had something to send: $resent" >&2
+  sed -n '1,20p' "$dir/peer-resend.err" >&2 || true
+  exit 1
+fi
+step "the retry had nothing left to send"
 # A revoked peer is not sent to, so revocation means something on both halves.
 "$hub" --data-dir "$dir" peer revoke "$self_id" >/dev/null 2>&1 || true
 if "$hub" --data-dir "$dir" peer ping "$self_id" >/dev/null 2>"$dir/peer-ping-revoked.err"; then

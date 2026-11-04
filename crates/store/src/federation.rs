@@ -202,6 +202,8 @@ pub struct Outbound {
     pub kind: String,
     /// True when the peer accepted the work.
     pub accepted: bool,
+    /// True when the peer has since reported what the job did.
+    pub answered: bool,
     /// The peer's sentence when it refused.
     pub detail: Option<String>,
     /// When the request was answered.
@@ -267,6 +269,9 @@ pub async fn record_outbound(
         remote_job,
         kind: kind.to_owned(),
         accepted,
+        // A request is answered when a result arrives, and that cannot have happened for a
+        // request that was just written.
+        answered: false,
         detail,
         created_at,
     })
@@ -307,6 +312,8 @@ pub struct Delegation {
     pub sender_fingerprint: String,
     /// The asking hub's identifier for the work.
     pub origin_job: String,
+    /// When the answer was delivered, which is absent when it was not.
+    pub answered_at: Option<i64>,
 }
 
 /// Records that one local job was delegated in, and who asked.
@@ -349,7 +356,7 @@ pub async fn record_delegation(
 /// Returns [`AerieError::Storage`] when the query fails.
 pub async fn delegation_for(pool: &AnyPool, job_id: &str) -> Result<Option<Delegation>> {
     let row = sqlx::query(
-        "SELECT job_id, peer_hub_id, sender_fingerprint, origin_job \
+        "SELECT job_id, peer_hub_id, sender_fingerprint, origin_job, answered_at \
          FROM delegated_jobs WHERE job_id = $1",
     )
     .bind(job_id)
@@ -363,7 +370,58 @@ pub async fn delegation_for(pool: &AnyPool, job_id: &str) -> Result<Option<Deleg
         peer_hub_id: row.try_get("peer_hub_id")?,
         sender_fingerprint: row.try_get("sender_fingerprint")?,
         origin_job: row.try_get("origin_job")?,
+        answered_at: row.try_get("answered_at")?,
     }))
+}
+
+/// Records that the answer to one delegation was delivered.
+///
+/// Written after the peer answered, and only then: a failed send is not an answer, and a row
+/// that claimed one would stop the retry that is the only thing that can fix it.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the update fails.
+pub async fn mark_answered(pool: &AnyPool, job_id: &str) -> Result<()> {
+    sqlx::query("UPDATE delegated_jobs SET answered_at = $2 WHERE job_id = $1")
+        .bind(job_id)
+        .bind(now_unix())
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Returns the delegations whose answer has not been delivered, oldest first.
+///
+/// A job that has not ended yet is not in the list: there is nothing to report. The job's
+/// terminal state is the filter rather than a time, because "waiting for a job to finish" and
+/// "owing an answer for a job that finished" are different things and only the second is a
+/// failure to send.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn unanswered(pool: &AnyPool) -> Result<Vec<Delegation>> {
+    let rows = sqlx::query(
+        "SELECT d.job_id, d.peer_hub_id, d.sender_fingerprint, d.origin_job, d.answered_at \
+         FROM delegated_jobs d JOIN jobs j ON j.id = d.job_id \
+         WHERE d.answered_at IS NULL AND d.peer_hub_id IS NOT NULL \
+           AND j.status IN ('exited', 'failed', 'cancelled') \
+         ORDER BY d.created_at, d.job_id",
+    )
+    .fetch_all(pool)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            Ok(Delegation {
+                job_id: row.try_get("job_id")?,
+                peer_hub_id: row.try_get("peer_hub_id")?,
+                sender_fingerprint: row.try_get("sender_fingerprint")?,
+                origin_job: row.try_get("origin_job")?,
+                answered_at: row.try_get("answered_at")?,
+            })
+        })
+        .collect()
 }
 
 /// The answer one peer gave to one request.
@@ -486,8 +544,10 @@ pub async fn results(pool: &AnyPool, peer_hub_id: &str) -> Result<Vec<JobResult>
 /// Returns [`AerieError::Storage`] when the query fails.
 pub async fn outbound(pool: &AnyPool, peer_hub_id: &str) -> Result<Vec<Outbound>> {
     let rows = sqlx::query(
-        "SELECT id, peer_hub_id, origin_job, remote_job, kind, state, detail, created_at \
-         FROM peer_jobs WHERE peer_hub_id = $1 ORDER BY created_at DESC, id DESC",
+        "SELECT j.id, j.peer_hub_id, j.origin_job, j.remote_job, j.kind, j.state, j.detail, \
+                j.created_at, r.peer_job_id IS NOT NULL AS answered \
+         FROM peer_jobs j LEFT JOIN peer_job_results r ON r.peer_job_id = j.id \
+         WHERE j.peer_hub_id = $1 ORDER BY j.created_at DESC, j.id DESC",
     )
     .bind(peer_hub_id)
     .fetch_all(pool)
@@ -502,6 +562,7 @@ pub async fn outbound(pool: &AnyPool, peer_hub_id: &str) -> Result<Vec<Outbound>
                 remote_job: row.try_get("remote_job")?,
                 kind: row.try_get("kind")?,
                 accepted: state == "accepted",
+                answered: row.try_get::<i64, _>("answered")? != 0,
                 detail: row.try_get("detail")?,
                 created_at: row.try_get("created_at")?,
             })
@@ -916,6 +977,120 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn only_a_delegation_whose_job_ended_and_whose_answer_never_left_is_pending() {
+        let (store, _team, _signing, paired) = fixture().await;
+        let (_owner, machine) = machine_fixture(&store).await;
+        let argv = vec!["uname".to_owned()];
+        let job = crate::jobs::NewJob {
+            machine_id: &machine,
+            conversation_id: None,
+            argv: &argv,
+            cwd: "/tmp",
+            env_json: "{}",
+            risk_class: "R0",
+            network_policy: "none",
+            requested_by: None,
+            container: None,
+        };
+
+        // A job that has not ended is not owed an answer yet.
+        let running = uuid::Uuid::new_v4().to_string();
+        crate::jobs::create_job(store.pool(), &job, &running)
+            .await
+            .unwrap();
+        record_delegation(
+            store.pool(),
+            &running,
+            Some(&paired.id),
+            &paired.fingerprint,
+            "origin-running",
+        )
+        .await
+        .unwrap();
+
+        // A job that ended and whose answer was delivered is done.
+        let delivered = uuid::Uuid::new_v4().to_string();
+        crate::jobs::create_job(store.pool(), &job, &delivered)
+            .await
+            .unwrap();
+        crate::jobs::finish_job(
+            store.pool(),
+            &delivered,
+            crate::jobs::JobStatus::Exited,
+            Some(0),
+            None,
+        )
+        .await
+        .unwrap();
+        record_delegation(
+            store.pool(),
+            &delivered,
+            Some(&paired.id),
+            &paired.fingerprint,
+            "origin-delivered",
+        )
+        .await
+        .unwrap();
+        mark_answered(store.pool(), &delivered).await.unwrap();
+
+        // A job that ended and whose answer never left is the pending one.
+        let pending = uuid::Uuid::new_v4().to_string();
+        crate::jobs::create_job(store.pool(), &job, &pending)
+            .await
+            .unwrap();
+        crate::jobs::finish_job(
+            store.pool(),
+            &pending,
+            crate::jobs::JobStatus::Failed,
+            Some(3),
+            None,
+        )
+        .await
+        .unwrap();
+        record_delegation(
+            store.pool(),
+            &pending,
+            Some(&paired.id),
+            &paired.fingerprint,
+            "origin-pending",
+        )
+        .await
+        .unwrap();
+
+        // A delegation from a hub with no row here has no address, so it is not pending: a
+        // retry could not send it either.
+        let nowhere = uuid::Uuid::new_v4().to_string();
+        crate::jobs::create_job(store.pool(), &job, &nowhere)
+            .await
+            .unwrap();
+        crate::jobs::finish_job(
+            store.pool(),
+            &nowhere,
+            crate::jobs::JobStatus::Exited,
+            Some(0),
+            None,
+        )
+        .await
+        .unwrap();
+        record_delegation(
+            store.pool(),
+            &nowhere,
+            None,
+            &aerie_core::hash::sha256_hex(&[3u8; 32]),
+            "origin-nowhere",
+        )
+        .await
+        .unwrap();
+
+        let waiting = unanswered(store.pool()).await.unwrap();
+        assert_eq!(waiting.len(), 1, "the pending list is wrong: {waiting:?}");
+        assert_eq!(waiting[0].job_id, pending);
+        assert_eq!(waiting[0].origin_job, "origin-pending");
+        assert!(waiting[0].answered_at.is_none());
         store.close().await;
     }
 

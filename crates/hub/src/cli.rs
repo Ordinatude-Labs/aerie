@@ -583,6 +583,11 @@ pub enum PeerAction {
         /// The peer identifier.
         peer: String,
     },
+    /// Send the answers to delegated jobs that were never delivered.
+    ///
+    /// A job that ends while the asking hub is offline leaves an answer that went nowhere.
+    /// This sends those answers again, from the job's own row, and prints what it managed.
+    Resend,
 }
 
 /// Provider actions.
@@ -3535,6 +3540,23 @@ async fn run_peer(
             }
             Ok(())
         }
+        PeerAction::Resend => {
+            let master = open_master_key(data_dir)?;
+            let (sent, refused, failures) = crate::federation::resend(pool, &master).await?;
+            append_audit(
+                pool,
+                Some(actor),
+                None,
+                "peer.resend",
+                &json!({"sent": sent, "refused": refused, "failures": failures}),
+            )
+            .await?;
+            for failure in &failures {
+                println!("{failure}");
+            }
+            println!("{sent} sent, {refused} refused, {} failed", failures.len());
+            Ok(())
+        }
         PeerAction::Results { peer } => {
             for row in aerie_store::federation::results(pool, &peer).await? {
                 println!(
@@ -3554,11 +3576,12 @@ async fn run_peer(
         PeerAction::Outbound { peer } => {
             for row in aerie_store::federation::outbound(pool, &peer).await? {
                 println!(
-                    "{}\t{}\t{}\t{}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}",
                     row.origin_job,
                     row.remote_job.unwrap_or_else(|| "-".to_owned()),
                     row.kind,
                     if row.accepted { "accepted" } else { "refused" },
+                    if row.answered { "answered" } else { "awaiting" },
                     row.detail.unwrap_or_else(|| "-".to_owned())
                 );
             }

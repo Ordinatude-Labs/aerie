@@ -3813,6 +3813,152 @@ mod tests {
         store.close().await;
     }
 
+    /// A port that nothing is listening on, taken and given up.
+    fn dead_port() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_could_not_be_delivered_is_sent_by_the_retry() {
+        let (store, _signing, address) = federation_listener().await;
+        let dir = tempfile::tempdir().unwrap();
+        let master =
+            aerie_store::secret_store::MasterKey::load_or_create(&dir.path().join("master.key"))
+                .unwrap();
+        let (peer, fingerprint) = pair_self(&store, &master, address).await;
+
+        let job_id = uuid::Uuid::new_v4().to_string();
+        let argv = vec!["uname".to_owned()];
+        aerie_store::jobs::create_job(
+            store.pool(),
+            &aerie_store::jobs::NewJob {
+                machine_id: "machine-1",
+                conversation_id: None,
+                argv: &argv,
+                cwd: "/tmp",
+                env_json: "{}",
+                risk_class: "R0",
+                network_policy: "none",
+                requested_by: None,
+                container: None,
+            },
+            &job_id,
+        )
+        .await
+        .unwrap();
+        // The reason lives on the job row, which is what the retry reads: an answer describes
+        // what happened rather than what a hub remembers of it.
+        aerie_store::jobs::set_failure_reason(store.pool(), &job_id, "the program exited 3")
+            .await
+            .unwrap();
+        aerie_store::jobs::finish_job(
+            store.pool(),
+            &job_id,
+            aerie_store::jobs::JobStatus::Failed,
+            Some(3),
+            None,
+        )
+        .await
+        .unwrap();
+        aerie_store::federation::record_delegation(
+            store.pool(),
+            &job_id,
+            Some(&peer),
+            &fingerprint,
+            "origin-1",
+        )
+        .await
+        .unwrap();
+        aerie_store::federation::record_outbound(
+            store.pool(),
+            &peer,
+            "origin-1",
+            "job.run",
+            "{}",
+            &json!({"job": job_id}),
+        )
+        .await
+        .unwrap();
+
+        // The asking hub is where nothing is listening, which is what an installation that is
+        // switched off looks like from here.
+        sqlx::query("UPDATE peer_hubs SET endpoint = $2 WHERE id = $1")
+            .bind(&peer)
+            .bind(format!("http://127.0.0.1:{}", dead_port()))
+            .execute(store.pool())
+            .await
+            .unwrap();
+        crate::federation::announce(
+            store.pool(),
+            dir.path(),
+            &job_id,
+            "failed",
+            Some(3),
+            None,
+            Some("the program exited 3"),
+        )
+        .await;
+        // The send runs in a task, so this waits for the failure to be visible as a pending
+        // answer rather than for a delay it guessed.
+        let mut pending = Vec::new();
+        for _ in 0..100 {
+            pending = aerie_store::federation::unanswered(store.pool())
+                .await
+                .unwrap();
+            if !pending.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(pending.len(), 1, "the failed send was not left pending");
+        assert!(pending[0].answered_at.is_none());
+        assert_eq!(
+            aerie_store::federation::results(store.pool(), &peer)
+                .await
+                .unwrap()
+                .len(),
+            0,
+            "an answer that never left was recorded as delivered"
+        );
+
+        // The retry finds the request and sends it once the peer is reachable.
+        sqlx::query("UPDATE peer_hubs SET endpoint = $2 WHERE id = $1")
+            .bind(&peer)
+            .bind(format!("http://127.0.0.1:{}", address.port()))
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let (sent, refused, failures) = crate::federation::resend(store.pool(), &master)
+            .await
+            .unwrap();
+        assert_eq!((sent, refused), (1, 0), "the retry failed: {failures:?}");
+        let rows = aerie_store::federation::results(store.pool(), &peer)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1, "the retried answer did not arrive: {rows:?}");
+        assert_eq!(rows[0].status, "failed");
+        assert_eq!(rows[0].exit_code, Some(3));
+        assert_eq!(rows[0].reason.as_deref(), Some("the program exited 3"));
+
+        // And it is not sent twice.
+        let (sent, refused, failures) = crate::federation::resend(store.pool(), &master)
+            .await
+            .unwrap();
+        assert_eq!(
+            (sent, refused),
+            (0, 0),
+            "the retry sent it again: {failures:?}"
+        );
+        assert!(
+            aerie_store::federation::unanswered(store.pool())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        store.close().await;
+    }
+
     /// A listener over a store with one paired peer and one active machine.
     async fn federation_listener() -> (aerie_store::Store, ed25519_dalek::SigningKey, SocketAddr) {
         let (store, signing, _peer) = paired_peer().await;
