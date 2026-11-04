@@ -4368,6 +4368,7 @@ notification channel, and where fuzzing runs — are decided in
 | 173 | A peer could ping and could not ask or do anything. | Two bodies beyond `ping`. `status` answers with counts — active machines, open jobs, the version — and deliberately no machine identifier: a peer asking whether this installation is alive and busy is not the same request as a machine list, and the second is a privilege nobody has decided to grant. `job.run` carries a machine, an argv, a cwd, and the origin's job identifier. The peer classifies the argv with **its own** bundle, so a peer cannot lower a command's class by asking; a hard deny is refused. Delegation carries R0 and R1 only. R2 and R3 need a per-action approval issued by the hub that owns the machine, and a peer cannot present one this installation issued; queueing the job and letting it wait for an approval nobody will give would leave a job that never runs and a peer that thinks it was accepted. The peer writes the job under its own store and its own audit chain, with `requested_by` empty because a peer is not an account here, and a `job.delegated_in` row naming the origin's job identifier — that pair is what joins two chains, one on each side. A refusal is a 200 with `refused` inside the body, because the message was authentic and the answer is no. Four tests drive the real listener: a status with counts and no identifier, a queued delegation with the origin in the chain, an R2 refusal that leaves no job behind, and a machine that is not active here. | 7.45.9, 7.49.145 |
 | 174 | The message named a peer by an identifier only the receiver knew. | `POST /federation/message` resolved `peer` against `peer_hubs.id`, which is the receiver's own name for the peer: a value the peer has no way to learn, because pairing exchanges verifying keys and nothing else. So a peer could sign a message and could not address one, and every test passed only because the test held the receiver's row identifier in hand. The envelope now carries `fingerprint`, the SHA-256 of the sending key, and the row is found by it. A fingerprint is computable on both sides from the key pairing already exchanged, so each direction stays one exchange; the uniqueness constraint on `fingerprint` is what makes it name at most one row. The order of the refusals is unchanged — unknown fingerprint, then revoked, then time, then signature, then nonce — and the nonce and last-seen writes use the row identifier the lookup returned. A test asserts that the row identifier no longer verifies, because that address was the defect. | 7.45.9, 7.49.146 |
 | 175 | The bodies had no sender. | §7.49.145 added `status` and `job.run` to a listener and left the sending half out, so the only code that could produce a message was a test. `crates/hub/src/federation.rs` signs a body with this hub's **federation** key — a second role in `hub_keys`, not the approval key, because an agent pins the approval key and a peer pins this one, and one key for both would mean retiring approvals to stop a peer — and posts it with `http::post_request`, a new body-carrying form of the existing exchange. The endpoint is parsed and checked again on the way out: `https`, or `http` to loopback, so a row edited outside this code cannot turn into a plaintext message to a remote host. `peer identity` prints this hub's fingerprint and public key, which is what the other installation passes to `peer pair`; without it a pairing has no way to start. `peer ping`, `peer status`, and `peer run` send, and `peer run` records the answer in `peer_jobs` (migration `0073`): one row per request, the peer's job identifier when accepted, the peer's sentence when refused, and the exact signed body, with the origin identifier minted here because the work runs elsewhere and a local job row would be a job that never starts. An answer that is neither an acceptance nor a refusal is an error and not a row. `peer outbound` lists them. Five tests send through a real listener the hub pairs against itself, and five cover the endpoint parse; a smoke step does the same through the CLI, including that a revoked peer is refused. | 7.45.9, 7.49.147 |
+| 176 | The smoke run failed once in a step that counts notifications over a two-second wait. | On the first run of the tree that adds the federation sender, `scripts/smoke.sh` stopped at "a rule with quiet hours holds its notification" with "a notification was sent during quiet hours": the step counts lines matching `job.finished: failed` in the hub's log before and after a failing job, two seconds apart. The count rose. A second run of the same tree, with and without `--keep`, passed, including the new step. What the step can see is that the count rose; not which job's notification arrived, and a successful job cannot produce the counted line, so this row does not name a cause. What it does say is that the step's guard is a fixed two-second wait against a reader that writes the line asynchronously, which is a race whatever the load, and that the delegated job this tree adds finished early with exit 0 and is therefore not a candidate. Recorded rather than re-run to green, so it can be closed by whoever reproduces it with a kept log. | 7.49.148 |
 
 
 
@@ -10683,3 +10684,29 @@ that with a real agent and a real machine identifier.
 What is still missing is the third thing a federation needs: results. A peer can be asked to run something and this
 side learns whether it was accepted, and not what it printed. That is the next row, and it needs a body that carries
 back rather than one that only asks.
+
+#### 7.49.148 A two-second wait and a line written by somebody else
+
+The smoke script has four steps that count a line in the hub's log to decide whether a rule sent a notification. Each
+of them runs a job, waits, and compares a count. The wait is two seconds, and the line is written by the hub's reader
+rather than by the command that started the job, so the four steps are races that are usually won.
+
+One of them lost. The first run of the tree that added the federation sender stopped at the quiet-hours step: the
+count of `job.finished: failed` rose across the wait, and the step's message says a notification was sent during
+quiet hours. The same tree passed on the next two runs.
+
+The row exists rather than a re-run because a re-run proves nothing: it turns a red gate green without changing the
+thing that was red. What is written down here is what is known and what is not.
+
+**Known.** The count rose between two greps taken two seconds apart. The new step's delegated job finished early in
+the run, with exit 0, and a success cannot produce the line the step counts. The step cannot say which job's
+notification arrived, because it counts a string.
+
+**Not known.** Whether the reader was slow, whether a notification for an earlier job landed late, or whether
+something in the run woke a rule that had been removed. A kept log would answer it and there is not one for the run
+that failed.
+
+The guard is worth changing, and not in this row: a step that asserts *nothing* happened has to wait for something it
+cannot observe, so the honest version of it waits for the count to be stable for longer than the reader's worst
+observed delay, and records that delay. That is a change to the notification steps as a group, and it needs its own
+evidence rather than a guess about how long two seconds should have been.
