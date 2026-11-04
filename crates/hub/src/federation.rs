@@ -500,6 +500,93 @@ pub async fn announce(
     });
 }
 
+/// How long a request may wait for an answer before somebody is told.
+///
+/// Fifteen minutes is longer than a command takes and shorter than a working afternoon. A peer
+/// that is switched off for a day produces one report per request rather than a stream of them,
+/// because the report is written once.
+pub const DEADLINE_SECS: i64 = 900;
+
+/// How often the serving hub looks for a request past its deadline.
+pub const PERIOD: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Reports every request that has waited past its deadline, and returns how many.
+///
+/// A request the peer accepted and never answered is invisible otherwise: the retry in
+/// §7.49.150 fixes the answer that could not be delivered, and this reports the one that never
+/// came. The two go together — a person who is told "this peer has not answered for fifteen
+/// minutes" runs the retry.
+///
+/// Writing the mark and the notification is one pass: the conditional update decides which
+/// sweep reports, so two processes cannot both do it, and a failed audit write leaves the mark
+/// set and the notification missing rather than repeating it for ever.
+///
+/// # Errors
+///
+/// Returns the store error when the query or a write fails. One request that loses a race to
+/// another sweep is skipped rather than failing the pass.
+pub async fn sweep(pool: &AnyPool, now: i64) -> Result<usize> {
+    let late = aerie_store::federation::overdue(pool, now, DEADLINE_SECS).await?;
+    let mut reported = 0;
+    for request in late {
+        if !aerie_store::federation::mark_overdue(pool, &request.peer_job_id, now).await? {
+            continue;
+        }
+        let summary = format!(
+            "peer {} has not answered the request {} in {} minutes",
+            request.peer_hub_id,
+            request.origin_job,
+            DEADLINE_SECS / 60
+        );
+        let note = crate::notify::Notification::new(
+            "peer_job.overdue",
+            crate::notify::Severity::Warning,
+            &summary,
+            None,
+        )?;
+        eprintln!("{}", note.line());
+        // No actor: nobody did this, the hub did.
+        aerie_store::append_audit(
+            pool,
+            None,
+            None,
+            "notification",
+            &serde_json::json!({
+                "event": note.event,
+                "severity": note.severity.as_str(),
+                "summary": note.summary,
+                "transport": "local",
+                "peer": request.peer_hub_id,
+                "origin_job": request.origin_job,
+                "remote_job": request.remote_job,
+                "waiting_since": request.created_at,
+                "deadline_secs": DEADLINE_SECS,
+            }),
+        )
+        .await?;
+        reported += 1;
+    }
+    Ok(reported)
+}
+
+/// Runs [`sweep`] every `period` for as long as the process serves.
+///
+/// A failed pass is logged and the loop continues: the next pass sees the same requests, and
+/// stopping would turn a database blip into a request nobody is ever told about.
+pub async fn run(pool: AnyPool, period: std::time::Duration) {
+    let mut ticker = tokio::time::interval(period);
+    loop {
+        ticker.tick().await;
+        match sweep(&pool, aerie_core::now_unix()).await {
+            Ok(0) => {}
+            Ok(count) => tracing::info!(count, "the federation sweep reported overdue requests"),
+            Err(error) => {
+                tracing::warn!(%error, "the federation sweep failed; the next pass retries")
+            }
+        }
+    }
+}
+
 /// The fingerprint of one signing key, computed where pairing computes it.
 ///
 /// # Errors
@@ -514,6 +601,111 @@ fn key_fingerprint(key: &aerie_store::hub_keys::HubKey) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A store with one peer and one request that the peer accepted and never answered.
+    async fn awaiting_peer() -> (aerie_store::Store, String) {
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        let owner =
+            aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+                .await
+                .unwrap();
+        let actor = owner.user_id.to_string();
+        let team = aerie_store::teams::create(store.pool(), "Lab", "lab", &actor)
+            .await
+            .unwrap();
+        let key = aerie_core::hash::hex_encode(
+            ed25519_dalek::SigningKey::from_bytes(&[4u8; 32])
+                .verifying_key()
+                .as_bytes(),
+        );
+        let peer = aerie_store::federation::pair(
+            store.pool(),
+            &team,
+            "https://peer.example",
+            &key,
+            &actor,
+        )
+        .await
+        .unwrap();
+        let request = aerie_store::federation::record_outbound(
+            store.pool(),
+            &peer.id,
+            "origin-1",
+            "job.run",
+            "{}",
+            &serde_json::json!({"job": "remote-1"}),
+        )
+        .await
+        .unwrap();
+        // Backdated, because the deadline is about waiting and no test waits fifteen minutes.
+        sqlx::query("UPDATE peer_jobs SET created_at = $2 WHERE id = $1")
+            .bind(&request.id)
+            .bind(aerie_core::now_unix() - DEADLINE_SECS - 1)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        (store, request.id)
+    }
+
+    #[tokio::test]
+    async fn a_request_that_waits_past_its_deadline_is_reported_once() {
+        let (store, _request) = awaiting_peer().await;
+        let now = aerie_core::now_unix();
+        assert_eq!(sweep(store.pool(), now).await.unwrap(), 1);
+        // The second pass sees the same request and reports nothing: the mark is what stops it.
+        assert_eq!(sweep(store.pool(), now).await.unwrap(), 0);
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_events WHERE action = 'notification' \
+             AND detail_json LIKE '%peer_job.overdue%'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(rows, 1, "the deadline was reported {rows} times");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_request_that_has_not_waited_long_enough_is_not_reported() {
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        let owner =
+            aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+                .await
+                .unwrap();
+        let actor = owner.user_id.to_string();
+        let team = aerie_store::teams::create(store.pool(), "Lab", "lab", &actor)
+            .await
+            .unwrap();
+        let key = aerie_core::hash::hex_encode(
+            ed25519_dalek::SigningKey::from_bytes(&[5u8; 32])
+                .verifying_key()
+                .as_bytes(),
+        );
+        let peer = aerie_store::federation::pair(
+            store.pool(),
+            &team,
+            "https://peer.example",
+            &key,
+            &actor,
+        )
+        .await
+        .unwrap();
+        aerie_store::federation::record_outbound(
+            store.pool(),
+            &peer.id,
+            "origin-1",
+            "job.run",
+            "{}",
+            &serde_json::json!({"job": "remote-1"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            sweep(store.pool(), aerie_core::now_unix()).await.unwrap(),
+            0
+        );
+        store.close().await;
+    }
 
     #[test]
     fn a_remote_peer_is_reached_over_tls_on_the_default_port() {

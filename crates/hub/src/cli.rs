@@ -516,6 +516,9 @@ pub enum Command {
 }
 
 /// Federation actions.
+///
+/// `Overdue` reports what has waited past its deadline without waiting for the serving hub's
+/// sweep, and it is the same function the sweep calls.
 #[derive(Clone, Debug, Subcommand)]
 pub enum PeerAction {
     /// Pair one peer for a team. Its key is public and its private key never moves.
@@ -583,6 +586,8 @@ pub enum PeerAction {
         /// The peer identifier.
         peer: String,
     },
+    /// Report the requests a peer has not answered, and print them.
+    Overdue,
     /// Send the answers to delegated jobs that were never delivered.
     ///
     /// A job that ends while the asking hub is offline leaves an answer that went nowhere.
@@ -3538,6 +3543,32 @@ async fn run_peer(
                 // reached; printing the identifier is still better than saying nothing.
                 (None, None) => println!("{origin_job}"),
             }
+            Ok(())
+        }
+        PeerAction::Overdue => {
+            let now = aerie_core::now_unix();
+            let reported = crate::federation::sweep(pool, now).await?;
+            append_audit(
+                pool,
+                Some(actor),
+                None,
+                "peer.overdue_checked",
+                &json!({"reported": reported}),
+            )
+            .await?;
+            for request in
+                aerie_store::federation::overdue(pool, now, crate::federation::DEADLINE_SECS)
+                    .await?
+            {
+                println!(
+                    "{}\t{}\t{}\t{} seconds",
+                    request.origin_job,
+                    request.peer_hub_id,
+                    request.remote_job.unwrap_or_else(|| "-".to_owned()),
+                    now.saturating_sub(request.created_at)
+                );
+            }
+            println!("{reported} reported");
             Ok(())
         }
         PeerAction::Resend => {
@@ -6836,6 +6867,15 @@ async fn serve(
             crate::escalation::run(context, crate::escalation::PERIOD).await;
         })
     };
+    // A federated request that a peer never answers is reported by the same kind of loop: a
+    // deadline that is only checked when somebody runs a command is checked by the person who
+    // already remembered it.
+    let peer_sweeper = {
+        let pool = store.pool().clone();
+        tokio::spawn(async move {
+            crate::federation::run(pool, crate::federation::PERIOD).await;
+        })
+    };
     let notifier = {
         let context = std::sync::Arc::clone(&context);
         let data_dir = data_dir.to_path_buf();
@@ -6874,6 +6914,7 @@ async fn serve(
     let result = crate::transport::serve_until(listener, context, tls, lease.watch()).await;
     scheduler.abort();
     sweeper.abort();
+    peer_sweeper.abort();
     notifier.abort();
     admin.abort();
     if let Some(api) = api {

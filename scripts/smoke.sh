@@ -1778,6 +1778,15 @@ if [ "$resent" != "0 sent, 0 refused, 0 failed" ]; then
   exit 1
 fi
 step "the retry had nothing left to send"
+# The deadline is fifteen minutes, so a request answered in this run is not overdue. The
+# command runs the same sweep the serving hub runs, and it must not report a request that was
+# answered.
+overdue=$("$hub" --data-dir "$dir" peer overdue 2>"$dir/peer-overdue.err" | tail -1 | tr -d '\r')
+if [ "$overdue" != "0 reported" ]; then
+  echo "$prog: the deadline reported a request that was answered: $overdue" >&2
+  sed -n '1,20p' "$dir/peer-overdue.err" >&2 || true
+  exit 1
+fi
 # A revoked peer is not sent to, so revocation means something on both halves.
 "$hub" --data-dir "$dir" peer revoke "$self_id" >/dev/null 2>&1 || true
 if "$hub" --data-dir "$dir" peer ping "$self_id" >/dev/null 2>"$dir/peer-ping-revoked.err"; then

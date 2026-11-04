@@ -501,6 +501,79 @@ pub async fn record_result(pool: &AnyPool, peer_hub_id: &str, result: &JobResult
     Ok(())
 }
 
+/// One request that has waited longer than its deadline for an answer.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Overdue {
+    /// The request row.
+    pub peer_job_id: String,
+    /// The peer it was asked of.
+    pub peer_hub_id: String,
+    /// The identifier this side minted.
+    pub origin_job: String,
+    /// The peer's job identifier.
+    pub remote_job: Option<String>,
+    /// When the request was made.
+    pub created_at: i64,
+}
+
+/// Returns the requests that have waited past their deadline and have not been reported.
+///
+/// The filter is a request the peer accepted, whose answer has not arrived, and whose
+/// `overdue_notified_at` is null. A refused request is not waiting for anything, and a request
+/// that was already reported is not reported again: the deadline is a report to a person, not
+/// a timer that fires for ever.
+///
+/// `deadline_secs` is a parameter rather than a constant because the value is a policy about
+/// this installation and not a property of the schema.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn overdue(pool: &AnyPool, now: i64, deadline_secs: i64) -> Result<Vec<Overdue>> {
+    let cutoff = now.saturating_sub(deadline_secs);
+    let rows = sqlx::query(
+        "SELECT j.id, j.peer_hub_id, j.origin_job, j.remote_job, j.created_at \
+         FROM peer_jobs j LEFT JOIN peer_job_results r ON r.peer_job_id = j.id \
+         WHERE j.state = 'accepted' AND j.remote_job IS NOT NULL AND r.peer_job_id IS NULL \
+           AND j.overdue_notified_at IS NULL AND j.created_at <= $1 \
+         ORDER BY j.created_at, j.id",
+    )
+    .bind(cutoff)
+    .fetch_all(pool)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            Ok(Overdue {
+                peer_job_id: row.try_get("id")?,
+                peer_hub_id: row.try_get("peer_hub_id")?,
+                origin_job: row.try_get("origin_job")?,
+                remote_job: row.try_get("remote_job")?,
+                created_at: row.try_get("created_at")?,
+            })
+        })
+        .collect()
+}
+
+/// Records that one overdue request was reported, and returns whether this call wrote it.
+///
+/// The update is conditional on the column being null, so two sweeps that see the same request
+/// cannot both report it: the loser affects no rows and returns false.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the update fails.
+pub async fn mark_overdue(pool: &AnyPool, peer_job_id: &str, now: i64) -> Result<bool> {
+    let changed = sqlx::query(
+        "UPDATE peer_jobs SET overdue_notified_at = $2 \
+         WHERE id = $1 AND overdue_notified_at IS NULL",
+    )
+    .bind(peer_job_id)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(changed.rows_affected() == 1)
+}
+
 /// Returns the answers one peer has given, newest first.
 ///
 /// # Errors
@@ -976,6 +1049,88 @@ mod tests {
                 .await
                 .unwrap()
                 .is_none()
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_request_past_its_deadline_is_reported_once_and_a_refusal_is_never_reported() {
+        let (store, _team, _signing, paired) = fixture().await;
+        let answered = record_outbound(
+            store.pool(),
+            &paired.id,
+            "origin-answered",
+            "job.run",
+            "{}",
+            &serde_json::json!({"job": "remote-1"}),
+        )
+        .await
+        .unwrap();
+        record_result(
+            store.pool(),
+            &paired.id,
+            &JobResult {
+                origin_job: "origin-answered".to_owned(),
+                remote_job: Some("remote-1".to_owned()),
+                status: "exited".to_owned(),
+                exit_code: Some(0),
+                signal: None,
+                reason: None,
+                output_tail: String::new(),
+                truncated: false,
+                received_at: now_unix(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!answered.answered, "a fresh request claimed an answer");
+        let waiting = record_outbound(
+            store.pool(),
+            &paired.id,
+            "origin-waiting",
+            "job.run",
+            "{}",
+            &serde_json::json!({"job": "remote-2"}),
+        )
+        .await
+        .unwrap();
+        let refused = record_outbound(
+            store.pool(),
+            &paired.id,
+            "origin-refused",
+            "job.run",
+            "{}",
+            &serde_json::json!({"refused": "not here"}),
+        )
+        .await
+        .unwrap();
+        assert!(!refused.accepted);
+
+        let now = now_unix();
+        // Nothing is past its deadline yet: every row was written this second.
+        assert!(overdue(store.pool(), now, 900).await.unwrap().is_empty());
+
+        let late = overdue(store.pool(), now + 901, 900).await.unwrap();
+        assert_eq!(late.len(), 1, "the overdue list is wrong: {late:?}");
+        assert_eq!(late[0].origin_job, "origin-waiting");
+        assert_eq!(late[0].peer_job_id, waiting.id);
+
+        // Two sweeps that see the same request do not both report it.
+        assert!(mark_overdue(store.pool(), &waiting.id, now).await.unwrap());
+        assert!(!mark_overdue(store.pool(), &waiting.id, now).await.unwrap());
+        assert!(
+            overdue(store.pool(), now + 901, 900)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // And the answered row is never a candidate however long it waits.
+        let much_later = now + 86_400;
+        let late = overdue(store.pool(), much_later, 900).await.unwrap();
+        assert!(
+            late.iter().all(|row| row.origin_job != "origin-answered"),
+            "an answered request was reported as overdue: {late:?}"
         );
         store.close().await;
     }

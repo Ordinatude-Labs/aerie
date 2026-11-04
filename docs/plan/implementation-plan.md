@@ -4371,6 +4371,7 @@ notification channel, and where fuzzing runs — are decided in
 | 176 | The smoke run failed once in a step that counts notifications over a two-second wait. | On the first run of the tree that adds the federation sender, `scripts/smoke.sh` stopped at "a rule with quiet hours holds its notification" with "a notification was sent during quiet hours": the step counts lines matching `job.finished: failed` in the hub's log before and after a failing job, two seconds apart. The count rose. A second run of the same tree, with and without `--keep`, passed, including the new step. What the step can see is that the count rose; not which job's notification arrived, and a successful job cannot produce the counted line, so this row does not name a cause. What it does say is that the step's guard is a fixed two-second wait against a reader that writes the line asynchronously, which is a race whatever the load, and that the delegated job this tree adds finished early with exit 0 and is therefore not a candidate. Recorded rather than re-run to green, so it can be closed by whoever reproduces it with a kept log. | 7.49.148 |
 | 177 | A peer could be asked to run something and could not say what happened. | The delegation ended at "accepted": the asking installation learned that the work was queued and nothing about its result, so a delegated job was a job nobody could read. Two tables hold the two halves. `delegated_jobs` (migration `0074`) is the runner's memory of who asked, keyed by the local job because the job ending is what triggers the answer; `peer_hub_id` is nullable on purpose, because pairing is an exchange and a hub that paired an installation which never paired back can be given work and not an answer, and a null says so instead of inventing an address. `peer_job_results` is the asking side's memory of the answer, one per request, holding the peer's own status word, exit code, signal, and reason rather than a translation of them. The `job.result` body carries the origin identifier, the peer's job identifier, the status, and the newest bytes of standard output. The receiver refuses a status a job cannot end in, a tail above 16 KiB rather than cutting it silently, and an answer that names no request this installation made; the sender cuts at 8 KiB on a character boundary and says it cut. A second answer to one request is refused, because a job ends once. `announce` sends from a task of its own when a delegated job finishes, so a peer that is slow or switched off cannot hold the agent session that ended the job, and its failure is a log line. `peer results` prints them. | 7.45.9, 7.49.149 |
 | 178 | An answer that could not be delivered was lost with nothing to say so. | §7.49.149 sends the answer from a task when a job ends, so a peer that is offline at that moment is told nothing and the asking installation waits for a result that will never come. `delegated_jobs.answered_at` (migration `0075`) is written only after the peer answers, so a null means "this installation has not delivered an answer" — a peer switched off, a wrong endpoint, and a missing master key are different causes with the same consequence, and the consequence is what a retry needs. `unanswered` lists what is pending, and it filters on the job being terminal rather than on time, because "waiting for a job to finish" and "owing an answer for a job that finished" are different things and only the second is a failure to send; a delegation from a hub with no row here is excluded, because a retry could not address it either. `aerie-hub peer resend` rebuilds each answer from the job's own row and output, through the same builder the first send uses, so the two cannot disagree, and prints what it managed: one peer being offline must not stop the others, and a peer that answers `refused` leaves the row pending. `peer outbound` now says `answered` or `awaiting`. | 7.45.9, 7.49.150 |
+| 179 | A request a peer never answered waited for ever and told nobody. | `peer resend` fixes an answer that could not be delivered; a request the peer accepted and never answered was invisible. `peer_jobs.overdue_notified_at` (migration `0076`) is written by a sweep that runs in the serving hub every minute and by `aerie-hub peer overdue`, both through the same function, and the write is conditional on the column being null so two processes that sweep at once cannot both report one request. The deadline is fifteen minutes: longer than a command takes and shorter than a working afternoon, a constant because it is a policy of this installation rather than a property of the schema, and a parameter of the store query so a test does not wait for it. A refused request is never reported — it is not waiting for anything — and an answered one is never a candidate however long it sits. The report is a `notification` audit row with the peer, both identifiers, when the wait started, and the deadline, which is the shape §7.49.139 already uses, so the notification rules read it without a new transport. | 7.45.9, 7.49.151 |
 
 
 
@@ -10780,7 +10781,38 @@ peer that answers `refused` has not been told anything, so its row stays pending
 
 `peer outbound` now says `answered` or `awaiting`, which is the state before the retry and the state after it.
 
-What is not built: a deadline. Nothing says how long an unanswered request may stay unanswered, and nothing escalates
-one. That is the same shape as the review escalation in §7.49.139 — a sweep, a threshold, and a person told — and it
-needs a decision about who is told when a peer stops answering, which is a question about teams rather than about
-protocols.
+What was not built when this row landed is a deadline: nothing said how long an unanswered request might stay
+unanswered, and nothing reported one. §7.49.151 is that piece.
+
+#### 7.49.151 The request nobody answered
+
+§7.49.150 added a retry for an answer that could not be delivered. It left the other half open: a request the peer
+accepted and never answered was invisible, and nothing said how long it might wait.
+
+**One sweep, two callers, like the review escalation.** The serving hub runs it every minute and `aerie-hub peer
+overdue` runs it once, through the same function. Two implementations of "what is late" would drift, and the one that
+drifted would be the one nobody ran.
+
+**The report is written once, and the database decides which sweep writes it.** The update is conditional on
+`overdue_notified_at` being null, so two processes cannot both report one request. The alternative — reading the list,
+deciding, then writing — is a race that produces two notifications, and a notification that repeats is worse than a
+notification that is late.
+
+**Fifteen minutes, as a constant and as a parameter.** A constant because it is a policy about this installation and
+not a property of the schema: longer than a command takes, shorter than a working afternoon. A parameter of the store
+query because a test must not wait fifteen minutes to find out whether the deadline works, and a test that waits is a
+test nobody runs.
+
+**A refused request is never late, and an answered one never becomes late.** A request the peer refused is not waiting
+for anything, so reporting it would be noise about a decision somebody already made. A request with a result is
+finished, however long it sat before the answer arrived: the deadline is about a wait that has not ended, and the
+query joins the results table to say so rather than trusting a flag that a retry might have set.
+
+**The report is a notification row in the audit chain.** The same shape the review escalation uses, so the rules that
+already turn an audit action into a message read it without a new transport, and an operator reading the chain sees
+the deadline beside the retry that may fix it. It names the peer, both identifiers, and when the wait started. The
+summary says the peer has not answered in so many minutes, which is the sentence a person can act on.
+
+What is not built: a deadline per request. Every request waits the same fifteen minutes, and a deployment with one
+slow peer and one quick one cannot say so. That is a column and a command, and it needs a decision about who sets it —
+which is the same question as who is told, and that answer is a team, not a hub.
