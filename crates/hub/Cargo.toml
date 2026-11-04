@@ -35,6 +35,22 @@ tokio-tungstenite.workspace = true
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-pemfile = "2"
+# RS256 for a Google service account assertion. The crate is already in every binary as rustls'
+# crypto provider, so naming it here adds no crate to the lock file and no advisory. It is used for
+# one thing: signing an assertion with a service account's RSA key.
+ring = "0.17"
+# Reading a KeePass KDBX 4 database in process. Every crate below is already in Cargo.lock through
+# a dependency this workspace has: `aes` and `cbc` through aes-gcm, `argon2` and `flate2` through
+# the store. Naming them here adds no crate and no advisory; it makes the KeePass backend possible
+# without shelling out to a vendor CLI, which ADR 0016 forbids.
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+argon2 = "0.5"
+flate2 = "1"
+zeroize = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+# The inner protected stream of a KeePass database: ChaCha20 over the protected field values.
+chacha20 = "0.9"
 # The hub issues agent certificates from its own certificate authority.
 rcgen = "0.13"
 time = { version = "0.3", features = ["formatting"] }

@@ -22,7 +22,10 @@ several backends, and a generic `secret://<provider>/<path>` reference.
   `secret.refused` with the reference, the kind, and the size — never a value.
 - Backends: **age file** (an x25519 identity in the sealed credential, decrypted in
   process), **`local_file`** (a `key=value` file), **Vault/OpenBao KV v2**, **Bitwarden
-  Secrets Manager**, and **1Password Connect**. `env` reads one variable.
+  Secrets Manager**, **1Password Connect**, **Azure Key Vault**, **AWS Secrets Manager**,
+  **Google Cloud Secret Manager**, and **KeePass KDBX 4** (read only). `env` reads one
+  variable. Every kind in the closed set has a backend, so the resolver's `match` names them
+  all and a new kind does not compile until it has one.
 - A Vault reference names the field as well, because KV v2 returns an object:
   `secret://<provider>/<mount>/<path>#<field>`. The mount is the first segment and is
   what the vault allowlist matches. The token travels in `X-Vault-Token`; a loopback
@@ -40,14 +43,51 @@ several backends, and a generic `secret://<provider>/<path>` reference.
   credential make it `ok`, because neither service has an unauthenticated health endpoint
   and a request that guessed a path would read a secret to prove a token. The first
   resolve proves the token, and its refusal is recorded.
+- **Azure Key Vault** (`secret://<provider>/<secret>[/<version>]#<field>`). The credential is
+  one JSON object — `{"tenant": "...", "client_id": "...", "client_secret": "..."}` — and the
+  host is the vault's host. The resolver asks the tenant for a client-credentials token for
+  `https://vault.azure.net/.default`, then reads `GET https://<host>/secrets/<name>[/<version>]?api-version=7.4`
+  with `Authorization: Bearer`. A secret without a field returns its value; a secret that holds
+  a JSON object needs the field, and both spellings — `#name` and `#/name` — are accepted
+  (`crates/hub/src/azure.rs`).
+- **AWS Secrets Manager** (`secret://<provider>/<secret-id>[/...]#<field>`). The credential is
+  `{"access_key_id", "secret_access_key", "region", "session_token"?, "host"?}`; the host defaults
+  to `secretsmanager.<region>.amazonaws.com:443`, and a `host` is what a test points at. The
+  request is SigV4 over `X-Amz-Target: secretsmanager.GetSecretValue`, signed by hand over
+  `aerie_policy::hmac`, because the request is one signed POST and a client library would be a
+  new dependency for one call (`crates/hub/src/aws.rs`).
+- **Google Cloud Secret Manager** (`secret://<provider>/<secret>[/<version>]#<field>`). The
+  credential is `{"client_email", "private_key_pem"}` — a service-account key, pasted as it comes
+  from Google. The assertion is RS256, signed with `ring`, which every binary already links
+  through rustls, so this backend added no crate and no advisory. Version `latest` is the default
+  (`crates/hub/src/gcp.rs`).
+- **KeePass KDBX 4** (`secret://<provider>/<group…>/<entry>#<field>`), read only. The path is the
+  `#` field syntax of the format itself: everything before the last `#` is the entry's path in the
+  database, and what follows it is the field, which may be a standard one (`Title`, `UserName`,
+  `Password`, `URL`, `Notes`) or a custom string. The credential is the database password, or
+  `{"password": "...", "key_file": "..."}` when the database also needs a key file; an empty
+  credential is a database with no password, which KeePass allows. The group is what the allowlist
+  matches, as the vault is for Bitwarden. The derivation — Argon2d, Argon2id, or AES-KDF, and now
+  a second or more of work by design — runs on a blocking thread, so a resolve cannot stall
+  another job's request (`crates/hub/src/keepass.rs`).
+- A health check proves what it can afford, and says so. Vault has `/v1/sys/health`; Bitwarden,
+  1Password, Azure, AWS, and Google Cloud have no endpoint that answers a credential without work
+  the provider bills for and audits, so a check proves the record — a host and a credential that
+  parses — and the first resolve proves the credential. KeePass is the one that can do better for
+  free: a check reads the signature and the version, so a wrong path, a KDBX 3 file, and a file
+  that is not a database are all refused without spending the derivation. It does not spend it,
+  because in a 4.0 file the derivation cannot tell a wrong password from a careful forgery, and
+  the payload HMAC says both in one sentence.
 - `aerie-hub secret add|list|enable|disable|check|resolve`. `resolve` prints the
   size and never the value; `list` shows the last health status.
 
 ## Not built
 
-- The KeePass and cloud-manager backends. Each record can be created and each reference
-  is refused with the reason `not built`, rather than failing as though the credential
-  were wrong.
+- Writing to a KeePass database. The format is read, not written, and a backend that wrote would
+  need to keep a second copy of the KDF's work in memory for every change.
+- A KDBX 4.1 header HMAC fixture: the parser checks it, but the only fixture available comes from
+  `pykeepass`, which writes 4.0, so the 4.1 path is checked against the format and not against a
+  file.
 - The setup form. The interface shows the providers and the queue — see below — and adding a
   provider or answering a request stays on the command line, because the admin surface is read
   only on purpose.

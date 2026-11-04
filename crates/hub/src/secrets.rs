@@ -273,6 +273,56 @@ async fn read(
             })?;
             crate::onepassword::resolve(&provider.host, &token, &reference.path).await
         }
+        Kind::AzureKeyVault => {
+            let credential = credential.ok_or_else(|| {
+                AerieError::Invalid(
+                    "an Azure Key Vault provider needs its tenant, client identifier, and client \
+                     secret"
+                        .to_owned(),
+                )
+            })?;
+            crate::azure::resolve(&provider.host, &credential, &reference.path).await
+        }
+        Kind::AwsSecretsManager => {
+            let credential = credential.ok_or_else(|| {
+                AerieError::Invalid(
+                    "an AWS Secrets Manager provider needs its access key, secret key, and region"
+                        .to_owned(),
+                )
+            })?;
+            crate::aws::resolve(&provider.host, &credential, &reference.path).await
+        }
+        Kind::GcpSecretManager => {
+            let credential = credential.ok_or_else(|| {
+                AerieError::Invalid(
+                    "a Google Cloud provider needs a service account: client_email and \
+                     private_key_pem"
+                        .to_owned(),
+                )
+            })?;
+            crate::gcp::resolve(&provider.host, &credential, &reference.path).await
+        }
+        Kind::Keepass => {
+            // A database with no password is a decision the owner made, so an absent credential
+            // means an empty password rather than a refusal.
+            let password = credential
+                .map(|credential| crate::keepass::Credential::parse(credential.expose()))
+                .transpose()?
+                .unwrap_or_else(|| crate::keepass::Credential {
+                    password: String::new(),
+                    key_file: None,
+                });
+            let wanted = crate::keepass::Path::parse(&reference.path)?;
+            let file = provider.path.clone();
+            // The derivation is deliberately slow — a second or more of Argon2 — so it runs off
+            // the reactor and cannot stall another job's request.
+            tokio::task::spawn_blocking(move || crate::keepass::resolve(&file, &password, &wanted))
+                .await
+                .map_err(|error| {
+                    AerieError::Storage(format!("the KeePass read did not finish: {error}"))
+                })?
+                .map(SecretValue::new)
+        }
         Kind::Env => std::env::var(&reference.path)
             .map(SecretValue::new)
             .map_err(|_| {
@@ -284,10 +334,6 @@ async fn read(
         Kind::Manual => Err(AerieError::Invalid(
             "a manual provider is answered by the owner, not by the resolver".to_owned(),
         )),
-        other => Err(AerieError::Config(format!(
-            "the {} backend is not built yet; the record is stored and its reference is refused",
-            other.as_str()
-        ))),
     }
 }
 
@@ -368,7 +414,51 @@ async fn check_one(
             read_age_file(&provider.path, &identity).map(|_| ())
         }
         Kind::LocalFile | Kind::Env => Ok(()),
+        // A manual provider has nothing outward to reach: the owner answers each request, so a
+        // check proves the record and no more.
+        Kind::Manual => Ok(()),
         Kind::Vault => crate::vault::health(&provider.host).await,
+        Kind::AwsSecretsManager => {
+            // As with Azure: a check cannot prove a credential without a request that the
+            // provider bills for, so it proves the record instead.
+            if provider.host.is_empty() {
+                return Err(AerieError::Config(
+                    "the provider has no endpoint, so nothing can reach it".to_owned(),
+                ));
+            }
+            let credential = credential
+                .ok_or_else(|| AerieError::Config("the provider holds no credential".to_owned()))?;
+            crate::aws::Credential::parse(credential.expose())?;
+            Ok(())
+        }
+        Kind::GcpSecretManager => {
+            // As with Azure and AWS: a check cannot prove a service account without an
+            // assertion that Google signs a token for, so it proves the record.
+            if provider.host.is_empty() {
+                return Err(AerieError::Config(
+                    "the provider has no endpoint, so nothing can reach it".to_owned(),
+                ));
+            }
+            let credential = credential
+                .ok_or_else(|| AerieError::Config("the provider holds no credential".to_owned()))?;
+            crate::gcp::Credential::parse(credential.expose())?;
+            Ok(())
+        }
+        Kind::AzureKeyVault => {
+            // A health request would mint a token, which is a billable and auditable event at the
+            // provider, and the vault has no endpoint that answers a credential without doing
+            // work. A complete record is what a check can prove: a host, and a credential that
+            // parses as the three facts it must hold.
+            if provider.host.is_empty() {
+                return Err(AerieError::Config(
+                    "the provider has no vault host, so nothing can reach it".to_owned(),
+                ));
+            }
+            let credential = credential
+                .ok_or_else(|| AerieError::Config("the provider holds no credential".to_owned()))?;
+            crate::azure::Credential::parse(credential.expose())?;
+            Ok(())
+        }
         Kind::Bitwarden | Kind::OnePassword => {
             // Neither has an unauthenticated health endpoint, and a request that guessed a
             // path would read a secret to prove a token. A check can prove that the record is
@@ -383,10 +473,16 @@ async fn check_one(
             })?;
             Ok(())
         }
-        other => Err(AerieError::Config(format!(
-            "the {} backend is not built yet",
-            other.as_str()
-        ))),
+        Kind::Keepass => {
+            // A check proves what it can afford: that the database is there and is the format
+            // this build reads. The password is proved by the first resolve.
+            if provider.path.is_empty() {
+                return Err(AerieError::Config(
+                    "the provider has no database path, so nothing can reach it".to_owned(),
+                ));
+            }
+            crate::keepass::check_file(&provider.path)
+        }
     }
 }
 
@@ -605,21 +701,26 @@ mod tests {
         store.close().await;
     }
 
+    /// The fixture every KeePass test opens: a database pykeepass wrote.
+    const KEEPASS_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/test.kdbx");
+
     #[tokio::test]
-    async fn a_backend_that_is_not_built_refuses_by_name() {
+    async fn a_keepass_reference_is_read_through_the_store() {
         let store = Store::open_memory().await.unwrap();
         let sealer = sealer();
-        let sealed = sealer.seal("db-password").unwrap();
+        let sealed = sealer.seal("correct horse battery").unwrap();
         secrets::create(
             store.pool(),
             &NewProvider {
-                name: "bw",
+                name: "kp",
                 kind: Kind::Keepass,
                 auth_mode: "",
                 sealed_credential: &sealed,
-                path: "/var/lib/aerie/keys.kdbx",
-                host: "bw.test:443",
-                allowed_vaults: &["DB".to_owned()],
+                path: KEEPASS_FIXTURE,
+                host: "",
+                // A KeePass group is the vault, as it is in Bitwarden, so the group is what the
+                // allowlist grants and the entry path is what a reference names.
+                allowed_vaults: &["apps".to_owned()],
                 allowed_items: &[],
                 rate_limit_per_min: 30,
                 created_by: None,
@@ -628,16 +729,127 @@ mod tests {
         .await
         .unwrap();
 
-        // Bitwarden and 1Password are built (their own modules have a fake server each), so
-        // the backend that still refuses by name is one of the cloud vaults.
-        let error = resolve(store.pool(), &sealer, "secret://bw/DB/password", None, None)
+        let value = resolve(
+            store.pool(),
+            &sealer,
+            "secret://kp/apps/db-password#api_token",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(value.value.expose(), "token-123");
+        assert_eq!(
+            check(store.pool(), &sealer, "kp").await.unwrap(),
+            HealthStatus::Ok
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_keepass_health_check_refuses_a_file_that_is_not_a_database() {
+        let store = Store::open_memory().await.unwrap();
+        let sealer = sealer();
+        // A record whose path is a file of the wrong kind is refused without a derivation.
+        let wrong = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(wrong.path(), b"not a database").unwrap();
+        let sealed = sealer.seal("correct horse battery").unwrap();
+        secrets::create(
+            store.pool(),
+            &NewProvider {
+                name: "kp",
+                kind: Kind::Keepass,
+                auth_mode: "",
+                sealed_credential: &sealed,
+                path: &wrong.path().to_string_lossy(),
+                host: "",
+                allowed_vaults: &[],
+                allowed_items: &[],
+                rate_limit_per_min: 30,
+                created_by: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            check(store.pool(), &sealer, "kp").await.unwrap(),
+            HealthStatus::Refused
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_aws_reference_reaches_its_backend() {
+        // The dispatch, again: the AWS name check refuses this before a request is signed.
+        let store = Store::open_memory().await.unwrap();
+        let sealer = sealer();
+        let sealed = sealer
+            .seal(r#"{"access_key_id":"AKIA","secret_access_key":"s","region":"us-east-1"}"#)
+            .unwrap();
+        secrets::create(
+            store.pool(),
+            &NewProvider {
+                name: "aws",
+                kind: Kind::AwsSecretsManager,
+                auth_mode: "",
+                sealed_credential: &sealed,
+                path: "",
+                host: "127.0.0.1:1",
+                allowed_vaults: &[],
+                allowed_items: &["not a name".to_owned()],
+                rate_limit_per_min: 30,
+                created_by: None,
+            },
+        )
+        .await
+        .unwrap();
+        let error = resolve(store.pool(), &sealer, "secret://aws/not a name", None, None)
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("not built"), "{error}");
-        assert!(error.to_string().contains("keepass"), "{error}");
+        assert!(matches!(error, AerieError::Invalid(_)), "{error}");
+        assert!(error.to_string().contains("cannot carry"), "{error}");
         assert_eq!(
-            check(store.pool(), &sealer, "bw").await.unwrap(),
-            HealthStatus::Refused
+            check(store.pool(), &sealer, "aws").await.unwrap(),
+            HealthStatus::Ok
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_azure_reference_reaches_its_backend() {
+        // The dispatch is what this proves: the reference is refused by the Azure backend's own
+        // name check, so the call arrived there and built no request.
+        let store = Store::open_memory().await.unwrap();
+        let sealer = sealer();
+        let sealed = sealer
+            .seal(r#"{"tenant":"t","client_id":"a","client_secret":"s"}"#)
+            .unwrap();
+        secrets::create(
+            store.pool(),
+            &NewProvider {
+                name: "kv",
+                kind: Kind::AzureKeyVault,
+                auth_mode: "",
+                sealed_credential: &sealed,
+                path: "",
+                host: "127.0.0.1:1",
+                allowed_vaults: &[],
+                allowed_items: &["not a name".to_owned()],
+                rate_limit_per_min: 30,
+                created_by: None,
+            },
+        )
+        .await
+        .unwrap();
+        let error = resolve(store.pool(), &sealer, "secret://kv/not a name", None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, AerieError::Invalid(_)), "{error}");
+        assert!(error.to_string().contains("letters, digits"), "{error}");
+        // A complete record is what a check can prove for a backend that bills for a token.
+        assert_eq!(
+            check(store.pool(), &sealer, "kv").await.unwrap(),
+            HealthStatus::Ok
         );
         store.close().await;
     }

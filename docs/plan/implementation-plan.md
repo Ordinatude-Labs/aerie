@@ -4412,6 +4412,8 @@ notification channel, and where fuzzing runs — are decided in
 | 195 | A job that printed its own secret put the value in the job's output, so the injection's care stopped at the child. | Plan 7.21 requires that stdout and stderr be scanned for the value before streaming, and the injection shipped without it: the value was kept out of argv, the environment, and every log the agent writes, and a child that echoed its input defeated all of it in one line — and the output is stored in the job's rows, sent to the hub, and read by a model. `crates/agent/src/redact_value.rs` removes the value from each chunk before the store and before the event, replacing it with `[REDACTED]`. It covers the raw bytes, hex in either case, base64 with and without padding, base64url, and percent-encoding in either case — the forms a program produces without trying — and it holds back the last `longest form - 1` bytes of a chunk so a value split across two reads is still found, which is the case a per-chunk scan misses. The raw form is removed from two bytes, the encoded forms are added from eight, and a form longer than 4 KiB is not a pattern because the hold-back is also a delay. `RunnerEvent::Chunk` and `JobOutput` carry `redacted`, so a reader knows the output is not the whole of what the child printed. Nine unit tests on the redactor, including a value split across chunks, every encoding, a repeated value, a value too short to distinguish, and a held tail that turns out not to match; the four injection tests now prove delivery by hashing what the child read, because a test that printed the value could no longer tell delivery from redaction. | 7.21, 7.49.167 |
 | 196 | A job could wait for a secret that nobody could see, because the prompt was a command line on the hub's machine. | The phase row said the setup form and the prompt were not built, and the lease path shipped with `aerie-hub secret lease list` as the only way to see a request. `GET /admin/secrets` returns the providers with their kind, host or path, allowlist, rate limit, and last health, and the pending requests with their purpose, machine, job, scope, variable, and waiting time. `ui/src/views/SecretsView.vue` is the page: a banner that counts the waiting jobs and says nothing starts until one is answered, one card per request with the `secret lease allow` and `secret lease refuse` commands filled in, and a provider table with the health chip. It takes no value and has no button that answers anything: the admin surface is read only because a browser tab is the easiest thing to leave open, and a field that took a secret would put the value in a tab's memory and history. For the same reason there is no provider form yet, which is the part of the phase row this does not close. Five view tests, including one that asserts the page has no input and no button at all, and a hub test that the route never carries a sealed credential. | 7.21, 7.49.168 |
 | 197 | A model could not ask for a secret, because there was no route for it to call. | §7.21 makes `request_secret` the model's tool, and this hub is an OpenAI-compatible endpoint that answers a proposal and leaves execution to the client, so there was no place to add it: the lease path only accepted a request over an agent's session, from a job that had already reached a machine. Two routes exist now. `POST /v1/secrets/request` takes `{machine, job, reference, scope, field, purpose}`, checks the machine and the job before a person is asked, creates the lease, and answers `201 {lease, state}`; `GET /v1/secrets/leases/<id>` reports the state and never the value. The scope defaults to `fd`, because a caller that does not know what the program expects is more likely to be right with a descriptor than with a standard input the program may already use. `aerie_store::secret_leases::reusable` makes a second request for the same secret of the same job the same lease, so the agent adopts the one the tool created and the owner is asked once. The tool schema is in `docs/components/secrets.md` for a client to offer, and two API tests cover the request, the state, the reuse, and the refusal that leaves no lease. | 7.21, 7.49.169 |
+| 198 | Four backends were names in a closed set and nothing else, so a record created with one of them could never answer a reference. | `Kind` has eleven variants and `crates/hub/src/secrets.rs` matched four of them into a catch-all that refused with "not built": KeePass, Azure Key Vault, AWS Secrets Manager, and Google Cloud Secret Manager. A provider record could be created for each, and its health could be checked, and every `secret://` reference through it failed with a configuration error that named no alternative. All four are built now, and the catch-alls are gone, so a new kind does not compile until it has a backend. Azure (`crates/hub/src/azure.rs`) mints a client-credentials token for `https://vault.azure.net/.default` and reads `GET /secrets/<name>[/<version>]?api-version=7.4`, accepting both `#name` and `#/name` for a JSON secret. AWS (`crates/hub/src/aws.rs`) signs a single `GetSecretValue` POST with SigV4 written over `aerie_policy::hmac`, with the request head built by hand so the signed list and the sent list cannot disagree, and a pinned chain signature computed by Python's `hmac` rather than by this code. Google Cloud (`crates/hub/src/gcp.rs`) signs an RS256 assertion with `ring`, which every binary already links through rustls, so no crate and no advisory was added. KeePass (`crates/hub/src/keepass.rs`) reads KDBX 4: header blocks, both HMAC keys, AES-256-CBC, the gzip stream, the inner header, and the ChaCha20 protected stream in document order, with the derivation on a blocking thread because Argon2 is deliberately slow. Three traps were found by tracing the format against an independent implementation: the AES key is `SHA256(master_seed ‖ transformed)` while the block HMACs are keyed by the transformed key, so using one for both decrypted nothing and still verified every block; the KDF is named by `$UUID` inside the parameters, not by a block, so a parser that looked for a block found AES-KDF with no rounds in every database; and a base64 decoder that emits a byte without masking its accumulator overflows a `u32` after five bytes, which turned a 256-byte signature into garbage in two separate files. KeePass also proves less than the others for free: a health check reads the signature and the version without spending the derivation, because in a 4.0 file the derivation cannot tell a wrong password from a careful forgery, so the payload HMAC names both possibilities in one sentence. 37 backend tests and 12 resolver tests, and a KeePass fixture written by `pykeepass`, not by this parser. | 7.21, 7.49.170 |
+
 
 
 
@@ -11515,3 +11517,95 @@ here the caller polls the state route, and the pause is the agent's, which holds
 answer arrives. It also does not extend the request past the owner's command line: the route
 creates the question, and answering it is still `aerie-hub secret lease allow`. An interface that
 could answer would be the write the read-only admin surface does not have (§7.49.168).
+
+#### 7.49.170 Four backends that were names
+
+`Kind` is a closed set of eleven backends, and `crates/hub/src/secrets.rs` matched four of them
+into one catch-all that answered `not built`. The record was accepted, the health check was
+recorded, the allowlist was stored, and every reference through the provider failed with a
+configuration error. That is a worse state than an unknown kind: the product said the backend
+existed and then said it did not.
+
+The catch-alls are gone. Every arm names a variant, so a twelfth kind is a compile error until it
+has a backend, which is the only way a closed set stays closed.
+
+**Azure Key Vault.** The credential is one JSON object — tenant, client identifier, client
+secret — and the host is the vault. A client-credentials token for `https://vault.azure.net/.default`,
+then `GET https://<host>/secrets/<name>[/<version>]?api-version=7.4`. A secret whose value is a
+JSON object needs a field, and both `#name` and `#/name` are accepted, because the two ways people
+write a JSON pointer disagree and neither is wrong. The one parse that mattered: a failed token
+request answers with `error_description` and `error`, and the first is the sentence that says what
+is wrong — a client that reads `error` reports "invalid_client" for a tenant that does not exist.
+
+**AWS Secrets Manager.** One signed POST with `X-Amz-Target: secretsmanager.GetSecretValue`. SigV4
+is four chained HMACs and a canonical request, so it is written here over `aerie_policy::hmac`
+rather than pulled in as a client library for one call. The head of the request is built by hand
+as an ordered list of the headers that are signed, so the `SignedHeaders` value and the headers
+actually sent cannot disagree — the defect that costs an afternoon is a header in one list and not
+the other. A pinned chain signature is compared against a value computed with Python's `hmac`, so
+the test compares this code against another implementation rather than against itself.
+
+**Google Cloud Secret Manager.** A service-account key signs an RS256 assertion, the assertion is
+exchanged at `POST /token`, and the value is read at
+`GET /v1/projects/<p>/secrets/<n>/versions/<v>:access`. The signature uses `ring`, which every
+binary already links through rustls: a JWT library would have been a new dependency, a new
+advisory surface, and more code than the forty lines that sign one assertion. Two things cost
+time. `ring`'s `UnparsedPublicKey` for RSA wants the PKCS#1 `RSAPublicKey` DER, and an SPKI blob —
+what `openssl rsa -pubout` writes, and what most documentation shows — is rejected with
+`Unspecified`, which says nothing. And the base64 decoder emitted bytes without masking its
+accumulator, so a 256-byte signature decoded to garbage; the same bug appeared in the KeePass
+parser on the same day.
+
+**KeePass, read only.** KDBX 4 is a container: fixed header, a block sequence, a SHA-256 and (in
+4.1) an HMAC over it, then a sequence of `[HMAC][length][data]` payload blocks that decrypt to a
+gzip stream, an inner header, and an XML document whose protected values are one continuous
+ChaCha20 stream read in document order. Every one of those was traced against `pykeepass` and a
+second implementation, and every one had a way to look right while being wrong:
+
+- **Two keys, and they are not the same.** The KDF produces the transformed key, which keys the
+  payload block HMACs and the header HMAC. The AES key is `SHA256(master_seed ‖ transformed)`.
+  Using the transformed key as the cipher key decrypts to nothing and still verifies every block,
+  so a test that only checks "no error" passes and the entries are absent.
+- **The KDF is named inside its own parameters**, by `$UUID`, and KDBX 4.0 writes no KDF block at
+  all. A parser that looked for a block found AES-KDF with no rounds in every database, and Argon2
+  in none. Argon2's `M` is in bytes, not KiB.
+- **The header's integrity values are not blocks.** The 32-byte hash and the 32-byte HMAC sit
+  after the terminator, untyped. Read as blocks they consume the first payload block and the file
+  desynchronises one block later, which reads as a corruption rather than as a parser bug.
+- **The payload is the gzip stream itself.** The compression flag covers the inner header and the
+  XML together; there is no separate footer, and a parser that expects one loses 32 bytes of XML.
+- **The tree is XML.** The KDBX 3 element stream is gone in 4.0, and the root group is the
+  database: KeePass's own tools show its entries at the top level, so its name starts no path
+  component. The first version of this parser produced `Root/apps/db-password` and could not find
+  the entry it had just read.
+- **The protected stream's key is derived, not stored.** ChaCha20 with key `SHA512(k)[..32]` and
+  nonce `SHA512(k)[32..44]`, where `k` is the inner header's key.
+
+The derivation is deliberately slow — a second or more of Argon2 — so it runs on a blocking
+thread. A resolver that ran it on the reactor would stall every other request for the duration,
+which is the kind of defect that only shows under load.
+
+**What a health check can prove.** Vault has an unauthenticated endpoint. The four cloud services
+do not, and a request that proved a credential would be billed and audited at the provider, so
+their check proves the record — a host and a credential that parses — and the first resolve proves
+the credential. KeePass can do better for free: reading the signature and the version refuses a
+wrong path, a KDBX 3 file, and a file that is not a database without spending the derivation. It
+does not spend it, because in a 4.0 file a wrong password and a careful forgery produce the same
+payload HMAC failure, and the one message says both.
+
+**What the tests prove.** 37 tests across the four modules, 12 in the resolver. Azure, AWS, and
+Google Cloud each run against a fake server on loopback that reads the request this code builds —
+the token request, the signature, the target header — and answers with the provider's shape. AWS
+compares a canonical signature against another implementation's. Google Cloud compares a signature
+made with `ring` against a public key derived from the same fixture. KeePass opens a database
+written by `pykeepass` and reads two entries, five fields, and a custom string; refuses a wrong
+password with a crypto error that never holds a value; refuses an edited header before the
+derivation; refuses a KDBX 3 file by name; refuses a foreign outer cipher and a file that is not a
+database; and proves through the store that a `secret://` reference resolves to the fixture's
+value.
+
+**What is not built.** Writing to a KeePass database: the format is read, not written, and a writer
+would keep a second copy of the KDF's work in memory for every change. A KDBX 4.1 header-HMAC
+fixture: the parser checks it, but `pykeepass` writes 4.0 only, so the 4.1 path is checked against
+the format and not against a file, and the plan says so rather than implying a test it does not
+have.

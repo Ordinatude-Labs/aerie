@@ -29,6 +29,9 @@ data/
 *.pfx
 secrets/
 !deploy/**/example*.pem
+# A fixture key that a test signs with, and whose public half is committed beside it. It protects
+# nothing: it is the key every test run uses, and the test that compares a signature needs it.
+!crates/hub/testdata/gcp-test-key.pem
 
 # Test and run output
 /artifacts/
