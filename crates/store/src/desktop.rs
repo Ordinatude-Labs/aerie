@@ -682,13 +682,16 @@ mod tests {
             .unwrap();
         let rows = recent(store.pool(), 10).await.unwrap();
         assert_eq!(rows.len(), 2);
-        // Two sessions opened in the same second tie on `started_at`, so the
-        // contract is "started_at then id, both descending" and the test asserts
-        // that rather than insertion order, which no column records.
-        let mut expected = vec![first.id.clone(), second.id.clone()];
-        expected.sort_by(|a, b| b.cmp(a));
+        // The contract is "started_at then id, both descending", and the test asserts that
+        // rather than insertion order, which no column records. It must sort by the
+        // `started_at` the rows actually carry: two sessions opened either side of a second
+        // boundary do not tie at all, and an expectation that assumed they did was a coin
+        // flip decided by where the clock happened to be.
+        let mut expected = [first.clone(), second.clone()];
+        expected.sort_by(|a, b| (b.started_at, &b.id).cmp(&(a.started_at, &a.id)));
         let got: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
-        assert_eq!(got, expected);
+        let want: Vec<String> = expected.iter().map(|row| row.id.clone()).collect();
+        assert_eq!(got, want);
         store.close().await;
     }
 

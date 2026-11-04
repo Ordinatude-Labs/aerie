@@ -4374,6 +4374,7 @@ notification channel, and where fuzzing runs — are decided in
 | 179 | A request a peer never answered waited for ever and told nobody. | `peer resend` fixes an answer that could not be delivered; a request the peer accepted and never answered was invisible. `peer_jobs.overdue_notified_at` (migration `0076`) is written by a sweep that runs in the serving hub every minute and by `aerie-hub peer overdue`, both through the same function, and the write is conditional on the column being null so two processes that sweep at once cannot both report one request. The deadline is fifteen minutes: longer than a command takes and shorter than a working afternoon, a constant because it is a policy of this installation rather than a property of the schema, and a parameter of the store query so a test does not wait for it. A refused request is never reported — it is not waiting for anything — and an answered one is never a candidate however long it sits. The report is a `notification` audit row with the peer, both identifiers, when the wait started, and the deadline, which is the shape §7.49.139 already uses, so the notification rules read it without a new transport. | 7.45.9, 7.49.151 |
 | 180 | A paired hub could not see which projects a team shares, and sharing a project made its name visible without saying so. | §7.45.10 makes a project name the artifact a team may show and keeps everything else behind a binding, and nothing implemented that: `share_project` set the team and left `visibility` at `private`, with no command to change it and no way for a peer to read the result. `aerie-hub project visibility <name> team|private` is the second decision, and it refuses `team` for a project in no team, the same rule conversations already follow. The `team.projects` body answers with the names of the `team`-visible projects of the team on the **peer's own row**, so a peer cannot ask about a team it was not paired for — there is no field for it on purpose — and the query filters on the level rather than trusting the caller. The answer carries names and nothing else: no identifiers, no repository, no budget, because a peer that wants work done delegates a job and a name is what a person reads. `peer projects` prints it. A store test proves a shared-but-private project stays hidden and one team's answer never holds another team's project; an API test drives the real listener, and the smoke run shows the name appear only after the level is set. | 7.45.9, 7.45.10, 7.49.152 |
 | 181 | A peer could see which projects a team shares and not whether anybody is reviewing them. | The project name was the only cross-hub fact, so a federated team could see that work existed and not whether it was being checked. `team.reviews` answers with one entry per team-visible project that has a process: the quorum, the required roles, and counts of assignments by state. The scope is the team on the peer's row, as it is for the project list, and `peer_visible_reviews` filters on visibility where the rows are read, so a project the team keeps private has no entry even though its process exists. The answer carries counts and role names and no member identifier: "how is the review going" and "who is reviewing" are different questions, and a pairing implies the first. A project with no process has no entry, because that is a fact the project list already carries. `peer reviews` prints it. Three tests: the store's, which proves a private project's review is invisible, that the counts are right, and that no member identifier appears; the API's, driving the real listener before and after the level is set and asserting no project or team identifier is in the answer; and the smoke run, which defines a process on the shared project and reads the counts from the peer. | 7.45.9, 7.45.10, 7.49.153 |
+| 182 | A desktop test assumed two sessions were opened in the same second. | `desktop::tests::the_recent_list_is_newest_first` opened two sessions, closed one, and asserted the answer sorted by identifier alone, on the stated assumption that both rows tie on `started_at` because they were written in the same second. `recent` sorts by `started_at DESC, id DESC`, so when the two rows fall either side of a second boundary the correct answer is the newer row first and the test's expectation is wrong — a coin flip decided by where the clock happened to be, and it came up the wrong way in a gate run that changed nothing in `desktop.rs`. The expectation is now built from the rows' own `started_at` and sorted by the contract the query implements, so the test asserts the rule instead of an assumption about the clock. | 7.49.154 |
 
 
 
@@ -10887,3 +10888,28 @@ project and reads the counts back through the CLI.
 What is not built: anything that would let a peer *act*. A peer can read the counts and cannot assign, decide, or
 escalate; every one of those is a decision made by the installation that owns the reviewer. That is the same line as
 the delegation rule in §7.49.145, and it will not move without a decision about which installation's approval counts.
+
+#### 7.49.154 The test that assumed where the clock was
+
+`desktop::tests::the_recent_list_is_newest_first` opened two sessions, closed the first, and asserted that `recent`
+answered in descending identifier order. The comment above the assertion says why: both rows were written in the same
+second, they tie on `started_at`, and the contract is "started_at then id, both descending". The reasoning is sound and
+the premise is not — a session opened at 12:00:00 and the next at 12:00:01 do not tie, the newer one comes first, and
+an expectation built from identifiers alone then asserts the reverse of the correct answer.
+
+That is a test that passes about 99 times in 100, and the hundredth is a gate run that fails on a module the change
+never touched. It failed exactly that way, and the honest description is that the test asserted an assumption about the
+clock rather than the rule the query implements.
+
+The fix is to build the expectation from the rows' own `started_at`: collect the two sessions, sort them by
+`(started_at, id)` descending — which is what `ORDER BY started_at DESC, id DESC` means — and compare identifiers in
+that order. The tie-break is still exercised whenever the rows do land in one second, and the boundary case no longer
+depends on which side of a second the machine was on.
+
+This is the same class as §7.49.143, where two holdout runs in one second were ordered by a random identifier, and the
+lesson is the same one in a different place: a test may assert only an order the data can provide. The difference is
+that this one could be fixed rather than recorded, because the rule is stated by the query and the test was reading it
+wrong.
+
+What it does not fix: any other test that leans on a clock. Only this one is known, and a sweep for the pattern would
+be its own row.
