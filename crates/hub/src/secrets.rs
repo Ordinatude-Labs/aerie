@@ -261,6 +261,18 @@ async fn read(
             })?;
             crate::vault::resolve(&provider.host, &token, &reference.path).await
         }
+        Kind::Bitwarden => {
+            let token = credential.ok_or_else(|| {
+                AerieError::Invalid("a Bitwarden provider needs its access token".to_owned())
+            })?;
+            crate::bitwarden::resolve(&provider.host, &token, &reference.path).await
+        }
+        Kind::OnePassword => {
+            let token = credential.ok_or_else(|| {
+                AerieError::Invalid("a 1Password provider needs its access token".to_owned())
+            })?;
+            crate::onepassword::resolve(&provider.host, &token, &reference.path).await
+        }
         Kind::Env => std::env::var(&reference.path)
             .map(SecretValue::new)
             .map_err(|_| {
@@ -357,6 +369,20 @@ async fn check_one(
         }
         Kind::LocalFile | Kind::Env => Ok(()),
         Kind::Vault => crate::vault::health(&provider.host).await,
+        Kind::Bitwarden | Kind::OnePassword => {
+            // Neither has an unauthenticated health endpoint, and a request that guessed a
+            // path would read a secret to prove a token. A check can prove that the record is
+            // complete; the first resolve proves the token, and its refusal is recorded.
+            if provider.host.is_empty() {
+                return Err(AerieError::Config(
+                    "the provider has no host, so nothing can reach it".to_owned(),
+                ));
+            }
+            credential.ok_or_else(|| {
+                AerieError::Config("the provider holds no access token".to_owned())
+            })?;
+            Ok(())
+        }
         other => Err(AerieError::Config(format!(
             "the {} backend is not built yet",
             other.as_str()
@@ -583,15 +609,15 @@ mod tests {
     async fn a_backend_that_is_not_built_refuses_by_name() {
         let store = Store::open_memory().await.unwrap();
         let sealer = sealer();
-        let sealed = sealer.seal("bw-token").unwrap();
+        let sealed = sealer.seal("db-password").unwrap();
         secrets::create(
             store.pool(),
             &NewProvider {
                 name: "bw",
-                kind: Kind::Bitwarden,
+                kind: Kind::Keepass,
                 auth_mode: "",
                 sealed_credential: &sealed,
-                path: "",
+                path: "/var/lib/aerie/keys.kdbx",
                 host: "bw.test:443",
                 allowed_vaults: &["DB".to_owned()],
                 allowed_items: &[],
@@ -602,13 +628,53 @@ mod tests {
         .await
         .unwrap();
 
+        // Bitwarden and 1Password are built (their own modules have a fake server each), so
+        // the backend that still refuses by name is one of the cloud vaults.
         let error = resolve(store.pool(), &sealer, "secret://bw/DB/password", None, None)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("not built"), "{error}");
+        assert!(error.to_string().contains("keepass"), "{error}");
         assert_eq!(
             check(store.pool(), &sealer, "bw").await.unwrap(),
             HealthStatus::Refused
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_bitwarden_reference_reaches_its_backend() {
+        // The dispatch is what this proves: the reference is refused by the Bitwarden
+        // backend's own shape check, so the call arrived there and built no request.
+        let store = Store::open_memory().await.unwrap();
+        let sealer = sealer();
+        let sealed = sealer.seal("bw-token").unwrap();
+        secrets::create(
+            store.pool(),
+            &NewProvider {
+                name: "bw",
+                kind: Kind::Bitwarden,
+                auth_mode: "",
+                sealed_credential: &sealed,
+                path: "",
+                host: "127.0.0.1:1",
+                allowed_vaults: &[],
+                allowed_items: &["not-a-uuid".to_owned()],
+                rate_limit_per_min: 30,
+                created_by: None,
+            },
+        )
+        .await
+        .unwrap();
+        let error = resolve(store.pool(), &sealer, "secret://bw/not-a-uuid", None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, AerieError::Invalid(_)), "{error}");
+        assert!(error.to_string().contains("UUID"), "{error}");
+        // A complete record is what a check can prove for this backend.
+        assert_eq!(
+            check(store.pool(), &sealer, "bw").await.unwrap(),
+            HealthStatus::Ok
         );
         store.close().await;
     }

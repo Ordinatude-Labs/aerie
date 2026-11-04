@@ -4395,6 +4395,7 @@ notification channel, and where fuzzing runs — are decided in
 | 188 | A capture asked nobody, and said nothing while it ran. | §7.49.158's sibling row: `crates/agent/src/consent.rs` records consent for one kind of capture — screen, audio, video, clipboard, input — in the agent's own data directory, with the account, the grant time, and an expiry no longer than thirty days. A capture refuses without a live record for its own kind, and the refusal names the command that grants it; a consent for the screen does not unlock the microphone. `aerie-agent consent record\|list\|revoke` writes and reads the record, which is mode 0600. Every capture prints `capture in progress: <kind> for <account>, consent until <time>` to standard error before it reads anything, and the check is made before a backend is chosen, so a refused capture never opens a display. The capture, video, and audio checks now prove both halves: a capture without consent fails, and a consented one prints the indicator. The row stays partial because the interface banner the owner asked for needs a live-state channel from the agent, which is the desktop-app work. | 7.49.160 |
 | 189 | The persistence guard only looked when a job arrived, so a change on an idle machine stayed for as long as the machine was idle. | The guard's only trigger was the check after a job, and the security page said so: a change made between two jobs was reverted at the next job or at `persist check`, which on an idle machine could be tomorrow. `connect_forever` now spawns a watch task before the first session, so it survives a reconnect, and every `persist.interval_secs` — five by default, `0` for the check-after-a-job alone — it runs the same `persist::check` and writes the same `persist.reverted` row with `"watcher": true` in the detail, so a reader can tell the three triggers apart. The task opens the store once and holds it. The pass is `watch_once`, which returns how many files it put back, and two tests call it once against a temporary store: one proves a changed file is restored, the row carries the marker, and the second pass is quiet; the other proves a machine with no baseline watches nothing. `watch_interval` decides whether the task starts, and `PersistConfig` gained a hand-written `Default` because `#[serde(default)]` on `persist` would otherwise have left every machine that never mentions the block with the watch off. `aerie-agent persist status` prints the interval. The guard is still a window and not a prevention, now measured in seconds instead of jobs, and the approved-change path of ADR 0018 is still not built. | 7.49.161 |
 | 190 | The guard knew only how to say no, so the owner could not change a protected file through the product. | Phase 4's `partial` row said the approved-change path was decided in ADR 0018 and not built, and every change was reverted whether or not somebody meant it. It is built: the agent reports each changed path with its baseline and live hash on connect and once a minute after (`Payload::PersistStatus`, protocol 2.1); the hub records the report in `persist_pending` (migration 0078) so `aerie-hub persist list --machine` shows it; `aerie-hub persist approve --machine --path [--hash]` issues the ordinary signed approval for the action hash of `persist_argv(path, live)` and records a `persist_grants` row; the next report is answered with every unspent grant (`Payload::PersistGrants`); and the agent stores a grant only when the signature verifies under the key it pinned, then in `persist_approval::settle` makes the approved content the new baseline, spends the grant in its own ledger, and writes `persist.approved` with the path, both hashes, and the approval id. A grant for content that has changed again, for another machine, or from another key is refused and the change reverted. The row is what the phase row still calls `partial`: the report carries hashes and not bytes, so an approver sees no diff, and sending content to the hub is an exposure decision nobody has taken. | 7.14.1, 7.49.162 |
+| 191 | Two of the five backends the secret record accepts refused every reference by name. | The phase row said it: `bitwarden`, `onepassword`, and the cloud managers each stored a record and refused a reference with `not built`, so a provider the interface offers could not do anything. Two are built now. `crates/hub/src/bitwarden.rs` reads `secret://<provider>/<secret-id>` from Bitwarden Secrets Manager: the identifier is checked as a lowercase UUID before a request exists, the access token travels in `Authorization: Bearer` and never in the URL, and 401/403 is a configuration error while 404 is not-found. `crates/hub/src/onepassword.rs` reads `secret://<provider>/<vault>/<item>#<field>` from 1Password Connect, matching the field by identifier and then by label because the two disagree between items. Both refuse a reference that carries a character a request cannot carry, and both have fake-server tests over loopback that assert the request line, the header, a refusal, and a missing secret. `check_one` reports such a provider `ok` when it has a host and a credential, because neither service has an unauthenticated health endpoint and a request that guessed a path would read a secret to prove a token; the first resolve proves the token. The `not built` test now uses KeePass, so the message is still covered by a backend that still gives it. KeePass and the three cloud managers remain refused by name. | 7.49.118, 7.49.120, 7.49.163 |
 
 
 
@@ -11203,3 +11204,48 @@ row stays `partial` and this paragraph is the honest reason. Budget accounting i
 `aerie-hub approve` counts approvals per hour and warns past the budget, and `persist approve`
 does not, because the budget protects a flow that asks repeatedly and this one is started by a
 hand.
+
+#### 7.49.163 Two of the five backends that refused everything
+
+The secret record offers eleven backends and the resolver could serve four. The rest stored a
+record, reported a health status, and refused every reference with `not built` — a sentence
+that is honest and that an owner reading the interface will not meet before they have already
+created the provider, pasted a token, and allowed a path.
+
+**Bitwarden Secrets Manager.** A Bitwarden secret is one value with an identifier, so the
+reference is `secret://<provider>/<secret-id>` and names no field. The identifier is checked as
+a lowercase UUID before any request exists: the value becomes a URL path, so a permissive check
+would make `../../v1/...` a request to somewhere else. The access token goes in
+`Authorization: Bearer` and nowhere else — not the URL, not a log line, not an error — which is
+the same rule the Vault backend follows with `X-Vault-Token`. 401 and 403 are a configuration
+error, because the token is the thing to fix; 404 is `not found`, because the account does not
+hold that secret; a body without a `value` is also `not found`, since a secret with no value is
+one nobody can use.
+
+**1Password Connect.** A Connect server holds vaults, a vault holds items, and an item holds
+fields, so the reference is `secret://<provider>/<vault>/<item>#<field>`. The field is matched
+against the field identifier first and its label second: an item created in the desktop app and
+one created through the API do not agree on which of the two carries the name a person knows,
+and a lookup that tried only one would fail for half the vaults. A field whose `value` is null is
+`not found` rather than an empty string, because an empty secret that resolves silently is worse
+than a refusal.
+
+**What a check can prove.** Neither service has an unauthenticated health endpoint, and a health
+request that guessed a path would read a secret to prove a token — the wrong way round. So
+`check_one` reports such a provider `ok` when the record has a host and a credential, which is
+everything a check can know without reading a secret. The first resolve proves the token, and
+its refusal is recorded as `secret.refused` like any other.
+
+**The tests.** Each backend has a fake server over loopback that records the request it
+received, which is how the claims about the header and the request line are checked and not
+asserted from memory: the token appears in `Authorization` and not in the request line, a 401 is
+a configuration error, a 404 is not-found, a body without a value is not-found, and a reference
+that is not a UUID is refused before a connection is attempted — proved by pointing it at a port
+where nothing listens. The resolver has one test that a Bitwarden reference reaches the backend
+at all, so the dispatch cannot silently fall back to the `not built` arm.
+
+**What this does not do.** KeePass and the three cloud managers still refuse by name, and their
+arm is now the one the `not built` test exercises, so the message stays covered. The
+`request_secret` tool and the protocol path from an agent are still missing, and so is the setup
+form: a person can create a Bitwarden or 1Password provider from the command line and not from
+the interface.
