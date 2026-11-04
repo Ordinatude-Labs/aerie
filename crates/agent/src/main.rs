@@ -15,6 +15,7 @@ mod capture;
 mod clients;
 mod clipboard;
 mod config;
+mod consent;
 mod container;
 mod daemon;
 mod doctor;
@@ -158,6 +159,17 @@ enum Command {
         /// Write the opened frame here instead of standard output.
         #[arg(long, value_name = "PATH", requires = "show")]
         out: Option<std::path::PathBuf>,
+    },
+    /// Record, list, or revoke consent for one kind of capture.
+    ///
+    /// A capture reads the screen, the microphone, the camera, the clipboard, or the keyboard
+    /// without the person typing anything, so taking one requires a record of consent on this
+    /// machine. The record names the account, the time, and the expiry, and each kind is its
+    /// own record: a consent to read the screen is not a consent to read the microphone.
+    Consent {
+        /// The consent action.
+        #[command(subcommand)]
+        action: ConsentAction,
     },
     /// Record from this machine's audio input.
     ///
@@ -378,6 +390,7 @@ fn main() -> ExitCode {
         Command::Resume => agent_resume(cli.config.as_deref()),
         Command::Hold { action } => agent_hold(cli.config.as_deref(), action),
         Command::Persist { action } => agent_persist(cli.config.as_deref(), action),
+        Command::Consent { action } => agent_consent(cli.config.as_deref(), action),
         Command::Image { reference } => agent_image(cli.config.as_deref(), &reference),
         Command::Explain { argv } => doctor::explain(cli.config.as_deref(), &argv),
         Command::Run { timeout, argv } => run_job(cli.config.as_deref(), &argv, timeout),
@@ -487,7 +500,60 @@ fn agent_hold(config_path: Option<&std::path::Path>, action: HoldAction) -> Resu
     }
 }
 
-/// Runs the persistence commands.
+/// Records, lists, or revokes consent for one kind of capture.
+///
+/// The account is the one this agent runs as, taken from the operating system, because a
+/// consent that named nobody would be a record of a decision no person made. The command runs
+/// on the machine that captures, so the person who runs it is the person whose screen it is.
+fn agent_consent(config_path: Option<&std::path::Path>, action: ConsentAction) -> Result<()> {
+    let config = AgentConfig::load(config_path)?;
+    let dir = data_dir(&config)?;
+    let now = aerie_core::now_unix();
+    match action {
+        ConsentAction::Record { kind, hours } => {
+            let kind = consent::Kind::parse(&kind)?;
+            let record = consent::grant(&dir, kind, hours, &consent::account(), now)?;
+            eprintln!(
+                "{} consent recorded until {}; a capture now prints a line before it reads",
+                record.kind, record.expires_at
+            );
+            println!(
+                "{}\t{}\t{}\t{}",
+                record.kind, record.account, record.granted_at, record.expires_at
+            );
+            Ok(())
+        }
+        ConsentAction::List => {
+            let records = consent::list(&dir)?;
+            if records.is_empty() {
+                eprintln!("no capture consent on this machine");
+                return Ok(());
+            }
+            for record in records {
+                println!(
+                    "{}\t{}\t{}\t{}\t{}",
+                    record.kind,
+                    record.account,
+                    record.granted_at,
+                    record.expires_at,
+                    if record.live(now) { "live" } else { "expired" }
+                );
+            }
+            Ok(())
+        }
+        ConsentAction::Revoke { kind } => {
+            let kind = consent::Kind::parse(&kind)?;
+            if consent::revoke(&dir, kind)? {
+                println!("{} consent revoked", kind.as_str());
+            } else {
+                println!("no {} consent to revoke", kind.as_str());
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Runs the persistence commands./// Runs the persistence commands.
 ///
 /// A check writes one audit row for each change it found and restored, so an
 /// operator can see what was put back and when.
@@ -609,6 +675,28 @@ async fn audit_persist_changes(
 }
 
 /// The actions of `aerie-agent persist`.
+/// Consent actions.
+#[derive(Debug, Subcommand)]
+enum ConsentAction {
+    /// Record consent for one kind of capture.
+    Record {
+        /// `screen`, `audio`, `video`, `clipboard`, or `input`.
+        #[arg(long)]
+        kind: String,
+        /// How many hours the consent lasts, up to 720.
+        #[arg(long, default_value_t = 24)]
+        hours: u64,
+    },
+    /// List the consents on this machine, live or expired.
+    List,
+    /// Remove the consent for one kind.
+    Revoke {
+        /// `screen`, `audio`, `video`, `clipboard`, or `input`.
+        #[arg(long)]
+        kind: String,
+    },
+}
+
 #[derive(Debug, Subcommand)]
 enum PersistAction {
     /// Record the current contents of every protected file as the baseline.
@@ -974,6 +1062,10 @@ fn agent_capture(
     let config = AgentConfig::load(config_path)?;
     config.validate()?;
     let dir = data_dir(&config)?;
+    // The consent is checked before the backend is chosen and before the key is read, so a
+    // refused capture does not open a display, touch the store, or produce a frame.
+    let consent = consent::require(&dir, consent::Kind::Screen, aerie_core::now_unix())?;
+    consent::announce(consent::Kind::Screen, &consent);
     // The key a kept frame is sealed with comes from this machine's identity, so the
     // frame can be opened here and nowhere else.
     let key = capture_key(&dir)?;
@@ -1057,6 +1149,8 @@ fn agent_audio(config_path: Option<&std::path::Path>, seconds: u64, keep: bool) 
         ));
     }
     let dir = data_dir(&config)?;
+    let consent = consent::require(&dir, consent::Kind::Audio, aerie_core::now_unix())?;
+    consent::announce(consent::Kind::Audio, &consent);
     let wav = audio::record(seconds)?;
     let sha256 = aerie_core::hash::sha256_hex(&wav);
     let mut kept = None;
@@ -1116,6 +1210,8 @@ fn agent_video(
         ));
     }
     let dir = data_dir(&config)?;
+    let consent = consent::require(&dir, consent::Kind::Video, aerie_core::now_unix())?;
+    consent::announce(consent::Kind::Video, &consent);
     let backend: Box<dyn capture::Capture> =
         match backend_for(capture::Target::Screen, portal::is_wayland())? {
             Backend::Portal { interactive } => Box::new(portal::PortalCapture { interactive }),
@@ -1300,6 +1396,12 @@ fn agent_clipboard(
     config.validate()?;
     clipboard_allowed(&config)?;
     let dir = data_dir(&config)?;
+    // Reading the clipboard is the capture. Writing it is the person putting something there,
+    // so only a read asks for consent.
+    if !set {
+        let consent = consent::require(&dir, consent::Kind::Clipboard, aerie_core::now_unix())?;
+        consent::announce(consent::Kind::Clipboard, &consent);
+    }
     let (action, detail, message) = if set {
         use std::io::Read as _;
         let mut text = String::new();
@@ -1382,6 +1484,8 @@ fn agent_input(
         ));
     }
     let dir = data_dir(&config)?;
+    let consent = consent::require(&dir, consent::Kind::Input, aerie_core::now_unix())?;
+    consent::announce(consent::Kind::Input, &consent);
     let action = match (text, key, click) {
         (None, None, None) => {
             return Err(AerieError::Invalid(

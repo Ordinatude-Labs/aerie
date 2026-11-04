@@ -40,9 +40,38 @@ cat >"$dir/data/machine.json" <<IDENTITY
 }
 IDENTITY
 chmod 600 "$dir/data/machine.json"
+# A capture needs a recorded consent on the machine that captures, and the refusal is proved
+# first: a capture without one must not open a display at all.
+if "$binary" --config "$dir/agent.json" capture >"$dir/refused.out" 2>"$dir/refused.err"; then
+  echo "capture-check: a capture ran without a recorded consent" >&2
+  exit 1
+fi
+if ! grep -q "needs a recorded consent" "$dir/refused.err"; then
+  echo "capture-check: the refusal says something else" >&2
+  sed -n '1,5p' "$dir/refused.err" >&2
+  exit 1
+fi
+"$binary" --config "$dir/agent.json" consent record --kind screen --hours 1 >/dev/null \
+  2>/dev/null || {
+  echo "capture-check: the consent was not recorded" >&2
+  exit 1
+}
 out=$(AERIE_X11_TEST=1 xvfb-run -a -s "-screen 0 320x240x24" \
   "$binary" --config "$dir/agent.json" capture --keep)
-sha=$(printf '%s' "$out" | head -1)
+# The capture prints its consent line before it reads, and xvfb-run merges the streams, so
+# the hash is taken by its shape rather than by its position.
+sha=$(printf '%s' "$out" | grep -E '^[0-9a-f]{64}$' | head -1)
+if [ -z "$sha" ]; then
+  echo "capture-check: the capture printed no hash: $out" >&2
+  exit 1
+fi
+case "$out" in
+  *"capture in progress: screen"*) ;;
+  *)
+    echo "capture-check: the capture printed no indicator line" >&2
+    exit 1
+    ;;
+esac
 sealed=$(ls "$dir/data/captures")
 case "$sealed" in
   "$sha".sealed) ;;

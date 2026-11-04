@@ -4380,6 +4380,7 @@ notification channel, and where fuzzing runs — are decided in
 | 185 | The threat model named a phase instead of the test for five invariants, so nobody could tell what was proved. | Five of the fourteen rows in `docs/security/threat-model.md` said `Plan: Phase 1` or `Plan: Phase 4` and named no evidence, and four of those phases had been built since the rows were written: the agent's local policy enforcement, job network isolation, capture audit and quarantine, and the process-tree cleanup. A row that names a phase is a row that cannot fail, so the review could not tell a control from an intention. Every row now names the test that proves it, each named test was run for the review, and the two rows that are genuinely waiting on work say `Partial` and name what they wait on — invariant 9 on the approved persistence change (issue #4) and invariant 12 on a signature-gated configuration change (Phase 2 and Phase 10). The review is recorded under `## Review` and accepted by the owner, which is what the Phase 0 gate item required. | 7.49.157 |
 | 186 | A channel was a URL on a rule, and half the channels the plan names did not exist. | `notification_channels` (migration `0077`) makes a channel a row: a name, a kind, a target, an optional SMTP account and recipient, and a sealed secret. `aerie-hub notify channel add|list\|enable\|disable\|remove`, and `notify rule add --channel` makes a rule name one. The kinds this build delivers to are `local`, `webhook`, `slack`, `teams`, and `email`; `desktop` and `push` are refused by name with the phase that supplies them, so the absence is a sentence and not a row nothing reads. A target is checked against its kind — https or loopback http for the three HTTP kinds, `smtp(s)://host:port` with plaintext only to loopback for email — and a listing masks the path, because a Slack or Teams webhook URL is itself the credential. `notify send --channel` delivers one by hand through the same function the reader uses, so the two cannot disagree about a body. A rule whose channel was removed or disabled says so and sends nothing. The row also corrected a stale claim: the digest at a chosen hour was already built. \| 7.45.9, 7.49.158 |
 | 187 | A base64url token that began with `-` was read as a flag, so `team accept` failed for one token in sixty-four. | `team accept --token` took the token as an ordinary argument, and clap reads a value that starts with `-` as an option, so a valid invitation whose token happened to start with `-` was refused with "unexpected argument". It was found by the smoke run, which is the only place a token is generated fresh on every run, and it would have been reported as a broken invitation by whoever hit it. The argument now allows hyphen values, and the store still decides whether the value is a token. | 7.49.159 |
+| 188 | A capture asked nobody, and said nothing while it ran. | §7.49.158's sibling row: `crates/agent/src/consent.rs` records consent for one kind of capture — screen, audio, video, clipboard, input — in the agent's own data directory, with the account, the grant time, and an expiry no longer than thirty days. A capture refuses without a live record for its own kind, and the refusal names the command that grants it; a consent for the screen does not unlock the microphone. `aerie-agent consent record|list\|revoke` writes and reads the record, which is mode 0600. Every capture prints `capture in progress: <kind> for <account>, consent until <time>` to standard error before it reads anything, and the check is made before a backend is chosen, so a refused capture never opens a display. The capture, video, and audio checks now prove both halves: a capture without consent fails, and a consented one prints the indicator. The row stays partial because the interface banner the owner asked for needs a live-state channel from the agent, which is the desktop-app work. \| 7.49.160 |
 
 
 
@@ -11059,3 +11060,37 @@ value that is not a token is refused by the code that reads tokens, with a sente
 What this does not fix: the same shape in any other argument that carries a generated value. A token is the only one
 today, and a review of the argument list for values that can begin with `-` is worth doing when the next such value
 arrives.
+
+#### 7.49.160 The capture that asked nobody and said nothing
+
+A capture is the one action that reads the screen, the microphone, the camera, the clipboard, or the keyboard without
+the person typing anything. The threat model decided that nothing is kept by default; it said nothing about taking one,
+and the code said nothing either: `aerie-agent capture` read the screen for whoever ran it, and nobody could see it
+happen.
+
+**Consent is a record on the machine that captures, per kind.** `capture-consent.json` in the agent's data directory
+holds one entry per kind with the account, the grant time, and an expiry. A consent for the screen does not unlock the
+microphone, because the person who agreed to one did not agree to the other, and a single "capture allowed" flag is
+exactly the standing permission this record exists to avoid. The longest grant is thirty days: a longer one is a policy
+decision somebody should make deliberately, and a year-long record written by a script is the failure mode.
+
+**It lives on the machine.** A hub-side consent would have to arrive over the session before every frame, so an
+offline machine, or one whose hub is down, would either capture anyway or fail when somebody needed it. The command
+runs where the person is, and the account in the record is the one the agent runs as, read from the operating system:
+a consent that named nobody would be a record of a decision no person made.
+
+**The check comes before the display.** A refused capture returns before a backend is chosen and before the sealing key
+is read, so a machine with no consent does not touch X11, the portal, or the store. The refusal names the command that
+grants it, because a refusal an operator cannot act on is a message they will search for.
+
+**The indicator is a line, printed first.** `capture in progress: <kind> for <account>, consent until <time>` goes to
+standard error before anything is read. It is not pretty and it is not a banner, and it is enough to see from a
+terminal that something is looking at the screen.
+
+**What the checks prove.** The capture check now runs a capture without a consent and fails if it succeeds, then
+records one and proves the frame, the sealing, the quarantine, and the purge still work. The video check does the same
+for a recording. Three script-level details came out of this: `xvfb-run` merges the streams, so both checks take the
+hash by its shape rather than by its line number, and both assert the indicator line.
+
+What is not built: the interface banner. It needs a live-state channel from the agent to the hub, which is the
+desktop-app work, and the row in the phase plan stays `partial` for exactly that.
