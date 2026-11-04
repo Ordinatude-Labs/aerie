@@ -149,6 +149,60 @@ pub fn run_body(machine: &str, cwd: &str, argv: &[String], origin_job: &str) -> 
     .map_err(|e| AerieError::Internal(format!("the job.run body cannot be serialised: {e}")))
 }
 
+/// What one peer owes the installation that asked it to run something.
+pub struct Outcome<'a> {
+    /// The asking hub's identifier for the request, echoed back so it can be joined.
+    pub origin_job: &'a str,
+    /// This installation's job identifier.
+    pub remote_job: &'a str,
+    /// The status the job ended in.
+    pub status: &'a str,
+    /// The exit code, when there is one.
+    pub exit_code: Option<i32>,
+    /// The signal that ended it, when one did.
+    pub signal: Option<i32>,
+    /// The reason this installation gave, when it gave one.
+    pub reason: Option<&'a str>,
+    /// The newest bytes of the job's standard output, already cut.
+    pub output_tail: &'a str,
+    /// True when the output was cut to fit.
+    pub truncated: bool,
+}
+
+/// The most output one answer carries.
+///
+/// The receiving side refuses more than this, so the cut happens here where the sender can
+/// say it happened. The value is half the receiver's limit, which leaves room for the rest of
+/// the body and keeps the message well inside the envelope cap.
+pub const MAX_RESULT_TAIL: usize = 8 * 1024;
+
+/// The body of a message that reports what a delegated job did.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the status is not one a job can end in, so a message
+/// the peer would refuse is not sent.
+pub fn result_body(outcome: &Outcome<'_>) -> Result<String> {
+    if !matches!(outcome.status, "exited" | "failed" | "cancelled") {
+        return Err(AerieError::Invalid(format!(
+            "{:?} is not a status a job can end in",
+            outcome.status
+        )));
+    }
+    serde_json::to_string(&serde_json::json!({
+        "kind": "job.result",
+        "origin_job": outcome.origin_job,
+        "remote_job": outcome.remote_job,
+        "status": outcome.status,
+        "exit_code": outcome.exit_code,
+        "signal": outcome.signal,
+        "reason": outcome.reason,
+        "output_tail": outcome.output_tail,
+        "truncated": outcome.truncated,
+    }))
+    .map_err(|e| AerieError::Internal(format!("the job.result body cannot be serialised: {e}")))
+}
+
 /// The answer to one message.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Answer {
@@ -209,6 +263,125 @@ pub async fn send(pool: &AnyPool, master: &MasterKey, peer_id: &str, body: &str)
     let body = serde_json::from_slice(&response.body)
         .map_err(|e| AerieError::Protocol(format!("the peer's answer is not JSON: {e}")))?;
     Ok(Answer { body })
+}
+
+/// Answers the installation that delegated one job, if this job was delegated in.
+///
+/// Called when a job ends. It does nothing for the jobs this installation started itself,
+/// and it does nothing when the asking hub has no row here: pairing is an exchange, and a hub
+/// that paired an installation which never paired back can be given work and not an answer.
+/// The row records which of those two happened, so an operator can see why no reply was sent.
+///
+/// The answer is sent from a task of its own. A peer that is slow, or that has been switched
+/// off since the request arrived, must not hold the agent session that ended the job, and a
+/// failure to answer is a line in the log rather than a job that ends in the wrong state.
+pub async fn announce(
+    pool: &AnyPool,
+    data_dir: &std::path::Path,
+    job_id: &str,
+    status: &str,
+    exit_code: Option<i32>,
+    signal: Option<i32>,
+    reason: Option<&str>,
+) {
+    let delegation = match aerie_store::federation::delegation_for(pool, job_id).await {
+        Ok(Some(delegation)) => delegation,
+        Ok(None) => return,
+        Err(error) => {
+            tracing::warn!(job_id = %job_id, %error, "cannot read the delegation of a finished job");
+            return;
+        }
+    };
+    let Some(peer) = delegation.peer_hub_id.clone() else {
+        tracing::info!(
+            job_id = %job_id,
+            requester = %delegation.sender_fingerprint,
+            "the job was delegated by a hub this installation has no row for, so no answer is sent"
+        );
+        return;
+    };
+    let tail = match aerie_store::jobs::read_tail(
+        pool,
+        job_id,
+        aerie_store::jobs::Stream::Stdout,
+        MAX_RESULT_TAIL + 1,
+    )
+    .await
+    {
+        Ok(tail) => tail,
+        Err(error) => {
+            tracing::warn!(job_id = %job_id, %error, "cannot read the output of a finished job");
+            String::new()
+        }
+    };
+    let truncated = tail.len() > MAX_RESULT_TAIL;
+    let tail = if truncated {
+        // Cut on a character boundary, because the body is JSON and half a character is not
+        // a string.
+        let mut cut = MAX_RESULT_TAIL;
+        while cut > 0 && !tail.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        tail[..cut].to_owned()
+    } else {
+        tail
+    };
+    let body = match result_body(&Outcome {
+        origin_job: &delegation.origin_job,
+        remote_job: &delegation.job_id,
+        status,
+        exit_code,
+        signal,
+        reason,
+        output_tail: &tail,
+        truncated,
+    }) {
+        Ok(body) => body,
+        Err(error) => {
+            tracing::error!(job_id = %job_id, %error, "the answer to a delegation cannot be built");
+            return;
+        }
+    };
+    let pool = pool.clone();
+    let data_dir = data_dir.to_path_buf();
+    let job_id = delegation.job_id.clone();
+    let origin_job = delegation.origin_job.clone();
+    let status = status.to_owned();
+    tokio::spawn(async move {
+        let master = match crate::cli::open_master_key(&data_dir) {
+            Ok(master) => master,
+            Err(error) => {
+                tracing::warn!(job_id = %job_id, %error, "no master key, so the answer is not sent");
+                return;
+            }
+        };
+        let outcome = match send(&pool, &master, &peer, &body).await {
+            Ok(answer) => answer.body,
+            Err(error) => {
+                tracing::warn!(job_id = %job_id, peer = %peer, %error, "the answer to a delegation did not arrive");
+                return;
+            }
+        };
+        tracing::info!(job_id = %job_id, peer = %peer, "the answer to a delegation was delivered");
+        if let Err(error) = aerie_store::append_audit(
+            &pool,
+            None,
+            None,
+            "job.result_sent",
+            &serde_json::json!({
+                "job_id": job_id,
+                "origin_job": origin_job,
+                "peer": peer,
+                "status": status,
+                "truncated": truncated,
+                "answer": outcome,
+            }),
+        )
+        .await
+        {
+            tracing::warn!(%error, "the audit row for job.result_sent failed");
+        }
+    });
 }
 
 /// The fingerprint of one signing key, computed where pairing computes it.

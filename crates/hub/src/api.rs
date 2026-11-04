@@ -1947,10 +1947,14 @@ async fn federation_message(pool: Option<&AnyPool>, raw: &[u8], end: usize) -> R
             Ok(answer) => json_response(200, &answer),
             Err(error) => error_response(ApiErrorCode::Internal, error.message()),
         },
-        "job.run" => match delegate(pool, &envelope.body).await {
+        "job.run" => match delegate(pool, &envelope.fingerprint, &envelope.body).await {
             Ok(answer) => json_response(200, &answer),
             // A refused delegation is a 200 with a refusal inside it: the message was
             // authentic and the answer is "no", which is not an HTTP error.
+            Err(error) => json_response(200, &json!({"refused": error.message()})),
+        },
+        "job.result" => match accept_result(pool, &envelope.fingerprint, &envelope.body).await {
+            Ok(answer) => json_response(200, &answer),
             Err(error) => json_response(200, &json!({"refused": error.message()})),
         },
         other => error_response(
@@ -2014,7 +2018,11 @@ struct DelegateRequest {
 ///
 /// Returns the refusal when the body is not a request, when the argv is refused, when
 /// the class needs an approval, or when the machine is not active here.
-async fn delegate(pool: &AnyPool, body: &str) -> aerie_core::Result<serde_json::Value> {
+async fn delegate(
+    pool: &AnyPool,
+    fingerprint: &str,
+    body: &str,
+) -> aerie_core::Result<serde_json::Value> {
     use aerie_policy::{CapabilitySet, Classified, PolicyBundle, PolicyEngine};
     let request: DelegateRequest = serde_json::from_str(body)
         .map_err(|e| AerieError::Invalid(format!("the job.run body is not a request: {e}")))?;
@@ -2075,6 +2083,20 @@ async fn delegate(pool: &AnyPool, body: &str) -> aerie_core::Result<serde_json::
         &job_id,
     )
     .await?;
+    // The asking hub is a row here only when pairing went both ways. When it did, the
+    // answer has an address; when it did not, the row says so and the work still runs.
+    let asker = aerie_store::federation::peer_by_fingerprint(pool, fingerprint)
+        .await
+        .ok()
+        .map(|peer| peer.id);
+    aerie_store::federation::record_delegation(
+        pool,
+        &job_id,
+        asker.as_deref(),
+        fingerprint,
+        &request.origin_job,
+    )
+    .await?;
     aerie_store::append_audit(
         pool,
         None,
@@ -2085,10 +2107,109 @@ async fn delegate(pool: &AnyPool, body: &str) -> aerie_core::Result<serde_json::
             "origin_job": request.origin_job,
             "machine": request.machine,
             "risk_class": risk.as_str(),
+            "can_reply": asker.is_some(),
         }),
     )
     .await?;
     Ok(json!({"job": job_id, "risk_class": risk.as_str()}))
+}
+
+/// What one peer reports about work this installation asked it to run.
+#[derive(serde::Deserialize)]
+struct ResultRequest {
+    /// The identifier this side minted for the request.
+    #[serde(default)]
+    origin_job: String,
+    /// The peer's own identifier for the job, which is what names the request here.
+    remote_job: String,
+    /// The peer's status word: `exited`, `failed`, or `cancelled`.
+    status: String,
+    /// The exit code, when there is one.
+    #[serde(default)]
+    exit_code: Option<i64>,
+    /// The signal that ended it, when one did.
+    #[serde(default)]
+    signal: Option<i64>,
+    /// The reason the peer gave.
+    #[serde(default)]
+    reason: Option<String>,
+    /// The newest bytes of the job's standard output.
+    #[serde(default)]
+    output_tail: String,
+    /// True when the peer cut the output to fit the message.
+    #[serde(default)]
+    truncated: bool,
+}
+
+/// The most output one answer may carry.
+///
+/// The message travels inside a JSON string inside a signed envelope, so a job that printed a
+/// gigabyte must not become a gigabyte on the wire. The peer cuts and says it cut; a peer that
+/// sends more than this is refused rather than truncated here, because a silent cut is the
+/// kind of thing a reader trusts and should not.
+const MAX_RESULT_TAIL: usize = 16 * 1024;
+
+/// Records the answer one peer gave to work this installation asked for.
+///
+/// The request is found by the peer's own job identifier, so an answer that names nothing is
+/// refused: this installation holds one record per question it asked, and a result with no
+/// question is a mistake or a message from a peer that never had work here.
+///
+/// # Errors
+///
+/// Returns the refusal when the body is not a result, when the tail is above the cap, when the
+/// status word is not one a job can end in, or when no request matches.
+async fn accept_result(
+    pool: &AnyPool,
+    fingerprint: &str,
+    body: &str,
+) -> aerie_core::Result<serde_json::Value> {
+    let request: ResultRequest = serde_json::from_str(body)
+        .map_err(|e| AerieError::Invalid(format!("the job.result body is not a result: {e}")))?;
+    if request.output_tail.len() > MAX_RESULT_TAIL {
+        return Err(AerieError::Invalid(format!(
+            "the answer carries {} bytes of output and the limit is {MAX_RESULT_TAIL}",
+            request.output_tail.len()
+        )));
+    }
+    if !matches!(request.status.as_str(), "exited" | "failed" | "cancelled") {
+        return Err(AerieError::Invalid(format!(
+            "{:?} is not a status a job can end in",
+            request.status
+        )));
+    }
+    let peer = aerie_store::federation::peer_by_fingerprint(pool, fingerprint).await?;
+    aerie_store::federation::record_result(
+        pool,
+        &peer.id,
+        &aerie_store::federation::JobResult {
+            origin_job: request.origin_job.clone(),
+            remote_job: Some(request.remote_job.clone()),
+            status: request.status.clone(),
+            exit_code: request.exit_code,
+            signal: request.signal,
+            reason: request.reason.clone(),
+            output_tail: request.output_tail,
+            truncated: request.truncated,
+            received_at: aerie_core::now_unix(),
+        },
+    )
+    .await?;
+    aerie_store::append_audit(
+        pool,
+        None,
+        None,
+        "job.result_received",
+        &json!({
+            "peer": peer.id,
+            "origin_job": request.origin_job,
+            "remote_job": request.remote_job,
+            "status": request.status,
+            "exit_code": request.exit_code,
+        }),
+    )
+    .await?;
+    Ok(json!({"ok": true}))
 }
 
 /// The envelope a peer sends.
@@ -3445,6 +3566,250 @@ mod tests {
             "the refusal says something else: {}",
             error.message()
         );
+        store.close().await;
+    }
+
+    /// Asks the peer to run one command and returns the peer's job identifier.
+    async fn delegate_once(
+        store: &aerie_store::Store,
+        master: &aerie_store::secret_store::MasterKey,
+        peer: &str,
+    ) -> String {
+        let argv = vec!["uname".to_owned(), "-a".to_owned()];
+        let body = crate::federation::run_body("machine-1", "/tmp", &argv, "origin-1").unwrap();
+        let answer = crate::federation::send(store.pool(), master, peer, &body)
+            .await
+            .unwrap();
+        let remote = answer.body["job"].as_str().unwrap_or_default().to_owned();
+        assert!(
+            !remote.is_empty(),
+            "the delegation was refused: {:?}",
+            answer.body
+        );
+        aerie_store::federation::record_outbound(
+            store.pool(),
+            peer,
+            "origin-1",
+            "job.run",
+            &body,
+            &answer.body,
+        )
+        .await
+        .unwrap();
+        remote
+    }
+
+    #[tokio::test]
+    async fn a_peer_reports_what_a_delegated_job_did() {
+        let (store, _signing, address) = federation_listener().await;
+        let master = aerie_store::secret_store::MasterKey::from_bytes([7u8; 32]);
+        let (peer, _fingerprint) = pair_self(&store, &master, address).await;
+        let remote = delegate_once(&store, &master, &peer).await;
+
+        let body = crate::federation::result_body(&crate::federation::Outcome {
+            origin_job: "origin-1",
+            remote_job: &remote,
+            status: "exited",
+            exit_code: Some(0),
+            signal: None,
+            reason: None,
+            output_tail: "Linux host 6.1\n",
+            truncated: false,
+        })
+        .unwrap();
+        let answer = crate::federation::send(store.pool(), &master, &peer, &body)
+            .await
+            .unwrap();
+        assert_eq!(
+            answer.body["ok"], true,
+            "the result was refused: {:?}",
+            answer.body
+        );
+
+        let rows = aerie_store::federation::results(store.pool(), &peer)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1, "the answer was not recorded: {rows:?}");
+        assert_eq!(rows[0].origin_job, "origin-1");
+        assert_eq!(rows[0].remote_job.as_deref(), Some(remote.as_str()));
+        assert_eq!(rows[0].status, "exited");
+        assert_eq!(rows[0].exit_code, Some(0));
+        assert_eq!(rows[0].output_tail, "Linux host 6.1\n");
+
+        // A second answer to the same question arrived, and a job ends once.
+        let again = crate::federation::send(store.pool(), &master, &peer, &body)
+            .await
+            .unwrap();
+        assert!(
+            again.body["refused"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("already has a result"),
+            "the second answer was not refused: {:?}",
+            again.body
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_result_that_answers_nothing_and_one_that_is_too_long_are_both_refused() {
+        let (store, _signing, address) = federation_listener().await;
+        let master = aerie_store::secret_store::MasterKey::from_bytes([7u8; 32]);
+        let (peer, _fingerprint) = pair_self(&store, &master, address).await;
+        let _remote = delegate_once(&store, &master, &peer).await;
+
+        // A job identifier this installation never asked about.
+        let stray = crate::federation::result_body(&crate::federation::Outcome {
+            origin_job: "origin-1",
+            remote_job: "a-job-nobody-asked-for",
+            status: "exited",
+            exit_code: Some(0),
+            signal: None,
+            reason: None,
+            output_tail: "",
+            truncated: false,
+        })
+        .unwrap();
+        let answer = crate::federation::send(store.pool(), &master, &peer, &stray)
+            .await
+            .unwrap();
+        assert!(
+            answer.body["refused"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("answers"),
+            "an unasked-for result was not refused: {:?}",
+            answer.body
+        );
+
+        // A tail above the receiver's cap. The sender cuts at half of it, so this is built by
+        // hand: the point is that the receiver decides, not the sender.
+        let long = "x".repeat(MAX_RESULT_TAIL + 1);
+        let oversized = json!({
+            "kind": "job.result",
+            "origin_job": "origin-1",
+            "remote_job": "remote-anything",
+            "status": "exited",
+            "output_tail": long,
+        })
+        .to_string();
+        let answer = crate::federation::send(store.pool(), &master, &peer, &oversized)
+            .await
+            .unwrap();
+        assert!(
+            answer.body["refused"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("limit is"),
+            "an oversized answer was not refused: {:?}",
+            answer.body
+        );
+
+        // A status a job cannot end in.
+        let nonsense = json!({
+            "kind": "job.result",
+            "origin_job": "origin-1",
+            "remote_job": "remote-anything",
+            "status": "probably-fine",
+        })
+        .to_string();
+        let answer = crate::federation::send(store.pool(), &master, &peer, &nonsense)
+            .await
+            .unwrap();
+        assert!(
+            answer.body["refused"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("not a status a job can end in"),
+            "a nonsense status was not refused: {:?}",
+            answer.body
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_job_that_was_delegated_in_answers_the_installation_that_asked() {
+        let (store, _signing, address) = federation_listener().await;
+        // The answer is signed by the hub's own key, and `announce` reads that key from the
+        // data directory, so the master key has to live in a file the way it does in a real
+        // installation.
+        let dir = tempfile::tempdir().unwrap();
+        let master =
+            aerie_store::secret_store::MasterKey::load_or_create(&dir.path().join("master.key"))
+                .unwrap();
+        let (peer, _fingerprint) = pair_self(&store, &master, address).await;
+
+        // The job this installation is about to run on the peer's behalf.
+        let job_id = uuid::Uuid::new_v4().to_string();
+        let argv = vec!["uname".to_owned()];
+        aerie_store::jobs::create_job(
+            store.pool(),
+            &aerie_store::jobs::NewJob {
+                machine_id: "machine-1",
+                conversation_id: None,
+                argv: &argv,
+                cwd: "/tmp",
+                env_json: "{}",
+                risk_class: "R0",
+                network_policy: "none",
+                requested_by: None,
+                container: None,
+            },
+            &job_id,
+        )
+        .await
+        .unwrap();
+        aerie_store::federation::record_delegation(
+            store.pool(),
+            &job_id,
+            Some(&peer),
+            &_fingerprint,
+            "origin-1",
+        )
+        .await
+        .unwrap();
+        // The asking side's own record of the request, which is what an answer is matched to.
+        aerie_store::federation::record_outbound(
+            store.pool(),
+            &peer,
+            "origin-1",
+            "job.run",
+            "{}",
+            &json!({"job": job_id}),
+        )
+        .await
+        .unwrap();
+
+        crate::federation::announce(
+            store.pool(),
+            dir.path(),
+            &job_id,
+            "exited",
+            Some(0),
+            None,
+            None,
+        )
+        .await;
+
+        // The answer is sent from a task, so the test waits for the row rather than for a
+        // delay it guessed.
+        let mut rows = Vec::new();
+        for _ in 0..100 {
+            rows = aerie_store::federation::results(store.pool(), &peer)
+                .await
+                .unwrap();
+            if !rows.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(rows.len(), 1, "the answer to the delegation never arrived");
+        assert_eq!(rows[0].origin_job, "origin-1");
+        assert_eq!(rows[0].remote_job.as_deref(), Some(job_id.as_str()));
+        assert_eq!(rows[0].status, "exited");
+        assert_eq!(rows[0].exit_code, Some(0));
+        // The job printed nothing, because nothing ran it, and an empty answer is a fact.
+        assert_eq!(rows[0].output_tail, "");
         store.close().await;
     }
 

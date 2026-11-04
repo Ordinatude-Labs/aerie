@@ -1674,6 +1674,19 @@ async fn on_exit(
         exit_code = ?exit.exit_code,
         "job finished"
     );
+    // A job that a peer asked for owes that peer an answer. The call does nothing for the
+    // jobs this installation started itself, and it sends from a task of its own so a peer
+    // that is slow cannot hold the session that just ended the job.
+    crate::federation::announce(
+        context.store.pool(),
+        &context.data_dir,
+        &exit.job_id.to_string(),
+        status.as_str(),
+        exit.exit_code,
+        exit.signal,
+        exit.reason.as_deref(),
+    )
+    .await;
     Ok(())
 }
 

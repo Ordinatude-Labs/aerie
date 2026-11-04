@@ -272,6 +272,209 @@ pub async fn record_outbound(
     })
 }
 
+/// Returns the peer a message named, by the fingerprint of its key.
+///
+/// The handler verifies a message and then acts on it, and both need the row. Looking it up
+/// twice is cheap and keeps the two decisions separate: [`verify`] decides whether the
+/// message may be read, and this decides who is reading.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] for a fingerprint that names no peer.
+pub async fn peer_by_fingerprint(pool: &AnyPool, fingerprint: &str) -> Result<Peer> {
+    let fingerprint = fingerprint.trim().to_ascii_lowercase();
+    let row = sqlx::query(
+        "SELECT id, team_id, endpoint, public_key, fingerprint, state, last_seen_at \
+         FROM peer_hubs WHERE fingerprint = $1",
+    )
+    .bind(&fingerprint)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| {
+        AerieError::NotFound(format!("a paired peer with the fingerprint {fingerprint}"))
+    })?;
+    row_to_peer(&row)
+}
+
+/// One job a peer asked this installation to run.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Delegation {
+    /// The local job.
+    pub job_id: String,
+    /// The row for the asking hub, when there is one.
+    pub peer_hub_id: Option<String>,
+    /// The key that signed the request.
+    pub sender_fingerprint: String,
+    /// The asking hub's identifier for the work.
+    pub origin_job: String,
+}
+
+/// Records that one local job was delegated in, and who asked.
+///
+/// `peer_hub_id` is absent when this installation holds no row for the asking hub, which
+/// happens when pairing went one way. The answer then has nowhere to go, and saying so in
+/// the row is better than refusing the work: the work was asked for by a hub whose key is
+/// paired, and the missing half is the reply.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the insert fails, including when the job already has
+/// a delegation, because one job has one origin.
+pub async fn record_delegation(
+    pool: &AnyPool,
+    job_id: &str,
+    peer_hub_id: Option<&str>,
+    sender_fingerprint: &str,
+    origin_job: &str,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO delegated_jobs \
+         (job_id, peer_hub_id, sender_fingerprint, origin_job, created_at) \
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(job_id)
+    .bind(peer_hub_id)
+    .bind(sender_fingerprint.trim().to_ascii_lowercase())
+    .bind(origin_job)
+    .bind(now_unix())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Returns the delegation for one local job, when it was delegated in.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn delegation_for(pool: &AnyPool, job_id: &str) -> Result<Option<Delegation>> {
+    let row = sqlx::query(
+        "SELECT job_id, peer_hub_id, sender_fingerprint, origin_job \
+         FROM delegated_jobs WHERE job_id = $1",
+    )
+    .bind(job_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    Ok(Some(Delegation {
+        job_id: row.try_get("job_id")?,
+        peer_hub_id: row.try_get("peer_hub_id")?,
+        sender_fingerprint: row.try_get("sender_fingerprint")?,
+        origin_job: row.try_get("origin_job")?,
+    }))
+}
+
+/// The answer one peer gave to one request.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct JobResult {
+    /// The asking side's identifier.
+    pub origin_job: String,
+    /// The peer's identifier for the job.
+    pub remote_job: Option<String>,
+    /// The peer's own status word.
+    pub status: String,
+    /// The exit code, when the peer's status has one.
+    pub exit_code: Option<i64>,
+    /// The signal that ended it, when one did.
+    pub signal: Option<i64>,
+    /// The reason the peer gave, when it gave one.
+    pub reason: Option<String>,
+    /// The newest bytes of the job's standard output.
+    pub output_tail: String,
+    /// True when the peer cut the output to fit the message.
+    pub truncated: bool,
+    /// When the answer arrived, as the caller recorded it.
+    pub received_at: i64,
+}
+
+/// Records the answer to one delegated request.
+///
+/// The request is found by the peer's own job identifier, because that is what the peer
+/// knows. An answer that names no request is refused: this installation keeps one record per
+/// question it asked, and a result with no question is either a mistake or a message from a
+/// peer that never had work here.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when no request matches,
+/// [`AerieError::PolicyDenied`] when the request already has an answer, and
+/// [`AerieError::Storage`] when a query fails.
+pub async fn record_result(pool: &AnyPool, peer_hub_id: &str, result: &JobResult) -> Result<()> {
+    let remote_job = result.remote_job.as_deref().unwrap_or_default();
+    if remote_job.is_empty() {
+        return Err(AerieError::Invalid(
+            "an answer names the peer's job identifier".to_owned(),
+        ));
+    }
+    let peer_job_id: Option<String> =
+        sqlx::query_scalar("SELECT id FROM peer_jobs WHERE peer_hub_id = $1 AND remote_job = $2")
+            .bind(peer_hub_id)
+            .bind(remote_job)
+            .fetch_optional(pool)
+            .await?;
+    let peer_job_id = peer_job_id.ok_or_else(|| {
+        AerieError::NotFound(format!(
+            "a request this installation made to peer {peer_hub_id} that job {remote_job} answers"
+        ))
+    })?;
+    let inserted = sqlx::query(
+        "INSERT INTO peer_job_results \
+         (peer_job_id, status, exit_code, signal, reason, output_tail, truncated, received_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+         ON CONFLICT (peer_job_id) DO NOTHING",
+    )
+    .bind(&peer_job_id)
+    .bind(&result.status)
+    .bind(result.exit_code)
+    .bind(result.signal)
+    .bind(result.reason.as_deref())
+    .bind(&result.output_tail)
+    .bind(i64::from(result.truncated))
+    .bind(result.received_at)
+    .execute(pool)
+    .await?;
+    if inserted.rows_affected() != 1 {
+        return Err(AerieError::PolicyDenied(format!(
+            "the request that job {remote_job} answers already has a result, so this is a              second one"
+        )));
+    }
+    Ok(())
+}
+
+/// Returns the answers one peer has given, newest first.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn results(pool: &AnyPool, peer_hub_id: &str) -> Result<Vec<JobResult>> {
+    let rows = sqlx::query(
+        "SELECT r.status, r.exit_code, r.signal, r.reason, r.output_tail, r.truncated, \
+                r.received_at, j.origin_job, j.remote_job \
+         FROM peer_job_results r JOIN peer_jobs j ON j.id = r.peer_job_id \
+         WHERE j.peer_hub_id = $1 ORDER BY r.received_at DESC, r.peer_job_id DESC",
+    )
+    .bind(peer_hub_id)
+    .fetch_all(pool)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            Ok(JobResult {
+                origin_job: row.try_get("origin_job")?,
+                remote_job: row.try_get("remote_job")?,
+                status: row.try_get("status")?,
+                exit_code: row.try_get("exit_code")?,
+                signal: row.try_get("signal")?,
+                reason: row.try_get("reason")?,
+                output_tail: row.try_get("output_tail")?,
+                truncated: row.try_get::<i64, _>("truncated")? != 0,
+                received_at: row.try_get("received_at")?,
+            })
+        })
+        .collect()
+}
+
 /// Returns what this installation asked one peer, newest first.
 ///
 /// "Newest first" is by a column that counts seconds, so two rows written in the same
@@ -476,6 +679,19 @@ mod tests {
         (store, team, signing, peer)
     }
 
+    /// One active machine, because a job names one.
+    async fn machine_fixture(store: &Store) -> (String, String) {
+        let owner = crate::users::get(store.pool(), "owner")
+            .await
+            .unwrap()
+            .unwrap();
+        let machine = uuid::Uuid::new_v4().to_string();
+        crate::jobs::ensure_local_machine(store.pool(), &machine)
+            .await
+            .unwrap();
+        (owner.id.to_string(), machine)
+    }
+
     /// Signs one message the way a peer would.
     fn sign(signing: &SigningKey, nonce: &str, issued_at: i64, body: &str) -> String {
         let signature = signing.sign(&signed_bytes(nonce, issued_at, body));
@@ -622,6 +838,149 @@ mod tests {
         );
         // The row is kept, because the audit chain points at it.
         assert!(peers(store.pool(), &_team).await.unwrap()[0].revoked);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_delegation_remembers_who_asked_and_whether_a_reply_is_possible() {
+        let (store, _team, _signing, paired) = fixture().await;
+        let (_owner, machine) = machine_fixture(&store).await;
+        let job = crate::jobs::NewJob {
+            machine_id: &machine,
+            conversation_id: None,
+            argv: &["uname".to_owned()],
+            cwd: "/tmp",
+            env_json: "{}",
+            risk_class: "R0",
+            network_policy: "none",
+            requested_by: None,
+            container: None,
+        };
+        let with_reply = uuid::Uuid::new_v4().to_string();
+        crate::jobs::create_job(store.pool(), &job, &with_reply)
+            .await
+            .unwrap();
+        record_delegation(
+            store.pool(),
+            &with_reply,
+            Some(&paired.id),
+            &paired.fingerprint,
+            "origin-1",
+        )
+        .await
+        .unwrap();
+        let found = delegation_for(store.pool(), &with_reply)
+            .await
+            .unwrap()
+            .expect("the delegation was not recorded");
+        assert_eq!(found.peer_hub_id.as_deref(), Some(paired.id.as_str()));
+        assert_eq!(found.origin_job, "origin-1");
+
+        // A hub this installation never paired back has no row, and that is recorded rather
+        // than invented: the work runs and the answer has no address.
+        let no_reply = uuid::Uuid::new_v4().to_string();
+        crate::jobs::create_job(store.pool(), &job, &no_reply)
+            .await
+            .unwrap();
+        record_delegation(
+            store.pool(),
+            &no_reply,
+            None,
+            &aerie_core::hash::sha256_hex(&[2u8; 32]),
+            "origin-2",
+        )
+        .await
+        .unwrap();
+        let found = delegation_for(store.pool(), &no_reply)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(found.peer_hub_id.is_none());
+        assert_eq!(found.origin_job, "origin-2");
+
+        // One job has one origin.
+        let twice = record_delegation(
+            store.pool(),
+            &with_reply,
+            Some(&paired.id),
+            &paired.fingerprint,
+            "origin-3",
+        )
+        .await;
+        assert!(twice.is_err(), "a job was delegated twice");
+
+        // A job nobody delegated has no delegation, and that is not an error.
+        assert!(
+            delegation_for(store.pool(), "no-such-job")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_result_answers_one_request_once_and_no_other() {
+        let (store, _team, _signing, paired) = fixture().await;
+        let accepted = record_outbound(
+            store.pool(),
+            &paired.id,
+            "origin-1",
+            "job.run",
+            "{}",
+            &serde_json::json!({"job": "remote-1"}),
+        )
+        .await
+        .unwrap();
+        assert!(accepted.accepted);
+
+        let result = JobResult {
+            origin_job: "origin-1".to_owned(),
+            remote_job: Some("remote-1".to_owned()),
+            status: "exited".to_owned(),
+            exit_code: Some(0),
+            signal: None,
+            reason: None,
+            output_tail: "Linux host 6.1\n".to_owned(),
+            truncated: false,
+            received_at: now_unix(),
+        };
+        record_result(store.pool(), &paired.id, &result)
+            .await
+            .unwrap();
+
+        let rows = results(store.pool(), &paired.id).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].origin_job, "origin-1");
+        assert_eq!(rows[0].remote_job.as_deref(), Some("remote-1"));
+        assert_eq!(rows[0].exit_code, Some(0));
+        assert!(!rows[0].truncated);
+
+        // A second answer to the same question is refused: a job ends once.
+        let again = record_result(store.pool(), &paired.id, &result).await;
+        let error = again.expect_err("a second result was recorded");
+        assert_eq!(error.code(), "policy_denied", "{}", error.message());
+
+        // An answer that names no request here is refused rather than stored loose.
+        let stray = JobResult {
+            remote_job: Some("remote-nobody-asked-for".to_owned()),
+            ..result.clone()
+        };
+        let error = record_result(store.pool(), &paired.id, &stray)
+            .await
+            .expect_err("a result with no request was recorded");
+        assert_eq!(error.code(), "not_found", "{}", error.message());
+
+        // An answer that names no job at all is not a result.
+        let empty = JobResult {
+            remote_job: None,
+            ..result
+        };
+        assert!(
+            record_result(store.pool(), &paired.id, &empty)
+                .await
+                .is_err()
+        );
         store.close().await;
     }
 

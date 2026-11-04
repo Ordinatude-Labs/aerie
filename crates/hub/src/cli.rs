@@ -578,6 +578,11 @@ pub enum PeerAction {
         /// The peer identifier.
         peer: String,
     },
+    /// Print the answers one peer gave to the work it ran, newest first.
+    Results {
+        /// The peer identifier.
+        peer: String,
+    },
 }
 
 /// Provider actions.
@@ -3527,6 +3532,22 @@ async fn run_peer(
                 // record_outbound refuses an answer that is neither, so this cannot be
                 // reached; printing the identifier is still better than saying nothing.
                 (None, None) => println!("{origin_job}"),
+            }
+            Ok(())
+        }
+        PeerAction::Results { peer } => {
+            for row in aerie_store::federation::results(pool, &peer).await? {
+                println!(
+                    "{}\t{}\t{}\t{}\t{}\t{}",
+                    row.origin_job,
+                    row.remote_job.unwrap_or_else(|| "-".to_owned()),
+                    row.status,
+                    row.exit_code
+                        .map(|code| code.to_string())
+                        .unwrap_or_else(|| "-".to_owned()),
+                    if row.truncated { "cut" } else { "whole" },
+                    row.output_tail.trim_end().replace('\n', " ")
+                );
             }
             Ok(())
         }

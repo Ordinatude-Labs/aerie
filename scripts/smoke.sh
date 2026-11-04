@@ -1734,6 +1734,30 @@ for wanted in "$origin" "$remote"; do
     exit 1
   fi
 done
+# The peer that ran the work owes an answer. The job runs on the real agent, so this waits
+# for the row rather than for a delay it guessed, and it is the whole point of the body that
+# carries a result back.
+answered=""
+for _ in $(seq 1 150); do
+  answered=$("$hub" --data-dir "$dir" peer results "$self_id" 2>/dev/null || true)
+  case "$answered" in
+    *"$remote"*) break ;;
+    *) answered=""; sleep 0.1 ;;
+  esac
+done
+if [ -z "$answered" ]; then
+  echo "$prog: the peer never reported what the delegated job did" >&2
+  tail -n 20 "$dir/hub.log" >&2 || true
+  exit 1
+fi
+case "$answered" in
+  *exited*) ;;
+  *)
+    echo "$prog: the delegated job did not report an exit: $answered" >&2
+    exit 1
+    ;;
+esac
+step "the delegated job reported what it did"
 # A revoked peer is not sent to, so revocation means something on both halves.
 "$hub" --data-dir "$dir" peer revoke "$self_id" >/dev/null 2>&1 || true
 if "$hub" --data-dir "$dir" peer ping "$self_id" >/dev/null 2>"$dir/peer-ping-revoked.err"; then
