@@ -4372,6 +4372,7 @@ notification channel, and where fuzzing runs — are decided in
 | 177 | A peer could be asked to run something and could not say what happened. | The delegation ended at "accepted": the asking installation learned that the work was queued and nothing about its result, so a delegated job was a job nobody could read. Two tables hold the two halves. `delegated_jobs` (migration `0074`) is the runner's memory of who asked, keyed by the local job because the job ending is what triggers the answer; `peer_hub_id` is nullable on purpose, because pairing is an exchange and a hub that paired an installation which never paired back can be given work and not an answer, and a null says so instead of inventing an address. `peer_job_results` is the asking side's memory of the answer, one per request, holding the peer's own status word, exit code, signal, and reason rather than a translation of them. The `job.result` body carries the origin identifier, the peer's job identifier, the status, and the newest bytes of standard output. The receiver refuses a status a job cannot end in, a tail above 16 KiB rather than cutting it silently, and an answer that names no request this installation made; the sender cuts at 8 KiB on a character boundary and says it cut. A second answer to one request is refused, because a job ends once. `announce` sends from a task of its own when a delegated job finishes, so a peer that is slow or switched off cannot hold the agent session that ended the job, and its failure is a log line. `peer results` prints them. | 7.45.9, 7.49.149 |
 | 178 | An answer that could not be delivered was lost with nothing to say so. | §7.49.149 sends the answer from a task when a job ends, so a peer that is offline at that moment is told nothing and the asking installation waits for a result that will never come. `delegated_jobs.answered_at` (migration `0075`) is written only after the peer answers, so a null means "this installation has not delivered an answer" — a peer switched off, a wrong endpoint, and a missing master key are different causes with the same consequence, and the consequence is what a retry needs. `unanswered` lists what is pending, and it filters on the job being terminal rather than on time, because "waiting for a job to finish" and "owing an answer for a job that finished" are different things and only the second is a failure to send; a delegation from a hub with no row here is excluded, because a retry could not address it either. `aerie-hub peer resend` rebuilds each answer from the job's own row and output, through the same builder the first send uses, so the two cannot disagree, and prints what it managed: one peer being offline must not stop the others, and a peer that answers `refused` leaves the row pending. `peer outbound` now says `answered` or `awaiting`. | 7.45.9, 7.49.150 |
 | 179 | A request a peer never answered waited for ever and told nobody. | `peer resend` fixes an answer that could not be delivered; a request the peer accepted and never answered was invisible. `peer_jobs.overdue_notified_at` (migration `0076`) is written by a sweep that runs in the serving hub every minute and by `aerie-hub peer overdue`, both through the same function, and the write is conditional on the column being null so two processes that sweep at once cannot both report one request. The deadline is fifteen minutes: longer than a command takes and shorter than a working afternoon, a constant because it is a policy of this installation rather than a property of the schema, and a parameter of the store query so a test does not wait for it. A refused request is never reported — it is not waiting for anything — and an answered one is never a candidate however long it sits. The report is a `notification` audit row with the peer, both identifiers, when the wait started, and the deadline, which is the shape §7.49.139 already uses, so the notification rules read it without a new transport. | 7.45.9, 7.49.151 |
+| 180 | A paired hub could not see which projects a team shares, and sharing a project made its name visible without saying so. | §7.45.10 makes a project name the artifact a team may show and keeps everything else behind a binding, and nothing implemented that: `share_project` set the team and left `visibility` at `private`, with no command to change it and no way for a peer to read the result. `aerie-hub project visibility <name> team|private` is the second decision, and it refuses `team` for a project in no team, the same rule conversations already follow. The `team.projects` body answers with the names of the `team`-visible projects of the team on the **peer's own row**, so a peer cannot ask about a team it was not paired for — there is no field for it on purpose — and the query filters on the level rather than trusting the caller. The answer carries names and nothing else: no identifiers, no repository, no budget, because a peer that wants work done delegates a job and a name is what a person reads. `peer projects` prints it. A store test proves a shared-but-private project stays hidden and one team's answer never holds another team's project; an API test drives the real listener, and the smoke run shows the name appear only after the level is set. | 7.45.9, 7.45.10, 7.49.152 |
 
 
 
@@ -10816,3 +10817,38 @@ summary says the peer has not answered in so many minutes, which is the sentence
 What is not built: a deadline per request. Every request waits the same fifteen minutes, and a deployment with one
 slow peer and one quick one cannot say so. That is a column and a command, and it needs a decision about who sets it —
 which is the same question as who is told, and that answer is a team, not a hub.
+
+#### 7.49.152 The name a team may show, and the level that says so
+
+A paired hub could ask another installation to run a command and could not learn which projects the team it was paired
+for shares. Underneath that gap was a smaller one: `share_project` set the project's team and left its `visibility` at
+`private`, and there was no command to change it. Sharing and being visible were the same act in the schema's defaults
+and two different decisions in the plan.
+
+**The level is a decision with its own command.** `aerie-hub project visibility <name> team|private`. It refuses
+`team` for a project in no team, which is the rule conversations already enforce: a share with no group to share with
+is a mistake in the request, not a level to store. A project stays private when it is shared, so the team can attach a
+review process to it without its name becoming readable by everyone in the team — and by the peers of that team.
+
+**The team comes from the peer's row, not from the request.** A pairing names the team it was made for, so a peer has
+exactly one answer to "which projects may I see", and a message that tried to name another team has no field to name it
+in. That is the whole scoping rule, and putting it in the schema of the message is stronger than checking it in the
+handler because there is nothing to check.
+
+**The answer is names.** No identifiers, no repository, no budget, no job list. §7.45.10 makes a project name the
+artifact a team may see, and everything else stays behind a binding or a delegation. A name is also what a person
+reads: an operator comparing two installations can see that the same project is shared on both without either side
+gaining a handle on the other's rows.
+
+**The query filters on the level, so a caller cannot.** `peer_visible_projects` takes a team and returns names where
+the project belongs to that team and its visibility is `team`. A handler that read the projects and filtered afterwards
+would be one refactor away from answering with a private one; the filter is where the rows are read.
+
+Three tests: the store's, which proves a shared-but-private project stays hidden, that making it private again takes it
+out, and that one team's answer never holds another team's project; the API's, driving the real listener and asserting
+that no identifier appears in the answer; and the smoke run, which shows the name missing before the level is set and
+present after.
+
+What is not built: anything a peer may read beyond a name. Review status, evidence, job history, and machine lists are
+all still this installation's own, and each one needs its own decision about what a pairing implies — the same decision
+this row made for names, taken once per artifact rather than once for federation.

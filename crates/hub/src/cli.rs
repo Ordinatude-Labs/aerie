@@ -586,6 +586,11 @@ pub enum PeerAction {
         /// The peer identifier.
         peer: String,
     },
+    /// Ask one peer which of its team's projects it may show, and print the names.
+    Projects {
+        /// The peer identifier.
+        peer: String,
+    },
     /// Report the requests a peer has not answered, and print them.
     Overdue,
     /// Send the answers to delegated jobs that were never delivered.
@@ -1602,6 +1607,18 @@ pub enum ProjectAction {
         /// The team name or slug.
         #[arg(long)]
         team: String,
+    },
+    /// Set whether a shared project's name is visible to its team and its peers.
+    ///
+    /// A project is `private` when it is shared: the team can attach a review process and
+    /// cannot see it. `team` makes the name readable by the team, and by a paired peer hub,
+    /// which is what §7.45.10 calls a low-sensitivity artifact. Nothing else about the project
+    /// becomes visible either way.
+    Visibility {
+        /// The project name.
+        name: String,
+        /// `team` or `private`.
+        level: String,
     },
     /// Bind an API key to a project, or clear the binding with `--clear`.
     Bind {
@@ -3543,6 +3560,22 @@ async fn run_peer(
                 // reached; printing the identifier is still better than saying nothing.
                 (None, None) => println!("{origin_job}"),
             }
+            Ok(())
+        }
+        PeerAction::Projects { peer } => {
+            let master = open_master_key(data_dir)?;
+            let answer =
+                crate::federation::send(pool, &master, &peer, &crate::federation::projects_body())
+                    .await?;
+            append_audit(
+                pool,
+                Some(actor),
+                None,
+                "peer.projects",
+                &json!({"peer": peer, "answer": answer.body}),
+            )
+            .await?;
+            println!("{}", answer.body);
             Ok(())
         }
         PeerAction::Overdue => {
@@ -8777,6 +8810,33 @@ async fn run_project(pool: &sqlx::AnyPool, action: ProjectAction) -> Result<()> 
             )
             .await?;
             println!("{}\t{}\t{team}", project.name, project.id);
+            Ok(())
+        }
+        ProjectAction::Visibility { name, level } => {
+            let project = aerie_store::projects::get(pool, &name).await?;
+            let visibility = match level.trim().to_ascii_lowercase().as_str() {
+                "team" => aerie_store::teams::Visibility::Team,
+                "private" => aerie_store::teams::Visibility::Private,
+                other => {
+                    return Err(AerieError::Invalid(format!(
+                        "{other:?} is not a visibility level; use team or private"
+                    )));
+                }
+            };
+            aerie_store::teams::set_project_visibility(pool, &project.id, visibility).await?;
+            append_audit(
+                pool,
+                local_actor(),
+                None,
+                "project.visibility",
+                &json!({
+                    "project": project.name,
+                    "project_id": project.id,
+                    "visibility": visibility.as_str(),
+                }),
+            )
+            .await?;
+            println!("{}	{}", project.name, visibility.as_str());
             Ok(())
         }
         ProjectAction::Bind {

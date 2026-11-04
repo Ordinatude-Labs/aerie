@@ -1957,6 +1957,10 @@ async fn federation_message(pool: Option<&AnyPool>, raw: &[u8], end: usize) -> R
             Ok(answer) => json_response(200, &answer),
             Err(error) => json_response(200, &json!({"refused": error.message()})),
         },
+        "team.projects" => match peer_projects(pool, &envelope.fingerprint).await {
+            Ok(answer) => json_response(200, &answer),
+            Err(error) => json_response(200, &json!({"refused": error.message()})),
+        },
         other => error_response(
             ApiErrorCode::InvalidRequest,
             format!("{other:?} is not a message kind this installation accepts"),
@@ -1982,6 +1986,22 @@ async fn peer_status(pool: &AnyPool) -> aerie_core::Result<serde_json::Value> {
         "jobs_open": jobs,
         "version": env!("CARGO_PKG_VERSION"),
     }))
+}
+
+/// Answers with the project names one peer's team may see.
+///
+/// The team comes from the peer's own row and never from the request. A pairing names the team
+/// it was made for, so a peer has exactly one answer to this question, and a message that tried
+/// to name another team would be a message about a team it was not paired for — there is no
+/// field for it on purpose.
+///
+/// The names are the `team`-visible ones only. §7.45.10 makes a project name the artifact a
+/// team may see and keeps everything else behind a binding, so this answer has no identifiers,
+/// no repository, and no budget: a peer that wants work done delegates a job.
+async fn peer_projects(pool: &AnyPool, fingerprint: &str) -> aerie_core::Result<serde_json::Value> {
+    let peer = aerie_store::federation::peer_by_fingerprint(pool, fingerprint).await?;
+    let names = aerie_store::teams::peer_visible_projects(pool, &peer.team_id).await?;
+    Ok(json!({"projects": names}))
 }
 
 /// What one peer asks another to run.
@@ -3955,6 +3975,66 @@ mod tests {
                 .await
                 .unwrap()
                 .is_empty()
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_peer_sees_the_team_visible_project_names_of_the_team_it_was_paired_for() {
+        let (store, _signing, address) = federation_listener().await;
+        let master = aerie_store::secret_store::MasterKey::from_bytes([7u8; 32]);
+        let (peer, _fingerprint) = pair_self(&store, &master, address).await;
+        // The team the peer was paired for is the one on its own row, so the test takes it
+        // from there rather than making one up.
+        let team: String = sqlx::query_scalar("SELECT team_id FROM peer_hubs WHERE id = $1")
+            .bind(&peer)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        let shared = aerie_store::projects::create(store.pool(), "shared-one")
+            .await
+            .unwrap();
+        let quiet = aerie_store::projects::create(store.pool(), "private-one")
+            .await
+            .unwrap();
+        aerie_store::teams::share_project(store.pool(), &shared.id, &team)
+            .await
+            .unwrap();
+        aerie_store::teams::share_project(store.pool(), &quiet.id, &team)
+            .await
+            .unwrap();
+        aerie_store::teams::set_project_visibility(
+            store.pool(),
+            &shared.id,
+            aerie_store::teams::Visibility::Team,
+        )
+        .await
+        .unwrap();
+
+        let answer = crate::federation::send(
+            store.pool(),
+            &master,
+            &peer,
+            &crate::federation::projects_body(),
+        )
+        .await
+        .unwrap();
+        let names = answer.body["projects"].to_string();
+        assert!(
+            names.contains("shared-one"),
+            "the shared project is missing from the answer: {:?}",
+            answer.body
+        );
+        assert!(
+            !names.contains("private-one"),
+            "a private project was shown to a peer: {:?}",
+            answer.body
+        );
+        // A name is what a peer gets, and nothing it could address a request to.
+        assert!(
+            !names.contains(&shared.id),
+            "the answer leaked a project identifier: {:?}",
+            answer.body
         );
         store.close().await;
     }

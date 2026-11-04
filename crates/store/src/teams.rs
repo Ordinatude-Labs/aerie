@@ -812,6 +812,67 @@ pub async fn set_conversation_visibility(
     Ok(())
 }
 
+/// Sets the visibility of one project.
+///
+/// The same rule as a conversation, and for the same reason: a project becomes team-visible
+/// only when it belongs to a team, because a share with no group to share with is a mistake in
+/// the request rather than a level to store.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when the project is not there, and
+/// [`AerieError::Invalid`] when the level cannot apply to it.
+pub async fn set_project_visibility(
+    pool: &AnyPool,
+    project_id: &str,
+    visibility: Visibility,
+) -> Result<()> {
+    let row = sqlx::query("SELECT team_id FROM projects WHERE id = $1")
+        .bind(project_id)
+        .fetch_optional(pool)
+        .await?;
+    let Some(row) = row else {
+        return Err(AerieError::NotFound(format!("a project {project_id}")));
+    };
+    let team_id: Option<String> = row.try_get("team_id")?;
+    if visibility == Visibility::Team && team_id.is_none() {
+        return Err(AerieError::Invalid(
+            "a project that belongs to no team cannot be shared".to_owned(),
+        ));
+    }
+    sqlx::query("UPDATE projects SET visibility = $1 WHERE id = $2")
+        .bind(visibility.as_str())
+        .bind(project_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Returns the names of the projects one team may show another installation.
+///
+/// The filter is two conditions and both are decisions. The project must belong to *this*
+/// team, which the caller took from the peer's own row rather than from the request, so a peer
+/// cannot ask about a team it was not paired for. And it must be `team` visible: being shared
+/// with a team is a review relationship, and the name of a project is the low-sensitivity
+/// artifact §7.45.10 allows a team to see. A `private` project is not in the answer however
+/// the peer asks, because the level is enforced here rather than by the caller.
+///
+/// The answer carries names and nothing else. No identifiers, no repository, no budget: a peer
+/// that wants to address work uses the delegation path, and a name is what a person reads.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn peer_visible_projects(pool: &AnyPool, team_id: &str) -> Result<Vec<String>> {
+    let rows = sqlx::query(
+        "SELECT name FROM projects WHERE team_id = $1 AND visibility = 'team' ORDER BY name",
+    )
+    .bind(team_id)
+    .fetch_all(pool)
+    .await?;
+    rows.iter().map(|row| Ok(row.try_get("name")?)).collect()
+}
+
 /// Returns the identifiers of the conversations one person can read.
 ///
 /// Three ways in, and no fourth: the person owns the row; or the row is
@@ -1027,6 +1088,71 @@ mod tests {
         .unwrap();
         unbind(store.pool(), &owner_binding.0).await.unwrap();
         assert!(unbind(store.pool(), &second).await.is_err());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_peers_answer_holds_only_the_team_visible_projects_of_its_own_team() {
+        let (store, actor, _bob) = store_with_two_people().await;
+        let lab = create(store.pool(), "Lab", "lab", &actor).await.unwrap();
+        let other = create(store.pool(), "Other", "other", &actor)
+            .await
+            .unwrap();
+        let shared = crate::projects::create(store.pool(), "shared-one")
+            .await
+            .unwrap();
+        let quiet = crate::projects::create(store.pool(), "private-one")
+            .await
+            .unwrap();
+        let elsewhere = crate::projects::create(store.pool(), "elsewhere")
+            .await
+            .unwrap();
+        share_project(store.pool(), &shared.id, &lab).await.unwrap();
+        share_project(store.pool(), &quiet.id, &lab).await.unwrap();
+        share_project(store.pool(), &elsewhere.id, &other)
+            .await
+            .unwrap();
+
+        // A project with no team cannot be team visible, and the refusal says why.
+        let unteamed = crate::projects::create(store.pool(), "unteamed")
+            .await
+            .unwrap();
+        let refused = set_project_visibility(store.pool(), &unteamed.id, Visibility::Team).await;
+        assert!(refused.is_err(), "an unteamed project became visible");
+
+        set_project_visibility(store.pool(), &shared.id, Visibility::Team)
+            .await
+            .unwrap();
+        set_project_visibility(store.pool(), &quiet.id, Visibility::Private)
+            .await
+            .unwrap();
+        set_project_visibility(store.pool(), &elsewhere.id, Visibility::Team)
+            .await
+            .unwrap();
+
+        // Sharing a project does not make it visible; that is a second decision, and the
+        // answer is what the team decided rather than what it shared.
+        assert_eq!(
+            peer_visible_projects(store.pool(), &lab).await.unwrap(),
+            vec!["shared-one".to_owned()],
+            "the answer holds a project the team may not show"
+        );
+        // And one team's answer never holds another team's project.
+        assert_eq!(
+            peer_visible_projects(store.pool(), &other).await.unwrap(),
+            vec!["elsewhere".to_owned()]
+        );
+        // Making it private again takes it out of the answer.
+        set_project_visibility(store.pool(), &shared.id, Visibility::Private)
+            .await
+            .unwrap();
+        assert!(
+            peer_visible_projects(store.pool(), &lab)
+                .await
+                .unwrap()
+                .is_empty(),
+            "a private project is still shown"
+        );
         store.close().await;
     }
 

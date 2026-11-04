@@ -122,6 +122,15 @@ pub fn status_body() -> String {
     r#"{"kind":"status"}"#.to_owned()
 }
 
+/// The body of a message that asks a peer which of its team's projects it may show.
+///
+/// It carries nothing, and that is the design: the team comes from the pairing, so a peer asks
+/// about the team it was paired for and cannot name another.
+#[must_use]
+pub fn projects_body() -> String {
+    r#"{"kind":"team.projects"}"#.to_owned()
+}
+
 /// The body of a message that asks a peer to run one command.
 ///
 /// # Errors

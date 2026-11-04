@@ -1703,6 +1703,52 @@ case "$status" in
     exit 1
     ;;
 esac
+# The names a team shows another installation: shared with the team is one decision and
+# visible to the team is a second, so a project that is shared and private stays private.
+"$hub" --data-dir "$dir" project add fed-shared >"$dir/fed-shared.out" \
+  2>"$dir/fed-shared.err" || {
+  echo "$prog: the shared project was not created" >&2
+  sed -n '1,20p' "$dir/fed-shared.err" >&2 || true
+  exit 1
+}
+"$hub" --data-dir "$dir" project share fed-shared --team "$federation_team" \
+  >/dev/null 2>"$dir/fed-share.err" || {
+  echo "$prog: the project was not shared with the federation team" >&2
+  sed -n '1,20p' "$dir/fed-share.err" >&2 || true
+  exit 1
+}
+"$hub" --data-dir "$dir" project add fed-private >/dev/null 2>&1 || true
+"$hub" --data-dir "$dir" project share fed-private --team "$federation_team" \
+  >/dev/null 2>&1 || true
+hidden=$("$hub" --data-dir "$dir" peer projects "$self_id" 2>"$dir/peer-projects.err" || true)
+case "$hidden" in
+  *fed-private*)
+    echo "$prog: a shared but private project was shown to the peer: $hidden" >&2
+    exit 1
+    ;;
+esac
+case "$hidden" in
+  *'"projects"'*) ;;
+  *)
+    echo "$prog: the peer projects answer holds no list: $hidden" >&2
+    sed -n '1,20p' "$dir/peer-projects.err" >&2 || true
+    exit 1
+    ;;
+esac
+"$hub" --data-dir "$dir" project visibility fed-shared team >/dev/null 2>&1 || {
+  echo "$prog: the project visibility was not set" >&2
+  exit 1
+}
+shown=$("$hub" --data-dir "$dir" peer projects "$self_id" 2>"$dir/peer-projects2.err" || true)
+case "$shown" in
+  *fed-shared*) ;;
+  *)
+    echo "$prog: the peer was not told the project name: $shown" >&2
+    sed -n '1,20p' "$dir/peer-projects2.err" >&2 || true
+    exit 1
+    ;;
+esac
+step "a peer sees the team-visible project names and not the private ones"
 # A delegation is queued on the peer and recorded here, which is one row on each side of
 # the two chains §7.49.145 describes.
 delegated=$("$hub" --data-dir "$dir" peer run "$self_id" --machine "$machine" \
