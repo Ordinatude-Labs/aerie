@@ -1116,6 +1116,7 @@ mod tests {
             network_policy: "none",
             requested_by: Some(requested_by),
             container: None,
+            secrets_json: "[]",
         };
         let id = uuid::Uuid::new_v4().to_string();
         crate::jobs::create_job(store.pool(), &new, &id)

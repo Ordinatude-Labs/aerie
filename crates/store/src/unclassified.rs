@@ -731,6 +731,7 @@ mod tests {
                 network_policy: "none",
                 requested_by: None,
                 container: None,
+                secrets_json: "[]",
             },
             &job,
         )
@@ -776,6 +777,7 @@ mod tests {
                 network_policy: "none",
                 requested_by: None,
                 container: None,
+                secrets_json: "[]",
             },
             &job,
         )

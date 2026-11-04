@@ -577,10 +577,279 @@ struct RemoteJob {
     data_dir: std::path::PathBuf,
     bundle: aerie_policy::PolicyBundle,
     capabilities: CapabilitySet,
+    /// The values the owner allowed: what each was declared for, the value, and the lease it
+    /// was delivered under. Empty for a job that needed no secret.
+    secrets: Vec<(aerie_protocol::messages::JobSecret, String, String)>,
     start: JobStart,
     sink: tokio::sync::mpsc::UnboundedSender<String>,
     cancel: tokio::sync::watch::Receiver<Option<Cancel>>,
     running: RunningJobs,
+}
+
+/// The jobs that are waiting for a secret, keyed by job identifier.
+type Awaiting = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, HeldJob>>>;
+
+/// How long a job waits for the owner before it is refused.
+///
+/// An owner who is asleep is not an owner who said no, and a job that waits forever holds a
+/// machine. Two minutes is long enough to read a prompt and short enough that the queue behind
+/// the job is not stopped by it.
+const SECRET_WAIT: Duration = Duration::from_secs(120);
+
+/// One job that the agent is holding until the owner answers.
+#[derive(Clone, Debug)]
+struct HeldJob {
+    /// The frame that was received and not yet acted on.
+    start: aerie_protocol::messages::JobStart,
+    /// One entry per declared secret, in the order the frame declared them.
+    items: Vec<HeldItem>,
+}
+
+/// One secret of a held job.
+#[derive(Clone, Debug)]
+struct HeldItem {
+    /// What the job asked for.
+    declared: aerie_protocol::messages::JobSecret,
+    /// The request identifier, so an answer can be matched before a lease exists.
+    reply_to: RequestId,
+    /// The lease, once the hub has created one.
+    lease_id: Option<String>,
+    /// The value, once the owner allowed it.
+    value: Option<String>,
+    /// Why it was refused, when it was.
+    refusal: Option<String>,
+}
+
+impl HeldItem {
+    /// Returns true when this item has an answer.
+    fn answered(&self) -> bool {
+        self.value.is_some() || self.refusal.is_some()
+    }
+}
+
+/// Everything a held job needs to start once its secrets are answered.
+struct HoldRequest {
+    awaiting: Awaiting,
+    outgoing: tokio::sync::mpsc::UnboundedSender<String>,
+    running: RunningJobs,
+    config: AgentConfig,
+    machine_id: String,
+    store: aerie_store::Store,
+    data_dir: PathBuf,
+    bundle: aerie_policy::PolicyBundle,
+    capabilities: CapabilitySet,
+    start: aerie_protocol::messages::JobStart,
+}
+
+/// Holds one job and asks the hub for each secret it declared.
+///
+/// The job is not started here. It starts when the last answer arrives, or it fails with the
+/// reason the owner gave. A timer is started with it, so an owner who never answers does not
+/// hold the machine.
+fn hold_for_secrets(request: HoldRequest) -> Result<()> {
+    let job_id = request.start.job_id.to_string();
+    let mut items = Vec::with_capacity(request.start.secrets.len());
+    for declared in &request.start.secrets {
+        let reply_to = RequestId::new();
+        let frame = Envelope {
+            protocol: aerie_protocol::PROTOCOL_VERSION,
+            request_id: reply_to,
+            message: Payload::SecretRequest(aerie_protocol::messages::SecretRequest {
+                reply_to,
+                job_id: request.start.job_id,
+                reference: declared.reference.clone(),
+                scope: declared.scope.clone(),
+                field: declared.field.clone(),
+                purpose: declared.purpose.clone(),
+            }),
+        };
+        let _ = request
+            .outgoing
+            .send(String::from_utf8_lossy(&frame.to_bytes()?).into_owned());
+        items.push(HeldItem {
+            declared: declared.clone(),
+            reply_to,
+            lease_id: None,
+            value: None,
+            refusal: None,
+        });
+    }
+    request
+        .awaiting
+        .lock()
+        .map_err(|_| AerieError::Internal("the held job map".to_owned()))?
+        .insert(
+            job_id.clone(),
+            HeldJob {
+                start: request.start.clone(),
+                items,
+            },
+        );
+    tracing::info!(job_id = %job_id, "job held until the owner answers for its secrets");
+
+    // The timer is a copy of everything the job needs, so the job is not lost if the session
+    // drops the frame that started it.
+    let timeout = HoldRequest {
+        awaiting: request.awaiting,
+        outgoing: request.outgoing,
+        running: request.running,
+        config: request.config,
+        machine_id: request.machine_id,
+        store: request.store,
+        data_dir: request.data_dir,
+        bundle: request.bundle,
+        capabilities: request.capabilities,
+        start: request.start,
+    };
+    tokio::spawn(async move {
+        tokio::time::sleep(SECRET_WAIT).await;
+        let still_held = timeout
+            .awaiting
+            .lock()
+            .map(|mut held| held.remove(&job_id))
+            .ok()
+            .flatten();
+        if still_held.is_some() {
+            tracing::warn!(job_id = %job_id, "the owner did not answer in time");
+            fail_held_job(
+                &timeout.outgoing,
+                &timeout.running,
+                &timeout.start,
+                "no answer for the secret this job needs within two minutes",
+            );
+        }
+    });
+    Ok(())
+}
+
+/// Applies one answer and returns the frame of the job when every secret has one.
+fn on_secret_answer(
+    awaiting: &Awaiting,
+    answer: &aerie_protocol::messages::SecretAnswer,
+) -> Result<Option<HeldJob>> {
+    let mut held = awaiting
+        .lock()
+        .map_err(|_| AerieError::Internal("the held job map".to_owned()))?;
+    let mut settled: Option<String> = None;
+    for (job_id, job) in held.iter_mut() {
+        let mut touched = false;
+        for item in &mut job.items {
+            let matches = item.reply_to == answer.reply_to
+                || item
+                    .lease_id
+                    .as_deref()
+                    .is_some_and(|lease| lease == answer.lease_id);
+            if !matches {
+                continue;
+            }
+            match answer.state.as_str() {
+                "pending" => {
+                    if item.lease_id.is_none() {
+                        item.lease_id = Some(answer.lease_id.clone());
+                    }
+                }
+                "granted" => match &answer.value {
+                    Some(value) => item.value = Some(value.clone()),
+                    None => {
+                        item.refusal =
+                            Some("the owner allowed the secret and no value arrived".to_owned());
+                    }
+                },
+                other => {
+                    item.refusal = Some(format!(
+                        "the secret was {other}{}",
+                        answer
+                            .reason
+                            .as_deref()
+                            .map(|reason| format!(": {reason}"))
+                            .unwrap_or_default()
+                    ));
+                }
+            }
+            touched = true;
+        }
+        if touched && job.items.iter().all(HeldItem::answered) {
+            settled = Some(job_id.clone());
+        }
+    }
+    Ok(settled.and_then(|job_id| held.remove(&job_id)))
+}
+
+/// Starts a job whose secrets are answered, or reports why it cannot start.
+///
+/// A refusal is the job's failure and not the session's: the owner said no, or did not answer,
+/// and the person reading the job's output needs that sentence in it.
+fn start_held_job(request: HoldRequest, items: Vec<HeldItem>) {
+    let refused: Vec<String> = items
+        .iter()
+        .filter_map(|item| {
+            item.refusal.as_ref().map(|reason| {
+                format!(
+                    "the secret for {} was refused: {reason}",
+                    if item.declared.reference.is_empty() {
+                        item.declared.field.clone()
+                    } else {
+                        item.declared.reference.clone()
+                    }
+                )
+            })
+        })
+        .collect();
+    if !refused.is_empty() {
+        tracing::warn!(job_id = %request.start.job_id, "a held job was refused");
+        fail_held_job(
+            &request.outgoing,
+            &request.running,
+            &request.start,
+            &refused.join("; "),
+        );
+        return;
+    }
+    let secrets: Vec<(aerie_protocol::messages::JobSecret, String, String)> = items
+        .into_iter()
+        .filter_map(|item| {
+            item.value
+                .map(|value| (item.declared, value, item.lease_id.unwrap_or_default()))
+        })
+        .collect();
+    let receiver = request.running.start(&request.start.job_id.to_string());
+    tokio::spawn(async move {
+        run_remote_job(RemoteJob {
+            config: request.config,
+            machine_id: request.machine_id,
+            store: request.store,
+            data_dir: request.data_dir,
+            bundle: request.bundle,
+            capabilities: request.capabilities,
+            secrets,
+            start: request.start,
+            sink: request.outgoing,
+            cancel: receiver,
+            running: request.running,
+        })
+        .await;
+    });
+}
+
+/// Reports a held job that cannot start and marks it finished.
+fn fail_held_job(
+    outgoing: &tokio::sync::mpsc::UnboundedSender<String>,
+    running: &RunningJobs,
+    start: &aerie_protocol::messages::JobStart,
+    reason: &str,
+) {
+    let exit = JobExit {
+        job_id: start.job_id,
+        exit_code: None,
+        signal: None,
+        duration_ms: 0,
+        truncated: false,
+        reason: Some(reason.to_owned()),
+    };
+    if let Ok(bytes) = Envelope::new(Payload::JobExit(exit)).to_bytes() {
+        let _ = outgoing.send(String::from_utf8_lossy(&bytes).into_owned());
+    }
+    running.finished(&start.job_id.to_string());
 }
 
 /// Runs one job and reports it to the hub as it goes.
@@ -592,6 +861,7 @@ async fn run_remote_job(job: RemoteJob) {
         data_dir,
         bundle,
         capabilities,
+        secrets,
         start,
         sink,
         cancel,
@@ -638,6 +908,39 @@ async fn run_remote_job(job: RemoteJob) {
         running.finished(&job_id);
         return;
     }
+    // The value is about to reach the child, so the lease is spent here and the hub is told.
+    // A hub that never hears it keeps the lease and refuses to deliver it again, which is the
+    // safe direction: the value exists once, in this process, for this job.
+    for (declared, value, lease) in &secrets {
+        if !lease.is_empty() {
+            let used = Envelope::new(Payload::SecretUsed(aerie_protocol::messages::SecretUsed {
+                lease_id: lease.clone(),
+            }));
+            if let Ok(bytes) = used.to_bytes() {
+                let _ = sink.send(String::from_utf8_lossy(&bytes).into_owned());
+            }
+        }
+        if let Err(error) = aerie_store::append_audit(
+            store.pool(),
+            None,
+            Some(&machine_id),
+            "secret.injected",
+            &serde_json::json!({
+                "job_id": job_id,
+                "reference": declared.reference,
+                "scope": declared.scope,
+                "bytes": value.len(),
+            }),
+        )
+        .await
+        {
+            tracing::warn!(%error, "the injection was not audited");
+        }
+    }
+    let secret_values: Vec<(aerie_protocol::messages::JobSecret, String)> = secrets
+        .iter()
+        .map(|(declared, value, _lease)| (declared.clone(), value.clone()))
+        .collect();
     let timeout = Duration::from_secs(u64::from(start.timeout_secs.max(1)));
     let spill_root = data_dir.join("job-output");
     let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
@@ -721,6 +1024,7 @@ async fn run_remote_job(job: RemoteJob) {
                 .container
                 .as_ref()
                 .map(|request| request.image.as_deref().unwrap_or("")),
+            secrets: &secret_values,
             sink: Some(&events_ref),
             cancel: Some(&cancel),
         },
@@ -1962,6 +2266,10 @@ pub async fn session(
     }
 
     let running = RunningJobs::new();
+    // The jobs that are waiting for a secret before they may start. A job whose spec declares
+    // one is held here, not started, until the owner answers: nothing runs with a value nobody
+    // allowed.
+    let awaiting = Awaiting::default();
     // A desktop is one VNC stream per session. The map is dropped with the
     // session, and every connection then stops its container.
     let desktops = Desktops::new(config, data_dir, outgoing.clone());
@@ -2025,6 +2333,21 @@ pub async fn session(
                         match envelope.message {
                             Payload::JobStart(start) => {
                                 tracing::info!(job_id = %start.job_id, "job accepted");
+                                if !start.secrets.is_empty() {
+                                    hold_for_secrets(HoldRequest {
+                                        awaiting: awaiting.clone(),
+                                        outgoing: outgoing.clone(),
+                                        running: running.clone(),
+                                        config: config.clone(),
+                                        machine_id: identity.machine_id.to_string(),
+                                        store: store.clone(),
+                                        data_dir: data_dir.to_path_buf(),
+                                        bundle: bundle.clone(),
+                                        capabilities: capabilities.clone(),
+                                        start,
+                                    })?;
+                                    continue;
+                                }
                                 let config = config.clone();
                                 let store = store.clone();
                                 let data_dir = data_dir.to_path_buf();
@@ -2036,6 +2359,7 @@ pub async fn session(
                                 let machine_id = identity.machine_id.to_string();
                                 tokio::spawn(async move {
                                     run_remote_job(RemoteJob {
+                                        secrets: Vec::new(),
                                         config,
                                         machine_id,
                                         store,
@@ -2049,6 +2373,29 @@ pub async fn session(
                                     })
                                     .await;
                                 });
+                            }
+                            Payload::SecretAnswer(answer) => {
+                                match on_secret_answer(&awaiting, &answer) {
+                                    Ok(Some(HeldJob { start, items })) => start_held_job(
+                                        HoldRequest {
+                                            awaiting: awaiting.clone(),
+                                            outgoing: outgoing.clone(),
+                                            running: running.clone(),
+                                            config: config.clone(),
+                                            machine_id: identity.machine_id.to_string(),
+                                            store: store.clone(),
+                                            data_dir: data_dir.to_path_buf(),
+                                            bundle: bundle.clone(),
+                                            capabilities: capabilities.clone(),
+                                            start,
+                                        },
+                                        items,
+                                    ),
+                                    Ok(None) => {}
+                                    Err(error) => {
+                                        tracing::warn!(%error, "a secret answer was refused");
+                                    }
+                                }
                             }
                             Payload::PersistGrants(grants) => {
                                 let machine_id = identity.machine_id.to_string();

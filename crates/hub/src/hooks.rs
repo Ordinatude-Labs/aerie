@@ -205,6 +205,7 @@ async fn act(
         timeout_secs: 300,
         approval: None,
         container: trigger.container.clone(),
+        secrets: Vec::new(),
     };
     let outcome = crate::admin::call(data_dir, &request).await;
 

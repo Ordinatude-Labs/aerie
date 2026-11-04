@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 use aerie_core::hash::{hex_encode, sha256, sha256_hex};
 use aerie_core::{AerieError, Result, now_unix};
+use serde::{Deserialize, Serialize};
 use sqlx::{AnyPool, Row};
 
 /// The bytes of one stream that stay in the row.
@@ -144,6 +145,8 @@ pub struct NewJob<'a> {
     /// image the agent is configured with, and `Some(image)` asks for that image.
     /// The agent decides: an image its allowlist does not name is refused there.
     pub container: Option<&'a str>,
+    /// The secrets the job declared it needs, as JSON. A declaration, never a value.
+    pub secrets_json: &'a str,
 }
 
 /// One enrolled machine, as the fleet view shows it.
@@ -182,6 +185,26 @@ pub struct QueuedJob {
     pub container: Option<String>,
     /// The term that queued the job, when a hub queued it.
     pub epoch: Option<i64>,
+    /// The secrets the job declared it needs, as the declaration and never a value.
+    pub secrets: Vec<JobSecret>,
+}
+
+/// One secret that a job declared it needs.
+///
+/// The store keeps its own copy of the shape rather than borrowing the protocol's, because the
+/// store does not depend on the protocol: the row is older than any one wire format, and a
+/// change to a message must not rewrite a database.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobSecret {
+    /// The `secret://` reference, or an empty string when the job names only a purpose.
+    pub reference: String,
+    /// How the value is handed to the child: `stdin` or `file`.
+    pub scope: String,
+    /// The variable the child reads the file path from, for a `file` scope.
+    pub field: String,
+    /// Why the job needs it, in one line.
+    pub purpose: String,
 }
 
 /// Returns the oldest queued job for a machine.
@@ -199,7 +222,8 @@ pub struct QueuedJob {
 pub async fn next_queued(pool: &AnyPool, machine_id: &str) -> Result<Option<QueuedJob>> {
     let row = sqlx::query(
         "SELECT id, argv_json, cwd, risk_class, network_policy, container, container_image, \
-         epoch FROM jobs WHERE machine_id = $1 AND status = 'queued' ORDER BY created_at, id LIMIT 1",
+         epoch, secrets_json FROM jobs WHERE machine_id = $1 AND status = 'queued' \
+         ORDER BY created_at, id LIMIT 1",
     )
     .bind(machine_id)
     .fetch_optional(pool)
@@ -224,6 +248,12 @@ pub async fn next_queued(pool: &AnyPool, machine_id: &str) -> Result<Option<Queu
             .transpose()?
             .map(|image| image.unwrap_or_default()),
         epoch: row.try_get("epoch")?,
+        secrets: serde_json::from_str::<Vec<JobSecret>>(
+            row.try_get::<Option<String>, _>("secrets_json")?
+                .as_deref()
+                .unwrap_or("[]"),
+        )
+        .map_err(|e| AerieError::Invalid(format!("the job's secrets: {e}")))?,
     }))
 }
 
@@ -727,8 +757,8 @@ async fn create_job_epoch(
     sqlx::query(
         "INSERT INTO jobs (id, machine_id, conversation_id, kind, argv_json, cwd, env_json, \
          risk_class, network_policy, status, requested_by, created_at, container, \
-         container_image, epoch) VALUES ($1, $2, $3, 'exec', $4, $5, $6, $7, $8, 'queued', $9, $10, $11, $12, $13) \
-         ON CONFLICT (id) DO NOTHING",
+         container_image, epoch, secrets_json) VALUES ($1, $2, $3, 'exec', $4, $5, $6, $7, $8, \
+         'queued', $9, $10, $11, $12, $13, $14) ON CONFLICT (id) DO NOTHING",
     )
     .bind(job_id)
     .bind(job.machine_id)
@@ -743,6 +773,7 @@ async fn create_job_epoch(
     .bind(i64::from(job.container.is_some()))
     .bind(job.container.unwrap_or(""))
     .bind(epoch)
+    .bind(job.secrets_json)
     .execute(pool)
     .await?;
     Ok(())
@@ -1177,6 +1208,7 @@ mod tests {
                 network_policy: "none",
                 requested_by: None,
                 container: None,
+                secrets_json: "[]",
             },
             &id,
             epoch,
@@ -1200,6 +1232,7 @@ mod tests {
                 network_policy: "none",
                 requested_by: None,
                 container: None,
+                secrets_json: "[]",
             },
             &id,
         )
@@ -1472,6 +1505,7 @@ mod tests {
                     network_policy: "none",
                     requested_by: None,
                     container: None,
+                    secrets_json: "[]",
                 },
                 id,
             )
@@ -1506,6 +1540,7 @@ mod tests {
                 network_policy: "none",
                 requested_by: None,
                 container: None,
+                secrets_json: "[]",
             },
             "job-1",
         )

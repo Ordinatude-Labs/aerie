@@ -34,6 +34,7 @@ mod poll;
 mod prompt;
 mod provider;
 mod scheduler;
+mod secret_leases;
 mod secrets;
 mod session;
 mod smtp;

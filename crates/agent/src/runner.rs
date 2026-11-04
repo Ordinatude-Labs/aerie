@@ -233,6 +233,80 @@ pub struct JobSpec<'a> {
     /// The runner kills the process group for every reason. An
     /// [`Cancel::Unclassified`] value freezes the group first.
     pub cancel: Option<&'a tokio::sync::watch::Receiver<Option<Cancel>>>,
+    /// The secrets the owner allowed for this job, with their values.
+    ///
+    /// A `stdin` value is written to the child's standard input, which is a pipe and touches no
+    /// disk. A `file` value goes into a `0600` file under the data directory and the child reads
+    /// the path from the variable the declaration names; the file is deleted when the job ends
+    /// and on every refusal path.
+    ///
+    /// A `fd` scope, which plan 7.21 prefers, needs `pre_exec` to place the value on a chosen
+    /// descriptor, and this workspace forbids `unsafe`, so the pipe is the closest thing the
+    /// build can offer.
+    pub secrets: &'a [(aerie_protocol::messages::JobSecret, String)],
+}
+
+/// The names a process can read from its environment.
+///
+/// The name reaches `Command::env`, so a value that is not a name would either be ignored or
+/// refused by the child's loader, and the failure would look like a missing secret rather than
+/// a mistake in the declaration.
+fn valid_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// The `0600` files that hold the file-scoped secrets of one job.
+///
+/// The directory is `secret-files` under the data directory, mode `0700`, and every file is
+/// removed when this value is dropped — which is when the job ends, whatever the exit path.
+#[derive(Default)]
+struct SecretFiles {
+    paths: Vec<std::path::PathBuf>,
+}
+
+impl SecretFiles {
+    /// Writes one value and returns the path the child will read.
+    fn write(&mut self, data_dir: &std::path::Path, value: &str) -> Result<std::path::PathBuf> {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        use std::os::unix::fs::PermissionsExt;
+        let base = data_dir.join("secret-files");
+        std::fs::create_dir_all(&base)
+            .map_err(|e| AerieError::Storage(format!("create {}: {e}", base.display())))?;
+        std::fs::set_permissions(&base, PermissionsExt::from_mode(0o700))
+            .map_err(|e| AerieError::Storage(format!("set the mode of {}: {e}", base.display())))?;
+        let path = base.join(uuid::Uuid::new_v4().to_string());
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|e| AerieError::Storage(format!("open {}: {e}", path.display())))?;
+        file.write_all(value.as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(|e| AerieError::Storage(format!("write {}: {e}", path.display())))?;
+        self.paths.push(path.clone());
+        Ok(path)
+    }
+}
+
+impl Drop for SecretFiles {
+    fn drop(&mut self) {
+        for path in &self.paths {
+            if let Err(error) = std::fs::remove_file(path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(%error, path = %path.display(), "a secret file was not removed");
+            }
+        }
+    }
 }
 
 /// The exit status that the limit script returns when a limit cannot be set.
@@ -378,6 +452,7 @@ pub async fn run(
         allowlist,
         cwd: spec_cwd,
         container,
+        secrets,
     } = spec;
     // The identifier is resolved first, so a refusal can name the job even
     // though no job row exists.
@@ -486,6 +561,7 @@ pub async fn run(
             network_policy: "none",
             requested_by: None,
             container: None,
+            secrets_json: "[]",
         },
         &job_id,
     )
@@ -508,12 +584,51 @@ pub async fn run(
     )
     .await?;
 
+    // The secrets are placed before the process exists: a stdin value becomes a pipe, and a
+    // file value becomes a `0600` file whose path the child reads from the variable the
+    // declaration names. Nothing of either reaches the argument vector or the environment.
+    let mut secret_files = SecretFiles::default();
+    let mut stdin_secret: Option<String> = None;
+    let mut secret_env: Vec<(String, std::path::PathBuf)> = Vec::new();
+    for (declaration, value) in secrets.iter() {
+        match declaration.scope.as_str() {
+            "stdin" => {
+                if stdin_secret.is_some() {
+                    return Err(AerieError::Invalid(
+                        "a job may take one secret on standard input; a second needs a file"
+                            .to_owned(),
+                    ));
+                }
+                stdin_secret = Some(value.clone());
+            }
+            "file" => {
+                if !valid_env_name(&declaration.field) {
+                    return Err(AerieError::Invalid(format!(
+                        "the secret variable {:?} is not a name a process can read",
+                        declaration.field
+                    )));
+                }
+                let path = secret_files.write(data_dir, value)?;
+                secret_env.push((declaration.field.clone(), path));
+            }
+            other => {
+                return Err(AerieError::Invalid(format!(
+                    "{other:?} is not a scope this machine can inject"
+                )));
+            }
+        }
+    }
+
     let started = Instant::now();
     let mut command = tokio::process::Command::new(&launch[0]);
     command
         .args(&launch[1..])
         .current_dir(cwd)
-        .stdin(Stdio::null())
+        .stdin(if stdin_secret.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -525,6 +640,10 @@ pub async fn run(
     }
     if let Ok(home) = std::env::var("HOME") {
         command.env("HOME", home);
+    }
+
+    for (name, path) in &secret_env {
+        command.env(name, path);
     }
 
     #[cfg(unix)]
@@ -543,6 +662,19 @@ pub async fn run(
     let mut child = command
         .spawn()
         .map_err(|e| AerieError::Storage(format!("spawn {}: {e}", argv[0])))?;
+    // The value goes down the pipe and the pipe is closed, so a child that reads to the end of
+    // its input sees the value and then an end of file. It is never written to a file, never
+    // put in the environment, and never printed.
+    if let Some(value) = stdin_secret
+        && let Some(mut pipe) = child.stdin.take()
+    {
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt as _;
+            let _ = pipe.write_all(value.as_bytes()).await;
+            let _ = pipe.write_all(b"\n").await;
+            let _ = pipe.shutdown().await;
+        });
+    }
     // Recorded before the child can run, so a process that appears later and is a
     // direct child of this agent is one the kernel handed over and not one of
     // ours (see [`crate::daemon`]).
@@ -1286,6 +1418,179 @@ mod tests {
     /// is a unique path in its argument vector, and a scan of `/proc` can tell
     /// whether anything still runs it.
     #[cfg(target_os = "linux")]
+    /// A declaration of one secret, for the injection tests.
+    fn declared(scope: &str, field: &str) -> aerie_protocol::messages::JobSecret {
+        aerie_protocol::messages::JobSecret {
+            reference: "secret://vault/db#password".to_owned(),
+            scope: scope.to_owned(),
+            field: field.to_owned(),
+            purpose: "the test needs it".to_owned(),
+        }
+    }
+
+    /// Collects the chunks a run sent to its sink, joined as one string.
+    fn collected(received: &mut tokio::sync::mpsc::UnboundedReceiver<RunnerEvent>) -> String {
+        let mut text = String::new();
+        while let Ok(event) = received.try_recv() {
+            if let RunnerEvent::Chunk { data, .. } = event {
+                text.push_str(&String::from_utf8_lossy(&data));
+            }
+        }
+        text
+    }
+
+    #[tokio::test]
+    async fn a_stdin_secret_reaches_the_child_and_no_other_place() {
+        let (store, dir, machine) = fixture().await;
+        let mut config = grant_config(dir.path());
+        config.allowed_roots = vec![dir.path().to_string_lossy().into_owned()];
+        let secrets = vec![(declared("stdin", ""), "hunter2".to_owned())];
+        let argv = vec!["/bin/sh".to_owned(), "-c".to_owned(), "cat".to_owned()];
+        let grant = signed_grant("a-1", &machine, &argv, aerie_core::now_unix() + 600);
+        let (sink, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let outcome = run(
+            &config,
+            &bundle(),
+            &caps(),
+            &store,
+            &JobSpec {
+                machine_id: &machine,
+                cwd: Some(&dir.path().to_string_lossy()),
+                spill_root: dir.path(),
+                data_dir: dir.path(),
+                argv: &argv,
+                // A minute and not ten seconds: the writer is a task on the same runtime as
+                // the gate's other work, and a loaded machine made a ten-second limit into a
+                // killed child rather than a failing claim.
+                timeout: Duration::from_secs(60),
+                egress: crate::egress::EgressMode::Off,
+                network_policy: aerie_policy::NetworkPolicy::None,
+                allowlist: None,
+                job_id: None,
+                grant: Some(&grant),
+                sink: Some(&sink),
+                container: None,
+                cancel: None,
+                secrets: &secrets,
+            },
+        )
+        .await
+        .unwrap();
+        // The value arrives on the pipe, and the job's output is the value: a test that read
+        // the environment instead would pass for an implementation that leaked it there.
+        let text = collected(&mut received);
+        assert_eq!(
+            text.trim_end(),
+            "hunter2",
+            "exit {:?} signal {:?}",
+            outcome.exit_code,
+            outcome.signal
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_file_secret_is_private_and_removed_when_the_job_ends() {
+        let (store, dir, machine) = fixture().await;
+        let mut config = grant_config(dir.path());
+        config.allowed_roots = vec![dir.path().to_string_lossy().into_owned()];
+        let secrets = vec![(declared("file", "DB_PASSWORD_FILE"), "hunter3".to_owned())];
+        // The child prints the mode and the content, so the test proves both.
+        let script = r#"stat -c %a "$DB_PASSWORD_FILE"; cat "$DB_PASSWORD_FILE""#;
+        let argv = vec!["/bin/sh".to_owned(), "-c".to_owned(), script.to_owned()];
+        let grant = signed_grant("a-2", &machine, &argv, aerie_core::now_unix() + 600);
+        let (sink, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let outcome = run(
+            &config,
+            &bundle(),
+            &caps(),
+            &store,
+            &JobSpec {
+                machine_id: &machine,
+                cwd: Some(&dir.path().to_string_lossy()),
+                spill_root: dir.path(),
+                data_dir: dir.path(),
+                argv: &argv,
+                timeout: Duration::from_secs(60),
+                egress: crate::egress::EgressMode::Off,
+                network_policy: aerie_policy::NetworkPolicy::None,
+                allowlist: None,
+                job_id: None,
+                grant: Some(&grant),
+                sink: Some(&sink),
+                container: None,
+                cancel: None,
+                secrets: &secrets,
+            },
+        )
+        .await
+        .unwrap();
+        let text = collected(&mut received);
+        let mut lines = text.lines();
+        assert_eq!(
+            lines.next(),
+            Some("600"),
+            "the file must be readable by its owner only"
+        );
+        assert_eq!(
+            lines.next(),
+            Some("hunter3"),
+            "exit {:?} signal {:?}",
+            outcome.exit_code,
+            outcome.signal
+        );
+        // The file is gone once the job is over: nothing of the value is left on disk.
+        let base = dir.path().join("secret-files");
+        let left: Vec<_> = std::fs::read_dir(&base)
+            .map(|entries| entries.filter_map(|entry| entry.ok()).collect::<Vec<_>>())
+            .unwrap_or_default();
+        assert!(left.is_empty(), "a secret file was left behind: {left:?}");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_second_stdin_secret_is_refused() {
+        let (store, dir, machine) = fixture().await;
+        let mut config = grant_config(dir.path());
+        config.allowed_roots = vec![dir.path().to_string_lossy().into_owned()];
+        let secrets = vec![
+            (declared("stdin", ""), "one".to_owned()),
+            (declared("stdin", ""), "two".to_owned()),
+        ];
+        let argv = vec!["/bin/true".to_owned()];
+        let grant = signed_grant("a-3", &machine, &argv, aerie_core::now_unix() + 600);
+        let outcome = run(
+            &config,
+            &bundle(),
+            &caps(),
+            &store,
+            &JobSpec {
+                machine_id: &machine,
+                cwd: Some(&dir.path().to_string_lossy()),
+                spill_root: dir.path(),
+                data_dir: dir.path(),
+                argv: &argv,
+                timeout: Duration::from_secs(10),
+                egress: crate::egress::EgressMode::Off,
+                network_policy: aerie_policy::NetworkPolicy::None,
+                allowlist: None,
+                job_id: None,
+                grant: Some(&grant),
+                sink: None,
+                container: None,
+                cancel: None,
+                secrets: &secrets,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            outcome.to_string().contains("one secret on standard input"),
+            "{outcome}"
+        );
+        store.close().await;
+    }
+
     #[tokio::test]
     async fn a_daemon_a_job_left_is_killed_and_recorded() {
         if !crate::daemon::become_subreaper() {
@@ -1336,6 +1641,7 @@ mod tests {
                 container: None,
                 sink: None,
                 cancel: None,
+                secrets: &[],
             },
         )
         .await
@@ -1849,6 +2155,7 @@ mod tests {
                 container: None,
                 sink: None,
                 cancel: None,
+                secrets: &[],
             },
         )
         .await;
@@ -1890,6 +2197,7 @@ mod tests {
                 container: None,
                 sink: None,
                 cancel: None,
+                secrets: &[],
             },
         )
         .await
@@ -1947,6 +2255,7 @@ mod tests {
                 container: None,
                 sink: None,
                 cancel: None,
+                secrets: &[],
             },
         )
         .await
@@ -1998,6 +2307,7 @@ mod tests {
                 container: None,
                 sink: None,
                 cancel: None,
+                secrets: &[],
             },
         )
         .await
@@ -2038,6 +2348,7 @@ mod tests {
             container: None,
             sink: None,
             cancel: Some(&receiver),
+            secrets: &[],
         };
         let bundle = bundle();
         let caps = caps();
@@ -2184,6 +2495,7 @@ mod tests {
             container: None,
             sink: None,
             cancel: Some(&receiver),
+            secrets: &[],
         };
         let bundle = bundle();
         let caps = caps();
@@ -2236,6 +2548,7 @@ mod tests {
                 container: None,
                 sink: None,
                 cancel: None,
+                secrets: &[],
             },
         )
         .await;
@@ -2279,6 +2592,7 @@ mod tests {
                 container: None,
                 sink: None,
                 cancel: None,
+                secrets: &[],
             },
         )
         .await
@@ -2348,6 +2662,7 @@ mod tests {
                 container: None,
                 sink: None,
                 cancel: None,
+                secrets: &[],
             },
         )
         .await
@@ -2406,6 +2721,7 @@ mod tests {
                 container: None,
                 sink: None,
                 cancel: None,
+                secrets: &[],
             },
         )
         .await
@@ -2448,6 +2764,7 @@ mod tests {
                 container: None,
                 sink: None,
                 cancel: None,
+                secrets: &[],
             },
         )
         .await;
@@ -2509,6 +2826,7 @@ mod tests {
             container: None,
             sink: None,
             cancel: None,
+            secrets: &[],
         };
         let outcome = run(&config, &bundle(), &caps(), &store, &spec)
             .await
@@ -2567,6 +2885,7 @@ mod tests {
                 container: None,
                 sink: None,
                 cancel: None,
+                secrets: &[],
             },
         )
         .await
@@ -2644,6 +2963,7 @@ mod tests {
                 container: None,
                 sink: None,
                 cancel: None,
+                secrets: &[],
             },
         )
         .await
@@ -2679,6 +2999,7 @@ mod tests {
                 container: None,
                 sink: None,
                 cancel: None,
+                secrets: &[],
             },
         )
         .await

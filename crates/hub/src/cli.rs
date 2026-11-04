@@ -275,6 +275,13 @@ pub enum Command {
         /// machine's default image. The agent decides whether it may.
         #[arg(long, num_args = 0..=1, default_missing_value = "")]
         container: Option<String>,
+        /// Declare a secret the job needs: `<reference or ->[:<scope>[:<field>]]`.
+        ///
+        /// The owner is asked when the job reaches the machine, and the value reaches the
+        /// child on standard input (the default) or through a `0600` file whose path the
+        /// variable names. No value is ever an argument.
+        #[arg(long = "secret")]
+        secret: Vec<String>,
         /// The command and its arguments. No shell is involved.
         #[arg(required = true, trailing_var_arg = true)]
         argv: Vec<String>,
@@ -767,6 +774,50 @@ pub enum SecretAction {
     Resolve {
         /// The `secret://<provider>/<path>` reference.
         reference: String,
+    },
+    /// List, allow, or refuse the secrets that jobs asked for.
+    Lease {
+        /// The lease action.
+        #[command(subcommand)]
+        action: SecretLeaseAction,
+    },
+}
+
+/// The actions of `aerie-hub secret lease`.
+///
+/// This is the prompt without the interface: a job's request becomes a row, and the row is
+/// answered here by the same code the interface calls. A value is typed on standard input with
+/// `--value-stdin` and never as an argument, so it reaches neither the shell history nor the
+/// process list.
+#[derive(Clone, Debug, Subcommand)]
+pub enum SecretLeaseAction {
+    /// List the leases in one state, or the pending ones.
+    List {
+        /// Show only this state: pending, granted, denied, expired, used.
+        #[arg(long)]
+        state: Option<String>,
+    },
+    /// Allow one lease, with a typed value or a reference this hub resolves.
+    Allow {
+        /// The lease identifier.
+        id: String,
+        /// Read the value from standard input and seal it.
+        #[arg(long = "value-stdin")]
+        value_stdin: bool,
+        /// Resolve this reference instead of typing a value.
+        #[arg(long)]
+        reference: Option<String>,
+        /// How long the lease stays usable, in seconds.
+        #[arg(long, default_value_t = aerie_store::secret_leases::DEFAULT_TTL_SECS)]
+        ttl: i64,
+    },
+    /// Refuse one lease and record why.
+    Refuse {
+        /// The lease identifier.
+        id: String,
+        /// Why it is refused. One line.
+        #[arg(long, default_value = "refused by the owner")]
+        reason: String,
     },
 }
 
@@ -2804,10 +2855,11 @@ impl Cli {
                 timeout,
                 approval,
                 container,
+                secret,
                 argv,
             } => {
                 run_job(
-                    &data_dir, &machine, cwd, timeout, approval, container, &argv,
+                    &data_dir, &machine, cwd, timeout, approval, secret, container, &argv,
                 )
                 .await
             }
@@ -3476,6 +3528,7 @@ async fn run_secret(
             println!("{}: {}", name, status.as_str());
             Ok(())
         }
+        SecretAction::Lease { action } => run_secret_lease(data_dir, pool, action, actor).await,
         SecretAction::Resolve { reference } => {
             let resolved =
                 crate::secrets::resolve(pool, &sealer, &reference, Some(actor), None).await?;
@@ -4436,6 +4489,111 @@ pub enum PersistAction {
 /// could have changed twice and the hash in the report would be an approval for content nobody
 /// can see.
 const PERSIST_REPORT_MAX_AGE: i64 = 300;
+
+/// Runs one `secret lease` action.
+///
+/// The decision is the owner's, so it is recorded against the acting account and not against the
+/// hub: `secret.granted` names who allowed the value, which is the fact an incident review asks
+/// for.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when a lease is not waiting for an answer, when an answer is
+/// both a value and a reference, or when the value is empty, and [`AerieError::Storage`] when a
+/// row cannot be read or written.
+async fn run_secret_lease(
+    data_dir: &Path,
+    pool: &sqlx::AnyPool,
+    action: SecretLeaseAction,
+    actor: &str,
+) -> Result<()> {
+    match action {
+        SecretLeaseAction::List { state } => {
+            let leases = match state {
+                Some(state) => {
+                    let state = aerie_store::secret_leases::State::parse(&state)?;
+                    aerie_store::secret_leases::in_state(pool, state).await?
+                }
+                None => {
+                    aerie_store::secret_leases::in_state(
+                        pool,
+                        aerie_store::secret_leases::State::Pending,
+                    )
+                    .await?
+                }
+            };
+            if leases.is_empty() {
+                println!("no secret lease in that state");
+                return Ok(());
+            }
+            for lease in leases {
+                println!(
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    lease.id,
+                    lease.state.as_str(),
+                    lease.machine_id,
+                    lease.job_id,
+                    if lease.reference.is_empty() {
+                        "-"
+                    } else {
+                        &lease.reference
+                    },
+                    lease.scope.as_str(),
+                    lease.field
+                );
+                println!("\tpurpose: {}", lease.purpose);
+                if let Some(reason) = &lease.decision {
+                    println!("\treason: {reason}");
+                }
+            }
+            Ok(())
+        }
+        SecretLeaseAction::Allow {
+            id,
+            value_stdin,
+            reference,
+            ttl,
+        } => {
+            let value = if value_stdin {
+                if reference.is_some() {
+                    return Err(AerieError::Invalid(
+                        "an answer is a value or a reference, not both".to_owned(),
+                    ));
+                }
+                let value = read_provider_key()?;
+                if value.is_empty() {
+                    return Err(AerieError::Invalid(
+                        "the value is empty; pipe it on standard input".to_owned(),
+                    ));
+                }
+                Some(value)
+            } else {
+                None
+            };
+            let expires_at = crate::secret_leases::allow(
+                pool,
+                data_dir,
+                &id,
+                value.as_deref(),
+                reference.as_deref(),
+                actor,
+                ttl,
+            )
+            .await?;
+            println!("{id}\tgranted\texpires {expires_at}");
+            eprintln!(
+                "the agent receives the value on its next dispatch tick and reports secret.used \
+                 when the child has it"
+            );
+            Ok(())
+        }
+        SecretLeaseAction::Refuse { id, reason } => {
+            crate::secret_leases::refuse(pool, &id, &reason, actor).await?;
+            println!("{id}\tdenied");
+            Ok(())
+        }
+    }
+}
 
 /// Runs one persistence action.
 ///
@@ -6387,12 +6545,18 @@ fn print_tasks(tasks: &[aerie_store::tasks::Task], json_rows: bool) -> Result<()
     Ok(())
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "every argument is one flag of `aerie-hub run`, and a struct here would be a \
+              second copy of the flag list"
+)]
 async fn run_job(
     data_dir: &std::path::Path,
     machine: &str,
     cwd: Option<String>,
     timeout_secs: u64,
     approval: Option<String>,
+    secrets: Vec<String>,
     container: Option<String>,
     argv: &[String],
 ) -> Result<()> {
@@ -6405,6 +6569,7 @@ async fn run_job(
             timeout_secs,
             approval,
             container,
+            secrets,
         },
     )
     .await?
@@ -10539,6 +10704,7 @@ mod tests {
                 network_policy: "none",
                 requested_by: None,
                 container: None,
+                secrets_json: "[]",
             },
             "00000000-0000-4000-8000-0000000000bb",
         )
@@ -12083,6 +12249,7 @@ mod tests {
                 network_policy: "none",
                 requested_by: Some(&actor),
                 container: None,
+                secrets_json: "[]",
             },
             &id,
         )
@@ -12183,6 +12350,7 @@ mod tests {
                 network_policy: "none",
                 requested_by: Some(&actor),
                 container: None,
+                secrets_json: "[]",
             },
             "job-1",
         )

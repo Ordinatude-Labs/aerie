@@ -1317,6 +1317,20 @@ where
                             Payload::PersistStatus(report) => {
                                 on_persist_status(context, &mut sink, handle, &report).await?;
                             }
+                            Payload::SecretRequest(request) => {
+                                on_secret_request(context, &mut sink, handle, &request).await?;
+                            }
+                            Payload::SecretUsed(used) => {
+                                if let Err(error) = crate::secret_leases::used(
+                                    context.store.pool(),
+                                    &handle.machine_id,
+                                    &used.lease_id,
+                                )
+                                .await
+                                {
+                                    tracing::warn!(%error, "a secret use could not be recorded");
+                                }
+                            }
                             other => {
                                 tracing::warn!(family = ?std::mem::discriminant(&other), "message family not handled yet");
                             }
@@ -1339,9 +1353,105 @@ where
                 }
                 dispatch(context, &mut sink, handle).await?;
                 send_cancels(context, &mut sink, handle).await?;
+                send_secret_answers(context, &mut sink, handle).await?;
             }
         }
     }
+}
+
+/// Answers one secret request: a lease, and the decision when there is one already.
+///
+/// The answer is `pending` in the ordinary case, because a person has to look at it. The value
+/// follows on the dispatcher tick through [`send_secret_answers`], on the same session, with the
+/// lease identifier the agent is holding a job for.
+async fn on_secret_request<S>(
+    context: &Arc<HubContext>,
+    sink: &mut futures_util::stream::SplitSink<tokio_tungstenite::WebSocketStream<S>, Message>,
+    handle: &crate::session::SessionHandle,
+    request: &aerie_protocol::messages::SecretRequest,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let lease = match crate::secret_leases::accept(
+        context.store.pool(),
+        &handle.machine_id,
+        &request.job_id.to_string(),
+        &request.reference,
+        &request.scope,
+        &request.field,
+        &request.purpose,
+    )
+    .await
+    {
+        Ok(lease) => lease,
+        Err(error) => {
+            // A refusal here is about the request and not the session: the job cannot start,
+            // and the agent is told why so the person reading the output learns it too.
+            let answer = aerie_protocol::messages::SecretAnswer {
+                reply_to: request.reply_to,
+                lease_id: String::new(),
+                state: "denied".to_owned(),
+                value: None,
+                expires_at: None,
+                reason: Some(error.to_string()),
+            };
+            return send_secret_answer(sink, answer).await;
+        }
+    };
+    let answer = aerie_protocol::messages::SecretAnswer {
+        reply_to: request.reply_to,
+        lease_id: lease.id.clone(),
+        state: "pending".to_owned(),
+        value: None,
+        expires_at: None,
+        reason: None,
+    };
+    send_secret_answer(sink, answer).await?;
+    tracing::info!(
+        lease_id = %lease.id,
+        job_id = %lease.job_id,
+        scope = lease.scope.as_str(),
+        "a secret was requested and the owner is being asked"
+    );
+    Ok(())
+}
+
+/// Sends the granted secret answers that this machine has not been given yet.
+async fn send_secret_answers<S>(
+    context: &Arc<HubContext>,
+    sink: &mut futures_util::stream::SplitSink<tokio_tungstenite::WebSocketStream<S>, Message>,
+    handle: &crate::session::SessionHandle,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let answers =
+        crate::secret_leases::answers(context.store.pool(), &context.data_dir, &handle.machine_id)
+            .await?;
+    for answer in answers {
+        send_secret_answer(sink, answer).await?;
+    }
+    Ok(())
+}
+
+/// Sends one secret answer.
+async fn send_secret_answer<S>(
+    sink: &mut futures_util::stream::SplitSink<tokio_tungstenite::WebSocketStream<S>, Message>,
+    answer: aerie_protocol::messages::SecretAnswer,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let frame = Envelope::new(Payload::SecretAnswer(answer));
+    sink.send(Message::Text(
+        String::from_utf8_lossy(&frame.to_bytes()?)
+            .into_owned()
+            .into(),
+    ))
+    .await
+    .map_err(|e| AerieError::Protocol(format!("send secret answer: {e}")))?;
+    Ok(())
 }
 
 /// Records the protected files an agent reported and answers with the grants it may use.
@@ -1549,6 +1659,18 @@ where
         container: job.container.as_ref().map(|image| ContainerJob {
             image: (!image.is_empty()).then(|| image.clone()),
         }),
+        // The declaration, never a value: the agent asks for each of these and the owner
+        // decides, so a job cannot carry a secret the hub did not approve.
+        secrets: job
+            .secrets
+            .iter()
+            .map(|secret| aerie_protocol::messages::JobSecret {
+                reference: secret.reference.clone(),
+                scope: secret.scope.clone(),
+                field: secret.field.clone(),
+                purpose: secret.purpose.clone(),
+            })
+            .collect(),
     }));
     let bytes = start.to_bytes()?;
     sink.send(Message::Text(
@@ -2964,6 +3086,7 @@ mod integration {
                 network_policy: "none",
                 requested_by: None,
                 container: None,
+                secrets_json: "[]",
             },
             &job_id,
         )
@@ -3040,6 +3163,7 @@ mod integration {
                     network_policy: "none",
                     requested_by: None,
                     container: None,
+                    secrets_json: "[]",
                 },
                 &job_id,
             )
@@ -3111,6 +3235,7 @@ mod integration {
                 network_policy: "none",
                 requested_by: None,
                 container: None,
+                secrets_json: "[]",
             },
             &job_id,
         )
@@ -3191,6 +3316,7 @@ mod integration {
                 network_policy: "none",
                 requested_by: None,
                 container: None,
+                secrets_json: "[]",
             },
             &job_id,
         )
@@ -3251,6 +3377,7 @@ mod integration {
                 network_policy: "none",
                 requested_by: None,
                 container: None,
+                secrets_json: "[]",
             },
             &job_id.to_string(),
         )
@@ -3337,6 +3464,7 @@ mod integration {
                 network_policy: "none",
                 requested_by: None,
                 container: None,
+                secrets_json: "[]",
             },
             &job_id,
         )
@@ -3412,6 +3540,7 @@ mod integration {
                 network_policy: "none",
                 requested_by: None,
                 container: None,
+                secrets_json: "[]",
             },
             &job_id.to_string(),
         )
@@ -3504,6 +3633,7 @@ mod integration {
                 network_policy: "none",
                 requested_by: None,
                 container: None,
+                secrets_json: "[]",
             },
             &job_id,
         )

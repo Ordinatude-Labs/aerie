@@ -361,6 +361,7 @@ async fn queue_job(
         network_policy: "none",
         requested_by: None,
         container,
+        secrets_json: "[]",
     };
     match &approval_id {
         Some(id) => {

@@ -56,6 +56,11 @@ pub enum Request {
         /// The approval identifier for an action that needs one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         approval: Option<String>,
+        /// The secrets the job declared it needs, as `<reference or -><:scope[:field]>`.
+        ///
+        /// A declaration and never a value: the owner answers each one when the job asks.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        secrets: Vec<String>,
         /// Run the job in a container. An empty string asks for the machine's
         /// default image; the agent decides whether it may.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -623,6 +628,63 @@ async fn terminal_grant(
     aerie_store::approvals::grant_for(&row)
 }
 
+/// Parses the `--secret` declarations of one job.
+///
+/// The value is `<reference or ->[:<scope>[:<field>]]`. `-` names no provider, for a job whose
+/// purpose is enough and whose owner will type the value. The scope is `stdin` (the default) or
+/// `file`, and a `file` secret must name the variable the child reads.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a scope this build cannot inject, a `file` declaration
+/// without a variable, or a reference that is not a `secret://` reference.
+fn declared_secrets(entries: &[String]) -> Result<Vec<aerie_store::jobs::JobSecret>> {
+    let mut declared = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let (reference, rest) = match entry.split_once(':') {
+            Some((reference, rest)) => (reference, rest),
+            None => (entry.as_str(), ""),
+        };
+        let (scope, field) = match rest.split_once(':') {
+            Some((scope, field)) => (scope, field),
+            None => (rest, ""),
+        };
+        let scope = if scope.is_empty() { "stdin" } else { scope };
+        let reference = if reference == "-" { "" } else { reference };
+        if !reference.is_empty() {
+            aerie_store::secrets::parse_reference(reference)?;
+        }
+        match scope {
+            "stdin" => {}
+            "file" => {
+                if field.is_empty() {
+                    return Err(AerieError::Invalid(
+                        "a file secret names the variable the child reads: \
+                         --secret <reference>:file:DB_PASSWORD_FILE"
+                            .to_owned(),
+                    ));
+                }
+            }
+            other => {
+                return Err(AerieError::Invalid(format!(
+                    "{other:?} is not a secret scope this build can inject; the scopes are stdin \
+                     and file, because a chosen descriptor needs unsafe code this workspace forbids"
+                )));
+            }
+        }
+        declared.push(aerie_store::jobs::JobSecret {
+            reference: reference.to_owned(),
+            scope: scope.to_owned(),
+            field: field.to_owned(),
+            purpose: format!(
+                "the job {} needs this secret; the owner decides",
+                entries.len()
+            ),
+        });
+    }
+    Ok(declared)
+}
+
 /// Opens one terminal on a machine.
 #[cfg(unix)]
 async fn open_terminal(
@@ -974,6 +1036,7 @@ async fn answer(context: &Arc<HubContext>, request: Request) -> Response {
             cwd,
             timeout_secs,
             approval,
+            secrets,
             container,
         } => match queue(
             context,
@@ -982,6 +1045,7 @@ async fn answer(context: &Arc<HubContext>, request: Request) -> Response {
             cwd,
             timeout_secs,
             approval.as_deref(),
+            &secrets,
             container.as_deref(),
         )
         .await
@@ -1480,6 +1544,11 @@ async fn status(context: &Arc<HubContext>, job: &str) -> Response {
 }
 
 #[cfg(unix)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the arguments are the fields of one request, and the caller already holds them \
+              as a request"
+)]
 async fn queue(
     context: &Arc<HubContext>,
     machine: &str,
@@ -1487,6 +1556,7 @@ async fn queue(
     cwd: String,
     timeout_secs: u64,
     approval: Option<&str>,
+    secrets: &[String],
     container: Option<&str>,
 ) -> Result<String> {
     if argv.is_empty() {
@@ -1564,6 +1634,11 @@ async fn queue(
         None
     };
     let job_id = aerie_core::JobId::new().to_string();
+    // The declaration is parsed here, so a job that names a scope the agent cannot inject is
+    // refused before the machine is woken for it.
+    let declared = declared_secrets(secrets)?;
+    let secrets_json = serde_json::to_string(&declared)
+        .map_err(|e| AerieError::Internal(format!("render the job's secrets: {e}")))?;
     let new_job = aerie_store::jobs::NewJob {
         machine_id: &machine_text,
         conversation_id: None,
@@ -1574,6 +1649,7 @@ async fn queue(
         network_policy: "none",
         requested_by: None,
         container,
+        secrets_json: &secrets_json,
     };
     match &approval_id {
         Some(id) => {
@@ -1894,6 +1970,7 @@ mod tests {
             cwd: "/tmp".to_owned(),
             timeout_secs: 30,
             approval: None,
+            secrets: Vec::new(),
             container: None,
         });
         request_round_trips(Request::Run {
@@ -1903,6 +1980,7 @@ mod tests {
             timeout_secs: 30,
             approval: Some("a-1".to_owned()),
             container: None,
+            secrets: Vec::new(),
         });
     }
 
@@ -1915,6 +1993,7 @@ mod tests {
             timeout_secs: 30,
             approval: None,
             container: None,
+            secrets: Vec::new(),
         })
         .unwrap();
         assert!(!text.contains("approval"));
@@ -2253,6 +2332,7 @@ mod tests {
                 ".".to_owned(),
                 30,
                 None,
+                &[],
                 None,
             )
             .await
@@ -2275,6 +2355,7 @@ mod tests {
                 ".".to_owned(),
                 30,
                 Some(&id),
+                &[],
                 None,
             )
             .await
@@ -2294,6 +2375,7 @@ mod tests {
                 ".".to_owned(),
                 30,
                 Some(&id),
+                &[],
                 None,
             )
             .await
@@ -2321,6 +2403,7 @@ mod tests {
                 ".".to_owned(),
                 30,
                 Some(&id),
+                &[],
                 None,
             )
             .await
@@ -2348,6 +2431,7 @@ mod tests {
                 ".".to_owned(),
                 30,
                 Some(&id),
+                &[],
                 None,
             )
             .await
@@ -2537,9 +2621,18 @@ mod tests {
             let file = dir.path().join("aerie.deb");
             std::fs::write(&file, b"payload").unwrap();
             let argv = installer_argv(&file);
-            let error = queue(&context, MACHINE, &argv, ".".to_owned(), 30, None, None)
-                .await
-                .unwrap_err();
+            let error = queue(
+                &context,
+                MACHINE,
+                &argv,
+                ".".to_owned(),
+                30,
+                None,
+                &[],
+                None,
+            )
+            .await
+            .unwrap_err();
             assert!(
                 matches!(&error, AerieError::PolicyDenied(message) if message.contains("no verified artefact record")),
                 "unexpected error: {error:?}"
@@ -2566,6 +2659,7 @@ mod tests {
                 ".".to_owned(),
                 30,
                 Some(&id),
+                &[],
                 None,
             )
             .await
@@ -2586,9 +2680,18 @@ mod tests {
                 .unwrap();
             std::fs::write(&file, b"tampered payload").unwrap();
             let argv = installer_argv(&file);
-            let error = queue(&context, MACHINE, &argv, ".".to_owned(), 30, None, None)
-                .await
-                .unwrap_err();
+            let error = queue(
+                &context,
+                MACHINE,
+                &argv,
+                ".".to_owned(),
+                30,
+                None,
+                &[],
+                None,
+            )
+            .await
+            .unwrap_err();
             assert!(
                 matches!(&error, AerieError::PolicyDenied(message) if message.contains("changed after it was verified")),
                 "unexpected error: {error:?}"

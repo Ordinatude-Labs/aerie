@@ -2129,6 +2129,7 @@ async fn delegate(
             // borrowing the owner's name. `origin_job` is what joins the two chains.
             requested_by: None,
             container: None,
+            secrets_json: "[]",
         },
         &job_id,
     )
@@ -3804,6 +3805,7 @@ mod tests {
                 network_policy: "none",
                 requested_by: None,
                 container: None,
+                secrets_json: "[]",
             },
             &job_id,
         )
@@ -3892,6 +3894,7 @@ mod tests {
                 network_policy: "none",
                 requested_by: None,
                 container: None,
+                secrets_json: "[]",
             },
             &job_id,
         )

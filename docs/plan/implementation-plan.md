@@ -2364,6 +2364,15 @@ The injector exists so the agent runtime never holds the plaintext.
 - It has no network access and no filesystem access beyond its own pipe.
 - If the injector is unavailable, the job is denied, not downgraded to a less safe path.
 
+#### 7.21.1 What is built today
+
+The flow above is built from the job's declaration to the child's process, with the owner
+answering on the command line: `aerie-hub run --secret`, `Payload::SecretRequest`,
+`Payload::SecretAnswer`, `Payload::SecretUsed` (protocol 2.2), the `secret_leases` row, and the
+injection on standard input or through a 0600 file. §7.49.164 has the details and the gaps: no
+interface prompt, no model tool, no output redaction, and no descriptor scope because this
+workspace forbids `unsafe`.
+
 ### 7.22 Message queue, steering, stop, and multiple messages
 
 A user can send more than one message while the agent is working. They can stop the work, steer it, or queue the next turn. The same behavior must work from the web UI, the desktop app, and the API.
@@ -4396,6 +4405,7 @@ notification channel, and where fuzzing runs — are decided in
 | 189 | The persistence guard only looked when a job arrived, so a change on an idle machine stayed for as long as the machine was idle. | The guard's only trigger was the check after a job, and the security page said so: a change made between two jobs was reverted at the next job or at `persist check`, which on an idle machine could be tomorrow. `connect_forever` now spawns a watch task before the first session, so it survives a reconnect, and every `persist.interval_secs` — five by default, `0` for the check-after-a-job alone — it runs the same `persist::check` and writes the same `persist.reverted` row with `"watcher": true` in the detail, so a reader can tell the three triggers apart. The task opens the store once and holds it. The pass is `watch_once`, which returns how many files it put back, and two tests call it once against a temporary store: one proves a changed file is restored, the row carries the marker, and the second pass is quiet; the other proves a machine with no baseline watches nothing. `watch_interval` decides whether the task starts, and `PersistConfig` gained a hand-written `Default` because `#[serde(default)]` on `persist` would otherwise have left every machine that never mentions the block with the watch off. `aerie-agent persist status` prints the interval. The guard is still a window and not a prevention, now measured in seconds instead of jobs, and the approved-change path of ADR 0018 is still not built. | 7.49.161 |
 | 190 | The guard knew only how to say no, so the owner could not change a protected file through the product. | Phase 4's `partial` row said the approved-change path was decided in ADR 0018 and not built, and every change was reverted whether or not somebody meant it. It is built: the agent reports each changed path with its baseline and live hash on connect and once a minute after (`Payload::PersistStatus`, protocol 2.1); the hub records the report in `persist_pending` (migration 0078) so `aerie-hub persist list --machine` shows it; `aerie-hub persist approve --machine --path [--hash]` issues the ordinary signed approval for the action hash of `persist_argv(path, live)` and records a `persist_grants` row; the next report is answered with every unspent grant (`Payload::PersistGrants`); and the agent stores a grant only when the signature verifies under the key it pinned, then in `persist_approval::settle` makes the approved content the new baseline, spends the grant in its own ledger, and writes `persist.approved` with the path, both hashes, and the approval id. A grant for content that has changed again, for another machine, or from another key is refused and the change reverted. The row is what the phase row still calls `partial`: the report carries hashes and not bytes, so an approver sees no diff, and sending content to the hub is an exposure decision nobody has taken. | 7.14.1, 7.49.162 |
 | 191 | Two of the five backends the secret record accepts refused every reference by name. | The phase row said it: `bitwarden`, `onepassword`, and the cloud managers each stored a record and refused a reference with `not built`, so a provider the interface offers could not do anything. Two are built now. `crates/hub/src/bitwarden.rs` reads `secret://<provider>/<secret-id>` from Bitwarden Secrets Manager: the identifier is checked as a lowercase UUID before a request exists, the access token travels in `Authorization: Bearer` and never in the URL, and 401/403 is a configuration error while 404 is not-found. `crates/hub/src/onepassword.rs` reads `secret://<provider>/<vault>/<item>#<field>` from 1Password Connect, matching the field by identifier and then by label because the two disagree between items. Both refuse a reference that carries a character a request cannot carry, and both have fake-server tests over loopback that assert the request line, the header, a refusal, and a missing secret. `check_one` reports such a provider `ok` when it has a host and a credential, because neither service has an unauthenticated health endpoint and a request that guessed a path would read a secret to prove a token; the first resolve proves the token. The `not built` test now uses KeePass, so the message is still covered by a backend that still gives it. KeePass and the three cloud managers remain refused by name. | 7.49.118, 7.49.120, 7.49.163 |
+| 192 | A job could not obtain a secret at all: the resolver existed and no agent could reach it. | Phase 4's row said it: "the `request_secret` tool and the protocol path from an agent to the resolver" were not built, so the injector and the five backends had no caller. The path is built from the job's declaration to the child's pipe. `aerie-hub run --secret '<ref>[:stdin\|file[:VAR]]'` stores the declaration on the job (migration `0080`), the agent sends `secret.request` and holds the job instead of starting it, the hub records a `pending` lease (migration `0079`) and answers `pending`, `aerie-hub secret lease list\|allow\|refuse` is the prompt, the dispatcher tick sends `secret.answer` once on the authenticated session, and the runner writes the value to the child's standard input through a pipe or to a `0600` file that is deleted when the job ends. The agent sends `secret.used`, audits `secret.injected` with the reference, scope, and size, and the hub marks the lease used and drops its sealed copy. A lease is single use, a lease that was not delivered cannot be spent, and one machine cannot spend another's. Protocol 2.2 adds the three frames. Two scopes only: a chosen descriptor needs `pre_exec` and this workspace forbids `unsafe`. Not built: the interface prompt (the CLI is the prompt), the model's `request_secret` tool, and redaction of the value out of the job's output. | 7.21, 7.49.164 |
 
 
 
@@ -11249,3 +11259,66 @@ arm is now the one the `not built` test exercises, so the message stays covered.
 `request_secret` tool and the protocol path from an agent are still missing, and so is the setup
 form: a person can create a Bitwarden or 1Password provider from the command line and not from
 the interface.
+
+#### 7.49.164 The secret that had no path to the child
+
+The resolver worked: five backends, an allowlist, a minute budget, audit rows that never hold a
+value. The injector worked: `aerie-hub inject --secret-stdin` puts a value on an inherited
+descriptor and the value is absent from `/proc/self/environ` and `/proc/self/cmdline`. Between
+them there was nothing. A job on a machine could not ask for a secret, so every backend was a
+feature an owner could configure and no job could use, and the phase row said so in one
+sentence.
+
+**The declaration, not the value.** `aerie-hub run --secret '<reference>:stdin'` stores what the
+job needs on the job row (migration `0080`). The declaration is parsed at the hub, so a scope
+this build cannot honour, or a string that is not a `secret://` reference, is refused before a
+machine is woken — a job that fails at the machine for a typo costs a wake-up and a round trip.
+
+**The job waits.** When the frame arrives, the agent does not start the process. It sends
+`secret.request` and parks the frame in a map, one entry per declared secret, and the hub
+records a `pending` lease. `aerie-hub secret lease list` shows the queue, `secret lease allow
+<id> --value-stdin` seals a typed value with the master key, `--reference <ref>` resolves one
+through the same resolver everything else uses, and `secret lease refuse <id>` records a no.
+This is the human in the loop: nothing runs with a value until a person has answered.
+
+**One delivery.** The dispatcher tick — the same place a job cancel is sent from — pushes
+`secret.answer` with the value. The delivery is written to the row before the frame goes out, so
+a reconnect does not deliver the value twice, and a session that dies after the write leaves a
+lease marked delivered and unused, which is the safe direction: the owner sees it and grants
+another. The agent reports `secret.used`, and only then does the hub drop its sealed copy and
+mark the lease used. A lease that was never delivered cannot be spent, and one machine cannot
+spend another machine's lease — both are tested.
+
+**Where the value lands.** Two scopes, and neither is a file descriptor. Plan 7.21 prefers a
+memfd on fd 3, and the workspace sets `unsafe_code = "forbid"`; `pre_exec` is the only safe
+route to a chosen descriptor and it is unsafe, so the pipe is the honest answer: `stdin` writes
+the value to the child's standard input and closes it, which is the plan's own second
+preference. `file` writes a `0600` file under `<data-dir>/secret-files`, gives the child the
+path in the variable the declaration names, and deletes it when the job ends through a `Drop`
+that runs on every exit path. A test spawns a child that prints the file's mode and its content
+and then asserts the directory is empty, which is what makes the deletion a claim and not an
+intention.
+
+**Two minutes, then no.** An owner who is asleep has not said yes. The hold fails after two
+minutes with that sentence and the job exits without a process, so a prompt nobody sees does not
+stop a machine's queue.
+
+**What the tests prove.** Seven store tests cover the lifecycle: a request is pending and holds
+no value, a granted lease is delivered once and then spent, the sealed value is gone after use, a
+denied lease can never be granted, a machine cannot spend a lease it was not given, an expired
+grant is not delivered and is marked expired, and a lifetime outside the range is refused. Four
+hub tests cover the request path, including that an audit chain holding `secret.granted` and
+`secret.used` never contains the value. Three agent tests cover the injection: a value arrives on
+stdin and nowhere else, a file secret is `0600`, correct, and gone afterwards, and a second stdin
+secret is refused rather than silently dropped.
+
+**Ten seconds was too short.** The first version of the stdin test gave the job ten seconds, and
+the gate killed the child instead of failing the claim: the writer is a task on the same runtime
+as the rest of the gate's work, and a loaded machine made the limit real. The test now allows a
+minute and reports the exit code and signal in the assertion, so a failure says what happened.
+
+**What this is not.** It is not the model's `request_secret` tool: the caller is a job's
+declaration and not a planner's decision. It is not the interface prompt: `secret lease` is the
+prompt, and the panel that shows it is the remaining piece of the setup form. And it is not
+output redaction: a child that prints its own stdin puts the value in the job's output, and the
+redactor that would catch it does not know the value yet.

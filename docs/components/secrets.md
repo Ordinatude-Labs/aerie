@@ -48,9 +48,44 @@ several backends, and a generic `secret://<provider>/<path>` reference.
 - The KeePass and cloud-manager backends. Each record can be created and each reference
   is refused with the reason `not built`, rather than failing as though the credential
   were wrong.
-- The `request_secret` tool and the protocol path from an agent to the resolver.
-  The injector exists; the wire between them does not.
+- The model's `request_secret` tool. The path is a job's declaration, not a model's call:
+  `aerie-hub run --secret <reference>:stdin` declares it before the job is queued.
 - The setup form and the health display in the interface.
+
+## A secret that a job needs
+
+A job declares what it needs and the owner answers, so no value is ever in a job row, a
+queue, a log, or a model's context.
+
+1. `aerie-hub run --machine <id> --secret '<reference>[:<scope>[:<field>]]' -- <argv>` stores
+   the declaration on the job row. The reference is checked as a `secret://` reference and the
+   scope is checked here, so a declaration this build cannot honour is refused before a machine
+   is woken.
+2. When the job reaches the machine, the agent sends `secret.request` and **does not start the
+   process**. The hub records a `pending` lease (migration `0079`) and answers `pending`.
+3. `aerie-hub secret lease list` shows what is waiting; `secret lease allow <id>
+   --value-stdin` seals a typed value with the master key, and `--reference <ref>` resolves a
+   reference through the one resolver instead. `secret lease refuse <id> --reason` records a no.
+4. The next dispatcher tick sends `secret.answer` with the value on the session the agent
+   authenticated, once: the delivery is written to the row before the frame is sent.
+5. The agent places the value: `stdin` writes it to the child's standard input through a pipe
+   and closes it, and `file` writes a `0600` file under `<data-dir>/secret-files` and gives the
+   child the path in the variable the declaration names. The file is deleted when the job ends.
+6. The agent sends `secret.used`, audits `secret.injected` with the reference, scope, and size,
+   and the hub marks the lease `used` and drops its sealed copy.
+
+A lease is single use: `used_at` is written once, a lease that was not delivered cannot be
+spent, and one machine cannot spend another machine's lease. An owner who does not answer in
+two minutes does not hold the machine: the job fails with that sentence.
+
+`stdin` and `file` are the scopes. A chosen descriptor, which plan 7.21 prefers, needs
+`pre_exec` to place the value on fd 3 and this workspace forbids `unsafe`, so the pipe is the
+closest thing the build can offer and is the plan's own second preference.
+
+Not built here: redaction of the value out of the job's output stream, which the plan requires
+and which needs the value in the redactor. The value does not reach the audit chain or the
+output by design, but a child that prints its own stdin defeats that, and the redactor is the
+answer.
 
 ## Design source
 

@@ -176,6 +176,7 @@ mod tests {
                 network_policy: "none",
                 requested_by: Some(&actor),
                 container: None,
+                secrets_json: "[]",
             },
             "job-1",
         )

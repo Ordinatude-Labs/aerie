@@ -989,6 +989,7 @@ mod tests {
             network_policy: "none",
             requested_by: None,
             container: None,
+            secrets_json: "[]",
         };
         let with_reply = uuid::Uuid::new_v4().to_string();
         crate::jobs::create_job(store.pool(), &job, &with_reply)
@@ -1150,6 +1151,7 @@ mod tests {
             network_policy: "none",
             requested_by: None,
             container: None,
+            secrets_json: "[]",
         };
 
         // A job that has not ended is not owed an answer yet.

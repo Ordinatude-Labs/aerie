@@ -174,6 +174,15 @@ pub enum Payload {
     /// The hub sends the persistence approvals it holds for this machine.
     #[serde(rename = "persist.grants")]
     PersistGrants(PersistGrants),
+    /// The agent asks the hub for a secret that one job needs.
+    #[serde(rename = "secret.request")]
+    SecretRequest(SecretRequest),
+    /// The hub answers a secret request: allowed, refused, or still waiting for the owner.
+    #[serde(rename = "secret.answer")]
+    SecretAnswer(SecretAnswer),
+    /// The agent reports that the value behind a lease was injected into the child.
+    #[serde(rename = "secret.used")]
+    SecretUsed(SecretUsed),
 }
 
 /// First message from an agent.
@@ -311,6 +320,13 @@ pub struct JobStart {
     /// the ones it is about to use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant: Option<ApprovalGrant>,
+    /// The secrets the job needs, in the order it needs them.
+    ///
+    /// A declaration and not a value: the agent asks the hub for each one, the owner decides,
+    /// and the value arrives on its own answer. The declared list is what makes a request
+    /// expected, so a value that nobody declared is not something the agent will inject.
+    #[serde(default)]
+    pub secrets: Vec<JobSecret>,
     /// Run the job in a container, when the hub asked for one.
     ///
     /// The agent decides whether it can: it owns the runtime and the image
@@ -939,6 +955,79 @@ pub struct CertIssued {
     pub not_after: i64,
 }
 
+/// One secret that a job declared it needs.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobSecret {
+    /// The `secret://` reference, or an empty string when the job names only a purpose and the
+    /// owner types the value.
+    pub reference: String,
+    /// How the value is handed to the child: `stdin` or `file`.
+    pub scope: String,
+    /// The variable the child reads the file path from, for a `file` scope.
+    pub field: String,
+    /// Why the job needs it, in one line, shown to the owner.
+    pub purpose: String,
+}
+
+/// A request for one secret that a running job needs.
+///
+/// The request carries no value and no credential: it names what the job needs and why, and the
+/// owner decides in the interface. The agent waits for the answer with the job held, so nothing
+/// runs with a value the owner has not allowed.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretRequest {
+    /// The request identifier that the answer must echo.
+    pub reply_to: RequestId,
+    /// The job that needs the value.
+    pub job_id: JobId,
+    /// The `secret://` reference, or an empty string when the job names only a purpose.
+    pub reference: String,
+    /// How the value is handed to the child: `stdin` or `file`.
+    pub scope: String,
+    /// The environment variable name the child reads, for a `file` scope.
+    pub field: String,
+    /// Why the job needs it, in one line.
+    pub purpose: String,
+}
+
+/// The answer to one secret request.
+///
+/// A `pending` answer means the owner has not decided yet; the hub sends the decision later on
+/// the same session, with the same lease identifier. A `granted` answer carries the value, and
+/// the agent must inject it and report [`SecretUsed`].
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretAnswer {
+    /// The request identifier from the request.
+    pub reply_to: RequestId,
+    /// The lease identifier.
+    pub lease_id: String,
+    /// `pending`, `granted`, `denied`, or `expired`.
+    pub state: String,
+    /// The value, when the owner allowed it. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// When the lease stops being usable, in Unix seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    /// The owner's reason, for a refusal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// The agent used one lease.
+///
+/// The hub marks the lease used and drops its sealed copy, so the value exists in one place
+/// until the moment it is injected and in none afterwards.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretUsed {
+    /// The lease that was spent.
+    pub lease_id: String,
+}
+
 /// A report of the protected files that no longer match the baseline.
 ///
 /// The agent sends this when it connects, so an operator can see a pending change without
@@ -1017,6 +1106,7 @@ mod tests {
             risk_class: RiskClass::R0,
             grant: Some(signed),
             container: None,
+            secrets: Vec::new(),
         }));
         round_trip(Payload::JobOutput(JobOutput {
             job_id,
@@ -1217,6 +1307,44 @@ mod tests {
         }));
         round_trip(Payload::PersistStatus(PersistStatus::default()));
         round_trip(Payload::PersistGrants(PersistGrants::default()));
+        let reply_to = RequestId::new();
+        round_trip(Payload::SecretRequest(SecretRequest {
+            reply_to,
+            job_id: JobId::new(),
+            reference: "secret://vault/db#password".to_owned(),
+            scope: "stdin".to_owned(),
+            field: "DB_PASSWORD".to_owned(),
+            purpose: "the migration needs it".to_owned(),
+        }));
+        round_trip(Payload::SecretAnswer(SecretAnswer {
+            reply_to,
+            lease_id: "l-1".to_owned(),
+            state: "granted".to_owned(),
+            value: Some("s3cret".to_owned()),
+            expires_at: Some(1),
+            reason: None,
+        }));
+        round_trip(Payload::SecretUsed(SecretUsed {
+            lease_id: "l-1".to_owned(),
+        }));
+        let start = JobStart {
+            job_id: JobId::new(),
+            argv: vec!["true".to_owned()],
+            cwd: "/tmp".to_owned(),
+            env: BTreeMap::new(),
+            timeout_secs: 5,
+            network_policy: NetworkPolicy::None,
+            risk_class: RiskClass::R0,
+            grant: None,
+            container: None,
+            secrets: vec![JobSecret {
+                reference: "secret://vault/db#password".to_owned(),
+                scope: "stdin".to_owned(),
+                field: String::new(),
+                purpose: "the migration needs it".to_owned(),
+            }],
+        };
+        round_trip(Payload::JobStart(start));
         let reply_to = RequestId::new();
         round_trip(Payload::CertRenew(CertRenew { reply_to }));
         round_trip(Payload::CertIssued(CertIssued {

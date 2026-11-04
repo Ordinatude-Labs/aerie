@@ -977,6 +977,7 @@ fn run_job(
                 grant: None,
                 sink: None,
                 cancel: None,
+                secrets: &[],
             },
         )
         .await?;
