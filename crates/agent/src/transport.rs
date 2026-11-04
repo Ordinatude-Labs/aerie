@@ -958,16 +958,19 @@ async fn run_remote_job(job: RemoteJob) {
                     pid,
                     started_at: aerie_core::now_unix(),
                 })),
-                RunnerEvent::Chunk { seq, stream, data } => {
-                    Envelope::new(Payload::JobOutput(JobOutput {
-                        job_id: aerie_core::JobId::parse(&job_id)
-                            .unwrap_or_else(|_| aerie_core::JobId::new()),
-                        seq,
-                        stream: wire_stream(stream),
-                        data_hex: aerie_core::hash::hex_encode(&data),
-                        redacted: false,
-                    }))
-                }
+                RunnerEvent::Chunk {
+                    seq,
+                    stream,
+                    data,
+                    redacted,
+                } => Envelope::new(Payload::JobOutput(JobOutput {
+                    job_id: aerie_core::JobId::parse(&job_id)
+                        .unwrap_or_else(|_| aerie_core::JobId::new()),
+                    seq,
+                    stream: wire_stream(stream),
+                    data_hex: aerie_core::hash::hex_encode(&data),
+                    redacted,
+                })),
             };
             if let Ok(bytes) = envelope.to_bytes() {
                 let _ = sink.send(String::from_utf8_lossy(&bytes).into_owned());

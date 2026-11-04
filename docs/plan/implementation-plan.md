@@ -4409,6 +4409,7 @@ notification channel, and where fuzzing runs — are decided in
 | 192 | A job could not obtain a secret at all: the resolver existed and no agent could reach it. | Phase 4's row said it: "the `request_secret` tool and the protocol path from an agent to the resolver" were not built, so the injector and the five backends had no caller. The path is built from the job's declaration to the child's pipe. `aerie-hub run --secret '<ref>[:stdin\|file[:VAR]]'` stores the declaration on the job (migration `0080`), the agent sends `secret.request` and holds the job instead of starting it, the hub records a `pending` lease (migration `0079`) and answers `pending`, `aerie-hub secret lease list\|allow\|refuse` is the prompt, the dispatcher tick sends `secret.answer` once on the authenticated session, and the runner writes the value to the child's standard input through a pipe or to a `0600` file that is deleted when the job ends. The agent sends `secret.used`, audits `secret.injected` with the reference, scope, and size, and the hub marks the lease used and drops its sealed copy. A lease is single use, a lease that was not delivered cannot be spent, and one machine cannot spend another's. Protocol 2.2 adds the three frames. It shipped two scopes and claimed a descriptor needed `pre_exec`; §7.49.165 corrects that, and the `fd` scope is built. Not built: the interface prompt (the CLI is the prompt), the model's `request_secret` tool, and redaction of the value out of the job's output. | 7.21, 7.49.164 |
 | 193 | The build claimed plan 7.21's preferred injection was impossible, and the injector in the same workspace already did it. | The story for §7.49.164 said a chosen descriptor needs `pre_exec` and that `unsafe_code = "forbid"` rules it out, so the agent shipped two scopes and called the third unbuildable. `crates/hub/src/inject.rs` had been passing a secret on an inherited descriptor since §7.49.120 without `unsafe`: a pipe created without `CLOEXEC` survives `exec`, and the descriptor's number travels in `AERIE_SECRET_FD`. The agent now has the same scope as `fd`: `SecretDescriptors` creates the pipe without `CLOEXEC`, writes the value, closes the write end before the spawn, puts the number in the variable the declaration names, and drops its own read end once the child exists. No descriptor is assumed to be 3 and nothing is guessed. The value is capped at 16 KiB with a message that names the file scope, because a pipe write before the child exists would block. Three tests: a child reads `<$AERIE_SECRET_FD` and proves the value is not in its environment, its argument list, or its standard input; two declarations arrive on two descriptors; and the guard keeps its read end until the spawn and refuses a value larger than a pipe. `--secret <ref>:fd:AERIE_SECRET_FD` is the surface, and the scope set is now `fd`, `stdin`, and `file`. | 7.21, 7.49.165 |
 | 194 | Every `--secret` declaration was split at the colon inside `secret://`, so no reference could be declared at all. | `declared_secrets` used `split_once(':')` to separate the reference from the scope, and a reference begins `secret://`, so `secret://vault/db#password` became the reference `secret` and the scope `//vault/db#password`: every real declaration was refused, and the one shape that worked was a reference with no scheme. The commit that shipped it had no test of the parser, which is why the gate was green. The split now scans the colons after the scheme and takes the first one whose head is `-` or a parseable reference; the word after it must be `stdin`, `fd`, or `file`, and a misspelling is refused by name instead of being folded into the path — so `secret://vault/db#token:mqueue` says what is wrong rather than running as standard input. A parser test covers the three scopes, the default, a reference with no provider, and four declarations that must be refused; a second test proves the declaration survives the round trip to the listener, since a field dropped in serialisation would look like a job that asked for nothing. | 7.21, 7.49.166 |
+| 195 | A job that printed its own secret put the value in the job's output, so the injection's care stopped at the child. | Plan 7.21 requires that stdout and stderr be scanned for the value before streaming, and the injection shipped without it: the value was kept out of argv, the environment, and every log the agent writes, and a child that echoed its input defeated all of it in one line — and the output is stored in the job's rows, sent to the hub, and read by a model. `crates/agent/src/redact_value.rs` removes the value from each chunk before the store and before the event, replacing it with `[REDACTED]`. It covers the raw bytes, hex in either case, base64 with and without padding, base64url, and percent-encoding in either case — the forms a program produces without trying — and it holds back the last `longest form - 1` bytes of a chunk so a value split across two reads is still found, which is the case a per-chunk scan misses. The raw form is removed from two bytes, the encoded forms are added from eight, and a form longer than 4 KiB is not a pattern because the hold-back is also a delay. `RunnerEvent::Chunk` and `JobOutput` carry `redacted`, so a reader knows the output is not the whole of what the child printed. Nine unit tests on the redactor, including a value split across chunks, every encoding, a repeated value, a value too short to distinguish, and a held tail that turns out not to match; the four injection tests now prove delivery by hashing what the child read, because a test that printed the value could no longer tell delivery from redaction. | 7.21, 7.49.167 |
 
 
 
@@ -11391,3 +11392,47 @@ row had none — so the gate was green with a feature that could not be used. Tw
 the parser over the three scopes, the default, a dash, and four refusals; and a round trip of
 `Request::Run` carrying a declaration, because a field dropped in serialisation would look like a
 job that asked for nothing.
+
+#### 7.49.167 The redaction that was required and missing
+
+Plan 7.21 lists the rule in the same breath as the injection: "stdout and stderr are scanned and
+redacted for the value and its encodings before streaming". The injection was built, tested, and
+described — and the scan was not built. The gap is not theoretical: the output goes into the
+job's rows in the store, over the session to the hub, into the interface, and into a model's
+context, and a child that echoes what it was given is the ordinary way a program reports a
+failure with its input.
+
+**Where the scan sits.** In `read_stream`, before `jobs::append_output` and before the
+`JobOutput` event, so there is no path from the child's bytes to the store or the wire that skips
+it. Each stream gets its own redactor: a value split across two reads is a fact about one stream,
+and a shared one would hold back the tail of stdout while stderr went on.
+
+**The forms, and the honest limit.** The raw bytes, hexadecimal in either case, base64 with and
+without padding, base64url, and percent-encoding in either case. Those are the forms a program
+emits as a side effect of handling a value. A form someone chooses deliberately — a custom
+alphabet, a Caesar shift, a fragment of the value — is not covered, and the module's own
+documentation says so. A redactor that claimed otherwise would be a promise that fails against
+anybody who tries.
+
+**The chunk boundary, which is the hard part.** Chunks are 32 KiB reads; a value can straddle
+two of them, and a scan that looked at one chunk at a time would miss precisely the long values
+worth stealing. The redactor holds back the last `longest pattern - 1` bytes and emits them when
+the next chunk shows what follows. Two thresholds keep the hold-back from becoming a problem:
+the raw form is a pattern from two bytes, so a short value is still removed; the encoded forms
+are patterns from eight, because the six-byte hex form of a three-byte value appears in ordinary
+text; and no pattern longer than 4 KiB is used, because the tail waits for the longest pattern
+and a 4 KB secret's base64 form would hold back 5 KB of output at every boundary. A value that
+large belongs in the file scope, where nothing waits.
+
+**What the tests had to change.** The four injection tests asserted that the value appeared in
+the output — which is now the bug. They prove delivery by hashing what the child read and
+comparing digests, so the test can tell "the child received the value" from "the value was
+printed", which are the two claims the old shape conflated. The digest is of the value plus the
+newline for the stdin scope, because that scope appends one; the first run of the test failed on
+exactly that difference, and a digest makes it visible where a string comparison of the whole
+output would have hidden it.
+
+**What this does not do.** It does not cover a deliberately encoded value, and it does not redact
+the value out of the *hub's* copy of anything else — a model's context, an artefact, or a
+conversation — because the hub never receives the value in the first place. The interface prompt
+and the model's `request_secret` tool are still to come.

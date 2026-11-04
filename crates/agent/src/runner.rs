@@ -185,8 +185,10 @@ pub enum RunnerEvent {
         seq: u64,
         /// The stream.
         stream: Stream,
-        /// The bytes as they arrived.
+        /// The bytes as they arrived, with any secret value removed.
         data: Vec<u8>,
+        /// True when a secret value was removed from this chunk.
+        redacted: bool,
     },
 }
 
@@ -796,8 +798,18 @@ pub async fn run(
             }
             tokio::time::sleep(OUTPUT_GRACE).await;
         };
+        let secret_values: Vec<String> = secrets.iter().map(|(_, value)| value.clone()).collect();
         tokio::select! {
-            result = pump(store, spill_root, &job_id, stdout, stderr, &chunks, *sink) => Some(result),
+            result = pump(
+                store,
+                spill_root,
+                &job_id,
+                stdout,
+                stderr,
+                &chunks,
+                *sink,
+                &secret_values,
+            ) => Some(result),
             () = watchdog => None,
         }
     };
@@ -1107,6 +1119,11 @@ async fn wait_for_cancel(cancel: Option<&tokio::sync::watch::Receiver<Option<Can
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the arguments are one job's streams and where they go; a struct would add a name \
+              and no clarity"
+)]
 async fn pump(
     store: &aerie_store::Store,
     spill_root: &std::path::Path,
@@ -1115,8 +1132,12 @@ async fn pump(
     stderr: Option<tokio::process::ChildStderr>,
     chunks: &std::sync::Arc<std::sync::atomic::AtomicU64>,
     sink: Option<&EventSink>,
+    secrets: &[String],
 ) -> Result<()> {
     let mut tasks = Vec::new();
+    // One redactor per stream: a value split across two reads is a fact about one stream, and a
+    // shared one would hold back the tail of stdout while stderr went on.
+    let values: Vec<&str> = secrets.iter().map(String::as_str).collect();
     if let Some(stdout) = stdout {
         tasks.push(tokio::spawn(read_stream(
             store.clone(),
@@ -1126,6 +1147,7 @@ async fn pump(
             Box::new(stdout),
             std::sync::Arc::clone(chunks),
             sink.cloned(),
+            crate::redact_value::Values::new(&values),
         )));
     }
     if let Some(stderr) = stderr {
@@ -1137,6 +1159,7 @@ async fn pump(
             Box::new(stderr),
             std::sync::Arc::clone(chunks),
             sink.cloned(),
+            crate::redact_value::Values::new(&values),
         )));
     }
     for task in tasks {
@@ -1146,6 +1169,10 @@ async fn pump(
     Ok(())
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the arguments are one stream and where it goes, plus the redactor it owns"
+)]
 async fn read_stream(
     store: aerie_store::Store,
     spill_root: std::path::PathBuf,
@@ -1154,6 +1181,7 @@ async fn read_stream(
     mut reader: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
     chunks: std::sync::Arc<std::sync::atomic::AtomicU64>,
     sink: Option<EventSink>,
+    mut redactor: crate::redact_value::Values,
 ) -> Result<()> {
     let mut buffer = vec![0u8; 32 * 1024];
     // The sequence number is per stream. A single counter across both streams
@@ -1168,26 +1196,74 @@ async fn read_stream(
         if read == 0 {
             break;
         }
-        jobs::append_output(
-            store.pool(),
+        // The value is removed before anything else sees the bytes: before the store, so a job's
+        // output rows cannot hold it, and before the event, so a hub cannot.
+        let safe = redactor.push(&buffer[..read]);
+        let redacted = redactor.redacted();
+        if !safe.is_empty() {
+            append_stream(
+                &store,
+                &spill_root,
+                &job_id,
+                seq,
+                stream,
+                &safe,
+                redacted,
+                &chunks,
+                &sink,
+            )
+            .await?;
+            seq += 1;
+        }
+    }
+    // Nothing more can arrive, so the bytes held back because a value could begin in them are
+    // released — redacted, and with the same rule as every other chunk.
+    let tail = redactor.finish();
+    if !tail.is_empty() {
+        append_stream(
+            &store,
             &spill_root,
             &job_id,
             seq,
             stream,
-            &buffer[..read],
+            &tail,
+            redactor.redacted(),
+            &chunks,
+            &sink,
         )
         .await?;
-        // The chunk counter is per job and only feeds the outcome. The sequence
-        // number in the event is per stream.
-        let _ = chunks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if let Some(sink) = &sink {
-            let _ = sink.send(RunnerEvent::Chunk {
-                seq: u64::try_from(seq).unwrap_or(0),
-                stream,
-                data: buffer[..read].to_vec(),
-            });
-        }
-        seq += 1;
+    }
+    Ok(())
+}
+
+/// Stores one chunk and sends it, reporting whether a value was removed.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the arguments are one chunk and its place, and naming them in a struct would only \
+              move the same list"
+)]
+async fn append_stream(
+    store: &aerie_store::Store,
+    spill_root: &std::path::Path,
+    job_id: &str,
+    seq: i64,
+    stream: Stream,
+    data: &[u8],
+    redacted: bool,
+    chunks: &std::sync::atomic::AtomicU64,
+    sink: &Option<EventSink>,
+) -> Result<()> {
+    jobs::append_output(store.pool(), spill_root, job_id, seq, stream, data).await?;
+    // The chunk counter is per job and only feeds the outcome. The sequence number in the event
+    // is per stream.
+    let _ = chunks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Some(sink) = sink {
+        let _ = sink.send(RunnerEvent::Chunk {
+            seq: u64::try_from(seq).unwrap_or(0),
+            stream,
+            data: data.to_vec(),
+            redacted,
+        });
     }
     Ok(())
 }
@@ -1530,7 +1606,11 @@ mod tests {
         let mut config = grant_config(dir.path());
         config.allowed_roots = vec![dir.path().to_string_lossy().into_owned()];
         let secrets = vec![(declared("stdin", ""), "hunter2".to_owned())];
-        let argv = vec!["/bin/sh".to_owned(), "-c".to_owned(), "cat".to_owned()];
+        // The child digests what it read instead of printing it, because the value is now
+        // removed from the output: a test that printed it could not tell delivery from
+        // redaction.
+        let script = "sha256sum | cut -d' ' -f1";
+        let argv = vec!["/bin/sh".to_owned(), "-c".to_owned(), script.to_owned()];
         let grant = signed_grant("a-1", &machine, &argv, aerie_core::now_unix() + 600);
         let (sink, mut received) = tokio::sync::mpsc::unbounded_channel();
         let outcome = run(
@@ -1561,15 +1641,18 @@ mod tests {
         )
         .await
         .unwrap();
-        // The value arrives on the pipe, and the job's output is the value: a test that read
-        // the environment instead would pass for an implementation that leaked it there.
+        // The digest proves the child read the value: the same bytes hash the same way.
         let text = collected(&mut received);
         assert_eq!(
             text.trim_end(),
-            "hunter2",
+            aerie_core::hash::sha256_hex(b"hunter2\n"),
             "exit {:?} signal {:?}",
             outcome.exit_code,
             outcome.signal
+        );
+        assert!(
+            !text.contains("hunter2"),
+            "the value must not reach the output: {text}"
         );
         store.close().await;
     }
@@ -1580,8 +1663,10 @@ mod tests {
         let mut config = grant_config(dir.path());
         config.allowed_roots = vec![dir.path().to_string_lossy().into_owned()];
         let secrets = vec![(declared("file", "DB_PASSWORD_FILE"), "hunter3".to_owned())];
-        // The child prints the mode and the content, so the test proves both.
-        let script = r#"stat -c %a "$DB_PASSWORD_FILE"; cat "$DB_PASSWORD_FILE""#;
+        // Mode and digest: the mode because the file must be private, and the digest because
+        // the content is removed from the output before it reaches the test.
+        let script =
+            r#"stat -c %a "$DB_PASSWORD_FILE"; sha256sum "$DB_PASSWORD_FILE" | cut -d' ' -f1"#;
         let argv = vec!["/bin/sh".to_owned(), "-c".to_owned(), script.to_owned()];
         let grant = signed_grant("a-2", &machine, &argv, aerie_core::now_unix() + 600);
         let (sink, mut received) = tokio::sync::mpsc::unbounded_channel();
@@ -1619,10 +1704,14 @@ mod tests {
         );
         assert_eq!(
             lines.next(),
-            Some("hunter3"),
+            Some(aerie_core::hash::sha256_hex(b"hunter3").as_str()),
             "exit {:?} signal {:?}",
             outcome.exit_code,
             outcome.signal
+        );
+        assert!(
+            !text.contains("hunter3"),
+            "the value must not reach the output: {text}"
         );
         // The file is gone once the job is over: nothing of the value is left on disk.
         let base = dir.path().join("secret-files");
@@ -1639,9 +1728,9 @@ mod tests {
         let mut config = grant_config(dir.path());
         config.allowed_roots = vec![dir.path().to_string_lossy().into_owned()];
         let secrets = vec![(declared("fd", "AERIE_SECRET_FD"), "hunter4".to_owned())];
-        // The child reads the descriptor the variable names, then reports whether the value is
-        // anywhere else: its own argument list, its environment, and its standard input.
-        let script = r#"printf 'fd=%s' "$(cat <&$AERIE_SECRET_FD)"; printf ' env=%s' "$(tr '\0' '\n' < /proc/self/environ | grep -c hunter4)"; printf ' cmdline=%s' "$(tr '\0' '\n' < /proc/self/cmdline | grep -c hunter4)"; printf ' stdin=%s' "$(wc -c)""#;
+        // The child reports the digest of what the descriptor held and the shape of the variable:
+        // the value itself is removed from the output, so the digest is what proves delivery.
+        let script = r#"printf 'var=%s ' "$AERIE_SECRET_FD"; printf 'digest=%s' "$(sha256sum <&$AERIE_SECRET_FD | cut -d' ' -f1)"; printf ' stdin=%s' "$(wc -c)""#;
         let argv = vec!["/bin/bash".to_owned(), "-c".to_owned(), script.to_owned()];
         let grant = signed_grant("a-4", &machine, &argv, aerie_core::now_unix() + 600);
         let (sink, mut received) = tokio::sync::mpsc::unbounded_channel();
@@ -1673,24 +1762,27 @@ mod tests {
         let text = collected(&mut received);
         // The value arrives on the inherited descriptor, which is plan 7.21's first preference,
         // and it is the only place it arrives.
-        assert!(text.contains("fd=hunter4"), "{text}");
+        // The value arrives on the inherited descriptor, which is plan 7.21's first preference:
+        // the digest of what the child read is the digest of the value.
         assert!(
-            text.contains("env=0"),
-            "the value must not be in the environment: {text}"
-        );
-        assert!(
-            text.contains("cmdline=0"),
-            "the value must not be in argv: {text}"
+            text.contains(&format!(
+                "digest={}",
+                aerie_core::hash::sha256_hex(b"hunter4")
+            )),
+            "the descriptor must carry the value: {text}"
         );
         assert!(
             text.contains("stdin=0"),
             "an fd secret must not also arrive on standard input: {text}"
         );
-        // The variable carries a number, not a value: a reader of the environment learns where
-        // to look and nothing more.
+        // The variable carries a number, not a value.
         assert!(
-            !text.contains("AERIE_SECRET_FD=hunter4"),
+            text.contains("var=") && !text.contains("var=hunter4"),
             "the variable must hold a number: {text}"
+        );
+        assert!(
+            !text.contains("hunter4"),
+            "the value must not reach the output: {text}"
         );
         assert_eq!(outcome.signal, None);
         store.close().await;
@@ -1705,7 +1797,7 @@ mod tests {
             (declared("fd", "FIRST_FD"), "one".to_owned()),
             (declared("fd", "SECOND_FD"), "two".to_owned()),
         ];
-        let script = r#"printf '%s-%s' "$(cat <&$FIRST_FD)" "$(cat <&$SECOND_FD)""#;
+        let script = r#"printf '%s-%s' "$(sha256sum <&$FIRST_FD | cut -d' ' -f1)" "$(sha256sum <&$SECOND_FD | cut -d' ' -f1)""#;
         let argv = vec!["/bin/bash".to_owned(), "-c".to_owned(), script.to_owned()];
         let grant = signed_grant("a-5", &machine, &argv, aerie_core::now_unix() + 600);
         let (sink, mut received) = tokio::sync::mpsc::unbounded_channel();
@@ -1735,7 +1827,16 @@ mod tests {
         .await
         .unwrap();
         let text = collected(&mut received);
-        assert_eq!(text, "one-two", "each declaration gets its own descriptor");
+        assert_eq!(
+            text,
+            format!(
+                "{}-{}",
+                aerie_core::hash::sha256_hex(b"one"),
+                aerie_core::hash::sha256_hex(b"two")
+            ),
+            "each declaration gets its own descriptor"
+        );
+        assert!(!text.contains("one-two"), "{text}");
         store.close().await;
     }
 

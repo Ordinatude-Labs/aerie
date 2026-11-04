@@ -43,6 +43,7 @@ mod nft;
 mod persist;
 mod persist_approval;
 mod pinned;
+mod redact_value;
 mod rfb;
 mod runner;
 mod sandbox;

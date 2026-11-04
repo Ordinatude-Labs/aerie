@@ -88,10 +88,29 @@ two minutes does not hold the machine: the job fails with that sentence.
 Of the three, `fd` is the one to reach for: it leaves the child's standard input free, it puts
 nothing on disk, and the value is the only thing on that descriptor.
 
-Not built here: redaction of the value out of the job's output stream, which the plan requires
-and which needs the value in the redactor. The value does not reach the audit chain or the
-output by design, but a child that prints its own stdin defeats that, and the redactor is the
-answer.
+## Redaction of the value
+
+A child that prints its own input defeats every other rule, so the value is removed from the
+job's output before anything sees it: `crates/agent/src/redact_value.rs` scans each chunk of
+standard output and standard error before the chunk is stored or sent, and replaces the value
+with `[REDACTED]`.
+
+- The forms removed are the ones a program produces without trying: the raw bytes, hexadecimal
+  in either case, base64 with and without padding, base64url, and percent-encoding in either
+  case. A form nobody writes by accident — a custom alphabet, ROT13 — is not covered, and the
+  module says so rather than implying a guarantee it cannot keep.
+- A value can be split across two reads, so the redactor holds back the last `longest form - 1`
+  bytes of each chunk and emits them once the next chunk shows what follows. This is the case a
+  per-chunk scan misses, and it is the one that matters: a 64-byte key arriving as two 32-byte
+  reads is exactly how a program emits it.
+- The raw form is removed for any value of two bytes or more; the encoded forms are added from
+  eight bytes, because a six-byte hex form of a three-byte value appears in unrelated text often
+  enough that redacting it would destroy the output of a job that never printed anything.
+- A form longer than 4 KiB is not used as a pattern: the tail of every chunk waits for the
+  longest pattern, so a pattern is also a delay. A value that large belongs in the file scope.
+
+A chunk that had something removed is marked `redacted` on the wire, so the hub and the
+interface can say that the output is not the whole of what the child printed.
 
 ## Design source
 
