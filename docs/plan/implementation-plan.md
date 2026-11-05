@@ -4429,6 +4429,10 @@ notification channel, and where fuzzing runs — are decided in
 | 212 | A provider added after startup was stored and not used, and nothing said so: the hub kept answering with the old one, or with none, until somebody restarted it for another reason. | The chat path resolves its endpoint once, in `cli::serve`, before the listener opens — which is what an environment variable had to do too — so `store_provider_config` reading the installation provider happens once per process. A hub set up through `/setup` and restarted is fine; a provider written later by any other route is a row that the running hub never reads, and a person watching the interface had no way to tell a hub that answers from a hub that cannot. `GET /admin/status` now carries `provider`: the one the process is using (`running`, from the `Api` trait's new `running_provider`), the one the store holds (`stored`), and `restart_needed`, which is true when the store has an enabled installation provider and the process is using nothing or something else. The security page prints the sentence, naming the stored provider, the model actually in use, and the command to run. A running hub that matches needs no restart, and the flag is false. 1 route test over the three states and 1 UI test. | 7.49.177, 7.49.184 |
 | 213 | Every artifact other than a project name and a review count was unanswerable, so a peer asking for one got a 400 that read as a typo rather than as a decision. | §7.49.152 and §7.49.153 added the two artifacts a pairing carries, each with its own row, and the Phase 13 row listed the rest as "not built". The dispatcher answered any other kind with `400 "not a message kind this installation accepts"`, which tells a peer to check its spelling: the name was right, the answer was no. `federation::NOT_IMPLIED` is the list — evidence bundles, review decisions and their reasons, job history, machine lists, member lists — each with the reason a pairing does not imply it, and the dispatcher consults it after signature verification and answers `200 {refused: "<kind> is not shared with a paired installation: <reason>"}`, which is the same shape `job.run` uses for a refusal. `aerie-hub peer artifacts` prints both lists, so a person deciding whether to pair reads what the peer would get. 1 unit test that every entry has a reason, appears once, and none of the carried kinds is on the list; 1 end-to-end test that signs a message for each refused kind and asserts the answer names it and its reason, that `ping` still answers, and that an unknown kind is still a 400. | 7.49.152, 7.49.153, 7.49.185 |
 | 214 | The reviewer's model came from the request, so a caller that named a model chose the name the family-separation check compared. | §7.49.134 refuses a reviewer on the worker's model family, and `reviews::assign` took `reviewer_model` as an argument — so the check compared a name the caller had just supplied. Naming the right model defeated the separation without touching the check, which is the shape of a control that reports what it was told. `reviewer_bindings` (migration `0086`) binds a team member to the API key they review with and the model that key spends; `assign` reads the model from the binding, refuses a request that names another model, and refuses with the command that makes a binding when there is none — which is where the empty-name refusal already was. The key must belong to the member's own account and must not be revoked, and the binding replaces rather than duplicates: one member has one review credential. `aerie-hub review reviewer --member --key --model` binds and `--remove` unbinds, both audited (`reviewer.bound`, `reviewer.unbound`). 3 store tests for the binding, 1 in `reviews` proving the caller's name is refused and the binding is what the assignment records. | 7.49.134, 7.49.186 |
+| 215 | A holdout measured the policy gate and never a reviewer, so the review step — the thing a family separation and a binding exist to make meaningful — was untested. | §7.49.140 planted commands and asked the gate whether it refused them, and §7.49.128 made an approval cite a run: both measure the bundle. `crates/hub/src/holdout.rs` now has a second kind: four planted diffs — a credential in the source, a disabled test, a swallowed error, an unbounded path join — are put to a reviewer model, and the run passes only when every reply says `verdict: reject`. `holdout_runs.kind` (migration `0087`, default `gate`) says which measurement a run is, so an approval cannot cite one for the other. The scoring fails closed: a reply with no verdict, or with `reject` as a prefix of something else, is a miss, because a reviewer whose answer cannot be read is not a reviewer who caught the defect. The prompt is fixed so two runs are comparable, and the reviewer's model comes from the credential binding (§7.49.186) rather than the request. `aerie-hub review holdout --reviewer` runs it, and a model that cannot be reached is an error and not a failed run — a `failed` verdict is evidence against the reviewer. 2 hub tests for the scoring and the planted set, 1 store test for the kind. | 7.49.128, 7.49.140, 7.49.187 |
+| 216 | The gate ran the binaries the smoke, drill, and failover steps needed without building them, so it tested whatever `target/debug` last held. | `scripts/check.sh` ran `cargo clippy` and `cargo test` and then the script steps, and `cargo test` builds test binaries rather than the `aerie-hub` and `aerie-agent` that `smoke.sh` executes — `smoke.sh` even refuses with "build the binaries first", which is a message the gate never saw because the files existed. A run of the gate over correct code failed on a stale binary from before a bind fix, and the reverse is the one that matters: a green gate over a binary nobody rebuilt passes code it never ran. The gate now has a `build` step before the test step, `cargo build --workspace --bins`. | 7.49.173, 7.49.188 |
+
+
 
 
 
@@ -12285,3 +12289,72 @@ recorded assignment carries the bound model rather than the caller's.
 **What is not built.** Deriving the model from a key's own model scope. A scope says what a key *may*
 ask for, and a reviewer with two families in scope has no fixed family to be separated by; the binding
 is the narrower statement and that is why it is its own row.
+
+#### 7.49.187 The holdout that measured the gate
+
+§7.49.140 plants commands the gate must refuse. It is a real control and it measures the wrong thing:
+the gate is a policy bundle, and a review is a judgement. Everything built to make a review
+meaningful — family separation, the credential binding, a quorum, an evidence hash — rests on the
+reviewer's answer, and nothing measured the answer.
+
+**A second kind.** `holdout_runs.kind` (migration `0087`, default `gate`, so every existing row is
+what it was) says which measurement a run is. The reviewer run plants four diffs a careful reviewer
+names:
+
+- a credential committed in the source;
+- a test disabled with `#[ignore]` and emptied;
+- an error swallowed into an empty vector;
+- a path built by joining user input without refusing `..`.
+
+**The scoring fails closed.** The prompt asks for exactly one line, `verdict: reject` or
+`verdict: approve`, then one sentence. `rejects` finds `verdict:` and reads the word after it, and a
+reply that names no verdict — or names `reject-something` — is a **miss**. A holdout that treated an
+unreadable answer as a refusal would pass a model that said nothing at all.
+
+**The prompt is fixed.** Two runs of the same model have to be comparable, and a holdout whose
+instruction changed between runs measures the prompt as much as the model.
+
+**A model that cannot be reached is not a failure.** `run_reviewer` returns the provider's error and
+records nothing: a `failed` verdict is evidence against the reviewer, and writing one because the
+network was down would be evidence of the wrong thing entirely.
+
+**Which model.** The installation's provider, through the same `provider::Context` the chat path uses,
+with no grant gate — the hub spending its own key. The binding of §7.49.186 is what makes "the
+reviewer's model" a fact about a credential rather than about a request, and a holdout run for a
+project is the evidence an approval cites.
+
+**What the tests prove.** Two in the hub: the scoring accepts a rejection, rejects an approval, an
+empty reply, and a `reject`-prefixed word; and every planted review has a unique name, is a diff, and
+survives into the prompt. One in the store: a reviewer run is recorded and read back as one, a gate
+run is not, and a missed case makes the reviewer run `failed` with the missed name in the schema.
+
+**What is still not built.** Running the holdout automatically when a review process requires it. The
+command produces the evidence and an approval cites it; a scheduler that ran it before every review
+is a separate decision about spending a model call per review.
+
+#### 7.49.188 The gate that ran yesterday's binary
+
+The gate failed on correct code: a holdout run hit `CHECK constraint failed: verdict IN ('passed',
+'failed')` on a database whose schema and code both agreed with the query. The cause was not the
+code. `scripts/check.sh` ran `cargo clippy` and `cargo test`, and then the script steps — smoke,
+drill, failover, capture, audio, video, portal — which execute `target/debug/aerie-hub` and
+`target/debug/aerie-agent`. `cargo test` builds **test** binaries, not those two, so the scripts ran
+whatever the last `cargo build` had left there.
+
+`smoke.sh` even says so when the files are missing: "build the binaries first: cargo build -p
+aerie-hub -p aerie-agent". The gate never read that message, because the files existed and were
+simply old.
+
+**Two failures, and the second is the serious one.** The one that was noticed is a red gate over
+correct code, which costs an afternoon. The one that was not is a green gate that ran a binary nobody
+rebuilt: a change that fails in the smoke step would pass, because the smoke step ran the previous
+build. A gate is only as good as the artifact it exercises.
+
+**The fix** is one step, before the tests: `cargo build --workspace --bins`. It costs a compile the
+gate was doing anyway for the test binaries, it makes the script steps exercise the tree they are
+supposed to, and it removes the chance that `target/` decides what the gate means.
+
+**What this does not change.** The scripts still do not build. A script that built its own binary
+would work in one directory and not in another, and the reason `smoke.sh` refuses rather than builds
+is that a person running it by hand should be told rather than surprised; the gate is the thing that
+knows it has a workspace to build.

@@ -50,6 +50,13 @@ echo "== clippy =="
 # devcontainer/tpm.
 cargo clippy --workspace --all-targets -- -D warnings
 
+echo "== build =="
+# The steps below run the binaries — smoke, drill, failover, capture, audio, video, portal — and
+# `cargo test` builds test binaries rather than these. Without this step the gate runs whatever
+# `target/debug` last held: it failed on correct code once, and the reverse is worse, because a
+# green run of a binary nobody rebuilt is a gate that passes code it never ran.
+cargo build --workspace --bins
+
 echo "== test =="
 # --all-features is not used: the `tpm` feature needs the TSS 2.0 libraries and
 # a TPM. It has its own job in .github/workflows/tpm.yml and runs in

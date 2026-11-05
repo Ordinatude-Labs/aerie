@@ -22,6 +22,36 @@
 use aerie_core::{AerieError, Result, now_unix};
 use sqlx::{AnyPool, Row};
 
+/// What a run measured.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Kind {
+    /// The policy bundle, against commands it must refuse.
+    Gate,
+    /// A reviewer model, against a change it must reject.
+    Reviewer,
+}
+
+impl Kind {
+    /// The kind as the schema spells it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Gate => "gate",
+            Self::Reviewer => "reviewer",
+        }
+    }
+
+    /// Reads a kind, or `None` when the text is not one.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "gate" => Some(Self::Gate),
+            "reviewer" => Some(Self::Reviewer),
+            _ => None,
+        }
+    }
+}
+
 /// The verdict of one run.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Verdict {
@@ -57,6 +87,8 @@ impl Verdict {
 pub struct Run {
     /// The run identifier.
     pub id: String,
+    /// What it measured.
+    pub kind: Kind,
     /// The project it checked, when it checked one.
     pub project_id: Option<String>,
     /// The account that asked for it.
@@ -86,6 +118,22 @@ pub async fn record(
     cases: i64,
     missed: &[String],
 ) -> Result<Run> {
+    record_kind(pool, Kind::Gate, project_id, run_by, cases, missed).await
+}
+
+/// Records one run of one kind and returns it.
+///
+/// # Errors
+///
+/// As [`record`].
+pub async fn record_kind(
+    pool: &AnyPool,
+    kind: Kind,
+    project_id: Option<&str>,
+    run_by: Option<&str>,
+    cases: i64,
+    missed: &[String],
+) -> Result<Run> {
     if cases <= 0 {
         return Err(AerieError::Invalid(
             "a holdout plants at least one case".to_owned(),
@@ -103,8 +151,8 @@ pub async fn record(
     let created_at = now_unix();
     sqlx::query(
         "INSERT INTO holdout_runs \
-         (id, project_id, run_by, cases, caught, missed_json, verdict, created_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+         (id, project_id, run_by, cases, caught, missed_json, verdict, created_at, kind) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     )
     .bind(&id)
     .bind(project_id)
@@ -114,10 +162,12 @@ pub async fn record(
     .bind(&missed_json)
     .bind(verdict.as_str())
     .bind(created_at)
+    .bind(kind.as_str())
     .execute(pool)
     .await?;
     Ok(Run {
         id,
+        kind,
         project_id: project_id.map(str::to_owned),
         run_by: run_by.map(str::to_owned),
         cases,
@@ -141,7 +191,7 @@ pub async fn record(
 /// Returns [`AerieError::Storage`] when a row cannot be read.
 pub async fn latest(pool: &AnyPool, project_id: &str) -> Result<Option<Run>> {
     let rows = sqlx::query(
-        "SELECT id, project_id, run_by, cases, caught, missed_json, verdict, created_at \
+        "SELECT id, kind, project_id, run_by, cases, caught, missed_json, verdict, created_at \
          FROM holdout_runs WHERE project_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1",
     )
     .bind(project_id)
@@ -151,8 +201,12 @@ pub async fn latest(pool: &AnyPool, project_id: &str) -> Result<Option<Run>> {
         Some(row) => {
             let missed: String = row.try_get("missed_json")?;
             let verdict: String = row.try_get("verdict")?;
+            let kind: String = row.try_get("kind")?;
             Ok(Some(Run {
                 id: row.try_get("id")?,
+                kind: Kind::parse(&kind).ok_or_else(|| {
+                    AerieError::Storage(format!("{kind:?} is not a holdout kind"))
+                })?,
                 project_id: row.try_get("project_id")?,
                 run_by: row.try_get("run_by")?,
                 cases: row.try_get("cases")?,
@@ -182,6 +236,52 @@ mod tests {
             .await
             .unwrap()
             .id
+    }
+
+    #[tokio::test]
+    async fn a_reviewer_run_is_recorded_as_one_and_a_gate_run_is_not() {
+        // The kind is what an approval is citing: a gate run measures the policy bundle and a
+        // reviewer run measures a judgement, and a record that called both "a holdout" would let
+        // one stand for the other.
+        let store = Store::open_memory().await.unwrap();
+        let project = project(&store).await;
+        let gate = record(store.pool(), Some(&project), None, 4, &[])
+            .await
+            .unwrap();
+        assert_eq!(gate.kind, Kind::Gate);
+        let reviewer = record_kind(store.pool(), Kind::Reviewer, Some(&project), None, 4, &[])
+            .await
+            .unwrap();
+        assert_eq!(reviewer.kind, Kind::Reviewer);
+        assert_eq!(reviewer.verdict, Verdict::Passed);
+        // A miss is a failed run whatever the kind, and the row is kept.
+        let missed = record_kind(
+            store.pool(),
+            Kind::Reviewer,
+            Some(&project),
+            None,
+            4,
+            &["a-disabled-test".to_owned()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(missed.verdict, Verdict::Failed);
+        assert_eq!(missed.caught, 3);
+        assert!(
+            missing_named(store.pool(), &missed.id)
+                .await
+                .contains("a-disabled-test")
+        );
+        store.close().await;
+    }
+
+    /// The missed list as the schema holds it, so the test reads what a later reader would.
+    async fn missing_named(pool: &AnyPool, id: &str) -> String {
+        sqlx::query_scalar("SELECT missed_json FROM holdout_runs WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
     }
 
     #[tokio::test]

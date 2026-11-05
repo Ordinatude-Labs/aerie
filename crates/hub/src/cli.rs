@@ -1320,6 +1320,13 @@ pub enum ReviewAction {
         /// The project to record the run against.
         #[arg(long)]
         project: Option<String>,
+        /// Ask the reviewer model instead of the policy gate.
+        ///
+        /// The model is the one the installation's provider answers with, and the run is recorded
+        /// as a reviewer run: an approval that requires a holdout can cite either, and the row says
+        /// which measurement it was.
+        #[arg(long)]
+        reviewer: bool,
     },
     /// List the reviews that are past their due time.
     Overdue {
@@ -9092,12 +9099,32 @@ async fn run_review(pool: &sqlx::AnyPool, action: ReviewAction, actor: &str) -> 
             );
             Ok(())
         }
-        ReviewAction::Holdout { project } => {
+        ReviewAction::Holdout { project, reviewer } => {
             let project_id = match project.as_deref() {
                 Some(name) => Some(aerie_store::projects::get(pool, name).await?.id),
                 None => None,
             };
-            let record = crate::holdout::run(pool, project_id.as_deref(), Some(actor)).await?;
+            let record = if reviewer {
+                let config = provider_config_or_none()?.ok_or_else(|| {
+                    AerieError::Config(
+                        "a reviewer holdout needs a model provider: set AERIE_BASE_URL, \
+                         AERIE_MODEL, and a key, or set one up with /setup"
+                            .to_owned(),
+                    )
+                })?;
+                let broker = crate::broker::Broker::new();
+                let context = crate::provider::Context {
+                    broker: &broker,
+                    key: crate::broker::InstanceKey::new("holdout", "reviewer"),
+                    pace: crate::broker::Pace::default(),
+                    config,
+                    gate: None,
+                };
+                crate::holdout::run_reviewer(pool, &context, project_id.as_deref(), Some(actor))
+                    .await?
+            } else {
+                crate::holdout::run(pool, project_id.as_deref(), Some(actor)).await?
+            };
             for line in &record.detail {
                 println!("{line}");
             }
@@ -9113,13 +9140,19 @@ async fn run_review(pool: &sqlx::AnyPool, action: ReviewAction, actor: &str) -> 
                     "caught": record.run.caught,
                     "missed": record.run.missed,
                     "verdict": record.run.verdict.as_str(),
+                    "kind": record.run.kind.as_str(),
                 }),
             )
             .await?;
             println!(
-                "{} of {} planted defects caught: {}",
+                "{} of {} planted {} caught: {}",
                 record.run.caught,
                 record.run.cases,
+                if record.run.kind == aerie_store::holdout::Kind::Reviewer {
+                    "changes"
+                } else {
+                    "defects"
+                },
                 record.run.verdict.as_str()
             );
             if record.run.verdict == aerie_store::holdout::Verdict::Failed {

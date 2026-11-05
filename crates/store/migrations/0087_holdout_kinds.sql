@@ -1,0 +1,11 @@
+-- Two kinds of holdout, and the record has to say which it was.
+--
+-- §7.49.140 planted changes and asked the policy gate whether it refused them. That tests the
+-- bundle. A reviewer holdout plants a change that a person would reject and asks a *reviewer model*
+-- whether it rejects it, which tests the judgement rather than the gate (plan §7.49.187).
+--
+-- The two runs are the same shape — cases, caught, missed, verdict — so they share the table and
+-- differ in `kind`. A review that requires a holdout cites a run by identifier either way, and an
+-- approval that cited a gate run when the process asked for a reviewer run would be citing the
+-- wrong measurement, so the column is read and not merely stored.
+ALTER TABLE holdout_runs ADD COLUMN kind TEXT NOT NULL DEFAULT 'gate';
