@@ -7,4 +7,4 @@
 --
 -- The default is the value the single deadline had, so a peer paired before this migration behaves
 -- exactly as it did.
-ALTER TABLE peer_hubs ADD COLUMN deadline_secs INTEGER NOT NULL DEFAULT 900;
+ALTER TABLE peer_hubs ADD COLUMN deadline_secs BIGINT NOT NULL DEFAULT 900;

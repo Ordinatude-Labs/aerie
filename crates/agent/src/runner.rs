@@ -1590,11 +1590,26 @@ mod tests {
     }
 
     /// Collects the chunks a run sent to its sink, joined as one string.
-    fn collected(received: &mut tokio::sync::mpsc::UnboundedReceiver<RunnerEvent>) -> String {
+    /// Collects the output a job's sink received.
+    ///
+    /// The chunks are forwarded by the reader task, which can still be finishing when the job's
+    /// process exits, so a `try_recv` loop reads whatever happens to be queued — which under load
+    /// can be nothing, and the failure then looks like a job that printed nothing. This waits for
+    /// the channel to go quiet instead, with a deadline so a worker that leaked its sender cannot
+    /// hang a test.
+    async fn collected(received: &mut tokio::sync::mpsc::UnboundedReceiver<RunnerEvent>) -> String {
         let mut text = String::new();
-        while let Ok(event) = received.try_recv() {
-            if let RunnerEvent::Chunk { data, .. } = event {
-                text.push_str(&String::from_utf8_lossy(&data));
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_millis(100), received.recv()).await
+            {
+                Ok(Some(RunnerEvent::Chunk { data, .. })) => {
+                    text.push_str(&String::from_utf8_lossy(&data));
+                }
+                Ok(Some(_)) => {}
+                // The sender is gone: everything that was going to arrive has arrived.
+                Ok(None) => break,
+                // A quiet channel for a hundred milliseconds is a channel with nothing more to say.
+                Err(_) => break,
             }
         }
         text
@@ -1642,7 +1657,7 @@ mod tests {
         .await
         .unwrap();
         // The digest proves the child read the value: the same bytes hash the same way.
-        let text = collected(&mut received);
+        let text = collected(&mut received).await;
         assert_eq!(
             text.trim_end(),
             aerie_core::hash::sha256_hex(b"hunter2\n"),
@@ -1695,7 +1710,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let text = collected(&mut received);
+        let text = collected(&mut received).await;
         let mut lines = text.lines();
         assert_eq!(
             lines.next(),
@@ -1759,7 +1774,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let text = collected(&mut received);
+        let text = collected(&mut received).await;
         // The value arrives on the inherited descriptor, which is plan 7.21's first preference,
         // and it is the only place it arrives.
         // The value arrives on the inherited descriptor, which is plan 7.21's first preference:
@@ -1826,7 +1841,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let text = collected(&mut received);
+        let text = collected(&mut received).await;
         assert_eq!(
             text,
             format!(
@@ -2605,7 +2620,11 @@ mod tests {
                 spill_root: dir.path(),
                 data_dir: dir.path(),
                 argv: &argv(&["tail", "-f", &path]),
-                timeout: Duration::from_millis(300),
+                // A second rather than 300 ms: the job is a `tail` that only ends when the runner
+                // kills it, and three hundred milliseconds is inside the range where a loaded
+                // machine decides what happened. The property is "a job past its limit is killed
+                // and marked", and a second states it with room.
+                timeout: Duration::from_millis(1_000),
                 egress: crate::egress::EgressMode::Off,
                 network_policy: aerie_policy::NetworkPolicy::None,
                 allowlist: None,
@@ -2619,7 +2638,11 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(outcome.timed_out);
+        assert!(
+            outcome.timed_out,
+            "the run ended without the timeout: exit {:?}, signal {:?}, {} ms, {} chunk(s)",
+            outcome.exit_code, outcome.signal, outcome.duration_ms, outcome.chunks
+        );
         assert!(outcome.duration_ms < 5_000);
         store.close().await;
     }

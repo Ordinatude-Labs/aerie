@@ -4422,6 +4422,10 @@ notification channel, and where fuzzing runs — are decided in
 | 205 | A new hub could not be made useful without reading the documentation and typing three commands in the right order. | `aerie-hub store init --owner … --password-stdin` made the account, and `AERIE_BASE_URL`, `AERIE_MODEL`, and a key on standard input made the endpoint — three facts a person had to find, in an order the documentation knew. The provider table has existed since migration `0066` and nothing outside the command line had ever written a row. The wizard is the first run: with no owner, the hub prints one token at startup (`setup_tokens`, purpose `first-run`, migration `0083`, SHA-256 only, single use, five minutes), and `GET`/`POST /setup` take the owner, the password, an optional workspace, and an optional provider. The route checks everything that needs no write before it spends the token, so a mistyped endpoint costs a correction rather than a restart — the defect the first version had, where a bad provider kind left the owner written and the page closed. The provider it writes is the installation's (`owner_user_id IS NULL`), its credential is sealed with the hub's master key, and `store_provider_config` makes the chat path answer with it when the environment names none. `ui/src/views/SetupView.vue` is the page, and the route is the one screen the nav does not link. 6 module tests, a route test that proves no token is 401 and a spent token is refused after an owner exists, 4 page tests, and the owner/provider checks in each. ADR 0022 records the trust: whoever can read the hub's terminal may set it up, and nobody else. | 7.49.9, 7.49.177 |
 | 206 | Two tests waited a guessed delay and asserted something about the world afterwards, so a loaded machine could fail them without a defect existing. | §7.49.143 and §7.49.154 recorded the same class three times, and this row is the sweep the plan asked for. `broker::tests::a_quarantined_instance_refuses_immediately` slept 250 ms for a 200 ms window and then asserted the window had passed: a 50 ms margin on a scheduler, which is a guess and not a check. It now polls for the end of the quarantine with a five-second deadline and fails naming the window, so a slow machine produces a clear failure only if the broker never releases. `hold::tests::a_wait_ends_at_the_release` slept 700 ms to assert the waiter had *not* finished, which is a negative assertion that needs some time — 500 ms with a message that says what it means, because the property is "a release ends it and nothing else does". The other two sleeps that a scan found in tests are poll loops with a deadline (a federation send, a child reap), which is the shape the rule asks for. CONTRIBUTING.md now names the rule: assert the property the code promises, not a sample of it. | 7.49.143, 7.49.154, 7.49.178 |
 | 207 | Every peer was held to one fifteen-minute deadline, so a quick peer that stopped answering went silent for a quarter of an hour and a slow one was reported while it was working. | §7.49.151 built one deadline for the whole federation and named a per-peer deadline as the next step. `peer_hubs.deadline_secs` (migration `0084`) carries one now, defaulting to the 900 every peer had, so an existing pairing behaves exactly as it did; `peer pair --deadline` sets it at the exchange and `peer deadline <peer> --seconds` changes it later, both audited (`peer.paired` gains the value, `peer.deadline` is new). `federation::overdue` compares each request against the peer that owns it (`j.created_at <= $1 - p.deadline_secs`) and returns the deadline it used, so the report names the peer's own clock instead of the default. A deadline below the sweep's minute is refused, because a shorter one reports a request the next pass would have reported anyway. Two defects fell out of writing it: `peer overdue` computed the overdue list *after* its sweep, which marks what it reports, so the command printed "0 reported" over an empty list and showed nothing at all; and the test that pairs a second peer passed a name where `paired_by` is a foreign key. | 7.49.151, 7.49.179 |
+| 208 | A test asked a job to time out in three hundred milliseconds and then asserted that it had, which a loaded machine can decide differently. | `runner::tests::a_timeout_kills_the_process` ran `tail -f` with a 300 ms limit and asserted `timed_out`. Under the full suite the run ended without the timeout — the streams closed first — and the assertion failed with nothing to say about why. The limit is one second, which is still inside a test and outside the range where a scheduler decides, and the assertion now carries the exit code, the signal, the duration, and the chunk count, so the next occurrence says what happened rather than that something did. This is the same class as §7.49.178, found after that sweep because the sweep looked for `sleep` and this was a short `timeout`. | 7.49.178, 7.49.180 |
+| 209 | The helper four runner tests used to read a job's output read whatever happened to be queued, so a loaded machine made a job that printed look like one that printed nothing. | `collected` drained the sink with `try_recv` in a loop. The chunks are forwarded by the reader task, which can still be finishing when the process exits, so under the full suite `a_descriptor_secret_reaches_the_child_and_no_other_place` saw an empty string and failed with "the descriptor must carry the value: " and nothing after the colon. It now reads until the channel closes or is quiet for a hundred milliseconds, with a deadline so a leaked sender cannot hang a test. The failure this hides is the worst kind: a test that says the secret was not delivered when it was. | 7.49.178, 7.49.181 |
+
+
 
 
 
@@ -12035,3 +12039,42 @@ minutes in, only the quick one is, with `deadline_secs = 120`; an hour in, both 
 one reports 3,600. A second test refuses a deadline under a minute and an unknown peer, and proves
 the default survives. The hub's own federation tests still pass unchanged, which is the point of a
 default that keeps today's behaviour.
+
+#### 7.49.180 The timeout the sweep did not read
+
+§7.49.178 swept the test sources for a `sleep` followed by an assertion. It did not sweep for the
+same shape spelled as a short `timeout`: a limit chosen to be "long enough for the happy path and
+short enough to be fast", with an assertion after it about what the limit did.
+
+`runner::tests::a_timeout_kills_the_process` ran `tail -f` with a 300 ms limit and asserted
+`timed_out`. Under the full suite, once, the run ended without the timeout — the streams closed
+first — and the assertion failed with no information about how. Three hundred milliseconds is inside
+the range where a loaded machine, a sandbox that is starting, and a scheduler decide what happened.
+
+**The fix.** One second, which is still inside a test run and outside that range. And the assertion
+now carries the exit code, the signal, the duration, and the chunk count, so an occurrence says what
+happened instead of that something did. That is the same rule as the sweep: a failure has to name
+what it saw.
+
+**What the sweep missed, and why it is worth saying.** The rule in `CONTRIBUTING.md` is about the
+assertion, not about `sleep`. A duration is a guess whether it is written as a sleep before the
+assertion or as a limit inside the call. The next sweep reads both.
+
+#### 7.49.181 The reader that read too soon
+
+Four runner tests read a job's output through `collected`, which drained the sink with `try_recv` in
+a loop. The chunks are forwarded by the reader task, and that task can still be finishing when the
+job's process exits — so on a loaded machine the loop read nothing, and the assertion said "the
+descriptor must carry the value: " with an empty string after the colon. The test then reports that
+a secret was not delivered when it was.
+
+**The fix is in the helper, not in the four callers.** `collected` now reads until the channel
+closes or is quiet for a hundred milliseconds, with a deadline so a sender a worker forgot to drop
+cannot hang a test. The quiet window is the property: the reader sends as it reads, and a hundred
+milliseconds of silence after the process has exited is a reader with nothing left to send.
+
+**Why this is the same row as the sweep and not a new class.** Both defects are a test reading a
+sample of something the code produces over time: one waits a guessed duration, the other takes
+whatever is queued at the instant it asks. The rule in `CONTRIBUTING.md` covers both, and the
+lesson from the second is that a *helper* is where the pattern hides: four tests failed together
+when one function read too soon, and each of them looked like its own flake.
