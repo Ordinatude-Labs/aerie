@@ -4421,6 +4421,8 @@ notification channel, and where fuzzing runs — are decided in
 | 204 | The only way to add a secret provider was a command line on the hub's machine, and the reason was a write the admin surface refuses. | Phase 4's row stayed `partial` for this: every backend was built and a provider could be added only by typing a long `aerie-hub secret add` where the hub runs. The refusal was right — a tab that could add a provider could point every later request at somebody else's host — so the answer is not to trust the tab but to move the consent. `aerie-hub secret setup-token <name> --kind <kind>` prints one value once; `secret_setup_tokens` (migration `0082`) holds its SHA-256, the provider and the kind it may create, its expiry, and whether it was spent. `POST /admin/providers` is the single write on the HTTP admin surface and requires the admin key and `X-Aerie-Setup-Token`; the spend is one conditional `UPDATE` (`… used_at IS NULL AND expires_at > $4`), so two tabs submitting at once cannot both succeed, and the token lives five minutes. The credential is sealed with the hub's master key before the row is written (a hub with no key refuses rather than making one, which would orphan every sealed credential it holds), and the answer carries the provider's public fields and never the credential. `ProviderForm.vue` sits behind an "Add a provider" button, cannot be sent without a token, and wipes its copy of the credential when the hub accepts. 6 store tests, 3 route tests that include a token for another provider, a body that is not a provider, and a second use of the same token, and 5 UI tests including one that the form is not on the page until it is asked for. ADR 0021 records the decision and why the tab is still not trusted. | 7.49.118, 7.49.128, 7.49.176 |
 | 205 | A new hub could not be made useful without reading the documentation and typing three commands in the right order. | `aerie-hub store init --owner … --password-stdin` made the account, and `AERIE_BASE_URL`, `AERIE_MODEL`, and a key on standard input made the endpoint — three facts a person had to find, in an order the documentation knew. The provider table has existed since migration `0066` and nothing outside the command line had ever written a row. The wizard is the first run: with no owner, the hub prints one token at startup (`setup_tokens`, purpose `first-run`, migration `0083`, SHA-256 only, single use, five minutes), and `GET`/`POST /setup` take the owner, the password, an optional workspace, and an optional provider. The route checks everything that needs no write before it spends the token, so a mistyped endpoint costs a correction rather than a restart — the defect the first version had, where a bad provider kind left the owner written and the page closed. The provider it writes is the installation's (`owner_user_id IS NULL`), its credential is sealed with the hub's master key, and `store_provider_config` makes the chat path answer with it when the environment names none. `ui/src/views/SetupView.vue` is the page, and the route is the one screen the nav does not link. 6 module tests, a route test that proves no token is 401 and a spent token is refused after an owner exists, 4 page tests, and the owner/provider checks in each. ADR 0022 records the trust: whoever can read the hub's terminal may set it up, and nobody else. | 7.49.9, 7.49.177 |
 | 206 | Two tests waited a guessed delay and asserted something about the world afterwards, so a loaded machine could fail them without a defect existing. | §7.49.143 and §7.49.154 recorded the same class three times, and this row is the sweep the plan asked for. `broker::tests::a_quarantined_instance_refuses_immediately` slept 250 ms for a 200 ms window and then asserted the window had passed: a 50 ms margin on a scheduler, which is a guess and not a check. It now polls for the end of the quarantine with a five-second deadline and fails naming the window, so a slow machine produces a clear failure only if the broker never releases. `hold::tests::a_wait_ends_at_the_release` slept 700 ms to assert the waiter had *not* finished, which is a negative assertion that needs some time — 500 ms with a message that says what it means, because the property is "a release ends it and nothing else does". The other two sleeps that a scan found in tests are poll loops with a deadline (a federation send, a child reap), which is the shape the rule asks for. CONTRIBUTING.md now names the rule: assert the property the code promises, not a sample of it. | 7.49.143, 7.49.154, 7.49.178 |
+| 207 | Every peer was held to one fifteen-minute deadline, so a quick peer that stopped answering went silent for a quarter of an hour and a slow one was reported while it was working. | §7.49.151 built one deadline for the whole federation and named a per-peer deadline as the next step. `peer_hubs.deadline_secs` (migration `0084`) carries one now, defaulting to the 900 every peer had, so an existing pairing behaves exactly as it did; `peer pair --deadline` sets it at the exchange and `peer deadline <peer> --seconds` changes it later, both audited (`peer.paired` gains the value, `peer.deadline` is new). `federation::overdue` compares each request against the peer that owns it (`j.created_at <= $1 - p.deadline_secs`) and returns the deadline it used, so the report names the peer's own clock instead of the default. A deadline below the sweep's minute is refused, because a shorter one reports a request the next pass would have reported anyway. Two defects fell out of writing it: `peer overdue` computed the overdue list *after* its sweep, which marks what it reports, so the command printed "0 reported" over an empty list and showed nothing at all; and the test that pairs a second peer passed a name where `paired_by` is a foreign key. | 7.49.151, 7.49.179 |
+
 
 
 
@@ -11997,3 +11999,39 @@ it waited and why that duration is the property rather than a guess.
 shared database is its own source of flakes, and the four that remain are the ones a person looked
 at. Nor does it add a lint: refusing `sleep` in a test would refuse the one case above that needs
 it, and the rule is about what the assertion says, which no regex reads.
+
+#### 7.49.179 The deadline nobody could set
+
+§7.49.151 gave every peer one deadline: fifteen minutes, one constant, one sweep. The row said the
+next step was a deadline per peer, because a hub in the same rack and a hub across an ocean are not
+the same wait. With one clock, either the quick peer is reported while it is working or the slow one
+is left silent for a quarter of an hour after it has stopped answering, and the operator learns to
+ignore the report.
+
+**The column.** `peer_hubs.deadline_secs` (migration `0084`) carries 900 by default, which is the
+value every peer had, so a pairing made before this migration behaves exactly as it did. A deadline
+below the sweep's minute is refused: the sweep runs once a minute, so a shorter one reports a
+request the next pass would have reported anyway, and a zero reports every request the moment it is
+made.
+
+**The comparison is per row.** `federation::overdue` no longer takes a deadline; it joins the peer
+and compares `j.created_at <= $1 - p.deadline_secs`. It also returns the deadline it used, so the
+notification and the audit row name the peer's own clock rather than a constant — a person reading
+"has not answered in 2 minutes" needs to know which clock that was.
+
+**Two commands.** `peer pair --deadline` sets it at the exchange, which is when a person knows what
+the peer is, and `peer deadline <peer> --seconds` changes it later. Both are audited: `peer.paired`
+now carries the value, and `peer.deadline` is a new row.
+
+**Two defects found on the way.** `peer overdue` listed the requests *after* calling the sweep, and
+the sweep marks what it reports as reported — so the command printed "0 reported" over an empty list
+and showed nothing. The list now comes first and the sweep after it, and the audit row carries both
+counts. And the test that pairs a second peer passed a name where `paired_by` is a foreign key to
+`users`, which the database refused, which is what a foreign key is for.
+
+**What the tests prove.** A store test pairs a quick peer at 120 seconds, gives the existing one
+3,600, records one request for each, and checks three moments: a minute in, neither is late; two
+minutes in, only the quick one is, with `deadline_secs = 120`; an hour in, both are, and the slow
+one reports 3,600. A second test refuses a deadline under a minute and an unknown peer, and proves
+the default survives. The hub's own federation tests still pass unchanged, which is the point of a
+default that keeps today's behaviour.

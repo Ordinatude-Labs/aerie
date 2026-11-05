@@ -549,6 +549,17 @@ pub enum PeerAction {
         /// The peer's Ed25519 verifying key, as 64 hex characters.
         #[arg(long)]
         public_key: String,
+        /// How long this peer's requests may wait for an answer before somebody is told.
+        #[arg(long, value_name = "SECONDS", default_value_t = aerie_store::federation::DEFAULT_DEADLINE_SECS)]
+        deadline: i64,
+    },
+    /// Change how long one peer's requests may wait.
+    Deadline {
+        /// The peer identifier.
+        peer: String,
+        /// The deadline, in seconds. The sweep runs once a minute, so this is at least 60.
+        #[arg(long, value_name = "SECONDS")]
+        seconds: i64,
     },
     /// List a team's peers, with the fingerprint of each key.
     List {
@@ -3608,10 +3619,18 @@ async fn run_peer(
             team,
             endpoint,
             public_key,
+            deadline,
         } => {
             let team_id = aerie_store::teams::resolve(pool, &team).await?;
-            let peer = aerie_store::federation::pair(pool, &team_id, &endpoint, &public_key, actor)
-                .await?;
+            let peer = aerie_store::federation::pair_with_deadline(
+                pool,
+                &team_id,
+                &endpoint,
+                &public_key,
+                actor,
+                deadline,
+            )
+            .await?;
             append_audit(
                 pool,
                 Some(actor),
@@ -3624,10 +3643,27 @@ async fn run_peer(
                     // The fingerprint and never the key: a fingerprint is what a person
                     // reads out loud to confirm a pairing, and the key is long.
                     "fingerprint": peer.fingerprint,
+                    "deadline_secs": peer.deadline_secs,
                 }),
             )
             .await?;
-            println!("{}\t{}\t{}", peer.id, peer.endpoint, peer.fingerprint);
+            println!(
+                "{}\t{}\t{}\t{} seconds",
+                peer.id, peer.endpoint, peer.fingerprint, peer.deadline_secs
+            );
+            Ok(())
+        }
+        PeerAction::Deadline { peer, seconds } => {
+            let peer = aerie_store::federation::set_deadline(pool, &peer, seconds).await?;
+            append_audit(
+                pool,
+                Some(actor),
+                None,
+                "peer.deadline",
+                &json!({"peer": peer.id, "deadline_secs": peer.deadline_secs}),
+            )
+            .await?;
+            println!("{}\t{} seconds", peer.id, peer.deadline_secs);
             Ok(())
         }
         PeerAction::List { team } => {
@@ -3787,25 +3823,27 @@ async fn run_peer(
         }
         PeerAction::Overdue => {
             let now = aerie_core::now_unix();
+            // The list comes first. The sweep marks what it reports as reported, so asking for
+            // overdue requests after it would print nothing — which is what this command did until
+            // a run printed "0 reported" over an empty list.
+            let late = aerie_store::federation::overdue(pool, now).await?;
             let reported = crate::federation::sweep(pool, now).await?;
             append_audit(
                 pool,
                 Some(actor),
                 None,
                 "peer.overdue_checked",
-                &json!({"reported": reported}),
+                &json!({"reported": reported, "listed": late.len()}),
             )
             .await?;
-            for request in
-                aerie_store::federation::overdue(pool, now, crate::federation::DEADLINE_SECS)
-                    .await?
-            {
+            for request in late {
                 println!(
-                    "{}\t{}\t{}\t{} seconds",
+                    "{}\t{}\t{}\t{} seconds of {}",
                     request.origin_job,
                     request.peer_hub_id,
                     request.remote_job.unwrap_or_else(|| "-".to_owned()),
-                    now.saturating_sub(request.created_at)
+                    now.saturating_sub(request.created_at),
+                    request.deadline_secs
                 );
             }
             println!("{reported} reported");

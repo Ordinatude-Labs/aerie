@@ -515,13 +515,6 @@ pub async fn announce(
     });
 }
 
-/// How long a request may wait for an answer before somebody is told.
-///
-/// Fifteen minutes is longer than a command takes and shorter than a working afternoon. A peer
-/// that is switched off for a day produces one report per request rather than a stream of them,
-/// because the report is written once.
-pub const DEADLINE_SECS: i64 = 900;
-
 /// How often the serving hub looks for a request past its deadline.
 pub const PERIOD: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -541,7 +534,7 @@ pub const PERIOD: std::time::Duration = std::time::Duration::from_secs(60);
 /// Returns the store error when the query or a write fails. One request that loses a race to
 /// another sweep is skipped rather than failing the pass.
 pub async fn sweep(pool: &AnyPool, now: i64) -> Result<usize> {
-    let late = aerie_store::federation::overdue(pool, now, DEADLINE_SECS).await?;
+    let late = aerie_store::federation::overdue(pool, now).await?;
     let mut reported = 0;
     for request in late {
         if !aerie_store::federation::mark_overdue(pool, &request.peer_job_id, now).await? {
@@ -551,7 +544,7 @@ pub async fn sweep(pool: &AnyPool, now: i64) -> Result<usize> {
             "peer {} has not answered the request {} in {} minutes",
             request.peer_hub_id,
             request.origin_job,
-            DEADLINE_SECS / 60
+            request.deadline_secs / 60
         );
         let note = crate::notify::Notification::new(
             "peer_job.overdue",
@@ -575,7 +568,7 @@ pub async fn sweep(pool: &AnyPool, now: i64) -> Result<usize> {
                 "origin_job": request.origin_job,
                 "remote_job": request.remote_job,
                 "waiting_since": request.created_at,
-                "deadline_secs": DEADLINE_SECS,
+                "deadline_secs": request.deadline_secs,
             }),
         )
         .await?;
@@ -655,7 +648,7 @@ mod tests {
         // Backdated, because the deadline is about waiting and no test waits fifteen minutes.
         sqlx::query("UPDATE peer_jobs SET created_at = $2 WHERE id = $1")
             .bind(&request.id)
-            .bind(aerie_core::now_unix() - DEADLINE_SECS - 1)
+            .bind(aerie_core::now_unix() - aerie_store::federation::DEFAULT_DEADLINE_SECS - 1)
             .execute(store.pool())
             .await
             .unwrap();

@@ -56,7 +56,21 @@ pub struct Peer {
     pub revoked: bool,
     /// When a verified message last arrived.
     pub last_seen_at: Option<i64>,
+    /// How long its requests may wait for an answer before somebody is told, in seconds.
+    pub deadline_secs: i64,
 }
+
+/// The deadline a peer gets when it is paired and nobody says otherwise.
+///
+/// Fifteen minutes is what every peer had before a peer could carry its own: longer than a command
+/// takes and shorter than a working afternoon.
+pub const DEFAULT_DEADLINE_SECS: i64 = 900;
+
+/// The shortest deadline a peer may carry.
+///
+/// A minute is the sweep's period, so a shorter deadline would report a request the next pass would
+/// have reported anyway, and a zero would report every request the moment it is made.
+pub const MIN_DEADLINE_SECS: i64 = 60;
 
 /// True when the endpoint is safe to send a signed message to.
 ///
@@ -93,6 +107,31 @@ pub async fn pair(
     public_key: &str,
     paired_by: &str,
 ) -> Result<Peer> {
+    pair_with_deadline(
+        pool,
+        team_id,
+        endpoint,
+        public_key,
+        paired_by,
+        DEFAULT_DEADLINE_SECS,
+    )
+    .await
+}
+
+/// Pairs one peer with a deadline of its own.
+///
+/// # Errors
+///
+/// As [`pair`], plus [`AerieError::Invalid`] for a deadline below [`MIN_DEADLINE_SECS`].
+pub async fn pair_with_deadline(
+    pool: &AnyPool,
+    team_id: &str,
+    endpoint: &str,
+    public_key: &str,
+    paired_by: &str,
+    deadline_secs: i64,
+) -> Result<Peer> {
+    check_deadline(deadline_secs)?;
     let endpoint = endpoint.trim().trim_end_matches('/');
     if !transport_safe(endpoint) {
         return Err(AerieError::Invalid(format!(
@@ -125,8 +164,9 @@ pub async fn pair(
     let paired_at = now_unix();
     sqlx::query(
         "INSERT INTO peer_hubs \
-         (id, team_id, endpoint, public_key, fingerprint, paired_by, paired_at, state) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 'active')",
+         (id, team_id, endpoint, public_key, fingerprint, paired_by, paired_at, state, \
+          deadline_secs) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'active', $8)",
     )
     .bind(&id)
     .bind(team_id)
@@ -135,6 +175,7 @@ pub async fn pair(
     .bind(&fingerprint)
     .bind(paired_by)
     .bind(paired_at)
+    .bind(deadline_secs)
     .execute(pool)
     .await?;
     Ok(Peer {
@@ -145,7 +186,39 @@ pub async fn pair(
         fingerprint,
         revoked: false,
         last_seen_at: None,
+        deadline_secs,
     })
+}
+
+/// Refuses a deadline outside the bounds a peer may carry.
+fn check_deadline(deadline_secs: i64) -> Result<()> {
+    if deadline_secs < MIN_DEADLINE_SECS {
+        return Err(AerieError::Invalid(format!(
+            "a deadline of {deadline_secs} seconds is shorter than the {MIN_DEADLINE_SECS} a peer \
+             may carry; the sweep runs once a minute"
+        )));
+    }
+    Ok(())
+}
+
+/// Sets how long one peer's requests may wait, and returns the peer.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a deadline below [`MIN_DEADLINE_SECS`], and
+/// [`AerieError::NotFound`] when no peer has that identifier.
+pub async fn set_deadline(pool: &AnyPool, peer_id: &str, deadline_secs: i64) -> Result<Peer> {
+    check_deadline(deadline_secs)?;
+    let changed = sqlx::query("UPDATE peer_hubs SET deadline_secs = $2 WHERE id = $1")
+        .bind(peer_id)
+        .bind(deadline_secs)
+        .execute(pool)
+        .await?
+        .rows_affected();
+    if changed == 0 {
+        return Err(AerieError::NotFound(format!("the peer {peer_id}")));
+    }
+    self::peer(pool, peer_id).await
 }
 
 /// Returns the peers of one team.
@@ -155,7 +228,8 @@ pub async fn pair(
 /// Returns [`AerieError::Storage`] when a query fails.
 pub async fn peers(pool: &AnyPool, team_id: &str) -> Result<Vec<Peer>> {
     let rows = sqlx::query(
-        "SELECT id, team_id, endpoint, public_key, fingerprint, state, last_seen_at \
+        "SELECT id, team_id, endpoint, public_key, fingerprint, state, last_seen_at, \
+                deadline_secs \
          FROM peer_hubs WHERE team_id = $1 ORDER BY paired_at, id",
     )
     .bind(team_id)
@@ -177,7 +251,8 @@ pub async fn peers(pool: &AnyPool, team_id: &str) -> Result<Vec<Peer>> {
 /// [`AerieError::Storage`] when the query fails.
 pub async fn peer(pool: &AnyPool, peer_id: &str) -> Result<Peer> {
     let row = sqlx::query(
-        "SELECT id, team_id, endpoint, public_key, fingerprint, state, last_seen_at \
+        "SELECT id, team_id, endpoint, public_key, fingerprint, state, last_seen_at, \
+                deadline_secs \
          FROM peer_hubs WHERE id = $1",
     )
     .bind(peer_id)
@@ -289,7 +364,8 @@ pub async fn record_outbound(
 pub async fn peer_by_fingerprint(pool: &AnyPool, fingerprint: &str) -> Result<Peer> {
     let fingerprint = fingerprint.trim().to_ascii_lowercase();
     let row = sqlx::query(
-        "SELECT id, team_id, endpoint, public_key, fingerprint, state, last_seen_at \
+        "SELECT id, team_id, endpoint, public_key, fingerprint, state, last_seen_at, \
+                deadline_secs \
          FROM peer_hubs WHERE fingerprint = $1",
     )
     .bind(&fingerprint)
@@ -514,6 +590,8 @@ pub struct Overdue {
     pub remote_job: Option<String>,
     /// When the request was made.
     pub created_at: i64,
+    /// The deadline the peer that owns it carries, in seconds.
+    pub deadline_secs: i64,
 }
 
 /// Returns the requests that have waited past their deadline and have not been reported.
@@ -529,16 +607,21 @@ pub struct Overdue {
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
-pub async fn overdue(pool: &AnyPool, now: i64, deadline_secs: i64) -> Result<Vec<Overdue>> {
-    let cutoff = now.saturating_sub(deadline_secs);
+pub async fn overdue(pool: &AnyPool, now: i64) -> Result<Vec<Overdue>> {
+    // The comparison is per row, against the peer that owns the request. One clock for every peer
+    // is what §7.49.151 had, and it means a peer in the same rack is reported while it is working
+    // or a slow one is left silent for a quarter of an hour.
     let rows = sqlx::query(
-        "SELECT j.id, j.peer_hub_id, j.origin_job, j.remote_job, j.created_at \
-         FROM peer_jobs j LEFT JOIN peer_job_results r ON r.peer_job_id = j.id \
+        "SELECT j.id, j.peer_hub_id, j.origin_job, j.remote_job, j.created_at, \
+                p.deadline_secs \
+         FROM peer_jobs j \
+         JOIN peer_hubs p ON p.id = j.peer_hub_id \
+         LEFT JOIN peer_job_results r ON r.peer_job_id = j.id \
          WHERE j.state = 'accepted' AND j.remote_job IS NOT NULL AND r.peer_job_id IS NULL \
-           AND j.overdue_notified_at IS NULL AND j.created_at <= $1 \
+           AND j.overdue_notified_at IS NULL AND j.created_at <= $1 - p.deadline_secs \
          ORDER BY j.created_at, j.id",
     )
-    .bind(cutoff)
+    .bind(now)
     .fetch_all(pool)
     .await?;
     rows.iter()
@@ -549,6 +632,7 @@ pub async fn overdue(pool: &AnyPool, now: i64, deadline_secs: i64) -> Result<Vec
                 origin_job: row.try_get("origin_job")?,
                 remote_job: row.try_get("remote_job")?,
                 created_at: row.try_get("created_at")?,
+                deadline_secs: row.try_get("deadline_secs")?,
             })
         })
         .collect()
@@ -790,6 +874,7 @@ fn row_to_peer(row: &sqlx::any::AnyRow) -> Result<Peer> {
         fingerprint: row.try_get("fingerprint")?,
         revoked: state == "revoked",
         last_seen_at: row.try_get("last_seen_at")?,
+        deadline_secs: row.try_get("deadline_secs")?,
     })
 }
 
@@ -1203,9 +1288,9 @@ mod tests {
 
         let now = now_unix();
         // Nothing is past its deadline yet: every row was written this second.
-        assert!(overdue(store.pool(), now, 900).await.unwrap().is_empty());
+        assert!(overdue(store.pool(), now).await.unwrap().is_empty());
 
-        let late = overdue(store.pool(), now + 901, 900).await.unwrap();
+        let late = overdue(store.pool(), now + 901).await.unwrap();
         assert_eq!(late.len(), 1, "the overdue list is wrong: {late:?}");
         assert_eq!(late[0].origin_job, "origin-waiting");
         assert_eq!(late[0].peer_job_id, waiting.id);
@@ -1213,19 +1298,110 @@ mod tests {
         // Two sweeps that see the same request do not both report it.
         assert!(mark_overdue(store.pool(), &waiting.id, now).await.unwrap());
         assert!(!mark_overdue(store.pool(), &waiting.id, now).await.unwrap());
-        assert!(
-            overdue(store.pool(), now + 901, 900)
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        assert!(overdue(store.pool(), now + 901).await.unwrap().is_empty());
 
         // And the answered row is never a candidate however long it waits.
         let much_later = now + 86_400;
-        let late = overdue(store.pool(), much_later, 900).await.unwrap();
+        let late = overdue(store.pool(), much_later).await.unwrap();
         assert!(
             late.iter().all(|row| row.origin_job != "origin-answered"),
             "an answered request was reported as overdue: {late:?}"
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn one_peer_past_its_own_deadline_while_another_is_not() {
+        // The whole point of a deadline per peer: a quick peer that stops answering is reported
+        // while a slow one is still working, and one clock for both cannot do that.
+        let (store, team, _signing, paired) = fixture().await;
+        let quick_key = aerie_core::hash::hex_encode(
+            SigningKey::from_bytes(&[9u8; 32])
+                .verifying_key()
+                .as_bytes(),
+        );
+        // `paired_by` is a foreign key to `users`, so it is the owner's identifier and not a name.
+        let actor = crate::current_owner(store.pool())
+            .await
+            .unwrap()
+            .user_id
+            .to_string();
+        let quick = pair_with_deadline(
+            store.pool(),
+            &team,
+            "https://quick.example",
+            &quick_key,
+            &actor,
+            120,
+        )
+        .await
+        .unwrap();
+        // The fixture peer already exists with the default; give it a long one.
+        let slow = set_deadline(store.pool(), &paired.id, 3_600).await.unwrap();
+        assert_eq!(slow.deadline_secs, 3_600);
+        assert_eq!(quick.deadline_secs, 120);
+
+        record_outbound(
+            store.pool(),
+            &quick.id,
+            "origin-quick",
+            "job.run",
+            "{}",
+            &serde_json::json!({"job": "remote-quick"}),
+        )
+        .await
+        .unwrap();
+        record_outbound(
+            store.pool(),
+            &slow.id,
+            "origin-slow",
+            "job.run",
+            "{}",
+            &serde_json::json!({"job": "remote-slow"}),
+        )
+        .await
+        .unwrap();
+
+        let now = now_unix();
+        // A minute in, neither peer has passed its own clock.
+        assert_eq!(
+            overdue(store.pool(), now + 60).await.unwrap().len(),
+            0,
+            "a request inside its peer's deadline was reported"
+        );
+        // Two minutes in, only the quick peer has.
+        let late = overdue(store.pool(), now + 121).await.unwrap();
+        assert_eq!(late.len(), 1, "{late:?}");
+        assert_eq!(late[0].origin_job, "origin-quick");
+        assert_eq!(
+            late[0].deadline_secs, 120,
+            "the report names the peer's own clock"
+        );
+
+        // An hour later the slow peer has passed its own clock too, and the value reported is
+        // the one that peer carries rather than the default.
+        let late = overdue(store.pool(), now + 4_000).await.unwrap();
+        assert_eq!(late.len(), 2, "{late:?}");
+        let slow_row = late
+            .iter()
+            .find(|row| row.origin_job == "origin-slow")
+            .expect("the slow peer is late");
+        assert_eq!(slow_row.deadline_secs, 3_600);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_deadline_shorter_than_the_sweep_is_refused() {
+        let (store, _team, _signing, paired) = fixture().await;
+        assert!(set_deadline(store.pool(), &paired.id, 30).await.is_err());
+        assert!(
+            set_deadline(store.pool(), "no-such-peer", 600)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            peer(store.pool(), &paired.id).await.unwrap().deadline_secs,
+            DEFAULT_DEADLINE_SECS
         );
         store.close().await;
     }
