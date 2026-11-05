@@ -1,4 +1,4 @@
-//! Tokens that let one browser form create one provider, once.
+//! Tokens that let one browser form do one thing a tab is not trusted with, once.
 //!
 //! The admin routes are reads because a browser tab is the easiest thing in this system to leave
 //! open, and the two writes that matter are the ones that hand over a value and the ones that
@@ -18,6 +18,11 @@
 //! The table holds the SHA-256 of the value and not the value ([`crate::enrolment::hash_secret`]),
 //! so a copy of the database is not a set of working tokens.
 //!
+//! The same shape serves two decisions: adding a secret provider (ADR 0021) and the first-run
+//! wizard, which is the one page a hub serves before it has an owner (ADR 0022). They differ only
+//! in what the token names, so they share a table rather than growing a second copy of the same
+//! mechanism with the same defects to find twice.
+//!
 //! [ADR 0016]: ../docs/decisions/0016-secret-provider-interface.md
 
 use aerie_core::{AerieError, Result};
@@ -26,12 +31,44 @@ use sqlx::{AnyPool, Row as _};
 /// How long a setup token may be used, in seconds.
 pub const TTL_SECS: i64 = 300;
 
+/// What one token may do.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Purpose {
+    /// Add one secret provider, named by the token.
+    Provider,
+    /// Complete the first run: the owner account and the installation's model provider.
+    FirstRun,
+}
+
+impl Purpose {
+    /// The stored name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Provider => "provider",
+            Self::FirstRun => "first-run",
+        }
+    }
+
+    /// Reads one, or `None`.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "provider" => Some(Self::Provider),
+            "first-run" => Some(Self::FirstRun),
+            _ => None,
+        }
+    }
+}
+
 /// One issued token, as a listing shows it. The value and its hash are not here.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Issued {
-    /// The provider the token may create.
-    pub provider: String,
-    /// The kind it may create.
+    /// What it may do.
+    pub purpose: Purpose,
+    /// The provider it names, or empty for the first run.
+    pub subject: String,
+    /// The kind it may create, or empty for the first run.
     pub kind: String,
     /// When it was issued, in unix time.
     pub issued_at: i64,
@@ -49,13 +86,17 @@ pub struct Issued {
 /// [`AerieError::Storage`] when the row cannot be written.
 pub async fn issue(
     pool: &AnyPool,
-    provider: &str,
+    purpose: Purpose,
+    subject: &str,
     kind: &str,
     token_hash: &str,
     issued_by: &str,
     now: i64,
 ) -> Result<()> {
-    if provider.trim().is_empty() || kind.trim().is_empty() {
+    // A provider token names what it may create, because a token for "some provider" would let a
+    // mistyped form write under a name that already exists. A first-run token names nothing,
+    // because the hub it belongs to has nothing yet, and the route refuses once an owner exists.
+    if purpose == Purpose::Provider && (subject.trim().is_empty() || kind.trim().is_empty()) {
         return Err(AerieError::Invalid(
             "a setup token names the provider and the kind it may create".to_owned(),
         ));
@@ -66,12 +107,13 @@ pub async fn issue(
         ));
     }
     sqlx::query(
-        "INSERT INTO secret_setup_tokens \
-         (id, provider, kind, token_hash, issued_at, issued_by, expires_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        "INSERT INTO setup_tokens \
+         (id, purpose, subject, kind, token_hash, issued_at, issued_by, expires_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
     )
     .bind(uuid::Uuid::new_v4().to_string())
-    .bind(provider.trim())
+    .bind(purpose.as_str())
+    .bind(subject.trim())
     .bind(kind.trim())
     .bind(token_hash)
     .bind(now)
@@ -95,17 +137,19 @@ pub async fn issue(
 pub async fn consume(
     pool: &AnyPool,
     token_hash: &str,
-    provider: &str,
+    purpose: Purpose,
+    subject: &str,
     kind: &str,
     now: i64,
 ) -> Result<bool> {
     let done = sqlx::query(
-        "UPDATE secret_setup_tokens SET used_at = $5 \
-         WHERE token_hash = $1 AND provider = $2 AND kind = $3 \
-           AND used_at IS NULL AND expires_at > $4",
+        "UPDATE setup_tokens SET used_at = $6 \
+         WHERE token_hash = $1 AND purpose = $2 AND subject = $3 AND kind = $4 \
+           AND used_at IS NULL AND expires_at > $5",
     )
     .bind(token_hash)
-    .bind(provider.trim())
+    .bind(purpose.as_str())
+    .bind(subject.trim())
     .bind(kind.trim())
     .bind(now)
     .bind(now)
@@ -122,7 +166,7 @@ pub async fn consume(
 /// Returns [`AerieError::Storage`] when the query fails.
 pub async fn live(pool: &AnyPool, now: i64) -> Result<Vec<Issued>> {
     let rows = sqlx::query(
-        "SELECT provider, kind, issued_at, expires_at, used_at FROM secret_setup_tokens \
+        "SELECT purpose, subject, kind, issued_at, expires_at, used_at FROM setup_tokens \
          WHERE used_at IS NULL AND expires_at > $1 ORDER BY issued_at DESC",
     )
     .bind(now)
@@ -130,8 +174,10 @@ pub async fn live(pool: &AnyPool, now: i64) -> Result<Vec<Issued>> {
     .await?;
     rows.iter()
         .map(|row| {
+            let purpose: String = row.try_get("purpose")?;
             Ok(Issued {
-                provider: row.try_get("provider")?,
+                purpose: Purpose::parse(&purpose).unwrap_or(Purpose::Provider),
+                subject: row.try_get("subject")?,
                 kind: row.try_get("kind")?,
                 issued_at: row.try_get("issued_at")?,
                 expires_at: row.try_get("expires_at")?,
@@ -150,7 +196,7 @@ pub async fn live(pool: &AnyPool, now: i64) -> Result<Vec<Issued>> {
 ///
 /// Returns [`AerieError::Storage`] when the delete fails.
 pub async fn prune(pool: &AnyPool, now: i64) -> Result<u64> {
-    let gone = sqlx::query("DELETE FROM secret_setup_tokens WHERE expires_at <= $1")
+    let gone = sqlx::query("DELETE FROM setup_tokens WHERE expires_at <= $1")
         .bind(now)
         .execute(pool)
         .await?
@@ -175,29 +221,65 @@ mod tests {
     async fn a_token_is_spent_once_and_only_for_what_it_names() {
         let store = store().await;
         let hash = crate::enrolment::hash_secret("token-one");
-        issue(store.pool(), "vault", "vault", &hash, "owner", 1_000)
-            .await
-            .unwrap();
+        issue(
+            store.pool(),
+            Purpose::Provider,
+            "vault",
+            "vault",
+            &hash,
+            "owner",
+            1_000,
+        )
+        .await
+        .unwrap();
         // Another provider, and another kind, are both refusals and spend nothing.
         assert!(
-            !consume(store.pool(), &hash, "other", "vault", 1_001)
-                .await
-                .unwrap()
+            !consume(
+                store.pool(),
+                &hash,
+                Purpose::Provider,
+                "other",
+                "vault",
+                1_001
+            )
+            .await
+            .unwrap()
         );
         assert!(
-            !consume(store.pool(), &hash, "vault", "age", 1_001)
-                .await
-                .unwrap()
+            !consume(
+                store.pool(),
+                &hash,
+                Purpose::Provider,
+                "vault",
+                "age",
+                1_001
+            )
+            .await
+            .unwrap()
         );
         assert!(
-            consume(store.pool(), &hash, "vault", "vault", 1_001)
-                .await
-                .unwrap()
+            consume(
+                store.pool(),
+                &hash,
+                Purpose::Provider,
+                "vault",
+                "vault",
+                1_001
+            )
+            .await
+            .unwrap()
         );
         assert!(
-            !consume(store.pool(), &hash, "vault", "vault", 1_002)
-                .await
-                .unwrap(),
+            !consume(
+                store.pool(),
+                &hash,
+                Purpose::Provider,
+                "vault",
+                "vault",
+                1_002
+            )
+            .await
+            .unwrap(),
             "a spent token is spent"
         );
         store.close().await;
@@ -207,12 +289,20 @@ mod tests {
     async fn a_token_stops_working_when_it_expires() {
         let store = store().await;
         let hash = crate::enrolment::hash_secret("token-two");
-        issue(store.pool(), "vault", "vault", &hash, "owner", 1_000)
-            .await
-            .unwrap();
+        issue(
+            store.pool(),
+            Purpose::Provider,
+            "vault",
+            "vault",
+            &hash,
+            "owner",
+            1_000,
+        )
+        .await
+        .unwrap();
         let at = 1_000 + TTL_SECS;
         assert!(
-            !consume(store.pool(), &hash, "vault", "vault", at)
+            !consume(store.pool(), &hash, Purpose::Provider, "vault", "vault", at)
                 .await
                 .unwrap(),
             "the token ends at its expiry, not after it"
@@ -226,6 +316,7 @@ mod tests {
         let token = "a-value-nobody-should-read-back";
         issue(
             store.pool(),
+            Purpose::Provider,
             "vault",
             "vault",
             &crate::enrolment::hash_secret(token),
@@ -234,7 +325,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let stored: String = sqlx::query_scalar("SELECT token_hash FROM secret_setup_tokens")
+        let stored: String = sqlx::query_scalar("SELECT token_hash FROM setup_tokens")
             .fetch_one(store.pool())
             .await
             .unwrap();
@@ -248,6 +339,7 @@ mod tests {
         let store = store().await;
         issue(
             store.pool(),
+            Purpose::Provider,
             "vault",
             "vault",
             &crate::enrolment::hash_secret("a"),
@@ -258,7 +350,8 @@ mod tests {
         .unwrap();
         let live_now = live(store.pool(), 1_010).await.unwrap();
         assert_eq!(live_now.len(), 1);
-        assert_eq!(live_now[0].provider, "vault");
+        assert_eq!(live_now[0].subject, "vault");
+        assert_eq!(live_now[0].purpose, Purpose::Provider);
         assert!(live_now[0].used_at.is_none());
         assert!(
             live(store.pool(), 1_000 + TTL_SECS)
@@ -274,6 +367,7 @@ mod tests {
         let store = store().await;
         issue(
             store.pool(),
+            Purpose::Provider,
             "vault",
             "vault",
             &crate::enrolment::hash_secret("a"),
@@ -291,14 +385,30 @@ mod tests {
     async fn an_empty_provider_or_hash_is_refused_before_a_row_is_written() {
         let store = store().await;
         assert!(
-            issue(store.pool(), "", "vault", "ab", "owner", 1_000)
-                .await
-                .is_err()
+            issue(
+                store.pool(),
+                Purpose::Provider,
+                "",
+                "vault",
+                "ab",
+                "owner",
+                1_000
+            )
+            .await
+            .is_err()
         );
         assert!(
-            issue(store.pool(), "vault", "vault", "", "owner", 1_000)
-                .await
-                .is_err()
+            issue(
+                store.pool(),
+                Purpose::Provider,
+                "vault",
+                "vault",
+                "",
+                "owner",
+                1_000
+            )
+            .await
+            .is_err()
         );
         store.close().await;
     }

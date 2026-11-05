@@ -29,6 +29,7 @@ An ADR records one decision, its context, and its consequences. A decision that 
 | [0019](0019-model-providers-and-grants.md) | A model provider is a per-user record, and sharing is a grant | draft |
 | [0020](0020-capture-confirmation.md) | A capture is confirmed at the machine, per act, and `--yes` is a person saying so | accepted |
 | [0021](0021-provider-setup-token.md) | Adding a provider from the interface needs a token issued at the hub's terminal | accepted |
+| [0022](0022-first-run-setup.md) | A hub with no owner prints a one-time token, and a page takes the rest | accepted |
 
 ## Format
 

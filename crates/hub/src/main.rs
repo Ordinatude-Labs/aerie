@@ -42,6 +42,7 @@ mod scheduler;
 mod secret_leases;
 mod secrets;
 mod session;
+mod setup;
 mod smtp;
 mod tasks;
 mod tls;

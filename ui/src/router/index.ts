@@ -5,6 +5,7 @@ import DesktopView from '../views/DesktopView.vue'
 import HomeView from '../views/HomeView.vue'
 import SecretsView from '../views/SecretsView.vue'
 import SecurityView from '../views/SecurityView.vue'
+import SetupView from '../views/SetupView.vue'
 import TeamsView from '../views/TeamsView.vue'
 
 /** The routes that the Aerie interface shows. */
@@ -15,6 +16,9 @@ export const routes: RouteRecordRaw[] = [
   { path: '/teams', name: 'teams', component: TeamsView },
   { path: '/secrets', name: 'secrets', component: SecretsView },
   { path: '/desktop/:session', name: 'desktop', component: DesktopView },
+  // The first run is not a page in the bar: a hub is set up once, and a link to it afterwards
+  // would only show a page that says so.
+  { path: '/setup', name: 'setup', component: SetupView, meta: { firstRun: true } },
 ]
 
 export const router = createRouter({

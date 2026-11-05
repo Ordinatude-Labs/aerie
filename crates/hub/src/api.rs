@@ -117,7 +117,7 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 static REPLY_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// The headers that a browser may send to the API.
-const CORS_ALLOW_HEADERS: &str = "authorization, content-type";
+const CORS_ALLOW_HEADERS: &str = "authorization, content-type, x-aerie-setup-token";
 
 /// The methods that a browser may use on the API.
 const CORS_ALLOW_METHODS: &str = "GET, POST, OPTIONS";
@@ -678,6 +678,9 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAd
             return method_not_allowed("use POST for a peer message");
         }
         return federation_message(state.pool(), raw, end).await;
+    }
+    if path == crate::setup::PATH {
+        return setup(state, method, &headers, raw, end, options).await;
     }
     if path.starts_with("/admin/") {
         // One write, and it is not the surface changing its mind: adding a provider needs a setup
@@ -1451,6 +1454,135 @@ async fn open_desktop(
 /// The row for a valid key is written after the work, because it holds the
 /// status that the listener returns. The row never holds the token, the body,
 /// or the prompt.
+/// Answers the first-run route, which is the one route that works before an owner exists.
+///
+/// `GET` says whether the wizard is open. `POST` completes it, and it requires the token the hub
+/// printed at startup: the page is reachable before there is any account, so the token is what
+/// narrows "whoever can open the port" to "whoever can read the hub's terminal". The token is
+/// spent only after the request has passed every check that does not need a write, so a typo does
+/// not cost the operator a restart.
+async fn setup<A: Api>(
+    state: &A,
+    method: &str,
+    headers: &[&str],
+    raw: &[u8],
+    end: usize,
+    options: &Options,
+) -> Response {
+    let Some(pool) = state.pool() else {
+        return error_response(ApiErrorCode::NotFound, "this hub has no setup route");
+    };
+    if method == "GET" {
+        return match crate::setup::status(pool).await {
+            Ok(status) => json_response(
+                200,
+                &serde_json::json!({
+                    "needs_setup": status.needs_setup,
+                    "has_owner": status.has_owner,
+                    "has_provider": status.has_provider,
+                }),
+            ),
+            Err(error) => {
+                tracing::error!(%error, "the setup status failed");
+                error_response(ApiErrorCode::Internal, "the read failed")
+            }
+        };
+    }
+    if method != "POST" {
+        return method_not_allowed("use GET or POST for the setup route");
+    }
+    let Some(data_dir) = options.data_dir.as_deref() else {
+        return error_response(ApiErrorCode::NotFound, "this hub has no data directory");
+    };
+    let token = headers
+        .iter()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case(crate::setup::TOKEN_HEADER)
+                .then(|| value.trim().to_owned())
+        })
+        .unwrap_or_default();
+    if token.is_empty() {
+        return error_response(
+            ApiErrorCode::InvalidApiKey,
+            "the first run needs the token this hub printed when it started",
+        );
+    }
+    let body = raw.get(end..).unwrap_or_default();
+    let run = match parse_first_run(body) {
+        Ok(run) => run,
+        Err(message) => return error_response(ApiErrorCode::InvalidRequest, &message),
+    };
+    if let Err(error) = crate::setup::check(&run) {
+        return error_response(ApiErrorCode::InvalidRequest, error.message());
+    }
+    let now = aerie_core::now_unix();
+    match crate::setup::spend(pool, &token, now).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return error_response(
+                ApiErrorCode::InvalidApiKey,
+                "that setup token is not usable: it has expired, or it was already spent",
+            );
+        }
+        Err(error) => {
+            tracing::error!(%error, "the setup token could not be spent");
+            return error_response(ApiErrorCode::Internal, "the setup token could not be spent");
+        }
+    }
+    match crate::setup::complete(pool, data_dir, &run).await {
+        Ok(()) => json_response(200, &serde_json::json!({ "ready": true })),
+        Err(error) => {
+            tracing::warn!(%error, "the first run failed after its token was spent");
+            error_response(ApiErrorCode::InvalidRequest, error.message())
+        }
+    }
+}
+
+/// Reads the body of the first-run route.
+///
+/// # Errors
+///
+/// Returns a sentence for the caller when the body is not one object with the fields the wizard
+/// asks for. It deliberately does not name the key it did not find, so a refusal is not a form of
+/// help to somebody guessing.
+fn parse_first_run(body: &[u8]) -> std::result::Result<crate::setup::FirstRun, String> {
+    #[derive(serde::Deserialize)]
+    struct ProviderRequest {
+        name: String,
+        kind: String,
+        base_url: String,
+        #[serde(default)]
+        models: Vec<String>,
+        #[serde(default)]
+        api_key: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Request {
+        owner: String,
+        password: String,
+        #[serde(default)]
+        workspace: String,
+        #[serde(default)]
+        provider: Option<ProviderRequest>,
+    }
+    let request: Request = serde_json::from_slice(body)
+        .map_err(|error| format!("the body is not a first run: {error}"))?;
+    Ok(crate::setup::FirstRun {
+        owner: request.owner,
+        password: request.password,
+        workspace: request.workspace,
+        provider: request.provider.map(|provider| crate::setup::Provider {
+            name: provider.name,
+            kind: provider.kind,
+            base_url: provider.base_url,
+            models: provider.models,
+            api_key: provider.api_key,
+        }),
+    })
+}
+
 /// Answers one admin read.
 ///
 /// A key without the admin role is refused with `403` and no detail, so a chat key
@@ -1468,7 +1600,8 @@ async fn admin<A: Api>(
     options: &Options,
     peer: SocketAddr,
 ) -> Response {
-    let body_start = end + 4;
+    // `end` is already past the blank line that separates the head from the body.
+    let body_start = end;
     let Some(pool) = state.pool() else {
         return error_response(ApiErrorCode::NotFound, "this hub has no admin surface");
     };
@@ -4719,6 +4852,110 @@ mod tests {
         format!(
             "{method} {path} HTTP/1.1\r\nHost: test\r\n{auth}Content-Type: application/json\r\nContent-Length: {length}\r\n\r\n"
         )
+    }
+
+    /// A state with a store and nothing else, which is what the first-run route needs.
+    struct SetupState {
+        pool: AnyPool,
+    }
+
+    impl Api for SetupState {
+        async fn caller_for_token(&self, _token: &str) -> Result<Option<Caller>> {
+            Ok(None)
+        }
+
+        async fn ask(
+            &self,
+            _user_id: &str,
+            _prompt: &str,
+        ) -> Result<(String, aerie_llm::TokenUsage)> {
+            Err(AerieError::Config("the first run asks no model".to_owned()))
+        }
+
+        async fn embed(&self, _user_id: &str, _input: &[String]) -> Result<Vec<Vec<f32>>> {
+            Err(AerieError::Config(
+                "the first run asks for no embedding".to_owned(),
+            ))
+        }
+
+        fn model(&self) -> &str {
+            "none"
+        }
+
+        fn pool(&self) -> Option<&AnyPool> {
+            Some(&self.pool)
+        }
+    }
+
+    #[tokio::test]
+    async fn the_first_run_route_is_closed_until_a_token_says_otherwise() {
+        // The page is reachable before the hub has an account, so the token printed at startup is
+        // the only thing between the open port and an owner account.
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        aerie_store::MasterKey::load_or_create(&dir.path().join("master.key")).unwrap();
+        let state = SetupState {
+            pool: store.pool().clone(),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let options = Arc::new(
+            canonical_options(Options {
+                ui_dir: None,
+                allow_origins: Vec::new(),
+                requests_per_minute: 0,
+                data_dir: Some(dir.path().to_path_buf()),
+                pass_through: false,
+            })
+            .await
+            .unwrap(),
+        );
+        tokio::spawn(serve_listener(listener, Arc::new(state), None, options));
+
+        let (status, _, body) = raw(address, &get(crate::setup::PATH)).await;
+        assert_eq!(status, 200);
+        let status: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(status["needs_setup"], true, "{status}");
+
+        let body = serde_json::json!({
+            "owner": "owner",
+            "password": "a long password 1",
+            "provider": {
+                "name": "neuralwatt",
+                "kind": "openai-compatible",
+                "base_url": "https://api.example.test/v1",
+                "models": ["a-model"],
+                "api_key": "sk-the-key",
+            }
+        })
+        .to_string();
+        let without = format!(
+            "POST {} HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            crate::setup::PATH,
+            body.len()
+        );
+        let (status, _, _) = raw(address, &without).await;
+        assert_eq!(status, 401, "a first run without a token was accepted");
+        assert!(!crate::setup::status(store.pool()).await.unwrap().has_owner);
+
+        let token = crate::setup::announce(store.pool(), "127.0.0.1:1", "owner")
+            .await
+            .unwrap();
+        let with = format!(
+            "POST {} HTTP/1.1\r\nHost: test\r\nX-Aerie-Setup-Token: {token}\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            crate::setup::PATH,
+            body.len()
+        );
+        let (status, _, body) = raw(address, &with).await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        assert!(crate::setup::status(store.pool()).await.unwrap().has_owner);
+
+        // The token is spent, and a second run is refused at the route rather than at the write.
+        let (status, _, _) = raw(address, &with).await;
+        assert_eq!(status, 401, "a spent token was accepted twice");
+        store.close().await;
     }
 
     const BODY: &[u8] = br#"{"model":"ignored","messages":[{"role":"user","content":"hi"}]}"#;

@@ -3439,8 +3439,9 @@ async fn setup_token(pool: &sqlx::AnyPool, name: &str, kind: &str, actor: &str) 
     let kind = aerie_store::secrets::Kind::parse(kind)?;
     let token = aerie_store::enrolment::random_secret();
     let now = aerie_core::now_unix();
-    aerie_store::secret_setup_tokens::issue(
+    aerie_store::setup_tokens::issue(
         pool,
+        aerie_store::setup_tokens::Purpose::Provider,
         name,
         kind.as_str(),
         &aerie_store::enrolment::hash_secret(&token),
@@ -3448,7 +3449,7 @@ async fn setup_token(pool: &sqlx::AnyPool, name: &str, kind: &str, actor: &str) 
         now,
     )
     .await?;
-    let gone = aerie_store::secret_setup_tokens::prune(pool, now).await?;
+    let gone = aerie_store::setup_tokens::prune(pool, now).await?;
     if gone > 0 {
         tracing::info!(gone, "expired setup tokens were removed");
     }
@@ -3456,7 +3457,7 @@ async fn setup_token(pool: &sqlx::AnyPool, name: &str, kind: &str, actor: &str) 
     eprintln!(
         "one {} provider named {name:?} may be created with this token in the next {} seconds",
         kind.as_str(),
-        aerie_store::secret_setup_tokens::TTL_SECS
+        aerie_store::setup_tokens::TTL_SECS
     );
     Ok(())
 }
@@ -4262,6 +4263,47 @@ fn provider_config_or_none() -> Result<Option<aerie_llm::Config>> {
         return Ok(None);
     }
     provider_config().map(Some)
+}
+
+/// Reads the installation's model provider, when the environment names none.
+///
+/// The provider row is what the first-run wizard writes. This is the only place the hub opens its
+/// sealed credential for the chat path, and it happens once at startup: a hub that changed its
+/// provider is restarted, which is what an environment variable would have needed too.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when a query fails, [`AerieError::Config`] when the provider
+/// cannot be opened, and whatever [`aerie_llm::Config::validate`] refuses.
+async fn store_provider_config(
+    store: &Store,
+    data_dir: &std::path::Path,
+) -> Result<Option<aerie_llm::Config>> {
+    let providers = aerie_store::providers::list(store.pool(), None).await?;
+    let Some(provider) = providers.into_iter().find(|provider| provider.enabled) else {
+        return Ok(None);
+    };
+    let sealed =
+        aerie_store::providers::sealed_credential(store.pool(), None, &provider.name).await?;
+    let key = match sealed {
+        Some(sealed) if !sealed.trim().is_empty() => {
+            open_master(data_dir)?.open(&sealed)?.expose().to_owned()
+        }
+        _ => String::new(),
+    };
+    let Some(model) = provider.models.first().cloned() else {
+        return Err(AerieError::Config(format!(
+            "the provider {:?} serves no model, so the hub cannot answer",
+            provider.name
+        )));
+    };
+    let config = aerie_llm::Config {
+        base_url: provider.base_url.clone(),
+        api_key: aerie_llm::SecretKey::new(key),
+        model,
+    };
+    config.validate()?;
+    Ok(Some(config))
 }
 
 /// Reads the provider settings for one chat turn.
@@ -7490,8 +7532,14 @@ async fn serve(
     let allowed_subnets = crate::transport::Subnet::parse_all(allowed_subnets)?;
     // The provider settings are read before the listener opens, so a bad one
     // fails the command rather than a task that has no caller to report to.
+    // The endpoint the hub answers with is the environment's settings when they are given, and
+    // otherwise the installation provider the first-run wizard wrote. The environment wins because
+    // it is the more specific statement: a person who set it did so on this command.
     let api_config = match api_bind {
-        Some(_) => Some(provider_config_or_none()?),
+        Some(_) => match provider_config_or_none()? {
+            Some(config) => Some(config),
+            None => store_provider_config(store, data_dir).await?,
+        },
         None => None,
     };
     let tls = match (tls_cert, tls_key, client_ca) {
@@ -7610,6 +7658,18 @@ async fn serve(
     // The API listener runs beside the agent listener when `--api-bind` names an
     // address. A desktop stream must reach an agent session, and the session map
     // is process-local, so the route and the sessions have to share a process.
+    // A hub with no owner serves no account, so the page that makes one is the way in, and the
+    // token it needs is printed here — once per start, while there is no owner, and nowhere else.
+    // The row holds its hash, so a restart issues a new one.
+    if let Some(bind) = api_bind
+        && matches!(
+            crate::setup::status(store.pool()).await,
+            Ok(status) if status.needs_setup
+        )
+        && let Err(error) = crate::setup::announce(store.pool(), bind, "owner").await
+    {
+        tracing::warn!(%error, "the first-run token could not be issued");
+    }
     let api = api_bind.map(|address| {
         let store = store.clone();
         let address = address.to_owned();
@@ -7620,7 +7680,7 @@ async fn serve(
             data_dir: Some(data_dir.to_path_buf()),
             pass_through: false,
         };
-        let config = api_config.flatten();
+        let config = api_config;
         tokio::spawn(async move {
             if let Err(error) = crate::api::serve(&store, &address, config, None, options).await {
                 tracing::error!(error = %error, "the API listener stopped");

@@ -9,6 +9,32 @@ fails a check.
 
 Parent: [docs/README.md](../README.md).
 
+## The first run, after the install
+
+A hub with no owner serves nothing, so it prints one thing at startup:
+
+```
+This hub has no owner. Open http://127.0.0.1:8080/setup and paste this token:
+
+  9f2c…
+
+It works once, for 300 seconds.
+```
+
+The page at `/setup` takes the owner account, its password, and the model endpoint — the provider
+name, its kind, the base URL, the models, and the key. The key is sealed with the hub's master key
+before it is stored, and the provider it writes is what the hub answers with after a restart
+([ADR 0022](../decisions/0022-first-run-setup.md)).
+
+The token is the whole of the protection, and it is enough only because it exists once: the page
+works before the hub has an account, so anybody who can reach the port can reach the page, and
+whoever can reach it and read the hub's terminal is the person who may set it up. Five minutes and
+one use bound that to the person who started the process. A hub that already has an owner prints
+none, and the route refuses with `403` whatever is presented.
+
+The command line still works and is unchanged: `aerie-hub store init --owner … --password-stdin`,
+then `AERIE_BASE_URL` and a key on standard input. The wizard writes the same two things.
+
 ## Design source
 
 - [7.9 Guided installer and Tailscale onboarding](../plan/implementation-plan.md#79-guided-installer-and-tailscale-onboarding)

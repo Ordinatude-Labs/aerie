@@ -30,7 +30,9 @@ describe('App', () => {
     const wrapper = await mountApp()
     const links = wrapper.findAll('a').map((link) => link.attributes('href') ?? '')
     for (const route of routes) {
-      if (route.path.includes(':')) {
+      if (route.path.includes(':') || route.meta?.firstRun === true) {
+        // A route with a parameter is reached from the page that owns it, and the first-run page
+        // is reached once, by an address the hub prints rather than by a link.
         continue
       }
       expect(links).toContain(route.path)

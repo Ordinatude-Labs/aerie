@@ -4419,6 +4419,8 @@ notification channel, and where fuzzing runs — are decided in
 | 202 | A consent was a standing permission that no capture ever asked about again, so the twenty-fourth day of a record looked exactly like the first. | §7.49.160 gave every capture a consent record and a line; the owner decision of 2026-11-02 asked for an indicator **and** a confirmation. The banner is the indicator (§7.49.173) and the confirmation was not built, so a capture found a live record and read. `crates/agent/src/consent.rs` now asks the person at the machine, on `/dev/tty` and not on standard input, before anything is read: the answer is exactly `yes` in any case, `y` and a blank line and an end of file are refusals, and the question waits thirty seconds and then refuses rather than waiting for somebody who walked away. The record is checked first, because a confirmation cannot replace the permission. With no controlling terminal there is nobody to ask, so the capture refuses unless `--yes` was given, and every accepted confirmation is audited as `capture.confirmed` with the kind, the account, the expiry, and the source — `terminal` or `flag` — because a person who typed yes and a person who wrote `--yes` in a crontab are not the same act and an owner needs to tell them apart. `--yes` was added to the five capture commands, the check scripts pass it, and `capture-check.sh` now proves the refusal for the case that does not. ADR 0020 records the decision, the alternatives (`y`, a default yes, an environment variable instead of a flag), and the limit: this is a control against a capture nobody meant to take, not against somebody who can run as this account. | 7.21, 7.49.174 |
 | 203 | A federation query decoded on SQLite and failed on Postgres, so the smoke run stopped at a peer's review list. | `aerie_store::federation::outbound` selected `r.peer_job_id IS NOT NULL AS answered` and read the column as `i64`. In SQLite that expression is a `0` or a `1` and the read works; in Postgres it is a `BOOLEAN`, and the row fails with `mismatched types; Rust type i64 is not compatible with SQL type BOOLEAN` — a storage error, in the middle of a peer's review list, in the one step of the gate that runs a real server with real queries rather than the schema and two hand-picked tests. The expression is now `CAST(CASE WHEN … THEN 1 ELSE 0 END AS BIGINT)`, which is standard SQL and yields an integer in both dialects, and `the_outbound_list_decodes_on_postgres` is the test the Postgres run now covers. Two shared-database races were found by writing it: `bootstrap_owner` creates the one default workspace, so a second call cannot succeed, and both tests that need an actor now read the owner the other one wrote instead of failing on a constraint that is doing its job. | 7.33, 7.49.175 |
 | 204 | The only way to add a secret provider was a command line on the hub's machine, and the reason was a write the admin surface refuses. | Phase 4's row stayed `partial` for this: every backend was built and a provider could be added only by typing a long `aerie-hub secret add` where the hub runs. The refusal was right — a tab that could add a provider could point every later request at somebody else's host — so the answer is not to trust the tab but to move the consent. `aerie-hub secret setup-token <name> --kind <kind>` prints one value once; `secret_setup_tokens` (migration `0082`) holds its SHA-256, the provider and the kind it may create, its expiry, and whether it was spent. `POST /admin/providers` is the single write on the HTTP admin surface and requires the admin key and `X-Aerie-Setup-Token`; the spend is one conditional `UPDATE` (`… used_at IS NULL AND expires_at > $4`), so two tabs submitting at once cannot both succeed, and the token lives five minutes. The credential is sealed with the hub's master key before the row is written (a hub with no key refuses rather than making one, which would orphan every sealed credential it holds), and the answer carries the provider's public fields and never the credential. `ProviderForm.vue` sits behind an "Add a provider" button, cannot be sent without a token, and wipes its copy of the credential when the hub accepts. 6 store tests, 3 route tests that include a token for another provider, a body that is not a provider, and a second use of the same token, and 5 UI tests including one that the form is not on the page until it is asked for. ADR 0021 records the decision and why the tab is still not trusted. | 7.49.118, 7.49.128, 7.49.176 |
+| 205 | A new hub could not be made useful without reading the documentation and typing three commands in the right order. | `aerie-hub store init --owner … --password-stdin` made the account, and `AERIE_BASE_URL`, `AERIE_MODEL`, and a key on standard input made the endpoint — three facts a person had to find, in an order the documentation knew. The provider table has existed since migration `0066` and nothing outside the command line had ever written a row. The wizard is the first run: with no owner, the hub prints one token at startup (`setup_tokens`, purpose `first-run`, migration `0083`, SHA-256 only, single use, five minutes), and `GET`/`POST /setup` take the owner, the password, an optional workspace, and an optional provider. The route checks everything that needs no write before it spends the token, so a mistyped endpoint costs a correction rather than a restart — the defect the first version had, where a bad provider kind left the owner written and the page closed. The provider it writes is the installation's (`owner_user_id IS NULL`), its credential is sealed with the hub's master key, and `store_provider_config` makes the chat path answer with it when the environment names none. `ui/src/views/SetupView.vue` is the page, and the route is the one screen the nav does not link. 6 module tests, a route test that proves no token is 401 and a spent token is refused after an owner exists, 4 page tests, and the owner/provider checks in each. ADR 0022 records the trust: whoever can read the hub's terminal may set it up, and nobody else. | 7.49.9, 7.49.177 |
+
 
 
 
@@ -11900,3 +11902,63 @@ local kind asks for a path.
 **What is still not built.** An interface that answers a secret request. That write hands over the
 ability to allow a value, and no token makes a tab the right place for it: the operator runs
 `aerie-hub secret lease allow <id> --value-stdin`, and the audit chain names who allowed it.
+
+#### 7.49.177 The first run that took three commands
+
+A new hub served nothing, and making it useful took three facts and two commands in the right
+order: `aerie-hub store init --owner … --password-stdin` for the account, and `AERIE_BASE_URL`,
+`AERIE_MODEL`, and a key on standard input for the endpoint. Each of them works, and together they
+are a first ten minutes that only somebody who has read the documentation gets through.
+
+**What makes it awkward is when it runs.** The page has to be reachable before the hub has an
+account, so it cannot be protected by an API key that does not exist, and anybody who can open the
+port can open the page. Two ways out: refuse to serve anything until a command has been run, which
+is where this started, or let the page exist and make the *decision* one person's. The second is
+what a hub with no owner prints at startup:
+
+```
+This hub has no owner. Open http://127.0.0.1:8080/setup and paste this token:
+
+  9f2c…
+
+It works once, for 300 seconds.
+```
+
+The token is a row in `setup_tokens` with purpose `first-run`, stored as its SHA-256, spent by one
+conditional `UPDATE`, and issued only while no owner exists. So the trust is exactly what the
+command line's was — whoever can read the hub's terminal — and it is not widened by the page
+existing.
+
+**The order inside the route is the control.** The first version validated the password, then wrote
+the owner, then parsed the provider kind — so an unknown kind left a hub with an owner, no provider,
+and a closed wizard. Everything that can be checked without writing is now checked first
+(`setup::check`), the token is spent second, and the writes happen third, in one function that
+re-checks. A first run that fails after the spend is a restart, which issues a new token, and that
+is a bad five minutes rather than a hub nobody can finish setting up.
+
+**What it writes, and what reads it.** The owner and workspace through `bootstrap_owner`, and the
+installation's provider — `owner_user_id IS NULL` — through `providers::add`, with the key sealed by
+the hub's master key. `store_provider_config` reads it at startup when the environment names no
+provider, so the wizard's work is what the chat path answers with: an environment setting still
+wins, because a person who set one said so on that command. A provider is optional: a hub that
+serves the interface, the agents, and the webhooks is a real deployment, and every model request
+then says it has none.
+
+**The page.** `ui/src/views/SetupView.vue` reads `GET /setup`, shows the form only while the hub
+needs it, cannot be sent without a token, and shows what the hub refused. It is the one route the
+navigation bar does not link, because a hub is set up once and a permanent link to a page that says
+"already set up" is a link to nothing.
+
+**What the tests prove.** Six in `setup.rs`: the status flips when the owner is written, the provider
+is the installation's with a key the resolver's own master key opens, a first run without a provider
+leaves a hub that serves no model, the route closes once there is an owner, a short password and an
+unknown kind are refused **before anything is written**, and a first-run token is spent once and
+cannot be replaced by a provider token. One route test: `GET` says the wizard is open, a `POST`
+without the token is `401` and leaves no owner, the same `POST` with it is `200` and writes the
+owner, and a second `POST` is `401`. Four page tests: the form appears, the closed notice replaces
+it, the button is disabled without a token and the request carries the token and the parsed models,
+and a refusal is shown while the form stays.
+
+**The alternative that was rejected.** A first-run page with no token would let anybody who reaches
+the port create the owner account, which is the whole hub. The token is cheap, it is what the
+provider form already needed, and it keeps the trust at the terminal.

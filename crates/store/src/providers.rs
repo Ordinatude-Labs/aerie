@@ -123,30 +123,9 @@ pub async fn add(
     sealed_credential: &str,
     models: &[String],
 ) -> Result<String> {
+    validate(name, base_url, models)?;
     let name = name.trim();
-    if name.is_empty() {
-        return Err(AerieError::Invalid("the provider name is empty".to_owned()));
-    }
-    if !name
-        .chars()
-        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-    {
-        return Err(AerieError::Invalid(format!(
-            "the provider name {name:?} holds a character a name cannot carry; use lowercase \
-             letters, digits, and -"
-        )));
-    }
     let base_url = base_url.trim();
-    if !transport_safe(base_url) {
-        return Err(AerieError::Invalid(format!(
-            "the provider address {base_url:?} is not safe; use https, or http to a loopback address"
-        )));
-    }
-    if models.is_empty() {
-        return Err(AerieError::Invalid(
-            "a provider serves at least one model".to_owned(),
-        ));
-    }
     let existing: Option<String> = sqlx::query_scalar(
         "SELECT id FROM model_providers WHERE name = $1 AND \
          ((owner_user_id = $2) OR (owner_user_id IS NULL AND $2 IS NULL))",
@@ -181,6 +160,43 @@ pub async fn add(
     .execute(pool)
     .await?;
     Ok(id)
+}
+
+/// Checks the parts of a provider that do not need the database.
+///
+/// This is what a caller can run before it writes anything else. The first-run wizard needs it:
+/// a wizard that created the owner and then refused the endpoint would leave a hub that is set up
+/// with no provider and no way back into the page.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for an empty or malformed name, an address that is not safe to
+/// send a credential to, and a list with no models.
+pub fn validate(name: &str, base_url: &str, models: &[String]) -> Result<()> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(AerieError::Invalid("the provider name is empty".to_owned()));
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    {
+        return Err(AerieError::Invalid(format!(
+            "the provider name {name:?} holds a character a name cannot carry; use lowercase \
+             letters, digits, and -"
+        )));
+    }
+    if !transport_safe(base_url.trim()) {
+        return Err(AerieError::Invalid(format!(
+            "the provider address {base_url:?} is not safe; use https, or http to a loopback address"
+        )));
+    }
+    if models.is_empty() {
+        return Err(AerieError::Invalid(
+            "a provider serves at least one model".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Returns the providers one owner can see, in name order.

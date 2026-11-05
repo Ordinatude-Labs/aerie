@@ -79,7 +79,7 @@ pub async fn route(pool: &AnyPool, path: &str) -> Result<Option<Answer>> {
 ///
 /// A browser tab is not trusted with this decision on its own. The caller must hold an admin key
 /// **and** present a setup token issued at the hub's own terminal
-/// ([`aerie_store::secret_setup_tokens`]), and the token names the provider and the kind it may
+/// ([`aerie_store::setup_tokens`]), and the token names the provider and the kind it may
 /// create. So a tab left open, or one somebody else is looking at, can add nothing: a person where
 /// the hub runs has to have typed the command a moment before.
 ///
@@ -178,9 +178,10 @@ pub async fn create_provider(
     let now = aerie_core::now_unix();
     // The token is spent before the row is written, and the spend is the check: one conditional
     // update, so two tabs submitting at the same moment cannot both add a provider.
-    let spent = aerie_store::secret_setup_tokens::consume(
+    let spent = aerie_store::setup_tokens::consume(
         pool,
         &aerie_store::enrolment::hash_secret(&token),
+        aerie_store::setup_tokens::Purpose::Provider,
         &request.name,
         kind.as_str(),
         now,
@@ -646,8 +647,9 @@ mod tests {
         );
 
         let token = "the-token";
-        aerie_store::secret_setup_tokens::issue(
+        aerie_store::setup_tokens::issue(
             store.pool(),
+            aerie_store::setup_tokens::Purpose::Provider,
             "other",
             "vault",
             &aerie_store::enrolment::hash_secret(token),
@@ -682,8 +684,9 @@ mod tests {
         let dir = sealed_dir();
         let token = "a-token-for-one-provider";
         let now = aerie_core::now_unix();
-        aerie_store::secret_setup_tokens::issue(
+        aerie_store::setup_tokens::issue(
             store.pool(),
+            aerie_store::setup_tokens::Purpose::Provider,
             "vault",
             "vault",
             &aerie_store::enrolment::hash_secret(token),
@@ -754,8 +757,9 @@ mod tests {
             .unwrap();
         let dir = sealed_dir();
         let token = "a-token";
-        aerie_store::secret_setup_tokens::issue(
+        aerie_store::setup_tokens::issue(
             store.pool(),
+            aerie_store::setup_tokens::Purpose::Provider,
             "vault",
             "vault",
             &aerie_store::enrolment::hash_secret(token),
