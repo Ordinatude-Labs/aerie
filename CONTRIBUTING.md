@@ -15,6 +15,13 @@ Aerie is a single-owner project. Contributions are welcome when they match the d
 - A behaviour change updates the matching document in the same pull request.
 - A new decision gets an ADR. Do not edit an accepted ADR to change its meaning; supersede it.
 - A security control needs a test. A control without a test is not done.
+- A test asserts the property the code promises, not a sample of it. Three rows in plan 7.49.143,
+  7.49.154, and 7.49.155 record the same defect found three ways: an order between two rows written
+  in the same second, the assumption that two rows shared a second, and a fragment of a random
+  identifier searched for inside another value. When a test needs to know that something happened,
+  wait for it with a deadline and fail with the value you saw. When it needs to know that something
+  did *not* happen, say how long you waited and why that duration is the property rather than a
+  guess. A `sleep` followed by an assertion is the pattern to look twice at.
 - Do not add a secret, a real token, a private hostname, or a personal email address to the repository or to a test fixture.
 - Write prose in Simplified Technical English: short sentences, active voice, one idea per sentence.
 - Commit as the project owner: `Ryan Marrs <rmarrs@gmail.com>`. Every author and committer in the history must be that identity, and `scripts/check-identity.sh` fails on anything else. A work identity does not belong in this repository, and an allow list is the only check that catches a name nobody thought to deny.

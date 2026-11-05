@@ -324,8 +324,15 @@ mod tests {
         let waiter = tokio::spawn(async move {
             wait_for_release(&root, "job-1").await;
         });
-        tokio::time::sleep(Duration::from_millis(700)).await;
-        assert!(!waiter.is_finished(), "the wait has no deadline");
+        // The negative half of this test needs *some* time to conclude that the wait did not
+        // return, and there is no deadline to wait for: the property is "a release ends it and
+        // nothing else does". Half a second is enough to catch a wait that returns at once and
+        // short enough that a slow machine cannot turn it into a failure.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            !waiter.is_finished(),
+            "the wait returned before the release"
+        );
         release(tmp.path(), "job-1").unwrap();
         tokio::time::timeout(Duration::from_secs(5), waiter)
             .await

@@ -404,8 +404,18 @@ mod tests {
         assert!(broker.is_quarantined(&key("limited")));
         let refused = broker.admit(&key("limited"), pace).await;
         assert!(matches!(refused, Err(AerieError::Busy(_))));
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        assert!(!broker.is_quarantined(&key("limited")));
+        // A single sleep of the window plus a margin is a guess about the scheduler, and this
+        // workspace has already lost a gate run to one. The property is "the quarantine ends", so
+        // the test waits for it with a deadline and fails on the value it saw, not on a delay it
+        // assumed.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while broker.is_quarantined(&key("limited")) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            !broker.is_quarantined(&key("limited")),
+            "a quarantine of 200 ms was still in force after five seconds"
+        );
         assert!(broker.admit(&key("limited"), pace).await.is_ok());
     }
 
