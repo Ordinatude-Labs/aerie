@@ -183,6 +183,9 @@ pub enum Payload {
     /// The agent reports that the value behind a lease was injected into the child.
     #[serde(rename = "secret.used")]
     SecretUsed(SecretUsed),
+    /// The agent reports that a capture is running on the machine, or that one ended.
+    #[serde(rename = "capture.state")]
+    CaptureState(CaptureState),
 }
 
 /// First message from an agent.
@@ -1021,6 +1024,28 @@ pub struct SecretAnswer {
 ///
 /// The hub marks the lease used and drops its sealed copy, so the value exists in one place
 /// until the moment it is injected and in none afterwards.
+/// A capture that is running on a machine, as the machine reports it.
+///
+/// The frame carries what the terminal indicator already prints and nothing else: the kind, the
+/// account the consent names, when it started, and when the consent expires. It never carries a
+/// frame, a file name, a window title, or anything a capture read — the banner says that the
+/// machine is capturing, which is the whole of what an owner needs from it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaptureState {
+    /// One of `screen`, `audio`, `video`, `clipboard`, or `input`.
+    pub kind: String,
+    /// The account whose consent allows the capture.
+    pub account: String,
+    /// True while the capture runs, false when it has ended.
+    pub active: bool,
+    /// The second the capture started, in unix time.
+    pub started: i64,
+    /// The second the consent expires, in unix time.
+    pub ends: i64,
+}
+
+/// The agent reports that the value behind a lease was injected into the child.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SecretUsed {

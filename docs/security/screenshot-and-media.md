@@ -1,9 +1,8 @@
 # Screenshots and media
 
-Status: screenshots, clipboard, input injection, audio, and video are built and proved; the
-visible indicator and the consent confirmation are the remaining Phase 4 work, and the owner
-decided on 2026-11-02 that a running capture shows a banner in the interface and a line on the
-terminal.
+Status: screenshots, clipboard, input injection, audio, and video are built and proved, and so is
+the visible indicator: a running capture prints a line on the terminal and shows a banner in the
+interface (owner decision, 2026-11-02). The consent confirmation is the remaining Phase 4 work.
 
 Capture is visible and audited. A capture that holds sensitive data is quarantined and the owner decides to delete it or keep it. Audio, video, clipboard, and input events are off by default.
 
@@ -73,6 +72,38 @@ Row 103 recorded the plaintext deviation while it existed. Row 105 records the k
 that replaced it, so a reader does not assume a fleet-wide key that was deliberately not
 brought back.
 
+## The banner, and why it does not open a connection
+
+A capture prints one line on the terminal of the machine that captures. That line is the witness
+for the person sitting at that machine, and it is no witness at all for the owner of ten of them.
+
+The process that captures is not the process that holds the agent's session. It could open its own
+connection and say "I am capturing" — and that would be a defect, because the hub keeps one session
+per machine and a second one **replaces** the first: the agent serving that machine would be
+disconnected by an announcement about a screenshot. So the two processes talk through the data
+directory they already share:
+
+1. The capture writes one file under `capture-state/`, mode `0600`, holding the kind, the account
+   the consent names, the start, and the end of the consent. It is written before anything is read.
+2. The agent that holds the session looks at that directory every two seconds
+   (`crates/agent/src/capture_state.rs`, `sync_captures` in `crates/agent/src/transport.rs`) and
+   sends `capture.state` for what is new and for what is gone — once each, not once per tick.
+3. The hub holds the entries in memory, keyed by machine, and clears them when the session closes
+   (`crates/hub/src/captures.rs`). A capture is a fact about a live process on a live session; a
+   row would outlive both and leave a banner saying a machine is capturing when nothing is.
+4. `/admin/captures` serves them to the interface with the machine's hostname, and the banner names
+   the machine, the kind, the account, and the consent left.
+
+Three limits are stated rather than hidden. A capture that lasts less than the two-second poll is
+not announced, so a single screenshot usually is not — and a screenshot has no duration to show
+anyway. An entry is dropped when its consent expires, whether or not the process said it ended. And
+a system with no `/proc` cannot check that the capturing process is still alive, so the entry there
+ends with its consent instead.
+
+What the banner carries is five facts. No frame, no path, no window title, no size, and nothing
+that was read: the banner says *that* a machine is capturing, which is what an owner needs in order
+to go and look.
+
 ## Open items
 
 - Audio consent beyond the command. The plan asks for a visible recording indicator and a
@@ -88,7 +119,15 @@ brought back.
   recording is an X11 one and this page says so.
 - A recording indicator and a consent confirmation for audio and video. The plan asks for a visible
   indicator. The owner decided on 2026-11-02: a banner in the interface while any capture, audio, or
-  video job runs, plus the terminal line the command already prints. The banner is not built.
+  video job runs, plus the terminal line the command already prints. The banner is built
+  (§7.49.173): the capture process writes one record under `capture-state/` in the data directory,
+  the agent that holds the session reads it every two seconds and sends `capture.state`, the hub
+  holds the entries in memory for the life of the session, and `/admin/captures` feeds the banner.
+  A capture that lasts less than two seconds is not announced, because the record is polled and not
+  pushed; a screen capture is usually shorter than that, and a screenshot is a single frame with
+  no duration to show. What still needs a decision is the consent *confirmation* — a capture that
+  asks the person at the machine before it reads — which is a prompt on the machine and not a
+  banner anywhere.
 - Clipboard quarantine for a secret. A match is refused and audited; it is not moved into the
   sealed quarantine directory that a screenshot uses, because the person who copied it is still
   holding it in the window it came from.

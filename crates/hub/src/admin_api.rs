@@ -33,6 +33,9 @@ pub const AUDIT: &str = "/admin/audit";
 /// The path of the secrets route.
 pub const SECRETS: &str = "/admin/secrets";
 
+/// The path of the capture route.
+pub const CAPTURES: &str = "/admin/captures";
+
 /// How many rows a list route returns at most.
 pub const MAX_ROWS: i64 = 100;
 
@@ -61,8 +64,50 @@ pub async fn route(pool: &AnyPool, path: &str) -> Result<Option<Answer>> {
         JOBS => Ok(Some(jobs(pool).await?)),
         AUDIT => Ok(Some(audit(pool).await?)),
         SECRETS => Ok(Some(secrets(pool).await?)),
+        CAPTURES => Ok(Some(captures(pool).await?)),
         _ => Ok(None),
     }
+}
+
+/// The captures that machines report as running, with the machine's hostname.
+///
+/// The hub holds these in memory and only while the reporting session is open
+/// ([`crate::captures`]), so a machine whose agent is not connected cannot appear here: the banner
+/// is a statement about a live process, and a stored row would outlive both the process and the
+/// session.
+///
+/// The body is the kind, the account the consent names, and two times. It is not a frame, a path,
+/// or anything the capture read, and there is no route that would add one: this surface is read
+/// only.
+async fn captures(pool: &AnyPool) -> Result<Answer> {
+    let names: std::collections::BTreeMap<String, String> = aerie_store::jobs::list_machines(pool)
+        .await?
+        .into_iter()
+        .map(|row| (row.id, row.hostname))
+        .collect();
+    let now = aerie_core::now_unix();
+    let captures: Vec<serde_json::Value> = crate::captures::list(now)
+        .into_iter()
+        .map(|capture| {
+            let hostname = names
+                .get(&capture.machine)
+                .cloned()
+                .unwrap_or_else(|| capture.machine.clone());
+            json!({
+                "machine": capture.machine,
+                "hostname": hostname,
+                "kind": capture.kind,
+                "account": capture.account,
+                "started": capture.started,
+                "ends": capture.ends,
+                "seconds_left": (capture.ends - now).max(0),
+            })
+        })
+        .collect();
+    Ok(Answer {
+        status: 200,
+        body: json!({ "captures": captures }),
+    })
 }
 
 /// The secret providers and the requests that are waiting for an answer.
@@ -398,6 +443,63 @@ mod tests {
         assert_eq!(answer.body["hub_lease"]["holder"], "hub-test");
         assert_eq!(answer.body["hub_lease"]["epoch"], epoch);
         assert_eq!(answer.body["database"], "sqlite");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_capture_route_names_the_machine_and_never_what_was_read() {
+        // A banner is useful only if it appears while the capture runs and disappears when it
+        // stops, so the route reads a registry that a closed session empties. The body is the
+        // kind, the account, and two times: a frame, a path, or a window title must not be in it.
+        let store = Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        aerie_store::jobs::ensure_local_machine(store.pool(), "m1")
+            .await
+            .unwrap();
+        let now = aerie_core::now_unix();
+        let row = aerie_store::jobs::list_machines(store.pool())
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let (machine, hostname) = (row.id, row.hostname);
+        crate::captures::announce(
+            &machine,
+            aerie_protocol::messages::CaptureState {
+                kind: "screen".to_owned(),
+                account: "ryan".to_owned(),
+                active: true,
+                started: now - 5,
+                ends: now + 60,
+            },
+        );
+        let answer = route(store.pool(), CAPTURES).await.unwrap().unwrap();
+        assert_eq!(answer.status, 200);
+        let captures = answer.body["captures"].as_array().unwrap();
+        assert_eq!(captures.len(), 1, "{}", answer.body);
+        assert_eq!(captures[0]["machine"], machine.as_str());
+        assert_eq!(captures[0]["hostname"], hostname.as_str());
+        assert_eq!(captures[0]["kind"], "screen");
+        assert_eq!(captures[0]["account"], "ryan");
+        // The time left is what the consent has, less whatever the clock did between the two
+        // reads, and never a negative number once it has passed.
+        let left = captures[0]["seconds_left"].as_i64().unwrap();
+        assert!((55..=60).contains(&left), "{left}");
+        assert!(
+            captures[0].get("path").is_none() && captures[0].get("sha256").is_none(),
+            "a banner holds no content: {}",
+            answer.body
+        );
+        crate::captures::forget(&machine);
+        let answer = route(store.pool(), CAPTURES).await.unwrap().unwrap();
+        assert!(
+            answer.body["captures"].as_array().unwrap().is_empty(),
+            "a session that closed leaves no banner: {}",
+            answer.body
+        );
         store.close().await;
     }
 

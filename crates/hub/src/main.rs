@@ -18,6 +18,7 @@ mod azure;
 mod bitwarden;
 mod broker;
 mod caldav;
+mod captures;
 mod cli;
 mod cron;
 mod escalation;

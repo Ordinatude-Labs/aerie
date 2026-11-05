@@ -4415,6 +4415,8 @@ notification channel, and where fuzzing runs — are decided in
 | 198 | Four backends were names in a closed set and nothing else, so a record created with one of them could never answer a reference. | `Kind` has eleven variants and `crates/hub/src/secrets.rs` matched four of them into a catch-all that refused with "not built": KeePass, Azure Key Vault, AWS Secrets Manager, and Google Cloud Secret Manager. A provider record could be created for each, and its health could be checked, and every `secret://` reference through it failed with a configuration error that named no alternative. All four are built now, and the catch-alls are gone, so a new kind does not compile until it has a backend. Azure (`crates/hub/src/azure.rs`) mints a client-credentials token for `https://vault.azure.net/.default` and reads `GET /secrets/<name>[/<version>]?api-version=7.4`, accepting both `#name` and `#/name` for a JSON secret. AWS (`crates/hub/src/aws.rs`) signs a single `GetSecretValue` POST with SigV4 written over `aerie_policy::hmac`, with the request head built by hand so the signed list and the sent list cannot disagree, and a pinned chain signature computed by Python's `hmac` rather than by this code. Google Cloud (`crates/hub/src/gcp.rs`) signs an RS256 assertion with `ring`, which every binary already links through rustls, so no crate and no advisory was added. KeePass (`crates/hub/src/keepass.rs`) reads KDBX 4: header blocks, both HMAC keys, AES-256-CBC, the gzip stream, the inner header, and the ChaCha20 protected stream in document order, with the derivation on a blocking thread because Argon2 is deliberately slow. Three traps were found by tracing the format against an independent implementation: the AES key is `SHA256(master_seed ‖ transformed)` while the block HMACs are keyed by the transformed key, so using one for both decrypted nothing and still verified every block; the KDF is named by `$UUID` inside the parameters, not by a block, so a parser that looked for a block found AES-KDF with no rounds in every database; and a base64 decoder that emits a byte without masking its accumulator overflows a `u32` after five bytes, which turned a 256-byte signature into garbage in two separate files. KeePass also proves less than the others for free: a health check reads the signature and the version without spending the derivation, because in a 4.0 file the derivation cannot tell a wrong password from a careful forgery, so the payload HMAC names both possibilities in one sentence. 37 backend tests and 12 resolver tests, and a KeePass fixture written by `pykeepass`, not by this parser. | 7.21, 7.49.170 |
 | 199 | The parser verified a KDBX 4.1 header HMAC and nothing could prove it, because the only fixture was a 4.0 file. | `crates/hub/src/keepass.rs` checks the header HMAC when the header's minor version is 1 or more, and every fixture in the tree came from `pykeepass`, which writes 4.0 only — so the branch that a forgery has to get past was tested by reading the code and never by reading a file, and the plan said so rather than claiming a test it did not have. `crates/hub/testdata/test-4.1.kdbx` closes it: the 4.0 fixture with the minor version set to 1 and both trailing values recomputed over the new header, which means the SHA-256 and the HMAC are values this workspace did not produce. The derivation and the HMAC were computed in Python (`argon2.low_level.hash_secret_raw` and `hmac`), and `pykeepass` opens the result, so the file is valid to another implementation. Two tests: the 4.1 database returns exactly the entries the 4.0 one does, and a header edited with its hash recomputed — what an editor who knows the format would do — is refused by the HMAC and named as such. | 7.21, 7.49.171 |
 | 200 | The check that refuses a damaged table row had no test of its own, so the rule could stop working and the next run would still print that every row was fine. | §7.49.156 added `table_problems` to `scripts/check-findings.py`: it finds the header of each table, counts the cells a row renders as, and fails with the file and the line. Nothing proved it. A checker with no test is a checker that reports what it happens to see, and the failure mode is silent — it printed a sentence about every row only because the files were clean. `--self-test` writes two temporary files, one with a pipe escaped as `\|` and one with a bare pipe that ends a cell, and asserts that the first reports nothing, the second reports once, and the report names line 3. The gate runs the self-test before the real check, so the rule is proved on every run rather than only when a row happens to be damaged. | 7.49.156, 7.49.172 |
+| 201 | A capture was visible only on the terminal of the machine that captured it, so nobody else in the fleet could see that a screen was being read. | §7.49.160 gave every capture a consent and a line, and both are on the machine: the consent is a file beside the data directory and the line goes to the terminal of the person who ran the command. The Phase 4 row said the rest was "the banner in the interface, which needs a live-state channel from the agent", and the obvious way to build that channel is wrong: the capture is its own process, and a second connection from it would **replace** the agent's session, because the hub keeps one per machine (`a_second_session_replaces_the_first`) — an announcement about a screenshot would disconnect the agent serving that machine. So the two processes talk through a file. The capture writes `capture-state/<pid>-<kind>-<start>.json` (mode `0600`, written before anything is read) carrying the kind, the account, the start, and the consent's end; the agent reads that directory every two seconds and sends `capture.state` (protocol 2.3) once for each capture that started and once for each that ended; the hub holds the entries in memory keyed by machine and forgets them when the session closes, because a capture is a fact about a live process and a row would outlive both. The banner is a `/admin/captures` read and `CaptureBanner.vue`, and it polls — the one read on that surface that does, because a banner that appeared when a page was opened is a report about the past. The record names its process, so a capture that was killed clears itself on the next poll instead of waiting for its consent to run out. 5 registry tests, 5 record tests, an agent frame test, a hub session test that also proves a closed session takes the banner with it, a route test that proves no content field is in the body, and 6 banner tests including one that it has no input and no button. | 7.34, 7.49.160, 7.49.173 |
+
 
 
 
@@ -11676,3 +11678,66 @@ was written and not tested.
 the failure there is loud rather than silent — a missing row number fails every run of the commit
 that names it, on the commit's own first push. If that half ever stops being loud, it gets the same
 treatment.
+
+#### 7.49.173 The banner that would have disconnected the agent
+
+Every capture prints a line before it reads: `capture in progress: <kind> for <account>, consent
+until <second>`. That line is the right witness for the person sitting at the machine, and it is no
+witness at all for the owner of ten machines. The Phase 4 row named the gap and the shape of the
+answer — "the banner in the interface, which needs a live-state channel from the agent" — and the
+first design for that channel would have been a defect.
+
+**The obvious channel is a second connection, and it is wrong.** `aerie-agent capture` is a
+command, not a frame on the agent's session: it reads a display, writes a file, and exits. The
+straightforward way to announce it is for that process to open its own session with the machine's
+credential and send one frame. The hub keeps one session per machine, and a new one replaces the
+old — there is a test named for exactly that — so announcing a screenshot would disconnect the
+agent serving that machine, in the middle of a job, because somebody looked at the screen.
+
+**So the channel is a file both processes already can reach.** The capture writes one record under
+`capture-state/` in the data directory, mode `0600`, holding the kind, the account the consent
+names, when it started, and when the consent runs out. The agent that holds the session reads the
+directory every two seconds and sends `capture.state` for each capture that is new and each that is
+gone — once each, and not once per tick, so the frames are a statement of what is running rather
+than a heartbeat. The hub holds the entries in memory, keyed by machine, and the hub's `forget` is
+called where the session closes, because a capture is a fact about a live process on a live
+session: a table would outlive both and leave a banner saying that a machine is reading somebody's
+screen when nothing is.
+
+**Liveness is the mechanism, not a courtesy.** A capture that is killed never writes an "ended"
+line. The record therefore names the process that wrote it, and the reader drops an entry whose
+process is gone — so a signal, a panic, or a `kill -9` clears the banner on the next poll instead of
+leaving it until the consent expires. On a system with no `/proc` that check is not available and
+the entry ends with its consent, which is the bound the consent already carries; the module says so
+rather than pretending the check is portable.
+
+**Three limits, stated.** A capture shorter than the two-second poll is not announced. A screen
+capture is usually shorter than that, and a single screenshot has no duration to show, so the
+banner is really for audio, video, an owned clipboard selection, and input injection — the captures
+that last long enough for an owner to want to know. An entry is dropped when its consent expires,
+whether or not the process reported an end. And the frame carries five facts: kind, account, start,
+consent end, and the machine it arrived on. No frame, no path, no window title, no size, and nothing
+that was read.
+
+**The banner is the one read that polls.** Every other read on this surface is a gesture — a page
+asks when it is opened, and `DesktopPanel` asks the operator before it asks the hub. A banner that
+appeared when a page was opened would be a report about the past, which is the opposite of what it
+is for. What it reads is five facts about a kind of capture, on a route with no side effect, so
+polling here is not the exposure that polling a screenshot would be. The component also refuses to
+shout: a refused read empties the banner instead of printing an error, because a banner that
+complained about an expired key on every page would train people to ignore the one that matters.
+
+**What the tests prove.** Five registry tests — a repeated frame changes nothing, an ended frame
+removes and never adds, an entry past its consent is not returned, a closed session forgets, and
+the per-machine bound holds. Five record tests — the record round-trips as the frame, a dead
+process's record is dropped and its file removed, an expired record is dropped, a directory that was
+never written is empty and not an error. An agent test that the first poll sends one frame, the next
+sends none, and the end sends one. A hub session test that a `capture.state` on a live session
+becomes an entry and that closing the session removes it. A route test that the body names the
+machine and its hostname and holds no path and no hash. And six banner tests, one of which asserts
+that the banner has no input and no button, because a control there would be a write on a surface
+that has none.
+
+**What is not built.** The consent *confirmation* — a capture that asks the person at the machine
+before it reads — which is a prompt on the machine and not a banner anywhere, and which the owner
+decision of 2026-11-02 put beside the banner rather than inside it.

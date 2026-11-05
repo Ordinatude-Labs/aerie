@@ -744,7 +744,15 @@ mod tests {
         assert_eq!(report.listening_sockets, 0);
         assert!(
             wait_stopped(pgid, SETTLE),
-            "the kernel never reported the child stopped"
+            // A timeout here has two causes that need telling apart: the stop never happened, or
+            // the process is in a state the kernel will not report as a stop. The state and the
+            // report say which, so the next occurrence of this is diagnosable rather than a
+            // mystery that a rerun hides.
+            "the kernel never reported the child stopped: state {:?}, report frozen {} over {} \
+             process(es)",
+            proc_state(pgid),
+            report.frozen,
+            report.live_processes
         );
         // The stop is verified from the same /proc state that the report reads.
         let after = verify(pgid).unwrap();
@@ -776,7 +784,8 @@ mod tests {
         drop(states);
         assert!(
             wait_stopped(pgid, SETTLE),
-            "the kernel never reported the child stopped"
+            "the kernel never reported the child stopped: state {:?}",
+            proc_state(pgid)
         );
         clean_up(pgid, &mut child);
     }
@@ -834,7 +843,15 @@ mod tests {
         assert!(report.live_processes >= 1);
         assert!(
             wait_stopped(pgid, SETTLE),
-            "the kernel never reported the child stopped"
+            // A timeout here has two causes that need telling apart: the stop never happened, or
+            // the process is in a state the kernel will not report as a stop. The state and the
+            // report say which, so the next occurrence of this is diagnosable rather than a
+            // mystery that a rerun hides.
+            "the kernel never reported the child stopped: state {:?}, report frozen {} over {} \
+             process(es)",
+            proc_state(pgid),
+            report.frozen,
+            report.live_processes
         );
         resume(pgid).unwrap();
         clean_up(pgid, &mut child);

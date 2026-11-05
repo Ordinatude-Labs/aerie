@@ -12,6 +12,7 @@
 
 mod audio;
 mod capture;
+mod capture_state;
 mod clients;
 mod clipboard;
 mod config;
@@ -1074,7 +1075,7 @@ fn agent_capture(
     // The consent is checked before the backend is chosen and before the key is read, so a
     // refused capture does not open a display, touch the store, or produce a frame.
     let consent = consent::require(&dir, consent::Kind::Screen, aerie_core::now_unix())?;
-    consent::announce(consent::Kind::Screen, &consent);
+    consent::announce(&dir, consent::Kind::Screen, &consent);
     // The key a kept frame is sealed with comes from this machine's identity, so the
     // frame can be opened here and nowhere else.
     let key = capture_key(&dir)?;
@@ -1159,7 +1160,7 @@ fn agent_audio(config_path: Option<&std::path::Path>, seconds: u64, keep: bool) 
     }
     let dir = data_dir(&config)?;
     let consent = consent::require(&dir, consent::Kind::Audio, aerie_core::now_unix())?;
-    consent::announce(consent::Kind::Audio, &consent);
+    consent::announce(&dir, consent::Kind::Audio, &consent);
     let wav = audio::record(seconds)?;
     let sha256 = aerie_core::hash::sha256_hex(&wav);
     let mut kept = None;
@@ -1220,7 +1221,7 @@ fn agent_video(
     }
     let dir = data_dir(&config)?;
     let consent = consent::require(&dir, consent::Kind::Video, aerie_core::now_unix())?;
-    consent::announce(consent::Kind::Video, &consent);
+    consent::announce(&dir, consent::Kind::Video, &consent);
     let backend: Box<dyn capture::Capture> =
         match backend_for(capture::Target::Screen, portal::is_wayland())? {
             Backend::Portal { interactive } => Box::new(portal::PortalCapture { interactive }),
@@ -1409,7 +1410,7 @@ fn agent_clipboard(
     // so only a read asks for consent.
     if !set {
         let consent = consent::require(&dir, consent::Kind::Clipboard, aerie_core::now_unix())?;
-        consent::announce(consent::Kind::Clipboard, &consent);
+        consent::announce(&dir, consent::Kind::Clipboard, &consent);
     }
     let (action, detail, message) = if set {
         use std::io::Read as _;
@@ -1494,7 +1495,7 @@ fn agent_input(
     }
     let dir = data_dir(&config)?;
     let consent = consent::require(&dir, consent::Kind::Input, aerie_core::now_unix())?;
-    consent::announce(consent::Kind::Input, &consent);
+    consent::announce(&dir, consent::Kind::Input, &consent);
     let action = match (text, key, click) {
         (None, None, None) => {
             return Err(AerieError::Invalid(

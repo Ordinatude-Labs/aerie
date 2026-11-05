@@ -45,6 +45,7 @@ function fakeClient(secrets: AdminSecrets): AdminClient {
     audit: () => Promise.reject(new Error('the secrets page does not read the audit log')),
     teams: () => Promise.reject(new Error('the secrets page does not read teams')),
     secrets: () => Promise.resolve(secrets),
+    captures: () => Promise.reject(new Error('this view does not read the captures')),
   }
 }
 

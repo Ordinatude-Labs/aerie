@@ -2121,6 +2121,68 @@ fn send_persist_report(
     Ok(())
 }
 
+/// How often the agent looks for a capture that started or ended on this machine.
+///
+/// A capture runs in another process, so the only way this session learns about one is to look.
+/// Two seconds is the compromise: a screen capture that takes a tenth of a second is missed
+/// entirely, and a capture of a screen, a microphone, or a camera that lasts long enough to matter
+/// appears almost at once. A shorter interval would be a stat of a directory ten times a second
+/// for a banner.
+pub const CAPTURE_STATE_EVERY: Duration = Duration::from_secs(2);
+
+/// Sends the captures that started or ended since the last look.
+///
+/// The record directory is the channel between the capture process and this one
+/// ([`crate::capture_state`]), and this function turns a change in it into frames. It is a
+/// statement and not a stream: the caller keeps what it has already said, so an entry that is
+/// still running is not sent again, and an entry that is gone is sent once with `active: false`.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the directory cannot be read, and
+/// [`AerieError::Protocol`] when a frame cannot be encoded.
+pub fn sync_captures(
+    outgoing: &tokio::sync::mpsc::UnboundedSender<String>,
+    data_dir: &Path,
+    sent: &mut std::collections::BTreeSet<(String, i64)>,
+    now: i64,
+) -> Result<()> {
+    let running = crate::capture_state::live(data_dir, now)?;
+    let mut current = std::collections::BTreeSet::new();
+    for capture in &running {
+        current.insert((capture.state.kind.clone(), capture.state.started));
+        if !sent.contains(&(capture.state.kind.clone(), capture.state.started)) {
+            send_capture_state(outgoing, capture.state.clone())?;
+        }
+    }
+    for (kind, started) in sent.iter() {
+        if !current.contains(&(kind.clone(), *started)) {
+            send_capture_state(
+                outgoing,
+                aerie_protocol::messages::CaptureState {
+                    kind: kind.clone(),
+                    account: String::new(),
+                    active: false,
+                    started: *started,
+                    ends: now,
+                },
+            )?;
+        }
+    }
+    *sent = current;
+    Ok(())
+}
+
+/// Sends one `capture.state` frame.
+fn send_capture_state(
+    outgoing: &tokio::sync::mpsc::UnboundedSender<String>,
+    state: aerie_protocol::messages::CaptureState,
+) -> Result<()> {
+    let frame = Envelope::new(Payload::CaptureState(state));
+    let _ = outgoing.send(String::from_utf8_lossy(&frame.to_bytes()?).into_owned());
+    Ok(())
+}
+
 /// Stores the grants the hub sent, keeping only the ones this machine can verify.
 ///
 /// A grant is verified here as well as when it is spent. The session is authenticated and a
@@ -2286,6 +2348,12 @@ pub async fn session(
     let integrity_hash = integrity_hash().to_owned();
     let interval = Duration::from_secs(u64::from(heartbeat_interval_secs.max(1)));
     let mut ticker = tokio::time::interval(interval);
+    // A capture is a separate process, so the only way this session learns that one started is to
+    // look at the record it wrote. The set is what has already been said, so a capture is
+    // announced once and its end is announced once.
+    let mut capture_ticker = tokio::time::interval(CAPTURE_STATE_EVERY);
+    let mut announced_captures: std::collections::BTreeSet<(String, i64)> =
+        std::collections::BTreeSet::new();
     let mut not_after = identity.not_after.or_else(|| recorded_expiry(data_dir));
     let mut pending_renewal: Option<RequestId> = None;
     let outcome = loop {
@@ -2316,6 +2384,16 @@ pub async fn session(
                     let _ = outgoing.send(String::from_utf8_lossy(&request.to_bytes()?).into_owned());
                     pending_renewal = Some(reply_to);
                     tracing::info!("client certificate renewal requested");
+                }
+            }
+            _ = capture_ticker.tick() => {
+                if let Err(error) = sync_captures(
+                    &outgoing,
+                    data_dir,
+                    &mut announced_captures,
+                    aerie_core::now_unix(),
+                ) {
+                    tracing::warn!(%error, "a capture state report failed");
                 }
             }
             frame = incoming.next() => {
@@ -2830,6 +2908,51 @@ mod watch_tests {
             0
         );
         store.close().await;
+    }
+
+    #[test]
+    fn a_capture_is_announced_once_and_its_end_is_announced_once() {
+        // The record directory is the channel: another process writes a file, this session turns
+        // it into frames. What the test holds to is that the frames are a statement of what is
+        // running and not a heartbeat that repeats itself every two seconds.
+        let dir = tempfile::tempdir().unwrap();
+        let (outgoing, mut frames) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let mut sent = std::collections::BTreeSet::new();
+        let path = crate::capture_state::record(dir.path(), "screen", "ryan", 100, 200).unwrap();
+
+        sync_captures(&outgoing, dir.path(), &mut sent, 150).unwrap();
+        let first = decode_capture(frames.try_recv().expect("a capture is announced"));
+        assert!(first.active, "{first:?}");
+        assert_eq!(first.kind, "screen");
+        assert_eq!(first.account, "ryan");
+        assert_eq!(first.started, 100);
+        assert!(
+            frames.try_recv().is_err(),
+            "one capture is one frame, not one per tick"
+        );
+
+        sync_captures(&outgoing, dir.path(), &mut sent, 151).unwrap();
+        assert!(
+            frames.try_recv().is_err(),
+            "a running capture is not re-sent"
+        );
+
+        std::fs::remove_file(&path).unwrap();
+        sync_captures(&outgoing, dir.path(), &mut sent, 152).unwrap();
+        let ended = decode_capture(frames.try_recv().expect("the end is announced"));
+        assert!(!ended.active, "{ended:?}");
+        assert_eq!(ended.kind, "screen");
+        assert_eq!(ended.started, 100);
+        assert!(frames.try_recv().is_err(), "the end is announced once");
+    }
+
+    /// The frame a capture report encodes, as the hub would read it.
+    fn decode_capture(text: String) -> aerie_protocol::messages::CaptureState {
+        let envelope = Envelope::from_bytes(text.as_bytes()).unwrap();
+        match envelope.message {
+            Payload::CaptureState(state) => state,
+            other => panic!("expected a capture state, got {other:?}"),
+        }
     }
 
     #[test]

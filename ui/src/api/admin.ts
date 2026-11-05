@@ -150,6 +150,24 @@ export interface AdminSecrets {
   requests: AdminSecretRequest[]
 }
 
+/** One capture that a machine reports as running. It carries no content. */
+export interface AdminCapture {
+  /** The machine identifier. */
+  machine: string
+  /** The machine's hostname, which is what the banner names. */
+  hostname: string
+  /** `screen`, `audio`, `video`, `clipboard`, or `input`. */
+  kind: string
+  /** The account whose consent allows it. */
+  account: string
+  /** The second it started, in unix time. */
+  started: number
+  /** The second its consent expires, in unix time. */
+  ends: number
+  /** The seconds it has left, which the hub computes so a clock here cannot disagree. */
+  seconds_left: number
+}
+
 /** The client that the security view uses. */
 export interface AdminClient {
   status(): Promise<AdminStatus>
@@ -159,6 +177,7 @@ export interface AdminClient {
   audit(limit?: number): Promise<AdminAuditRow[]>
   teams(): Promise<AdminTeam[]>
   secrets(): Promise<AdminSecrets>
+  captures(): Promise<AdminCapture[]>
 }
 
 /** The options for the HTTP admin client. */
@@ -244,6 +263,15 @@ export function createHttpAdminClient(options: HttpAdminClientOptions): AdminCli
     },
     async secrets() {
       return read<AdminSecrets>(doFetch, base, options.token, '/admin/secrets')
+    },
+    async captures() {
+      const body = await read<{ captures: AdminCapture[] }>(
+        doFetch,
+        base,
+        options.token,
+        '/admin/captures',
+      )
+      return body.captures
     },
     async teams() {
       const body = await read<{ teams: AdminTeam[] }>(

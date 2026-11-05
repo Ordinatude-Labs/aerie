@@ -85,6 +85,29 @@ describe('the admin client', () => {
     expect((await desktops.client.desktops())[0]?.session).toBe('s-1')
   })
 
+  it('reads the captures and keeps what the hub computed', async () => {
+    // The banner shows the seconds left that the hub computed, so a browser whose clock is wrong
+    // cannot say a consent has more time than it has.
+    const captures = client(200, {
+      captures: [
+        {
+          machine: 'm-1',
+          hostname: 'laptop',
+          kind: 'screen',
+          account: 'ryan',
+          started: 1_700_000_000,
+          ends: 1_700_000_600,
+          seconds_left: 512,
+        },
+      ],
+    })
+    const read = await captures.client.captures()
+    expect(read).toHaveLength(1)
+    expect(read[0]?.hostname).toBe('laptop')
+    expect(read[0]?.seconds_left).toBe(512)
+    expect(captures.calls[0]).toBe('http://hub.test/admin/captures')
+  })
+
   it('narrows the audit list the hub sends', async () => {
     const events = Array.from({ length: 10 }, (_, index) => ({
       id: index,

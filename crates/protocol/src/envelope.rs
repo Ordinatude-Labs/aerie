@@ -126,7 +126,13 @@ mod tests {
     #[test]
     fn shape_is_documented() {
         let text = String::from_utf8(Envelope::new(heartbeat()).to_bytes().unwrap()).unwrap();
-        assert!(text.starts_with(r#"{"protocol":{"major":2,"minor":2},"request_id":""#));
+        // The shape is pinned as text and not derived from the constant: a bump that changes the
+        // wire is meant to fail here, and a test that read the constant would agree with whatever
+        // the constant said.
+        assert!(
+            text.starts_with(r#"{"protocol":{"major":2,"minor":3},"request_id":""#),
+            "{text}"
+        );
         assert!(text.contains(r#""message":{"type":"heartbeat","data":"#));
     }
 

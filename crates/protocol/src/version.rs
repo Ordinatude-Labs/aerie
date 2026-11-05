@@ -24,11 +24,15 @@ use serde::{Deserialize, Serialize};
 /// carries a secret the owner allowed into one job's child process, once. The agent speaks
 /// first, and every field is additive.
 ///
+/// Version 2.3 adds `capture.state`: the agent tells the hub that a capture is running on the
+/// machine, so the interface can show a banner while a screen, a microphone, or a camera is being
+/// read. The agent speaks, and every field is additive.
+///
 /// An additive bump is not free in the other direction. [`Version::is_compatible_with`]
 /// refuses a peer whose minor is newer, because that peer may send a field this
 /// side rejects, so a 2.0 agent refuses a 2.1 hub at the hello. The order of a
 /// rolling upgrade is therefore the agents first, and then the hub.
-pub const PROTOCOL_VERSION: Version = Version::new(2, 2);
+pub const PROTOCOL_VERSION: Version = Version::new(2, 3);
 
 /// A protocol version.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -69,7 +73,7 @@ mod tests {
 
     #[test]
     fn the_build_speaks_the_version_it_documents() {
-        assert_eq!(PROTOCOL_VERSION, Version::new(2, 2));
+        assert_eq!(PROTOCOL_VERSION, Version::new(2, 3));
     }
 
     #[test]

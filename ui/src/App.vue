@@ -7,6 +7,7 @@ import {
   VMain,
 } from 'vuetify/components'
 import { RouterView } from 'vue-router'
+import CaptureBanner from './components/CaptureBanner.vue'
 </script>
 
 <template>
@@ -47,6 +48,7 @@ import { RouterView } from 'vue-router'
       </div>
     </VAppBar>
     <VMain>
+      <CaptureBanner />
       <RouterView />
     </VMain>
   </VApp>

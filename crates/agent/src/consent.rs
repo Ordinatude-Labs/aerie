@@ -269,12 +269,19 @@ pub fn list(dir: &Path) -> Result<Vec<Consent>> {
     Ok(consents)
 }
 
-/// Writes the line that says a capture is happening.
+/// Writes the line that says a capture is happening, and the record that a running agent reads.
 ///
 /// A capture that nobody can see happening is the thing this line exists to prevent, so it is
 /// written before the frame is read and it names the kind, the account, and when the consent
-/// runs out.
-pub fn announce(kind: Kind, consent: &Consent) {
+/// runs out. The same three facts go into the record beside it, because the person at the machine
+/// is not the only person who needs to know: `capture state` is what the interface shows as a
+/// banner for a machine that is capturing ([`crate::capture_state`]).
+///
+/// A failure to write the record is reported and does not stop the capture. The person at the
+/// machine has been told, the consent is on file, and the audit row still records what was read —
+/// losing the announcement to a read-only data directory is worth a warning, not a refusal that
+/// would make the capture look like a policy denial.
+pub fn announce(dir: &Path, kind: Kind, consent: &Consent) {
     // The time is printed as the Unix second it is, because this crate carries no calendar
     // and a timestamp is what the audit row beside it holds.
     eprintln!(
@@ -283,6 +290,16 @@ pub fn announce(kind: Kind, consent: &Consent) {
         consent.account,
         consent.expires_at
     );
+    let now = aerie_core::now_unix();
+    if let Err(error) = crate::capture_state::record(
+        dir,
+        kind.as_str(),
+        &consent.account,
+        now,
+        consent.expires_at,
+    ) {
+        tracing::warn!(%error, "the capture state record could not be written");
+    }
 }
 
 #[cfg(test)]

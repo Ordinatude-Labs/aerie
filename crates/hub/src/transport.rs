@@ -1190,6 +1190,10 @@ where
     );
     let outcome = session_loop(socket, &context, &handle, quiet, &mut closed).await;
     context.registry.detach(&handle)?;
+    // A capture is a fact about a live session, so the banner goes when the session does. An
+    // agent that dies mid-capture must not leave the interface saying that a machine is reading
+    // somebody's screen.
+    crate::captures::forget(&machine_id.to_string());
     tracing::info!(machine_id = %machine_id, epoch = handle.epoch, "agent session closed");
     start_event(&context, "machine.offline", &machine_id);
     outcome
@@ -1319,6 +1323,9 @@ where
                             }
                             Payload::SecretRequest(request) => {
                                 on_secret_request(context, &mut sink, handle, &request).await?;
+                            }
+                            Payload::CaptureState(state) => {
+                                crate::captures::announce(&handle.machine_id, state);
                             }
                             Payload::SecretUsed(used) => {
                                 if let Err(error) = crate::secret_leases::used(
@@ -2372,6 +2379,80 @@ mod integration {
             ended.is_ok(),
             "a drained hub must close the session it was serving"
         );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_capture_report_becomes_a_banner_and_a_closed_session_removes_it() {
+        // The agent cannot open a second session to announce a capture — the hub keeps one per
+        // machine — so the report travels on the session it already holds. What the test holds to
+        // is that the registry follows the session: a report shows up while the session is open,
+        // and the session closing is what clears it.
+        let (context, store, owner) = context().await;
+        let listener = bind("127.0.0.1:0", false).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (drain, signal) = tokio::sync::watch::channel(false);
+        let server = tokio::spawn(serve_until(listener, Arc::clone(&context), None, signal));
+        let token = aerie_store::enrolment::issue_token(store.pool(), &owner, 600)
+            .await
+            .unwrap();
+        let (machine_id, secret) = enrolled(address, &token.token).await;
+        let machine = machine_id.to_string();
+        let mut socket = connect(address, &format!("Aerie {machine}:{secret}")).await;
+        socket.send(text(&hello())).await.unwrap();
+        let welcome = Envelope::from_bytes(next_text(&mut socket).await.as_bytes()).unwrap();
+        assert!(matches!(welcome.message, Payload::Welcome(_)));
+
+        let now = aerie_core::now_unix();
+        socket
+            .send(text(&Envelope::new(Payload::CaptureState(
+                aerie_protocol::messages::CaptureState {
+                    kind: "screen".to_owned(),
+                    account: "ryan".to_owned(),
+                    active: true,
+                    started: now - 1,
+                    ends: now + 600,
+                },
+            ))))
+            .await
+            .unwrap();
+        // The frame is read in order with everything else on this session, so a second frame is
+        // what proves the first was handled rather than merely sent.
+        socket
+            .send(text(&Envelope::new(Payload::Heartbeat(
+                aerie_protocol::messages::Heartbeat {
+                    sent_at: now,
+                    integrity_hash: String::new(),
+                    load1: 0.0,
+                },
+            ))))
+            .await
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline
+            && !crate::captures::list(now)
+                .iter()
+                .any(|capture| capture.machine == machine)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let active = crate::captures::list(now);
+        assert_eq!(active.len(), 1, "{active:?}");
+        assert_eq!(active[0].machine, machine);
+        assert_eq!(active[0].kind, "screen");
+
+        drop(socket);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline && !crate::captures::list(now).is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            crate::captures::list(now).is_empty(),
+            "a capture outlived the session that reported it"
+        );
+
+        drain.send(true).unwrap();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
         store.close().await;
     }
 
