@@ -16,6 +16,7 @@ a commit must also hold a line "Plan: 7.49.2 #<number>", and <number> must exist
 as a row in the table.
 
 Usage: check-findings.py [<git range>]
+       check-findings.py --self-test
        The default range is the commits on HEAD that are not on origin/main.
 """
 
@@ -24,6 +25,7 @@ from __future__ import annotations
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -101,7 +103,46 @@ def commits(git_range: str) -> list[tuple[str, str]]:
     return found
 
 
+def self_test() -> int:
+    """Proves the table rule with files, which is the only way to know it can fail."""
+    good = "\n".join(
+        [
+            "| # | Defect | What happened | Plan |",
+            "|---|--------|---------------|------|",
+            "| 1 | a row | text | 7.49.1 |",
+            "| 2 | a pipe as `\\|` | text | 7.49.2 |",
+            "",
+        ]
+    )
+    bad = "\n".join(
+        [
+            "| # | Defect | What happened | Plan |",
+            "|---|--------|---------------|------|",
+            "| 1 | a row | text | that ends the cell | 7.49.1 |",
+            "",
+        ]
+    )
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        (root / "good.md").write_text(good, encoding="utf-8")
+        (root / "bad.md").write_text(bad, encoding="utf-8")
+        found = table_problems(root / "good.md")
+        if found:
+            print(f"check-findings --self-test: an escaped pipe was reported: {found}")
+            return 1
+        found = table_problems(root / "bad.md")
+        if len(found) != 1:
+            print(f"check-findings --self-test: an unescaped pipe was not reported once: {found}")
+            return 1
+        if "bad.md:3" not in found[0]:
+            print(f"check-findings --self-test: the report names no line: {found[0]}")
+            return 1
+    return 0
+
+
 def main() -> int:
+    if sys.argv[1:2] == ["--self-test"]:
+        return self_test()
     git_range = sys.argv[1] if len(sys.argv) > 1 else "origin/main..HEAD"
     rows = row_numbers()
     problems = []

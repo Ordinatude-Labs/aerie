@@ -4414,6 +4414,8 @@ notification channel, and where fuzzing runs — are decided in
 | 197 | A model could not ask for a secret, because there was no route for it to call. | §7.21 makes `request_secret` the model's tool, and this hub is an OpenAI-compatible endpoint that answers a proposal and leaves execution to the client, so there was no place to add it: the lease path only accepted a request over an agent's session, from a job that had already reached a machine. Two routes exist now. `POST /v1/secrets/request` takes `{machine, job, reference, scope, field, purpose}`, checks the machine and the job before a person is asked, creates the lease, and answers `201 {lease, state}`; `GET /v1/secrets/leases/<id>` reports the state and never the value. The scope defaults to `fd`, because a caller that does not know what the program expects is more likely to be right with a descriptor than with a standard input the program may already use. `aerie_store::secret_leases::reusable` makes a second request for the same secret of the same job the same lease, so the agent adopts the one the tool created and the owner is asked once. The tool schema is in `docs/components/secrets.md` for a client to offer, and two API tests cover the request, the state, the reuse, and the refusal that leaves no lease. | 7.21, 7.49.169 |
 | 198 | Four backends were names in a closed set and nothing else, so a record created with one of them could never answer a reference. | `Kind` has eleven variants and `crates/hub/src/secrets.rs` matched four of them into a catch-all that refused with "not built": KeePass, Azure Key Vault, AWS Secrets Manager, and Google Cloud Secret Manager. A provider record could be created for each, and its health could be checked, and every `secret://` reference through it failed with a configuration error that named no alternative. All four are built now, and the catch-alls are gone, so a new kind does not compile until it has a backend. Azure (`crates/hub/src/azure.rs`) mints a client-credentials token for `https://vault.azure.net/.default` and reads `GET /secrets/<name>[/<version>]?api-version=7.4`, accepting both `#name` and `#/name` for a JSON secret. AWS (`crates/hub/src/aws.rs`) signs a single `GetSecretValue` POST with SigV4 written over `aerie_policy::hmac`, with the request head built by hand so the signed list and the sent list cannot disagree, and a pinned chain signature computed by Python's `hmac` rather than by this code. Google Cloud (`crates/hub/src/gcp.rs`) signs an RS256 assertion with `ring`, which every binary already links through rustls, so no crate and no advisory was added. KeePass (`crates/hub/src/keepass.rs`) reads KDBX 4: header blocks, both HMAC keys, AES-256-CBC, the gzip stream, the inner header, and the ChaCha20 protected stream in document order, with the derivation on a blocking thread because Argon2 is deliberately slow. Three traps were found by tracing the format against an independent implementation: the AES key is `SHA256(master_seed ‖ transformed)` while the block HMACs are keyed by the transformed key, so using one for both decrypted nothing and still verified every block; the KDF is named by `$UUID` inside the parameters, not by a block, so a parser that looked for a block found AES-KDF with no rounds in every database; and a base64 decoder that emits a byte without masking its accumulator overflows a `u32` after five bytes, which turned a 256-byte signature into garbage in two separate files. KeePass also proves less than the others for free: a health check reads the signature and the version without spending the derivation, because in a 4.0 file the derivation cannot tell a wrong password from a careful forgery, so the payload HMAC names both possibilities in one sentence. 37 backend tests and 12 resolver tests, and a KeePass fixture written by `pykeepass`, not by this parser. | 7.21, 7.49.170 |
 | 199 | The parser verified a KDBX 4.1 header HMAC and nothing could prove it, because the only fixture was a 4.0 file. | `crates/hub/src/keepass.rs` checks the header HMAC when the header's minor version is 1 or more, and every fixture in the tree came from `pykeepass`, which writes 4.0 only — so the branch that a forgery has to get past was tested by reading the code and never by reading a file, and the plan said so rather than claiming a test it did not have. `crates/hub/testdata/test-4.1.kdbx` closes it: the 4.0 fixture with the minor version set to 1 and both trailing values recomputed over the new header, which means the SHA-256 and the HMAC are values this workspace did not produce. The derivation and the HMAC were computed in Python (`argon2.low_level.hash_secret_raw` and `hmac`), and `pykeepass` opens the result, so the file is valid to another implementation. Two tests: the 4.1 database returns exactly the entries the 4.0 one does, and a header edited with its hash recomputed — what an editor who knows the format would do — is refused by the HMAC and named as such. | 7.21, 7.49.171 |
+| 200 | The check that refuses a damaged table row had no test of its own, so the rule could stop working and the next run would still print that every row was fine. | §7.49.156 added `table_problems` to `scripts/check-findings.py`: it finds the header of each table, counts the cells a row renders as, and fails with the file and the line. Nothing proved it. A checker with no test is a checker that reports what it happens to see, and the failure mode is silent — it printed a sentence about every row only because the files were clean. `--self-test` writes two temporary files, one with a pipe escaped as `\|` and one with a bare pipe that ends a cell, and asserts that the first reports nothing, the second reports once, and the report names line 3. The gate runs the self-test before the real check, so the rule is proved on every run rather than only when a row happens to be damaged. | 7.49.156, 7.49.172 |
+
 
 
 
@@ -11643,3 +11645,34 @@ cannot pass on the hash check by accident.
 careful forgery: the derivation is what fails, and the payload HMAC reports it as one sentence that
 names both. For a 4.1 file the header HMAC is checked before any payload block, so an edited header
 is refused on its own account. That is the difference the two files exist to show.
+
+#### 7.49.172 The check that nothing checked
+
+§7.49.156 added a rule to `scripts/check-findings.py`: a table row whose cell count differs from
+its header's is a row the renderer truncates, and the file has to fail. The rule found seven
+damaged register rows and repaired the habit that wrote them. Nothing tested the rule.
+
+That is the same class of defect the plan keeps finding, one level up. The script prints "every
+table row has its header's cell count" on every gate run, and a script that prints a reassuring
+sentence is read as a check whether or not it can fail. `cells()` subtracts the escaped pipes from
+the total, `table_problems()` finds each table's header before counting, and both are simple — and
+simple code that has never been run against a bad input is code that has been read.
+
+**`--self-test`.** It writes two temporary Markdown files. The first has a pipe escaped as `\|` in
+a cell and must report nothing; the second has a bare pipe, which ends the cell, and must report
+exactly one problem, naming line 3 and both counts. The gate runs the self-test before the real
+check, so the rule is proved on every run and not only when a row happens to be damaged.
+
+**The first version of the self-test was wrong**, which is the useful part. It wrote the bad row
+with `\|` — the escaped form — because the string was built through two layers of quoting, so the
+case meant to fail was the case meant to pass, and the self-test reported that an unescaped pipe
+"was not reported" while inspecting a file that held none. The fix was one character in the
+fixture and not in the checker, and the only reason it was found is that the self-test was run
+before it was wired in. A test that is written and not run is the same object as the check that
+was written and not tested.
+
+**What this does not do.** It does not test the defect-reference half of the script, which reads
+`git log`; a test of that would need a temporary repository and a known history, and the shape of
+the failure there is loud rather than silent — a missing row number fails every run of the commit
+that names it, on the commit's own first push. If that half ever stops being loud, it gets the same
+treatment.
