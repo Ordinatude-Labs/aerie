@@ -180,6 +180,19 @@ pub fn check(run: &FirstRun) -> Result<()> {
     if let Some(provider) = &run.provider {
         parse_kind(&provider.kind)?;
         aerie_store::providers::validate(&provider.name, &provider.base_url, &provider.models)?;
+        // A loopback provider may have no key and a remote one may not. This is the chat path's
+        // own rule, run here so the person setting the hub up learns it now rather than from a
+        // hub that starts with no provider an hour later.
+        aerie_llm::Config {
+            base_url: provider.base_url.clone(),
+            api_key: aerie_llm::SecretKey::new(provider.api_key.clone()),
+            model: provider
+                .models
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "unset".to_owned()),
+        }
+        .validate()?;
     }
     Ok(())
 }
@@ -375,6 +388,43 @@ mod tests {
                 .is_err()
         );
         assert!(status(store.pool()).await.unwrap().needs_setup);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_remote_provider_without_a_key_is_refused_where_it_is_added() {
+        // The chat path refuses an empty key for a remote endpoint, and the wizard runs the same
+        // rule before anything is written: a hub that was set up with a provider it can never use
+        // is worse than one that was told to add a key.
+        let (store, dir) = store().await;
+        let mut remote = provider();
+        remote.api_key = String::new();
+        let refused = check(&run(Some(remote))).unwrap_err();
+        assert!(refused.message().contains("needs a key"), "{refused}");
+        assert!(status(store.pool()).await.unwrap().needs_setup);
+
+        // A loopback provider may have none: a local Ollama authenticates nothing.
+        let local = Provider {
+            name: "ollama".to_owned(),
+            kind: "ollama".to_owned(),
+            base_url: "http://127.0.0.1:11434/v1".to_owned(),
+            models: vec!["llama3".to_owned()],
+            api_key: String::new(),
+        };
+        check(&run(Some(local))).unwrap();
+        let mut local = provider();
+        local.name = "ollama".to_owned();
+        local.kind = "ollama".to_owned();
+        local.base_url = "http://127.0.0.1:11434/v1".to_owned();
+        local.api_key = String::new();
+        complete(store.pool(), dir.path(), &run(Some(local)))
+            .await
+            .unwrap();
+        let providers = aerie_store::providers::list(store.pool(), None)
+            .await
+            .unwrap();
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].kind, aerie_store::providers::Kind::Ollama);
         store.close().await;
     }
 

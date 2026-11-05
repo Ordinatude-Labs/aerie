@@ -4206,11 +4206,9 @@ async fn run_provider(action: ProviderAction) -> Result<()> {
                 .map_err(|e| AerieError::Invalid(format!("read the provider key: {e}")))?;
             let end = key.trim_end_matches(['\n', '\r']).len();
             key.truncate(end);
-            if key.is_empty() {
-                return Err(AerieError::Invalid(
-                    "the provider key is empty; pipe it on standard input".to_owned(),
-                ));
-            }
+            // A loopback provider may have no key — a local Ollama authenticates nothing — and
+            // `validate` is what decides, so this only refuses a missing key where the endpoint is
+            // remote.
             let config = aerie_llm::Config {
                 base_url,
                 api_key: aerie_llm::SecretKey::new(key),

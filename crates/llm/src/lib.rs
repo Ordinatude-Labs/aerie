@@ -29,6 +29,19 @@ pub fn is_transport_safe_url(url: &str) -> bool {
         || url.starts_with("http://[::1]")
 }
 
+/// True when the URL is a loopback endpoint, which is where a key may be absent.
+///
+/// The transport rule in [`is_transport_safe_url`] already allows plaintext only on loopback, so
+/// this is the same set of addresses read for a different question: "does this request leave the
+/// machine". A provider that never leaves the machine has nothing for a key to protect.
+#[must_use]
+pub fn is_loopback_url(url: &str) -> bool {
+    !url.starts_with("https://")
+        && (url.starts_with("http://127.0.0.1")
+            || url.starts_with("http://localhost")
+            || url.starts_with("http://[::1]"))
+}
+
 /// The interface that a provider client implements.
 ///
 /// Phase 3 adds the HTTP client. A test uses a scripted implementation of this

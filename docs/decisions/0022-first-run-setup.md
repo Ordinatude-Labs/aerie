@@ -1,6 +1,8 @@
 # 0022: A hub with no owner prints a one-time token, and a page takes the rest
 
-Status: accepted (Phase 3/4 boundary), built in §7.49.177.
+Status: accepted (Phase 3/4 boundary), built in §7.49.177. The empty-key limitation in the
+consequences was fixed in §7.49.183: a loopback provider may now have no key, and a remote one is
+refused where it is added.
 
 Parent: [docs/README.md](../README.md).
 

@@ -4425,6 +4425,8 @@ notification channel, and where fuzzing runs — are decided in
 | 208 | A test asked a job to time out in three hundred milliseconds and then asserted that it had, which a loaded machine can decide differently. | `runner::tests::a_timeout_kills_the_process` ran `tail -f` with a 300 ms limit and asserted `timed_out`. Under the full suite the run ended without the timeout — the streams closed first — and the assertion failed with nothing to say about why. The limit is one second, which is still inside a test and outside the range where a scheduler decides, and the assertion now carries the exit code, the signal, the duration, and the chunk count, so the next occurrence says what happened rather than that something did. This is the same class as §7.49.178, found after that sweep because the sweep looked for `sleep` and this was a short `timeout`. | 7.49.178, 7.49.180 |
 | 209 | The helper four runner tests used to read a job's output read whatever happened to be queued, so a loaded machine made a job that printed look like one that printed nothing. | `collected` drained the sink with `try_recv` in a loop. The chunks are forwarded by the reader task, which can still be finishing when the process exits, so under the full suite `a_descriptor_secret_reaches_the_child_and_no_other_place` saw an empty string and failed with "the descriptor must carry the value: " and nothing after the colon. It now reads until the channel closes or is quiet for a hundred milliseconds, with a deadline so a leaked sender cannot hang a test. The failure this hides is the worst kind: a test that says the secret was not delivered when it was. | 7.49.178, 7.49.181 |
 | 210 | Grant usage answered "how much of this grant is left" and could not answer "who spent another person's tokens this month, and on what". | `grant_usage` is a running total per grant and per day, so the caller, the provider, the model, and the second of each call are gone by the time it is written. That is the question the threat model raises as a cost dispute, and the Phase 13 row named its absence. `cross_user_calls` (migration `0085`) is one row per charged call — grant, caller, provider identifier and name, model, day, second, tokens, and cost — written in the same transaction as the total it belongs to, so a charge refused for passing a cap leaves neither behind. `grants::charge` takes a `Call` rather than four loose numbers, and the one caller in `provider.rs` names the caller from the gate, the provider from the permit, and the model from the config. `grants::reconcile` groups a month by caller, provider, and model, and `aerie-hub provider ledger --month YYYY-MM` prints it, defaulting to this month. The month filter was wrong on the first try: `next_month` split `YYYY-MM-01` with `split_once` and read `11-01` as the month, which parsed as January and made every reconciliation empty — the test found it, and there is now a test for the helper too. 2 store tests and 1 CLI test. | 7.49.130, 7.49.131, 7.49.182 |
+| 211 | A provider that needs no API key could not be configured, and a remote one without a key was accepted and failed an hour later. | `aerie_llm::Config::validate` refused an empty key for every endpoint, so a local Ollama — which authenticates nothing on loopback — could not be used at all, and the first-run wizard accepted the empty key and left a hub that started with no provider and said so in a log. The rule is the transport and not the credential: a request that never leaves the machine has nothing for a key to protect, so an empty key is allowed exactly where the URL is loopback and refused everywhere else with a sentence that says which. The client also omits the `Authorization` header rather than sending an empty bearer, because a local server that logs headers would otherwise show a credential on every call. The wizard runs the same `validate` before it spends its token, so the person setting the hub up hears about it while they are on the page. 1 client test over the three loopback spellings and both refusals, and 1 wizard test that refuses a remote provider with no key while accepting a loopback one with none. | 7.49.177, 7.49.183 |
+
 
 
 
@@ -12114,3 +12116,36 @@ empty range. The test caught it on its first run, and the helper now has its own
 **What a difference between the two means.** The ledger and the totals are separate on purpose, so
 they can be compared. A month whose ledger sums to less than `grant_usage` is a defect in one of
 them, and it is now a question somebody can ask.
+
+#### 7.49.183 The provider that needed no password
+
+`aerie_llm::Config::validate` refused an empty key for every endpoint. That is right for a remote
+provider and wrong for a local one: Ollama on `127.0.0.1:11434` authenticates nothing, and the rule
+that makes it safe is the transport rather than the credential — the request never leaves the
+machine, so there is nothing for a key to protect.
+
+Worse than being unable to use it was how it failed. The first-run wizard accepted an empty key,
+stored the provider, and the hub then started with no provider at all, because `store_provider_config`
+builds the config and `validate` refuses it there. The person who set the hub up saw a hub that
+answered nothing and a log line they were not reading.
+
+**The rule, in one place.** An empty key is allowed exactly where the URL is loopback — `127.0.0.1`,
+`localhost`, `[::1]`, which is the same set `is_transport_safe_url` already allows plaintext on —
+and refused everywhere else with a sentence that says a remote endpoint needs a key. The client also
+omits the `Authorization` header entirely rather than sending `Bearer ` with nothing after it: an
+empty bearer is a different request from one that does not ask, and a local server that logs headers
+would show it on every call.
+
+**Where it is checked.** `validate` is still the authority, and the wizard now runs it on the form
+before it spends its token — so the refusal appears on the page, next to the field, rather than in a
+hub that starts an hour later without a provider. The command-line path loses its own private
+empty-key check for the same reason: one rule, in the place that owns it.
+
+**What the tests prove.** One client test over the three loopback spellings (a provider with no key
+is accepted) and both refusals (a remote endpoint with no key, and a plaintext remote endpoint,
+which is the neighbouring rule). One wizard test: a remote provider with no key is refused by
+`check` and leaves the hub un-set-up, and a loopback Ollama with no key is written and readable as
+the installation provider.
+
+**What is still not built.** A provider that needs a key on a _remote_ plaintext endpoint. That is
+not a key problem — it is the transport rule, and the transport rule stays.

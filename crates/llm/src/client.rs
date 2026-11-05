@@ -21,7 +21,7 @@ use tokio_rustls::TlsConnector;
 use zeroize::Zeroize;
 
 use crate::Message;
-use crate::is_transport_safe_url;
+use crate::{is_loopback_url, is_transport_safe_url};
 
 /// The time allowed for one request and its reply.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -89,10 +89,17 @@ pub struct Config {
 impl Config {
     /// Checks the base URL, the key, and the model.
     ///
+    /// An empty key is allowed only for a loopback endpoint. A local server that needs no key is a
+    /// real deployment — Ollama answers on `127.0.0.1` and authenticates nothing — and the rule
+    /// that makes it safe is the transport rather than the credential: the request never leaves
+    /// the machine, so there is nothing for a key to protect. A remote endpoint with no key is
+    /// refused, because a stranger's server that accepts anonymous calls is not a provider anybody
+    /// should be spending against by accident.
+    ///
     /// # Errors
     ///
-    /// Returns [`AerieError::Config`] when the base URL is plaintext and remote,
-    /// when the key is empty, or when the model is empty.
+    /// Returns [`AerieError::Config`] when the base URL is plaintext and remote, when the key is
+    /// empty and the endpoint is not loopback, or when the model is empty.
     pub fn validate(&self) -> Result<()> {
         if !is_transport_safe_url(&self.base_url) {
             return Err(AerieError::Config(format!(
@@ -100,8 +107,11 @@ impl Config {
                 self.base_url
             )));
         }
-        if self.api_key.is_empty() {
-            return Err(AerieError::Config("the provider key is empty".to_owned()));
+        if self.api_key.is_empty() && !is_loopback_url(&self.base_url) {
+            return Err(AerieError::Config(format!(
+                "the provider key is empty, and {} is not loopback: a remote endpoint needs a key",
+                self.base_url
+            )));
         }
         if self.model.trim().is_empty() {
             return Err(AerieError::Config("the provider model is empty".to_owned()));
@@ -715,6 +725,34 @@ mod tests {
         assert!(!text.contains("sk-test-secret"));
         assert!(text.contains("Secret(<redacted>)"));
         assert_eq!(format!("{:?}", config.api_key), "Secret(<redacted>)");
+    }
+
+    #[test]
+    fn a_loopback_provider_may_have_no_key_and_a_remote_one_may_not() {
+        // A local server that authenticates nothing is a real deployment, and the transport is
+        // what makes it safe: the request never leaves the machine, so there is nothing for a key
+        // to protect. A remote server with no key is a stranger spending on an open endpoint.
+        for base_url in [
+            "http://127.0.0.1:11434/v1",
+            "http://localhost:11434/v1",
+            "http://[::1]:11434/v1",
+        ] {
+            let config = Config {
+                base_url: base_url.to_owned(),
+                api_key: SecretKey::new(String::new()),
+                model: "llama3".to_owned(),
+            };
+            config
+                .validate()
+                .unwrap_or_else(|error| panic!("{base_url} was refused: {error}"));
+        }
+        let remote = Config {
+            base_url: "https://api.example.test/v1".to_owned(),
+            api_key: SecretKey::new(String::new()),
+            model: "a-model".to_owned(),
+        };
+        let refused = remote.validate().unwrap_err();
+        assert!(refused.to_string().contains("needs a key"), "{refused}");
     }
 
     #[test]
