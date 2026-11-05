@@ -43,7 +43,7 @@ chmod 600 "$dir/data/machine.json"
   exit 1
 }
 out=$(xvfb-run -a -s "-screen 0 320x240x24" \
-  "$binary" --config "$dir/agent.json" video --seconds 1 --fps 4)
+  "$binary" --config "$dir/agent.json" video --seconds 1 --fps 4 --yes)
 # The indicator line is printed before the frames are read, and xvfb-run merges the streams.
 sha=$(printf '%s' "$out" | grep -E '^[0-9a-f]{64}$' | head -1)
 if [ -z "$sha" ]; then
@@ -66,7 +66,7 @@ fi
 
 # With no --keep the file is discarded, so the recording is made again and kept.
 xvfb-run -a -s "-screen 0 320x240x24" \
-  "$binary" --config "$dir/agent.json" video --seconds 1 --fps 4 --keep >"$dir/keep.out"
+  "$binary" --config "$dir/agent.json" video --seconds 1 --fps 4 --keep --yes >"$dir/keep.out"
 kept_sha=$(grep -E '^[0-9a-f]{64}$' "$dir/keep.out" | head -1)
 xvfb-run -a -s "-screen 0 320x240x24" \
   "$binary" --config "$dir/agent.json" video --show "$kept_sha" --out "$dir/out.avi" >/dev/null

@@ -56,8 +56,24 @@ fi
   echo "capture-check: the consent was not recorded" >&2
   exit 1
 }
+# A consent is the standing permission; the confirmation is the question about this act. A
+# capture that has the first and cannot ask the second reads nothing. `setsid` is what makes the
+# proof hold on a developer's terminal as well as in the gate: without a controlling terminal
+# there is nowhere to ask.
+if setsid "$binary" --config "$dir/agent.json" capture --keep \
+  >"$dir/unconfirmed.out" 2>"$dir/unconfirmed.err" </dev/null; then
+  echo "capture-check: a capture ran without a confirmation" >&2
+  exit 1
+fi
+if ! grep -q "needs a confirmation" "$dir/unconfirmed.err"; then
+  echo "capture-check: the refusal to confirm says something else" >&2
+  sed -n '1,5p' "$dir/unconfirmed.err" >&2
+  exit 1
+fi
+# `--yes` because a script has no terminal to confirm on: the confirmation is a person at the
+# machine, and the flag is the person who wrote the script saying so in advance.
 out=$(AERIE_X11_TEST=1 xvfb-run -a -s "-screen 0 320x240x24" \
-  "$binary" --config "$dir/agent.json" capture --keep)
+  "$binary" --config "$dir/agent.json" capture --keep --yes)
 # The capture prints its consent line before it reads, and xvfb-run merges the streams, so
 # the hash is taken by its shape rather than by its position.
 sha=$(printf '%s' "$out" | grep -E '^[0-9a-f]{64}$' | head -1)
@@ -104,7 +120,7 @@ echo "capture-check: a kept frame is sealed and comes back unchanged"
 # A frame that is marked sensitive goes to quarantine, not to the capture directory,
 # and a purge removes it without a second command.
 sensitive=$(xvfb-run -a -s "-screen 0 320x240x24" \
-  "$binary" --config "$dir/agent.json" capture --sensitive)
+  "$binary" --config "$dir/agent.json" capture --sensitive --yes)
 case "$sensitive" in
   *"quarantined at"*) ;;
   *)

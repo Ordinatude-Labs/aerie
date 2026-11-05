@@ -15,6 +15,21 @@
 //! granted it, the time, and the expiry, and it is written by the command the person runs on
 //! that machine.
 //!
+//! # The record is not the question
+//!
+//! A consent is a standing permission: "screen capture for the next twenty-four hours". The
+//! decision that made the banner exist (owner, 2026-11-02) put a second thing beside it — a
+//! confirmation, per act, from the person at the machine. A standing permission that is never
+//! asked about again is how a capture becomes invisible: the record is granted once, and three
+//! weeks later something reads the screen and the only trace is a line in a terminal somebody is
+//! not looking at.
+//!
+//! So [`confirm`] asks, on the terminal that ran the command, and the answer is `yes` or it is a
+//! refusal. It does not replace the consent and the consent does not replace it: one is the
+//! permission and the other is the moment. With no terminal to ask — a cron job, a service, a
+//! script — the question cannot be put to anybody, and the capture proceeds only when `--yes` was
+//! given, which is a person saying so in advance and is recorded as such.
+//!
 //! # One kind at a time
 //!
 //! A consent to read the screen is not a consent to read the microphone. Each kind is its own
@@ -103,6 +118,120 @@ impl Consent {
     #[must_use]
     pub const fn live(&self, now: i64) -> bool {
         now < self.expires_at
+    }
+}
+
+/// How the person at the machine said yes to one capture.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Confirmation {
+    /// They typed it at the terminal that ran the command.
+    Terminal,
+    /// They passed `--yes`, because there was no terminal to ask.
+    Flag,
+}
+
+impl Confirmation {
+    /// Returns the stored name, which is what the audit row holds.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Terminal => "terminal",
+            Self::Flag => "flag",
+        }
+    }
+}
+
+/// How long the question waits for an answer.
+pub const CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Reads one answer and says whether it is a yes.
+///
+/// The answer is exactly `yes`, in any case and with the line ending removed. Everything else is a
+/// no: `y`, a blank line, an end of file, and a word that means "not now". A confirmation that
+/// accepted `y` would be a confirmation that a stray keystroke can pass.
+#[must_use]
+pub fn is_yes(answer: &str) -> bool {
+    answer.trim().eq_ignore_ascii_case("yes")
+}
+
+/// Asks the person at the machine, on `input`, and reads the answer from `input`.
+///
+/// This is the whole of the question, split from the terminal so a test can ask it with a pipe.
+/// The caller writes the question to the terminal first; this reads one line and judges it.
+///
+/// # Errors
+///
+/// Returns [`AerieError::PolicyDenied`] when the answer is not `yes`, with the sentence that says
+/// what would have been accepted.
+pub fn read_confirmation(input: &mut impl std::io::BufRead, kind: Kind) -> Result<Confirmation> {
+    let mut answer = String::new();
+    let read = input.read_line(&mut answer);
+    if read.is_err() || !is_yes(&answer) {
+        return Err(AerieError::PolicyDenied(format!(
+            "the {} capture was not confirmed; it reads nothing until somebody types `yes`",
+            kind.as_str()
+        )));
+    }
+    Ok(Confirmation::Terminal)
+}
+
+/// Asks the person at the machine, when there is a terminal to ask on.
+///
+/// Returns [`Confirmation::Flag`] without asking when `yes` was given, and
+/// [`Confirmation::Terminal`] when somebody typed it.
+///
+/// # Errors
+///
+/// Returns [`AerieError::PolicyDenied`] when the question cannot be put to a person — no
+/// controlling terminal, or no answer within [`CONFIRM_TIMEOUT`] — and when the answer is not
+/// `yes`.
+pub fn confirm(kind: Kind, account: &str, consent: &Consent, yes: bool) -> Result<Confirmation> {
+    if yes {
+        return Ok(Confirmation::Flag);
+    }
+    // `/dev/tty` and not standard input: a capture whose output is piped still has a person at
+    // the terminal that ran it, and that person is who this question is for.
+    let terminal = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty");
+    let mut terminal = match terminal {
+        Ok(terminal) => terminal,
+        Err(error) => {
+            return Err(AerieError::PolicyDenied(format!(
+                "the {} capture for {} needs a confirmation and this command has no terminal to \
+                 ask on ({error}); run it with `--yes` when there is nobody to ask",
+                kind.as_str(),
+                account
+            )));
+        }
+    };
+    use std::io::Write as _;
+    let question = format!(
+        "Aerie is about to read the {} for {}. The consent runs until {}.\n\
+         Type `yes` to allow it; anything else refuses it. {} seconds.\n> ",
+        kind.as_str(),
+        account,
+        consent.expires_at,
+        CONFIRM_TIMEOUT.as_secs()
+    );
+    let _ = terminal.write_all(question.as_bytes());
+    let _ = terminal.flush();
+
+    // The read happens on its own thread so an unanswered question ends in a refusal instead of a
+    // command that waits for a person who has walked away.
+    let (sender, receiver) = std::sync::mpsc::channel::<Result<Confirmation>>();
+    std::thread::spawn(move || {
+        let mut reader = std::io::BufReader::new(&terminal);
+        let _ = sender.send(read_confirmation(&mut reader, kind));
+    });
+    match receiver.recv_timeout(CONFIRM_TIMEOUT) {
+        Ok(answer) => answer,
+        Err(_) => Err(AerieError::PolicyDenied(format!(
+            "the {} capture was not confirmed within {} seconds, so it reads nothing",
+            kind.as_str(),
+            CONFIRM_TIMEOUT.as_secs()
+        ))),
     }
 }
 
@@ -305,6 +434,57 @@ pub fn announce(dir: &Path, kind: Kind, consent: &Consent) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_yes_is_a_yes() {
+        // A confirmation that accepted `y` would be one a stray keystroke passes. `yes` in any
+        // case and with the line ending is the whole of the vocabulary.
+        for accepted in ["yes", "YES", "Yes", " yes\n", "yes\r\n"] {
+            assert!(is_yes(accepted), "{accepted:?} must be a yes");
+        }
+        for refused in ["", "\n", "y", "ye", "yes please", "no", "YES!", "yes no"] {
+            assert!(!is_yes(refused), "{refused:?} must not be a yes");
+        }
+    }
+
+    #[test]
+    fn an_answer_that_is_not_yes_refuses_the_capture_and_names_what_was_wanted() {
+        let mut input = std::io::BufReader::new(&b"no\n"[..]);
+        let refused = read_confirmation(&mut input, Kind::Screen).unwrap_err();
+        assert_eq!(refused.code(), "policy_denied", "{}", refused.message());
+        assert!(refused.message().contains("not confirmed"), "{refused}");
+
+        let mut input = std::io::BufReader::new(&b""[..]);
+        let refused = read_confirmation(&mut input, Kind::Audio).unwrap_err();
+        assert_eq!(refused.code(), "policy_denied", "{}", refused.message());
+    }
+
+    #[test]
+    fn a_typed_yes_confirms_the_capture() {
+        let mut input = std::io::BufReader::new(&b"yes\n"[..]);
+        assert_eq!(
+            read_confirmation(&mut input, Kind::Screen).unwrap(),
+            Confirmation::Terminal
+        );
+    }
+
+    #[test]
+    fn the_flag_confirms_without_a_terminal_and_says_so() {
+        // A cron job has nobody to ask, so the flag is a person saying so in advance, and the
+        // audit has to be able to tell the two apart.
+        let consent = Consent {
+            kind: "screen".to_owned(),
+            account: "ryan".to_owned(),
+            granted_at: 0,
+            expires_at: 3_600,
+        };
+        assert_eq!(
+            confirm(Kind::Screen, "ryan", &consent, true).unwrap(),
+            Confirmation::Flag
+        );
+        assert_eq!(Confirmation::Flag.as_str(), "flag");
+        assert_eq!(Confirmation::Terminal.as_str(), "terminal");
+    }
 
     #[test]
     fn a_consent_applies_to_its_own_kind_and_not_to_another() {

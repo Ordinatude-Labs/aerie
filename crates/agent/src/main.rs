@@ -162,6 +162,9 @@ enum Command {
         /// Write the opened frame here instead of standard output.
         #[arg(long, value_name = "PATH", requires = "show")]
         out: Option<std::path::PathBuf>,
+        /// Confirm without a terminal. Needed when nobody can be asked, as in a script.
+        #[arg(long)]
+        yes: bool,
     },
     /// Record, list, or revoke consent for one kind of capture.
     ///
@@ -192,6 +195,9 @@ enum Command {
         /// Write the opened recording here instead of standard output.
         #[arg(long, value_name = "PATH", requires = "show")]
         out: Option<std::path::PathBuf>,
+        /// Confirm without a terminal. Needed when nobody can be asked, as in a script.
+        #[arg(long)]
+        yes: bool,
     },
     /// Record the screen as an MJPEG AVI.
     ///
@@ -214,6 +220,9 @@ enum Command {
         /// Write the opened recording here instead of standard output.
         #[arg(long, value_name = "PATH", requires = "show")]
         out: Option<std::path::PathBuf>,
+        /// Confirm without a terminal. Needed when nobody can be asked, as in a script.
+        #[arg(long)]
+        yes: bool,
     },
     /// Read the clipboard, or put text on it.
     ///
@@ -231,6 +240,9 @@ enum Command {
         /// Print a text that looks like a secret instead of refusing it.
         #[arg(long)]
         allow_sensitive: bool,
+        /// Confirm without a terminal. Needed when nobody can be asked, as in a script.
+        #[arg(long)]
+        yes: bool,
     },
     /// Send input to the display, through XTEST.
     ///
@@ -246,6 +258,9 @@ enum Command {
         /// Click at this position, as `X,Y`.
         #[arg(long, value_name = "X,Y")]
         click: Option<String>,
+        /// Confirm without a terminal. Needed when nobody can be asked, as in a script.
+        #[arg(long)]
+        yes: bool,
     },
     /// Explain the decision for one command without running it.
     Explain {
@@ -347,19 +362,27 @@ fn main() -> ExitCode {
             purge,
             show,
             out,
+            yes,
         } => match show {
             Some(frame) => agent_capture_show(cli.config.as_deref(), &frame, out.as_deref()),
             None if purge => agent_capture_purge(cli.config.as_deref()),
-            None => agent_capture(cli.config.as_deref(), keep, window.as_deref(), sensitive),
+            None => agent_capture(
+                cli.config.as_deref(),
+                keep,
+                window.as_deref(),
+                sensitive,
+                yes,
+            ),
         },
         Command::Audio {
             seconds,
             keep,
             show,
             out,
+            yes,
         } => match show {
             Some(sha) => agent_audio_show(cli.config.as_deref(), &sha, out.as_deref()),
-            None => agent_audio(cli.config.as_deref(), seconds, keep),
+            None => agent_audio(cli.config.as_deref(), seconds, keep, yes),
         },
         Command::Video {
             seconds,
@@ -367,20 +390,28 @@ fn main() -> ExitCode {
             keep,
             show,
             out,
+            yes,
         } => match show {
             Some(sha) => agent_media_show(cli.config.as_deref(), &sha, out.as_deref(), "video"),
-            None => agent_video(cli.config.as_deref(), seconds, fps, keep),
+            None => agent_video(cli.config.as_deref(), seconds, fps, keep, yes),
         },
         Command::Clipboard {
             set,
             seconds,
             allow_sensitive,
-        } => agent_clipboard(cli.config.as_deref(), set, seconds, allow_sensitive),
-        Command::Input { text, key, click } => agent_input(
+            yes,
+        } => agent_clipboard(cli.config.as_deref(), set, seconds, allow_sensitive, yes),
+        Command::Input {
+            text,
+            key,
+            click,
+            yes,
+        } => agent_input(
             cli.config.as_deref(),
             text.as_deref(),
             key.as_deref(),
             click.as_deref(),
+            yes,
         ),
         Command::Doctor { json } => agent_doctor(cli.config.as_deref(), json),
         Command::Desktop {
@@ -1063,19 +1094,75 @@ fn enrol(
 ///
 /// The audit row names the hash, the size, and the dimensions, and never the
 /// pixels: a screenshot is the one artefact whose contents the log must not hold.
+/// Requires a live consent, asks the person at this machine, and records both.
+///
+/// The order is the control: the record first, because a machine that has not been told captures
+/// nothing; then the question, because a standing permission is not an answer to "now?"; and only
+/// then the line and the audit row that say the capture is happening. Nothing between here and the
+/// frame can undo a refusal, because a refusal returns.
+///
+/// # Errors
+///
+/// Returns [`AerieError::PolicyDenied`] when there is no live consent, or when the confirmation was
+/// not given, and [`AerieError::Storage`] when the consent record cannot be read.
+fn confirm_capture(dir: &std::path::Path, kind: consent::Kind, yes: bool) -> Result<()> {
+    let now = aerie_core::now_unix();
+    let consent = consent::require(dir, kind, now)?;
+    let confirmation = consent::confirm(kind, &consent.account, &consent, yes)?;
+    consent::announce(dir, kind, &consent);
+    audit_confirmation(dir, kind, &consent, confirmation);
+    Ok(())
+}
+
+/// Records that a capture was confirmed, and how.
+///
+/// A confirmation typed at a terminal and one given by `--yes` are not the same act, and the
+/// difference is what an owner reads later to see that a machine captured with nobody present. A
+/// failure to write the row is a warning: the capture was allowed by a person, and the audit chain
+/// records the frame it produced either way.
+fn audit_confirmation(
+    dir: &std::path::Path,
+    kind: consent::Kind,
+    consent: &consent::Consent,
+    confirmation: consent::Confirmation,
+) {
+    let Ok(runtime) = runtime() else {
+        return;
+    };
+    let Ok(store) = runtime.block_on(aerie_store::Store::open(&dir.join("aerie.db"))) else {
+        return;
+    };
+    let detail = serde_json::json!({
+        "kind": kind.as_str(),
+        "account": consent.account,
+        "source": confirmation.as_str(),
+        "expires_at": consent.expires_at,
+    });
+    if let Err(error) = runtime.block_on(aerie_store::append_audit(
+        store.pool(),
+        None,
+        None,
+        "capture.confirmed",
+        &detail,
+    )) {
+        tracing::warn!(%error, "the audit row that confirmed a capture failed");
+    }
+    runtime.block_on(store.close());
+}
+
 fn agent_capture(
     config_path: Option<&std::path::Path>,
     keep: bool,
     window: Option<&str>,
     sensitive: bool,
+    yes: bool,
 ) -> Result<()> {
     let config = AgentConfig::load(config_path)?;
     config.validate()?;
     let dir = data_dir(&config)?;
-    // The consent is checked before the backend is chosen and before the key is read, so a
-    // refused capture does not open a display, touch the store, or produce a frame.
-    let consent = consent::require(&dir, consent::Kind::Screen, aerie_core::now_unix())?;
-    consent::announce(&dir, consent::Kind::Screen, &consent);
+    // The consent and the confirmation come before the backend is chosen and before the key is
+    // read, so a refused capture does not open a display, touch the store, or produce a frame.
+    confirm_capture(&dir, consent::Kind::Screen, yes)?;
     // The key a kept frame is sealed with comes from this machine's identity, so the
     // frame can be opened here and nowhere else.
     let key = capture_key(&dir)?;
@@ -1149,7 +1236,12 @@ pub const MEDIA_KEEP_FOR_SECS: i64 = 7 * 24 * 60 * 60;
 const MEDIA_DIR: &str = "media";
 
 /// Records audio, and seals it when it is kept.
-fn agent_audio(config_path: Option<&std::path::Path>, seconds: u64, keep: bool) -> Result<()> {
+fn agent_audio(
+    config_path: Option<&std::path::Path>,
+    seconds: u64,
+    keep: bool,
+    yes: bool,
+) -> Result<()> {
     let config = AgentConfig::load(config_path)?;
     config.validate()?;
     if !config.clients.audio {
@@ -1159,8 +1251,7 @@ fn agent_audio(config_path: Option<&std::path::Path>, seconds: u64, keep: bool) 
         ));
     }
     let dir = data_dir(&config)?;
-    let consent = consent::require(&dir, consent::Kind::Audio, aerie_core::now_unix())?;
-    consent::announce(&dir, consent::Kind::Audio, &consent);
+    confirm_capture(&dir, consent::Kind::Audio, yes)?;
     let wav = audio::record(seconds)?;
     let sha256 = aerie_core::hash::sha256_hex(&wav);
     let mut kept = None;
@@ -1210,6 +1301,7 @@ fn agent_video(
     seconds: u64,
     fps: u8,
     keep: bool,
+    yes: bool,
 ) -> Result<()> {
     let config = AgentConfig::load(config_path)?;
     config.validate()?;
@@ -1220,8 +1312,7 @@ fn agent_video(
         ));
     }
     let dir = data_dir(&config)?;
-    let consent = consent::require(&dir, consent::Kind::Video, aerie_core::now_unix())?;
-    consent::announce(&dir, consent::Kind::Video, &consent);
+    confirm_capture(&dir, consent::Kind::Video, yes)?;
     let backend: Box<dyn capture::Capture> =
         match backend_for(capture::Target::Screen, portal::is_wayland())? {
             Backend::Portal { interactive } => Box::new(portal::PortalCapture { interactive }),
@@ -1401,16 +1492,16 @@ fn agent_clipboard(
     set: bool,
     seconds: u64,
     allow_sensitive: bool,
+    yes: bool,
 ) -> Result<()> {
     let config = AgentConfig::load(config_path)?;
     config.validate()?;
     clipboard_allowed(&config)?;
     let dir = data_dir(&config)?;
     // Reading the clipboard is the capture. Writing it is the person putting something there,
-    // so only a read asks for consent.
+    // so only a read asks for consent and a confirmation.
     if !set {
-        let consent = consent::require(&dir, consent::Kind::Clipboard, aerie_core::now_unix())?;
-        consent::announce(&dir, consent::Kind::Clipboard, &consent);
+        confirm_capture(&dir, consent::Kind::Clipboard, yes)?;
     }
     let (action, detail, message) = if set {
         use std::io::Read as _;
@@ -1484,6 +1575,7 @@ fn agent_input(
     text: Option<&str>,
     key: Option<&str>,
     click: Option<&str>,
+    yes: bool,
 ) -> Result<()> {
     let config = AgentConfig::load(config_path)?;
     config.validate()?;
@@ -1494,8 +1586,7 @@ fn agent_input(
         ));
     }
     let dir = data_dir(&config)?;
-    let consent = consent::require(&dir, consent::Kind::Input, aerie_core::now_unix())?;
-    consent::announce(&dir, consent::Kind::Input, &consent);
+    confirm_capture(&dir, consent::Kind::Input, yes)?;
     let action = match (text, key, click) {
         (None, None, None) => {
             return Err(AerieError::Invalid(

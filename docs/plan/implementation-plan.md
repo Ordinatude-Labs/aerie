@@ -4416,6 +4416,9 @@ notification channel, and where fuzzing runs — are decided in
 | 199 | The parser verified a KDBX 4.1 header HMAC and nothing could prove it, because the only fixture was a 4.0 file. | `crates/hub/src/keepass.rs` checks the header HMAC when the header's minor version is 1 or more, and every fixture in the tree came from `pykeepass`, which writes 4.0 only — so the branch that a forgery has to get past was tested by reading the code and never by reading a file, and the plan said so rather than claiming a test it did not have. `crates/hub/testdata/test-4.1.kdbx` closes it: the 4.0 fixture with the minor version set to 1 and both trailing values recomputed over the new header, which means the SHA-256 and the HMAC are values this workspace did not produce. The derivation and the HMAC were computed in Python (`argon2.low_level.hash_secret_raw` and `hmac`), and `pykeepass` opens the result, so the file is valid to another implementation. Two tests: the 4.1 database returns exactly the entries the 4.0 one does, and a header edited with its hash recomputed — what an editor who knows the format would do — is refused by the HMAC and named as such. | 7.21, 7.49.171 |
 | 200 | The check that refuses a damaged table row had no test of its own, so the rule could stop working and the next run would still print that every row was fine. | §7.49.156 added `table_problems` to `scripts/check-findings.py`: it finds the header of each table, counts the cells a row renders as, and fails with the file and the line. Nothing proved it. A checker with no test is a checker that reports what it happens to see, and the failure mode is silent — it printed a sentence about every row only because the files were clean. `--self-test` writes two temporary files, one with a pipe escaped as `\|` and one with a bare pipe that ends a cell, and asserts that the first reports nothing, the second reports once, and the report names line 3. The gate runs the self-test before the real check, so the rule is proved on every run rather than only when a row happens to be damaged. | 7.49.156, 7.49.172 |
 | 201 | A capture was visible only on the terminal of the machine that captured it, so nobody else in the fleet could see that a screen was being read. | §7.49.160 gave every capture a consent and a line, and both are on the machine: the consent is a file beside the data directory and the line goes to the terminal of the person who ran the command. The Phase 4 row said the rest was "the banner in the interface, which needs a live-state channel from the agent", and the obvious way to build that channel is wrong: the capture is its own process, and a second connection from it would **replace** the agent's session, because the hub keeps one per machine (`a_second_session_replaces_the_first`) — an announcement about a screenshot would disconnect the agent serving that machine. So the two processes talk through a file. The capture writes `capture-state/<pid>-<kind>-<start>.json` (mode `0600`, written before anything is read) carrying the kind, the account, the start, and the consent's end; the agent reads that directory every two seconds and sends `capture.state` (protocol 2.3) once for each capture that started and once for each that ended; the hub holds the entries in memory keyed by machine and forgets them when the session closes, because a capture is a fact about a live process and a row would outlive both. The banner is a `/admin/captures` read and `CaptureBanner.vue`, and it polls — the one read on that surface that does, because a banner that appeared when a page was opened is a report about the past. The record names its process, so a capture that was killed clears itself on the next poll instead of waiting for its consent to run out. 5 registry tests, 5 record tests, an agent frame test, a hub session test that also proves a closed session takes the banner with it, a route test that proves no content field is in the body, and 6 banner tests including one that it has no input and no button. | 7.34, 7.49.160, 7.49.173 |
+| 202 | A consent was a standing permission that no capture ever asked about again, so the twenty-fourth day of a record looked exactly like the first. | §7.49.160 gave every capture a consent record and a line; the owner decision of 2026-11-02 asked for an indicator **and** a confirmation. The banner is the indicator (§7.49.173) and the confirmation was not built, so a capture found a live record and read. `crates/agent/src/consent.rs` now asks the person at the machine, on `/dev/tty` and not on standard input, before anything is read: the answer is exactly `yes` in any case, `y` and a blank line and an end of file are refusals, and the question waits thirty seconds and then refuses rather than waiting for somebody who walked away. The record is checked first, because a confirmation cannot replace the permission. With no controlling terminal there is nobody to ask, so the capture refuses unless `--yes` was given, and every accepted confirmation is audited as `capture.confirmed` with the kind, the account, the expiry, and the source — `terminal` or `flag` — because a person who typed yes and a person who wrote `--yes` in a crontab are not the same act and an owner needs to tell them apart. `--yes` was added to the five capture commands, the check scripts pass it, and `capture-check.sh` now proves the refusal for the case that does not. ADR 0020 records the decision, the alternatives (`y`, a default yes, an environment variable instead of a flag), and the limit: this is a control against a capture nobody meant to take, not against somebody who can run as this account. | 7.21, 7.49.174 |
+
+
 
 
 
@@ -11741,3 +11744,59 @@ that has none.
 **What is not built.** The consent *confirmation* — a capture that asks the person at the machine
 before it reads — which is a prompt on the machine and not a banner anywhere, and which the owner
 decision of 2026-11-02 put beside the banner rather than inside it.
+
+#### 7.49.174 The question the record was not asking
+
+The consent is a standing permission: a file in the agent's data directory that names the account,
+the grant time, and an expiry of at most thirty days. The line a capture prints says it is
+happening, and the banner says so in the interface. What none of them is, is a question. On the
+twenty-fourth day of a record a capture found a live permission and read, and the three things that
+say so were a line in a terminal nobody was watching, a banner on a page nobody had open, and a
+file nobody had looked at since the first day.
+
+**The plan asked for this and the row said it was missing.** The owner decision of 2026-11-02 put a
+confirmation beside the indicator. This is the confirmation.
+
+**A question on the terminal, not on standard input.** `/dev/tty` is opened and not
+`io::stdin()`: a capture is frequently run with its output piped or captured, and a question read
+from standard input would be answered by whatever the pipe carried. The terminal that ran the
+command is where the person is, and that is who the question is for.
+
+**`yes` and nothing else.** `y`, a blank line, an end of file, `yes please`, and `YES!` are all a
+refusal, because a confirmation a stray keystroke passes is not a confirmation, and an empty answer
+is what a closed terminal and a pressed Return both produce. The timeout is thirty seconds and it
+ends in a refusal: the question must not become a command that hangs until somebody notices it.
+
+**The record is checked first.** A confirmation cannot replace the consent. The order is: is there
+a live record for this kind, and then, does the person at the machine say yes to this act. Both
+must hold and neither implies the other.
+
+**No terminal is not a bypass.** A cron job, a service, and a script have nobody to ask, so the
+capture proceeds only when `--yes` was passed and otherwise refuses with a sentence that says so
+and names the flag. `--yes` is a person saying yes in advance, written where a reader of the script
+can see it, in `ps`, and in the history — which is why it is a flag and not an environment variable,
+which would be inherited by every child and invisible a week later.
+
+**The audit distinguishes the two.** `capture.confirmed` carries the kind, the account, the
+consent's expiry, and the source: `terminal` or `flag`. A machine that captured ten times with
+nobody present should read as ten rows with `flag`, and it does.
+
+**What it is not.** It is not a control against somebody who can run as this account: they can pass
+`--yes`, and they could rewrite the consent file. It is a control against a capture that nobody
+meant to take — a script left in a crontab, a permission granted for a demonstration three weeks
+ago, a command aimed at the wrong window — and against the case that matters most, a person
+sitting at the machine who would have said no if anybody had asked.
+
+**What the tests prove.** Four in `consent.rs`: only `yes` in its case variants with its line
+ending is a yes; a `no` and an end of file are refusals that name what was wanted; a typed `yes`
+returns `Confirmation::Terminal`; and the flag returns `Confirmation::Flag` and reports itself as
+`flag`. The timers and the terminal are not in the tested path by construction — `read_confirmation`
+takes a reader — and what is left untested is `/dev/tty` opening and the thirty-second timeout,
+which are one call and one `recv_timeout` each. `scripts/capture-check.sh` proves the end-to-end
+refusal: a consented capture, run under `setsid` so there is no controlling terminal even on a
+developer's machine, refuses with "needs a confirmation", and the same command with `--yes`
+produces a sealed frame.
+
+**The alternative that was rejected on the way.** Reading the answer from standard input would have
+been one line shorter and wrong for every capture whose output is piped, which is most of them in a
+script.

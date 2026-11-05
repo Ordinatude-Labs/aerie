@@ -1,8 +1,9 @@
 # Screenshots and media
 
-Status: screenshots, clipboard, input injection, audio, and video are built and proved, and so is
-the visible indicator: a running capture prints a line on the terminal and shows a banner in the
-interface (owner decision, 2026-11-02). The consent confirmation is the remaining Phase 4 work.
+Status: screenshots, clipboard, input injection, audio, and video are built and proved, and so are
+both halves of the owner decision of 2026-11-02: a running capture prints a line on the terminal
+and shows a banner in the interface, and it asks the person at the machine before it reads
+([ADR 0020](../decisions/0020-capture-confirmation.md)).
 
 Capture is visible and audited. A capture that holds sensitive data is quarantined and the owner decides to delete it or keep it. Audio, video, clipboard, and input events are off by default.
 
@@ -125,9 +126,10 @@ to go and look.
   holds the entries in memory for the life of the session, and `/admin/captures` feeds the banner.
   A capture that lasts less than two seconds is not announced, because the record is polled and not
   pushed; a screen capture is usually shorter than that, and a screenshot is a single frame with
-  no duration to show. What still needs a decision is the consent *confirmation* — a capture that
-  asks the person at the machine before it reads — which is a prompt on the machine and not a
-  banner anywhere.
+  no duration to show. The consent *confirmation* is built too ([ADR 0020](../decisions/0020-capture-confirmation.md),
+  §7.49.174): a capture asks the person at the machine, on `/dev/tty`, before it reads, and only
+  `yes` proceeds; with no terminal to ask, it refuses unless `--yes` was passed, and the audit row
+  records which of the two confirmed it.
 - Clipboard quarantine for a secret. A match is refused and audited; it is not moved into the
   sealed quarantine directory that a screenshot uses, because the person who copied it is still
   holding it in the window it came from.
