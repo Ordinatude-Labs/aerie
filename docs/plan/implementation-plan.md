@@ -4428,6 +4428,8 @@ notification channel, and where fuzzing runs — are decided in
 | 211 | A provider that needs no API key could not be configured, and a remote one without a key was accepted and failed an hour later. | `aerie_llm::Config::validate` refused an empty key for every endpoint, so a local Ollama — which authenticates nothing on loopback — could not be used at all, and the first-run wizard accepted the empty key and left a hub that started with no provider and said so in a log. The rule is the transport and not the credential: a request that never leaves the machine has nothing for a key to protect, so an empty key is allowed exactly where the URL is loopback and refused everywhere else with a sentence that says which. The client also omits the `Authorization` header rather than sending an empty bearer, because a local server that logs headers would otherwise show a credential on every call. The wizard runs the same `validate` before it spends its token, so the person setting the hub up hears about it while they are on the page. 1 client test over the three loopback spellings and both refusals, and 1 wizard test that refuses a remote provider with no key while accepting a loopback one with none. | 7.49.177, 7.49.183 |
 | 212 | A provider added after startup was stored and not used, and nothing said so: the hub kept answering with the old one, or with none, until somebody restarted it for another reason. | The chat path resolves its endpoint once, in `cli::serve`, before the listener opens — which is what an environment variable had to do too — so `store_provider_config` reading the installation provider happens once per process. A hub set up through `/setup` and restarted is fine; a provider written later by any other route is a row that the running hub never reads, and a person watching the interface had no way to tell a hub that answers from a hub that cannot. `GET /admin/status` now carries `provider`: the one the process is using (`running`, from the `Api` trait's new `running_provider`), the one the store holds (`stored`), and `restart_needed`, which is true when the store has an enabled installation provider and the process is using nothing or something else. The security page prints the sentence, naming the stored provider, the model actually in use, and the command to run. A running hub that matches needs no restart, and the flag is false. 1 route test over the three states and 1 UI test. | 7.49.177, 7.49.184 |
 | 213 | Every artifact other than a project name and a review count was unanswerable, so a peer asking for one got a 400 that read as a typo rather than as a decision. | §7.49.152 and §7.49.153 added the two artifacts a pairing carries, each with its own row, and the Phase 13 row listed the rest as "not built". The dispatcher answered any other kind with `400 "not a message kind this installation accepts"`, which tells a peer to check its spelling: the name was right, the answer was no. `federation::NOT_IMPLIED` is the list — evidence bundles, review decisions and their reasons, job history, machine lists, member lists — each with the reason a pairing does not imply it, and the dispatcher consults it after signature verification and answers `200 {refused: "<kind> is not shared with a paired installation: <reason>"}`, which is the same shape `job.run` uses for a refusal. `aerie-hub peer artifacts` prints both lists, so a person deciding whether to pair reads what the peer would get. 1 unit test that every entry has a reason, appears once, and none of the carried kinds is on the list; 1 end-to-end test that signs a message for each refused kind and asserts the answer names it and its reason, that `ping` still answers, and that an unknown kind is still a 400. | 7.49.152, 7.49.153, 7.49.185 |
+| 214 | The reviewer's model came from the request, so a caller that named a model chose the name the family-separation check compared. | §7.49.134 refuses a reviewer on the worker's model family, and `reviews::assign` took `reviewer_model` as an argument — so the check compared a name the caller had just supplied. Naming the right model defeated the separation without touching the check, which is the shape of a control that reports what it was told. `reviewer_bindings` (migration `0086`) binds a team member to the API key they review with and the model that key spends; `assign` reads the model from the binding, refuses a request that names another model, and refuses with the command that makes a binding when there is none — which is where the empty-name refusal already was. The key must belong to the member's own account and must not be revoked, and the binding replaces rather than duplicates: one member has one review credential. `aerie-hub review reviewer --member --key --model` binds and `--remove` unbinds, both audited (`reviewer.bound`, `reviewer.unbound`). 3 store tests for the binding, 1 in `reviews` proving the caller's name is refused and the binding is what the assignment records. | 7.49.134, 7.49.186 |
+
 
 
 
@@ -12236,3 +12238,50 @@ unknown kind is still a 400. Writing that test was itself instructive: the signa
 `nonce\nissued_at\nbody` and the fingerprint is the SHA-256 of the key rather than the key, and both
 mistakes produce "not a paired peer" rather than "bad signature", which is a good property of the
 refusal and a poor one for debugging a test.
+
+#### 7.49.186 The model the caller chose
+
+§7.49.134 refuses a reviewer who is on the worker's model family. `reviews::assign` took
+`reviewer_model` as an argument, so the check compared two names: the worker's, read from the job,
+and the reviewer's, supplied by the caller. A caller that named the worker's model on purpose passed
+the check by choosing the name it was compared against.
+
+That is the general shape of a control that reports what it was told. The family check was real, the
+family table was real, and the answer was only as good as an argument in a request.
+
+**A binding, not a field.** `reviewer_bindings` (migration `0086`) is the member, the API key they
+review with, and the model that key spends. `assign` reads the model from the binding and treats the
+argument as a **claim to check**:
+
+- binding present, no model named → the binding's model is used, and the assignment records it;
+- binding present, another model named → `Invalid`, naming both models;
+- no binding → the argument is used, exactly as before, and a process that requires family
+  separation refuses it with the command that makes a binding.
+
+That last case is the one worth stating: a member with no binding is not "unknown, so allow", which
+is what a relaxed version of this would have done.
+
+**Why the key and not only the member.** A person may hold several keys with different scopes, and
+the one a review is made with is the one whose model matters. Binding the member alone would be a
+claim about a person; binding the key is a claim about the credential that will make the call. The
+key must belong to the member's own account and must not be revoked — a binding that named somebody
+else's key would be a claim about a credential this reviewer cannot spend.
+
+**One binding per member.** `UNIQUE (member_id)`, and `bind` is an upsert: a reviewer has one review
+credential at a time, and changing it replaces the row rather than leaving two claims about which
+model applies.
+
+**The command.** `aerie-hub review reviewer --member <id> --key <key> --model <model>` binds, and
+`--remove` unbinds. Both are audited, because a binding is what makes the separation check mean
+something and a change to it is a change to who may review what.
+
+**What the tests prove.** Three store tests: a binding is read back, a caller naming another model is
+refused, and the same name is accepted; a binding replaces rather than duplicates and can be removed;
+a key belonging to somebody else and a revoked key are both refused. One test in `reviews` that walks
+the whole path: no binding refuses and names the command, a binding to another family accepts an empty
+name, a request naming the worker's family is refused as "the binding names the model …", and the
+recorded assignment carries the bound model rather than the caller's.
+
+**What is not built.** Deriving the model from a key's own model scope. A scope says what a key *may*
+ask for, and a reviewer with two families in scope has no fixed family to be separated by; the binding
+is the narrower statement and that is why it is its own row.

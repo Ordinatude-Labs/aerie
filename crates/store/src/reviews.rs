@@ -415,16 +415,34 @@ pub async fn assign(
             "the reviewer holds no {required_role:?} binding on this project"
         )));
     }
+    // The reviewer's model comes from their binding and not from the caller: a caller that named
+    // the model chose the name the separation check would compare, so naming it defeated the check
+    // without touching it. A binding is authoritative; a request that names another model is
+    // refused; and a member with no binding is not "unknown, so allow".
+    let binding = crate::reviewer_bindings::for_member(pool, member_id).await?;
+    let reviewer_model = match &binding {
+        Some(binding) => {
+            let named = reviewer_model.trim();
+            if !named.is_empty() && named != binding.model {
+                return Err(AerieError::Invalid(format!(
+                    "the reviewer's binding names the model {:?} for this key, and the request \
+                     named {named:?}",
+                    binding.model
+                )));
+            }
+            binding.model.clone()
+        }
+        None => reviewer_model.trim().to_owned(),
+    };
     // A process can require that the reviewer be on a different model family from
     // the worker. `families::independent` fails closed on an unknown family, so a job
-    // whose model nobody recorded, or a reviewer with no model named, refuses rather
-    // than assuming they differ.
+    // whose model nobody recorded, or a reviewer with no model, refuses rather than
+    // assuming they differ.
     let requires_separation: i64 =
         sqlx::query_scalar("SELECT require_family_separation FROM review_processes WHERE id = $1")
             .bind(process_id)
             .fetch_one(pool)
             .await?;
-    let reviewer_model = reviewer_model.trim();
     if requires_separation == 1 {
         let worker_model: Option<String> =
             sqlx::query_scalar("SELECT model FROM jobs WHERE id = $1")
@@ -440,12 +458,13 @@ pub async fn assign(
             ));
         };
         if reviewer_model.is_empty() {
-            return Err(AerieError::PolicyDenied(
-                "this project requires family separation and the reviewer names no model"
-                    .to_owned(),
-            ));
+            return Err(AerieError::PolicyDenied(format!(
+                "this project requires family separation and the reviewer has no model binding, \
+                 so the model their credential spends is unknown; run `{}`",
+                crate::reviewer_bindings::bind_command()
+            )));
         }
-        crate::families::independent(pool, reviewer_model, &worker_model).await?;
+        crate::families::independent(pool, &reviewer_model, &worker_model).await?;
     }
     let id = uuid::Uuid::new_v4().to_string();
     sqlx::query(
@@ -459,7 +478,7 @@ pub async fn assign(
     .bind(member_id)
     .bind(required_role)
     .bind(due_at)
-    .bind(reviewer_model)
+    .bind(&reviewer_model)
     .bind(now_unix())
     .execute(pool)
     .await?;
@@ -2015,6 +2034,107 @@ mod tests {
             .await
             .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn the_reviewers_model_comes_from_their_binding_and_not_from_the_caller() {
+        // The whole defect: a caller named the reviewer's model, so the separation check compared
+        // a name the caller had just chosen. The binding is what the credential spends, and a
+        // request that names another model is refused rather than believed.
+        let f = fixture().await;
+        families(&f.store, "worker-a", "acme", "reviewer-a", "acme").await;
+        crate::families::record(
+            f.store.pool(),
+            "bound-model",
+            Some("other-lab"),
+            crate::families::Source::OwnerOverride,
+        )
+        .await
+        .unwrap();
+        let process = define(
+            f.store.pool(),
+            &NewProcess {
+                project_id: &f.project,
+                steps: &["review".to_owned()],
+                quorum: 1,
+                required_roles: &[],
+                holdout_required: false,
+                require_family_separation: true,
+                updated_by: &f.author_user,
+            },
+        )
+        .await
+        .unwrap();
+        let job = job_with_model(&f.store, &f.author_user, "worker-a").await;
+
+        // A member with no binding fails closed, and the refusal names the command.
+        let refused = assign(
+            f.store.pool(),
+            &process,
+            &job,
+            &f.reviewer,
+            "reviewer",
+            "",
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(refused.code(), "policy_denied", "{refused}");
+        assert!(refused.message().contains("reviewer --member"), "{refused}");
+
+        // Bind the reviewer to a model in another family, then claim the worker's family.
+        let reviewer_user: String =
+            sqlx::query_scalar("SELECT user_id FROM team_members WHERE id = $1")
+                .bind(&f.reviewer)
+                .fetch_one(f.store.pool())
+                .await
+                .unwrap();
+        let key = crate::api_keys::issue(f.store.pool(), &reviewer_user, "review")
+            .await
+            .unwrap();
+        crate::reviewer_bindings::bind(f.store.pool(), &f.reviewer, &key.id, "bound-model", None)
+            .await
+            .unwrap();
+        let refused = assign(
+            f.store.pool(),
+            &process,
+            &job,
+            &f.reviewer,
+            "reviewer",
+            "reviewer-a",
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            refused.message().contains("binding names the model"),
+            "{refused}"
+        );
+
+        // An empty name is not a claim: the binding supplies it, and the families differ.
+        let assignment = assign(
+            f.store.pool(),
+            &process,
+            &job,
+            &f.reviewer,
+            "reviewer",
+            "",
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!assignment.is_empty());
+        let stored: String =
+            sqlx::query_scalar("SELECT reviewer_model FROM review_assignments WHERE id = $1")
+                .bind(&assignment)
+                .fetch_one(f.store.pool())
+                .await
+                .unwrap();
+        assert_eq!(
+            stored, "bound-model",
+            "the assignment recorded the caller's name"
+        );
+        f.store.close().await;
     }
 
     #[tokio::test]

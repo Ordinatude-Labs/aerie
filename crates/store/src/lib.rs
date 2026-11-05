@@ -57,6 +57,7 @@ pub mod projects;
 pub mod providers;
 pub mod recovery;
 pub mod retrospective;
+pub mod reviewer_bindings;
 pub mod reviews;
 pub mod schedules;
 pub mod secret_leases;

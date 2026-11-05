@@ -1292,6 +1292,25 @@ pub enum ReviewAction {
         #[arg(long, default_value = "")]
         evidence: String,
     },
+    /// Bind a reviewer's credential to the model it spends.
+    ///
+    /// A review that requires family separation compares the worker's model with the reviewer's,
+    /// and the reviewer's model is read from this binding rather than from the request: a caller
+    /// that named it would be choosing the name it is compared against.
+    Reviewer {
+        /// The member identifier.
+        #[arg(long)]
+        member: String,
+        /// The API key the reviewer will review with. It must belong to them.
+        #[arg(long)]
+        key: String,
+        /// The model that key spends for a review.
+        #[arg(long)]
+        model: String,
+        /// Remove the binding instead of making one.
+        #[arg(long)]
+        remove: bool,
+    },
     /// Run the planted-defect holdout and record the verdict.
     ///
     /// A run passes only when every planted case is refused as expected. The row is
@@ -9031,6 +9050,46 @@ async fn run_review(pool: &sqlx::AnyPool, action: ReviewAction, actor: &str) -> 
             };
             aerie_store::reviews::decide(pool, &assignment, decision, &evidence).await?;
             println!("{assignment} {}", decision.as_str());
+            Ok(())
+        }
+        ReviewAction::Reviewer {
+            member,
+            key,
+            model,
+            remove,
+        } => {
+            if remove {
+                let gone = aerie_store::reviewer_bindings::unbind(pool, &member).await?;
+                append_audit(
+                    pool,
+                    Some(actor),
+                    None,
+                    "reviewer.unbound",
+                    &json!({"member": member, "removed": gone}),
+                )
+                .await?;
+                println!("{member}\t{}", if gone { "unbound" } else { "no binding" });
+                return Ok(());
+            }
+            let binding =
+                aerie_store::reviewer_bindings::bind(pool, &member, &key, &model, Some(actor))
+                    .await?;
+            append_audit(
+                pool,
+                Some(actor),
+                None,
+                "reviewer.bound",
+                &json!({
+                    "member": binding.member_id,
+                    "key": binding.key_id,
+                    "model": binding.model,
+                }),
+            )
+            .await?;
+            println!(
+                "{}\t{}\t{}",
+                binding.member_id, binding.key_id, binding.model
+            );
             Ok(())
         }
         ReviewAction::Holdout { project } => {
