@@ -268,6 +268,14 @@ pub trait Api: Send + Sync {
         None
     }
 
+    /// Returns the provider the running hub answers with, as `(base_url, model)`.
+    ///
+    /// The admin status route names it beside the provider the store holds, so a provider added
+    /// after startup is visibly not in use rather than silently ignored. A test state has none.
+    fn running_provider(&self) -> Option<(&str, &str)> {
+        None
+    }
+
     /// Returns the provider that a pass-through request goes to.
     ///
     /// The base URL and the key, or `None` when this hub has no provider. A test
@@ -426,6 +434,12 @@ impl Api for Hub {
         self.config
             .as_ref()
             .map(|config| (config.base_url.as_str(), config.api_key.expose()))
+    }
+
+    fn running_provider(&self) -> Option<(&str, &str)> {
+        self.config
+            .as_ref()
+            .map(|config| (config.base_url.as_str(), config.model.as_str()))
     }
 }
 
@@ -1629,7 +1643,10 @@ async fn admin<A: Api>(
             }
         };
     }
-    match crate::admin_api::route(pool, path).await {
+    let running = state
+        .running_provider()
+        .map(|(base_url, model)| crate::admin_api::Running::new(base_url, model));
+    match crate::admin_api::route(pool, path, running.as_ref()).await {
         Ok(Some(answer)) => json_response(answer.status, &answer.body),
         Ok(None) => error_response(ApiErrorCode::NotFound, "no such admin route"),
         Err(error) => {

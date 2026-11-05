@@ -39,6 +39,7 @@ describe('the admin client', () => {
       fleet_hold: null,
       hub_lease: null,
       database: 'sqlite',
+      provider: { running: null, stored: null, restart_needed: false },
     })
     const status = await admin.status()
     expect(status.machines.active).toBe(1)

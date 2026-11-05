@@ -287,6 +287,22 @@ function chipColor(severity: AlertSeverity): string {
           >
             no hub holds the lease
           </div>
+          <div
+            v-if="status.provider.restart_needed"
+            class="text-warning"
+            data-test="admin-provider-restart"
+          >
+            the provider {{ status.provider.stored?.name }} is stored and not in use:
+            this hub answers with
+            {{ status.provider.running?.model ?? 'no provider' }}. Restart
+            <code>aerie-hub serve</code> to use it.
+          </div>
+          <div
+            v-else-if="status.provider.running"
+            data-test="admin-provider"
+          >
+            provider {{ status.provider.running.model }}
+          </div>
         </VCardText>
       </VCard>
 

@@ -16,6 +16,7 @@ function fakeClient(overrides: Partial<AdminClient> = {}): AdminClient {
         fleet_hold: null,
         hub_lease: { holder: 'hub-1', epoch: 2, expires_at: 1_700_000_015 },
         database: 'postgres',
+        provider: { running: null, stored: null, restart_needed: false },
       }),
     machines: () =>
       Promise.resolve([
@@ -105,6 +106,7 @@ describe('the security view', () => {
             fleet_hold: { reason: 'a stop', since: 1_700_000_000 },
             hub_lease: null,
             database: 'sqlite',
+            provider: { running: null, stored: null, restart_needed: false },
           }),
       }),
     )
@@ -199,5 +201,40 @@ describe('the security view', () => {
     expect(wrapper.find('[data-test="admin-egress"]').text()).toContain('none: 1 job')
     expect(wrapper.find('[data-test="machine-running"]').text()).toBe('1')
     expect(wrapper.find('[data-test="admin-alerts"]').text()).toContain('1 job running')
+  })
+
+  it('says when a stored provider is not the one in use', async () => {
+    // The chat path takes its endpoint once at startup. A provider added afterwards is stored and
+    // not used, and a page that showed only the stored one would be telling a person that the hub
+    // answers with something it is not answering with.
+    const client = fakeClient({
+      status: () =>
+        Promise.resolve({
+          version: '9.9.9',
+          protocol: '2.3',
+          machines: { total: 2, active: 1 },
+          jobs: { open: 3 },
+          audit: { rows: 4, head_hash: 'abcdef0123456789' },
+          fleet_hold: null,
+          hub_lease: null,
+          database: 'postgres',
+          provider: {
+            running: { base_url: 'https://old.example.test/v1', model: 'old-model' },
+            stored: {
+              name: 'neuralwatt',
+              base_url: 'https://api.example.test/v1',
+              model: 'a-model',
+            },
+            restart_needed: true,
+          },
+        }),
+    })
+    const wrapper = await mountView(client)
+    const notice = wrapper.find('[data-test="admin-provider-restart"]')
+    expect(notice.exists()).toBe(true)
+    expect(notice.text()).toContain('neuralwatt')
+    expect(notice.text()).toContain('old-model')
+    expect(notice.text()).toContain('Restart')
+    wrapper.unmount()
   })
 })

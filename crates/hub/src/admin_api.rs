@@ -45,6 +45,30 @@ pub const SETUP_TOKEN_HEADER: &str = "x-aerie-setup-token";
 /// How many rows a list route returns at most.
 pub const MAX_ROWS: i64 = 100;
 
+/// The provider the running hub answers with, when it has one.
+///
+/// This is the process's own state and not the store's: the chat path takes its endpoint once at
+/// startup, so a provider written afterwards is not in use until a restart. Naming both is what
+/// lets the page say which of the two it means.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Running {
+    /// The base URL the running hub sends to.
+    pub base_url: String,
+    /// The model it asks for.
+    pub model: String,
+}
+
+impl Running {
+    /// Builds one from a `(base_url, model)` pair.
+    #[must_use]
+    pub fn new(base_url: &str, model: &str) -> Self {
+        Self {
+            base_url: base_url.to_owned(),
+            model: model.to_owned(),
+        }
+    }
+}
+
 /// The answer to one admin request: a status and a body.
 pub struct Answer {
     /// The HTTP status.
@@ -61,9 +85,13 @@ pub struct Answer {
 /// # Errors
 ///
 /// Returns a storage error when a query fails. A refusal is an [`Answer`], not an error.
-pub async fn route(pool: &AnyPool, path: &str) -> Result<Option<Answer>> {
+pub async fn route(
+    pool: &AnyPool,
+    path: &str,
+    running: Option<&Running>,
+) -> Result<Option<Answer>> {
     match path {
-        STATUS => Ok(Some(status(pool).await?)),
+        STATUS => Ok(Some(status(pool, running).await?)),
         MACHINES => Ok(Some(machines(pool).await?)),
         DESKTOPS => Ok(Some(desktops(pool).await?)),
         TEAMS => Ok(Some(teams(pool).await?)),
@@ -412,7 +440,7 @@ pub fn refused() -> Answer {
 }
 
 /// The hub's state in one answer.
-async fn status(pool: &AnyPool) -> Result<Answer> {
+async fn status(pool: &AnyPool, running: Option<&Running>) -> Result<Answer> {
     let machines: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM machines")
         .fetch_one(pool)
         .await?;
@@ -434,6 +462,20 @@ async fn status(pool: &AnyPool) -> Result<Answer> {
     // Which hub serves, and for how long, is the question two hubs raise: an
     // operator needs to know that one is answering and the other is waiting, and
     // a stale epoch on the page is the first sign of a takeover.
+    // A provider added after startup is stored and not in use, and nothing said so: the chat path
+    // takes its endpoint once, so the hub keeps answering with the old one — or with none — until
+    // it is restarted. Naming the stored provider beside the running one turns that from a mystery
+    // into a sentence on the page.
+    let stored = aerie_store::providers::list(pool, None).await?;
+    let stored = stored.into_iter().find(|provider| provider.enabled);
+    let restart_needed = match (&stored, running) {
+        (None, _) => false,
+        (Some(_), None) => true,
+        (Some(provider), Some(running)) => {
+            running.base_url != provider.base_url
+                || provider.models.first().map(String::as_str) != Some(running.model.as_str())
+        }
+    };
     let lease = aerie_store::leases::current(pool, aerie_store::leases::HUB)
         .await?
         .map(|(holder, epoch, expires_at)| {
@@ -450,6 +492,18 @@ async fn status(pool: &AnyPool) -> Result<Answer> {
             "fleet_hold": hold.map(|hold| json!({"reason": hold.reason, "since": hold.since})),
             "hub_lease": lease,
             "database": aerie_store::pool::dialect().name(),
+            "provider": {
+                "running": running.map(|running| json!({
+                    "base_url": running.base_url,
+                    "model": running.model,
+                })),
+                "stored": stored.map(|provider| json!({
+                    "name": provider.name,
+                    "base_url": provider.base_url,
+                    "model": provider.models.first(),
+                })),
+                "restart_needed": restart_needed,
+            },
         }),
     })
 }
@@ -598,7 +652,7 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        let answer = route(store.pool(), STATUS).await.unwrap().unwrap();
+        let answer = route(store.pool(), STATUS, None).await.unwrap().unwrap();
         assert_eq!(answer.status, 200);
         assert_eq!(answer.body["hub_lease"]["holder"], "hub-test");
         assert_eq!(answer.body["hub_lease"]["epoch"], epoch);
@@ -818,7 +872,7 @@ mod tests {
                 ends: now + 60,
             },
         );
-        let answer = route(store.pool(), CAPTURES).await.unwrap().unwrap();
+        let answer = route(store.pool(), CAPTURES, None).await.unwrap().unwrap();
         assert_eq!(answer.status, 200);
         let captures = answer.body["captures"].as_array().unwrap();
         assert_eq!(captures.len(), 1, "{}", answer.body);
@@ -836,10 +890,70 @@ mod tests {
             answer.body
         );
         crate::captures::forget(&machine);
-        let answer = route(store.pool(), CAPTURES).await.unwrap().unwrap();
+        let answer = route(store.pool(), CAPTURES, None).await.unwrap().unwrap();
         assert!(
             answer.body["captures"].as_array().unwrap().is_empty(),
             "a session that closed leaves no banner: {}",
+            answer.body
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_status_says_when_a_provider_was_added_and_is_not_in_use() {
+        // The chat path takes its endpoint once at startup, so a provider written afterwards is
+        // stored and not used. The route names both, and says whether they are the same one.
+        let store = Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        aerie_store::MasterKey::load_or_create(&dir.path().join("master.key")).unwrap();
+        let sealer = crate::secrets::sealer(dir.path()).unwrap();
+        aerie_store::providers::add(
+            store.pool(),
+            None,
+            "neuralwatt",
+            aerie_store::providers::Kind::OpenAICompatible,
+            "https://api.example.test/v1",
+            &sealer.seal("sk-the-key").unwrap(),
+            &["a-model".to_owned()],
+        )
+        .await
+        .unwrap();
+
+        // Nothing is running, so a stored provider is stored and not used.
+        let answer = route(store.pool(), STATUS, None).await.unwrap().unwrap();
+        assert_eq!(
+            answer.body["provider"]["restart_needed"], true,
+            "{}",
+            answer.body
+        );
+        assert_eq!(answer.body["provider"]["stored"]["name"], "neuralwatt");
+        assert!(answer.body["provider"]["running"].is_null());
+
+        // The running hub answers with the stored provider: no restart is needed.
+        let running = Running::new("https://api.example.test/v1", "a-model");
+        let answer = route(store.pool(), STATUS, Some(&running))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            answer.body["provider"]["restart_needed"], false,
+            "{}",
+            answer.body
+        );
+        assert_eq!(answer.body["provider"]["running"]["model"], "a-model");
+
+        // A hub that is answering with something else says so.
+        let stale = Running::new("https://old.example.test/v1", "old-model");
+        let answer = route(store.pool(), STATUS, Some(&stale))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            answer.body["provider"]["restart_needed"], true,
+            "{}",
             answer.body
         );
         store.close().await;
@@ -864,7 +978,7 @@ mod tests {
             .await
             .unwrap();
 
-        let answer = route(store.pool(), MACHINES).await.unwrap().unwrap();
+        let answer = route(store.pool(), MACHINES, None).await.unwrap().unwrap();
         assert_eq!(answer.status, 200);
         let row = &answer.body["machines"][0];
         assert_eq!(row["id"], "m1");
@@ -915,7 +1029,7 @@ mod tests {
         .await
         .unwrap();
 
-        let answer = route(store.pool(), SECRETS).await.unwrap().unwrap();
+        let answer = route(store.pool(), SECRETS, None).await.unwrap().unwrap();
         assert_eq!(answer.status, 200);
         let providers = answer.body["providers"].as_array().unwrap();
         assert_eq!(providers.len(), 1);
@@ -963,7 +1077,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let answer = route(store.pool(), TEAMS).await.unwrap().unwrap();
+        let answer = route(store.pool(), TEAMS, None).await.unwrap().unwrap();
         assert_eq!(answer.status, 200);
         let rows = answer.body["teams"].as_array().unwrap();
         assert_eq!(rows.len(), 1);
@@ -1002,7 +1116,7 @@ mod tests {
         aerie_store::desktop::close(store.pool(), &closed.id, "done")
             .await
             .unwrap();
-        let answer = route(store.pool(), DESKTOPS).await.unwrap().unwrap();
+        let answer = route(store.pool(), DESKTOPS, None).await.unwrap().unwrap();
         assert_eq!(answer.status, 200);
         let rows = answer.body["desktops"].as_array().unwrap();
         assert_eq!(rows.len(), 1);

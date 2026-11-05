@@ -63,7 +63,8 @@ the page. That is the decision this record takes.
   mode and owner become another thing to get right. The terminal is where the operator is.
 - **Writing the provider without a restart.** Rejected for now: the chat path takes its endpoint
   once at startup, which is what the environment variables did, and changing that is a live-reload
-  design of its own.
+  design of its own. §7.49.184 makes the consequence visible instead: `GET /admin/status` carries
+  the provider the process uses beside the one the store holds, and the page says when they differ.
 
 ## References
 

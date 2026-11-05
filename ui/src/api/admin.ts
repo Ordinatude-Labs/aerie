@@ -18,6 +18,16 @@ export interface AdminStatus {
   hub_lease: { holder: string; epoch: number; expires_at: number } | null
   /** The store's dialect: `sqlite` or `postgres`. */
   database: string
+  /**
+   * The model provider the running hub answers with, and the one the store holds. They differ when
+   * a provider was added after startup: the chat path takes its endpoint once, so the new one is in
+   * use only after a restart.
+   */
+  provider: {
+    running: { base_url: string; model: string } | null
+    stored: { name: string; base_url: string; model: string | null } | null
+    restart_needed: boolean
+  }
 }
 
 /** One enrolled machine. */

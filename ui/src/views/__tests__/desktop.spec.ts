@@ -75,6 +75,7 @@ function machineClient(desktops: AdminDesktop[] = [liveDesktop]): AdminClient {
         fleet_hold: null,
         hub_lease: null,
         database: 'sqlite',
+  provider: { running: null, stored: null, restart_needed: false },
       }),
     machines: () =>
       Promise.resolve([

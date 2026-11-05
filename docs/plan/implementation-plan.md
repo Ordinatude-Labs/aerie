@@ -4426,6 +4426,8 @@ notification channel, and where fuzzing runs — are decided in
 | 209 | The helper four runner tests used to read a job's output read whatever happened to be queued, so a loaded machine made a job that printed look like one that printed nothing. | `collected` drained the sink with `try_recv` in a loop. The chunks are forwarded by the reader task, which can still be finishing when the process exits, so under the full suite `a_descriptor_secret_reaches_the_child_and_no_other_place` saw an empty string and failed with "the descriptor must carry the value: " and nothing after the colon. It now reads until the channel closes or is quiet for a hundred milliseconds, with a deadline so a leaked sender cannot hang a test. The failure this hides is the worst kind: a test that says the secret was not delivered when it was. | 7.49.178, 7.49.181 |
 | 210 | Grant usage answered "how much of this grant is left" and could not answer "who spent another person's tokens this month, and on what". | `grant_usage` is a running total per grant and per day, so the caller, the provider, the model, and the second of each call are gone by the time it is written. That is the question the threat model raises as a cost dispute, and the Phase 13 row named its absence. `cross_user_calls` (migration `0085`) is one row per charged call — grant, caller, provider identifier and name, model, day, second, tokens, and cost — written in the same transaction as the total it belongs to, so a charge refused for passing a cap leaves neither behind. `grants::charge` takes a `Call` rather than four loose numbers, and the one caller in `provider.rs` names the caller from the gate, the provider from the permit, and the model from the config. `grants::reconcile` groups a month by caller, provider, and model, and `aerie-hub provider ledger --month YYYY-MM` prints it, defaulting to this month. The month filter was wrong on the first try: `next_month` split `YYYY-MM-01` with `split_once` and read `11-01` as the month, which parsed as January and made every reconciliation empty — the test found it, and there is now a test for the helper too. 2 store tests and 1 CLI test. | 7.49.130, 7.49.131, 7.49.182 |
 | 211 | A provider that needs no API key could not be configured, and a remote one without a key was accepted and failed an hour later. | `aerie_llm::Config::validate` refused an empty key for every endpoint, so a local Ollama — which authenticates nothing on loopback — could not be used at all, and the first-run wizard accepted the empty key and left a hub that started with no provider and said so in a log. The rule is the transport and not the credential: a request that never leaves the machine has nothing for a key to protect, so an empty key is allowed exactly where the URL is loopback and refused everywhere else with a sentence that says which. The client also omits the `Authorization` header rather than sending an empty bearer, because a local server that logs headers would otherwise show a credential on every call. The wizard runs the same `validate` before it spends its token, so the person setting the hub up hears about it while they are on the page. 1 client test over the three loopback spellings and both refusals, and 1 wizard test that refuses a remote provider with no key while accepting a loopback one with none. | 7.49.177, 7.49.183 |
+| 212 | A provider added after startup was stored and not used, and nothing said so: the hub kept answering with the old one, or with none, until somebody restarted it for another reason. | The chat path resolves its endpoint once, in `cli::serve`, before the listener opens — which is what an environment variable had to do too — so `store_provider_config` reading the installation provider happens once per process. A hub set up through `/setup` and restarted is fine; a provider written later by any other route is a row that the running hub never reads, and a person watching the interface had no way to tell a hub that answers from a hub that cannot. `GET /admin/status` now carries `provider`: the one the process is using (`running`, from the `Api` trait's new `running_provider`), the one the store holds (`stored`), and `restart_needed`, which is true when the store has an enabled installation provider and the process is using nothing or something else. The security page prints the sentence, naming the stored provider, the model actually in use, and the command to run. A running hub that matches needs no restart, and the flag is false. 1 route test over the three states and 1 UI test. | 7.49.177, 7.49.184 |
+
 
 
 
@@ -12149,3 +12151,36 @@ the installation provider.
 
 **What is still not built.** A provider that needs a key on a _remote_ plaintext endpoint. That is
 not a key problem — it is the transport rule, and the transport rule stays.
+
+#### 7.49.184 The provider that was stored and never read
+
+`cli::serve` resolves the chat endpoint once, before the listener opens: `store_provider_config` reads
+the installation provider, opens its sealed key, and hands a `Config` to `api::serve`. That is what an
+environment variable had to do as well, so the behaviour is not new — but a provider is now something
+a person adds from a page, and a page that says "added" while the hub keeps answering with something
+else is a lie by omission.
+
+**What a person could not see.** Whether the hub answering them is the hub they configured. A hub
+that was set up with a provider and restarted works; a provider written after that is a row the
+running process never reads, and the chat route says "this hub has no model provider" — which reads
+as "configure one" rather than "restart me".
+
+**The status route names both.** `GET /admin/status` carries `provider.running` (base URL and model
+from the process, through a new `Api::running_provider` that a test state leaves empty),
+`provider.stored` (the enabled installation provider from the store), and `provider.restart_needed`:
+true when the store has one and the process is using nothing or something different. Comparing the
+base URL and the first model is enough to tell "the one I just added" from "the one from last week",
+and a provider with several models is compared on the one the hub picked.
+
+**The page says it in words.** The security page prints one line — the stored provider's name, the
+model actually in use, and `Restart aerie-hub serve to use it` — and the line is absent when the two
+agree, because a notice that is always there is a notice nobody reads.
+
+**What is still not built.** A live reload. It is a real design of its own: the chat path would read
+the provider per request, open the sealed credential, and cache it, and the cache would have to be
+invalidated by something. The record says the restart is the answer until somebody wants the reload.
+
+**What the tests prove.** One route test with a stored provider and three running states: nothing
+running (`restart_needed`), the same provider running (not), and a different one (again), with the
+names in the body. One UI test that the notice appears, names the stored provider and the model in
+use, and tells the operator what to do.

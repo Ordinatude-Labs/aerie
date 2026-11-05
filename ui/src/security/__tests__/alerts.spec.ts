@@ -11,6 +11,7 @@ const status: AdminStatus = {
   fleet_hold: null,
   hub_lease: null,
   database: 'sqlite',
+  provider: { running: null, stored: null, restart_needed: false },
 }
 
 function machine(overrides: Partial<AdminMachine> = {}): AdminMachine {
