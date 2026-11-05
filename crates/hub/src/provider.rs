@@ -171,7 +171,24 @@ pub async fn call_with_usage(
         let output = i64::try_from(usage.output_tokens).unwrap_or(i64::MAX);
         let tokens = input.saturating_add(output);
         let micros = cost.map_or(0, |(micros, _)| micros);
-        aerie_store::grants::charge(gate.pool, &permit.id, tokens, micros, gate.day).await?;
+        // The ledger names the caller, the provider, and the model: the question it answers is
+        // "who spent another person's tokens this month, and on what", which the running total
+        // cannot answer once the call is over.
+        aerie_store::grants::charge(
+            gate.pool,
+            &permit.id,
+            &aerie_store::grants::Call {
+                caller: gate.user_id.to_owned(),
+                provider_id: permit.provider_id.clone(),
+                provider: gate.provider_name.to_owned(),
+                model: context.config.model.clone(),
+                day: gate.day.to_owned(),
+                called_at: aerie_core::now_unix(),
+                tokens,
+                cost_micros: micros,
+            },
+        )
+        .await?;
     }
     Ok((reply, usage))
 }
@@ -470,9 +487,22 @@ mod tests {
             .await
             .expect("a priced model reported no cost");
         assert_eq!(cost, (3_000_000, true));
-        aerie_store::grants::charge(store.pool(), &grant_id, 2_000_000, cost.0, DAY)
-            .await
-            .unwrap();
+        aerie_store::grants::charge(
+            store.pool(),
+            &grant_id,
+            &aerie_store::grants::Call {
+                caller: "member".to_owned(),
+                provider_id: "p-1".to_owned(),
+                provider: "acme".to_owned(),
+                model: "a-model".to_owned(),
+                day: DAY.to_owned(),
+                called_at: aerie_core::now_unix(),
+                tokens: 2_000_000,
+                cost_micros: cost.0,
+            },
+        )
+        .await
+        .unwrap();
         let spent: i64 =
             sqlx::query_scalar("SELECT COALESCE(SUM(cost_micros), 0) FROM grant_usage")
                 .fetch_one(store.pool())

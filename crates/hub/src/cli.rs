@@ -696,6 +696,16 @@ pub enum ProviderAction {
     },
     /// List the grants this account made. No credential is printed.
     Grants,
+    /// Show who spent another person's tokens in a month, on what, and how much.
+    ///
+    /// The grant's own accounting answers "how much is left". This answers the question a cost
+    /// dispute asks, from one ledger row per call: the caller, the provider, the model, the count,
+    /// the tokens, and the cost.
+    Ledger {
+        /// The month, as `YYYY-MM`. Defaults to the current month.
+        #[arg(long)]
+        month: Option<String>,
+    },
     /// Revoke one grant. New calls stop; the row and its history stay.
     Revoke {
         /// The grant identifier.
@@ -3436,6 +3446,24 @@ async fn scoped_machine(pool: &sqlx::AnyPool, machine: Option<String>) -> Result
     Ok(Some(machine_id))
 }
 
+/// The month that one Unix second falls in, as `YYYY-MM`.
+///
+/// The store keeps days as `YYYY-MM-DD` strings, so the month is the first seven characters of the
+/// day this hub would write now. Arithmetic on a calendar in a command that only needs "this month"
+/// would be eleven lines of leap-year reasoning for one default value.
+fn chrono_month(now: i64) -> String {
+    utc_day(now).chars().take(7).collect()
+}
+
+/// True when the text is a month as `YYYY-MM`.
+fn is_month(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() == 7
+        && bytes[4] == b'-'
+        && bytes[..4].iter().all(u8::is_ascii_digit)
+        && bytes[5..].iter().all(u8::is_ascii_digit)
+}
+
 /// Issues one setup token and prints it, once.
 ///
 /// The value is printed to standard output and nowhere else: it is not stored, not audited, and
@@ -4075,6 +4103,28 @@ async fn run_provider_rows(
             )
             .await?;
             println!("{id}\t{name}");
+            Ok(())
+        }
+        ProviderAction::Ledger { month } => {
+            let month = match month {
+                Some(month) => month,
+                None => chrono_month(aerie_core::now_unix()),
+            };
+            if !is_month(&month) {
+                return Err(AerieError::Invalid(format!(
+                    "{month:?} is not a month; use YYYY-MM"
+                )));
+            }
+            let rows = aerie_store::grants::reconcile(pool, &format!("{month}-01")).await?;
+            if rows.is_empty() {
+                println!("no call was charged in {month}");
+            }
+            for row in rows {
+                println!(
+                    "{}\t{}\t{}\t{}\t{}\t{}",
+                    row.caller, row.provider, row.model, row.calls, row.tokens, row.cost_micros
+                );
+            }
             Ok(())
         }
         ProviderAction::Grants => {
@@ -10728,6 +10778,19 @@ fn print_review(review: &aerie_store::mail::Review) {
 mod tests {
     use super::*;
     use aerie_store::Store;
+
+    #[test]
+    fn a_month_is_seven_characters_and_the_month_a_second_falls_in_is_its_first_seven() {
+        // The default for `provider ledger` is "this month", and a wrong default would reconcile
+        // an empty range and print "no call was charged" under a month that has calls in it.
+        assert!(is_month("2026-11"));
+        assert!(!is_month("2026-1"));
+        assert!(!is_month("2026-13x"));
+        assert!(!is_month("202611"));
+        // 1_760_000_000 is 2025-10-09T08:53:20Z, which is the value the day test above uses.
+        assert_eq!(chrono_month(1_760_000_000), "2025-10");
+        assert!(is_month(&chrono_month(0)));
+    }
 
     #[test]
     fn a_day_string_is_the_utc_day_of_a_timestamp() {

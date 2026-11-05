@@ -4424,6 +4424,8 @@ notification channel, and where fuzzing runs — are decided in
 | 207 | Every peer was held to one fifteen-minute deadline, so a quick peer that stopped answering went silent for a quarter of an hour and a slow one was reported while it was working. | §7.49.151 built one deadline for the whole federation and named a per-peer deadline as the next step. `peer_hubs.deadline_secs` (migration `0084`) carries one now, defaulting to the 900 every peer had, so an existing pairing behaves exactly as it did; `peer pair --deadline` sets it at the exchange and `peer deadline <peer> --seconds` changes it later, both audited (`peer.paired` gains the value, `peer.deadline` is new). `federation::overdue` compares each request against the peer that owns it (`j.created_at <= $1 - p.deadline_secs`) and returns the deadline it used, so the report names the peer's own clock instead of the default. A deadline below the sweep's minute is refused, because a shorter one reports a request the next pass would have reported anyway. Two defects fell out of writing it: `peer overdue` computed the overdue list *after* its sweep, which marks what it reports, so the command printed "0 reported" over an empty list and showed nothing at all; and the test that pairs a second peer passed a name where `paired_by` is a foreign key. | 7.49.151, 7.49.179 |
 | 208 | A test asked a job to time out in three hundred milliseconds and then asserted that it had, which a loaded machine can decide differently. | `runner::tests::a_timeout_kills_the_process` ran `tail -f` with a 300 ms limit and asserted `timed_out`. Under the full suite the run ended without the timeout — the streams closed first — and the assertion failed with nothing to say about why. The limit is one second, which is still inside a test and outside the range where a scheduler decides, and the assertion now carries the exit code, the signal, the duration, and the chunk count, so the next occurrence says what happened rather than that something did. This is the same class as §7.49.178, found after that sweep because the sweep looked for `sleep` and this was a short `timeout`. | 7.49.178, 7.49.180 |
 | 209 | The helper four runner tests used to read a job's output read whatever happened to be queued, so a loaded machine made a job that printed look like one that printed nothing. | `collected` drained the sink with `try_recv` in a loop. The chunks are forwarded by the reader task, which can still be finishing when the process exits, so under the full suite `a_descriptor_secret_reaches_the_child_and_no_other_place` saw an empty string and failed with "the descriptor must carry the value: " and nothing after the colon. It now reads until the channel closes or is quiet for a hundred milliseconds, with a deadline so a leaked sender cannot hang a test. The failure this hides is the worst kind: a test that says the secret was not delivered when it was. | 7.49.178, 7.49.181 |
+| 210 | Grant usage answered "how much of this grant is left" and could not answer "who spent another person's tokens this month, and on what". | `grant_usage` is a running total per grant and per day, so the caller, the provider, the model, and the second of each call are gone by the time it is written. That is the question the threat model raises as a cost dispute, and the Phase 13 row named its absence. `cross_user_calls` (migration `0085`) is one row per charged call — grant, caller, provider identifier and name, model, day, second, tokens, and cost — written in the same transaction as the total it belongs to, so a charge refused for passing a cap leaves neither behind. `grants::charge` takes a `Call` rather than four loose numbers, and the one caller in `provider.rs` names the caller from the gate, the provider from the permit, and the model from the config. `grants::reconcile` groups a month by caller, provider, and model, and `aerie-hub provider ledger --month YYYY-MM` prints it, defaulting to this month. The month filter was wrong on the first try: `next_month` split `YYYY-MM-01` with `split_once` and read `11-01` as the month, which parsed as January and made every reconciliation empty — the test found it, and there is now a test for the helper too. 2 store tests and 1 CLI test. | 7.49.130, 7.49.131, 7.49.182 |
+
 
 
 
@@ -12078,3 +12080,37 @@ sample of something the code produces over time: one waits a guessed duration, t
 whatever is queued at the instant it asks. The rule in `CONTRIBUTING.md` covers both, and the
 lesson from the second is that a *helper* is where the pattern hides: four tests failed together
 when one function read too soon, and each of them looked like its own flake.
+
+#### 7.49.182 The ledger that answers the cost question
+
+`grant_usage` is a running total per grant and per day. It answers "how much of this grant is
+left", which is what a cap needs, and it cannot answer "who spent another person's tokens this
+month, and on what", because by the time it is written the caller, the provider, the model, and the
+second of the call are gone. That second question is what a cost dispute asks, and the threat model
+names it.
+
+**One row per charged call.** `cross_user_calls` (migration `0085`) holds the grant, the caller, the
+provider's identifier and its name, the model, the day, the second, the tokens, and the cost. The
+identifier is there because the price table names it, and the name is there so a person reading the
+ledger does not have to join.
+
+**Written in the same transaction as the total.** `grants::charge` inserts both before it commits,
+so a call refused for passing a cap leaves neither a total nor a row, and a call that was charged
+always has a row. That is the property the test asserts: two charges and a refused third produce two
+rows with 90 tokens and 10 micro-units between them.
+
+**`charge` takes a `Call` and not four loose numbers.** The four numbers were `tokens`, `micros`,
+`day`, and the grant; a ledger needs six more facts, and a function with ten positional arguments is
+a function whose next caller passes two of them in the wrong order. The single production caller in
+`provider.rs` fills the struct from the gate (caller), the permit (provider), and the config (model).
+
+**The reconciliation, and the bug in it.** `grants::reconcile` groups the month by caller, provider,
+and model, and `aerie-hub provider ledger --month YYYY-MM` prints one line each, defaulting to this
+month. The first version of `next_month` split `YYYY-MM-01` with `split_once('-')` and read `11-01`
+as the month number — which failed to parse, fell back to January, and made every reconciliation an
+empty range. The test caught it on its first run, and the helper now has its own test, because
+"this month" is a default that fails quietly.
+
+**What a difference between the two means.** The ledger and the totals are separate on purpose, so
+they can be compared. A month whose ledger sums to less than `grant_usage` is a defect in one of
+them, and it is now a question somebody can ask.

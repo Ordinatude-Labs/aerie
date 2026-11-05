@@ -425,6 +425,30 @@ pub async fn permits(
     )))
 }
 
+/// One call that a grant paid for, as the ledger keeps it.
+///
+/// The caller is the account the grant admits; the provider and the model are what the call spent;
+/// the day and the second are when. `grant_usage` keeps the running total, and this keeps the call.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Call {
+    /// The account whose request this was.
+    pub caller: String,
+    /// The provider's identifier, which is what the price table names.
+    pub provider_id: String,
+    /// The provider's name, so a person reading the ledger does not have to join.
+    pub provider: String,
+    /// The model the call asked for.
+    pub model: String,
+    /// The day, as `YYYY-MM-DD`, which is the key `grant_usage` aggregates on.
+    pub day: String,
+    /// When the call happened, in Unix seconds.
+    pub called_at: i64,
+    /// The tokens the call used: input plus output, as the provider reported them.
+    pub tokens: i64,
+    /// What it cost, in micro-units of the price table's currency.
+    pub cost_micros: i64,
+}
+
 /// Records the tokens and the cost of one call against a grant.
 ///
 /// The check and the write are one transaction, so two calls cannot both read the
@@ -435,13 +459,10 @@ pub async fn permits(
 ///
 /// Returns [`AerieError::PolicyDenied`] when the addition would pass a cap, leaving the
 /// usage unchanged, and [`AerieError::NotFound`] when the grant is not there.
-pub async fn charge(
-    pool: &AnyPool,
-    grant_id: &str,
-    tokens: i64,
-    micros: i64,
-    day: &str,
-) -> Result<()> {
+pub async fn charge(pool: &AnyPool, grant_id: &str, call: &Call) -> Result<()> {
+    let day = call.day.as_str();
+    let tokens = call.tokens;
+    let micros = call.cost_micros;
     let month = month_start(day);
     let mut tx = pool.begin().await?;
     let row = sqlx::query(
@@ -508,8 +529,98 @@ pub async fn charge(
     .bind(micros)
     .execute(&mut *tx)
     .await?;
+    // The ledger row is written in the same transaction as the total it belongs to, so a call
+    // that was refused for passing a cap leaves neither behind, and a call that was charged always
+    // has a row naming who spent what.
+    sqlx::query(
+        "INSERT INTO cross_user_calls \
+         (id, grant_id, caller, provider_id, provider, model, day, called_at, tokens, cost_micros) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(grant_id)
+    .bind(&call.caller)
+    .bind(&call.provider_id)
+    .bind(&call.provider)
+    .bind(&call.model)
+    .bind(day)
+    .bind(call.called_at)
+    .bind(tokens)
+    .bind(micros)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(())
+}
+
+/// One line of a reconciliation: what one caller spent on one provider and model in a month.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Reconciled {
+    /// The account that spent it.
+    pub caller: String,
+    /// The provider's name.
+    pub provider: String,
+    /// The model.
+    pub model: String,
+    /// How many calls.
+    pub calls: i64,
+    /// The tokens across those calls.
+    pub tokens: i64,
+    /// The cost across those calls, in micro-units.
+    pub cost_micros: i64,
+}
+
+/// Returns one line per caller, provider, and model for the month that `day` falls in.
+///
+/// This is the question `grant_usage` cannot answer: who spent another person's tokens, on what,
+/// and how much. It is computed from the ledger and never from the totals, so the two can be
+/// compared — a difference is a defect rather than a rounding.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn reconcile(pool: &AnyPool, day: &str) -> Result<Vec<Reconciled>> {
+    let month = month_start(day);
+    let rows = sqlx::query(
+        "SELECT caller, provider, model, COUNT(*) AS calls, \
+                COALESCE(SUM(tokens), 0) AS tokens, COALESCE(SUM(cost_micros), 0) AS cost_micros \
+         FROM cross_user_calls WHERE day >= $1 AND day < $2 \
+         GROUP BY caller, provider, model ORDER BY caller, provider, model",
+    )
+    .bind(&month)
+    .bind(next_month(&month))
+    .fetch_all(pool)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            Ok(Reconciled {
+                caller: row.try_get("caller")?,
+                provider: row.try_get("provider")?,
+                model: row.try_get("model")?,
+                calls: row.try_get("calls")?,
+                tokens: row.try_get("tokens")?,
+                cost_micros: row.try_get("cost_micros")?,
+            })
+        })
+        .collect()
+}
+
+/// Returns the first day of the month after `month`, which is `YYYY-MM-01`.
+fn next_month(month: &str) -> String {
+    // The input is `YYYY-MM-01`, so the month is the *second* part and not the rest of the string:
+    // `split_once` on the whole thing gives `11-01` for November, which does not parse as a month
+    // and silently became January.
+    let parts: Vec<&str> = month.split('-').collect();
+    let (Some(year), Some(month_part)) = (parts.first(), parts.get(1)) else {
+        return month.to_owned();
+    };
+    let month_number: u32 = month_part.parse().unwrap_or(1);
+    let (year, month_number) = if month_number >= 12 {
+        (year.parse::<i32>().unwrap_or(0) + 1, 1)
+    } else {
+        (year.parse().unwrap_or(0), month_number + 1)
+    };
+    format!("{year:04}-{month_number:02}-01")
 }
 
 /// The usage a cap check reads.
@@ -615,6 +726,20 @@ fn row_to_grant(row: &sqlx::any::AnyRow) -> Result<Grant> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One call to charge, with the facts the ledger needs and a fixed second.
+    fn call(tokens: i64, cost_micros: i64) -> Call {
+        Call {
+            caller: "member".to_owned(),
+            provider_id: "p-1".to_owned(),
+            provider: "acme".to_owned(),
+            model: "a-model".to_owned(),
+            day: DAY.to_owned(),
+            called_at: 1_760_000_000,
+            tokens,
+            cost_micros,
+        }
+    }
     use crate::Store;
 
     /// The UTC day every test charges against.
@@ -768,7 +893,7 @@ mod tests {
     async fn a_denied_day_ends_at_the_cap_and_the_refusal_names_the_grantor() {
         let f = fixture().await;
         let grant_id = grant_to_team(&f, caps(100)).await;
-        charge(f.store.pool(), &grant_id, 100, 0, DAY)
+        charge(f.store.pool(), &grant_id, &call(100, 0))
             .await
             .unwrap();
         let refused = permits(
@@ -793,12 +918,16 @@ mod tests {
     async fn a_charge_that_would_pass_a_cap_is_refused_and_changes_nothing() {
         let f = fixture().await;
         let grant_id = grant_to_team(&f, caps(100)).await;
-        charge(f.store.pool(), &grant_id, 60, 0, DAY).await.unwrap();
-        let refused = charge(f.store.pool(), &grant_id, 60, 0, DAY).await;
+        charge(f.store.pool(), &grant_id, &call(60, 0))
+            .await
+            .unwrap();
+        let refused = charge(f.store.pool(), &grant_id, &call(60, 0)).await;
         assert!(refused.is_err(), "a call passed the daily cap");
         // The refusal left the total where it was, so the next legal call works.
-        charge(f.store.pool(), &grant_id, 40, 0, DAY).await.unwrap();
-        let spent = charge(f.store.pool(), &grant_id, 1, 0, DAY).await;
+        charge(f.store.pool(), &grant_id, &call(40, 0))
+            .await
+            .unwrap();
+        let spent = charge(f.store.pool(), &grant_id, &call(1, 0)).await;
         assert!(spent.is_err(), "the cap was exceeded after a refusal");
         f.store.close().await;
     }
@@ -970,7 +1099,7 @@ mod tests {
         )
         .await
         .unwrap();
-        charge(f.store.pool(), &first, 10, 0, DAY).await.unwrap();
+        charge(f.store.pool(), &first, &call(10, 0)).await.unwrap();
         grant_to_team(&f, caps(1000)).await;
         let allowed = permits(
             f.store.pool(),
@@ -987,11 +1116,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn every_charged_call_writes_one_ledger_row_and_a_refused_one_writes_none() {
+        // The ledger answers "who spent another person's tokens this month, and on what", which
+        // the running total cannot: the row names the caller, the provider, the model, and the
+        // second. A refused charge must leave neither the total nor a row.
+        let f = fixture().await;
+        let grant_id = grant_to_team(&f, caps(100)).await;
+        charge(f.store.pool(), &grant_id, &call(40, 7))
+            .await
+            .unwrap();
+        charge(f.store.pool(), &grant_id, &call(50, 3))
+            .await
+            .unwrap();
+        let refused = charge(f.store.pool(), &grant_id, &call(20, 0)).await;
+        assert!(refused.is_err(), "a charge over the cap was accepted");
+
+        let rows = reconcile(f.store.pool(), DAY).await.unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].caller, "member");
+        assert_eq!(rows[0].provider, "acme");
+        assert_eq!(rows[0].model, "a-model");
+        assert_eq!(rows[0].calls, 2, "the refused charge was written");
+        assert_eq!(rows[0].tokens, 90);
+        assert_eq!(rows[0].cost_micros, 10);
+        f.store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_reconciliation_names_the_month_it_is_for() {
+        let f = fixture().await;
+        let grant_id = grant_to_team(&f, caps(1_000)).await;
+        let mut january = call(10, 1);
+        january.day = "2026-01-31".to_owned();
+        charge(f.store.pool(), &grant_id, &january).await.unwrap();
+        let mut february = call(20, 2);
+        february.day = "2026-02-01".to_owned();
+        charge(f.store.pool(), &grant_id, &february).await.unwrap();
+
+        let january_rows = reconcile(f.store.pool(), "2026-01-15").await.unwrap();
+        assert_eq!(january_rows.len(), 1, "{january_rows:?}");
+        assert_eq!(january_rows[0].tokens, 10, "January holds the January call");
+        let february_rows = reconcile(f.store.pool(), "2026-02-15").await.unwrap();
+        assert_eq!(february_rows.len(), 1, "{february_rows:?}");
+        assert_eq!(february_rows[0].tokens, 20);
+        // December rolls into the next year, which is the arithmetic a month boundary gets wrong.
+        assert!(
+            reconcile(f.store.pool(), "2026-12-31")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        f.store.close().await;
+    }
+
+    #[tokio::test]
     async fn two_calls_racing_a_cap_cannot_both_pass_it() {
         let f = fixture().await;
         let grant_id = grant_to_team(&f, caps(100)).await;
-        let one = charge(f.store.pool(), &grant_id, 100, 0, DAY);
-        let two = charge(f.store.pool(), &grant_id, 100, 0, DAY);
+        let first_call = call(100, 0);
+        let second_call = call(100, 0);
+        let one = charge(f.store.pool(), &grant_id, &first_call);
+        let two = charge(f.store.pool(), &grant_id, &second_call);
         let (first, second) = tokio::join!(one, two);
         let passed = usize::from(first.is_ok()) + usize::from(second.is_ok());
         assert_eq!(passed, 1, "both charges passed a cap of 100 tokens");
