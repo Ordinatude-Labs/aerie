@@ -4418,6 +4418,8 @@ notification channel, and where fuzzing runs — are decided in
 | 201 | A capture was visible only on the terminal of the machine that captured it, so nobody else in the fleet could see that a screen was being read. | §7.49.160 gave every capture a consent and a line, and both are on the machine: the consent is a file beside the data directory and the line goes to the terminal of the person who ran the command. The Phase 4 row said the rest was "the banner in the interface, which needs a live-state channel from the agent", and the obvious way to build that channel is wrong: the capture is its own process, and a second connection from it would **replace** the agent's session, because the hub keeps one per machine (`a_second_session_replaces_the_first`) — an announcement about a screenshot would disconnect the agent serving that machine. So the two processes talk through a file. The capture writes `capture-state/<pid>-<kind>-<start>.json` (mode `0600`, written before anything is read) carrying the kind, the account, the start, and the consent's end; the agent reads that directory every two seconds and sends `capture.state` (protocol 2.3) once for each capture that started and once for each that ended; the hub holds the entries in memory keyed by machine and forgets them when the session closes, because a capture is a fact about a live process and a row would outlive both. The banner is a `/admin/captures` read and `CaptureBanner.vue`, and it polls — the one read on that surface that does, because a banner that appeared when a page was opened is a report about the past. The record names its process, so a capture that was killed clears itself on the next poll instead of waiting for its consent to run out. 5 registry tests, 5 record tests, an agent frame test, a hub session test that also proves a closed session takes the banner with it, a route test that proves no content field is in the body, and 6 banner tests including one that it has no input and no button. | 7.34, 7.49.160, 7.49.173 |
 | 202 | A consent was a standing permission that no capture ever asked about again, so the twenty-fourth day of a record looked exactly like the first. | §7.49.160 gave every capture a consent record and a line; the owner decision of 2026-11-02 asked for an indicator **and** a confirmation. The banner is the indicator (§7.49.173) and the confirmation was not built, so a capture found a live record and read. `crates/agent/src/consent.rs` now asks the person at the machine, on `/dev/tty` and not on standard input, before anything is read: the answer is exactly `yes` in any case, `y` and a blank line and an end of file are refusals, and the question waits thirty seconds and then refuses rather than waiting for somebody who walked away. The record is checked first, because a confirmation cannot replace the permission. With no controlling terminal there is nobody to ask, so the capture refuses unless `--yes` was given, and every accepted confirmation is audited as `capture.confirmed` with the kind, the account, the expiry, and the source — `terminal` or `flag` — because a person who typed yes and a person who wrote `--yes` in a crontab are not the same act and an owner needs to tell them apart. `--yes` was added to the five capture commands, the check scripts pass it, and `capture-check.sh` now proves the refusal for the case that does not. ADR 0020 records the decision, the alternatives (`y`, a default yes, an environment variable instead of a flag), and the limit: this is a control against a capture nobody meant to take, not against somebody who can run as this account. | 7.21, 7.49.174 |
 | 203 | A federation query decoded on SQLite and failed on Postgres, so the smoke run stopped at a peer's review list. | `aerie_store::federation::outbound` selected `r.peer_job_id IS NOT NULL AS answered` and read the column as `i64`. In SQLite that expression is a `0` or a `1` and the read works; in Postgres it is a `BOOLEAN`, and the row fails with `mismatched types; Rust type i64 is not compatible with SQL type BOOLEAN` — a storage error, in the middle of a peer's review list, in the one step of the gate that runs a real server with real queries rather than the schema and two hand-picked tests. The expression is now `CAST(CASE WHEN … THEN 1 ELSE 0 END AS BIGINT)`, which is standard SQL and yields an integer in both dialects, and `the_outbound_list_decodes_on_postgres` is the test the Postgres run now covers. Two shared-database races were found by writing it: `bootstrap_owner` creates the one default workspace, so a second call cannot succeed, and both tests that need an actor now read the owner the other one wrote instead of failing on a constraint that is doing its job. | 7.33, 7.49.175 |
+| 204 | The only way to add a secret provider was a command line on the hub's machine, and the reason was a write the admin surface refuses. | Phase 4's row stayed `partial` for this: every backend was built and a provider could be added only by typing a long `aerie-hub secret add` where the hub runs. The refusal was right — a tab that could add a provider could point every later request at somebody else's host — so the answer is not to trust the tab but to move the consent. `aerie-hub secret setup-token <name> --kind <kind>` prints one value once; `secret_setup_tokens` (migration `0082`) holds its SHA-256, the provider and the kind it may create, its expiry, and whether it was spent. `POST /admin/providers` is the single write on the HTTP admin surface and requires the admin key and `X-Aerie-Setup-Token`; the spend is one conditional `UPDATE` (`… used_at IS NULL AND expires_at > $4`), so two tabs submitting at once cannot both succeed, and the token lives five minutes. The credential is sealed with the hub's master key before the row is written (a hub with no key refuses rather than making one, which would orphan every sealed credential it holds), and the answer carries the provider's public fields and never the credential. `ProviderForm.vue` sits behind an "Add a provider" button, cannot be sent without a token, and wipes its copy of the credential when the hub accepts. 6 store tests, 3 route tests that include a token for another provider, a body that is not a provider, and a second use of the same token, and 5 UI tests including one that the form is not on the page until it is asked for. ADR 0021 records the decision and why the tab is still not trusted. | 7.49.118, 7.49.128, 7.49.176 |
+
 
 
 
@@ -11843,3 +11845,58 @@ a real server end to end is the smoke script. The register has a row for this an
 the smoke step where it is; a cheaper answer — a lint that refuses a bare `IS NOT NULL AS` in a
 shared query — would be a rule with a false positive every time a boolean is what the caller
 wants, and this workspace has no such caller today.
+
+#### 7.49.176 The form that needed a token from elsewhere
+
+Every backend was built and a provider could still be added only from the hub's command line. The
+Phase 4 row said why: the admin routes are reads, because a browser tab is the easiest thing in this
+system to leave open, and the two writes that matter are handing over a value and deciding where a
+value may come from. Adding a provider is the second kind. A tab that could add one could point
+every later request at somebody else's host, and the owner would learn about it from a resolution
+that went to the wrong place.
+
+**The refusal was right; the shape of it was wrong.** What the operator actually needs is to stay in
+the browser and still have a person where the hub runs agree to one decision. That is a token:
+
+```
+$ aerie-hub secret setup-token vault --kind vault
+9f2c…            # printed once, standard output
+one vault provider named "vault" may be created with this token in the next 300 seconds
+```
+
+The row holds the SHA-256 of that value and never the value, so a copy of the database is not a set
+of working tokens. The token names the provider and the kind, so a token for `vault` cannot add an
+`age` provider and a mistyped form cannot overwrite a name under cover of another kind. It is spent
+by one conditional `UPDATE` — `… WHERE token_hash = $1 AND provider = $2 AND kind = $3 AND used_at
+IS NULL AND expires_at > $4` — rather than a read followed by a write, because two tabs submitting
+at the same moment is exactly the case a read-then-write gets wrong. And it lives five minutes:
+long enough to paste, short enough that a token left in a shell history is worth nothing by the
+time somebody finds it.
+
+**The route.** `POST /admin/providers` is the one write on the HTTP admin surface. It requires the
+admin key, which says who is asking, and the setup token, which says that somebody at the hub agreed
+to this one thing. The credential in the body is sealed with the hub's master key before the row is
+written. A hub with no master key refuses: `load_or_create` would make a new key and orphan every
+sealed credential the hub holds, which is the kind of convenience that turns a lost key into a
+silent data loss. The answer carries the provider's name, kind, host or path, allowlist, rate limit,
+and enabled flag — and never the credential, not even its length.
+
+**The form.** `ProviderForm.vue` is behind an "Add a provider" button rather than on the page,
+because the page is a read and should stay one until somebody asks for more. It cannot be sent
+without a token, its submit is disabled until the token and the name are there, and it wipes its
+copy of the credential and the token when the hub accepts. A local backend is asked for a path and a
+network backend for a host, so the form cannot send a shape the store will refuse.
+
+**What the tests prove.** Six store tests: a token is spent once and only for the provider and kind
+it names, it stops working at its expiry, the table holds a hash and not the token, a listing holds
+what can still be spent, pruning removes what expired, and an empty provider or hash is refused
+before a row is written. Three route tests: no token and a token for another provider both add
+nothing, a good token adds one provider once with the credential sealed and unreadable by the same
+key the resolver uses, and a body that is not a provider or names an unknown kind is a 400. Five UI
+tests: the form is not on the page until it is asked for, it cannot be sent without a token, it
+sends what was typed and wipes the credential, it shows the hub's refusal and stays usable, and a
+local kind asks for a path.
+
+**What is still not built.** An interface that answers a secret request. That write hands over the
+ability to allow a value, and no token makes a tab the right place for it: the operator runs
+`aerie-hub secret lease allow <id> --value-stdin`, and the audit chain names who allowed it.

@@ -60,6 +60,7 @@ pub mod retrospective;
 pub mod reviews;
 pub mod schedules;
 pub mod secret_leases;
+pub mod secret_setup_tokens;
 pub mod secret_store;
 pub mod secrets;
 pub mod tasks;

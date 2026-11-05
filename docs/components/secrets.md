@@ -88,9 +88,10 @@ several backends, and a generic `secret://<provider>/<path>` reference.
 
 - Writing to a KeePass database. The format is read, not written, and a backend that wrote would
   need to keep a second copy of the KDF's work in memory for every change.
-- The setup form. The interface shows the providers and the queue — see below — and adding a
-  provider or answering a request stays on the command line, because the admin surface is read
-  only on purpose.
+- An interface that answers a request. The page shows the providers and the queue, and the way to
+  answer stays on the command line, because a tab that could allow a secret would put the ability
+  into any tab somebody forgot to close.
+- A setup token that outlives five minutes or names more than one provider.
 
 ## The tool a model calls
 
@@ -146,9 +147,27 @@ request would put the ability to allow a secret into any tab somebody forgot to 
 operator runs `aerie-hub secret lease allow <id> --value-stdin` instead, and the audit chain
 names who allowed it.
 
-The same reason is why there is no provider form: adding a provider is a decision about where a
-value may come from, and a form that stored a credential through a browser tab is the one write
-that could quietly redirect every later request to somebody else's host.
+The same reason is why the page does not answer a request: a button that allowed a secret would
+put the ability to allow one into any tab somebody forgot to close.
+
+Adding a provider is different, because it can be done without handing that ability to the tab. It
+is the one write the surface accepts, and it requires a **setup token** issued where the operator
+already is ([ADR 0021](../decisions/0021-provider-setup-token.md)):
+
+1. `aerie-hub secret setup-token <name> --kind <kind>` prints one value, once, at the hub's
+   terminal. The row holds its SHA-256 (migration `0082`), so a copy of the database is not a set of
+   working tokens.
+2. The token names the provider **and** the kind, is spent exactly once by a conditional `UPDATE`,
+   and lives five minutes. Two tabs submitting at the same moment cannot both succeed, and a token
+   for `vault` cannot add an `age` provider.
+3. `POST /admin/providers` requires the admin key and the `X-Aerie-Setup-Token` header. The
+   credential is sealed with this hub's master key before the row is written, and the answer carries
+   the provider's public fields and never the credential.
+4. `ProviderForm.vue` is behind an "Add a provider" button, cannot be sent without a token, and
+   wipes its copy of the credential when the hub accepts.
+
+So a tab on its own still adds nothing. What changed is that the operator no longer has to leave the
+browser to type a long command; the decision ADR 0016 made is the same one.
 
 ## A secret that a job needs
 

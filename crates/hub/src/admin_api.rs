@@ -36,6 +36,12 @@ pub const SECRETS: &str = "/admin/secrets";
 /// The path of the capture route.
 pub const CAPTURES: &str = "/admin/captures";
 
+/// The path that adds one provider. It is the only write on this surface.
+pub const PROVIDERS: &str = "/admin/providers";
+
+/// The header that carries the setup token.
+pub const SETUP_TOKEN_HEADER: &str = "x-aerie-setup-token";
+
 /// How many rows a list route returns at most.
 pub const MAX_ROWS: i64 = 100;
 
@@ -67,6 +73,159 @@ pub async fn route(pool: &AnyPool, path: &str) -> Result<Option<Answer>> {
         CAPTURES => Ok(Some(captures(pool).await?)),
         _ => Ok(None),
     }
+}
+
+/// Adds one secret provider, which is the only write this surface accepts.
+///
+/// A browser tab is not trusted with this decision on its own. The caller must hold an admin key
+/// **and** present a setup token issued at the hub's own terminal
+/// ([`aerie_store::secret_setup_tokens`]), and the token names the provider and the kind it may
+/// create. So a tab left open, or one somebody else is looking at, can add nothing: a person where
+/// the hub runs has to have typed the command a moment before.
+///
+/// The credential in the body is the one thing here that must not outlive the call. It is sealed
+/// with this hub's master key before the row is written, and the response carries the provider's
+/// public fields and never the credential — not even its size.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the body is not one object with the fields a provider
+/// needs, and [`AerieError::Storage`] when the row cannot be written. A refusal is an [`Answer`].
+pub async fn create_provider(
+    pool: &AnyPool,
+    data_dir: &std::path::Path,
+    headers: &[&str],
+    body: &[u8],
+    actor: &str,
+) -> Result<Answer> {
+    #[derive(serde::Deserialize)]
+    struct Request {
+        name: String,
+        kind: String,
+        #[serde(default)]
+        auth_mode: String,
+        #[serde(default)]
+        path: String,
+        #[serde(default)]
+        host: String,
+        #[serde(default)]
+        allowed_vaults: Vec<String>,
+        #[serde(default)]
+        allowed_items: Vec<String>,
+        #[serde(default = "default_rate_limit")]
+        rate_limit_per_min: i64,
+        #[serde(default)]
+        credential: String,
+    }
+    fn default_rate_limit() -> i64 {
+        30
+    }
+    let refused = |message: &str| Answer {
+        status: 403,
+        body: json!({
+            "error": {
+                "message": message,
+                "type": "aerie_error",
+                "code": "setup_token",
+            }
+        }),
+    };
+    let token = headers
+        .iter()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case(SETUP_TOKEN_HEADER)
+                .then(|| value.trim().to_owned())
+        })
+        .unwrap_or_default();
+    if token.is_empty() {
+        return Ok(refused(
+            "a provider added from the interface needs a setup token: run `aerie-hub secret \
+             setup-token <name> --kind <kind>` on the hub and paste what it prints",
+        ));
+    }
+    let request: Request = match serde_json::from_slice(body) {
+        Ok(request) => request,
+        Err(error) => {
+            return Ok(Answer {
+                status: 400,
+                body: json!({
+                    "error": {
+                        "message": format!("the body is not a provider: {error}"),
+                        "type": "aerie_error",
+                        "code": "invalid_request",
+                    }
+                }),
+            });
+        }
+    };
+    let kind = match aerie_store::secrets::Kind::parse(&request.kind) {
+        Ok(kind) => kind,
+        Err(error) => {
+            return Ok(Answer {
+                status: 400,
+                body: json!({
+                    "error": {
+                        "message": error.message(),
+                        "type": "aerie_error",
+                        "code": "invalid_request",
+                    }
+                }),
+            });
+        }
+    };
+    let now = aerie_core::now_unix();
+    // The token is spent before the row is written, and the spend is the check: one conditional
+    // update, so two tabs submitting at the same moment cannot both add a provider.
+    let spent = aerie_store::secret_setup_tokens::consume(
+        pool,
+        &aerie_store::enrolment::hash_secret(&token),
+        &request.name,
+        kind.as_str(),
+        now,
+    )
+    .await?;
+    if !spent {
+        return Ok(refused(
+            "that setup token is not usable: it has expired, it was already spent, or it names \
+             another provider or kind",
+        ));
+    }
+    let sealed = if request.credential.is_empty() {
+        String::new()
+    } else {
+        crate::secrets::sealer(data_dir)?.seal(&request.credential)?
+    };
+    let provider = aerie_store::secrets::create(
+        pool,
+        &aerie_store::secrets::NewProvider {
+            name: &request.name,
+            kind,
+            auth_mode: &request.auth_mode,
+            sealed_credential: &sealed,
+            path: &request.path,
+            host: &request.host,
+            allowed_vaults: &request.allowed_vaults,
+            allowed_items: &request.allowed_items,
+            rate_limit_per_min: request.rate_limit_per_min,
+            created_by: Some(actor),
+        },
+    )
+    .await?;
+    Ok(Answer {
+        status: 201,
+        body: json!({
+            "name": provider.name,
+            "kind": provider.kind.as_str(),
+            "enabled": provider.enabled,
+            "host": provider.host,
+            "path": provider.path,
+            "allowed_vaults": provider.allowed_vaults,
+            "allowed_items": provider.allowed_items,
+            "rate_limit_per_min": provider.rate_limit_per_min,
+        }),
+    })
 }
 
 /// The captures that machines report as running, with the machine's hostname.
@@ -443,6 +602,185 @@ mod tests {
         assert_eq!(answer.body["hub_lease"]["holder"], "hub-test");
         assert_eq!(answer.body["hub_lease"]["epoch"], epoch);
         assert_eq!(answer.body["database"], "sqlite");
+        store.close().await;
+    }
+
+    /// A data directory with a master key, which the write route seals a credential with.
+    fn sealed_dir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        aerie_store::MasterKey::load_or_create(&dir.path().join("master.key")).unwrap();
+        dir
+    }
+
+    /// One token header line, as the router passes it.
+    fn token_header(token: &str) -> String {
+        format!("{SETUP_TOKEN_HEADER}: {token}")
+    }
+
+    #[tokio::test]
+    async fn a_provider_needs_a_setup_token_that_names_it() {
+        // The tab is not trusted with this decision: no token adds nothing, and a token for
+        // another provider or another kind adds nothing either.
+        let store = Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let dir = sealed_dir();
+        let body = serde_json::json!({
+            "name": "vault",
+            "kind": "vault",
+            "host": "127.0.0.1:8200",
+            "allowed_vaults": ["db"],
+        })
+        .to_string();
+
+        let answer = create_provider(store.pool(), dir.path(), &[], body.as_bytes(), "owner")
+            .await
+            .unwrap();
+        assert_eq!(answer.status, 403, "{}", answer.body);
+        assert!(
+            answer.body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("setup token")
+        );
+
+        let token = "the-token";
+        aerie_store::secret_setup_tokens::issue(
+            store.pool(),
+            "other",
+            "vault",
+            &aerie_store::enrolment::hash_secret(token),
+            "owner",
+            aerie_core::now_unix(),
+        )
+        .await
+        .unwrap();
+        let header = token_header(token);
+        let headers = [header.as_str()];
+        let answer = create_provider(store.pool(), dir.path(), &headers, body.as_bytes(), "owner")
+            .await
+            .unwrap();
+        assert_eq!(
+            answer.status, 403,
+            "a token for another provider was accepted"
+        );
+        assert!(
+            aerie_store::secrets::get(store.pool(), "vault")
+                .await
+                .is_err()
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_setup_token_adds_one_provider_once_and_the_answer_holds_no_credential() {
+        let store = Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let dir = sealed_dir();
+        let token = "a-token-for-one-provider";
+        let now = aerie_core::now_unix();
+        aerie_store::secret_setup_tokens::issue(
+            store.pool(),
+            "vault",
+            "vault",
+            &aerie_store::enrolment::hash_secret(token),
+            "owner",
+            now,
+        )
+        .await
+        .unwrap();
+        let header = token_header(token);
+        let headers = [header.as_str()];
+        let body = serde_json::json!({
+            "name": "vault",
+            "kind": "vault",
+            "host": "127.0.0.1:8200",
+            "allowed_vaults": ["db"],
+            "rate_limit_per_min": 12,
+            "credential": "s.a-token-value",
+        })
+        .to_string();
+        // `created_by` is a user identifier and not a name: the row is a foreign key, and an
+        // actor that is not in `users` fails at the write rather than in the audit.
+        let actor = aerie_store::users::get(store.pool(), "owner")
+            .await
+            .unwrap()
+            .unwrap()
+            .id
+            .to_string();
+        let answer = create_provider(store.pool(), dir.path(), &headers, body.as_bytes(), &actor)
+            .await
+            .unwrap();
+        assert_eq!(answer.status, 201, "{}", answer.body);
+        assert_eq!(answer.body["name"], "vault");
+        assert_eq!(answer.body["host"], "127.0.0.1:8200");
+        assert_eq!(answer.body["rate_limit_per_min"], 12);
+        let text = answer.body.to_string();
+        assert!(
+            !text.contains("s.a-token-value") && !text.contains("credential"),
+            "the answer held the credential: {text}"
+        );
+
+        // The credential was sealed with this hub's key, which is the same one the resolver
+        // opens, so a provider added here resolves like any other.
+        let sealed = aerie_store::secrets::sealed_credential(store.pool(), "vault")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(sealed, "s.a-token-value");
+        let opened = crate::secrets::sealer(dir.path())
+            .unwrap()
+            .open(&sealed)
+            .unwrap();
+        assert_eq!(opened.expose(), "s.a-token-value");
+
+        // The same token cannot add a second provider, which is what makes it a token and not a
+        // password.
+        let again = create_provider(store.pool(), dir.path(), &headers, body.as_bytes(), &actor)
+            .await
+            .unwrap();
+        assert_eq!(again.status, 403, "{}", again.body);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_body_that_is_not_a_provider_is_refused_with_400() {
+        let store = Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let dir = sealed_dir();
+        let token = "a-token";
+        aerie_store::secret_setup_tokens::issue(
+            store.pool(),
+            "vault",
+            "vault",
+            &aerie_store::enrolment::hash_secret(token),
+            "owner",
+            aerie_core::now_unix(),
+        )
+        .await
+        .unwrap();
+        let header = token_header(token);
+        let headers = [header.as_str()];
+        let answer = create_provider(store.pool(), dir.path(), &headers, b"{}", "owner")
+            .await
+            .unwrap();
+        assert_eq!(answer.status, 400, "{}", answer.body);
+        let bad_kind = serde_json::json!({"name": "x", "kind": "nonsense"}).to_string();
+        let answer = create_provider(
+            store.pool(),
+            dir.path(),
+            &headers,
+            bad_kind.as_bytes(),
+            "owner",
+        )
+        .await
+        .unwrap();
+        assert_eq!(answer.status, 400, "{}", answer.body);
         store.close().await;
     }
 

@@ -168,6 +168,34 @@ export interface AdminCapture {
   seconds_left: number
 }
 
+/** What the interface sends to add one provider. The credential is the sealed one's plaintext. */
+export interface NewProvider {
+  name: string
+  kind: string
+  auth_mode?: string
+  path?: string
+  host?: string
+  allowed_vaults?: string[]
+  allowed_items?: string[]
+  rate_limit_per_min?: number
+  credential?: string
+}
+
+/** One provider as the write route answers it. The credential is not in it. */
+export interface AddedProvider {
+  name: string
+  kind: string
+  enabled: boolean
+  host: string
+  path: string
+  allowed_vaults: string[]
+  allowed_items: string[]
+  rate_limit_per_min: number
+}
+
+/** The setup token header that the write route requires. */
+export const SETUP_TOKEN_HEADER = 'X-Aerie-Setup-Token'
+
 /** The client that the security view uses. */
 export interface AdminClient {
   status(): Promise<AdminStatus>
@@ -178,6 +206,11 @@ export interface AdminClient {
   teams(): Promise<AdminTeam[]>
   secrets(): Promise<AdminSecrets>
   captures(): Promise<AdminCapture[]>
+  /**
+   * Adds one provider. This is the only write on the admin surface, and it needs a setup token
+   * issued at the hub's own terminal: a tab on its own cannot add a provider.
+   */
+  addProvider(request: NewProvider, setupToken: string): Promise<AddedProvider>
 }
 
 /** The options for the HTTP admin client. */
@@ -263,6 +296,27 @@ export function createHttpAdminClient(options: HttpAdminClientOptions): AdminCli
     },
     async secrets() {
       return read<AdminSecrets>(doFetch, base, options.token, '/admin/secrets')
+    },
+    async addProvider(request, setupToken) {
+      const response = await doFetch(`${base}/admin/providers`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${options.token}`,
+          'Content-Type': 'application/json',
+          [SETUP_TOKEN_HEADER]: setupToken,
+        },
+        body: JSON.stringify(request),
+      })
+      const body = (await response.json()) as AddedProvider & {
+        error?: { message?: string }
+      }
+      if (!response.ok) {
+        throw new AdminRefused(
+          body.error?.message ?? 'The hub refused the provider.',
+          response.status,
+        )
+      }
+      return body
     },
     async captures() {
       const body = await read<{ captures: AdminCapture[] }>(

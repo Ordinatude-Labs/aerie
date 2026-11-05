@@ -27,6 +27,7 @@ function client(captures: () => Promise<AdminCapture[]>): AdminClient {
     teams: () => Promise.reject(new Error('the banner does not read teams')),
     secrets: () => Promise.reject(new Error('the banner does not read secrets')),
     captures,
+    addProvider: () => Promise.reject(new Error('the banner does not add providers')),
   }
 }
 

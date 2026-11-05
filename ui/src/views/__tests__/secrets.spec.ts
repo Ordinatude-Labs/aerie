@@ -46,6 +46,7 @@ function fakeClient(secrets: AdminSecrets): AdminClient {
     teams: () => Promise.reject(new Error('the secrets page does not read teams')),
     secrets: () => Promise.resolve(secrets),
     captures: () => Promise.reject(new Error('this view does not read the captures')),
+    addProvider: () => Promise.reject(new Error('this view does not add providers')),
   }
 }
 
@@ -92,14 +93,15 @@ describe('the secrets view', () => {
     expect(wrapper.find('[data-test="secrets-health"]').text()).toBe('ok')
   })
 
-  it('has no field that takes a value and no button that allows one', async () => {
-    // The page reads. A field bound to a secret, or a button that answered a request, would be
-    // the one write on a surface that is read-only on purpose.
+  it('has no field that takes a value and no button that answers a request', async () => {
+    // The page reads. A field bound to a secret, or a button that answered a request, would hand
+    // a tab the value or the permission, which is the write this surface still does not have.
     const wrapper = await mountView(fakeClient(page()))
-    const fields = wrapper.findAll('input')
-    expect(fields.length).toBe(0)
-    const buttons = wrapper.findAll('button')
-    expect(buttons.length).toBe(0)
+    expect(wrapper.findAll('input').length).toBe(0)
+    // The one control opens a form that needs a setup token issued at the hub's own terminal, so
+    // the page on its own can add nothing.
+    const buttons = wrapper.findAll('button').map((button) => button.text())
+    expect(buttons).toEqual(['Add a provider'])
   })
 
   it('says what is missing when nothing is waiting and no provider exists', async () => {
@@ -108,5 +110,17 @@ describe('the secrets view', () => {
     expect(wrapper.find('[data-test="secrets-no-providers"]').text()).toContain(
       'aerie-hub secret add',
     )
+  })
+
+  it('offers the form only when asked, and the page as loaded takes no value', async () => {
+    // The list is a read: a tab left open on it can add nothing. The form needs a setup token
+    // issued at the hub's own terminal, and it is not even on the page until it is asked for.
+    const wrapper = await mountView(fakeClient(page()))
+    expect(wrapper.find('[data-test="provider-form"]').exists()).toBe(false)
+    await wrapper.find('[data-test="secrets-add"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-test="provider-form"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="provider-token"]').exists()).toBe(true)
+    wrapper.unmount()
   })
 })

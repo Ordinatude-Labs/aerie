@@ -680,10 +680,14 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAd
         return federation_message(state.pool(), raw, end).await;
     }
     if path.starts_with("/admin/") {
-        if method != "GET" {
+        // One write, and it is not the surface changing its mind: adding a provider needs a setup
+        // token issued at the hub's own terminal, so the browser is still not trusted with the
+        // decision on its own (ADR 0021).
+        let write = path == crate::admin_api::PROVIDERS && method == "POST";
+        if !write && method != "GET" {
             return method_not_allowed("the admin surface is read only; use the command line");
         }
-        return admin(state, path, &headers, peer).await;
+        return admin(state, method, path, &headers, raw, end, options, peer).await;
     }
     if let Some(name) = path.strip_prefix(crate::hooks::PING_PREFIX) {
         if method != "POST" {
@@ -1451,7 +1455,20 @@ async fn open_desktop(
 ///
 /// A key without the admin role is refused with `403` and no detail, so a chat key
 /// cannot enumerate the fleet by trying.
-async fn admin<A: Api>(state: &A, path: &str, headers: &[&str], peer: SocketAddr) -> Response {
+// The request is one thing and its parts are what the router already holds; a struct here would be
+// a second spelling of the same eight values for one caller.
+#[allow(clippy::too_many_arguments)]
+async fn admin<A: Api>(
+    state: &A,
+    method: &str,
+    path: &str,
+    headers: &[&str],
+    raw: &[u8],
+    end: usize,
+    options: &Options,
+    peer: SocketAddr,
+) -> Response {
+    let body_start = end + 4;
     let Some(pool) = state.pool() else {
         return error_response(ApiErrorCode::NotFound, "this hub has no admin surface");
     };
@@ -1463,6 +1480,21 @@ async fn admin<A: Api>(state: &A, path: &str, headers: &[&str], peer: SocketAddr
         refuse(state, path, peer).await;
         let answer = crate::admin_api::refused();
         return json_response(answer.status, &answer.body);
+    }
+    if method == "POST" {
+        let Some(data_dir) = options.data_dir.as_deref() else {
+            return error_response(ApiErrorCode::NotFound, "this hub has no data directory");
+        };
+        let body = raw.get(body_start..).unwrap_or_default();
+        let actor = caller.user_id.clone();
+        return match crate::admin_api::create_provider(pool, data_dir, headers, body, &actor).await
+        {
+            Ok(answer) => json_response(answer.status, &answer.body),
+            Err(error) => {
+                tracing::warn!(%error, path, "adding a provider failed");
+                error_response(ApiErrorCode::InvalidRequest, error.message())
+            }
+        };
     }
     match crate::admin_api::route(pool, path).await {
         Ok(Some(answer)) => json_response(answer.status, &answer.body),

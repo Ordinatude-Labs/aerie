@@ -32,6 +32,7 @@ import {
   VTextField,
 } from 'vuetify/components'
 import { createHttpAdminClient } from '../api/admin'
+import ProviderForm from '../components/ProviderForm.vue'
 import type { AdminClient, AdminSecrets, AdminSecretProvider } from '../api/admin'
 import { apiConfig } from '../api/config'
 
@@ -44,9 +45,16 @@ const secrets = ref<AdminSecrets>({ providers: [], requests: [] })
 const busy = ref<boolean>(false)
 const error = ref<string>('')
 const loaded = ref<boolean>(false)
+const adding = ref<boolean>(false)
 
 const needsKey = computed<boolean>(() => props.client == null && client.value == null)
 const waiting = computed<number>(() => secrets.value.requests.length)
+
+/** Reloads after the form added a provider, and closes the form. */
+async function added(): Promise<void> {
+  adding.value = false
+  await load()
+}
 
 /** Load the page once a client exists. */
 async function load(): Promise<void> {
@@ -250,7 +258,8 @@ onMounted(load)
             class="text-body-2 text-medium-emphasis"
             data-test="secrets-no-providers"
           >
-            No provider. One is added with <code>aerie-hub secret add</code>.
+            No provider. One is added with <code>aerie-hub secret add</code>, or here
+            with a setup token.
           </p>
           <VTable
             v-if="secrets.providers.length > 0"
@@ -288,6 +297,22 @@ onMounted(load)
               </tr>
             </tbody>
           </VTable>
+          <VBtn
+            v-if="loaded && !adding"
+            class="mt-3"
+            data-test="secrets-add"
+            variant="tonal"
+            @click="adding = true"
+          >
+            Add a provider
+          </VBtn>
+          <ProviderForm
+            v-if="adding && client != null"
+            class="mt-3"
+            :client="client"
+            @created="added"
+            @cancel="adding = false"
+          />
         </section>
       </VCardText>
     </VCard>

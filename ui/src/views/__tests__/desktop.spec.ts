@@ -92,6 +92,7 @@ function machineClient(desktops: AdminDesktop[] = [liveDesktop]): AdminClient {
     audit: () => Promise.resolve([]),
     secrets: () => Promise.reject(new Error('this page does not read secrets')),
     captures: () => Promise.reject(new Error('this view does not read the captures')),
+    addProvider: () => Promise.reject(new Error('this view does not add providers')),
     teams: () => Promise.resolve([]),
     desktops: () => Promise.resolve(desktops),
   }

@@ -17,6 +17,29 @@ use aerie_store::secret_store::SecretStore;
 use aerie_store::secrets::{self, HealthStatus, Kind, Reference};
 use sqlx::AnyPool;
 
+/// Opens the master key that a credential is sealed with.
+///
+/// The key is the hub's, not the caller's: a credential that the interface stores is sealed here
+/// and opened by the same resolver a job uses, so a provider added through the browser is the same
+/// kind of record as one added by the command line.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Config`] when this hub has no master key, because creating one here would
+/// make a hub that lost its key quietly start a new one and orphan every sealed credential it
+/// holds.
+pub fn sealer(data_dir: &std::path::Path) -> Result<SecretStore> {
+    let path = data_dir.join("master.key");
+    if !path.is_file() {
+        return Err(AerieError::Config(format!(
+            "no master key at {}; this hub cannot seal a credential",
+            path.display()
+        )));
+    }
+    let master = aerie_store::MasterKey::load_or_create(&path)?;
+    SecretStore::new(&master)
+}
+
 /// The largest local secret file the resolver reads.
 pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
 

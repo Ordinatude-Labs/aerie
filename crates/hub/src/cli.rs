@@ -782,6 +782,18 @@ pub enum SecretAction {
         #[command(subcommand)]
         action: SecretLeaseAction,
     },
+    /// Issue one token that lets the interface create one provider.
+    ///
+    /// The admin routes are reads, and adding a provider is a decision about where a value may
+    /// come from. This is how an operator answers "yes" to one provider from the browser: the
+    /// token printed here names the provider and the kind, is spent once, and lasts five minutes.
+    SetupToken {
+        /// The provider name the token may create.
+        name: String,
+        /// The kind the token may create.
+        #[arg(long)]
+        kind: String,
+    },
 }
 
 /// The actions of `aerie-hub secret lease`.
@@ -3413,6 +3425,42 @@ async fn scoped_machine(pool: &sqlx::AnyPool, machine: Option<String>) -> Result
     Ok(Some(machine_id))
 }
 
+/// Issues one setup token and prints it, once.
+///
+/// The value is printed to standard output and nowhere else: it is not stored, not audited, and
+/// not logged, because the row holds its hash. An operator who loses it runs this again, which is
+/// cheaper than a credential in a history file.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the kind is not one this build serves, and
+/// [`AerieError::Storage`] when the row cannot be written.
+async fn setup_token(pool: &sqlx::AnyPool, name: &str, kind: &str, actor: &str) -> Result<()> {
+    let kind = aerie_store::secrets::Kind::parse(kind)?;
+    let token = aerie_store::enrolment::random_secret();
+    let now = aerie_core::now_unix();
+    aerie_store::secret_setup_tokens::issue(
+        pool,
+        name,
+        kind.as_str(),
+        &aerie_store::enrolment::hash_secret(&token),
+        actor,
+        now,
+    )
+    .await?;
+    let gone = aerie_store::secret_setup_tokens::prune(pool, now).await?;
+    if gone > 0 {
+        tracing::info!(gone, "expired setup tokens were removed");
+    }
+    println!("{token}");
+    eprintln!(
+        "one {} provider named {name:?} may be created with this token in the next {} seconds",
+        kind.as_str(),
+        aerie_store::secret_setup_tokens::TTL_SECS
+    );
+    Ok(())
+}
+
 /// Runs one secret provider action.
 ///
 /// A provider is a record plus a backend. Adding one reads the credential from
@@ -3529,6 +3577,7 @@ async fn run_secret(
             println!("{}: {}", name, status.as_str());
             Ok(())
         }
+        SecretAction::SetupToken { name, kind } => setup_token(pool, &name, &kind, actor).await,
         SecretAction::Lease { action } => run_secret_lease(data_dir, pool, action, actor).await,
         SecretAction::Resolve { reference } => {
             let resolved =
