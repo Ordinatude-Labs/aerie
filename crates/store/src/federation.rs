@@ -617,8 +617,12 @@ pub async fn results(pool: &AnyPool, peer_hub_id: &str) -> Result<Vec<JobResult>
 /// Returns [`AerieError::Storage`] when the query fails.
 pub async fn outbound(pool: &AnyPool, peer_hub_id: &str) -> Result<Vec<Outbound>> {
     let rows = sqlx::query(
+        // The cast is not decoration. `r.peer_job_id IS NOT NULL` is a 0 or 1 in SQLite and a
+        // BOOLEAN in Postgres, so reading the column as `i64` worked on one dialect and failed on
+        // the other with a type mismatch that names the column and not the expression.
         "SELECT j.id, j.peer_hub_id, j.origin_job, j.remote_job, j.kind, j.state, j.detail, \
-                j.created_at, r.peer_job_id IS NOT NULL AS answered \
+                j.created_at, \
+                CAST(CASE WHEN r.peer_job_id IS NOT NULL THEN 1 ELSE 0 END AS BIGINT) AS answered \
          FROM peer_jobs j LEFT JOIN peer_job_results r ON r.peer_job_id = j.id \
          WHERE j.peer_hub_id = $1 ORDER BY j.created_at DESC, j.id DESC",
     )
@@ -1050,6 +1054,96 @@ mod tests {
                 .await
                 .unwrap()
                 .is_none()
+        );
+        store.close().await;
+    }
+
+    /// The actor a team needs, on a server the other `_on_postgres` tests share.
+    ///
+    /// Bootstrap creates the one default workspace, so a second call cannot succeed; the two
+    /// tests that need an owner race each other, so a failed bootstrap reads the owner the other
+    /// one wrote instead of failing on a constraint that is doing its job.
+    async fn first_owner(store: &Store) -> String {
+        let read = || async {
+            sqlx::query_scalar("SELECT id FROM users ORDER BY created_at, id LIMIT 1")
+                .fetch_optional(store.pool())
+                .await
+                .unwrap()
+        };
+        if let Some(id) = read().await {
+            return id;
+        }
+        match crate::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home").await {
+            Ok(owner) => owner.user_id.to_string(),
+            Err(_) => read().await.expect("an owner exists and cannot be read"),
+        }
+    }
+
+    /// The outbound list on a real server.
+    ///
+    /// `r.peer_job_id IS NOT NULL AS answered` is an integer in SQLite and a BOOLEAN in
+    /// Postgres, so the row decoded on one dialect and failed on the other with a type
+    /// mismatch — and the smoke run, not a test, is what found it. The query now casts
+    /// the expression; this is the test that would have caught it.
+    #[tokio::test]
+    async fn the_outbound_list_decodes_on_postgres() {
+        let Ok(url) = std::env::var("AERIE_PG_TEST") else {
+            return;
+        };
+        let store = Store::open_url(&url, 5).await.unwrap();
+        let unique = uuid::Uuid::new_v4().to_string();
+        // The server is shared with the other `_on_postgres` tests and `bootstrap_owner` creates
+        // the one default workspace, so a second call cannot succeed. Any owner is an actor for a
+        // team, so the first one wins and the rest reuse it.
+        let actor = first_owner(&store).await;
+        let team = crate::teams::create(
+            store.pool(),
+            "Lab",
+            &format!("lab-{}", &unique[..8]),
+            &actor,
+        )
+        .await
+        .unwrap();
+        let signing = SigningKey::from_bytes(&[7u8; 32]);
+        let public = aerie_core::hash::hex_encode(signing.verifying_key().as_bytes());
+        let peer = pair(store.pool(), &team, "https://peer.example", &public, &actor)
+            .await
+            .unwrap();
+        record_outbound(
+            store.pool(),
+            &peer.id,
+            "origin-pg",
+            "job.run",
+            "{}",
+            &serde_json::json!({"job": "remote-1"}),
+        )
+        .await
+        .unwrap();
+        let waiting = outbound(store.pool(), &peer.id).await.unwrap();
+        assert_eq!(waiting.len(), 1);
+        assert!(!waiting[0].answered, "a fresh request has no answer");
+
+        record_result(
+            store.pool(),
+            &peer.id,
+            &JobResult {
+                origin_job: "origin-pg".to_owned(),
+                remote_job: Some("remote-1".to_owned()),
+                status: "exited".to_owned(),
+                exit_code: Some(0),
+                signal: None,
+                reason: None,
+                output_tail: String::new(),
+                truncated: false,
+                received_at: now_unix(),
+            },
+        )
+        .await
+        .unwrap();
+        let answered = outbound(store.pool(), &peer.id).await.unwrap();
+        assert!(
+            answered[0].answered,
+            "the answered flag is a number in one dialect and a boolean in the other"
         );
         store.close().await;
     }

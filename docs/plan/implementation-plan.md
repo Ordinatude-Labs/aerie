@@ -4417,6 +4417,7 @@ notification channel, and where fuzzing runs — are decided in
 | 200 | The check that refuses a damaged table row had no test of its own, so the rule could stop working and the next run would still print that every row was fine. | §7.49.156 added `table_problems` to `scripts/check-findings.py`: it finds the header of each table, counts the cells a row renders as, and fails with the file and the line. Nothing proved it. A checker with no test is a checker that reports what it happens to see, and the failure mode is silent — it printed a sentence about every row only because the files were clean. `--self-test` writes two temporary files, one with a pipe escaped as `\|` and one with a bare pipe that ends a cell, and asserts that the first reports nothing, the second reports once, and the report names line 3. The gate runs the self-test before the real check, so the rule is proved on every run rather than only when a row happens to be damaged. | 7.49.156, 7.49.172 |
 | 201 | A capture was visible only on the terminal of the machine that captured it, so nobody else in the fleet could see that a screen was being read. | §7.49.160 gave every capture a consent and a line, and both are on the machine: the consent is a file beside the data directory and the line goes to the terminal of the person who ran the command. The Phase 4 row said the rest was "the banner in the interface, which needs a live-state channel from the agent", and the obvious way to build that channel is wrong: the capture is its own process, and a second connection from it would **replace** the agent's session, because the hub keeps one per machine (`a_second_session_replaces_the_first`) — an announcement about a screenshot would disconnect the agent serving that machine. So the two processes talk through a file. The capture writes `capture-state/<pid>-<kind>-<start>.json` (mode `0600`, written before anything is read) carrying the kind, the account, the start, and the consent's end; the agent reads that directory every two seconds and sends `capture.state` (protocol 2.3) once for each capture that started and once for each that ended; the hub holds the entries in memory keyed by machine and forgets them when the session closes, because a capture is a fact about a live process and a row would outlive both. The banner is a `/admin/captures` read and `CaptureBanner.vue`, and it polls — the one read on that surface that does, because a banner that appeared when a page was opened is a report about the past. The record names its process, so a capture that was killed clears itself on the next poll instead of waiting for its consent to run out. 5 registry tests, 5 record tests, an agent frame test, a hub session test that also proves a closed session takes the banner with it, a route test that proves no content field is in the body, and 6 banner tests including one that it has no input and no button. | 7.34, 7.49.160, 7.49.173 |
 | 202 | A consent was a standing permission that no capture ever asked about again, so the twenty-fourth day of a record looked exactly like the first. | §7.49.160 gave every capture a consent record and a line; the owner decision of 2026-11-02 asked for an indicator **and** a confirmation. The banner is the indicator (§7.49.173) and the confirmation was not built, so a capture found a live record and read. `crates/agent/src/consent.rs` now asks the person at the machine, on `/dev/tty` and not on standard input, before anything is read: the answer is exactly `yes` in any case, `y` and a blank line and an end of file are refusals, and the question waits thirty seconds and then refuses rather than waiting for somebody who walked away. The record is checked first, because a confirmation cannot replace the permission. With no controlling terminal there is nobody to ask, so the capture refuses unless `--yes` was given, and every accepted confirmation is audited as `capture.confirmed` with the kind, the account, the expiry, and the source — `terminal` or `flag` — because a person who typed yes and a person who wrote `--yes` in a crontab are not the same act and an owner needs to tell them apart. `--yes` was added to the five capture commands, the check scripts pass it, and `capture-check.sh` now proves the refusal for the case that does not. ADR 0020 records the decision, the alternatives (`y`, a default yes, an environment variable instead of a flag), and the limit: this is a control against a capture nobody meant to take, not against somebody who can run as this account. | 7.21, 7.49.174 |
+| 203 | A federation query decoded on SQLite and failed on Postgres, so the smoke run stopped at a peer's review list. | `aerie_store::federation::outbound` selected `r.peer_job_id IS NOT NULL AS answered` and read the column as `i64`. In SQLite that expression is a `0` or a `1` and the read works; in Postgres it is a `BOOLEAN`, and the row fails with `mismatched types; Rust type i64 is not compatible with SQL type BOOLEAN` — a storage error, in the middle of a peer's review list, in the one step of the gate that runs a real server with real queries rather than the schema and two hand-picked tests. The expression is now `CAST(CASE WHEN … THEN 1 ELSE 0 END AS BIGINT)`, which is standard SQL and yields an integer in both dialects, and `the_outbound_list_decodes_on_postgres` is the test the Postgres run now covers. Two shared-database races were found by writing it: `bootstrap_owner` creates the one default workspace, so a second call cannot succeed, and both tests that need an actor now read the owner the other one wrote instead of failing on a constraint that is doing its job. | 7.33, 7.49.175 |
 
 
 
@@ -11800,3 +11801,45 @@ produces a sealed frame.
 **The alternative that was rejected on the way.** Reading the answer from standard input would have
 been one line shorter and wrong for every capture whose output is piped, which is most of them in a
 script.
+
+#### 7.49.175 The query that was a boolean on one server
+
+The gate runs a smoke script against a real Postgres server with a real hub. It stopped at a step
+named "a peer sees the review counts and not the identifiers":
+
+```
+storage error: error occurred while decoding column "answered":
+mismatched types; Rust type i64 is not compatible with SQL type BOOLEAN
+```
+
+The query in `aerie_store::federation::outbound` selected `r.peer_job_id IS NOT NULL AS answered`
+and read the column as `i64`. In SQLite that expression is a `0` or a `1`, and reading it as an
+integer works. In Postgres it is a `BOOLEAN`, and the row fails to decode — so the federation review
+list worked on one server and not the other, and nothing before the smoke run executed it.
+
+**Why nothing caught it.** The Postgres step of the gate compares the two migration sets and their
+catalogues, and runs every store test whose name ends in `_on_postgres`. There were two, for leases
+and project spend. The schema check cannot see a query at all, so a query that is correct in one
+dialect and wrong in the other was covered by nothing except the smoke script — which is why the
+smoke script is in the gate, and why this was found on the day it was written rather than by a
+user.
+
+**The fix is standard SQL and not a conditional.** `CAST(CASE WHEN r.peer_job_id IS NOT NULL THEN
+1 ELSE 0 END AS BIGINT)` is understood by both dialects and yields an integer in both, so the Rust
+side stays `i64` and neither branch of a `#[cfg]` is needed. `::bigint` would have been shorter and
+is Postgres only; `CAST(… AS BIGINT)` is one line longer and works in the file this workspace runs
+on both.
+
+**The test that would have caught it** is `the_outbound_list_decodes_on_postgres`, and writing it
+found two more defects of the same shape one level down. `bootstrap_owner` creates the one default
+workspace, so it cannot be called twice in a database — and the `_on_postgres` tests share one
+database, so the projects test and this one raced for it. Both now read the owner the other one
+wrote instead of failing on a constraint that is doing its job, and the reason is written beside
+the code so the next test that needs an actor does not discover it again.
+
+**What this says about the gate.** A schema comparison is not a query check. Every shared query is
+one dialect's syntax away from a failure that only appears at runtime, and the only place that runs
+a real server end to end is the smoke script. The register has a row for this and the plan keeps
+the smoke step where it is; a cheaper answer — a lint that refuses a bare `IS NOT NULL AS` in a
+shared query — would be a rule with a false positive every time a boolean is what the caller
+wants, and this workspace has no such caller today.

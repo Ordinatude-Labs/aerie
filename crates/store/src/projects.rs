@@ -391,9 +391,17 @@ mod tests {
         };
         let store = Store::open_url(&url, 5).await.unwrap();
         let owner = format!("owner-{}", uuid::Uuid::new_v4());
-        crate::bootstrap_owner(store.pool(), &owner, "a long password 1", "Home")
-            .await
-            .unwrap();
+        // The server is shared with the other `_on_postgres` tests, and bootstrap creates the one
+        // default workspace, so a second call cannot succeed — the other test may have won the
+        // race. A project needs no actor, so a refusal here changes nothing this test asserts.
+        if let Err(error) =
+            crate::bootstrap_owner(store.pool(), &owner, "a long password 1", "Home").await
+        {
+            assert!(
+                error.to_string().contains("workspace") || error.to_string().contains("owner"),
+                "bootstrap failed for a reason that is not the shared database: {error}"
+            );
+        }
         let name = format!("acme-{}", &uuid::Uuid::new_v4().to_string()[..8]);
         let project = create(store.pool(), &name).await.unwrap();
         let day = "2026-10-30";
