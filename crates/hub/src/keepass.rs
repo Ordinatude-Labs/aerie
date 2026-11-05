@@ -1117,6 +1117,10 @@ mod tests {
     ///   `api_token` of `token-123`.
     /// * `prod/root-credential`, user `root`, password `another-secret`.
     const DATABASE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/test.kdbx");
+    /// The same database with a 4.1 header: the version says 4.1 and the hash and the HMAC are
+    /// recomputed over that header. `pykeepass` opens the file, so the fixture is valid to another
+    /// implementation, and this build has to verify a value it did not compute.
+    const DATABASE_41: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/test-4.1.kdbx");
 
     fn credential() -> Credential {
         Credential {
@@ -1134,6 +1138,19 @@ mod tests {
         assert!(Path::parse("apps/db-password#").is_err());
         assert!(Path::parse("#Password").is_err());
         assert!(Path::parse("a\nb#Password").is_err());
+    }
+
+    /// The offset just past the header block sequence, where its hash and HMAC begin.
+    fn header_end(bytes: &[u8]) -> usize {
+        let mut at = FIXED;
+        loop {
+            let length = u32::from_le_bytes(bytes[at + 1..at + 5].try_into().unwrap()) as usize;
+            let kind = bytes[at];
+            at += 5 + length;
+            if kind == block::END {
+                return at;
+            }
+        }
     }
 
     /// The offset of a header block's data, found by walking the block sequence, because a block
@@ -1222,6 +1239,37 @@ mod tests {
         let error = read_entries(DATABASE, &wrong).unwrap_err();
         assert!(matches!(error, AerieError::Crypto(_)), "{error}");
         assert!(error.to_string().contains("password is wrong"), "{error}");
+    }
+
+    #[test]
+    fn a_kdbx41_header_is_verified_and_the_same_entries_come_out() {
+        // The 4.0 fixture and the 4.1 one hold the same payload; only the version and the two
+        // trailing values differ, so a parser that skipped the 4.1 HMAC would still read this
+        // file, and the test that matters is the next one.
+        let entries = read_entries(DATABASE_41, &credential()).expect("the 4.1 database opens");
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert_eq!(
+            entries,
+            read_entries(DATABASE, &credential()).expect("the 4.0 database opens"),
+            "the two fixtures differ only in the header the version names"
+        );
+    }
+
+    #[test]
+    fn an_edited_header_in_a_41_file_is_refused_by_the_hmac_and_not_only_the_hash() {
+        // The hash is recomputed, which is what an editor who knows the format would do, so the
+        // only thing left to catch the change is the HMAC that the version adds.
+        let path = tempfile::NamedTempFile::new().unwrap();
+        let mut bytes = std::fs::read(DATABASE_41).unwrap();
+        let end = header_end(&bytes);
+        let seed_at = header_data(&bytes, block::MASTER_SEED).expect("the header holds a seed");
+        bytes[seed_at + 31] ^= 0xff;
+        let digest = aerie_core::hash::sha256(&bytes[..end]);
+        bytes[end..end + 32].copy_from_slice(digest.as_slice());
+        std::fs::write(path.path(), &bytes).unwrap();
+        let error = read_entries(&path.path().to_string_lossy(), &credential()).unwrap_err();
+        assert!(matches!(error, AerieError::Crypto(_)), "{error}");
+        assert!(error.to_string().contains("its HMAC"), "{error}");
     }
 
     #[test]

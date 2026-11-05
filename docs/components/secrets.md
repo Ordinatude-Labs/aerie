@@ -61,7 +61,10 @@ several backends, and a generic `secret://<provider>/<path>` reference.
   from Google. The assertion is RS256, signed with `ring`, which every binary already links
   through rustls, so this backend added no crate and no advisory. Version `latest` is the default
   (`crates/hub/src/gcp.rs`).
-- **KeePass KDBX 4** (`secret://<provider>/<group…>/<entry>#<field>`), read only. The path is the
+- **KeePass KDBX 4** (`secret://<provider>/<group…>/<entry>#<field>`), read only, for both 4.0 and
+  4.1: 4.1 signs the header with an HMAC that 4.0 does not, and the fixture for it was built by
+  recomputing the hash and the HMAC in Python over the version-flipped 4.0 file, then checking that
+  `pykeepass` opens the result. The path is the
   `#` field syntax of the format itself: everything before the last `#` is the entry's path in the
   database, and what follows it is the field, which may be a standard one (`Title`, `UserName`,
   `Password`, `URL`, `Notes`) or a custom string. The credential is the database password, or
@@ -85,9 +88,6 @@ several backends, and a generic `secret://<provider>/<path>` reference.
 
 - Writing to a KeePass database. The format is read, not written, and a backend that wrote would
   need to keep a second copy of the KDF's work in memory for every change.
-- A KDBX 4.1 header HMAC fixture: the parser checks it, but the only fixture available comes from
-  `pykeepass`, which writes 4.0, so the 4.1 path is checked against the format and not against a
-  file.
 - The setup form. The interface shows the providers and the queue — see below — and adding a
   provider or answering a request stays on the command line, because the admin surface is read
   only on purpose.
