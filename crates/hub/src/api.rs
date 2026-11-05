@@ -2150,6 +2150,17 @@ async fn federation_message(pool: Option<&AnyPool>, raw: &[u8], end: usize) -> R
             "the signed body is not a JSON object with a kind",
         );
     };
+    // A pairing does not hand over these, and the answer says which one and why rather than
+    // "not accepted": a peer that asked has a name to stop asking with, and the reason is the
+    // decision a person made when they paired the two installations.
+    if let Some(reason) = crate::federation::not_implied(&kind.kind) {
+        return json_response(
+            200,
+            &json!({
+                "refused": format!("{} is not shared with a paired installation: {reason}", kind.kind),
+            }),
+        );
+    }
     match kind.kind.as_str() {
         "ping" => json_response(
             200,
@@ -4972,6 +4983,102 @@ mod tests {
         // The token is spent, and a second run is refused at the route rather than at the write.
         let (status, _, _) = raw(address, &with).await;
         assert_eq!(status, 401, "a spent token was accepted twice");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_artifact_a_pairing_does_not_carry_is_refused_by_name_and_reason() {
+        // A pairing says two installations may coordinate work. A peer that asks for anything else
+        // gets an answer that names the artifact and the reason, on a 200: the message was
+        // authentic and the answer is "no", which is not an HTTP error. An attacker who guessed a
+        // kind and signed nothing is refused before this point, which the last assertion covers.
+        use ed25519_dalek::Signer as _;
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        let owner =
+            aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+                .await
+                .unwrap();
+        let actor = owner.user_id.to_string();
+        let team = aerie_store::teams::create(store.pool(), "Lab", "lab", &actor)
+            .await
+            .unwrap();
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[5u8; 32]);
+        let public = aerie_core::hash::hex_encode(signing.verifying_key().as_bytes());
+        aerie_store::federation::pair(store.pool(), &team, "https://peer.example", &public, &actor)
+            .await
+            .unwrap();
+
+        // One signed message, exactly as a peer would build it.
+        let signed = |kind: &str, nonce: &str| {
+            let body = format!(r#"{{"kind":"{kind}"}}"#);
+            // The three fields the signature covers, in the one place that decides the shape.
+            let issued_at = aerie_core::now_unix();
+            let signature = aerie_core::hash::hex_encode(
+                signing
+                    .sign(&aerie_store::federation::signed_bytes(
+                        nonce, issued_at, &body,
+                    ))
+                    .to_bytes()
+                    .as_slice(),
+            );
+            let envelope = serde_json::json!({
+                // The fingerprint is the SHA-256 of the key bytes, not the key: `pair` computes
+                // it that way, and a peer that sent the key where the fingerprint goes is a peer
+                // this installation has never heard of.
+                "fingerprint": aerie_core::hash::sha256_hex(
+                    signing.verifying_key().as_bytes()
+                ),
+                "nonce": nonce,
+                "issued_at": issued_at,
+                "body": body,
+                "signature": signature,
+            });
+            let text = envelope.to_string();
+            let request = format!(
+                "POST {FEDERATION_PATH} HTTP/1.1\r\nHost: test\r\nContent-Length: {}\r\n\r\n{text}",
+                text.len()
+            );
+            request
+        };
+
+        for (index, (artifact, reason)) in crate::federation::NOT_IMPLIED.iter().enumerate() {
+            let request = signed(artifact, &format!("nonce-artifact-{index}"));
+            let end = head_end(request.as_bytes()).unwrap();
+            let answer = federation_message(Some(store.pool()), request.as_bytes(), end).await;
+            assert_eq!(
+                answer.status,
+                200,
+                "{artifact} was not a 200: {}",
+                String::from_utf8_lossy(&answer.body)
+            );
+            let body = String::from_utf8_lossy(&answer.body);
+            assert!(
+                body.contains(artifact),
+                "{artifact} was refused without naming it: {body}"
+            );
+            assert!(
+                body.contains(reason),
+                "{artifact} was refused without its reason: {body}"
+            );
+        }
+
+        // A carried kind still works, so the refusal list is not answering for everything.
+        let request = signed("ping", "nonce-ping");
+        let end = head_end(request.as_bytes()).unwrap();
+        let answer = federation_message(Some(store.pool()), request.as_bytes(), end).await;
+        assert_eq!(answer.status, 200);
+        assert!(
+            String::from_utf8_lossy(&answer.body).contains("\"ok\":true"),
+            "{}",
+            String::from_utf8_lossy(&answer.body)
+        );
+
+        // An unknown kind is a 400 and not a refusal: it is a defect in the caller rather than a
+        // decision this installation made.
+        let request = signed("nonsense", "nonce-nonsense");
+        let end = head_end(request.as_bytes()).unwrap();
+        let answer = federation_message(Some(store.pool()), request.as_bytes(), end).await;
+        assert_eq!(answer.status, 400);
         store.close().await;
     }
 

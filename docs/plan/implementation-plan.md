@@ -4427,6 +4427,8 @@ notification channel, and where fuzzing runs — are decided in
 | 210 | Grant usage answered "how much of this grant is left" and could not answer "who spent another person's tokens this month, and on what". | `grant_usage` is a running total per grant and per day, so the caller, the provider, the model, and the second of each call are gone by the time it is written. That is the question the threat model raises as a cost dispute, and the Phase 13 row named its absence. `cross_user_calls` (migration `0085`) is one row per charged call — grant, caller, provider identifier and name, model, day, second, tokens, and cost — written in the same transaction as the total it belongs to, so a charge refused for passing a cap leaves neither behind. `grants::charge` takes a `Call` rather than four loose numbers, and the one caller in `provider.rs` names the caller from the gate, the provider from the permit, and the model from the config. `grants::reconcile` groups a month by caller, provider, and model, and `aerie-hub provider ledger --month YYYY-MM` prints it, defaulting to this month. The month filter was wrong on the first try: `next_month` split `YYYY-MM-01` with `split_once` and read `11-01` as the month, which parsed as January and made every reconciliation empty — the test found it, and there is now a test for the helper too. 2 store tests and 1 CLI test. | 7.49.130, 7.49.131, 7.49.182 |
 | 211 | A provider that needs no API key could not be configured, and a remote one without a key was accepted and failed an hour later. | `aerie_llm::Config::validate` refused an empty key for every endpoint, so a local Ollama — which authenticates nothing on loopback — could not be used at all, and the first-run wizard accepted the empty key and left a hub that started with no provider and said so in a log. The rule is the transport and not the credential: a request that never leaves the machine has nothing for a key to protect, so an empty key is allowed exactly where the URL is loopback and refused everywhere else with a sentence that says which. The client also omits the `Authorization` header rather than sending an empty bearer, because a local server that logs headers would otherwise show a credential on every call. The wizard runs the same `validate` before it spends its token, so the person setting the hub up hears about it while they are on the page. 1 client test over the three loopback spellings and both refusals, and 1 wizard test that refuses a remote provider with no key while accepting a loopback one with none. | 7.49.177, 7.49.183 |
 | 212 | A provider added after startup was stored and not used, and nothing said so: the hub kept answering with the old one, or with none, until somebody restarted it for another reason. | The chat path resolves its endpoint once, in `cli::serve`, before the listener opens — which is what an environment variable had to do too — so `store_provider_config` reading the installation provider happens once per process. A hub set up through `/setup` and restarted is fine; a provider written later by any other route is a row that the running hub never reads, and a person watching the interface had no way to tell a hub that answers from a hub that cannot. `GET /admin/status` now carries `provider`: the one the process is using (`running`, from the `Api` trait's new `running_provider`), the one the store holds (`stored`), and `restart_needed`, which is true when the store has an enabled installation provider and the process is using nothing or something else. The security page prints the sentence, naming the stored provider, the model actually in use, and the command to run. A running hub that matches needs no restart, and the flag is false. 1 route test over the three states and 1 UI test. | 7.49.177, 7.49.184 |
+| 213 | Every artifact other than a project name and a review count was unanswerable, so a peer asking for one got a 400 that read as a typo rather than as a decision. | §7.49.152 and §7.49.153 added the two artifacts a pairing carries, each with its own row, and the Phase 13 row listed the rest as "not built". The dispatcher answered any other kind with `400 "not a message kind this installation accepts"`, which tells a peer to check its spelling: the name was right, the answer was no. `federation::NOT_IMPLIED` is the list — evidence bundles, review decisions and their reasons, job history, machine lists, member lists — each with the reason a pairing does not imply it, and the dispatcher consults it after signature verification and answers `200 {refused: "<kind> is not shared with a paired installation: <reason>"}`, which is the same shape `job.run` uses for a refusal. `aerie-hub peer artifacts` prints both lists, so a person deciding whether to pair reads what the peer would get. 1 unit test that every entry has a reason, appears once, and none of the carried kinds is on the list; 1 end-to-end test that signs a message for each refused kind and asserts the answer names it and its reason, that `ping` still answers, and that an unknown kind is still a 400. | 7.49.152, 7.49.153, 7.49.185 |
+
 
 
 
@@ -12184,3 +12186,53 @@ invalidated by something. The record says the restart is the answer until somebo
 running (`restart_needed`), the same provider running (not), and a different one (again), with the
 names in the body. One UI test that the notice appears, names the stored provider and the model in
 use, and tells the operator what to do.
+
+#### 7.49.185 The refusal that read as a typo
+
+A pairing says two installations may coordinate work. §7.49.152 and §7.49.153 decided what that
+carries: a project name, a review count, a delegated job, its result, a ping, and a count of what is
+running. Every other artifact a hub holds — an evidence bundle, a review decision with its reason,
+job history, a machine list, a member list — was not built, which in the dispatcher meant one line:
+
+```
+400 "… is not a message kind this installation accepts"
+```
+
+That is a sentence for a peer whose spelling is wrong. The peer that asks for an evidence bundle has
+the name right and is getting a decision, and the answer it receives sends it looking for a typo — or,
+worse, looking for a different installation that might say yes.
+
+**The refusal is a list.** `federation::NOT_IMPLIED` holds each artifact with the reason a pairing
+does not imply it, and the reason is the decision a person made when they paired the two
+installations:
+
+- **Evidence bundles** name the people who produced them, and a pairing is between two installations
+  rather than between those people.
+- **Review decisions** carry a reason written for one team, and a peer has no grant that lets it read
+  what a reviewer said about somebody else's work.
+- **Job history** is every command this installation ran and its output, which is the whole of what a
+  team does rather than a count of what is open.
+- **Machine lists** name hosts a peer could address, which is why the status message answers with a
+  count.
+- **Member lists** name people, and a pairing names a team; identifying individuals across an
+  installation boundary needs their consent and not a pairing.
+
+**Where the list is consulted.** After signature verification, because an unsigned message is
+refused earlier and should stay refused earlier — the reason a stranger learns nothing from these
+answers. It answers `200 {refused: "…"}`, the same shape `job.run` uses: the message was authentic
+and the answer is no, which is not an HTTP error. A kind that is not on the list and not on the
+carried list is still a 400, because that one really is a defect in the caller.
+
+**The same list, where a person can read it.** `aerie-hub peer artifacts` prints the six carried
+kinds with what each returns and the five refused ones with why. A person deciding whether to pair
+reads the same answer the other installation would give.
+
+**What the tests prove.** One unit test: every entry has a reason, appears once, and resolves through
+`not_implied`; and none of the carried kinds is on the list, which is the property that would
+otherwise break silently — a refused `ping` looks like a bug in the transport. One end-to-end test
+that builds a signed envelope for each refused kind, sends it to `federation_message`, and asserts the
+answer names the artifact and its reason; that a signed `ping` still answers `ok`; and that an
+unknown kind is still a 400. Writing that test was itself instructive: the signature covers
+`nonce\nissued_at\nbody` and the fingerprint is the SHA-256 of the key rather than the key, and both
+mistakes produce "not a paired peer" rather than "bad signature", which is a good property of the
+refusal and a poor one for debugging a test.

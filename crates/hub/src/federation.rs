@@ -122,6 +122,53 @@ pub fn status_body() -> String {
     r#"{"kind":"status"}"#.to_owned()
 }
 
+/// The artifacts a pairing does not carry, and why each is refused.
+///
+/// A pairing says that two installations may coordinate work: a job, its result, and a count of
+/// what is running. Every other thing one hub holds is somebody else's, and a peer that asked for
+/// it would be asking for a decision this installation has not made. The list is here rather than
+/// in a document because the refusal has to name the artifact and the reason, and a refusal that
+/// said only "not accepted" would send a peer looking for a typo.
+///
+/// §7.49.152 and §7.49.153 added the two that are carried — a project name and a review count —
+/// and each has its own row. This is the rest, refused by name (plan §7.49.185).
+pub const NOT_IMPLIED: &[(&str, &str)] = &[
+    (
+        "evidence",
+        "an evidence bundle names the people who produced it, and a pairing is between two \
+         installations rather than between those people",
+    ),
+    (
+        "review.decisions",
+        "a review decision carries a reason written for one team, and a peer has no grant that \
+         lets it read what a reviewer said about somebody else's work",
+    ),
+    (
+        "job.history",
+        "job history is every command this installation ran and its output, which is the whole of \
+         what a team does rather than a count of what is open",
+    ),
+    (
+        "machines",
+        "a machine list names hosts a peer could address, and the status message answered with a \
+         count for exactly that reason",
+    ),
+    (
+        "members",
+        "a member list names people, and a pairing names a team; identifying individuals across an \
+         installation boundary needs their consent and not a pairing",
+    ),
+];
+
+/// Returns the sentence that refuses one artifact, or `None` when the artifact is not on the list.
+#[must_use]
+pub fn not_implied(kind: &str) -> Option<&'static str> {
+    NOT_IMPLIED
+        .iter()
+        .find(|(name, _)| *name == kind)
+        .map(|(_, reason)| *reason)
+}
+
 /// The body of a message that asks a peer which of its team's projects it may show.
 ///
 /// It carries nothing, and that is the design: the team comes from the pairing, so a peer asks
@@ -608,6 +655,28 @@ fn key_fingerprint(key: &aerie_store::hub_keys::HubKey) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn every_artifact_a_pairing_does_not_carry_names_its_reason() {
+        // The refusal is the answer a peer gets, so a name without a reason would send it looking
+        // for a typo — and a duplicate would make one of the two unreachable.
+        let mut seen = std::collections::BTreeSet::new();
+        for (artifact, reason) in NOT_IMPLIED {
+            assert!(seen.insert(*artifact), "{artifact} is listed twice");
+            assert!(!reason.trim().is_empty(), "{artifact} has no reason");
+            assert_eq!(not_implied(artifact), Some(*reason));
+        }
+        // The two that are carried are not on the list, and an unknown kind is not either: the
+        // dispatcher answers that one separately.
+        for carried in ["ping", "status", "team.projects", "team.reviews", "job.run"] {
+            assert_eq!(
+                not_implied(carried),
+                None,
+                "{carried} is refused as if it were not carried"
+            );
+        }
+        assert_eq!(not_implied("nonsense"), None);
+    }
     use super::*;
 
     /// A store with one peer and one request that the peer accepted and never answered.

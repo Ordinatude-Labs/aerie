@@ -571,6 +571,12 @@ pub enum PeerAction {
         /// The peer identifier.
         peer: String,
     },
+    /// Print what a pairing does and does not carry.
+    ///
+    /// A pairing says two installations may coordinate work. It does not hand over anything else
+    /// one of them holds, and a peer that asks for one of these is refused by name with the reason
+    /// — this command is the same list, for a person deciding whether to pair.
+    Artifacts,
     /// Print this hub's federation key: its fingerprint and its public key.
     ///
     /// This is the value the other installation passes to `peer pair`, and it is printed
@@ -3718,6 +3724,31 @@ async fn run_peer(
             )
             .await?;
             println!("{peer} revoked");
+            Ok(())
+        }
+        PeerAction::Artifacts => {
+            for (artifact, mime) in [
+                ("ping", "whether the peer is there"),
+                ("status", "a count of its active machines and open jobs"),
+                (
+                    "team.projects",
+                    "the names of the projects its paired team shares",
+                ),
+                (
+                    "team.reviews",
+                    "how the reviews of those projects stand, as counts",
+                ),
+                (
+                    "job.run",
+                    "a command it asks this installation to run, under policy",
+                ),
+                ("job.result", "the answer to that command"),
+            ] {
+                println!("carried\t{artifact}\t{mime}");
+            }
+            for (artifact, reason) in crate::federation::NOT_IMPLIED {
+                println!("refused\t{artifact}\t{reason}");
+            }
             Ok(())
         }
         PeerAction::Identity => {
