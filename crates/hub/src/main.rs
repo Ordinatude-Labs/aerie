@@ -24,6 +24,7 @@ mod cron;
 mod escalation;
 mod federation;
 mod gcp;
+mod git_host;
 mod holdout;
 mod hooks;
 mod http;

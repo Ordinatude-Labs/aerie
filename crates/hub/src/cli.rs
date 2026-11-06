@@ -2464,11 +2464,27 @@ pub enum EvidenceAction {
         #[arg(long)]
         file: PathBuf,
         /// The hash that CI posted as a commit status, in hex.
+        ///
+        /// Give this or `--from-status`: the hash has to come from somewhere, and the two are
+        /// different claims. This one is the caller's word; the other is the Git host's record.
+        #[arg(
+            long,
+            required_unless_present = "from_status",
+            conflicts_with = "from_status"
+        )]
+        manifest_hash: Option<String>,
+        /// Read the hash from the commit status of the bundle's own commit, using this source.
         #[arg(long)]
-        manifest_hash: String,
+        from_status: Option<String>,
         /// Where the bundle came from, for example `ci`.
         #[arg(long, default_value = "ci")]
         source: String,
+    },
+    /// Manage the commit status a hash is read from.
+    Status {
+        /// What to do with the sources.
+        #[command(subcommand)]
+        action: StatusAction,
     },
     /// Show one bundle and, when it is verified, its metrics.
     Show {
@@ -2481,6 +2497,40 @@ pub enum EvidenceAction {
         /// The commit SHA.
         #[arg(long)]
         commit: String,
+    },
+}
+
+/// Commit status source actions.
+#[derive(Debug, Subcommand)]
+pub enum StatusAction {
+    /// Add a source. The token is read from standard input and sealed.
+    Add {
+        /// The name a command uses to name this source.
+        #[arg(long)]
+        name: String,
+        /// The Git host's API name. Defaults to `api.github.com`.
+        #[arg(long, default_value = crate::git_host::GITHUB_HOST)]
+        host: String,
+        /// The repository owner or organisation.
+        #[arg(long)]
+        owner: String,
+        /// The repository name.
+        #[arg(long)]
+        repo: String,
+        /// The commit status context that carries the bundle hash.
+        #[arg(long, default_value = "aerie/bundle")]
+        context: String,
+        /// Read the token from standard input instead of the command line.
+        #[arg(long)]
+        token_stdin: bool,
+    },
+    /// Print the sources. A token is never printed.
+    List,
+    /// Remove one source.
+    Remove {
+        /// The source name.
+        #[arg(long)]
+        name: String,
     },
 }
 
@@ -2972,7 +3022,7 @@ impl Cli {
                 run_criteria(&data_dir, store.pool(), action, &actor).await
             }
             Command::Workflow { action } => run_workflow(store.pool(), action).await,
-            Command::Evidence { action } => run_evidence(store.pool(), action).await,
+            Command::Evidence { action } => run_evidence(&data_dir, store.pool(), action).await,
             Command::Unclassified { action } => run_unclassified(store.pool(), action).await,
             Command::Retrospective { action } => run_retrospective(store.pool(), action).await,
             Command::Trigger { action } => run_trigger(&data_dir, store.pool(), action).await,
@@ -6207,6 +6257,130 @@ async fn run_workflow(pool: &sqlx::AnyPool, action: WorkflowAction) -> Result<()
     }
 }
 
+/// Reads the bundle hash from the commit status of one commit.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when the source or the master key is missing,
+/// [`AerieError::Crypto`] when the sealed token cannot be opened, and
+/// [`AerieError::Invalid`] when the host refuses the request or the status is not usable.
+async fn expected_hash_from_status(
+    data_dir: &std::path::Path,
+    pool: &sqlx::AnyPool,
+    name: &str,
+    commit: &str,
+) -> Result<String> {
+    let source = aerie_store::commit_status::get(pool, name)
+        .await?
+        .ok_or_else(|| AerieError::NotFound(format!("commit status source {name}")))?;
+    let secrets = open_master(data_dir)?;
+    crate::git_host::expected_hash(&secrets, &source, commit).await
+}
+
+/// Runs one commit status source command.
+///
+/// A token is read from standard input and sealed before it is written, so it never appears in the
+/// process list and never appears in the store. Nothing prints it back.
+async fn run_commit_status(
+    data_dir: &std::path::Path,
+    pool: &sqlx::AnyPool,
+    action: StatusAction,
+) -> Result<()> {
+    match action {
+        StatusAction::Add {
+            name,
+            host,
+            owner,
+            repo,
+            context,
+            token_stdin,
+        } => {
+            if !token_stdin {
+                return Err(AerieError::Invalid(
+                    "give --token-stdin: a token on the command line is in the process list"
+                        .to_owned(),
+                ));
+            }
+            use std::io::Read as _;
+            let mut input = String::new();
+            std::io::stdin()
+                .read_to_string(&mut input)
+                .map_err(|e| AerieError::Storage(format!("read the token: {e}")))?;
+            let token = input.trim();
+            if token.is_empty() {
+                return Err(AerieError::Invalid(
+                    "the token read from standard input is empty".to_owned(),
+                ));
+            }
+            let sealed = open_master(data_dir)?.seal(token)?;
+            let actor = local_actor().map(str::to_owned);
+            let source = aerie_store::commit_status::add(
+                pool,
+                aerie_store::commit_status::New {
+                    name: &name,
+                    host: &host,
+                    owner: &owner,
+                    repo: &repo,
+                    context: &context,
+                    sealed: &sealed,
+                    created_by: actor.as_deref(),
+                },
+            )
+            .await?;
+            append_audit(
+                pool,
+                actor.as_deref(),
+                None,
+                "commit_status.added",
+                &json!({
+                    "source": &source.name,
+                    "host": &source.host,
+                    "owner": &source.owner,
+                    "repo": &source.repo,
+                    "context": &source.context,
+                }),
+            )
+            .await?;
+            println!(
+                "{}	{}/{}	{}	{}",
+                source.name, source.owner, source.repo, source.context, source.host
+            );
+            Ok(())
+        }
+        StatusAction::List => {
+            for source in aerie_store::commit_status::list(pool).await? {
+                println!(
+                    "{}\t{}/{}\t{}\t{}\t{}",
+                    source.name,
+                    source.owner,
+                    source.repo,
+                    source.context,
+                    source.host,
+                    if source.sealed.is_empty() {
+                        "no token"
+                    } else {
+                        "sealed"
+                    }
+                );
+            }
+            Ok(())
+        }
+        StatusAction::Remove { name } => {
+            aerie_store::commit_status::remove(pool, &name).await?;
+            append_audit(
+                pool,
+                local_actor(),
+                None,
+                "commit_status.removed",
+                &json!({ "source": &name }),
+            )
+            .await?;
+            println!("{name} removed");
+            Ok(())
+        }
+    }
+}
+
 /// Runs one evidence bundle command.
 ///
 /// A bundle that fails a hash check is a recorded quarantine and not an
@@ -6220,16 +6394,64 @@ async fn run_workflow(pool: &sqlx::AnyPool, action: WorkflowAction) -> Result<()
 /// [`AerieError::Invalid`] when the file is not a bundle,
 /// [`AerieError::NotFound`] when an identifier names no bundle, and
 /// [`AerieError::Storage`] when the store fails.
-async fn run_evidence(pool: &sqlx::AnyPool, action: EvidenceAction) -> Result<()> {
+async fn run_evidence(
+    data_dir: &std::path::Path,
+    pool: &sqlx::AnyPool,
+    action: EvidenceAction,
+) -> Result<()> {
     match action {
         EvidenceAction::Receive {
             file,
             manifest_hash,
+            from_status,
             source,
         } => {
             let text = std::fs::read_to_string(&file)
                 .map_err(|e| AerieError::Config(format!("read {}: {e}", file.display())))?;
             let bundle = aerie_store::evidence::Bundle::from_json(&text)?;
+            // The hash comes from the caller or from the Git host, and the second is a fact about
+            // the commit rather than a value somebody pasted. A status that disagrees with the
+            // artefact ends the command before a row is written: the artefact is not the one this
+            // commit built, and a quarantine row is a record of a bundle the caller vouched for.
+            let (manifest_hash, source) = match from_status {
+                Some(name) => {
+                    let status_hash =
+                        expected_hash_from_status(data_dir, pool, &name, &bundle.commit_sha)
+                            .await?;
+                    let bundle_hash = bundle.bundle_hash()?;
+                    if status_hash != bundle_hash {
+                        append_audit(
+                            pool,
+                            local_actor(),
+                            None,
+                            "evidence.refused",
+                            &json!({
+                                "commit_sha": &bundle.commit_sha,
+                                "source": &name,
+                                "commit_status_hash": &status_hash,
+                                "bundle_hash": &bundle_hash,
+                            }),
+                        )
+                        .await?;
+                        return Err(AerieError::Integrity(crate::git_host::disagreement(
+                            &name,
+                            &status_hash,
+                            &bundle_hash,
+                        )));
+                    }
+                    (status_hash, format!("commit-status:{name}"))
+                }
+                None => (
+                    manifest_hash.ok_or_else(|| {
+                        AerieError::Invalid(
+                            "give --manifest-hash or --from-status: the expected hash has to come \
+                             from somewhere"
+                                .to_owned(),
+                        )
+                    })?,
+                    source,
+                ),
+            };
             let received =
                 aerie_store::evidence::receive(pool, &text, &manifest_hash, &source).await?;
             let status = received.status().as_str();
@@ -6259,6 +6481,7 @@ async fn run_evidence(pool: &sqlx::AnyPool, action: EvidenceAction) -> Result<()
             );
             Ok(())
         }
+        EvidenceAction::Status { action } => run_commit_status(data_dir, pool, action).await,
         EvidenceAction::Show { id } => {
             let record = aerie_store::evidence::get(pool, &id)
                 .await?
@@ -11416,13 +11639,107 @@ mod tests {
                     EvidenceAction::Receive {
                         file,
                         manifest_hash,
+                        from_status,
                         source,
                     },
             } => {
                 assert_eq!(file, PathBuf::from("/data/bundle.json"));
-                assert_eq!(manifest_hash, "abc123");
+                assert_eq!(manifest_hash.as_deref(), Some("abc123"));
+                assert_eq!(from_status, None);
                 assert_eq!(source, "ci");
             }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // The two ways of naming the expected hash are exclusive: a caller that gave both would be
+        // saying two things about one commit.
+        assert!(
+            Cli::try_parse_from([
+                "aerie-hub",
+                "evidence",
+                "receive",
+                "--file",
+                "/data/bundle.json",
+                "--manifest-hash",
+                "abc123",
+                "--from-status",
+                "ci",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "aerie-hub",
+                "evidence",
+                "receive",
+                "--file",
+                "/data/bundle.json"
+            ])
+            .is_err()
+        );
+
+        let cli = Cli::try_parse_from([
+            "aerie-hub",
+            "evidence",
+            "receive",
+            "--file",
+            "/data/bundle.json",
+            "--from-status",
+            "ci",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Evidence {
+                action:
+                    EvidenceAction::Receive {
+                        manifest_hash,
+                        from_status,
+                        ..
+                    },
+            } => {
+                assert_eq!(manifest_hash, None);
+                assert_eq!(from_status.as_deref(), Some("ci"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "aerie-hub",
+            "evidence",
+            "status",
+            "add",
+            "--name",
+            "ci",
+            "--owner",
+            "Ordinatude-Labs",
+            "--repo",
+            "aerie",
+            "--token-stdin",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Evidence {
+                action: EvidenceAction::Status { action },
+            } => match action {
+                // The context has a default, so a caller that gives only the repository still gets
+                // the status this installation posts.
+                StatusAction::Add {
+                    name,
+                    host,
+                    owner,
+                    repo,
+                    context,
+                    token_stdin,
+                } => {
+                    assert_eq!(name, "ci");
+                    assert_eq!(host, crate::git_host::GITHUB_HOST);
+                    assert_eq!(owner, "Ordinatude-Labs");
+                    assert_eq!(repo, "aerie");
+                    assert_eq!(context, "aerie/bundle");
+                    assert!(token_stdin);
+                }
+                other => panic!("unexpected action: {other:?}"),
+            },
             other => panic!("unexpected command: {other:?}"),
         }
 

@@ -185,14 +185,14 @@ Status: complete. Last update 2026-10-26.
 
 ## Phase 9 status
 
-Status: complete for the 1.0 scope, with two items carried and one partial row.
-Last update 2026-10-28.
+Status: complete for the 1.0 scope, with one item carried.
+Last update 2026-11-06.
 
-The two carried items are blocked on something other than effort and both are
-named in the table below: the expected evidence hash still arrives from the owner
-instead of from a commit status, which is the CI integration in Phase 10, and a
-frozen job releases to a kill instead of resuming, which needs a stream task that
-can be attached twice.
+The carried item is blocked on something other than effort: a frozen job releases
+to a kill instead of resuming, which needs a stream task that can be attached
+twice. The expected evidence hash no longer arrives only from the owner — it can
+be read from the commit status the build posts it under (§7.49.192), so the one
+thing that was waiting on the CI integration is built.
 
 | Work package | State | Evidence |
 |---|---|---|
@@ -214,7 +214,7 @@ can be attached twice.
 | Evidence bundle with a manifest hash | done | migration 0017, `crates/store/src/evidence.rs`; the hub computes the canonical hash, compares it with the declared manifest hash and with the hash the caller supplies, and compares `criteria_hash` with a signed set |
 | A quarantined bundle cannot be used | done | a quarantine stores a reason and no metric, and `facts` returns `None` for it, so a guard cannot read one number from a bundle that failed a check |
 | `evidence receive`, `show`, `list` | done | `aerie-hub evidence`, audited with the bundle id, the commit, and the status, never a metric value; a quarantine exits 0 because it is a recorded state |
-| Fetch the expected hash from the commit status instead of the prompt | carried to Phase 10 | the v1 path takes the hash from the owner, which is safe against a bot because a bot cannot run the hub command, and weak against the owner's own mistake. Closing it needs a token, a repository configuration, and an egress path from the hub to the Git host, which is the integrations work. A bespoke HTTPS client on the hub would add an egress path without removing the need for the token, so it is not the fix |
+| Fetch the expected hash from the commit status instead of the prompt | done | `commit_status_sources` (migration 0088) is one Git host, one repository, one status context, and a token sealed with the master key; `crates/store/src/commit_status.rs` holds the rows, `crates/hub/src/git_host.rs` builds `/repos/<owner>/<repo>/commits/<sha>/status`, sends the token only over the transport that already exists (TLS to anything but loopback, and no second egress path), and reads the hash from the status whose context matches; `aerie-hub evidence status add\|list\|remove` manages the sources, with the token read from standard input, and `evidence receive --from-status <name>` takes the hash from the commit's own status. A status that is not `success`, whose description is not a bundle hash, or that carries another context is refused with a sentence naming what is there. A status that disagrees with the artefact refuses the command with both hashes named and an `evidence.refused` audit row, because the artefact is then not the bundle for that commit and a quarantine row is a record for a hash the caller vouched for. Plan §7.49.192 |
 | Unknown-failure lane: a closed reason set | done | migration 0018, `crates/store/src/unclassified.rs`; a reason outside the eight that the schema lists cannot be stored, and a stored value the code does not know is an integrity error |
 | Lane stages move forward only | done | `frozen`, `snapshotted`, `triaged`, `promoted`; each step refuses the wrong current stage and names it, and a trigger rejects DELETE |
 | A case holds the machine that runs it | done | entry calls `fleet::hold_machine` for the named machine and sets no global hold, so unrelated work continues; a test asserts the global hold stays clear |

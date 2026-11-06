@@ -25,6 +25,7 @@ pub mod bootstrap;
 pub mod bundles;
 pub mod calendar;
 pub mod capabilities;
+pub mod commit_status;
 pub mod conversations;
 pub mod criteria;
 pub mod criteria_gap;

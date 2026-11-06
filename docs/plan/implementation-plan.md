@@ -4434,6 +4434,7 @@ notification channel, and where fuzzing runs — are decided in
 | 217 | A peer could ask this installation to change state — assign a review, sign a decision, cancel a job, evict a machine, approve a persistence change — and nothing said whose approval would count, so the answer was a `400` that read as a misspelling rather than as a decision. | The dispatcher matched six kinds and answered the rest with "not a message kind this installation accepts", which tells a peer to check its spelling: a peer that implements `review.cancel` and asks here learns nothing about whether it may, or which local call it should make instead. The decision is [ADR 0023](../decisions/0023-no-peer-actions.md): a pairing says two installations may coordinate work, and it does not make one of them able to act in the other, because every state change here is attributable to a person and a peer is not one. `federation::NOT_DELEGATED` lists the six operations with a reason each, the dispatcher consults it after the signature and before the match, and the answer is `200 {refused: …}` naming the operation and why — an escalation names people here, an approval is evidence signed for a reviewer this installation never had, and a cancelled job would put a peer where the audit row must name a person. `aerie-hub peer artifacts` prints a third group, `delegated`, so the CLI says what the wire says. | 7.49.189 |
 | 218 | Every UI test that needed a fleet status built the whole object, so adding a field to `AdminStatus` edited four files that did not care about it. | The status is a dozen fields — version, protocol, machines, jobs, audit, the fleet hold, the hub lease, the database, and the provider block — and `security.spec.ts`, `desktop.spec.ts`, `alerts.spec.ts`, and `admin.spec.ts` each wrote it out as a literal. Adding `provider` (§7.49.184) was mechanical in three of the four and a chance to mistype the fourth, and each literal restated nine values the test never reads, which is the place a copied fixture goes wrong quietly. `ui/src/__tests__/fixtures.ts` holds `adminStatus(overrides)`, the quiet-fleet default that every one of them now spreads, so a field is added there and a test states only the field it is about. | 7.49.190 |
 | 219 | The Phase 9 schedule row said `partial` and named nothing that was missing, so a reader could neither trust it nor act on it. | The row listed eighteen behaviours in the present tense — a cron rule in an IANA zone with both daylight-saving directions, a window, a jitter, `--max-runs`, `--missed-run skip`, a three-second lease, self-pause after three failures, webhook and API triggers with replay defence, connector polling with a cursor, an `events` schema, and an OAuth refresh — and then said `partial` without a word about which of them was not there. Every one is in the tree: `crates/hub/src/cron.rs` and `scheduler.rs` for the timing, `hooks.rs` for the triggers, `cli.rs` for the flags. What was actually wrong was the evidence at the end, which said three hub tests over loopback endpoints and named no test for the timing at all. The row is `done` and states what proves it: 12 cron tests, 6 scheduler unit tests and 11 that drive a tick, 22 hooks tests of which 4 use a loopback server, and the smoke steps that add a windowed and a cron schedule against a real hub. | 7.49.191 |
+| 220 | The expected bundle hash came from a flag, so an artefact was verified against a value the caller had typed, and a hash pasted from the wrong commit verified the bundle against itself. | `evidence receive --manifest-hash` is safe against a bot and weak against the owner's own mistake, and the row that recorded it said closing the gap needed a token, a repository configuration, and an egress path — which read as integrations work and was mostly one thing: where the hash really lives. `commit_status_sources` (migration `0088`) is one Git host, one repository, one status context, and a token sealed with the master key; `crates/store/src/commit_status.rs` holds the rows and refuses an owner or repository that is not one path component; `crates/hub/src/git_host.rs` builds `/repos/<owner>/<repo>/commits/<sha>/status`, sends the token over `http.rs` — the client the calendar and mail integrations already use, TLS to anything but loopback, so no second egress path — and reads the hash from the status whose context matches, refusing a status that is not `success`, one whose description is not sixty-four lowercase hex characters, and a context that is not there, naming the contexts that are. `evidence status add\|list\|remove` manages the sources with the token read from standard input, and `evidence receive --from-status <name>` takes the hash from the bundle's own commit. A status that disagrees with the artefact refuses the command with both hashes named and an `evidence.refused` audit row, because a quarantine is the record for a hash the caller vouched for and this hash the caller did not type. | 7.49.192 |
 
 
 
@@ -12334,6 +12335,61 @@ run is not, and a missed case makes the reviewer run `failed` with the missed na
 **What is still not built.** Running the holdout automatically when a review process requires it. The
 command produces the evidence and an approval cites it; a scheduler that ran it before every review
 is a separate decision about spending a model call per review.
+
+#### 7.49.192 The hash nobody typed
+
+An evidence bundle verifies the artefact against a hash. Until now that hash arrived in a flag:
+`evidence receive --file bundle.json --manifest-hash <hex>`. The property that made it work is real
+— a bot cannot run the hub command, so a bot cannot choose the hash it is measured by — and it stops
+exactly one mistake short. The owner pastes a hash from the wrong commit, or from the wrong workflow
+run, and the bundle is verified against a value chosen after the artefact existed.
+
+The Phase 9 row called this "carried to Phase 10", on the grounds that it needed a token, a
+repository configuration, and an egress path. Read again, two of those three are one thing: the hash
+lives in the commit status the build posted, and reading it needs a repository, a token, and a
+request — the request being the only part that looked like new work, and it is not new, because
+`http.rs` already exists for the calendar, mail, and Vault integrations.
+
+**What is stored.** `commit_status_sources` (migration `0088`) is one row per source: a name, a host,
+an owner, a repository, a status context, and a token sealed with the master key before the insert.
+The host is a name and not a URL, so a source cannot ask for a plaintext connection to a remote host
+by writing one — the transport decides TLS from whether the name is loopback, and it is the same
+transport everything else uses. The owner and the repository are checked as single path components,
+because they are interpolated into a request path and `../` in a repository name is how a request
+goes somewhere its configuration never named.
+
+**What is read.** `git_host::status_path` builds `/repos/<owner>/<repo>/commits/<sha>/status` and
+checks the three components again — a row can be edited by hand, so the store's check is not the
+only one. `hash_from_status` parses the answer and takes the `description` of the status whose
+`context` matches, and it insists that description is sixty-four lowercase hex characters. A
+commit status description is a human-readable sentence in every other use, so "the hash" is not
+"whatever the description says": a build that posts `see the build log` must be refused with the
+words it carried, not hashed as if they were a hash.
+
+**The three refusals a person will meet.** A context that is not on the commit, answered with the
+contexts that are, because the usual mistake is a context typo and the useful answer lists the
+candidates. A status that exists but is not `success`, answered with the state it is in, because a
+pending build has no hash yet and a failed one never will. A description that is not a hash,
+answered with the description quoted.
+
+**The refusal that matters.** When the status hash and the artefact's own hash differ, the command
+refuses and writes nothing, and it names both hashes. This is the one place the new path deliberately
+diverges from the old: `--manifest-hash` quarantines a bundle whose declared hash disagrees, because
+the caller vouched for that hash and the quarantine is the record of the voucher being wrong. With
+`--from-status` there is no voucher — the hash is the commit's, and a disagreement means this
+artefact is not the bundle for this commit. Recording a quarantine against the commit would leave a
+row that reads as "the build's bundle failed a check" when the truth is "this file is a different
+build". An `evidence.refused` audit row carries the commit, the source, both hashes, and the reason
+the row is not written.
+
+**What this adds to the threat model.** The token is a credential the hub holds and spends, so it is
+sealed, it is never printed by `evidence status list`, it is never accepted on a command line, and
+it leaves only in one request over a transport that refuses plaintext to a remote host. The Git host
+is a new place the hub talks to; it is not a new code path.
+
+**What it does not do.** It does not read the hash from a check run, a release asset, or a pull
+request comment. Those are other artefacts of the same build and the status is the one the design
+named; adding a second reader is a decision with its own ADR, not a flag on this one.
 
 #### 7.49.191 The row that said partial and named nothing
 
