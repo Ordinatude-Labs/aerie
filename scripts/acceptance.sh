@@ -11,7 +11,7 @@
 # failure that is understood does not look like a failure that is not.
 #
 #   Linux (x86_64, aarch64)   everything
-#   FreeBSD                   everything except the Linux-only sandbox tests
+#   FreeBSD                   nothing: the platform is refused by name (ADR 0027)
 #   macOS                     everything except the Linux-only sandbox tests
 #   Windows                   build and the doctor; the smoke run needs WSL
 set -uo pipefail
@@ -25,6 +25,7 @@ arch="$(uname -m 2>/dev/null || echo unknown)"
 pass() { printf '%s: pass %s\n' "$prog" "$1"; }
 fail() { printf '%s: FAIL %s\n' "$prog" "$1"; failed=1; }
 skip() { printf '%s: skip %s\n' "$prog" "$1"; }
+refuse() { printf '%s: refused %s\n' "$prog" "$1"; exit 1; }
 
 step() {
   local name="$1"
@@ -38,6 +39,14 @@ step() {
 }
 
 printf '%s: platform %s %s\n' "$prog" "$platform" "$arch"
+
+# FreeBSD is not a supported platform in this version (ADR 0027). The agent has no
+# compile-time refusal for FreeBSD, but the sandbox, the egress namespace, the container
+# runtime, and the display backend are Linux features, so a job would run with no control.
+# Refuse the platform before the build, so a result cannot read as a partial pass.
+if [ "$platform" = FreeBSD ]; then
+  refuse "FreeBSD is not a supported platform in this version: the sandbox, the egress namespace, the container runtime, and the display backend are Linux features (ADR 0027)"
+fi
 
 # A toolchain is the first thing a machine either has or does not.
 if command -v cargo >/dev/null 2>&1; then
@@ -76,7 +85,7 @@ case "$platform" in
       skip "no xvfb-run, so the display tests were not run"
     fi
     ;;
-  FreeBSD|Darwin)
+  Darwin)
     skip "the smoke run and the display tests are Linux-only in this build"
     if command -v bash >/dev/null 2>&1; then
       pass "bash is present, so the scripts can run here"

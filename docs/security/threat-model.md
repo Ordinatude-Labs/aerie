@@ -157,7 +157,7 @@ Status: reviewed 2026-10-26, after Phase 9 and the Phase 12 red-team corpus.
 
 ### Things a release must still prove
 
-- The sandbox profiles block the red-team corpus on Windows and FreeBSD. The corpus runs on Linux and the other two platforms have never run it.
+- The sandbox profiles block the red-team corpus on Windows. The corpus runs on Linux, and Windows has never run it. FreeBSD is not a supported platform ([ADR 0027](../decisions/0027-freebsd-is-not-a-supported-platform.md)).
 - A backup restores into a working hub, measured against a target recovery time.
 - The load numbers hold at the machine count the owner expects.
 - The release artefacts are reproducible from the tag.

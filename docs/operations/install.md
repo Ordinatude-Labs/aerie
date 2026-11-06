@@ -284,3 +284,7 @@ What it does not do is the smoke run: that needs `setpriv`, `xvfb-run`, and a Li
 sandbox, and on Windows it needs WSL. A platform without those gets the build and the
 doctor, which is what "the binary starts and reports itself" means.
 
+FreeBSD is the one exception. The script refuses the platform before the build and names
+the reason; FreeBSD is not a supported platform in this version
+([ADR 0027](../decisions/0027-freebsd-is-not-a-supported-platform.md)).
+

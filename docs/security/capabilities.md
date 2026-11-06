@@ -74,4 +74,4 @@ A prefix match requires a word boundary. `rm -rf /opt/data` is not a match for `
 
 - The capability grant table is in the schema plan, not in the Phase 0 migration.
 - The per-machine and per-user grant UI lands in Phase 4.
-- The Windows, macOS, and FreeBSD classifiers land with their platforms.
+- The Windows and macOS classifiers land with their platforms. FreeBSD is not a supported platform ([ADR 0027](../decisions/0027-freebsd-is-not-a-supported-platform.md)).

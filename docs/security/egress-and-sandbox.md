@@ -48,7 +48,7 @@ The type is `aerie_policy::NetworkPolicy`. It is part of the action hash, so a c
 | Linux | Network namespace plus nftables, or a cgroup with nftables | Required |
 | Windows | Windows Filtering Platform for the job token or AppContainer | Strongest available |
 | macOS | Sandbox profile with network deny, or pf rules | Strongest available |
-| FreeBSD | pf rules, a jail, or a dedicated user | Strongest available |
+| FreeBSD | None. The platform is not supported in this version ([ADR 0027](../decisions/0027-freebsd-is-not-a-supported-platform.md)), so a job is refused rather than run with no control | Not supported |
 
 The UI and the doctor show the level that the machine reports. A machine that cannot enforce `none` shows a warning and refuses a job that needs the default level.
 

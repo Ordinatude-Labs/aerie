@@ -32,6 +32,7 @@ An ADR records one decision, its context, and its consequences. A decision that 
 | [0022](0022-first-run-setup.md) | A hub with no owner prints a one-time token, and a page takes the rest | accepted |
 | [0023](0023-no-peer-actions.md) | A peer may act on nothing in 1.0, and the refusal names each operation | accepted |
 | [0024](0024-desktop-app-out-of-scope.md) | The desktop app is out of scope for this version because no host here can build one | accepted |
+| [0027](0027-freebsd-is-not-a-supported-platform.md) | FreeBSD is not a supported platform in this version | accepted |
 
 ## Format
 
