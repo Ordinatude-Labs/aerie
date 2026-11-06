@@ -743,9 +743,16 @@ pub async fn run(
         command.creation_flags(CREATE_NEW_PROCESS_GROUP);
     }
 
-    let mut child = command
-        .spawn()
-        .map_err(|e| AerieError::Storage(format!("spawn {}: {e}", argv[0])))?;
+    // The sweep stands still from here until the leader is registered, because a leader that leads
+    // its own group looks like a daemon to it until then.
+    #[cfg(unix)]
+    crate::daemon::spawning();
+    let spawned = command.spawn();
+    #[cfg(unix)]
+    if spawned.is_err() {
+        crate::daemon::spawned();
+    }
+    let mut child = spawned.map_err(|e| AerieError::Storage(format!("spawn {}: {e}", argv[0])))?;
     // The child has a copy of every descriptor now, so this one lets go of its own: a value
     // that nobody can read any more is the point of the scope.
     drop(secret_descriptors);
@@ -766,8 +773,11 @@ pub async fn run(
     // direct child of this agent is one the kernel handed over and not one of
     // ours (see [`crate::daemon`]).
     #[cfg(unix)]
-    if let Some(pid) = child.id() {
-        crate::daemon::adopt(pid);
+    {
+        if let Some(pid) = child.id() {
+            crate::daemon::adopt(pid);
+        }
+        crate::daemon::spawned();
     }
 
     let chunks = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));

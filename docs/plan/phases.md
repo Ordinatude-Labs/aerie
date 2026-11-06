@@ -263,7 +263,7 @@ Status: done, with one work package out of scope by decision (ADR 0024). Last up
 
 ## Phase 8 status
 
-Status: started. Last update 2026-10-26.
+Status: done, with two rows `by design`. Last update 2026-11-06.
 
 | Work package | State | Evidence |
 |---|---|---|
@@ -278,7 +278,7 @@ Status: started. Last update 2026-10-26.
 | IMAP read | done | `crates/hub/src/imap.rs`; TLS or loopback only, a tagged request per command with a monotonic tag, `CAPABILITY`, `LOGIN`, `SELECT`, `FETCH` with `BODY.PEEK`, a body cap that refuses, the headers that matter, a body hash and character count, and an injection label from a fixed phrase list |
 | The body of a message is data | done | the read returns the body to the caller, prints it only with `--body`, and records nothing; a message that addresses an assistant carries a label, and the module says the label is a heuristic |
 | A calendar connector (CalDAV) | done | `crates/hub/src/caldav.rs`; a `calendar-query` REPORT over TLS or loopback, a parser that unfolds lines and refuses an unterminated component, a missing UID, an unparseable date, or a line over the cap, and `calendar sync` that imports through the store |
-| Reservations through the desktop container with user-completed checkout | pending | plan §7.32; it needs the desktop container, which is deferred with the desktop app |
+| Reservations through the desktop container with user-completed checkout | done | migration `0091`, `crates/store/src/reservation.rs`, and `aerie-hub reservation open\|session\|confirm\|cancel\|show\|list\|expire`. A reservation starts from a live calendar hold and takes that hold's deadline, because a short hold is the store's one deadline and a second timer would be a second answer to the same question; the slot is copied so a released hold cannot move a booking. A desktop session is linked before the confirmation (`reservation session`), so the handover is a recorded session with its own start and end and not a claim, and the session cannot already back another reservation. A named account confirms before the deadline; a confirmation after it writes `expired` and is refused, and `expire` is one conditional `UPDATE` over the rows whose hold is released or past, so nothing needs a timer. The audit rows name the person, the reservation, the slot, the merchant, and the total, and never the page, the reference, a cookie, or card data. **A confirmation is a person's assertion and not a receipt**: the hub cannot see a payment, so `confirmed` means a named account said so, in a session the hub recorded, before the deadline (plan §7.49.201). Not built, and not named by this row: an R3 approval and step-up before a booking, a price-change check at checkout, a purchase limit, and a receipt artefact from the vendor |
 | A zone is a stored label, and nothing converts it | by design, with a consequence | CalDAV reads a `Z` time as UTC, a `TZID` time as wall clock with that label, and a floating time as `floating`, and applies no offset. A `VTIMEZONE` is ignored and daylight saving is not handled, so two events in different zones are compared as instants and shown with their own labels |
 
 ## Phase 12 status

@@ -4439,6 +4439,8 @@ notification channel, and where fuzzing runs — are decided in
 | 222 | `runner::tests::collected` ended a job's output on a hundred milliseconds of silence, so a two-command pipeline read as one line under a loaded suite. | `a_file_secret_is_private_and_removed_when_the_job_ends` runs `stat -c %a` and `sha256sum` in one shell, and `collected` broke out of its loop after a hundred quiet milliseconds. A full gate has sixty-odd test binaries running at once, and the gap between the two commands' output crossed the window: the test saw `600` and no digest, and failed with "exit None signal None" — which names the wrong cause, because the job had exited cleanly. The reader tasks are joined before `run` returns and the sink is unbounded, so every chunk is already in the channel when the test reads it: the four call sites drop their sender and `collected` reads to the end of the channel with a thirty-second deadline instead of guessing at a quiet window, which is the rule §7.49.181 added. | 7.49.194 |
 | 225 | The desktop-app row said `deferred to a later version`, which promises a later version will build it, and no host in this workspace can. | The row had one reason and it was recorded as a deferral rather than a decision, so it read as work waiting for a slot. Checked on 2026-11-05: the webview runtime is installed (`libwebkit2gtk-4.1.so.0` 2.52.6, `libgtk-3.so.0` 3.24.41) and the build files are not (`libwebkit2gtk-4.1-dev` and `libgtk-3-dev` are `Installed: (none)`, no GTK, WebKit, or libsoup `.pc` file exists, and a header probe fails); `cargo tauri` prints `error: no such command` and nothing in the tree names `tauri`; a display does exist, so the missing piece is the toolchain; and the container route is `permission denied`. The row is now `out of scope for this version, by decision`, [ADR 0024](../decisions/0024-desktop-app-out-of-scope.md) records the checks and the alternatives, the deferred table holds only the macOS package, and the Phase 10 status line says done with one work package out of scope. | 7.49.197 |
 | 224 | A desktop session stayed live after its stream ended, so the first viewer who left left the machine `Busy` for every later desktop and no code path could clear it. | `desktop_sessions` was written before the machine was asked — the ticket needs an identifier — so the row held an empty image and the display the operator typed, and `desktop_relay` closed the agent's stream without ending the row. The machine now reports the image it started and the display it claims in `desktop.opened`, the hub waits at most 60 s for that report, and `desktop::adopt` replaces the caller's guess; `desktop::finish` is one conditional `UPDATE` that says whether this call ended the row, so the four exit paths (viewer left, machine ended it, no answer, failed handshake) write exactly one `desktop.closed` row naming session, machine, viewer, input, image, display, both times, and the reason, and no keystroke. `desktop close` uses the same call, so a stream end followed by a close writes no second row. Proven by a real transport, the real upgrade route, and one store against an agent over the protocol, plus store tests for adopt-on-live, adopt-on-closed, and first-versus-second finish, and an expired, reused, and foreign ticket each opening nothing. | 7.49.196 |
+| 229 | A reservation had no code at all, and the row's evidence blamed the desktop container, which had been built: so a booking could not exist, and the row could not say why. | The calendar half was complete — conflict checks, slots, and a 900-second hold that the module calls the store's one deadline — and nothing recorded a booking. Migration `0091` adds `reservation` and `reservation_session`, `crates/store/src/reservation.rs` adds the five states, and `aerie-hub reservation open\|session\|confirm\|cancel\|show\|list\|expire` is the surface. A reservation takes the hold's deadline instead of a second timer, copies the slot so a released hold cannot move a booking, and links a real desktop session for the handover, so the record is a session with an end and not a claim. A confirmation after the deadline writes `expired` and is refused, and `expire` is one conditional `UPDATE`, so no timer is needed. The audit rows name the person, the reservation, the slot, the merchant, and the total, and never the page, the reference, a cookie, or card data. The row states what a confirmation is: the hub cannot see a payment, so `confirmed` is a named account's assertion with the session on record. | 7.49.201 |
+| 230 | A job's leader could be killed and reaped as a daemon in the moment between `spawn` and its registration, so the job lost its exit status and was reported `failed`. | A leader is a direct child that leads its own process group, which is exactly what the daemon sweep looks for; the registry is what tells them apart, and the pid only exists after `spawn` returns. In that window another job ending in the same agent could find the leader, kill it, and reap it, and the `child.wait()` at the end of the run then failed with `ECHILD`: the resume test failed intermittently with a missing status and passed alone. `daemon::spawning` and `daemon::spawned` count the jobs between spawn and registration, and `daemons` returns nothing while the count is non-zero, so a sweep that runs in the window waits instead of guessing. The agent suite is 328 tests with the resume test in it, twice in a row. | 7.49.195, 7.49.204 |
 | 223 | A resumed job was killed as `cancelled` at once, because the second race read the same cancel that froze it; and a freeze of a job with no egress allowlist failed on an unprivileged agent, so no hold was ever written. | The first draft cloned the caller's `watch` receiver for each race. The cancel that froze the job stays in the channel, so a clone made after the freeze still held it, `wait_for_cancel` returned `Cancel::Unclassified` on the resumed job's first poll, and the group was killed: the test reported `signal: Some(9), cancelled: true, chunks: 1`. The receiver now travels through `race` and comes back with the version it saw (`borrow_and_update`), and the second race waits for the next send. A finished `JoinHandle` is never polled again (`is_finished`), the select is `biased` toward the streams, and a resumed job gets `timeout - (elapsed - held)`, because the frozen time is the owner's and not the job's. The freeze's revoke step ran `nft` for every job, but a table exists only for an `allowlist` policy: as a non-root agent the revoke was refused, `freeze_before_kill` returned no report, and the lane kept no evidence at all. `freeze::NoEgress` is the revoke for a job with no table, chosen from the job's `NetworkPolicy`. The grace watchdog asked `Child::try_wait` whether the leader had exited, and that reaps it: the `child.wait()` at the end of the run then failed with `ECHILD` and the job's status was reported as unknown. Before a resume this almost never happened, because the streams close first; after a resume the leader exits while its group still holds the pipe, so the watchdog won. `leader_has_exited` reads `/proc` and treats a zombie as exited, so the final wait is the only waiter. | 7.49.195 |
 
 
@@ -12369,6 +12371,68 @@ the gate would accept, and the UI it would wrap is served by the hub and used on
 The deferred table now holds one row, the macOS package, because that one has a reason that survives a
 check — the scripts exist and have never run on a Mac. A deferral is a claim about the future; a
 decision is a claim about now. Only one of them can be true about a toolchain that is not installed.
+
+#### 7.49.204 The moment a job looked like a daemon
+
+The daemon sweep exists because a job can leave a process behind: a double fork with `setsid` leaves the group the
+runner kills, and the agent's child subreaper gets the orphan back so it can be found. What counts as a daemon is
+two filters — the registry of job leaders, and the fact that a daemon leads its own process group — and the two
+together are exact.
+
+The gap was in the order. A job leader is spawned with `process_group(0)` so a cancel can kill the whole tree,
+which means it *is* a direct child that leads its own process group: the second filter matches it. The first
+filter excludes it, and the registry can only be written once `spawn` has returned the identifier. Between those
+two facts there is a window of microseconds in which a leader is indistinguishable from a daemon, and the sweep
+runs at the end of every job. When another job in the same agent finished inside that window, it found a live
+job's leader, killed it, and reaped it — and the `child.wait()` at the end of the run then answered `ECHILD`, so a
+job that had run correctly was reported `failed`.
+
+**How it showed up.** The resume test failed under the full suite with `left: None, right: Some(7)` and passed
+alone in five seconds. That is the shape of a race between tests, and the first fix — a non-reaping liveness check
+in the grace watchdog — removed one waiter but not the reaper. The sweep was the other.
+
+**The fix is a counter, not a lock.** `daemon::spawning` and `daemon::spawned` bracket the call, and `daemons`
+returns nothing while any job is in that window. The cost is a sweep that runs a moment later, which is what the
+sweep is for; the alternative — a lock around spawn — would serialise every job start on the agent. The error path
+decrements too, so a failed spawn cannot leave the sweep switched off for ever.
+
+**What proves it.** The agent suite is 328 tests and the resume test passes in the suite, twice in a row. The
+counter is not observed directly by a test, because a test that opened the window on purpose would have to make
+one job end inside another job's spawn; the evidence is the race that stopped happening, and the code path is
+small enough to read.
+
+#### 7.49.201 The booking that recorded a handover and not a receipt
+
+The Phase 8 row for reservations said it was `pending` because it needed the desktop container, and the desktop
+container had been built two commits earlier: the row was blocked on something that no longer existed. What was
+really missing was the booking itself. The calendar half was complete — conflict checks, slots with a reason
+each, and a 900-second hold that the store's own documentation calls the one deadline — and nothing anywhere
+recorded that a person had reserved something.
+
+**The shape follows from what the hub can see.** It cannot see a payment. A card is entered in a browser, inside
+a desktop session, on a vendor's page; nothing about that page reaches this system, and pretending otherwise
+would mean a stub that prints `paid`. So a confirmation is a **named account's assertion with a recorded
+handover**: `reservation session` links a real desktop session before the person confirms, the session carries
+its own start and end, and `reservation confirm` refuses a reservation with no session because without it the
+only evidence would be the person's word.
+
+**Two decisions that keep one answer per question.** A reservation takes its deadline from the hold instead of
+carrying a second timer, because the store already decided that a short hold is the only deadline and a second
+one would disagree with the first after a restart. And the slot is copied into the reservation, so a released
+hold cannot move a booking to another hour. A confirmation that arrives after the deadline writes `expired`
+and is refused, and `expire` is one conditional `UPDATE` over the rows whose hold is released or past, so
+nothing needs a scheduler.
+
+**What the audit chain records.** The person, the reservation, the hold, the slot, the merchant, the item, the
+total, and the currency — and never the page, the reference, a cookie, or card data, because none of those
+reach the hub. `reservation.confirmed` records `has_reference` and not the reference. The manual run ended with
+`audit verify` reporting a chain of ten rows and no URL or reference in it.
+
+**What the row now says it is not.** An R3 approval and step-up before a booking, a price-change check at
+checkout, a purchase limit, and a receipt artefact from the vendor are not built, and this row never named them.
+If the owner wants a confirmation that is checkable rather than asserted, the evidence has to come from outside
+this design — a vendor API, or an IMAP receipt through the mail path — and that is a decision with its own ADR,
+not a button on this one.
 
 #### 7.49.196 The desktop record that outlived the stream
 

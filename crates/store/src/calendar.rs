@@ -850,6 +850,31 @@ pub async fn expire(pool: &AnyPool) -> Result<u64> {
     Ok(changed)
 }
 
+/// Releases one hold inside a transaction and reports whether this call did it.
+///
+/// A reservation that a person cancels must free its slot in the same
+/// transaction that cancels it, so the release takes the caller's transaction
+/// and not the pool. The first release wins, because a second one has nothing
+/// left to release.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the update fails.
+pub(crate) async fn release_hold(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    hold_id: &str,
+) -> Result<bool> {
+    let changed = sqlx::query(
+        "UPDATE calendar_hold SET released_at = $1 WHERE id = $2 AND released_at IS NULL",
+    )
+    .bind(now_unix())
+    .bind(hold_id)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    Ok(changed == 1)
+}
+
 /// Reads the holds that still block a slot in one calendar.
 ///
 /// A hold blocks while `released_at` is null and `expires_at` is in the future.

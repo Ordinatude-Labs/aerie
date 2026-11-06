@@ -65,6 +65,36 @@ pub const fn become_subreaper() -> bool {
     false
 }
 
+/// The number of jobs between `spawn` and the registration of their leader.
+///
+/// A leader is a direct child that leads its own process group, which is exactly what a daemon
+/// looks like; the registry is what tells them apart, and the registration can only happen after
+/// `spawn` returns the identifier. In that window another job's sweep could take a live job for a
+/// daemon and reap it. The counter makes the sweep stand still while any job is being spawned,
+/// which costs a sweep that runs a moment later and saves a job whose status would otherwise be
+/// lost (§7.49.195).
+static SPAWNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Marks that one job is between `spawn` and registration.
+#[cfg(unix)]
+pub fn spawning() {
+    SPAWNING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Marks that the job registered its leader, or failed to.
+#[cfg(unix)]
+pub fn spawned() {
+    SPAWNING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The same calls where there is no `/proc` and no sweep.
+#[cfg(not(unix))]
+pub const fn spawning() {}
+
+/// The same calls where there is no `/proc` and no sweep.
+#[cfg(not(unix))]
+pub const fn spawned() {}
+
 /// Records a job leader, so it is never mistaken for a daemon.
 #[cfg(unix)]
 pub fn adopt(pid: u32) {
@@ -92,6 +122,11 @@ pub fn release(pid: u32) {
 /// not a zombie, which holds no work and is removed by its parent.
 #[cfg(target_os = "linux")]
 pub fn daemons() -> Vec<u32> {
+    // A sweep during a spawn cannot tell a job leader from a daemon, so it finds nothing and runs
+    // again later.
+    if SPAWNING.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+        return Vec::new();
+    }
     let adopted = match JOB_CHILDREN.lock() {
         Ok(children) => children.clone(),
         Err(poisoned) => poisoned.into_inner().clone(),

@@ -430,6 +430,15 @@ pub enum Command {
         #[command(subcommand)]
         action: CalendarAction,
     },
+    /// Reservations that a person completes at checkout.
+    ///
+    /// The hub holds the slot, links the desktop session that a person used,
+    /// and records that person's confirmation. It never sees a payment.
+    Reservation {
+        /// The reservation action.
+        #[command(subcommand)]
+        action: ReservationAction,
+    },
     /// Webhook trigger commands.
     Trigger {
         /// The trigger action.
@@ -2297,6 +2306,87 @@ pub enum CalendarAction {
     },
 }
 
+/// Reservation actions.
+///
+/// A reservation starts from a live calendar hold. The person opens a desktop
+/// session on the vendor page, links it with `session`, and marks the checkout
+/// complete with `confirm`. The hub records the assertion; it cannot see a
+/// payment and never stores card data.
+#[derive(Debug, Subcommand)]
+pub enum ReservationAction {
+    /// Open a reservation from a live hold and print its identifier.
+    Open {
+        /// The live hold that the slot came from.
+        #[arg(long)]
+        hold: String,
+        /// The vendor.
+        #[arg(long)]
+        merchant: String,
+        /// The item or service, for example "One seat, 08:10".
+        #[arg(long)]
+        item: String,
+        /// The quoted total, in minor units of the currency.
+        #[arg(long)]
+        total_minor: i64,
+        /// The currency, as three uppercase letters.
+        #[arg(long)]
+        currency: String,
+        /// The vendor page that the person opens in the desktop.
+        #[arg(long, value_name = "URL")]
+        url: String,
+    },
+    /// Link the desktop session that the person used.
+    Session {
+        /// The reservation identifier.
+        #[arg(long)]
+        reservation: String,
+        /// The desktop session identifier from `desktop open`.
+        #[arg(long)]
+        session: String,
+    },
+    /// Record that the person completed the checkout.
+    ///
+    /// The hub cannot see a payment, so the row says that a named account said
+    /// the purchase finished. It is not a receipt.
+    Confirm {
+        /// The reservation identifier.
+        #[arg(long)]
+        reservation: String,
+        /// The vendor reference that the person typed, when one is shown.
+        #[arg(long, default_value = "")]
+        reference: String,
+    },
+    /// Cancel a reservation and release its hold.
+    Cancel {
+        /// The reservation identifier.
+        #[arg(long)]
+        reservation: String,
+        /// Why the reservation is cancelled.
+        #[arg(long)]
+        reason: String,
+    },
+    /// Print one reservation and the desktop sessions linked to it.
+    Show {
+        /// The reservation identifier.
+        #[arg(long)]
+        reservation: String,
+    },
+    /// List the reservations, newest first.
+    List {
+        /// Only this state: held, checkout, confirmed, expired, or cancelled.
+        #[arg(long)]
+        state: Option<String>,
+        /// The most rows to print.
+        #[arg(long, default_value_t = 20)]
+        limit: i64,
+    },
+    /// Expire every open reservation whose hold has passed.
+    ///
+    /// The deadline belongs to the hold. This command reads it and adds no
+    /// timer of its own.
+    Expire,
+}
+
 /// Acceptance criteria actions.
 #[derive(Debug, Subcommand)]
 pub enum CriteriaAction {
@@ -3062,6 +3152,11 @@ impl Cli {
             Command::Plugin { action } => run_plugin(store.pool(), action).await,
             Command::Mail { action } => run_mail(store.pool(), action).await,
             Command::Calendar { action } => run_calendar(store.pool(), action).await,
+            Command::Reservation { action } => {
+                // Resolved here because every reservation action names a person.
+                let actor = acting_account(store.pool(), acting_as.as_deref()).await?;
+                run_reservation(store.pool(), action, &actor).await
+            }
             Command::Pki { action } => run_pki(store.pool(), action).await,
             Command::Fleet { action } => run_fleet(&data_dir, store.pool(), action).await,
             Command::File { action } => run_file(&data_dir, action).await,
@@ -11060,6 +11155,181 @@ async fn run_calendar(pool: &sqlx::AnyPool, action: CalendarAction) -> Result<()
                 calendar = %calendar,
                 "calendar events imported"
             );
+            Ok(())
+        }
+    }
+}
+
+/// Runs a reservation command.
+///
+/// The person is the acting account, because every action here is something a
+/// person does: open a reservation, link the session they used, say that the
+/// checkout finished, or give up. `confirm` records the assertion and not a
+/// payment; the hub has no way to see one.
+async fn run_reservation(
+    pool: &sqlx::AnyPool,
+    action: ReservationAction,
+    actor: &aerie_store::users::User,
+) -> Result<()> {
+    use aerie_store::reservation as reservation_store;
+
+    match action {
+        ReservationAction::Open {
+            hold,
+            merchant,
+            item,
+            total_minor,
+            currency,
+            url,
+        } => {
+            let reservation = reservation_store::open(
+                pool,
+                &reservation_store::New {
+                    actor: &actor.id.to_string(),
+                    hold_id: &hold,
+                    person: &actor.username,
+                    merchant: &merchant,
+                    item: &item,
+                    total_minor,
+                    currency: &currency,
+                    vendor_url: &url,
+                },
+            )
+            .await?;
+            println!(
+                "{}\t{}\t{}\t{}\t{}\t{}",
+                reservation.id,
+                reservation.state.as_str(),
+                reservation.starts_at,
+                reservation.expires_at,
+                reservation.merchant,
+                reservation.total_minor
+            );
+            tracing::info!(
+                reservation = %reservation.id,
+                hold = %reservation.hold_id,
+                "reservation opened"
+            );
+            Ok(())
+        }
+        ReservationAction::Session {
+            reservation,
+            session,
+        } => {
+            let linked = reservation_store::attach_session(
+                pool,
+                &reservation,
+                &session,
+                &actor.id.to_string(),
+            )
+            .await?;
+            println!("{}\t{}", linked.id, linked.state.as_str());
+            tracing::info!(
+                reservation = %linked.id,
+                session = %session,
+                "reservation linked to a desktop session"
+            );
+            Ok(())
+        }
+        ReservationAction::Confirm {
+            reservation,
+            reference,
+        } => {
+            let confirmed = reservation_store::confirm(
+                pool,
+                &reservation,
+                &actor.username,
+                &reference,
+                &actor.id.to_string(),
+            )
+            .await?;
+            println!(
+                "{}\t{}\t{}",
+                confirmed.id,
+                confirmed.state.as_str(),
+                confirmed.confirmed_by
+            );
+            // The caller reads this line and may quote it to a person. It says
+            // what the record means, because the row cannot prove a payment.
+            eprintln!(
+                "recorded that {} completed the checkout of reservation {}; the hub saw no payment",
+                confirmed.confirmed_by, confirmed.id
+            );
+            tracing::info!(reservation = %confirmed.id, "reservation confirmed by a person");
+            Ok(())
+        }
+        ReservationAction::Cancel {
+            reservation,
+            reason,
+        } => {
+            let cancelled =
+                reservation_store::cancel(pool, &reservation, &reason, &actor.id.to_string())
+                    .await?;
+            println!("{}\t{}", cancelled.id, cancelled.state.as_str());
+            tracing::info!(reservation = %cancelled.id, "reservation cancelled");
+            Ok(())
+        }
+        ReservationAction::Show { reservation } => {
+            let stored = reservation_store::get(pool, &reservation).await?;
+            println!(
+                "reservation\t{}\nstate\t{}\nperson\t{}\nmerchant\t{}\nitem\t{}\ntotal\t{}\t{}\n\
+                 slot\t{}\t{}\t{}\ndeadline\t{}\nconfirmed_by\t{}\nconfirmed_at\t{}\n\
+                 confirmation\t{}",
+                stored.id,
+                stored.state.as_str(),
+                stored.person,
+                stored.merchant,
+                stored.item,
+                stored.total_minor,
+                stored.currency,
+                stored.starts_at,
+                stored.ends_at,
+                stored.zone,
+                stored.expires_at,
+                stored.confirmed_by,
+                stored
+                    .confirmed_at
+                    .map_or_else(|| "-".to_owned(), |at| at.to_string()),
+                stored.confirmation,
+            );
+            for evidence in reservation_store::sessions(pool, &stored.id).await? {
+                let ended = evidence
+                    .ended_at
+                    .map_or_else(|| "-".to_owned(), |at| at.to_string());
+                println!(
+                    "session\t{}\t{}\t{}\t{}\t{}",
+                    evidence.session_id,
+                    evidence.machine_id,
+                    evidence.viewer,
+                    evidence.started_at,
+                    ended
+                );
+            }
+            Ok(())
+        }
+        ReservationAction::List { state, limit } => {
+            let state = match state.as_deref() {
+                Some(name) => Some(reservation_store::State::from_stored(name.trim())?),
+                None => None,
+            };
+            for stored in reservation_store::list(pool, state, limit).await? {
+                println!(
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    stored.id,
+                    stored.state.as_str(),
+                    stored.person,
+                    stored.merchant,
+                    stored.total_minor,
+                    stored.starts_at,
+                    stored.expires_at
+                );
+            }
+            Ok(())
+        }
+        ReservationAction::Expire => {
+            let expired = reservation_store::expire(pool).await?;
+            println!("{expired}");
+            eprintln!("expired {expired} reservations whose hold had passed");
             Ok(())
         }
     }

@@ -57,6 +57,7 @@ pub mod prices;
 pub mod projects;
 pub mod providers;
 pub mod recovery;
+pub mod reservation;
 pub mod retrospective;
 pub mod reviewer_bindings;
 pub mod reviews;
