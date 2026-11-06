@@ -4437,6 +4437,7 @@ notification channel, and where fuzzing runs — are decided in
 | 220 | The expected bundle hash came from a flag, so an artefact was verified against a value the caller had typed, and a hash pasted from the wrong commit verified the bundle against itself. | `evidence receive --manifest-hash` is safe against a bot and weak against the owner's own mistake, and the row that recorded it said closing the gap needed a token, a repository configuration, and an egress path — which read as integrations work and was mostly one thing: where the hash really lives. `commit_status_sources` (migration `0088`) is one Git host, one repository, one status context, and a token sealed with the master key; `crates/store/src/commit_status.rs` holds the rows and refuses an owner or repository that is not one path component; `crates/hub/src/git_host.rs` builds `/repos/<owner>/<repo>/commits/<sha>/status`, sends the token over `http.rs` — the client the calendar and mail integrations already use, TLS to anything but loopback, so no second egress path — and reads the hash from the status whose context matches, refusing a status that is not `success`, one whose description is not sixty-four lowercase hex characters, and a context that is not there, naming the contexts that are. `evidence status add\|list\|remove` manages the sources with the token read from standard input, and `evidence receive --from-status <name>` takes the hash from the bundle's own commit. A status that disagrees with the artefact refuses the command with both hashes named and an `evidence.refused` audit row, because a quarantine is the record for a hash the caller vouched for and this hash the caller did not type. | 7.49.192 |
 | 221 | The Phase 13 row's `Not built:` sentence listed three things, two of which were built, because each increment appended "built since" notes to a sentence nobody re-read as a whole. | The row is one table cell that grew by accretion: `Not built: a reviewer-model holdout is built (§7.49.187…), deriving the reviewer's model from a credential binding is built (§7.49.186…), and any cross-hub artifact beyond a project name and a review count.` Read as written it claims the holdout and the binding are absent, and both have tests. It is the source of record for the phase, so the sentence is a false statement in the one place a reader trusts. The cell now says what is built for each item and marks the two refusals as decisions rather than gaps (§7.49.185 for artifacts, §7.49.189 and ADR 0023 for operations). | 7.49.193 |
 | 222 | `runner::tests::collected` ended a job's output on a hundred milliseconds of silence, so a two-command pipeline read as one line under a loaded suite. | `a_file_secret_is_private_and_removed_when_the_job_ends` runs `stat -c %a` and `sha256sum` in one shell, and `collected` broke out of its loop after a hundred quiet milliseconds. A full gate has sixty-odd test binaries running at once, and the gap between the two commands' output crossed the window: the test saw `600` and no digest, and failed with "exit None signal None" — which names the wrong cause, because the job had exited cleanly. The reader tasks are joined before `run` returns and the sink is unbounded, so every chunk is already in the channel when the test reads it: the four call sites drop their sender and `collected` reads to the end of the channel with a thirty-second deadline instead of guessing at a quiet window, which is the rule §7.49.181 added. | 7.49.194 |
+| 225 | The desktop-app row said `deferred to a later version`, which promises a later version will build it, and no host in this workspace can. | The row had one reason and it was recorded as a deferral rather than a decision, so it read as work waiting for a slot. Checked on 2026-11-05: the webview runtime is installed (`libwebkit2gtk-4.1.so.0` 2.52.6, `libgtk-3.so.0` 3.24.41) and the build files are not (`libwebkit2gtk-4.1-dev` and `libgtk-3-dev` are `Installed: (none)`, no GTK, WebKit, or libsoup `.pc` file exists, and a header probe fails); `cargo tauri` prints `error: no such command` and nothing in the tree names `tauri`; a display does exist, so the missing piece is the toolchain; and the container route is `permission denied`. The row is now `out of scope for this version, by decision`, [ADR 0024](../decisions/0024-desktop-app-out-of-scope.md) records the checks and the alternatives, the deferred table holds only the macOS package, and the Phase 10 status line says done with one work package out of scope. | 7.49.197 |
 
 
 
@@ -12337,6 +12338,35 @@ run is not, and a missed case makes the reviewer run `failed` with the missed na
 **What is still not built.** Running the holdout automatically when a review process requires it. The
 command produces the evidence and an approval cites it; a scheduler that ran it before every review
 is a separate decision about spending a model call per review.
+
+#### 7.49.197 The deferral that promised a version
+
+The Phase 10 row for the Tauri 2 desktop app said `deferred to a later version`, and the deferred table
+gave the reason: this host cannot build or run one. Both statements are honest and together they are a
+claim nobody had checked — "deferred" says a later version will build it, and nothing in the workspace
+can.
+
+**The check.** The webview runtime is installed: `libwebkit2gtk-4.1.so.0` is 2.52.6 and `libgtk-3.so.0`
+is 3.24.41. The build half is missing. `pkg-config --exists gtk+-3.0` and `--exists webkit2gtk-4.1` both
+exit 1, there is no `.pc` file for GTK, WebKit, or libsoup, `/usr/include/gtk-3.0` is absent, and
+`printf '#include <gtk/gtk.h>' | gcc -E -` stops at `gtk/gtk.h: No such file or directory`.
+`apt-cache policy` reports `libwebkit2gtk-4.1-dev` and `libgtk-3-dev` as `Installed: (none)`. There is
+no `cargo-tauri`, `cargo tauri` prints `error: no such command: tauri`, and no manifest or `Cargo.lock`
+entry names `tauri`. The container route is closed as well: `docker version` answers `permission denied`
+on the socket.
+
+**The part the old reason got wrong.** It said the app "adds a shell and not a feature". A display does
+exist — `DISPLAY=:0`, X.Org 21.1.11, and `Xvfb` is installed — so the target was never the problem. But
+§10 and the Phase 10 gate require a bundled UI with no remote content, keyring storage, native
+notifications, and a tray. A window pointed at the hub's address is the one shape the gate refuses, so
+the honest item is a second surface with its own release pipeline, not a shell around an existing page.
+
+**The decision.** The row is `out of scope for this version, by decision`, and
+[ADR 0024](../decisions/0024-desktop-app-out-of-scope.md) records why: no host here can build the thing
+the gate would accept, and the UI it would wrap is served by the hub and used on every platform already.
+The deferred table now holds one row, the macOS package, because that one has a reason that survives a
+check — the scripts exist and have never run on a Mac. A deferral is a claim about the future; a
+decision is a claim about now. Only one of them can be true about a toolchain that is not installed.
 
 #### 7.49.194 The hundred milliseconds that were not enough
 

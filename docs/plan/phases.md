@@ -240,7 +240,7 @@ thing that was waiting on the CI integration is built.
 
 ## Phase 10 status
 
-Status: started. Last update 2026-10-26.
+Status: done, with one work package out of scope by decision (ADR 0024). Last update 2026-11-05.
 
 | Work package | State | Evidence |
 |---|---|---|
@@ -259,7 +259,7 @@ Status: started. Last update 2026-10-26.
 | MCP over HTTP | done | `crates/mcp/src/http.rs`; TLS with the public roots or plaintext on loopback only, an allowlist that fails closed when it is empty, a per-call timeout, a response cap that refuses rather than truncates, `Content-Length` or chunked bodies and nothing else, and a quarantine on timeout or overrun |
 | An event-stream answer is refused, not half-parsed | done | a `text/event-stream` response is an error naming the unsupported transport; the session and the SSE path are a later slice |
 | The hub chooses the transport from the manifest | done | `plugin handshake` treats an `http` entry point as an HTTP server with the declared network hosts as its allowlist, and anything else as a child process with the declared file roots |
-| Desktop app (Tauri 2) | deferred to a later version | see the deferred table: this host cannot build, launch, or test one, and the app wraps a UI that the hub already serves |
+| Desktop app (Tauri 2) | out of scope for this version, by decision | [ADR 0024](../decisions/0024-desktop-app-out-of-scope.md): only the webview runtime is installed (`libwebkit2gtk-4.1.so.0` 2.52.6, `libgtk-3.so.0` 3.24.41); `libwebkit2gtk-4.1-dev` and `libgtk-3-dev` are `Installed: (none)`, there are no GTK, WebKit, or libsoup `.pc` files, and `printf '#include <gtk/gtk.h>' \| gcc -E -` fails at the header. `cargo tauri` prints `error: no such command`, and no manifest or `Cargo.lock` entry names `tauri`. A display does exist (`DISPLAY=:0`, X.Org 21.1.11, `Xvfb`), so the missing piece is the toolchain and not the target, and the container route is closed (`docker version` is `permission denied`). The app adds a second surface and not a shell: §10 and the phase gate require a bundled UI with no remote content, keyring storage, notifications, and a tray |
 
 ## Phase 8 status
 
@@ -379,13 +379,12 @@ Status: complete, with three items carried into Phase 2 by dependency. Last upda
 | Item | Why it is not in this version |
 |---|---|
 | macOS `.pkg` | The owner has no Mac to test on. The scripts in `installer/macos/` are written and have never run, and an installer nobody has executed is not an installer. It moves to the next version, where it can be built and run on a Mac before it is offered. |
-| Desktop app (Tauri 2) | This host cannot build or run one: it needs a webview, a desktop toolchain, and a target to launch the result on. The UI that the app would wrap already exists in `ui/` and is served by the hub, so the app adds a shell and not a feature. A scaffold that nobody has launched is the same class of artefact as the macOS package, and it waits for the same reason. |
 
 Nothing else is deferred. Every other row in Phases 0 to 6 is `done`, names a
 control it cannot have in this build (Landlock and seccomp need `unsafe` or a
 crate the workspace forbids), or is `partial` or `pending` with the missing work
-named. Phase 4 carries the four `partial` rows — capture, the persistence watcher,
-the secret providers, and the notification channels — and they are the reason its
+named. Phase 4 carries the three `partial` rows — the persistence watcher, the
+secret providers, and the notification channels — and they are the reason its
 status says partial.
 
 ### Phase 1 gate
