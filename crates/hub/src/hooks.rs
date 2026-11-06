@@ -1336,6 +1336,7 @@ mod tests {
             spill_root: std::path::PathBuf::new(),
             data_dir: fixture.dir.path().to_path_buf(),
             allowed_subnets: Vec::new(),
+            draining: std::sync::atomic::AtomicBool::new(false),
         })
     }
 

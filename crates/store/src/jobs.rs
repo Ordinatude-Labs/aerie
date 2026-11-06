@@ -781,14 +781,32 @@ async fn create_job_epoch(
 
 /// Sets a job to running.
 ///
+/// The writer names no hub, which is what an agent records for its own local run.
+/// A hub that dispatches a job names itself with [`mark_running_by`].
+///
 /// # Errors
 ///
 /// Returns [`AerieError::NotFound`] when the job does not exist.
 pub async fn mark_running(pool: &AnyPool, job_id: &str) -> Result<()> {
+    mark_running_by(pool, job_id, None).await
+}
+
+/// Sets a job to running under the hub that dispatched it.
+///
+/// `served_by` is the lease holder's identifier. A takeover settles the running
+/// rows that name another holder, so the column is how a hub knows which work it
+/// inherits and which work it must end.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when the job does not exist.
+pub async fn mark_running_by(pool: &AnyPool, job_id: &str, served_by: Option<&str>) -> Result<()> {
     let result = sqlx::query(
-        "UPDATE jobs SET status = 'running', started_at = $1 WHERE id = $2 AND status = 'queued'",
+        "UPDATE jobs SET status = 'running', started_at = $1, served_by = $2 \
+         WHERE id = $3 AND status = 'queued'",
     )
     .bind(now_unix())
+    .bind(served_by)
     .bind(job_id)
     .execute(pool)
     .await?;
@@ -796,6 +814,54 @@ pub async fn mark_running(pool: &AnyPool, job_id: &str) -> Result<()> {
         return Err(AerieError::NotFound(format!("queued job {job_id}")));
     }
     Ok(())
+}
+
+/// Counts the jobs one hub is running.
+///
+/// A drain waits for this number to reach zero before it closes its sessions, and
+/// the status page shows it beside the term.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the read fails.
+pub async fn held_by(pool: &AnyPool, holder: &str) -> Result<i64> {
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM jobs WHERE status = 'running' AND served_by = $1")
+            .bind(holder)
+            .fetch_one(pool)
+            .await?;
+    Ok(count)
+}
+
+/// Settles every running job that a named hub does not hold.
+///
+/// A hub that takes the term is the only hub that serves, so a row still marked
+/// `running` under another holder is work whose hub is gone. Without this the row
+/// stays `running` for ever and a task that waits for it never returns. The rows
+/// are cancelled with the reason, and an exit that arrives later is dropped as a
+/// second exit for a finished job.
+///
+/// `holder` is the hub that now serves. A row that names no hub is also settled,
+/// because the serving hub is the only writer that can still own it.
+///
+/// Returns the identifiers that were settled.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the read or a write fails.
+pub async fn settle_orphans(pool: &AnyPool, holder: &str, reason: &str) -> Result<Vec<String>> {
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM jobs WHERE status = 'running' \
+         AND (served_by IS NULL OR served_by <> $1) ORDER BY created_at",
+    )
+    .bind(holder)
+    .fetch_all(pool)
+    .await?;
+    for id in &ids {
+        set_failure_reason(pool, id, reason).await?;
+        finish_job(pool, id, JobStatus::Cancelled, None, None).await?;
+    }
+    Ok(ids)
 }
 
 /// Appends one output chunk.
@@ -1239,6 +1305,66 @@ mod tests {
         .await
         .unwrap();
         id
+    }
+
+    #[tokio::test]
+    async fn a_running_job_names_the_hub_that_dispatched_it() {
+        let (store, _dir, machine) = store_with_machine().await;
+        let mine = new_job(store.pool(), &machine).await;
+        let theirs = new_job(store.pool(), &machine).await;
+        mark_running_by(store.pool(), &mine, Some("hub-a"))
+            .await
+            .unwrap();
+        mark_running_by(store.pool(), &theirs, Some("hub-b"))
+            .await
+            .unwrap();
+
+        assert_eq!(held_by(store.pool(), "hub-a").await.unwrap(), 1);
+        assert_eq!(held_by(store.pool(), "hub-b").await.unwrap(), 1);
+        assert_eq!(
+            held_by(store.pool(), "hub-c").await.unwrap(),
+            0,
+            "a hub that dispatched nothing holds nothing"
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_takeover_settles_the_jobs_another_hub_held() {
+        // The row that matters: a hub died with a job running, and the row said
+        // `running` for ever because nothing recorded which hub held it. The hub
+        // that takes the term settles that row and leaves its own alone.
+        let (store, _dir, machine) = store_with_machine().await;
+        let mine = new_job(store.pool(), &machine).await;
+        let abandoned = new_job(store.pool(), &machine).await;
+        let unowned = new_job(store.pool(), &machine).await;
+        mark_running_by(store.pool(), &mine, Some("hub-b"))
+            .await
+            .unwrap();
+        mark_running_by(store.pool(), &abandoned, Some("hub-a"))
+            .await
+            .unwrap();
+        // A row from before the column existed, or from a writer with no term.
+        mark_running(store.pool(), &unowned).await.unwrap();
+
+        let settled = settle_orphans(store.pool(), "hub-b", "the hub that ran it stopped")
+            .await
+            .unwrap();
+        assert_eq!(settled.len(), 2, "{settled:?}");
+        assert!(settled.contains(&abandoned));
+        assert!(settled.contains(&unowned));
+
+        assert_eq!(job_status(store.pool(), &mine).await.unwrap().0, "running");
+        for id in [&abandoned, &unowned] {
+            let (status, _) = job_status(store.pool(), id).await.unwrap();
+            assert_eq!(status, "cancelled", "job {id}");
+            assert_eq!(
+                failure_reason(store.pool(), id).await.unwrap().as_deref(),
+                Some("the hub that ran it stopped")
+            );
+        }
+        assert_eq!(held_by(store.pool(), "hub-b").await.unwrap(), 1);
+        store.close().await;
     }
 
     #[tokio::test]

@@ -22,7 +22,7 @@ curl -H "Authorization: Bearer $AERIE_ADMIN_KEY" https://hub.example.com/admin/s
 
 | Route | Answer |
 | --- | --- |
-| `GET /admin/status` | Hub version, protocol, machine counts, open jobs, audit row count and head hash, the fleet hold when one is set, the store's dialect, and the hub lease — the holder, the epoch, and when it was last renewed — which is how an operator sees which of two hubs is answering |
+| `GET /admin/status` | Hub version, protocol, machine counts, open jobs, audit row count and head hash, the fleet hold when one is set, the store's dialect, and the hub lease — the holder, the epoch, when it was last renewed, and how many running jobs it holds — which is how an operator sees which of two hubs is answering and how far a drain has gone |
 | `GET /admin/machines` | One row per machine: id, hostname, OS, architecture, status, the hold when the machine is stopped (`held`: reason and since, null when it is ready), and the binary integrity hash recorded on the first heartbeat (`integrity`, empty when none is recorded) |
 | `GET /admin/jobs` | The last 100 jobs: id, machine, status, risk class, the network policy it ran under, start and finish, and the failure reason. **The argv is not included**, because it can hold a secret |
 | `GET /admin/audit` | The last 100 audit rows with their detail |

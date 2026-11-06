@@ -1,0 +1,16 @@
+-- The hub that dispatched a running job.
+--
+-- A hub that stops serving drains: it refuses new work and finishes the jobs it
+-- holds before it closes its sessions (ADR 0014). The rows it held must say which
+-- hub held them, or a takeover cannot tell the work it inherits from the work that
+-- is gone: every row reads `running` and a task waits for an exit that will never
+-- come.
+--
+-- `served_by` is the identifier of the lease holder that sent the job to its
+-- agent, written at the moment the job starts. A hub that takes the term settles
+-- every running row that names another holder, so an abandoned job ends with a
+-- reason instead of hanging.
+--
+-- NULL means the writer held no term: the agent's own local run, or a row written
+-- before this column existed.
+ALTER TABLE jobs ADD COLUMN served_by TEXT;

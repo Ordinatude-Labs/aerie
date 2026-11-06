@@ -6966,7 +6966,12 @@ mod tests {
 
     /// Starts a hub transport listener over the store and returns its address and
     /// the signal that drains it.
-    async fn desktop_transport(store: &Store) -> (SocketAddr, tokio::sync::watch::Sender<bool>) {
+    async fn desktop_transport(
+        store: &Store,
+    ) -> (
+        SocketAddr,
+        tokio::sync::watch::Sender<crate::hub_lease::Drain>,
+    ) {
         let context = std::sync::Arc::new(crate::transport::HubContext {
             store: store.clone(),
             registry: crate::session::SessionRegistry::new(),
@@ -6976,10 +6981,11 @@ mod tests {
             spill_root: std::env::temp_dir(),
             data_dir: std::path::PathBuf::new(),
             allowed_subnets: Vec::new(),
+            draining: std::sync::atomic::AtomicBool::new(false),
         });
         let listener = crate::transport::bind("127.0.0.1:0", false).await.unwrap();
         let address = listener.local_addr().unwrap();
-        let (drain, signal) = tokio::sync::watch::channel(false);
+        let (drain, signal) = tokio::sync::watch::channel(crate::hub_lease::Drain::Serve);
         tokio::spawn(crate::transport::serve_until(
             listener, context, None, signal,
         ));
@@ -7231,7 +7237,9 @@ mod tests {
             rows[0].1
         );
 
-        drain.send(true).unwrap();
+        drain
+            .send(crate::hub_lease::Drain::Stop)
+            .expect("the listener with no drain signal is gone");
         store.close().await;
     }
 

@@ -137,6 +137,13 @@ pub enum Command {
         /// serving hub stops.
         #[arg(long, default_value_t = 0)]
         lease_wait: u64,
+        /// Seconds a hub that is asked to stop waits for the jobs it holds.
+        ///
+        /// The hub takes no new work while it waits. A job still running when the
+        /// grace ends is settled by the hub that takes the term, with the reason.
+        /// Zero stops at once.
+        #[arg(long, default_value_t = crate::hub_lease::DRAIN_GRACE_SECS)]
+        drain_grace: u64,
         /// The address of the API listener that this process also serves.
         ///
         /// A desktop stream needs it: the route reaches an agent session, and
@@ -3222,6 +3229,7 @@ impl Cli {
                 allowed_subnets,
                 heartbeat,
                 lease_wait,
+                drain_grace,
                 tls_cert,
                 tls_key,
                 client_ca,
@@ -3239,6 +3247,7 @@ impl Cli {
                     tls_key,
                     client_ca,
                     std::time::Duration::from_secs(lease_wait),
+                    std::time::Duration::from_secs(drain_grace),
                     api_bind.as_deref(),
                     &allow_origins,
                 )
@@ -7993,6 +8002,7 @@ async fn serve(
     tls_key: Option<PathBuf>,
     client_ca: Option<PathBuf>,
     lease_wait: std::time::Duration,
+    drain_grace: std::time::Duration,
     api_bind: Option<&str>,
     api_allow_origins: &[String],
 ) -> Result<()> {
@@ -8057,6 +8067,26 @@ async fn serve(
     // listener binds, so no connection is served by a process that has not yet
     // said which term it is in (ADR 0014).
     aerie_store::term::set(&lease.holder, lease.epoch);
+    // A hub that takes the term is the only hub that serves, so a row still marked
+    // `running` under another holder, or under none, is work whose hub is gone. It
+    // is settled here rather than left for ever: a task that waits for the exit of
+    // that job waits for a report that will never come.
+    match aerie_store::jobs::settle_orphans(
+        store.pool(),
+        &lease.holder,
+        "the hub that ran it stopped before it finished",
+    )
+    .await
+    {
+        Ok(settled) if !settled.is_empty() => {
+            tracing::warn!(
+                count = settled.len(),
+                "settled jobs another hub was running when it stopped"
+            );
+        }
+        Ok(_) => {}
+        Err(error) => tracing::error!(error = %error, "the inherited jobs could not be settled"),
+    }
     let listener = crate::transport::bind(address, allow_remote || tls.is_some()).await?;
     let local = listener
         .local_addr()
@@ -8076,6 +8106,7 @@ async fn serve(
         spill_root: data_dir.join("job-output"),
         data_dir: data_dir.to_path_buf(),
         allowed_subnets,
+        draining: std::sync::atomic::AtomicBool::new(false),
     });
     tracing::info!(address = %local, allow_remote, tls = tls.is_some(), "agent listener started");
     let admin = {
@@ -8155,14 +8186,21 @@ async fn serve(
         })
     });
     // A hub stopped with a signal gives the lease up rather than leaving the
-    // standby to wait out the expiry.
+    // standby to wait out the expiry. A clean stop is also a handover that finishes
+    // the work in hand: the jobs this hub dispatched end with their own exit code,
+    // and only then does the hub close its sessions and release the term.
     let handover = lease.stop.clone();
     tokio::spawn(async move {
         wait_for_stop().await;
-        tracing::info!("the hub was asked to stop; handing the lease over");
-        handover.send_replace(true);
+        tracing::info!("the hub was asked to stop; draining before the handover");
+        handover.send_replace(crate::hub_lease::Drain::Finish);
     });
-    let result = crate::transport::serve_until(listener, context, tls, lease.watch()).await;
+    let budget = crate::transport::DrainBudget {
+        holder: Some(lease.holder.clone()),
+        grace: drain_grace,
+    };
+    let result =
+        crate::transport::serve_until_with(listener, context, tls, lease.watch(), budget).await;
     scheduler.abort();
     sweeper.abort();
     peer_sweeper.abort();

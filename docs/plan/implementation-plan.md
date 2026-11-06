@@ -4443,6 +4443,7 @@ notification channel, and where fuzzing runs — are decided in
 | 230 | A job's leader could be killed and reaped as a daemon in the moment between `spawn` and its registration, so the job lost its exit status and was reported `failed`. | A leader is a direct child that leads its own process group, which is exactly what the daemon sweep looks for; the registry is what tells them apart, and the pid only exists after `spawn` returns. In that window another job ending in the same agent could find the leader, kill it, and reap it, and the `child.wait()` at the end of the run then failed with `ECHILD`: the resume test failed intermittently with a missing status and passed alone. `daemon::spawning` and `daemon::spawned` count the jobs between spawn and registration, and `daemons` returns nothing while the count is non-zero, so a sweep that runs in the window waits instead of guessing. The agent suite is 328 tests with the resume test in it, twice in a row. | 7.49.195, 7.49.204 |
 | 231 | The Phase 12 row said FreeBSD was "closed as unprovable", which is a decision wearing a status, and `scripts/acceptance.sh` claimed support for a platform nothing can build. | The row's own sentence is the decision, but a reader cannot tell a closed decision from work waiting for a host. The checks: only `x86_64-unknown-linux-gnu` is installed; `cargo check --target x86_64-unknown-freebsd -p aerie-core` stops with `can't find crate for 'core'`; `clang --target=…` fails on `bits/libc-header-start.h` because there is no FreeBSD sysroot, and the bundled SQLite in `libsqlite3-sys` needs a C compiler for the target; the tree has no `cfg(target_os = "freebsd")`; and every control FreeBSD would need already refuses by name at run time, because the sandbox, the egress namespace, the container runtime, and the display backend are Linux features. [ADR 0027](../decisions/0027-freebsd-is-not-a-supported-platform.md) records the decision, the row says `done on Windows; FreeBSD is out of scope, by decision`, and `scripts/acceptance.sh` refuses FreeBSD with one line naming the missing controls and the ADR, before it builds. The Windows half is unchanged. | 7.49.203 |
 | 223 | A resumed job was killed as `cancelled` at once, because the second race read the same cancel that froze it; and a freeze of a job with no egress allowlist failed on an unprivileged agent, so no hold was ever written. | The first draft cloned the caller's `watch` receiver for each race. The cancel that froze the job stays in the channel, so a clone made after the freeze still held it, `wait_for_cancel` returned `Cancel::Unclassified` on the resumed job's first poll, and the group was killed: the test reported `signal: Some(9), cancelled: true, chunks: 1`. The receiver now travels through `race` and comes back with the version it saw (`borrow_and_update`), and the second race waits for the next send. A finished `JoinHandle` is never polled again (`is_finished`), the select is `biased` toward the streams, and a resumed job gets `timeout - (elapsed - held)`, because the frozen time is the owner's and not the job's. The freeze's revoke step ran `nft` for every job, but a table exists only for an `allowlist` policy: as a non-root agent the revoke was refused, `freeze_before_kill` returned no report, and the lane kept no evidence at all. `freeze::NoEgress` is the revoke for a job with no table, chosen from the job's `NetworkPolicy`. The grace watchdog asked `Child::try_wait` whether the leader had exited, and that reaps it: the `child.wait()` at the end of the run then failed with `ECHILD` and the job's status was reported as unknown. Before a resume this almost never happened, because the streams close first; after a resume the leader exits while its group still holds the pipe, so the watchdog won. `leader_has_exited` reads `/proc` and treats a zombie as exited, so the final wait is the only waiter. | 7.49.195 |
+| 226 | The drain stopped accepting work and called `registry.close_all()`, which closes the only channel a running job reports its exit on, so "finish the jobs it holds" was not what the stage did; and `jobs.served_by` did not exist, so a takeover could not tell which running rows were its predecessor's. | `hub_lease::Drain` now says which stop this is: `Stop` for a lost lease, and `Finish` for an operator's stop, which takes no new work and waits for the jobs the hub holds. `serve_until_with` reads the signal, sets the dispatcher gate, and waits on `jobs::held_by` for `DrainBudget` — ten seconds, or `--drain-grace` — before it closes a session. Migration `0090` adds `jobs.served_by`, stamped at dispatch; a hub that takes the term settles the running rows that name another holder, and `GET /admin/status` reports `hub_lease.jobs_held` beside the term. | 7.49.198 |
 
 
 
@@ -12402,6 +12403,36 @@ failed, 1 ignored, on Windows 11.
 **What reopens it.** A FreeBSD host with a compiler, a linker, a sysroot, and a reason to run an agent there — and a
 decision about which controls it would have instead. Until then, the row is `done on Windows; FreeBSD is out of
 scope, by decision`, which is a sentence a reader can act on.
+
+#### 7.49.198 The drain that closed the channel it needed
+
+ADR 0014 §5 asks a hub that is told to stop to take no new work, finish the jobs it holds, and then hand
+the term over. Stage 5 built a stop and called it a drain. The listener stopped accepting, and the hub called
+`registry.close_all()`. That call closes the only channel a running job reports its exit on, so the job's row
+stayed `running`, the takeover waited for an exit that never came, and the stage did not finish the jobs it
+held — it made the other hub settle them.
+
+Two signals now say which stop this is. `hub_lease::Drain` is `Serve`, `Finish`, or `Stop`. A failed renewal
+sends `Stop`, because a hub that lost its lease must not answer with a stale view of the queue. An operator's
+stop sends `Finish`: `serve_until_with` sets the dispatcher gate so no new job starts, waits on
+`jobs::held_by` for the `DrainBudget` — ten seconds, or what `--drain-grace` names — and only then closes the
+sessions. A job that ends inside the grace ends with its own exit code, and the log line says how many jobs
+the drain left.
+
+The rule needs a name on every running row, so migration `0090` adds `jobs.served_by`. A hub stamps it with
+its lease holder when it dispatches, and a hub that takes the term calls `settle_orphans`: every running row
+that names another holder, or no holder, is cancelled with the reason "the hub that ran it stopped before it
+finished". So work is either finished by the hub that started it or ended with a reason by the hub that
+follows, and no task waits for ever. `GET /admin/status` reports `hub_lease.jobs_held` beside the term, and
+`scripts/failover-check.sh` adds a third phase on SQLite and on PostgreSQL: a hub with a running row is asked
+to stop, it drains for at least two seconds and logs the job it left, and the hub that follows settles that row
+to `cancelled`.
+
+**What is unproven.** Both halves are proven against one process and one store: three hub tests drive the
+signal, the gate, and the wait, and two store tests prove the column and the settlement. A real two-hub
+takeover — two processes, one draining while the other takes the term — is not in the test set. The phase
+writes the running row with SQL and no agent reports an exit, so it proves the settlement path and not the
+graceful exit that the grace exists for.
 
 #### 7.49.204 The moment a job looked like a daemon
 

@@ -44,6 +44,7 @@ use tokio_rustls::rustls::ServerConfig;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 
+use crate::hub_lease::Drain;
 use crate::session::{FrameRefusal, SessionRegistry};
 
 /// The header that carries the credential.
@@ -66,6 +67,9 @@ const DISPATCH_INTERVAL: Duration = Duration::from_millis(200);
 
 /// How long the hub waits for a file result from an agent.
 const FILE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How often a draining hub asks how much work it still holds.
+const DRAIN_POLL: Duration = Duration::from_millis(100);
 
 /// The outbound frame channel of each live session, by machine identifier.
 ///
@@ -811,6 +815,12 @@ pub struct HubContext {
     /// The subnets that may open a direct LAN connection. An empty list keeps
     /// the existing behaviour: loopback only for plaintext, any address for TLS.
     pub allowed_subnets: Vec<Subnet>,
+    /// Set once the hub starts draining.
+    ///
+    /// [`dispatch`] reads it, so a hub that is finishing the work it holds starts
+    /// nothing new. A session that stays open to finish one job must not pull the
+    /// next one from the queue.
+    pub draining: std::sync::atomic::AtomicBool,
 }
 
 /// The credential that the upgrade request carried.
@@ -864,13 +874,13 @@ impl Credential {
     }
 }
 
-/// Completes when the drain signal is set.
+/// Completes when the drain signal asks the hub to stop.
 ///
 /// `watch::Receiver::changed` is cancel-safe, so a select that drops this future
 /// on every accepted connection still sees a signal sent in between.
-async fn drained(drain: &mut tokio::sync::watch::Receiver<bool>) {
+async fn drained(drain: &mut tokio::sync::watch::Receiver<Drain>) {
     loop {
-        if *drain.borrow() {
+        if *drain.borrow() != Drain::Serve {
             return;
         }
         if drain.changed().await.is_err() {
@@ -878,6 +888,28 @@ async fn drained(drain: &mut tokio::sync::watch::Receiver<bool>) {
             // forever keeps this branch out of the select instead of spinning.
             std::future::pending::<()>().await;
         }
+    }
+}
+
+/// How a hub that drains ends, and how long it may take.
+///
+/// The holder is the lease holder that dispatched the jobs this hub is finishing.
+/// A caller that names no holder has nothing to wait for, which is the state of a
+/// test that starts a listener alone.
+#[derive(Clone, Debug, Default)]
+pub struct DrainBudget {
+    /// The lease holder, as the jobs this hub dispatched name it.
+    pub holder: Option<String>,
+    /// How long the hub may wait for the jobs it holds.
+    pub grace: Duration,
+}
+
+impl DrainBudget {
+    /// Returns a budget that waits for nothing.
+    #[cfg(test)]
+    #[must_use]
+    pub fn immediate() -> Self {
+        Self::default()
     }
 }
 
@@ -904,27 +936,67 @@ pub async fn serve(
 ) -> Result<()> {
     // A caller with nothing to drain passes no signal. The sender is dropped on
     // purpose: `drained` reads a dropped sender as "no signal will ever come".
-    let (_sender, drain) = tokio::sync::watch::channel(false);
+    let (_sender, drain) = tokio::sync::watch::channel(Drain::Serve);
     serve_until(listener, context, tls, drain).await
 }
 
-/// Serves agent connections until the drain signal is set.
+/// Serves agent connections until the drain signal is set, stopping at once.
+///
+/// This is the form a test uses: it starts a listener and stops it, and the grace
+/// a handover needs is not part of what the test is about.
 ///
 /// # Errors
 ///
 /// As [`serve`].
+#[cfg(test)]
 pub async fn serve_until(
     listener: TcpListener,
     context: Arc<HubContext>,
     tls: Option<Arc<ServerConfig>>,
-    mut drain: tokio::sync::watch::Receiver<bool>,
+    drain: tokio::sync::watch::Receiver<Drain>,
+) -> Result<()> {
+    serve_until_with(listener, context, tls, drain, DrainBudget::immediate()).await
+}
+
+/// Serves agent connections until the drain signal is set, then drains.
+///
+/// Two kinds of stop, and they are not interchangeable. [`Drain::Stop`] stops at
+/// once, because a hub that lost its lease must not answer with a stale view of
+/// the queue. [`Drain::Finish`] takes no new work and waits up to the budget for
+/// the jobs this hub dispatched, so the work ends with an exit code instead of
+/// being settled by the hub that takes over. New dispatch stops in both cases, at
+/// the moment the signal is read.
+///
+/// # Errors
+///
+/// As [`serve`].
+pub async fn serve_until_with(
+    listener: TcpListener,
+    context: Arc<HubContext>,
+    tls: Option<Arc<ServerConfig>>,
+    mut drain: tokio::sync::watch::Receiver<Drain>,
+    budget: DrainBudget,
 ) -> Result<()> {
     let acceptor = tls.map(TlsAcceptor::from);
     loop {
         let (stream, peer) = tokio::select! {
             () = drained(&mut drain) => {
+                let asked = *drain.borrow();
+                context
+                    .draining
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                let held = if asked == Drain::Finish {
+                    finish_held(&context, &budget).await
+                } else {
+                    0
+                };
                 let closed = context.registry.close_all().unwrap_or_default();
-                tracing::warn!(closed, "the hub is draining; the listener stopped");
+                tracing::warn!(
+                    closed,
+                    held,
+                    asked = ?asked,
+                    "the hub is draining; the listener stopped"
+                );
                 return Ok(());
             }
             accepted = listener.accept() => accepted
@@ -953,6 +1025,45 @@ pub async fn serve_until(
                 tracing::warn!(peer = %peer, error = %error, "agent connection ended");
             }
         });
+    }
+}
+
+/// Waits for the jobs this hub holds, and returns how many it left.
+///
+/// The count is read from the store and not from this process, because the exit
+/// that ends a job arrives on a session and is written by a different task. A read
+/// error is not a reason to keep waiting: the lease may be the thing that failed,
+/// and the caller closes the sessions either way.
+async fn finish_held(context: &Arc<HubContext>, budget: &DrainBudget) -> i64 {
+    let Some(holder) = budget.holder.as_deref() else {
+        return 0;
+    };
+    if budget.grace.is_zero() {
+        return aerie_store::jobs::held_by(context.store.pool(), holder)
+            .await
+            .unwrap_or(0);
+    }
+    let deadline = tokio::time::Instant::now() + budget.grace;
+    loop {
+        let held = match aerie_store::jobs::held_by(context.store.pool(), holder).await {
+            Ok(held) => held,
+            Err(error) => {
+                tracing::error!(error = %error, "the jobs this hub holds could not be read");
+                0
+            }
+        };
+        if held == 0 {
+            return 0;
+        }
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            tracing::warn!(
+                held,
+                "the drain grace ended with jobs still running; a takeover settles them"
+            );
+            return held;
+        }
+        tokio::time::sleep(DRAIN_POLL.min(left)).await;
     }
 }
 
@@ -1579,6 +1690,13 @@ async fn dispatch<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    // A hub that is draining takes no new work. The sessions stay open so the
+    // jobs already dispatched can report their exit, and a session that pulled
+    // the next job from the queue would give the takeover work to orphan.
+    if context.draining.load(std::sync::atomic::Ordering::SeqCst) {
+        tracing::debug!(machine_id = %handle.machine_id, "the hub is draining; no dispatch");
+        return Ok(());
+    }
     // A hold stops the whole fleet. Cancels still travel, because a hold is a
     // stop and not a pause that leaves a running job alive.
     if aerie_store::fleet::hold(context.store.pool())
@@ -1693,9 +1811,15 @@ where
     ))
     .await
     .map_err(|e| AerieError::Protocol(format!("send job: {e}")))?;
+    // The job names the hub that dispatched it, so a takeover can tell the work it
+    // inherits from the work whose hub is gone, and a draining hub can count what
+    // it still holds.
+    let served_by = aerie_store::term::current().map(|term| term.hub_id);
     // A job that is already running was marked by another writer, which is not
     // a reason to end the session.
-    match aerie_store::jobs::mark_running(context.store.pool(), &job.id).await {
+    match aerie_store::jobs::mark_running_by(context.store.pool(), &job.id, served_by.as_deref())
+        .await
+    {
         Ok(()) => {}
         Err(aerie_core::AerieError::NotFound(_)) => {
             tracing::debug!(job_id = %job.id, "job was already marked running");
@@ -2283,6 +2407,7 @@ mod integration {
             spill_root: std::env::temp_dir(),
             data_dir: std::path::PathBuf::new(),
             allowed_subnets: Vec::new(),
+            draining: std::sync::atomic::AtomicBool::new(false),
         });
         (context, store, owner.user_id)
     }
@@ -2352,7 +2477,7 @@ mod integration {
         let (context, store, owner) = context().await;
         let listener = bind("127.0.0.1:0", false).await.unwrap();
         let address = listener.local_addr().unwrap();
-        let (drain, signal) = tokio::sync::watch::channel(false);
+        let (drain, signal) = tokio::sync::watch::channel(Drain::Serve);
         let server = tokio::spawn(serve_until(listener, Arc::clone(&context), None, signal));
 
         let token = aerie_store::enrolment::issue_token(store.pool(), &owner, 600)
@@ -2365,7 +2490,7 @@ mod integration {
         assert!(matches!(welcome.message, Payload::Welcome(_)));
         assert_eq!(context.registry.len().unwrap(), 1, "the session is live");
 
-        drain.send(true).unwrap();
+        drain.send(Drain::Stop).unwrap();
         let served = tokio::time::timeout(std::time::Duration::from_secs(5), server)
             .await
             .expect("the listener must stop when the hub drains")
@@ -2390,6 +2515,231 @@ mod integration {
         store.close().await;
     }
 
+    /// Queues one job for a machine and, when `holder` names one, starts it.
+    async fn start_job(store: &Store, machine: &str, holder: Option<&str>) -> String {
+        let argv = vec!["uname".to_owned()];
+        let job_id = aerie_core::JobId::new().to_string();
+        aerie_store::jobs::create_job(
+            store.pool(),
+            &aerie_store::jobs::NewJob {
+                machine_id: machine,
+                conversation_id: None,
+                argv: &argv,
+                cwd: "/tmp",
+                env_json: "{}",
+                risk_class: "R0",
+                network_policy: "none",
+                requested_by: None,
+                container: None,
+                secrets_json: "[]",
+            },
+            &job_id,
+        )
+        .await
+        .unwrap();
+        if let Some(holder) = holder {
+            aerie_store::jobs::mark_running_by(store.pool(), &job_id, Some(holder))
+                .await
+                .unwrap();
+        }
+        job_id
+    }
+
+    /// Connects one agent and returns its live socket.
+    async fn live_session(
+        address: std::net::SocketAddr,
+        store: &Store,
+        owner: aerie_core::UserId,
+    ) -> (
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        String,
+    ) {
+        let token = aerie_store::enrolment::issue_token(store.pool(), &owner, 600)
+            .await
+            .unwrap();
+        let (machine_id, secret) = enrolled(address, &token.token).await;
+        let mut socket = connect(address, &format!("Aerie {machine_id}:{secret}")).await;
+        socket.send(text(&hello())).await.unwrap();
+        let welcome = Envelope::from_bytes(next_text(&mut socket).await.as_bytes()).unwrap();
+        assert!(matches!(welcome.message, Payload::Welcome(_)));
+        (socket, machine_id.to_string())
+    }
+
+    #[tokio::test]
+    async fn a_graceful_drain_finishes_the_job_it_holds_before_it_closes_the_session() {
+        // The property the stage exists for: a hub that hands the term over keeps
+        // the session open while a job it dispatched is still running, so the job
+        // ends with its own exit code and no takeover has to settle it.
+        let (context, store, owner) = context().await;
+        let listener = bind("127.0.0.1:0", false).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let budget = DrainBudget {
+            holder: Some("hub-test".to_owned()),
+            grace: std::time::Duration::from_secs(10),
+        };
+        let (drain, signal) = tokio::sync::watch::channel(Drain::Serve);
+        let server = tokio::spawn(serve_until_with(
+            listener,
+            Arc::clone(&context),
+            None,
+            signal,
+            budget,
+        ));
+        let (mut socket, machine) = live_session(address, &store, owner).await;
+        let job = start_job(&store, &machine, Some("hub-test")).await;
+
+        drain.send(Drain::Finish).unwrap();
+        // The drain must hold the session open for the running job. Four dispatch
+        // ticks is longer than a hub that closes at once would take.
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        assert!(
+            !server.is_finished(),
+            "the hub closed while it still held a running job"
+        );
+        assert_eq!(
+            aerie_store::jobs::job_status(store.pool(), &job)
+                .await
+                .unwrap()
+                .0,
+            "running"
+        );
+
+        aerie_store::jobs::finish_job(
+            store.pool(),
+            &job,
+            aerie_store::jobs::JobStatus::Exited,
+            Some(0),
+            None,
+        )
+        .await
+        .unwrap();
+        let served = tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .expect("the drain must end once the job it held has finished")
+            .unwrap();
+        assert!(served.is_ok());
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(frame) = socket.next().await {
+                if frame.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(ended.is_ok(), "the finished drain must close the session");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_draining_hub_starts_no_new_job() {
+        // A session kept open to finish one job must not pull the next one from
+        // the queue: that job would belong to a term that is about to end.
+        let (context, store, owner) = context().await;
+        let listener = bind("127.0.0.1:0", false).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let budget = DrainBudget {
+            holder: Some("hub-test".to_owned()),
+            grace: std::time::Duration::from_secs(10),
+        };
+        let (drain, signal) = tokio::sync::watch::channel(Drain::Serve);
+        let server = tokio::spawn(serve_until_with(
+            listener,
+            Arc::clone(&context),
+            None,
+            signal,
+            budget,
+        ));
+        let (mut socket, machine) = live_session(address, &store, owner).await;
+        let held = start_job(&store, &machine, Some("hub-test")).await;
+
+        drain.send(Drain::Finish).unwrap();
+        // The dispatch gate is set before the first read of the drain, so a job
+        // queued after this point can only be dispatched by a gate that failed.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let next = start_job(&store, &machine, None).await;
+
+        let mut dispatched = false;
+        for _ in 0..10 {
+            let Ok(Some(Ok(frame))) =
+                tokio::time::timeout(std::time::Duration::from_millis(100), socket.next()).await
+            else {
+                continue;
+            };
+            let text = frame.into_text().unwrap();
+            let Ok(envelope) = Envelope::from_bytes(text.as_bytes()) else {
+                continue;
+            };
+            if let Payload::JobStart(start) = envelope.message {
+                assert_ne!(start.job_id.to_string(), held);
+                dispatched = true;
+            }
+        }
+        assert!(!dispatched, "a draining hub dispatched a job");
+        assert_eq!(
+            aerie_store::jobs::job_status(store.pool(), &next)
+                .await
+                .unwrap()
+                .0,
+            "queued"
+        );
+
+        aerie_store::jobs::finish_job(
+            store.pool(),
+            &held,
+            aerie_store::jobs::JobStatus::Exited,
+            Some(0),
+            None,
+        )
+        .await
+        .unwrap();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_stop_for_a_lost_lease_does_not_wait_for_the_held_job() {
+        // The other half of the rule: a hub that lost its lease must not answer,
+        // so it closes at once even though a job row still names it. The hub that
+        // takes the term settles that row.
+        let (context, store, owner) = context().await;
+        let listener = bind("127.0.0.1:0", false).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let budget = DrainBudget {
+            holder: Some("hub-test".to_owned()),
+            grace: std::time::Duration::from_secs(30),
+        };
+        let (drain, signal) = tokio::sync::watch::channel(Drain::Serve);
+        let server = tokio::spawn(serve_until_with(
+            listener,
+            Arc::clone(&context),
+            None,
+            signal,
+            budget,
+        ));
+        let (_socket, machine) = live_session(address, &store, owner).await;
+        let job = start_job(&store, &machine, Some("hub-test")).await;
+
+        let started = std::time::Instant::now();
+        drain.send(Drain::Stop).unwrap();
+        let served = tokio::time::timeout(std::time::Duration::from_secs(3), server)
+            .await
+            .expect("a lost lease must stop the hub at once")
+            .unwrap();
+        assert!(served.is_ok());
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        assert_eq!(
+            aerie_store::jobs::job_status(store.pool(), &job)
+                .await
+                .unwrap()
+                .0,
+            "running",
+            "a hub that stops at once leaves the row for the takeover to settle"
+        );
+        store.close().await;
+    }
+
     #[tokio::test]
     async fn a_capture_report_becomes_a_banner_and_a_closed_session_removes_it() {
         // The agent cannot open a second session to announce a capture — the hub keeps one per
@@ -2399,7 +2749,7 @@ mod integration {
         let (context, store, owner) = context().await;
         let listener = bind("127.0.0.1:0", false).await.unwrap();
         let address = listener.local_addr().unwrap();
-        let (drain, signal) = tokio::sync::watch::channel(false);
+        let (drain, signal) = tokio::sync::watch::channel(Drain::Serve);
         let server = tokio::spawn(serve_until(listener, Arc::clone(&context), None, signal));
         let token = aerie_store::enrolment::issue_token(store.pool(), &owner, 600)
             .await
@@ -2459,7 +2809,7 @@ mod integration {
             "a capture outlived the session that reported it"
         );
 
-        drain.send(true).unwrap();
+        drain.send(Drain::Stop).unwrap();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
         store.close().await;
     }
@@ -2472,7 +2822,7 @@ mod integration {
         let (context, store, owner) = context().await;
         let listener = bind("127.0.0.1:0", false).await.unwrap();
         let address = listener.local_addr().unwrap();
-        let (drain, signal) = tokio::sync::watch::channel(false);
+        let (drain, signal) = tokio::sync::watch::channel(Drain::Serve);
         let server = tokio::spawn(serve_until(listener, Arc::clone(&context), None, signal));
         let token = aerie_store::enrolment::issue_token(store.pool(), &owner, 600)
             .await
@@ -2559,7 +2909,7 @@ mod integration {
             "an empty report clears the pending list"
         );
 
-        drain.send(true).unwrap();
+        drain.send(Drain::Stop).unwrap();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
         store.close().await;
     }

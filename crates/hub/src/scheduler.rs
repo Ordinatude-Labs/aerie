@@ -520,6 +520,7 @@ mod tests {
             spill_root: std::path::PathBuf::new(),
             data_dir: std::path::PathBuf::new(),
             allowed_subnets: Vec::new(),
+            draining: std::sync::atomic::AtomicBool::new(false),
         });
         (context, store)
     }

@@ -2345,6 +2345,7 @@ mod tests {
                 spill_root: std::env::temp_dir(),
                 data_dir: std::path::PathBuf::new(),
                 allowed_subnets: Vec::new(),
+                draining: std::sync::atomic::AtomicBool::new(false),
             });
             (context, store)
         }
@@ -2817,6 +2818,7 @@ mod tests {
                 spill_root: std::env::temp_dir(),
                 data_dir: std::path::PathBuf::new(),
                 allowed_subnets: Vec::new(),
+                draining: std::sync::atomic::AtomicBool::new(false),
             });
             (context, store)
         }

@@ -10,8 +10,8 @@
 #   --keep  Leave the temporary directory and print its path.
 #
 # Exit code 0 means the second hub was refused, the standby took over within
-# twenty seconds of the first stopping, and a replacement started at once after a
-# clean stop.
+# twenty seconds of the first stopping, a replacement started at once after a clean
+# stop, and a hub stopped with a job in hand drained before it handed over.
 set -eu
 
 prog=failover-check.sh
@@ -155,6 +155,63 @@ drop_db() {
   psql "$pg_base/postgres" -q -c "DROP DATABASE IF EXISTS $pg_prefix$1" >/dev/null 2>&1 || true
 }
 
+# Runs one statement that returns nothing against the store of one data
+# directory. The store is a SQLite file or a PostgreSQL database, and the runner
+# has a tool for each: python3 holds sqlite3, and psql is what the phase already
+# proved is installed.
+sql_exec() {
+  if [ "$pg_mode" -eq 1 ]; then
+    psql "$AERIE_DATABASE_URL" -q -v ON_ERROR_STOP=1 -c "$2" >/dev/null
+  else
+    python3 - "$1/aerie.db" "$2" <<'PY'
+import sqlite3
+import sys
+
+con = sqlite3.connect(sys.argv[1], timeout=10)
+try:
+    con.executescript(sys.argv[2])
+    con.commit()
+finally:
+    con.close()
+PY
+  fi
+}
+
+# Runs one statement against the store and prints one value per row.
+sql_scalar() {
+  if [ "$pg_mode" -eq 1 ]; then
+    psql "$AERIE_DATABASE_URL" -q -tA -c "$2"
+  else
+    python3 - "$1/aerie.db" "$2" <<'PY'
+import sqlite3
+import sys
+
+con = sqlite3.connect(sys.argv[1], timeout=10)
+try:
+    for row in con.execute(sys.argv[2]).fetchall():
+        print(row[0])
+finally:
+    con.close()
+PY
+  fi
+}
+
+# Records one job that the serving hub dispatched and that no agent reports on.
+#
+# This is the state a hub leaves when it dies with a job running: the row says
+# `running` and the exit never comes. The `served_by` value is the holder the
+# lease row names, so the drain counts it as work in hand.
+record_running_job() {
+  sql_exec "$1" "
+    INSERT INTO machines (id, name, hostname, os, arch, agent_version, status, created_at)
+    VALUES ('m-drain', 'drain', 'drain', 'linux', 'x86_64', '0', 'active', 0);
+    INSERT INTO jobs (id, machine_id, kind, argv_json, cwd, risk_class, network_policy,
+                      status, created_at, served_by)
+    VALUES ('j-drain', 'm-drain', 'exec', '[]', '/', 'R0', 'none', 'running', 0,
+            (SELECT holder FROM leases WHERE name = 'hub'));
+  "
+}
+
 # Runs both phases against one pair of stores.
 #
 # A store is a SQLite file or a PostgreSQL database, and the only difference is
@@ -251,6 +308,44 @@ run_pair() {
     fail "the replacement waited ${took}s; a clean stop did not release the lease"
   fi
   step "the replacement took the term ${took}s after a clean stop"
+
+  # Phase three: a hub stopped with work in hand drains before it hands over, and
+  # the hub that follows settles the job the drain could not finish. The job row is
+  # written into the store, because no agent runs here: the row this proves is the
+  # one a dead hub leaves behind.
+  setup_store "$work/three" 3
+  port_d=$(free_port)
+  step "serve a hub on 127.0.0.1:$port_d with a running job, and stop it cleanly"
+  timeout --signal=KILL 60 "$hub" --data-dir "$work/three" serve \
+    --bind "127.0.0.1:$port_d" --drain-grace 3 >"$work/three/d.log" 2>&1 &
+  draining=$!
+  pids="$pids $draining"
+  wait_for_port "$port_d" || fail "the hub that was to drain never opened its port"
+  record_running_job "$work/three" || fail "a running job could not be recorded"
+  asked=$(date +%s)
+  kill -TERM "$draining"
+  wait "$draining" 2>/dev/null || true
+  drained=$(( $(date +%s) - asked ))
+  if [ "$drained" -lt 2 ]; then
+    fail "the hub stopped in ${drained}s with a job it held; it did not drain"
+  fi
+  grep -q "the drain grace ended with jobs still running" "$work/three/d.log" \
+    || fail "the drain did not report the job it left"
+  step "the hub drained for ${drained}s before it stopped"
+
+  port_e=$(free_port)
+  step "the hub that follows settles the job the drained hub could not finish"
+  timeout --signal=KILL 30 "$hub" --data-dir "$work/three" serve \
+    --bind "127.0.0.1:$port_e" --lease-wait 10 >"$work/three/e.log" 2>&1 &
+  pids="$pids $!"
+  wait_for_port "$port_e" || fail "the hub that followed never opened its port"
+  grep -q "settled jobs another hub was running" "$work/three/e.log" \
+    || fail "the takeover did not settle the inherited job"
+  status=$(sql_scalar "$work/three" "SELECT status FROM jobs WHERE id = 'j-drain'")
+  if [ "$status" != "cancelled" ]; then
+    fail "the inherited job is ${status}, not cancelled"
+  fi
+  step "the inherited job is settled"
 
   unset AERIE_DATABASE_URL || true
 }

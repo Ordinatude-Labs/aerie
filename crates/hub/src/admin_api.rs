@@ -476,11 +476,21 @@ async fn status(pool: &AnyPool, running: Option<&Running>) -> Result<Answer> {
                 || provider.models.first().map(String::as_str) != Some(running.model.as_str())
         }
     };
-    let lease = aerie_store::leases::current(pool, aerie_store::leases::HUB)
-        .await?
-        .map(|(holder, epoch, expires_at)| {
-            json!({ "holder": holder, "epoch": epoch, "expires_at": expires_at })
-        });
+    // The jobs the holder is running are the second question two hubs raise: a
+    // draining hub stops taking new work and this number falls to zero, so the page
+    // shows a handover in progress and not only a term that moved.
+    let lease = match aerie_store::leases::current(pool, aerie_store::leases::HUB).await? {
+        Some((holder, epoch, expires_at)) => {
+            let jobs_held = aerie_store::jobs::held_by(pool, &holder).await?;
+            Some(json!({
+                "holder": holder,
+                "epoch": epoch,
+                "expires_at": expires_at,
+                "jobs_held": jobs_held,
+            }))
+        }
+        None => None,
+    };
     Ok(Answer {
         status: 200,
         body: json!({
@@ -652,10 +662,31 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
+        // A job this holder dispatched, which is what a drain waits for and what
+        // the page has to show falling to zero.
+        sqlx::query(
+            "INSERT INTO machines (id, name, hostname, os, arch, agent_version, status, created_at) \
+             VALUES ('machine-1', 'm', 'h', 'linux', 'x86_64', '0', 'active', 0)",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO jobs (id, machine_id, conversation_id, kind, argv_json, cwd, env_json, \
+             risk_class, network_policy, status, requested_by, created_at, container, \
+             container_image, epoch, secrets_json, served_by) \
+             VALUES ('job-1', 'machine-1', NULL, 'exec', '[]', '/tmp', '{}', 'R0', 'none', \
+             'running', NULL, 0, 0, '', NULL, '[]', 'hub-test')",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+
         let answer = route(store.pool(), STATUS, None).await.unwrap().unwrap();
         assert_eq!(answer.status, 200);
         assert_eq!(answer.body["hub_lease"]["holder"], "hub-test");
         assert_eq!(answer.body["hub_lease"]["epoch"], epoch);
+        assert_eq!(answer.body["hub_lease"]["jobs_held"], 1);
         assert_eq!(answer.body["database"], "sqlite");
         store.close().await;
     }

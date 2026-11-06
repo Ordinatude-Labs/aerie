@@ -175,6 +175,26 @@ Each stage lands with tests and leaves the gate green.
 | 5 | The hub lease, the epoch, and the drain | **Done, with one deviation.** The lease is a row named `hub` in the existing `leases` table rather than a table of its own: the table already held a holder and an expiry, and an `epoch` column is the whole of what was missing. It is taken with one `INSERT … ON CONFLICT DO UPDATE … WHERE expires_at <= $4 RETURNING epoch`, which is atomic in both dialects, because SQLite has no row lock to take with `SELECT … FOR UPDATE SKIP LOCKED` and the shared layer cannot express that syntax. `scripts/failover-check.sh` runs two real hubs against one store: the second is refused, a standby takes the term fourteen seconds after the leader is killed, and a clean `SIGTERM` hands it over in under a second |
 | 6 | Two-hub acceptance and the operator page | **Acceptance done; the operator page is not.** `--database-url` (`AERIE_DATABASE_URL`) points a hub at a server, and `scripts/postgres-smoke.sh` runs the whole smoke run against PostgreSQL 16 in a scratch database: ninety-two steps, including the audit chain, all passing. Three defects had to be fixed to get there — `BEGIN IMMEDIATE`, `SUM` returning `numeric`, and an ambiguous upsert. `scripts/failover-check.sh` now runs both of its phases twice, once on a SQLite file and once on two scratch PostgreSQL databases: the second hub is refused, the standby takes the term fifteen seconds after the leader is killed (epoch two), and a clean stop hands it over in a second. Still to do: the operator page |
 
+## The drain in detail
+
+Stage 5 built the drain as a stop: the listener stops accepting and the hub closes
+its sessions. That is right for a hub that lost its lease, and it is not enough for
+a hub that hands the term over. The sessions it closes are the only channel a
+running job reports on, so the job's row stays `running` and the hub that follows
+waits for an exit that will never come.
+
+Two signals now say which kind of stop this is. `Drain::Stop` stops at once, because
+a hub that lost its lease must not answer. `Drain::Finish` sets a gate that the
+dispatcher reads, so the hub starts no new job, and then waits up to
+`--drain-grace` seconds (ten by default) for the jobs it holds. A job is held by a
+hub when its row says `running` and `jobs.served_by` names that hub's lease holder,
+which is stamped at dispatch.
+
+The takeover completes the rule. A hub that takes the term settles every running row
+that names another holder, or none, with the reason "the hub that ran it stopped
+before it finished". So work is either finished by the hub that started it or ended
+with a reason by the hub that follows, and no task waits for ever.
+
 ## Alternatives considered
 
 - **One migration set with a compatibility shim.** Rejected: a translation layer between two
