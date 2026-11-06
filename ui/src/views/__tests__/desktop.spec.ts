@@ -6,6 +6,7 @@ import type { DesktopSession, DesktopSessionOptions } from '../../desktop/sessio
 import SecurityView from '../SecurityView.vue'
 import { vuetify } from '../../plugins/vuetify'
 import type { AdminClient, AdminDesktop } from '../../api/admin'
+import { adminStatus } from '../../__tests__/fixtures'
 
 const liveDesktop: AdminDesktop = {
   session: 'session-1',
@@ -65,18 +66,7 @@ async function enterTicket(
 
 function machineClient(desktops: AdminDesktop[] = [liveDesktop]): AdminClient {
   return {
-    status: () =>
-      Promise.resolve({
-        version: '9.9.9',
-        protocol: '2.0',
-        machines: { total: 1, active: 1 },
-        jobs: { open: 0 },
-        audit: { rows: 0, head_hash: '' },
-        fleet_hold: null,
-        hub_lease: null,
-        database: 'sqlite',
-  provider: { running: null, stored: null, restart_needed: false },
-      }),
+    status: () => Promise.resolve(adminStatus({ machines: { total: 1, active: 1 } })),
     machines: () =>
       Promise.resolve([
         {

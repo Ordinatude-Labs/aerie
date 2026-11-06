@@ -1,18 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import { deriveAlerts, egressCounts, networkedJobs } from '../alerts'
-import type { AdminAuditRow, AdminJob, AdminMachine, AdminStatus } from '../../api/admin'
+import type { AdminAuditRow, AdminJob, AdminMachine } from '../../api/admin'
+import { adminStatus } from '../../__tests__/fixtures'
 
-const status: AdminStatus = {
-  version: '9.9.9',
-  protocol: '2.0',
-  machines: { total: 0, active: 0 },
-  jobs: { open: 0 },
-  audit: { rows: 0, head_hash: '' },
-  fleet_hold: null,
-  hub_lease: null,
-  database: 'sqlite',
-  provider: { running: null, stored: null, restart_needed: false },
-}
+const status = adminStatus()
 
 function machine(overrides: Partial<AdminMachine> = {}): AdminMachine {
   return {
@@ -60,7 +51,7 @@ describe('the security alerts', () => {
 
   it('puts a paused fleet first and names the reason', () => {
     const alerts = deriveAlerts(
-      { ...status, fleet_hold: { reason: 'suspicious traffic', since: 1_700_000_000 } },
+      adminStatus({ fleet_hold: { reason: 'suspicious traffic', since: 1_700_000_000 } }),
       [machine({ status: 'quarantined' })],
       [],
       [],

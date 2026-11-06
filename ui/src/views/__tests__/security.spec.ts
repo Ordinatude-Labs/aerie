@@ -3,21 +3,20 @@ import { flushPromises, mount } from '@vue/test-utils'
 import SecurityView from '../SecurityView.vue'
 import { vuetify } from '../../plugins/vuetify'
 import type { AdminClient } from '../../api/admin'
+import { adminStatus } from '../../__tests__/fixtures'
 
 function fakeClient(overrides: Partial<AdminClient> = {}): AdminClient {
   return {
     status: () =>
-      Promise.resolve({
-        version: '9.9.9',
-        protocol: '2.0',
-        machines: { total: 2, active: 1 },
-        jobs: { open: 3 },
-        audit: { rows: 4, head_hash: 'abcdef0123456789' },
-        fleet_hold: null,
-        hub_lease: { holder: 'hub-1', epoch: 2, expires_at: 1_700_000_015 },
-        database: 'postgres',
-        provider: { running: null, stored: null, restart_needed: false },
-      }),
+      Promise.resolve(
+        adminStatus({
+          machines: { total: 2, active: 1 },
+          jobs: { open: 3 },
+          audit: { rows: 4, head_hash: 'abcdef0123456789' },
+          hub_lease: { holder: 'hub-1', epoch: 2, expires_at: 1_700_000_015 },
+          database: 'postgres',
+        }),
+      ),
     machines: () =>
       Promise.resolve([
         {
@@ -97,17 +96,9 @@ describe('the security view', () => {
     const wrapper = await mountView(
       fakeClient({
         status: () =>
-          Promise.resolve({
-            version: '9.9.9',
-            protocol: '2.0',
-            machines: { total: 0, active: 0 },
-            jobs: { open: 0 },
-            audit: { rows: 0, head_hash: '' },
-            fleet_hold: { reason: 'a stop', since: 1_700_000_000 },
-            hub_lease: null,
-            database: 'sqlite',
-            provider: { running: null, stored: null, restart_needed: false },
-          }),
+          Promise.resolve(
+            adminStatus({ fleet_hold: { reason: 'a stop', since: 1_700_000_000 } }),
+          ),
       }),
     )
     expect(wrapper.text()).toContain('fleet hold: a stop since')
@@ -209,25 +200,24 @@ describe('the security view', () => {
     // answers with something it is not answering with.
     const client = fakeClient({
       status: () =>
-        Promise.resolve({
-          version: '9.9.9',
-          protocol: '2.3',
-          machines: { total: 2, active: 1 },
-          jobs: { open: 3 },
-          audit: { rows: 4, head_hash: 'abcdef0123456789' },
-          fleet_hold: null,
-          hub_lease: null,
-          database: 'postgres',
-          provider: {
-            running: { base_url: 'https://old.example.test/v1', model: 'old-model' },
-            stored: {
-              name: 'neuralwatt',
-              base_url: 'https://api.example.test/v1',
-              model: 'a-model',
+        Promise.resolve(
+          adminStatus({
+            protocol: '2.3',
+            machines: { total: 2, active: 1 },
+            jobs: { open: 3 },
+            audit: { rows: 4, head_hash: 'abcdef0123456789' },
+            database: 'postgres',
+            provider: {
+              running: { base_url: 'https://old.example.test/v1', model: 'old-model' },
+              stored: {
+                name: 'neuralwatt',
+                base_url: 'https://api.example.test/v1',
+                model: 'a-model',
+              },
+              restart_needed: true,
             },
-            restart_needed: true,
-          },
-        }),
+          }),
+        ),
     })
     const wrapper = await mountView(client)
     const notice = wrapper.find('[data-test="admin-provider-restart"]')

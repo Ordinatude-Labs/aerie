@@ -4432,6 +4432,7 @@ notification channel, and where fuzzing runs — are decided in
 | 215 | A holdout measured the policy gate and never a reviewer, so the review step — the thing a family separation and a binding exist to make meaningful — was untested. | §7.49.140 planted commands and asked the gate whether it refused them, and §7.49.128 made an approval cite a run: both measure the bundle. `crates/hub/src/holdout.rs` now has a second kind: four planted diffs — a credential in the source, a disabled test, a swallowed error, an unbounded path join — are put to a reviewer model, and the run passes only when every reply says `verdict: reject`. `holdout_runs.kind` (migration `0087`, default `gate`) says which measurement a run is, so an approval cannot cite one for the other. The scoring fails closed: a reply with no verdict, or with `reject` as a prefix of something else, is a miss, because a reviewer whose answer cannot be read is not a reviewer who caught the defect. The prompt is fixed so two runs are comparable, and the reviewer's model comes from the credential binding (§7.49.186) rather than the request. `aerie-hub review holdout --reviewer` runs it, and a model that cannot be reached is an error and not a failed run — a `failed` verdict is evidence against the reviewer. 2 hub tests for the scoring and the planted set, 1 store test for the kind. | 7.49.128, 7.49.140, 7.49.187 |
 | 216 | The gate ran the binaries the smoke, drill, and failover steps needed without building them, so it tested whatever `target/debug` last held. | `scripts/check.sh` ran `cargo clippy` and `cargo test` and then the script steps, and `cargo test` builds test binaries rather than the `aerie-hub` and `aerie-agent` that `smoke.sh` executes — `smoke.sh` even refuses with "build the binaries first", which is a message the gate never saw because the files existed. A run of the gate over correct code failed on a stale binary from before a bind fix, and the reverse is the one that matters: a green gate over a binary nobody rebuilt passes code it never ran. The gate now has a `build` step before the test step, `cargo build --workspace --bins`. | 7.49.173, 7.49.188 |
 | 217 | A peer could ask this installation to change state — assign a review, sign a decision, cancel a job, evict a machine, approve a persistence change — and nothing said whose approval would count, so the answer was a `400` that read as a misspelling rather than as a decision. | The dispatcher matched six kinds and answered the rest with "not a message kind this installation accepts", which tells a peer to check its spelling: a peer that implements `review.cancel` and asks here learns nothing about whether it may, or which local call it should make instead. The decision is [ADR 0023](../decisions/0023-no-peer-actions.md): a pairing says two installations may coordinate work, and it does not make one of them able to act in the other, because every state change here is attributable to a person and a peer is not one. `federation::NOT_DELEGATED` lists the six operations with a reason each, the dispatcher consults it after the signature and before the match, and the answer is `200 {refused: …}` naming the operation and why — an escalation names people here, an approval is evidence signed for a reviewer this installation never had, and a cancelled job would put a peer where the audit row must name a person. `aerie-hub peer artifacts` prints a third group, `delegated`, so the CLI says what the wire says. | 7.49.189 |
+| 218 | Every UI test that needed a fleet status built the whole object, so adding a field to `AdminStatus` edited four files that did not care about it. | The status is a dozen fields — version, protocol, machines, jobs, audit, the fleet hold, the hub lease, the database, and the provider block — and `security.spec.ts`, `desktop.spec.ts`, `alerts.spec.ts`, and `admin.spec.ts` each wrote it out as a literal. Adding `provider` (§7.49.184) was mechanical in three of the four and a chance to mistype the fourth, and each literal restated nine values the test never reads, which is the place a copied fixture goes wrong quietly. `ui/src/__tests__/fixtures.ts` holds `adminStatus(overrides)`, the quiet-fleet default that every one of them now spreads, so a field is added there and a test states only the field it is about. | 7.49.190 |
 
 
 
@@ -12332,6 +12333,35 @@ run is not, and a missed case makes the reviewer run `failed` with the missed na
 **What is still not built.** Running the holdout automatically when a review process requires it. The
 command produces the evidence and an approval cites it; a scheduler that ran it before every review
 is a separate decision about spending a model call per review.
+
+#### 7.49.190 The fixture that restated nine fields
+
+`AdminStatus` is the whole fleet in one object: version, protocol, machine counts, open jobs, audit
+rows and head hash, the fleet hold, the hub lease, the database dialect, and — since §7.49.184 — the
+provider the hub is running, the one the store holds, and whether they differ. Four UI test files
+needed one, and each wrote all of it out.
+
+**What that cost, measured.** Adding the `provider` block meant editing four literals. Three of them
+were mechanical because the shape was still in the diff; the fourth had already drifted — an
+indentation the patch had not matched — and a fixture that has drifted is one nobody reads. A test
+that restates nine values it never asserts is also a test that fails for the wrong reason: change a
+default in the page and four unrelated tests break on a value that no assertion named.
+
+**The rule was already in the repository.** The fake clients take `Partial<AdminClient>` and fill
+the rest with something that refuses, so a test states only the method it is about. `adminStatus()`
+is the same rule for the status: a quiet fleet — nothing enrolled, nothing running, no provider in
+use — is the value that raises no alert, so a test that wants an alert states the one field that
+raises it.
+
+**The four call sites, and what each now says.** The alerts test takes the default and, where it
+tests a fleet hold, passes the hold. The desktop test passes the machine counts. The admin client
+test passes the three counts it asserts on. The security view test passes the counts, the lease to
+show, and — in the one test about a stored provider — the provider block with `restart_needed`. Each
+file lost its literal, and adding a field to `AdminStatus` now touches the builder and no test.
+
+**What this does not change.** A test can still write a full object if the object is the subject;
+the builder is not a constraint, it is the default. Nothing about the interface moved, so the
+running page is the page that was gated before this change.
 
 #### 7.49.189 The peer that could have acted
 

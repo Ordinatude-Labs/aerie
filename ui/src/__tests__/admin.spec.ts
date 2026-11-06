@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { AdminRefused, createHttpAdminClient } from '../api/admin'
+import { adminStatus } from './fixtures'
 
 function respond(
   status: number,
@@ -30,17 +31,14 @@ function client(status: number, body: unknown) {
 
 describe('the admin client', () => {
   it('reads the fleet status', async () => {
-    const { client: admin, calls } = client(200, {
-      version: '0.0.0',
-      protocol: '2.0',
-      machines: { total: 2, active: 1 },
-      jobs: { open: 3 },
-      audit: { rows: 4, head_hash: 'ab' },
-      fleet_hold: null,
-      hub_lease: null,
-      database: 'sqlite',
-      provider: { running: null, stored: null, restart_needed: false },
-    })
+    const { client: admin, calls } = client(
+      200,
+      adminStatus({
+        machines: { total: 2, active: 1 },
+        jobs: { open: 3 },
+        audit: { rows: 4, head_hash: 'ab' },
+      }),
+    )
     const status = await admin.status()
     expect(status.machines.active).toBe(1)
     expect(status.jobs.open).toBe(3)
