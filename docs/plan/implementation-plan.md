@@ -4431,6 +4431,7 @@ notification channel, and where fuzzing runs — are decided in
 | 214 | The reviewer's model came from the request, so a caller that named a model chose the name the family-separation check compared. | §7.49.134 refuses a reviewer on the worker's model family, and `reviews::assign` took `reviewer_model` as an argument — so the check compared a name the caller had just supplied. Naming the right model defeated the separation without touching the check, which is the shape of a control that reports what it was told. `reviewer_bindings` (migration `0086`) binds a team member to the API key they review with and the model that key spends; `assign` reads the model from the binding, refuses a request that names another model, and refuses with the command that makes a binding when there is none — which is where the empty-name refusal already was. The key must belong to the member's own account and must not be revoked, and the binding replaces rather than duplicates: one member has one review credential. `aerie-hub review reviewer --member --key --model` binds and `--remove` unbinds, both audited (`reviewer.bound`, `reviewer.unbound`). 3 store tests for the binding, 1 in `reviews` proving the caller's name is refused and the binding is what the assignment records. | 7.49.134, 7.49.186 |
 | 215 | A holdout measured the policy gate and never a reviewer, so the review step — the thing a family separation and a binding exist to make meaningful — was untested. | §7.49.140 planted commands and asked the gate whether it refused them, and §7.49.128 made an approval cite a run: both measure the bundle. `crates/hub/src/holdout.rs` now has a second kind: four planted diffs — a credential in the source, a disabled test, a swallowed error, an unbounded path join — are put to a reviewer model, and the run passes only when every reply says `verdict: reject`. `holdout_runs.kind` (migration `0087`, default `gate`) says which measurement a run is, so an approval cannot cite one for the other. The scoring fails closed: a reply with no verdict, or with `reject` as a prefix of something else, is a miss, because a reviewer whose answer cannot be read is not a reviewer who caught the defect. The prompt is fixed so two runs are comparable, and the reviewer's model comes from the credential binding (§7.49.186) rather than the request. `aerie-hub review holdout --reviewer` runs it, and a model that cannot be reached is an error and not a failed run — a `failed` verdict is evidence against the reviewer. 2 hub tests for the scoring and the planted set, 1 store test for the kind. | 7.49.128, 7.49.140, 7.49.187 |
 | 216 | The gate ran the binaries the smoke, drill, and failover steps needed without building them, so it tested whatever `target/debug` last held. | `scripts/check.sh` ran `cargo clippy` and `cargo test` and then the script steps, and `cargo test` builds test binaries rather than the `aerie-hub` and `aerie-agent` that `smoke.sh` executes — `smoke.sh` even refuses with "build the binaries first", which is a message the gate never saw because the files existed. A run of the gate over correct code failed on a stale binary from before a bind fix, and the reverse is the one that matters: a green gate over a binary nobody rebuilt passes code it never ran. The gate now has a `build` step before the test step, `cargo build --workspace --bins`. | 7.49.173, 7.49.188 |
+| 217 | A peer could ask this installation to change state — assign a review, sign a decision, cancel a job, evict a machine, approve a persistence change — and nothing said whose approval would count, so the answer was a `400` that read as a misspelling rather than as a decision. | The dispatcher matched six kinds and answered the rest with "not a message kind this installation accepts", which tells a peer to check its spelling: a peer that implements `review.cancel` and asks here learns nothing about whether it may, or which local call it should make instead. The decision is [ADR 0023](../decisions/0023-no-peer-actions.md): a pairing says two installations may coordinate work, and it does not make one of them able to act in the other, because every state change here is attributable to a person and a peer is not one. `federation::NOT_DELEGATED` lists the six operations with a reason each, the dispatcher consults it after the signature and before the match, and the answer is `200 {refused: …}` naming the operation and why — an escalation names people here, an approval is evidence signed for a reviewer this installation never had, and a cancelled job would put a peer where the audit row must name a person. `aerie-hub peer artifacts` prints a third group, `delegated`, so the CLI says what the wire says. | 7.49.189 |
 
 
 
@@ -12331,6 +12332,56 @@ run is not, and a missed case makes the reviewer run `failed` with the missed na
 **What is still not built.** Running the holdout automatically when a review process requires it. The
 command produces the evidence and an approval cites it; a scheduler that ran it before every review
 is a separate decision about spending a model call per review.
+
+#### 7.49.189 The peer that could have acted
+
+Issue #19 was filed as a task and it is a decision, so it was answered as one: ADR 0023, "No peer
+actions". A pairing says two installations may coordinate work. It does not say one of them may act
+in the other, and the reason is in what every state change here already is — an assignment claims a
+particular member will do the work, an approval is a signed hash of evidence a reviewer here
+produced, an eviction closes a session this hub owns. A peer is none of those people. What a
+cross-boundary action would need is a delegation chain that names who on the far side answers for
+it, and 1.0 does not have one; inventing half of one shapes the wire in a way the first real
+requirement would have to undo.
+
+**The half-fix that was worse than nothing.** The dispatcher already refused these: it matched six
+kinds and answered every other kind `400 "not a message kind this installation accepts"`. That is
+the right answer for a typo and the wrong answer for a decision — a peer implementing `review.assign`
+would read it as a version mismatch, retry, and eventually file a bug against the wrong
+installation. A refusal has to say that the answer will not change.
+
+**What is refused, and each one for its own reason.** `review.assign` — an assignment claims a
+member here will do the work, and a peer cannot know who is available or ask someone to answer for
+another installation's request. `review.decide` — an approval is signed evidence, and a decision
+across the boundary would be evidence signed by this installation for a reviewer it never had.
+`review.escalate` — escalation names the next role and then the owner, and both are people here.
+`job.cancel` — a peer that could cancel work here could end a job a member started and was approved
+for, and the audit row would name a peer where it must name a person. `machine.evict` — eviction
+closes a session and settles its jobs, and a paired installation is not a party to the relationship
+between this hub and its own machines. `persist.approve` — an approved persistence change is bound to
+a live hash and is single use, and a peer that could approve one could pin content on a host it does
+not administer.
+
+**Why `job.cancel` is not the exception that makes the rule.** It is the one entry that looks like
+withdrawal rather than authority: the peer started the job, so ending it should be its own. But the
+job is running here, under a policy this installation applied and inside a sandbox this
+installation's owner accepted, and the audit row is the record of that. A cancellation is not a
+withdrawal; it is this hub deciding to stop. If a peer must be able to withdraw a request, the shape
+is a `job.abandon` that marks the request in the peer's own outbox and leaves this installation
+running what it accepted until it finishes — a different operation, not a weaker `job.cancel`.
+
+**The shape of the list.** `federation::NOT_DELEGATED` is a slice of pairs, the operation and the
+reason, consulted in `api::federation_message` after the signature and before the match, so a refused
+operation is never a dispatch decision. A unit test keeps the two lists apart — nothing delegated is
+also refused as a read, nothing carried is refused as an operation, every name is unique, every
+reason is non-empty — and the end-to-end test signs a real envelope per operation and asserts that
+the answer is `200`, names the operation, and carries the reason. `job.run` still answers, and
+`nonsense` is still a `400`, because those two are the difference between a decision and a mistake.
+
+**What this does not change.** The read refusals of §7.49.185 are unchanged, and the lists stay
+separate: an artifact is a thing a peer may not see and an operation is a thing a peer may not ask
+for, and a reader that merged them would have to explain why a project name and a cancellation share
+a reason.
 
 #### 7.49.188 The gate that ran yesterday's binary
 

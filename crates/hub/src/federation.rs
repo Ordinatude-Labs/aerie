@@ -160,6 +160,53 @@ pub const NOT_IMPLIED: &[(&str, &str)] = &[
     ),
 ];
 
+/// The operations a peer may not ask this installation to perform.
+///
+/// A pairing says two installations may coordinate work. It does not make one of them able to
+/// change state in the other, because every state change here is attributable to a person and a
+/// peer is not one. Each entry is the operation and the reason, and the reason is the decision
+/// [ADR 0023](../docs/decisions/0023-no-peer-actions.md) took (plan §7.49.189).
+pub const NOT_DELEGATED: &[(&str, &str)] = &[
+    (
+        "review.assign",
+        "an assignment claims that a particular member here will do the work, and a peer cannot \
+         know who is available or ask them to answer for another installation's request",
+    ),
+    (
+        "review.decide",
+        "an approval is signed evidence, and a decision across the boundary would be evidence \
+         signed by this installation for a reviewer it never had",
+    ),
+    (
+        "review.escalate",
+        "escalation names the next role and then the owner, and both are people here",
+    ),
+    (
+        "job.cancel",
+        "a peer that could cancel work here could end a job a member started and was approved \
+         for, and the audit row would name a peer where it must name a person",
+    ),
+    (
+        "machine.evict",
+        "eviction closes a session and settles its jobs, and a paired installation is not a party \
+         to the relationship between this hub and its own machines",
+    ),
+    (
+        "persist.approve",
+        "an approved persistence change is bound to a live hash and is single use, and a peer that \
+         could approve one could pin content on a host it does not administer",
+    ),
+];
+
+/// Returns the sentence that refuses one operation, or `None` when it is not on the list.
+#[must_use]
+pub fn not_delegated(kind: &str) -> Option<&'static str> {
+    NOT_DELEGATED
+        .iter()
+        .find(|(name, _)| *name == kind)
+        .map(|(_, reason)| *reason)
+}
+
 /// Returns the sentence that refuses one artifact, or `None` when the artifact is not on the list.
 #[must_use]
 pub fn not_implied(kind: &str) -> Option<&'static str> {
@@ -677,6 +724,42 @@ mod tests {
         }
         assert_eq!(not_implied("nonsense"), None);
     }
+    #[test]
+    fn every_operation_a_peer_may_not_ask_for_names_its_reason() {
+        // The reason is the whole answer: a peer that reads "refused" and nothing else will try
+        // again, and one that reads a reason knows which local call to make instead.
+        let mut seen = std::collections::BTreeSet::new();
+        for (operation, reason) in NOT_DELEGATED {
+            assert!(seen.insert(*operation), "{operation} is listed twice");
+            assert!(!reason.trim().is_empty(), "{operation} has no reason");
+            assert_eq!(not_delegated(operation), Some(*reason));
+        }
+        // An operation is not an artifact: the two lists answer different questions, so nothing
+        // delegated is also refused as a read, and nothing carried is refused as an operation.
+        for (operation, _) in NOT_DELEGATED {
+            assert_eq!(
+                not_implied(operation),
+                None,
+                "{operation} is refused as an artifact as well as an operation"
+            );
+        }
+        for carried in [
+            "ping",
+            "status",
+            "team.projects",
+            "team.reviews",
+            "job.run",
+            "job.result",
+        ] {
+            assert_eq!(
+                not_delegated(carried),
+                None,
+                "{carried} is carried but refused as an operation"
+            );
+        }
+        assert_eq!(not_delegated("nonsense"), None);
+    }
+
     use super::*;
 
     /// A store with one peer and one request that the peer accepted and never answered.

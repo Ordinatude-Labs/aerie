@@ -30,6 +30,7 @@ An ADR records one decision, its context, and its consequences. A decision that 
 | [0020](0020-capture-confirmation.md) | A capture is confirmed at the machine, per act, and `--yes` is a person saying so | accepted |
 | [0021](0021-provider-setup-token.md) | Adding a provider from the interface needs a token issued at the hub's terminal | accepted |
 | [0022](0022-first-run-setup.md) | A hub with no owner prints a one-time token, and a page takes the rest | accepted |
+| [0023](0023-no-peer-actions.md) | A peer may act on nothing in 1.0, and the refusal names each operation | accepted |
 
 ## Format
 

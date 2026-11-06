@@ -3775,6 +3775,9 @@ async fn run_peer(
             for (artifact, reason) in crate::federation::NOT_IMPLIED {
                 println!("refused\t{artifact}\t{reason}");
             }
+            for (operation, reason) in crate::federation::NOT_DELEGATED {
+                println!("delegated\t{operation}\t{reason}");
+            }
             Ok(())
         }
         PeerAction::Identity => {

@@ -2161,6 +2161,19 @@ async fn federation_message(pool: Option<&AnyPool>, raw: &[u8], end: usize) -> R
             }),
         );
     }
+    // An operation is refused for a different reason than an artifact: a peer may not change state
+    // here at all, because every change is attributable to a person and a peer is not one.
+    if let Some(reason) = crate::federation::not_delegated(&kind.kind) {
+        return json_response(
+            200,
+            &json!({
+                "refused": format!(
+                    "{} is not an operation a paired installation may ask for: {reason}",
+                    kind.kind
+                ),
+            }),
+        );
+    }
     match kind.kind.as_str() {
         "ping" => json_response(
             200,
@@ -5059,6 +5072,29 @@ mod tests {
             assert!(
                 body.contains(reason),
                 "{artifact} was refused without its reason: {body}"
+            );
+        }
+
+        // An operation is refused for its own reason: a pairing does not let one installation
+        // change state in the other, and the answer says which local call the peer should make.
+        for (index, (operation, reason)) in crate::federation::NOT_DELEGATED.iter().enumerate() {
+            let request = signed(operation, &format!("nonce-operation-{index}"));
+            let end = head_end(request.as_bytes()).unwrap();
+            let answer = federation_message(Some(store.pool()), request.as_bytes(), end).await;
+            assert_eq!(
+                answer.status,
+                200,
+                "{operation} was not a 200: {}",
+                String::from_utf8_lossy(&answer.body)
+            );
+            let body = String::from_utf8_lossy(&answer.body);
+            assert!(
+                body.contains(operation),
+                "{operation} was refused without naming it: {body}"
+            );
+            assert!(
+                body.contains(reason),
+                "{operation} was refused without its reason: {body}"
             );
         }
 
