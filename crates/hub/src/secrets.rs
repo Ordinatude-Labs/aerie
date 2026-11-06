@@ -161,7 +161,8 @@ pub async fn resolve(
         .await;
     }
 
-    let value = match read(&provider, credential, &reference).await {
+    let backend = crate::secret_provider::provider_for(&provider, credential)?;
+    let value = match backend.resolve(&reference.path).await {
         Ok(value) => value,
         Err(error) => {
             return refuse(
@@ -183,7 +184,7 @@ pub async fn resolve(
         "secret.resolved",
         &serde_json::json!({
             "provider": provider.name,
-            "kind": provider.kind.as_str(),
+            "kind": backend.kind().as_str(),
             "path": reference.path,
             "bytes": value.len(),
         }),
@@ -260,113 +261,14 @@ fn reference_text(reference: &Reference) -> String {
     format!("secret://{}/{}", reference.provider, reference.path)
 }
 
-/// Reads the value from one backend.
-async fn read(
-    provider: &secrets::Provider,
-    credential: Option<SecretValue>,
-    reference: &Reference,
-) -> Result<SecretValue> {
-    match provider.kind {
-        Kind::Age => {
-            let identity = credential.ok_or_else(|| {
-                AerieError::Invalid("an age provider needs its identity".to_owned())
-            })?;
-            let text = read_age_file(&provider.path, &identity)?;
-            lookup(&text, &reference.path)
-        }
-        Kind::LocalFile => {
-            let text = read_plain_file(&provider.path)?;
-            lookup(&text, &reference.path)
-        }
-        Kind::Vault => {
-            let token = credential.ok_or_else(|| {
-                AerieError::Invalid("a Vault provider needs its token".to_owned())
-            })?;
-            crate::vault::resolve(&provider.host, &token, &reference.path).await
-        }
-        Kind::Bitwarden => {
-            let token = credential.ok_or_else(|| {
-                AerieError::Invalid("a Bitwarden provider needs its access token".to_owned())
-            })?;
-            crate::bitwarden::resolve(&provider.host, &token, &reference.path).await
-        }
-        Kind::OnePassword => {
-            let token = credential.ok_or_else(|| {
-                AerieError::Invalid("a 1Password provider needs its access token".to_owned())
-            })?;
-            crate::onepassword::resolve(&provider.host, &token, &reference.path).await
-        }
-        Kind::AzureKeyVault => {
-            let credential = credential.ok_or_else(|| {
-                AerieError::Invalid(
-                    "an Azure Key Vault provider needs its tenant, client identifier, and client \
-                     secret"
-                        .to_owned(),
-                )
-            })?;
-            crate::azure::resolve(&provider.host, &credential, &reference.path).await
-        }
-        Kind::AwsSecretsManager => {
-            let credential = credential.ok_or_else(|| {
-                AerieError::Invalid(
-                    "an AWS Secrets Manager provider needs its access key, secret key, and region"
-                        .to_owned(),
-                )
-            })?;
-            crate::aws::resolve(&provider.host, &credential, &reference.path).await
-        }
-        Kind::GcpSecretManager => {
-            let credential = credential.ok_or_else(|| {
-                AerieError::Invalid(
-                    "a Google Cloud provider needs a service account: client_email and \
-                     private_key_pem"
-                        .to_owned(),
-                )
-            })?;
-            crate::gcp::resolve(&provider.host, &credential, &reference.path).await
-        }
-        Kind::Keepass => {
-            // A database with no password is a decision the owner made, so an absent credential
-            // means an empty password rather than a refusal.
-            let password = credential
-                .map(|credential| crate::keepass::Credential::parse(credential.expose()))
-                .transpose()?
-                .unwrap_or_else(|| crate::keepass::Credential {
-                    password: String::new(),
-                    key_file: None,
-                });
-            let wanted = crate::keepass::Path::parse(&reference.path)?;
-            let file = provider.path.clone();
-            // The derivation is deliberately slow — a second or more of Argon2 — so it runs off
-            // the reactor and cannot stall another job's request.
-            tokio::task::spawn_blocking(move || crate::keepass::resolve(&file, &password, &wanted))
-                .await
-                .map_err(|error| {
-                    AerieError::Storage(format!("the KeePass read did not finish: {error}"))
-                })?
-                .map(SecretValue::new)
-        }
-        Kind::Env => std::env::var(&reference.path)
-            .map(SecretValue::new)
-            .map_err(|_| {
-                AerieError::Invalid(format!(
-                    "the environment holds no variable named {:?}",
-                    reference.path
-                ))
-            }),
-        Kind::Manual => Err(AerieError::Invalid(
-            "a manual provider is answered by the owner, not by the resolver".to_owned(),
-        )),
-    }
-}
-
-fn lookup(text: &str, path: &str) -> Result<SecretValue> {
+/// Returns the value behind one `key=value` line.
+pub(crate) fn lookup_value(text: &str, path: &str) -> Result<SecretValue> {
     secrets::lookup_key(text, path)
         .map(SecretValue::new)
         .ok_or_else(|| AerieError::NotFound(format!("the key {path:?} in the secret file")))
 }
 
-fn read_plain_file(path: &str) -> Result<String> {
+pub(crate) fn read_plain_file(path: &str) -> Result<String> {
     let metadata =
         std::fs::metadata(path).map_err(|e| AerieError::Storage(format!("read {path}: {e}")))?;
     if metadata.len() > MAX_FILE_BYTES {
@@ -377,7 +279,7 @@ fn read_plain_file(path: &str) -> Result<String> {
     std::fs::read_to_string(path).map_err(|e| AerieError::Storage(format!("read {path}: {e}")))
 }
 
-fn read_age_file(path: &str, identity: &SecretValue) -> Result<String> {
+pub(crate) fn read_age_file(path: &str, identity: &SecretValue) -> Result<String> {
     let identity = age::x25519::Identity::from_str(identity.expose())
         .map_err(|error| AerieError::Config(format!("the age identity is not valid: {error}")))?;
     let file =
@@ -423,6 +325,7 @@ pub async fn check(pool: &AnyPool, sealer: &SecretStore, name: &str) -> Result<H
     Ok(status)
 }
 
+/// Checks one provider through the interface, and never resolves a value.
 async fn check_one(
     provider: &secrets::Provider,
     sealer: &SecretStore,
@@ -430,83 +333,21 @@ async fn check_one(
 ) -> Result<()> {
     let sealed = secrets::sealed_credential(pool, &provider.name).await?;
     let credential = sealed.map(|sealed| sealer.open(&sealed)).transpose()?;
-    match provider.kind {
-        Kind::Age => {
-            let identity = credential
-                .ok_or_else(|| AerieError::Config("the provider holds no identity".to_owned()))?;
-            read_age_file(&provider.path, &identity).map(|_| ())
-        }
-        Kind::LocalFile | Kind::Env => Ok(()),
-        // A manual provider has nothing outward to reach: the owner answers each request, so a
-        // check proves the record and no more.
-        Kind::Manual => Ok(()),
-        Kind::Vault => crate::vault::health(&provider.host).await,
-        Kind::AwsSecretsManager => {
-            // As with Azure: a check cannot prove a credential without a request that the
-            // provider bills for, so it proves the record instead.
-            if provider.host.is_empty() {
-                return Err(AerieError::Config(
-                    "the provider has no endpoint, so nothing can reach it".to_owned(),
-                ));
-            }
-            let credential = credential
-                .ok_or_else(|| AerieError::Config("the provider holds no credential".to_owned()))?;
-            crate::aws::Credential::parse(credential.expose())?;
-            Ok(())
-        }
-        Kind::GcpSecretManager => {
-            // As with Azure and AWS: a check cannot prove a service account without an
-            // assertion that Google signs a token for, so it proves the record.
-            if provider.host.is_empty() {
-                return Err(AerieError::Config(
-                    "the provider has no endpoint, so nothing can reach it".to_owned(),
-                ));
-            }
-            let credential = credential
-                .ok_or_else(|| AerieError::Config("the provider holds no credential".to_owned()))?;
-            crate::gcp::Credential::parse(credential.expose())?;
-            Ok(())
-        }
-        Kind::AzureKeyVault => {
-            // A health request would mint a token, which is a billable and auditable event at the
-            // provider, and the vault has no endpoint that answers a credential without doing
-            // work. A complete record is what a check can prove: a host, and a credential that
-            // parses as the three facts it must hold.
-            if provider.host.is_empty() {
-                return Err(AerieError::Config(
-                    "the provider has no vault host, so nothing can reach it".to_owned(),
-                ));
-            }
-            let credential = credential
-                .ok_or_else(|| AerieError::Config("the provider holds no credential".to_owned()))?;
-            crate::azure::Credential::parse(credential.expose())?;
-            Ok(())
-        }
-        Kind::Bitwarden | Kind::OnePassword => {
-            // Neither has an unauthenticated health endpoint, and a request that guessed a
-            // path would read a secret to prove a token. A check can prove that the record is
-            // complete; the first resolve proves the token, and its refusal is recorded.
-            if provider.host.is_empty() {
-                return Err(AerieError::Config(
-                    "the provider has no host, so nothing can reach it".to_owned(),
-                ));
-            }
-            credential.ok_or_else(|| {
-                AerieError::Config("the provider holds no access token".to_owned())
-            })?;
-            Ok(())
-        }
-        Kind::Keepass => {
-            // A check proves what it can afford: that the database is there and is the format
-            // this build reads. The password is proved by the first resolve.
-            if provider.path.is_empty() {
-                return Err(AerieError::Config(
-                    "the provider has no database path, so nothing can reach it".to_owned(),
-                ));
-            }
-            crate::keepass::check_file(&provider.path)
-        }
+    if provider.kind.needs_credential() && credential.is_none() {
+        return Err(AerieError::Config(
+            "the provider holds no credential".to_owned(),
+        ));
     }
+    if provider.kind == Kind::Manual {
+        // The owner answers each request, so a check proves the record and no more.
+        return Ok(());
+    }
+    let backend = crate::secret_provider::provider_for(provider, credential)?;
+    // Reachability first, then the credential. Neither resolves a value.
+    backend.health().await?;
+    let reach = backend.verify().await?;
+    tracing::debug!(provider = %provider.name, proved = reach.proved, "the provider check answered");
+    Ok(())
 }
 
 fn error_class(error: &AerieError) -> String {
@@ -930,6 +771,103 @@ mod tests {
             .unwrap();
         assert_eq!(status, HealthStatus::Ok, "{health:?}");
         assert_eq!(health.status, HealthStatus::Ok);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_control_refuses_before_the_backend_is_reached() {
+        // The provider points at a port nothing listens on. If a refusal were decided by the
+        // backend, the error would be a connection failure; each message below is the rule that
+        // ran first, which is the property the interface exists to keep.
+        let store = Store::open_memory().await.unwrap();
+        let sealer = sealer();
+        let sealed = sealer.seal("token").unwrap();
+        for (name, allowed, limit) in [
+            ("rule-disabled", vec!["DB".to_owned()], 30),
+            ("rule-allowlist", Vec::new(), 30),
+            ("rule-budget", vec!["DB".to_owned()], 1),
+        ] {
+            secrets::create(
+                store.pool(),
+                &NewProvider {
+                    name,
+                    kind: Kind::Vault,
+                    auth_mode: "",
+                    sealed_credential: &sealed,
+                    path: "",
+                    host: "127.0.0.1:1",
+                    allowed_vaults: &allowed,
+                    allowed_items: &[],
+                    rate_limit_per_min: limit,
+                    created_by: None,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        secrets::set_enabled(store.pool(), "rule-disabled", false, None)
+            .await
+            .unwrap();
+
+        let reference = "secret://rule-disabled/DB/password";
+        let error = resolve(store.pool(), &sealer, reference, None, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("disabled"), "{error}");
+
+        let error = resolve(
+            store.pool(),
+            &sealer,
+            "secret://rule-allowlist/DB/password",
+            None,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("allowlist"), "{error}");
+
+        // The budget allows one call. The first one reaches the backend and fails to connect,
+        // which is the proof that the second one did not reach it.
+        let error = resolve(
+            store.pool(),
+            &sealer,
+            "secret://rule-budget/DB/password",
+            None,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("refused"), "{error}");
+        let error = resolve(
+            store.pool(),
+            &sealer,
+            "secret://rule-budget/DB/password",
+            None,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("rate limit"), "{error}");
+
+        // Every refusal wrote its own row, and no row claims a resolution.
+        let reasons: Vec<String> = sqlx::query_scalar(
+            "SELECT detail_json FROM audit_events WHERE action = 'secret.refused'",
+        )
+        .fetch_all(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(reasons.len(), 4, "{reasons:?}");
+        let resolved: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_events WHERE action = 'secret.resolved'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(resolved, 0);
         store.close().await;
     }
 

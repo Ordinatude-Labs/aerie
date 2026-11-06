@@ -117,6 +117,40 @@ fn message(body: &[u8]) -> String {
     format!(": {text}")
 }
 
+/// The Bitwarden backend as [`crate::secret_provider::SecretProvider`] sees it.
+pub struct Provider {
+    /// The `host:port` from the provider record.
+    pub host: String,
+    /// The access token, opened from the provider's stored credential.
+    pub token: SecretValue,
+}
+
+impl crate::secret_provider::SecretProvider for Provider {
+    fn kind(&self) -> aerie_store::secrets::Kind {
+        aerie_store::secrets::Kind::Bitwarden
+    }
+
+    fn resolve<'a>(&'a self, path: &'a str) -> crate::secret_provider::Answer<'a, SecretValue> {
+        Box::pin(async move { resolve(&self.host, &self.token, path).await })
+    }
+
+    fn verify(&self) -> crate::secret_provider::Answer<'_, crate::secret_provider::Reach> {
+        // Neither Bitwarden nor 1Password has an unauthenticated health endpoint, and a request
+        // that guessed a path would read a secret to prove a token.
+        Box::pin(async move {
+            if self.host.is_empty() {
+                return Err(AerieError::Config(
+                    "the provider has no host, so nothing can reach it".to_owned(),
+                ));
+            }
+            Ok(crate::secret_provider::Reach {
+                proved: "the record holds a host and a token; the token is proved by the first \
+                         resolve",
+            })
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

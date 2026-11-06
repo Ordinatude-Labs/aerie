@@ -466,6 +466,42 @@ fn message(body: &[u8]) -> String {
     format!(": {text}")
 }
 
+/// The Google Cloud Secret Manager backend as
+/// [`crate::secret_provider::SecretProvider`] sees it.
+pub struct Provider {
+    /// The endpoint from the provider record.
+    pub host: String,
+    /// The service account, opened from the stored credential.
+    pub credential: SecretValue,
+}
+
+impl crate::secret_provider::SecretProvider for Provider {
+    fn kind(&self) -> aerie_store::secrets::Kind {
+        aerie_store::secrets::Kind::GcpSecretManager
+    }
+
+    fn resolve<'a>(&'a self, path: &'a str) -> crate::secret_provider::Answer<'a, SecretValue> {
+        Box::pin(async move { resolve(&self.host, &self.credential, path).await })
+    }
+
+    fn verify(&self) -> crate::secret_provider::Answer<'_, crate::secret_provider::Reach> {
+        // A check cannot prove a service account without an assertion that Google signs a token
+        // for, so it proves the record instead.
+        Box::pin(async move {
+            if self.host.is_empty() {
+                return Err(AerieError::Config(
+                    "the provider has no endpoint, so nothing can reach it".to_owned(),
+                ));
+            }
+            Credential::parse(self.credential.expose())?;
+            Ok(crate::secret_provider::Reach {
+                proved: "the record holds an endpoint and a service account; the account is \
+                         proved by the first resolve",
+            })
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

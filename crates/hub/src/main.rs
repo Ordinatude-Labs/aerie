@@ -41,6 +41,7 @@ mod prompt;
 mod provider;
 mod scheduler;
 mod secret_leases;
+mod secret_provider;
 mod secrets;
 mod session;
 mod setup;

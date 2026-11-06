@@ -345,6 +345,41 @@ fn message(body: &[u8]) -> String {
     format!(": {text}")
 }
 
+/// The Azure Key Vault backend as [`crate::secret_provider::SecretProvider`] sees it.
+pub struct Provider {
+    /// The vault host from the provider record.
+    pub host: String,
+    /// The tenant, client identifier, and client secret, opened from the stored credential.
+    pub credential: SecretValue,
+}
+
+impl crate::secret_provider::SecretProvider for Provider {
+    fn kind(&self) -> aerie_store::secrets::Kind {
+        aerie_store::secrets::Kind::AzureKeyVault
+    }
+
+    fn resolve<'a>(&'a self, path: &'a str) -> crate::secret_provider::Answer<'a, SecretValue> {
+        Box::pin(async move { resolve(&self.host, &self.credential, path).await })
+    }
+
+    fn verify(&self) -> crate::secret_provider::Answer<'_, crate::secret_provider::Reach> {
+        // A health request would mint a token, which is a billable and auditable event at the
+        // provider. A complete record is what a check can prove.
+        Box::pin(async move {
+            if self.host.is_empty() {
+                return Err(AerieError::Config(
+                    "the provider has no vault host, so nothing can reach it".to_owned(),
+                ));
+            }
+            Credential::parse(self.credential.expose())?;
+            Ok(crate::secret_provider::Reach {
+                proved: "the record holds a host and three credential fields; the token is \
+                         proved by the first resolve",
+            })
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

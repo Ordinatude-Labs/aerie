@@ -38,7 +38,7 @@
 
 use std::io::Read as _;
 
-use aerie_core::{AerieError, Result};
+use aerie_core::{AerieError, Result, SecretValue};
 use aes::cipher::{BlockDecryptMut as _, KeyInit as _, KeyIvInit as _};
 use zeroize::Zeroize as _;
 
@@ -1102,6 +1102,53 @@ fn exactly<const N: usize>(data: &[u8], what: &str) -> Result<[u8; N]> {
             data.len()
         ))
     })
+}
+
+/// The KeePass backend as [`crate::secret_provider::SecretProvider`] sees it.
+pub struct Provider {
+    /// The database path from the provider record.
+    pub path: String,
+    /// The database password and key file, parsed from the stored credential.
+    pub password: Credential,
+}
+
+impl crate::secret_provider::SecretProvider for Provider {
+    fn kind(&self) -> aerie_store::secrets::Kind {
+        aerie_store::secrets::Kind::Keepass
+    }
+
+    fn resolve<'a>(&'a self, path: &'a str) -> crate::secret_provider::Answer<'a, SecretValue> {
+        Box::pin(async move {
+            let wanted = Path::parse(path)?;
+            let file = self.path.clone();
+            let password = self.password.clone();
+            // The derivation is deliberately slow — a second or more of Argon2 — so it runs off
+            // the reactor and cannot stall another job's request.
+            tokio::task::spawn_blocking(move || crate::keepass::resolve(&file, &password, &wanted))
+                .await
+                .map_err(|error| {
+                    AerieError::Storage(format!("the KeePass read did not finish: {error}"))
+                })?
+                .map(SecretValue::new)
+        })
+    }
+
+    fn verify(&self) -> crate::secret_provider::Answer<'_, crate::secret_provider::Reach> {
+        // A check proves what it can afford: that the database is there and is the format this
+        // build reads. The password is proved by the first resolve.
+        Box::pin(async move {
+            if self.path.is_empty() {
+                return Err(AerieError::Config(
+                    "the provider has no database path, so nothing can reach it".to_owned(),
+                ));
+            }
+            check_file(&self.path)?;
+            Ok(crate::secret_provider::Reach {
+                proved: "the database is present and is the format this build reads; the \
+                         password is proved by the first resolve",
+            })
+        })
+    }
 }
 
 #[cfg(test)]

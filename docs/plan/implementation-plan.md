@@ -4443,6 +4443,7 @@ notification channel, and where fuzzing runs — are decided in
 | 230 | A job's leader could be killed and reaped as a daemon in the moment between `spawn` and its registration, so the job lost its exit status and was reported `failed`. | A leader is a direct child that leads its own process group, which is exactly what the daemon sweep looks for; the registry is what tells them apart, and the pid only exists after `spawn` returns. In that window another job ending in the same agent could find the leader, kill it, and reap it, and the `child.wait()` at the end of the run then failed with `ECHILD`: the resume test failed intermittently with a missing status and passed alone. `daemon::spawning` and `daemon::spawned` count the jobs between spawn and registration, and `daemons` returns nothing while the count is non-zero, so a sweep that runs in the window waits instead of guessing. The agent suite is 328 tests with the resume test in it, twice in a row. | 7.49.195, 7.49.204 |
 | 231 | The Phase 12 row said FreeBSD was "closed as unprovable", which is a decision wearing a status, and `scripts/acceptance.sh` claimed support for a platform nothing can build. | The row's own sentence is the decision, but a reader cannot tell a closed decision from work waiting for a host. The checks: only `x86_64-unknown-linux-gnu` is installed; `cargo check --target x86_64-unknown-freebsd -p aerie-core` stops with `can't find crate for 'core'`; `clang --target=…` fails on `bits/libc-header-start.h` because there is no FreeBSD sysroot, and the bundled SQLite in `libsqlite3-sys` needs a C compiler for the target; the tree has no `cfg(target_os = "freebsd")`; and every control FreeBSD would need already refuses by name at run time, because the sandbox, the egress namespace, the container runtime, and the display backend are Linux features. [ADR 0027](../decisions/0027-freebsd-is-not-a-supported-platform.md) records the decision, the row says `done on Windows; FreeBSD is out of scope, by decision`, and `scripts/acceptance.sh` refuses FreeBSD with one line naming the missing controls and the ADR, before it builds. The Windows half is unchanged. | 7.49.203 |
 | 223 | A resumed job was killed as `cancelled` at once, because the second race read the same cancel that froze it; and a freeze of a job with no egress allowlist failed on an unprivileged agent, so no hold was ever written. | The first draft cloned the caller's `watch` receiver for each race. The cancel that froze the job stays in the channel, so a clone made after the freeze still held it, `wait_for_cancel` returned `Cancel::Unclassified` on the resumed job's first poll, and the group was killed: the test reported `signal: Some(9), cancelled: true, chunks: 1`. The receiver now travels through `race` and comes back with the version it saw (`borrow_and_update`), and the second race waits for the next send. A finished `JoinHandle` is never polled again (`is_finished`), the select is `biased` toward the streams, and a resumed job gets `timeout - (elapsed - held)`, because the frozen time is the owner's and not the job's. The freeze's revoke step ran `nft` for every job, but a table exists only for an `allowlist` policy: as a non-root agent the revoke was refused, `freeze_before_kill` returned no report, and the lane kept no evidence at all. `freeze::NoEgress` is the revoke for a job with no table, chosen from the job's `NetworkPolicy`. The grace watchdog asked `Child::try_wait` whether the leader had exited, and that reaps it: the `child.wait()` at the end of the run then failed with `ECHILD` and the job's status was reported as unknown. Before a resume this almost never happened, because the streams close first; after a resume the leader exits while its group still holds the pipe, so the watchdog won. `leader_has_exited` reads `/proc` and treats a zombie as exited, so the final wait is the only waiter. | 7.49.195 |
+| 227 | [ADR 0016](../decisions/0016-secret-provider-interface.md) decided one secret provider interface and the resolver was a match over eleven kinds, so the decision had no code behind it. | `crates/hub/src/secret_provider.rs` holds the trait — `kind`, `resolve`, `verify`, and `health` — and every backend module implements it for a `Provider` that owns the host and the opened credential. `provider_for` is the only constructor, `manual` is refused by name, and the enabled flag, the allowlist, the minute budget, and the opened credential are checked in `secrets::resolve` before it is called, so a backend cannot skip one. `a_control_refuses_before_the_backend_is_reached` points a Vault provider at a closed port and asserts the refusal from each rule before the backend is reached. | 7.49.199 |
 
 
 
@@ -12402,6 +12403,31 @@ failed, 1 ignored, on Windows 11.
 **What reopens it.** A FreeBSD host with a compiler, a linker, a sysroot, and a reason to run an agent there — and a
 decision about which controls it would have instead. Until then, the row is `done on Windows; FreeBSD is out of
 scope, by decision`, which is a sentence a reader can act on.
+
+#### 7.49.199 The decision that named an interface and got a match
+
+[ADR 0016](../decisions/0016-secret-provider-interface.md) decided one interface with four methods and
+one backend behind each. The resolver did not have one. `crates/hub/src/secrets.rs` matched the eleven
+kinds in `read` and again in `check_one`. Each arm decided for itself what a request was, and the
+decision lived only in the record.
+
+**The interface.** `crates/hub/src/secret_provider.rs` holds `SecretProvider`: `kind`, `resolve`,
+`verify`, and `health`. Every backend module implements it for a small `Provider` that owns the host and
+the opened credential. `provider_for` is the only constructor of a provider, and `manual` is refused by
+name, because the owner answers it and the resolver does not.
+
+**`provider_for` is the security property.** A backend cannot be reached without the record that the
+controls were checked against. The enabled flag, the allowlist, and the minute budget refuse in
+`secrets::resolve` before `provider_for` is called. The sealed credential is opened and checked there
+too, and a kind that needs one refuses `unconfigured` without one. A `SecretValue` has no `Serialize`,
+`Display`, or `Clone` implementation. Its `Debug` prints a placeholder, so a backend cannot put a
+value in a log line by accident.
+
+**What proves it.** `a_control_refuses_before_the_backend_is_reached` creates three Vault providers that
+point at `127.0.0.1:1`, a port nothing listens on. It asserts a refusal that names the disabled flag, a
+refusal that names the allowlist, and a refusal that names the rate limit. The first budget call reaches
+the backend and fails to connect, which proves that the second call did not reach it. The test also
+asserts four `secret.refused` rows and no `secret.resolved` row.
 
 #### 7.49.204 The moment a job looked like a daemon
 
