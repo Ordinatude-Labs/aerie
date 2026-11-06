@@ -1,6 +1,6 @@
 # 0029: The mobile track is dropped for this version because no host here can build a client
 
-Status: accepted. This record closes a row and carries no code.
+Status: reopened by [ADR 0030](0030-native-desktop-app.md). The shared-UI option it did not have now exists; whether the artefacts can be built from this host is a separate question.
 
 Parent: [docs/README.md](../README.md).
 

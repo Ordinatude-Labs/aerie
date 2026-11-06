@@ -1,0 +1,75 @@
+// Aerie's five surfaces, drawn natively.
+//
+// No HTML, no CSS, no browser engine: this file is compiled into the binary and rendered by the
+// software renderer, so a reply from the hub cannot script the client (ADR 0030).
+
+export component AppWindow inherits Window {
+    title: "Aerie";
+    width: 1180px;
+    height: 800px;
+    background: #15181d;
+
+    in-out property <int> page: 0;
+    in-out property <string> status-line: "Connecting to the hub…";
+
+    VerticalLayout {
+        // The header: the product name and the surfaces.
+        Rectangle {
+            height: 64px;
+            background: #1b1f26;
+            HorizontalLayout {
+                padding-left: 24px;
+                padding-right: 24px;
+                alignment: start;
+                spacing: 8px;
+
+                Text {
+                    text: "Aerie";
+                    color: #e8eaed;
+                    font-size: 22px;
+                    vertical-alignment: center;
+                }
+
+                Rectangle { width: 24px; }
+
+                for label[idx] in ["Status", "Chat", "Security", "Teams", "Secrets"] : Rectangle {
+                    width: 116px;
+                    height: 40px;
+                    border-radius: 8px;
+                    background: page == idx ? #2b313b : transparent;
+                    Text {
+                        text: label;
+                        color: page == idx ? #ffffff : #9aa4b2;
+                        font-size: 16px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    TouchArea {
+                        clicked => { page = idx; }
+                    }
+                }
+            }
+        }
+
+        // The surface.
+        Rectangle {
+            background: #15181d;
+            VerticalLayout {
+                alignment: start;
+                padding: 32px;
+                spacing: 16px;
+                Text {
+                    text: page == 0 ? "Status" : page == 1 ? "Chat" : page == 2 ? "Security" : page == 3 ? "Teams" : "Secrets";
+                    color: #e8eaed;
+                    font-size: 28px;
+                }
+                Text {
+                    text: status-line;
+                    color: #9aa4b2;
+                    font-size: 15px;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+}

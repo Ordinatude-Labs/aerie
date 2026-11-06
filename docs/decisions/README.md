@@ -36,6 +36,7 @@ An ADR records one decision, its context, and its consequences. A decision that 
 | [0027](0027-freebsd-is-not-a-supported-platform.md) | FreeBSD is not a supported platform in this version | accepted |
 | [0028](0028-phase-7-track-dropped.md) | The Phase 7 optional track is dropped for this version | accepted |
 | [0029](0029-mobile-track-dropped.md) | The mobile track is dropped for this version because no host here can build a client | accepted |
+| [0030](0030-native-desktop-app.md) | The desktop application is in scope, and it is native Rust without a webview | accepted |
 
 ## Format
 

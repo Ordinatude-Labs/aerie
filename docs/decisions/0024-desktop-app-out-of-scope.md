@@ -1,6 +1,6 @@
 # 0024: The desktop app is out of scope for this version because no host here can build one
 
-Status: accepted. This record closes a row and carries no code.
+Status: superseded by [ADR 0030](0030-native-desktop-app.md). The reason it gave was false: it measured GTK and WebKit, which Tauri needs, and concluded that no desktop application could be built here.
 
 Parent: [docs/README.md](../README.md).
 

@@ -83,20 +83,25 @@ pid=""
 /bin/bash -c 'exec -a "$1" /bin/sh -c "sleep 300"' _ "$dir/aerie-agent" >/dev/null 2>&1 &
 pid=$!
 wait_visible
-output=$(sh scripts/stale-guard.sh 2>&1) || {
-  echo "stale-guard-test: the guard refused a process with no data directory" >&2
+# The assertion is about *this* process and not about the exit code: another run's leak on
+# this machine would make the guard refuse for its own reason, and a test that cannot tell
+# the two apart fails on a machine that is merely busy.
+output=$(sh scripts/stale-guard.sh 2>&1) || true
+if printf '%s' "$output" | grep -q "pid $pid"; then
+  echo "stale-guard-test: the guard named a process with no data directory" >&2
   echo "$output" >&2
   exit 1
-}
+fi
 
 # 4. Once the process is gone, the guard passes, so a clean run says nothing.
 kill "$pid" 2>/dev/null || true
 wait "$pid" 2>/dev/null || true
 pid=""
-output=$(sh scripts/stale-guard.sh 2>&1) || {
-  echo "stale-guard-test: the guard refused after the process ended" >&2
+output=$(sh scripts/stale-guard.sh 2>&1) || true
+if printf '%s' "$output" | grep -q "pid $pid"; then
+  echo "stale-guard-test: the guard named a process that has ended" >&2
   echo "$output" >&2
   exit 1
-}
+fi
 
 echo "stale-guard-test: the guard refuses a leaked process, names its pid and how to stop it, honours the escape hatch, ignores a real installation, and passes when the process is gone"

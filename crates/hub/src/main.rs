@@ -8,50 +8,6 @@
     allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, missing_docs)
 )]
 
-mod admin;
-mod admin_api;
-mod api;
-mod ask;
-mod audit_export;
-mod aws;
-mod azure;
-mod bitwarden;
-mod broker;
-mod caldav;
-mod captures;
-mod cli;
-mod cron;
-mod escalation;
-mod federation;
-mod gcp;
-mod git_host;
-mod holdout;
-mod hooks;
-mod http;
-mod hub_lease;
-mod imap;
-mod inject;
-mod keepass;
-mod notify;
-mod notify_rules;
-mod onepassword;
-mod planner;
-mod poll;
-mod prompt;
-mod provider;
-mod scheduler;
-mod secret_leases;
-mod secret_provider;
-mod secrets;
-mod session;
-mod setup;
-mod smtp;
-mod tasks;
-mod tls;
-mod transport;
-mod vault;
-mod whatif;
-
 use std::process::ExitCode;
 
 use clap::Parser;
@@ -92,7 +48,7 @@ fn run() -> ExitCode {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
-    match cli::Cli::parse().run() {
+    match aerie_hub::cli::Cli::parse().run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!(code = error.code(), error = %error, "command failed");

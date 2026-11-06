@@ -1,0 +1,59 @@
+//! The Aerie hub as a library.
+//!
+//! The binary in `main.rs` is the command line. This crate root exists so that a second
+//! front end — the native desktop application — can start the same hub in its own process
+//! instead of shelling out to a command, which is what a person setting the product up
+//! should never have to do (ADR 0030).
+//!
+//! Nothing about the safety of the system changes with the caller: every module below
+//! enforces its own controls, and the desktop front end reaches the hub through the same
+//! API surface a remote client uses, on loopback.
+
+#![cfg_attr(
+    test,
+    allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, missing_docs)
+)]
+
+pub mod admin;
+pub mod admin_api;
+pub mod api;
+pub mod ask;
+pub mod audit_export;
+pub mod aws;
+pub mod azure;
+pub mod bitwarden;
+pub mod broker;
+pub mod caldav;
+pub mod captures;
+pub mod cli;
+pub mod cron;
+pub mod escalation;
+pub mod federation;
+pub mod gcp;
+pub mod git_host;
+pub mod holdout;
+pub mod hooks;
+pub mod http;
+pub mod hub_lease;
+pub mod imap;
+pub mod inject;
+pub mod keepass;
+pub mod notify;
+pub mod notify_rules;
+pub mod onepassword;
+pub mod planner;
+pub mod poll;
+pub mod prompt;
+pub mod provider;
+pub mod scheduler;
+pub mod secret_leases;
+pub mod secret_provider;
+pub mod secrets;
+pub mod session;
+pub mod setup;
+pub mod smtp;
+pub mod tasks;
+pub mod tls;
+pub mod transport;
+pub mod vault;
+pub mod whatif;

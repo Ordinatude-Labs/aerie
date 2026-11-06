@@ -3,6 +3,7 @@ resolver = "3"
 members = [
   "crates/agent",
   "crates/core",
+  "crates/desktop",
   "crates/eval",
   "crates/hub",
   "crates/installer",
@@ -28,6 +29,7 @@ publish = false
 
 [workspace.dependencies]
 aerie-core = { path = "crates/core", version = "0.0.0" }
+aerie-hub = { path = "crates/hub", version = "0.0.0" }
 aerie-protocol = { path = "crates/protocol", version = "0.0.0" }
 aerie-policy = { path = "crates/policy", version = "0.0.0" }
 aerie-store = { path = "crates/store", version = "0.0.0" }
