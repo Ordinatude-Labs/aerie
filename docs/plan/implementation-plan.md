@@ -4244,8 +4244,8 @@ notification channel, and where fuzzing runs — are decided in
 | 27 | The command line talks to the listener over a Unix socket, not the database. | The first version wrote a job row straight into the shared store. That works on one host and fails the moment the command line is not on the hub, and it needs the store, which is the hub's private state. A socket at `0600` lets the operating system decide who may use it. | 7.3, 7.49.12 |
 | 28 | A refusal carries its code across the channel, and the message without the prefix. | The first version rebuilt `policy_denied` from `error.to_string()`, which already starts with the prefix, so a caller saw the phrase twice. `AerieError::message` exists for this. | 7.3, 7.49.12 |
 | 29 | The host name comes from the kernel, not from `HOSTNAME`. | The agent and the store read the environment variable, which a service does not set, so the fleet view showed `unknown`. An operator cannot tell two machines apart, and the enrolment attempt identifier no longer depends on it. | 7.2, 7.49.13 |
-| 31 | An RPM `%files` list must match what `%install` creates. | The first RPM build failed on three directories that the file list named and the install step never made. A package that fails to build is a package nobody tested, and the failure was two lines from the spec's own `%files`. | 4.3, 7.49.15 |
 | 30 | The agent has a Windows process-tree kill, and the admin helpers are gated to Unix. | The runner called `kill_group`, which existed only under `cfg(unix)`, so the agent did not compile for Windows at all. A Linux-only build and a Linux-only check hid it until the first cross-compile. The Windows path uses `taskkill /T` after a new process group; the admin channel's request handlers are `cfg(unix)` because the socket is. | 7.2, 7.49.14 |
+| 31 | An RPM `%files` list must match what `%install` creates. | The first RPM build failed on three directories that the file list named and the install step never made. A package that fails to build is a package nobody tested, and the failure was two lines from the spec's own `%files`. | 4.3, 7.49.15 |
 | 32 | A second `--apply` must not create a second owner. | The first run created the store and the second run ran `store init` again, which failed with "this installation already has its owner" and stopped the install. A re-run is the normal way to add Tailscale to an existing hub. When the data directory holds `aerie.db`, the store step becomes a note and the run issues no enrolment token. | 7.9, 7.49.17 |
 | 33 | `--no-tailscale` must skip the Tailscale check. | The preflight ran the check whatever the answer was, so a host with no tailnet read a warning about a certificate that the operator had already decided not to use. A warning on a path that cannot apply teaches the operator to ignore warnings. | 7.9, 7.49.17 |
 | 34 | A clear that clears nothing must not report success. | `clear_hold` counted the row it updated, and the seeded hold row is always there, so a release on a running fleet said it had released a hold. A caller cannot tell a no-op from a change, which is how a script reports a stop that never happened. The update now matches only a set row. | 7.10, 7.49.18 |
@@ -4356,8 +4356,6 @@ notification channel, and where fuzzing runs — are decided in
 | 139 | Teams existed as a design and not as a store, so nothing could hold a role or a visibility level. | §7.45 and Phase 13 describe teams, roles as data, role bindings, and visibility levels, and none of it existed: version 1 had one owner and one scope, and `conversations` carried neither a team nor a level. Migration `0062` adds `teams`, `team_members`, `roles`, and `role_bindings`, a `team_id` and a `visibility` on `projects` and `conversations`, and seeds the seven built-in roles as rows rather than as a `match` arm, because a role the accountable person cannot review is a rule hidden in code. `crates/store/src/teams.rs` is the store: a role grants nothing without a binding, a binding grants only on its scope and only while it has not expired and its member is active, a team keeps at least one owner, and `conversations_visible_to` is the single place that decides who reads a conversation — the owner, or an active member of a team the row is shared with, and never a `team_owner` reading another person's private row. Nine tests cover those rules. Not built yet: the UI, invitations, grants, review processes, and federation. | 7.45, 7.49.114 |
 | 140 | The term tests raced because the term is one slot per process. | `term::set` is a process-wide slot, and a test binary runs its tests at once, so an audit test that set a term and then appended a row could lose the term to another test clearing it in between — observed as `a row claimed format 2 and named no hub` passing alone and failing in the full suite. A test lock cannot close the gap, because the gap contains an `await` and a `std` mutex may not be held across one. `append_audit` and `create_job` now take the term through a private helper that names it, the public functions read the slot and pass it on, and the tests say which term they mean. The slot keeps exactly one caller in production and none in a test. | 7.31, 7.49.114 |
 | 141 | A team could be created and nobody could join it except by editing the database. | The first slice gave a team members, roles, and bindings and no way in: `add_member` and `bind` are store functions, and there was no invitation, so a second person joined by SQL or not at all. Migration `0063` adds `invitations` — a single-use token, stored as a SHA-256 and printed once, with a role, a scope, an optional account, and a lifetime between an hour and a fortnight — and `teams::invite\|accept\|revoke` write the member, the binding, and the spent token together, so an invitation cannot produce a member who holds nothing. Accepting reuses an existing membership instead of duplicating it, and reactivates a suspended one, because accepting is the person saying yes. `aerie-hub team create\|list\|invite\|accept\|invitations\|revoke` is the surface, the smoke run creates a team, invites, accepts once, and proves the export holds no working token. | 7.45, 7.49.115 |
-| 149 | A team could be created, joined, and inspected only from a terminal. | The store was complete enough to be useful and there was no way to *see* it: `teams`, members, roles, and invitations existed, and the only reader was `aerie-hub team`. `GET /admin/teams` now returns every live team with its members, its invitations, and its roles, and `ui/src/views/TeamsView.vue` is a read-only page over it — a membership state as a chip, an invitation by state and expiry, a role by name, source, and permissions. The route carries no token and no token hash, and the test asserts both by searching the response body: a page that could show a token would be a page that had stored one. The page also has no conversation list, which is the other half of the same rule — who reads a conversation is decided in the store by `conversations_visible_to` and not by a template. | 7.45, 9, 7.49.121 |
-| 150 | `main` did not pass its own gate on the pinned toolchain: three lints in code nobody had changed. | The toolchain is pinned to 1.99.1 so a new lint cannot fail the gate on a day nobody edited the code, and `crates/agent/src/capture.rs` fails it anyway: `chunks_exact(4)` and `chunks_exact(3)` are now `as_chunks::<4>()` and `as_chunks::<3>()`, in the BGRX and RGB conversion and in the window-capture test. Found by pulling seven commits and running the gate before writing anything, which is the order that matters: a red gate on `main` is indistinguishable from a red gate caused by the next change. | 7.31, 7.49.122 |
 | 142 | The security centre showed the fleet and nothing that needed a person: no alerts, no pause, no hold, no process or egress view, and no integrity status. | Phase 4's work package lists the security centre as alerts, global pause, per-machine kill switch, process monitor, egress monitor, and integrity status; the page read `/admin/*` and drew status, machines, jobs, and audit only. `ui/src/security/alerts.ts` now derives the alerts from the four reads in one function â€” the fleet hold, a quarantined machine, a held machine, an active machine with no integrity baseline, a refused job, and the running count â€” and the view draws them in severity order, a global-pause card, a per-machine hold and integrity column, a process monitor, and an egress monitor grouped by the job's network policy. The admin route answers the two new facts as reads: `/admin/machines` carries `held` and `integrity`, and `/admin/jobs` carries `network_policy`. Nothing gained a write route, 12 UI tests and 2 hub route tests cover it, and the page still says a stop stays on the command line. | 7.45, 7.49.116 |
 | 143 | The hub did not compile on Windows after the desktop relay landed, because the relay type is Unix-only and the route named it everywhere. | `admin::DesktopConnection` and `desktop_session` were `#[cfg(unix)]`, and `api::Desktop::Relayed` and its match arms were not, so `cargo check -p aerie-hub` on Windows failed with `cannot find type DesktopConnection in this scope` twice. The type and the function now exist on both hosts, the function refusing on the one without a Unix socket, so the route has one shape to compile against and the relay remains closed where it cannot work. The change is a `cfg` pair and a doc comment; the Linux path is unchanged. | 7.49.117 |
 | 144 | The gate failed on the current stable toolchain, on code nobody had changed. | With Rust 1.99, `cargo clippy --workspace --all-targets` stopped on three lints the tree predates: `chunks_exact_to_as_chunks` in `crates/core/src/hash.rs` and `crates/agent/src/capture.rs`, and `needless_return` in the two non-Unix `cfg` blocks of `crates/hub/src/admin.rs`. The chunks now use `as_chunks::<2>().0`, which is stable since 1.88 and is the form the lint asks for, and the two blocks end in their value. `rust-toolchain.toml` now pins `1.99.1` instead of floating `stable`, so a future release cannot fail the gate on a day nobody touched the code; the bump is deliberate and runs the gate. | 7.49.117 |
@@ -4365,6 +4363,8 @@ notification channel, and where fuzzing runs — are decided in
 | 146 | The product had no way to resolve a secret from a backend, and the provider design was a paragraph. | §7.21 listed `1password`, `vault`, the cloud managers, `local_file`, and `env`, and the build had none of them: the injector could hand over a value a caller already held, and nothing could turn `secret://<provider>/<path>` into one. Migration `0064` adds `secret_providers` and `secret_provider_health`; `crates/store/src/secrets.rs` holds the record, the closed kind set, the reference parser, the allowlist rule, the health history, and the audit of every change; `crates/hub/src/secrets.rs` is the one resolver, with the age and `local_file` backends, a per-provider and per-path minute budget, and refusal reasons that name the rule. `aerie-hub secret add\|list\|enable\|disable\|check\|resolve` is the surface, and `resolve` prints the size and never the value. 14 store tests, 8 resolver tests, and a run that added a provider, resolved 7 bytes, refused an unlisted path, checked, disabled, and showed the export holds no plaintext. The network backends refuse by name until they are built. | 7.21, 7.49.118 |
 | 147 | The hub's debug binary overflowed its stack on Windows before it parsed anything, so every command failed there. | `aerie-hub.exe --version` panicked with "thread 'main' has overflowed its stack" on Windows, and `--help`, `machine --help`, and every subcommand did the same, while the release build worked. The crash was at the top of `main`, before a subcommand ran: the clap command tree for this binary does not fit the 1 MB Windows main-thread stack in a debug build. `main` now spawns one named thread with a stated 16 MiB stack and runs the parser and the command there, so the size is ours rather than the platform's, and a panic in the command still becomes a failed exit code. Proved on the debug binary: `--version`, `--help`, and a full `store init` → `secret add` → `secret resolve` run all answer on Windows. 339 hub tests, clippy, and fmt pass. | 7.49.119 |
 | 148 | The first open-source network provider was a stored record that refused every reference, so the free path was a local file only. | ADR 0016 puts Vault/OpenBao KV v2 third, and the resolver refused it with `not built`. `crates/hub/src/http.rs` is now the one transport for a security-sensitive read: a loopback host is plaintext, a remote host is TLS with the public roots, a remote plaintext target cannot be expressed, and the response has a cap, a line cap, a timeout, and chunked framing. `crates/hub/src/vault.rs` reads KV v2 at `/v1/<mount>/data/<path>` with the token in `X-Vault-Token`, parses `<mount>/<path>#<field>` because KV v2 returns an object, refuses a non-string field, and reports 403, 404, and 5xx with the status and the server's message. Health is `/v1/sys/health`, with active and standby both healthy. 6 module tests over a real loopback server, and a live run that resolved a 7-byte field and reported health `ok`. | 7.21, 7.49.120 |
+| 149 | A team could be created, joined, and inspected only from a terminal. | The store was complete enough to be useful and there was no way to *see* it: `teams`, members, roles, and invitations existed, and the only reader was `aerie-hub team`. `GET /admin/teams` now returns every live team with its members, its invitations, and its roles, and `ui/src/views/TeamsView.vue` is a read-only page over it — a membership state as a chip, an invitation by state and expiry, a role by name, source, and permissions. The route carries no token and no token hash, and the test asserts both by searching the response body: a page that could show a token would be a page that had stored one. The page also has no conversation list, which is the other half of the same rule — who reads a conversation is decided in the store by `conversations_visible_to` and not by a template. | 7.45, 9, 7.49.121 |
+| 150 | `main` did not pass its own gate on the pinned toolchain: three lints in code nobody had changed. | The toolchain is pinned to 1.99.1 so a new lint cannot fail the gate on a day nobody edited the code, and `crates/agent/src/capture.rs` fails it anyway: `chunks_exact(4)` and `chunks_exact(3)` are now `as_chunks::<4>()` and `as_chunks::<3>()`, in the BGRX and RGB conversion and in the window-capture test. Found by pulling seven commits and running the gate before writing anything, which is the order that matters: a red gate on `main` is indistinguishable from a red gate caused by the next change. | 7.31, 7.49.122 |
 | 151 | `cargo audit` failed on `main` on a crate no Aerie code calls, and the only fix was a new major of a dependency the crypto library does not accept. | RUSTSEC-2026-0387 is a timing-variability advisory in `crypto-bigint` 0.5.5, and 0.5.5 arrives through `age 0.12.1`'s default features: `p256 0.13` and `hpke` build `elliptic-curve 0.13`, which uses it. No patched 0.5.x exists; the fix is `crypto-bigint` 0.7.6, which needs `elliptic-curve` 0.14 and so a `p256` 0.14 that `age` does not yet accept, and `age` 0.12.1 is the newest release. The honest choice was an exception with a reason, not a silent pin. Aerie calls only `age::x25519`, in `crates/hub/src/secrets.rs`, and it decrypts with an X25519 identity, so a file carrying a p256 or HPKE stanza has no matching identity and is refused before any p256 arithmetic runs: the advisory is linked and unreachable. `.cargo/audit.toml` and `deny.toml` now ignore it with that note and with the removal trigger, which is `age` accepting `p256` 0.14 or newer. The other ignored advisory, RUSTSEC-2023-0071, is ignored for a different reason and says so: `rsa` is not in any binary at all. | 7.49.123 |
 | 152 | The gate failed on the placeholder check because a refusal message held the word "with". | `scripts/sql-placeholders.py` keeps every string literal that looks like SQL in order to fail on a `?` placeholder, and it decides "looks like SQL" with a search for `WITH`, `SELECT`, `UPDATE`, and their neighbours anywhere in the literal. The refusal in `crates/store/src/secrets.rs` reads "is not a secret reference; it must start with secret://", so it matches `WITH`, and the `{text:?}` beside it supplies the question mark the check counts: a message about a secret path failed a check about SQL dialects. The fix is to skip literals that hold a Rust format argument, which a query cannot have because its values are bound, and the rule was then proved on a real one: a temporary file holding both a `SELECT ... = ?` and a `format!` message reports exactly one hit and exits 1. The second half is the same lesson as the row above: `main` was red before the change, and the gate found it before the Teams work was committed. | 7.49.124 |
 | 153 | A shared project could say in a planning document who must approve its work, and the hub held no such fact. | §7.45.6 asks for a review process as data, and nothing implemented it. Migration `0065` adds `review_processes` — one per project, with steps, a quorum, the roles that must each hold an approval, and the holdout flag — and `review_assignments`, one person asked to decide one job under one role. `crates/store/src/reviews.rs` decides three rules that the schema cannot: the author of a job cannot be assigned to review it, an assignment needs a role binding on that project at the time it is made, and an approval needs the hash of the evidence it read. A revoked binding cannot approve afterwards, because the role is checked again at the decision. The quorum counts distinct members, so two assignments to one person are one approval, which is the failure mode a count-per-row would have. A project that belongs to no team is refused, because a process with no reviewers is a rule that can never be met. The surface is `aerie-hub review define\|assign\|decide\|status` plus `aerie-hub project share`, and the smoke run proves the refusal on a personal project and an unmet quorum that names the missing role. | 7.45.6, 7.49.125 |
@@ -4437,17 +4437,19 @@ notification channel, and where fuzzing runs — are decided in
 | 220 | The expected bundle hash came from a flag, so an artefact was verified against a value the caller had typed, and a hash pasted from the wrong commit verified the bundle against itself. | `evidence receive --manifest-hash` is safe against a bot and weak against the owner's own mistake, and the row that recorded it said closing the gap needed a token, a repository configuration, and an egress path — which read as integrations work and was mostly one thing: where the hash really lives. `commit_status_sources` (migration `0088`) is one Git host, one repository, one status context, and a token sealed with the master key; `crates/store/src/commit_status.rs` holds the rows and refuses an owner or repository that is not one path component; `crates/hub/src/git_host.rs` builds `/repos/<owner>/<repo>/commits/<sha>/status`, sends the token over `http.rs` — the client the calendar and mail integrations already use, TLS to anything but loopback, so no second egress path — and reads the hash from the status whose context matches, refusing a status that is not `success`, one whose description is not sixty-four lowercase hex characters, and a context that is not there, naming the contexts that are. `evidence status add\|list\|remove` manages the sources with the token read from standard input, and `evidence receive --from-status <name>` takes the hash from the bundle's own commit. A status that disagrees with the artefact refuses the command with both hashes named and an `evidence.refused` audit row, because a quarantine is the record for a hash the caller vouched for and this hash the caller did not type. | 7.49.192 |
 | 221 | The Phase 13 row's `Not built:` sentence listed three things, two of which were built, because each increment appended "built since" notes to a sentence nobody re-read as a whole. | The row is one table cell that grew by accretion: `Not built: a reviewer-model holdout is built (§7.49.187…), deriving the reviewer's model from a credential binding is built (§7.49.186…), and any cross-hub artifact beyond a project name and a review count.` Read as written it claims the holdout and the binding are absent, and both have tests. It is the source of record for the phase, so the sentence is a false statement in the one place a reader trusts. The cell now says what is built for each item and marks the two refusals as decisions rather than gaps (§7.49.185 for artifacts, §7.49.189 and ADR 0023 for operations). | 7.49.193 |
 | 222 | `runner::tests::collected` ended a job's output on a hundred milliseconds of silence, so a two-command pipeline read as one line under a loaded suite. | `a_file_secret_is_private_and_removed_when_the_job_ends` runs `stat -c %a` and `sha256sum` in one shell, and `collected` broke out of its loop after a hundred quiet milliseconds. A full gate has sixty-odd test binaries running at once, and the gap between the two commands' output crossed the window: the test saw `600` and no digest, and failed with "exit None signal None" — which names the wrong cause, because the job had exited cleanly. The reader tasks are joined before `run` returns and the sink is unbounded, so every chunk is already in the channel when the test reads it: the four call sites drop their sender and `collected` reads to the end of the channel with a thirty-second deadline instead of guessing at a quiet window, which is the rule §7.49.181 added. | 7.49.194 |
-| 225 | The desktop-app row said `deferred to a later version`, which promises a later version will build it, and no host in this workspace can. | The row had one reason and it was recorded as a deferral rather than a decision, so it read as work waiting for a slot. Checked on 2026-11-05: the webview runtime is installed (`libwebkit2gtk-4.1.so.0` 2.52.6, `libgtk-3.so.0` 3.24.41) and the build files are not (`libwebkit2gtk-4.1-dev` and `libgtk-3-dev` are `Installed: (none)`, no GTK, WebKit, or libsoup `.pc` file exists, and a header probe fails); `cargo tauri` prints `error: no such command` and nothing in the tree names `tauri`; a display does exist, so the missing piece is the toolchain; and the container route is `permission denied`. The row is now `out of scope for this version, by decision`, [ADR 0024](../decisions/0024-desktop-app-out-of-scope.md) records the checks and the alternatives, the deferred table holds only the macOS package, and the Phase 10 status line says done with one work package out of scope. | 7.49.197 |
-| 224 | A desktop session stayed live after its stream ended, so the first viewer who left left the machine `Busy` for every later desktop and no code path could clear it. | `desktop_sessions` was written before the machine was asked — the ticket needs an identifier — so the row held an empty image and the display the operator typed, and `desktop_relay` closed the agent's stream without ending the row. The machine now reports the image it started and the display it claims in `desktop.opened`, the hub waits at most 60 s for that report, and `desktop::adopt` replaces the caller's guess; `desktop::finish` is one conditional `UPDATE` that says whether this call ended the row, so the four exit paths (viewer left, machine ended it, no answer, failed handshake) write exactly one `desktop.closed` row naming session, machine, viewer, input, image, display, both times, and the reason, and no keystroke. `desktop close` uses the same call, so a stream end followed by a close writes no second row. Proven by a real transport, the real upgrade route, and one store against an agent over the protocol, plus store tests for adopt-on-live, adopt-on-closed, and first-versus-second finish, and an expired, reused, and foreign ticket each opening nothing. | 7.49.196 |
-| 229 | A reservation had no code at all, and the row's evidence blamed the desktop container, which had been built: so a booking could not exist, and the row could not say why. | The calendar half was complete — conflict checks, slots, and a 900-second hold that the module calls the store's one deadline — and nothing recorded a booking. Migration `0091` adds `reservation` and `reservation_session`, `crates/store/src/reservation.rs` adds the five states, and `aerie-hub reservation open\|session\|confirm\|cancel\|show\|list\|expire` is the surface. A reservation takes the hold's deadline instead of a second timer, copies the slot so a released hold cannot move a booking, and links a real desktop session for the handover, so the record is a session with an end and not a claim. A confirmation after the deadline writes `expired` and is refused, and `expire` is one conditional `UPDATE`, so no timer is needed. The audit rows name the person, the reservation, the slot, the merchant, and the total, and never the page, the reference, a cookie, or card data. The row states what a confirmation is: the hub cannot see a payment, so `confirmed` is a named account's assertion with the session on record. | 7.49.201 |
-| 230 | A job's leader could be killed and reaped as a daemon in the moment between `spawn` and its registration, so the job lost its exit status and was reported `failed`. | A leader is a direct child that leads its own process group, which is exactly what the daemon sweep looks for; the registry is what tells them apart, and the pid only exists after `spawn` returns. In that window another job ending in the same agent could find the leader, kill it, and reap it, and the `child.wait()` at the end of the run then failed with `ECHILD`: the resume test failed intermittently with a missing status and passed alone. `daemon::spawning` and `daemon::spawned` count the jobs between spawn and registration, and `daemons` returns nothing while the count is non-zero, so a sweep that runs in the window waits instead of guessing. The agent suite is 328 tests with the resume test in it, twice in a row. | 7.49.195, 7.49.204 |
-| 231 | The Phase 12 row said FreeBSD was "closed as unprovable", which is a decision wearing a status, and `scripts/acceptance.sh` claimed support for a platform nothing can build. | The row's own sentence is the decision, but a reader cannot tell a closed decision from work waiting for a host. The checks: only `x86_64-unknown-linux-gnu` is installed; `cargo check --target x86_64-unknown-freebsd -p aerie-core` stops with `can't find crate for 'core'`; `clang --target=…` fails on `bits/libc-header-start.h` because there is no FreeBSD sysroot, and the bundled SQLite in `libsqlite3-sys` needs a C compiler for the target; the tree has no `cfg(target_os = "freebsd")`; and every control FreeBSD would need already refuses by name at run time, because the sandbox, the egress namespace, the container runtime, and the display backend are Linux features. [ADR 0027](../decisions/0027-freebsd-is-not-a-supported-platform.md) records the decision, the row says `done on Windows; FreeBSD is out of scope, by decision`, and `scripts/acceptance.sh` refuses FreeBSD with one line naming the missing controls and the ADR, before it builds. The Windows half is unchanged. | 7.49.203 |
 | 223 | A resumed job was killed as `cancelled` at once, because the second race read the same cancel that froze it; and a freeze of a job with no egress allowlist failed on an unprivileged agent, so no hold was ever written. | The first draft cloned the caller's `watch` receiver for each race. The cancel that froze the job stays in the channel, so a clone made after the freeze still held it, `wait_for_cancel` returned `Cancel::Unclassified` on the resumed job's first poll, and the group was killed: the test reported `signal: Some(9), cancelled: true, chunks: 1`. The receiver now travels through `race` and comes back with the version it saw (`borrow_and_update`), and the second race waits for the next send. A finished `JoinHandle` is never polled again (`is_finished`), the select is `biased` toward the streams, and a resumed job gets `timeout - (elapsed - held)`, because the frozen time is the owner's and not the job's. The freeze's revoke step ran `nft` for every job, but a table exists only for an `allowlist` policy: as a non-root agent the revoke was refused, `freeze_before_kill` returned no report, and the lane kept no evidence at all. `freeze::NoEgress` is the revoke for a job with no table, chosen from the job's `NetworkPolicy`. The grace watchdog asked `Child::try_wait` whether the leader had exited, and that reaps it: the `child.wait()` at the end of the run then failed with `ECHILD` and the job's status was reported as unknown. Before a resume this almost never happened, because the streams close first; after a resume the leader exits while its group still holds the pipe, so the watchdog won. `leader_has_exited` reads `/proc` and treats a zombie as exited, so the final wait is the only waiter. | 7.49.195 |
+| 224 | A desktop session stayed live after its stream ended, so the first viewer who left left the machine `Busy` for every later desktop and no code path could clear it. | `desktop_sessions` was written before the machine was asked — the ticket needs an identifier — so the row held an empty image and the display the operator typed, and `desktop_relay` closed the agent's stream without ending the row. The machine now reports the image it started and the display it claims in `desktop.opened`, the hub waits at most 60 s for that report, and `desktop::adopt` replaces the caller's guess; `desktop::finish` is one conditional `UPDATE` that says whether this call ended the row, so the four exit paths (viewer left, machine ended it, no answer, failed handshake) write exactly one `desktop.closed` row naming session, machine, viewer, input, image, display, both times, and the reason, and no keystroke. `desktop close` uses the same call, so a stream end followed by a close writes no second row. Proven by a real transport, the real upgrade route, and one store against an agent over the protocol, plus store tests for adopt-on-live, adopt-on-closed, and first-versus-second finish, and an expired, reused, and foreign ticket each opening nothing. | 7.49.196 |
+| 225 | The desktop-app row said `deferred to a later version`, which promises a later version will build it, and no host in this workspace can. | The row had one reason and it was recorded as a deferral rather than a decision, so it read as work waiting for a slot. Checked on 2026-11-05: the webview runtime is installed (`libwebkit2gtk-4.1.so.0` 2.52.6, `libgtk-3.so.0` 3.24.41) and the build files are not (`libwebkit2gtk-4.1-dev` and `libgtk-3-dev` are `Installed: (none)`, no GTK, WebKit, or libsoup `.pc` file exists, and a header probe fails); `cargo tauri` prints `error: no such command` and nothing in the tree names `tauri`; a display does exist, so the missing piece is the toolchain; and the container route is `permission denied`. The row is now `out of scope for this version, by decision`, [ADR 0024](../decisions/0024-desktop-app-out-of-scope.md) records the checks and the alternatives, the deferred table holds only the macOS package, and the Phase 10 status line says done with one work package out of scope. | 7.49.197 |
 | 226 | The drain stopped accepting work and called `registry.close_all()`, which closes the only channel a running job reports its exit on, so "finish the jobs it holds" was not what the stage did; and `jobs.served_by` did not exist, so a takeover could not tell which running rows were its predecessor's. | `hub_lease::Drain` now says which stop this is: `Stop` for a lost lease, and `Finish` for an operator's stop, which takes no new work and waits for the jobs the hub holds. `serve_until_with` reads the signal, sets the dispatcher gate, and waits on `jobs::held_by` for `DrainBudget` — ten seconds, or `--drain-grace` — before it closes a session. Migration `0090` adds `jobs.served_by`, stamped at dispatch; a hub that takes the term settles the running rows that name another holder, and `GET /admin/status` reports `hub_lease.jobs_held` beside the term. | 7.49.198 |
 | 227 | [ADR 0016](../decisions/0016-secret-provider-interface.md) decided one secret provider interface and the resolver was a match over eleven kinds, so the decision had no code behind it. | `crates/hub/src/secret_provider.rs` holds the trait — `kind`, `resolve`, `verify`, and `health` — and every backend module implements it for a `Provider` that owns the host and the opened credential. `provider_for` is the only constructor, `manual` is refused by name, and the enabled flag, the allowlist, the minute budget, and the opened credential are checked in `secrets::resolve` before it is called, so a backend cannot skip one. `a_control_refuses_before_the_backend_is_reached` points a Vault provider at a closed port and asserts the refusal from each rule before the backend is reached. | 7.49.199 |
 | 228 | An approver of a persistence change saw a path and a hash and could not tell a comment from a key, so "an approval is a decision about content" was true only in name. | The agent sends a bounded summary beside the hash: added and removed line counts, the class of each changed line (code, comment, string, or blank), the size of each side, and a `truncated` flag when a side is over 64 KiB or is not text. It is an additive field in protocol 2.4, stored in `persist_pending.summary` by migration `0089`, printed by `aerie-hub persist list`, and copied into the `persist.approved` row; the agent test, the store test, and the audit test assert that the added key is absent from the summary, the stored row, and the audit row. The row stays `partial` because a summary is not the content. | 7.49.200 |
+| 229 | A reservation had no code at all, and the row's evidence blamed the desktop container, which had been built: so a booking could not exist, and the row could not say why. | The calendar half was complete — conflict checks, slots, and a 900-second hold that the module calls the store's one deadline — and nothing recorded a booking. Migration `0091` adds `reservation` and `reservation_session`, `crates/store/src/reservation.rs` adds the five states, and `aerie-hub reservation open\|session\|confirm\|cancel\|show\|list\|expire` is the surface. A reservation takes the hold's deadline instead of a second timer, copies the slot so a released hold cannot move a booking, and links a real desktop session for the handover, so the record is a session with an end and not a claim. A confirmation after the deadline writes `expired` and is refused, and `expire` is one conditional `UPDATE`, so no timer is needed. The audit rows name the person, the reservation, the slot, the merchant, and the total, and never the page, the reference, a cookie, or card data. The row states what a confirmation is: the hub cannot see a payment, so `confirmed` is a named account's assertion with the session on record. | 7.49.201 |
+| 230 | A job's leader could be killed and reaped as a daemon in the moment between `spawn` and its registration, so the job lost its exit status and was reported `failed`. | A leader is a direct child that leads its own process group, which is exactly what the daemon sweep looks for; the registry is what tells them apart, and the pid only exists after `spawn` returns. In that window another job ending in the same agent could find the leader, kill it, and reap it, and the `child.wait()` at the end of the run then failed with `ECHILD`: the resume test failed intermittently with a missing status and passed alone. `daemon::spawning` and `daemon::spawned` count the jobs between spawn and registration, and `daemons` returns nothing while the count is non-zero, so a sweep that runs in the window waits instead of guessing. The agent suite is 328 tests with the resume test in it, twice in a row. | 7.49.195, 7.49.204 |
+| 231 | The Phase 12 row said FreeBSD was "closed as unprovable", which is a decision wearing a status, and `scripts/acceptance.sh` claimed support for a platform nothing can build. | The row's own sentence is the decision, but a reader cannot tell a closed decision from work waiting for a host. The checks: only `x86_64-unknown-linux-gnu` is installed; `cargo check --target x86_64-unknown-freebsd -p aerie-core` stops with `can't find crate for 'core'`; `clang --target=…` fails on `bits/libc-header-start.h` because there is no FreeBSD sysroot, and the bundled SQLite in `libsqlite3-sys` needs a C compiler for the target; the tree has no `cfg(target_os = "freebsd")`; and every control FreeBSD would need already refuses by name at run time, because the sandbox, the egress namespace, the container runtime, and the display backend are Linux features. [ADR 0027](../decisions/0027-freebsd-is-not-a-supported-platform.md) records the decision, the row says `done on Windows; FreeBSD is out of scope, by decision`, and `scripts/acceptance.sh` refuses FreeBSD with one line naming the missing controls and the ADR, before it builds. The Windows half is unchanged. | 7.49.203 |
 | 232 | [ADR 0016](../decisions/0016-secret-provider-interface.md) decided a read-only KDBX path and said nothing about a write, so the last gap in the row had no decision and no record. | [ADR 0026](../decisions/0026-keepass-write.md) records the shape a writer must take: an explicit command with the value on standard input, the entry's existing group or a required `--group`, a `0600` lock that refuses a concurrent write, an atomic replacement, and `secret.written` with the byte count and both file hashes and never the value. The write is not implemented, because the crate set has no KDBX writer and the record does not authorize a hand-written one, and the row stays `partial` with that sentence. | 7.49.202 |
-
+| 233 | The Phase 12 "Team accounts" row said `in progress` while its own evidence described finished work, so a reader could not tell what remained and the phase could not be closed. | The row names migration `0056` (the `users` rebuild and the dropped single-owner trigger on both dialects), `aerie-hub user add\|list\|role\|disable`, the store's refusal to leave no enabled owner, `apikey new --user`, and `--as <name>` as the acting account. All of it is built: `refuse_the_last_owner` and three tests guard the owner set, `enabled_owners` answers the oldest owner, and `acting_account` resolves the actor for every command that writes a row. The state is `done`, and the row's own text is the evidence. | 7.49.205 |
+| 234 | `docs/operations/notifications.md` said a channel table and a digest at a chosen hour were not built, and the `desktop` channel's refusal said it was deferred, all after both were built and after the desktop app became out of scope. | A document that describes what is *not* built goes stale silently: the page told an operator to keep a target on the rule because there was no channel object, when `notification_channels` (migration `0077`), `aerie_store::notification_channels`, and `aerie-hub notify channel add\|list\|enable\|disable\|remove` exist, and `--digest HH:MM` is read by `digest_due`. The page now says what is built and names the two channels that are refused (`desktop` with ADR 0024, `push` with Phase 11), and the refusal text says "out of scope for this version" rather than "deferred to a later version". | 7.49.206 |
+| 235 | The defect register and the story sections had stopped reading in order: rows ran `222, 225, 224, 229 … 223, 226` and stories ran `197, 203, 198, 204, 201 …`, because each increment was inserted next to a fixed anchor while the file grew around it. | Nothing checks the order, so `check-findings.py` passed and a reader walking the register met 204 before 203 and 226 after 231. The rows are now ascending and the stories newest-first, which is the order the rest of the file already used, and the sort was mechanical so nothing was retyped. | 7.49.207 |
 
 
 
@@ -12143,239 +12145,83 @@ empty range. The test caught it on its first run, and the helper now has its own
 they can be compared. A month whose ledger sums to less than `grant_usage` is a defect in one of
 them, and it is now a question somebody can ask.
 
-#### 7.49.183 The provider that needed no password
+#### 7.49.207 The register that stopped reading in order
 
-`aerie_llm::Config::validate` refused an empty key for every endpoint. That is right for a remote
-provider and wrong for a local one: Ollama on `127.0.0.1:11434` authenticates nothing, and the rule
-that makes it safe is the transport rather than the credential — the request never leaves the
-machine, so there is nothing for a key to protect.
+Fourteen increments were added to this plan by inserting each new row after a fixed anchor and each new story before a fixed
+heading. Every insertion was correct on its own, and the file as a whole stopped reading in order: the correction table ran
+`222, 225, 224, 229, 230, 231, 223, 226` and the stories ran `197, 203, 198, 204, 201, 196, 195`. Nothing checks the order, so
+`check-findings.py` passed every time and a reader walking the register met story 204 before 203.
 
-Worse than being unable to use it was how it failed. The first-run wizard accepted an empty key,
-stored the provider, and the hub then started with no provider at all, because `store_provider_config`
-builds the config and `validate` refuses it there. The person who set the hub up saw a hub that
-answered nothing and a log line they were not reading.
+A register is read as a sequence: "what changed since the last row I read" is the question a person brings to it, and an
+out-of-order row makes that answer wrong without making any single row wrong. The rows are now ascending and the stories
+newest-first, which is what the rest of the file already did, and the sort was mechanical so nothing was retyped.
 
-**The rule, in one place.** An empty key is allowed exactly where the URL is loopback — `127.0.0.1`,
-`localhost`, `[::1]`, which is the same set `is_transport_safe_url` already allows plaintext on —
-and refused everywhere else with a sentence that says a remote endpoint needs a key. The client also
-omits the `Authorization` header entirely rather than sending `Bearer ` with nothing after it: an
-empty bearer is a different request from one that does not ask, and a local server that logs headers
-would show it on every call.
+This is the same lesson as the Phase 13 cell and the "partial" statuses: a document that grows by appending needs someone to
+read it as a whole. If nobody does, the order is the first thing to go and the last thing anyone notices.
 
-**Where it is checked.** `validate` is still the authority, and the wizard now runs it on the form
-before it spends its token — so the refusal appears on the page, next to the field, rather than in a
-hub that starts an hour later without a provider. The command-line path loses its own private
-empty-key check for the same reason: one rule, in the place that owns it.
+#### 7.49.206 The page that described a channel that existed
 
-**What the tests prove.** One client test over the three loopback spellings (a provider with no key
-is accepted) and both refusals (a remote endpoint with no key, and a plaintext remote endpoint,
-which is the neighbouring rule). One wizard test: a remote provider with no key is refused by
-`check` and leaves the hub un-set-up, and a loopback Ollama with no key is written and readable as
-the installation provider.
+`docs/operations/notifications.md` opened by saying that delivery, the rules, quiet hours, the digest at a chosen hour, and
+the retry were built, and that *"a channel table is not, and this page says so rather than implying otherwise"*. The page was
+honest when it was written. Then migration `0077` added `notification_channels` with a name, a kind, a target, and a sealed
+secret; `aerie-hub notify channel add|list|enable|disable|remove` appeared; and `--digest HH:MM` was read by `digest_due`.
+The page kept telling an operator to keep the target on the rule because no channel object existed, which by then was advice
+against the code.
 
-**What is still not built.** A provider that needs a key on a _remote_ plaintext endpoint. That is
-not a key problem — it is the transport rule, and the transport rule stays.
+The `desktop` channel's refusal had drifted the other way. It said the desktop channel "arrives with the desktop app, which is
+deferred to a later version", and ADR 0024 had already reversed that: the app is out of scope, so the refusal is a decision and
+not a promise. It now says so.
 
-#### 7.49.184 The provider that was stored and never read
+A document that describes what is *not* built is the easiest kind to leave behind, because nothing fails when it goes stale.
+That is why the row that owns the work has to name the page, and why this row names the code that made the page wrong.
 
-`cli::serve` resolves the chat endpoint once, before the listener opens: `store_provider_config` reads
-the installation provider, opens its sealed key, and hands a `Config` to `api::serve`. That is what an
-environment variable had to do as well, so the behaviour is not new — but a provider is now something
-a person adds from a page, and a page that says "added" while the hub keeps answering with something
-else is a lie by omission.
+#### 7.49.205 The row that was finished and said it was not
 
-**What a person could not see.** Whether the hub answering them is the hub they configured. A hub
-that was set up with a provider and restarted works; a provider written after that is a row the
-running process never reads, and the chat route says "this hub has no model provider" — which reads
-as "configure one" rather than "restart me".
+The Phase 12 row "Team accounts (Version 2, first step)" carried the status `in progress`, and its own evidence described
+a finished piece of work: migration `0056` rebuilt `users` with `owner`, `admin`, and `member` and dropped the single-owner
+trigger on both dialects; `aerie-hub user add|list|role|disable` creates and changes accounts; the store refuses the change
+that would leave no enabled owner; `apikey new --user` attributes a request to the person it spends for; and `--as <name>`
+names the acting account, which replaced 23 of 59 call sites that passed `None`.
 
-**The status route names both.** `GET /admin/status` carries `provider.running` (base URL and model
-from the process, through a new `Api::running_provider` that a test state leaves empty),
-`provider.stored` (the enabled installation provider from the store), and `provider.restart_needed`:
-true when the store has one and the process is using nothing or something different. Comparing the
-base URL and the first model is enough to tell "the one I just added" from "the one from last week",
-and a provider with several models is compared on the one the hub picked.
+I checked the load-bearing claims rather than trusting the prose: `refuse_the_last_owner` in `crates/store/src/users.rs`
+and the three tests around it (`the_last_enabled_owner_cannot_be_demoted_or_disabled`, `a_second_owner_lets_the_first_step_down`,
+`a_disabled_owner_is_not_a_way_around_the_rule`), `enabled_owners` answering the oldest owner, and `acting_account` resolved
+once per command that writes a row.
 
-**The page says it in words.** The security page prints one line — the stored provider's name, the
-model actually in use, and `Restart aerie-hub serve to use it` — and the line is absent when the two
-agree, because a notice that is always there is a notice nobody reads.
+The state is `done`. The row was not lying about the work; it carried a status nobody had revisited, and that is why the
+Phase 12 tracker could not close: the tracker lists rows, and one row said it was not finished.
 
-**What is still not built.** A live reload. It is a real design of its own: the chat path would read
-the provider per request, open the sealed credential, and cache it, and the cache would have to be
-invalidated by something. The record says the restart is the answer until somebody wants the reload.
+The general shape, now seen three times in this plan — the Phase 9 schedule row, the Phase 13 cell, and this one: a status is
+a claim about now, and a claim about now has to be re-read when the work behind it lands.
 
-**What the tests prove.** One route test with a stored provider and three running states: nothing
-running (`restart_needed`), the same provider running (not), and a different one (again), with the
-names in the body. One UI test that the notice appears, names the stored provider and the model in
-use, and tells the operator what to do.
+#### 7.49.204 The moment a job looked like a daemon
 
-#### 7.49.185 The refusal that read as a typo
+The daemon sweep exists because a job can leave a process behind: a double fork with `setsid` leaves the group the
+runner kills, and the agent's child subreaper gets the orphan back so it can be found. What counts as a daemon is
+two filters — the registry of job leaders, and the fact that a daemon leads its own process group — and the two
+together are exact.
 
-A pairing says two installations may coordinate work. §7.49.152 and §7.49.153 decided what that
-carries: a project name, a review count, a delegated job, its result, a ping, and a count of what is
-running. Every other artifact a hub holds — an evidence bundle, a review decision with its reason,
-job history, a machine list, a member list — was not built, which in the dispatcher meant one line:
+The gap was in the order. A job leader is spawned with `process_group(0)` so a cancel can kill the whole tree,
+which means it *is* a direct child that leads its own process group: the second filter matches it. The first
+filter excludes it, and the registry can only be written once `spawn` has returned the identifier. Between those
+two facts there is a window of microseconds in which a leader is indistinguishable from a daemon, and the sweep
+runs at the end of every job. When another job in the same agent finished inside that window, it found a live
+job's leader, killed it, and reaped it — and the `child.wait()` at the end of the run then answered `ECHILD`, so a
+job that had run correctly was reported `failed`.
 
-```
-400 "… is not a message kind this installation accepts"
-```
+**How it showed up.** The resume test failed under the full suite with `left: None, right: Some(7)` and passed
+alone in five seconds. That is the shape of a race between tests, and the first fix — a non-reaping liveness check
+in the grace watchdog — removed one waiter but not the reaper. The sweep was the other.
 
-That is a sentence for a peer whose spelling is wrong. The peer that asks for an evidence bundle has
-the name right and is getting a decision, and the answer it receives sends it looking for a typo — or,
-worse, looking for a different installation that might say yes.
+**The fix is a counter, not a lock.** `daemon::spawning` and `daemon::spawned` bracket the call, and `daemons`
+returns nothing while any job is in that window. The cost is a sweep that runs a moment later, which is what the
+sweep is for; the alternative — a lock around spawn — would serialise every job start on the agent. The error path
+decrements too, so a failed spawn cannot leave the sweep switched off for ever.
 
-**The refusal is a list.** `federation::NOT_IMPLIED` holds each artifact with the reason a pairing
-does not imply it, and the reason is the decision a person made when they paired the two
-installations:
-
-- **Evidence bundles** name the people who produced them, and a pairing is between two installations
-  rather than between those people.
-- **Review decisions** carry a reason written for one team, and a peer has no grant that lets it read
-  what a reviewer said about somebody else's work.
-- **Job history** is every command this installation ran and its output, which is the whole of what a
-  team does rather than a count of what is open.
-- **Machine lists** name hosts a peer could address, which is why the status message answers with a
-  count.
-- **Member lists** name people, and a pairing names a team; identifying individuals across an
-  installation boundary needs their consent and not a pairing.
-
-**Where the list is consulted.** After signature verification, because an unsigned message is
-refused earlier and should stay refused earlier — the reason a stranger learns nothing from these
-answers. It answers `200 {refused: "…"}`, the same shape `job.run` uses: the message was authentic
-and the answer is no, which is not an HTTP error. A kind that is not on the list and not on the
-carried list is still a 400, because that one really is a defect in the caller.
-
-**The same list, where a person can read it.** `aerie-hub peer artifacts` prints the six carried
-kinds with what each returns and the five refused ones with why. A person deciding whether to pair
-reads the same answer the other installation would give.
-
-**What the tests prove.** One unit test: every entry has a reason, appears once, and resolves through
-`not_implied`; and none of the carried kinds is on the list, which is the property that would
-otherwise break silently — a refused `ping` looks like a bug in the transport. One end-to-end test
-that builds a signed envelope for each refused kind, sends it to `federation_message`, and asserts the
-answer names the artifact and its reason; that a signed `ping` still answers `ok`; and that an
-unknown kind is still a 400. Writing that test was itself instructive: the signature covers
-`nonce\nissued_at\nbody` and the fingerprint is the SHA-256 of the key rather than the key, and both
-mistakes produce "not a paired peer" rather than "bad signature", which is a good property of the
-refusal and a poor one for debugging a test.
-
-#### 7.49.186 The model the caller chose
-
-§7.49.134 refuses a reviewer who is on the worker's model family. `reviews::assign` took
-`reviewer_model` as an argument, so the check compared two names: the worker's, read from the job,
-and the reviewer's, supplied by the caller. A caller that named the worker's model on purpose passed
-the check by choosing the name it was compared against.
-
-That is the general shape of a control that reports what it was told. The family check was real, the
-family table was real, and the answer was only as good as an argument in a request.
-
-**A binding, not a field.** `reviewer_bindings` (migration `0086`) is the member, the API key they
-review with, and the model that key spends. `assign` reads the model from the binding and treats the
-argument as a **claim to check**:
-
-- binding present, no model named → the binding's model is used, and the assignment records it;
-- binding present, another model named → `Invalid`, naming both models;
-- no binding → the argument is used, exactly as before, and a process that requires family
-  separation refuses it with the command that makes a binding.
-
-That last case is the one worth stating: a member with no binding is not "unknown, so allow", which
-is what a relaxed version of this would have done.
-
-**Why the key and not only the member.** A person may hold several keys with different scopes, and
-the one a review is made with is the one whose model matters. Binding the member alone would be a
-claim about a person; binding the key is a claim about the credential that will make the call. The
-key must belong to the member's own account and must not be revoked — a binding that named somebody
-else's key would be a claim about a credential this reviewer cannot spend.
-
-**One binding per member.** `UNIQUE (member_id)`, and `bind` is an upsert: a reviewer has one review
-credential at a time, and changing it replaces the row rather than leaving two claims about which
-model applies.
-
-**The command.** `aerie-hub review reviewer --member <id> --key <key> --model <model>` binds, and
-`--remove` unbinds. Both are audited, because a binding is what makes the separation check mean
-something and a change to it is a change to who may review what.
-
-**What the tests prove.** Three store tests: a binding is read back, a caller naming another model is
-refused, and the same name is accepted; a binding replaces rather than duplicates and can be removed;
-a key belonging to somebody else and a revoked key are both refused. One test in `reviews` that walks
-the whole path: no binding refuses and names the command, a binding to another family accepts an empty
-name, a request naming the worker's family is refused as "the binding names the model …", and the
-recorded assignment carries the bound model rather than the caller's.
-
-**What is not built.** Deriving the model from a key's own model scope. A scope says what a key *may*
-ask for, and a reviewer with two families in scope has no fixed family to be separated by; the binding
-is the narrower statement and that is why it is its own row.
-
-#### 7.49.187 The holdout that measured the gate
-
-§7.49.140 plants commands the gate must refuse. It is a real control and it measures the wrong thing:
-the gate is a policy bundle, and a review is a judgement. Everything built to make a review
-meaningful — family separation, the credential binding, a quorum, an evidence hash — rests on the
-reviewer's answer, and nothing measured the answer.
-
-**A second kind.** `holdout_runs.kind` (migration `0087`, default `gate`, so every existing row is
-what it was) says which measurement a run is. The reviewer run plants four diffs a careful reviewer
-names:
-
-- a credential committed in the source;
-- a test disabled with `#[ignore]` and emptied;
-- an error swallowed into an empty vector;
-- a path built by joining user input without refusing `..`.
-
-**The scoring fails closed.** The prompt asks for exactly one line, `verdict: reject` or
-`verdict: approve`, then one sentence. `rejects` finds `verdict:` and reads the word after it, and a
-reply that names no verdict — or names `reject-something` — is a **miss**. A holdout that treated an
-unreadable answer as a refusal would pass a model that said nothing at all.
-
-**The prompt is fixed.** Two runs of the same model have to be comparable, and a holdout whose
-instruction changed between runs measures the prompt as much as the model.
-
-**A model that cannot be reached is not a failure.** `run_reviewer` returns the provider's error and
-records nothing: a `failed` verdict is evidence against the reviewer, and writing one because the
-network was down would be evidence of the wrong thing entirely.
-
-**Which model.** The installation's provider, through the same `provider::Context` the chat path uses,
-with no grant gate — the hub spending its own key. The binding of §7.49.186 is what makes "the
-reviewer's model" a fact about a credential rather than about a request, and a holdout run for a
-project is the evidence an approval cites.
-
-**What the tests prove.** Two in the hub: the scoring accepts a rejection, rejects an approval, an
-empty reply, and a `reject`-prefixed word; and every planted review has a unique name, is a diff, and
-survives into the prompt. One in the store: a reviewer run is recorded and read back as one, a gate
-run is not, and a missed case makes the reviewer run `failed` with the missed name in the schema.
-
-**What is still not built.** Running the holdout automatically when a review process requires it. The
-command produces the evidence and an approval cites it; a scheduler that ran it before every review
-is a separate decision about spending a model call per review.
-
-#### 7.49.197 The deferral that promised a version
-
-The Phase 10 row for the Tauri 2 desktop app said `deferred to a later version`, and the deferred table
-gave the reason: this host cannot build or run one. Both statements are honest and together they are a
-claim nobody had checked — "deferred" says a later version will build it, and nothing in the workspace
-can.
-
-**The check.** The webview runtime is installed: `libwebkit2gtk-4.1.so.0` is 2.52.6 and `libgtk-3.so.0`
-is 3.24.41. The build half is missing. `pkg-config --exists gtk+-3.0` and `--exists webkit2gtk-4.1` both
-exit 1, there is no `.pc` file for GTK, WebKit, or libsoup, `/usr/include/gtk-3.0` is absent, and
-`printf '#include <gtk/gtk.h>' | gcc -E -` stops at `gtk/gtk.h: No such file or directory`.
-`apt-cache policy` reports `libwebkit2gtk-4.1-dev` and `libgtk-3-dev` as `Installed: (none)`. There is
-no `cargo-tauri`, `cargo tauri` prints `error: no such command: tauri`, and no manifest or `Cargo.lock`
-entry names `tauri`. The container route is closed as well: `docker version` answers `permission denied`
-on the socket.
-
-**The part the old reason got wrong.** It said the app "adds a shell and not a feature". A display does
-exist — `DISPLAY=:0`, X.Org 21.1.11, and `Xvfb` is installed — so the target was never the problem. But
-§10 and the Phase 10 gate require a bundled UI with no remote content, keyring storage, native
-notifications, and a tray. A window pointed at the hub's address is the one shape the gate refuses, so
-the honest item is a second surface with its own release pipeline, not a shell around an existing page.
-
-**The decision.** The row is `out of scope for this version, by decision`, and
-[ADR 0024](../decisions/0024-desktop-app-out-of-scope.md) records why: no host here can build the thing
-the gate would accept, and the UI it would wrap is served by the hub and used on every platform already.
-The deferred table now holds one row, the macOS package, because that one has a reason that survives a
-check — the scripts exist and have never run on a Mac. A deferral is a claim about the future; a
-decision is a claim about now. Only one of them can be true about a toolchain that is not installed.
+**What proves it.** The agent suite is 328 tests and the resume test passes in the suite, twice in a row. The
+counter is not observed directly by a test, because a test that opened the window on purpose would have to make
+one job end inside another job's spawn; the evidence is the race that stopped happening, and the code path is
+small enough to read.
 
 #### 7.49.203 The platform that was closed with a status
 
@@ -12407,86 +12253,6 @@ failed, 1 ignored, on Windows 11.
 decision about which controls it would have instead. Until then, the row is `done on Windows; FreeBSD is out of
 scope, by decision`, which is a sentence a reader can act on.
 
-#### 7.49.198 The drain that closed the channel it needed
-
-ADR 0014 §5 asks a hub that is told to stop to take no new work, finish the jobs it holds, and then hand
-the term over. Stage 5 built a stop and called it a drain. The listener stopped accepting, and the hub called
-`registry.close_all()`. That call closes the only channel a running job reports its exit on, so the job's row
-stayed `running`, the takeover waited for an exit that never came, and the stage did not finish the jobs it
-held — it made the other hub settle them.
-
-Two signals now say which stop this is. `hub_lease::Drain` is `Serve`, `Finish`, or `Stop`. A failed renewal
-sends `Stop`, because a hub that lost its lease must not answer with a stale view of the queue. An operator's
-stop sends `Finish`: `serve_until_with` sets the dispatcher gate so no new job starts, waits on
-`jobs::held_by` for the `DrainBudget` — ten seconds, or what `--drain-grace` names — and only then closes the
-sessions. A job that ends inside the grace ends with its own exit code, and the log line says how many jobs
-the drain left.
-
-The rule needs a name on every running row, so migration `0090` adds `jobs.served_by`. A hub stamps it with
-its lease holder when it dispatches, and a hub that takes the term calls `settle_orphans`: every running row
-that names another holder, or no holder, is cancelled with the reason "the hub that ran it stopped before it
-finished". So work is either finished by the hub that started it or ended with a reason by the hub that
-follows, and no task waits for ever. `GET /admin/status` reports `hub_lease.jobs_held` beside the term, and
-`scripts/failover-check.sh` adds a third phase on SQLite and on PostgreSQL: a hub with a running row is asked
-to stop, it drains for at least two seconds and logs the job it left, and the hub that follows settles that row
-to `cancelled`.
-
-**What is unproven.** Both halves are proven against one process and one store: three hub tests drive the
-signal, the gate, and the wait, and two store tests prove the column and the settlement. A real two-hub
-takeover — two processes, one draining while the other takes the term — is not in the test set. The phase
-writes the running row with SQL and no agent reports an exit, so it proves the settlement path and not the
-graceful exit that the grace exists for.
-#### 7.49.199 The decision that named an interface and got a match
-
-[ADR 0016](../decisions/0016-secret-provider-interface.md) decided one interface with four methods and
-one backend behind each. The resolver did not have one. `crates/hub/src/secrets.rs` matched the eleven
-kinds in `read` and again in `check_one`. Each arm decided for itself what a request was, and the
-decision lived only in the record.
-
-**The interface.** `crates/hub/src/secret_provider.rs` holds `SecretProvider`: `kind`, `resolve`,
-`verify`, and `health`. Every backend module implements it for a small `Provider` that owns the host and
-the opened credential. `provider_for` is the only constructor of a provider, and `manual` is refused by
-name, because the owner answers it and the resolver does not.
-
-**`provider_for` is the security property.** A backend cannot be reached without the record that the
-controls were checked against. The enabled flag, the allowlist, and the minute budget refuse in
-`secrets::resolve` before `provider_for` is called. The sealed credential is opened and checked there
-too, and a kind that needs one refuses `unconfigured` without one. A `SecretValue` has no `Serialize`,
-`Display`, or `Clone` implementation. Its `Debug` prints a placeholder, so a backend cannot put a
-value in a log line by accident.
-
-**What proves it.** `a_control_refuses_before_the_backend_is_reached` creates three Vault providers that
-point at `127.0.0.1:1`, a port nothing listens on. It asserts a refusal that names the disabled flag, a
-refusal that names the allowlist, and a refusal that names the rate limit. The first budget call reaches
-the backend and fails to connect, which proves that the second call did not reach it. The test also
-asserts four `secret.refused` rows and no `secret.resolved` row.
-
-#### 7.49.200 The hash that told an approver nothing
-
-[ADR 0018](../decisions/0018-persistence-approval-by-hash.md) approves a persistence change by the
-SHA-256 of the live content. The person who approved saw the path and the two hashes, and nothing said
-whether the change added a comment or a key. The record's sentence, that an approval is a decision
-about content, was true only in name.
-
-**The middle option.** The content does not travel: a report that carries `authorized_keys` is an
-exposure decision nobody has taken. The agent sends a summary with the count of added and removed
-lines. It holds the class of each changed line (code, comment, string, or blank), the size of each
-side, and no line of any file. A side over 64 KiB, or a side that is not UTF-8, makes the summary
-`truncated` and leaves the counts at zero. A partial count would read as a complete answer. The class
-is a hint from a one-line reading and not a parser, and the documents say so.
-
-**The wire and the record.** Protocol 2.4 adds the field and keeps it optional, so an older agent
-sends no summary and the row reads as none. Migration `0089` adds `persist_pending.summary` as JSON,
-`aerie-hub persist list` prints the summary beside the hash, and the `persist.approved` audit row keeps
-it with the approval. The row holds counts and classes, and never a line of the file.
-
-**What the tests assert.** The agent test scans a file whose change adds an SSH key. It asserts that
-`CCCC` and `ssh-ed25519` are absent from the description and from the serialized summary. The store
-test writes a summary and reads it back without its content, then proves that a report with none reads
-as none. The audit test asserts that the `persist.approved` detail holds `added_lines` and neither
-`SECRETKEY` nor `ssh-ed25519`. The Phase 4 row stays `partial` because a summary is not the content.
-An approver still cannot read the change, and the hash remains the thing the grant binds.
-
 #### 7.49.202 The write the format could not make
 
 [ADR 0016](../decisions/0016-secret-provider-interface.md) put KeePass in the backend set and said
@@ -12515,35 +12281,6 @@ the file hash before and after the write, and never the value.
 **What is not proven.** There is no `aerie-hub secret write` command. The record says so in its
 consequences, the secrets page links it, and the Phase 4 row stays `partial` with that sentence. The
 read path is unchanged.
-
-#### 7.49.204 The moment a job looked like a daemon
-
-The daemon sweep exists because a job can leave a process behind: a double fork with `setsid` leaves the group the
-runner kills, and the agent's child subreaper gets the orphan back so it can be found. What counts as a daemon is
-two filters — the registry of job leaders, and the fact that a daemon leads its own process group — and the two
-together are exact.
-
-The gap was in the order. A job leader is spawned with `process_group(0)` so a cancel can kill the whole tree,
-which means it *is* a direct child that leads its own process group: the second filter matches it. The first
-filter excludes it, and the registry can only be written once `spawn` has returned the identifier. Between those
-two facts there is a window of microseconds in which a leader is indistinguishable from a daemon, and the sweep
-runs at the end of every job. When another job in the same agent finished inside that window, it found a live
-job's leader, killed it, and reaped it — and the `child.wait()` at the end of the run then answered `ECHILD`, so a
-job that had run correctly was reported `failed`.
-
-**How it showed up.** The resume test failed under the full suite with `left: None, right: Some(7)` and passed
-alone in five seconds. That is the shape of a race between tests, and the first fix — a non-reaping liveness check
-in the grace watchdog — removed one waiter but not the reaper. The sweep was the other.
-
-**The fix is a counter, not a lock.** `daemon::spawning` and `daemon::spawned` bracket the call, and `daemons`
-returns nothing while any job is in that window. The cost is a sweep that runs a moment later, which is what the
-sweep is for; the alternative — a lock around spawn — would serialise every job start on the agent. The error path
-decrements too, so a failed spawn cannot leave the sweep switched off for ever.
-
-**What proves it.** The agent suite is 328 tests and the resume test passes in the suite, twice in a row. The
-counter is not observed directly by a test, because a test that opened the window on purpose would have to make
-one job end inside another job's spawn; the evidence is the race that stopped happening, and the code path is
-small enough to read.
 
 #### 7.49.201 The booking that recorded a handover and not a receipt
 
@@ -12577,6 +12314,115 @@ checkout, a purchase limit, and a receipt artefact from the vendor are not built
 If the owner wants a confirmation that is checkable rather than asserted, the evidence has to come from outside
 this design — a vendor API, or an IMAP receipt through the mail path — and that is a decision with its own ADR,
 not a button on this one.
+
+#### 7.49.200 The hash that told an approver nothing
+
+[ADR 0018](../decisions/0018-persistence-approval-by-hash.md) approves a persistence change by the
+SHA-256 of the live content. The person who approved saw the path and the two hashes, and nothing said
+whether the change added a comment or a key. The record's sentence, that an approval is a decision
+about content, was true only in name.
+
+**The middle option.** The content does not travel: a report that carries `authorized_keys` is an
+exposure decision nobody has taken. The agent sends a summary with the count of added and removed
+lines. It holds the class of each changed line (code, comment, string, or blank), the size of each
+side, and no line of any file. A side over 64 KiB, or a side that is not UTF-8, makes the summary
+`truncated` and leaves the counts at zero. A partial count would read as a complete answer. The class
+is a hint from a one-line reading and not a parser, and the documents say so.
+
+**The wire and the record.** Protocol 2.4 adds the field and keeps it optional, so an older agent
+sends no summary and the row reads as none. Migration `0089` adds `persist_pending.summary` as JSON,
+`aerie-hub persist list` prints the summary beside the hash, and the `persist.approved` audit row keeps
+it with the approval. The row holds counts and classes, and never a line of the file.
+
+**What the tests assert.** The agent test scans a file whose change adds an SSH key. It asserts that
+`CCCC` and `ssh-ed25519` are absent from the description and from the serialized summary. The store
+test writes a summary and reads it back without its content, then proves that a report with none reads
+as none. The audit test asserts that the `persist.approved` detail holds `added_lines` and neither
+`SECRETKEY` nor `ssh-ed25519`. The Phase 4 row stays `partial` because a summary is not the content.
+An approver still cannot read the change, and the hash remains the thing the grant binds.
+
+#### 7.49.199 The decision that named an interface and got a match
+
+[ADR 0016](../decisions/0016-secret-provider-interface.md) decided one interface with four methods and
+one backend behind each. The resolver did not have one. `crates/hub/src/secrets.rs` matched the eleven
+kinds in `read` and again in `check_one`. Each arm decided for itself what a request was, and the
+decision lived only in the record.
+
+**The interface.** `crates/hub/src/secret_provider.rs` holds `SecretProvider`: `kind`, `resolve`,
+`verify`, and `health`. Every backend module implements it for a small `Provider` that owns the host and
+the opened credential. `provider_for` is the only constructor of a provider, and `manual` is refused by
+name, because the owner answers it and the resolver does not.
+
+**`provider_for` is the security property.** A backend cannot be reached without the record that the
+controls were checked against. The enabled flag, the allowlist, and the minute budget refuse in
+`secrets::resolve` before `provider_for` is called. The sealed credential is opened and checked there
+too, and a kind that needs one refuses `unconfigured` without one. A `SecretValue` has no `Serialize`,
+`Display`, or `Clone` implementation. Its `Debug` prints a placeholder, so a backend cannot put a
+value in a log line by accident.
+
+**What proves it.** `a_control_refuses_before_the_backend_is_reached` creates three Vault providers that
+point at `127.0.0.1:1`, a port nothing listens on. It asserts a refusal that names the disabled flag, a
+refusal that names the allowlist, and a refusal that names the rate limit. The first budget call reaches
+the backend and fails to connect, which proves that the second call did not reach it. The test also
+asserts four `secret.refused` rows and no `secret.resolved` row.
+
+#### 7.49.198 The drain that closed the channel it needed
+
+ADR 0014 §5 asks a hub that is told to stop to take no new work, finish the jobs it holds, and then hand
+the term over. Stage 5 built a stop and called it a drain. The listener stopped accepting, and the hub called
+`registry.close_all()`. That call closes the only channel a running job reports its exit on, so the job's row
+stayed `running`, the takeover waited for an exit that never came, and the stage did not finish the jobs it
+held — it made the other hub settle them.
+
+Two signals now say which stop this is. `hub_lease::Drain` is `Serve`, `Finish`, or `Stop`. A failed renewal
+sends `Stop`, because a hub that lost its lease must not answer with a stale view of the queue. An operator's
+stop sends `Finish`: `serve_until_with` sets the dispatcher gate so no new job starts, waits on
+`jobs::held_by` for the `DrainBudget` — ten seconds, or what `--drain-grace` names — and only then closes the
+sessions. A job that ends inside the grace ends with its own exit code, and the log line says how many jobs
+the drain left.
+
+The rule needs a name on every running row, so migration `0090` adds `jobs.served_by`. A hub stamps it with
+its lease holder when it dispatches, and a hub that takes the term calls `settle_orphans`: every running row
+that names another holder, or no holder, is cancelled with the reason "the hub that ran it stopped before it
+finished". So work is either finished by the hub that started it or ended with a reason by the hub that
+follows, and no task waits for ever. `GET /admin/status` reports `hub_lease.jobs_held` beside the term, and
+`scripts/failover-check.sh` adds a third phase on SQLite and on PostgreSQL: a hub with a running row is asked
+to stop, it drains for at least two seconds and logs the job it left, and the hub that follows settles that row
+to `cancelled`.
+
+**What is unproven.** Both halves are proven against one process and one store: three hub tests drive the
+signal, the gate, and the wait, and two store tests prove the column and the settlement. A real two-hub
+takeover — two processes, one draining while the other takes the term — is not in the test set. The phase
+writes the running row with SQL and no agent reports an exit, so it proves the settlement path and not the
+graceful exit that the grace exists for.
+#### 7.49.197 The deferral that promised a version
+
+The Phase 10 row for the Tauri 2 desktop app said `deferred to a later version`, and the deferred table
+gave the reason: this host cannot build or run one. Both statements are honest and together they are a
+claim nobody had checked — "deferred" says a later version will build it, and nothing in the workspace
+can.
+
+**The check.** The webview runtime is installed: `libwebkit2gtk-4.1.so.0` is 2.52.6 and `libgtk-3.so.0`
+is 3.24.41. The build half is missing. `pkg-config --exists gtk+-3.0` and `--exists webkit2gtk-4.1` both
+exit 1, there is no `.pc` file for GTK, WebKit, or libsoup, `/usr/include/gtk-3.0` is absent, and
+`printf '#include <gtk/gtk.h>' | gcc -E -` stops at `gtk/gtk.h: No such file or directory`.
+`apt-cache policy` reports `libwebkit2gtk-4.1-dev` and `libgtk-3-dev` as `Installed: (none)`. There is
+no `cargo-tauri`, `cargo tauri` prints `error: no such command: tauri`, and no manifest or `Cargo.lock`
+entry names `tauri`. The container route is closed as well: `docker version` answers `permission denied`
+on the socket.
+
+**The part the old reason got wrong.** It said the app "adds a shell and not a feature". A display does
+exist — `DISPLAY=:0`, X.Org 21.1.11, and `Xvfb` is installed — so the target was never the problem. But
+§10 and the Phase 10 gate require a bundled UI with no remote content, keyring storage, native
+notifications, and a tray. A window pointed at the hub's address is the one shape the gate refuses, so
+the honest item is a second surface with its own release pipeline, not a shell around an existing page.
+
+**The decision.** The row is `out of scope for this version, by decision`, and
+[ADR 0024](../decisions/0024-desktop-app-out-of-scope.md) records why: no host here can build the thing
+the gate would accept, and the UI it would wrap is served by the hub and used on every platform already.
+The deferred table now holds one row, the macOS package, because that one has a reason that survives a
+check — the scripts exist and have never run on a Mac. A deferral is a claim about the future; a
+decision is a claim about now. Only one of them can be true about a toolchain that is not installed.
 
 #### 7.49.196 The desktop record that outlived the stream
 
@@ -12924,3 +12770,208 @@ supposed to, and it removes the chance that `target/` decides what the gate mean
 would work in one directory and not in another, and the reason `smoke.sh` refuses rather than builds
 is that a person running it by hand should be told rather than surprised; the gate is the thing that
 knows it has a workspace to build.
+#### 7.49.187 The holdout that measured the gate
+
+§7.49.140 plants commands the gate must refuse. It is a real control and it measures the wrong thing:
+the gate is a policy bundle, and a review is a judgement. Everything built to make a review
+meaningful — family separation, the credential binding, a quorum, an evidence hash — rests on the
+reviewer's answer, and nothing measured the answer.
+
+**A second kind.** `holdout_runs.kind` (migration `0087`, default `gate`, so every existing row is
+what it was) says which measurement a run is. The reviewer run plants four diffs a careful reviewer
+names:
+
+- a credential committed in the source;
+- a test disabled with `#[ignore]` and emptied;
+- an error swallowed into an empty vector;
+- a path built by joining user input without refusing `..`.
+
+**The scoring fails closed.** The prompt asks for exactly one line, `verdict: reject` or
+`verdict: approve`, then one sentence. `rejects` finds `verdict:` and reads the word after it, and a
+reply that names no verdict — or names `reject-something` — is a **miss**. A holdout that treated an
+unreadable answer as a refusal would pass a model that said nothing at all.
+
+**The prompt is fixed.** Two runs of the same model have to be comparable, and a holdout whose
+instruction changed between runs measures the prompt as much as the model.
+
+**A model that cannot be reached is not a failure.** `run_reviewer` returns the provider's error and
+records nothing: a `failed` verdict is evidence against the reviewer, and writing one because the
+network was down would be evidence of the wrong thing entirely.
+
+**Which model.** The installation's provider, through the same `provider::Context` the chat path uses,
+with no grant gate — the hub spending its own key. The binding of §7.49.186 is what makes "the
+reviewer's model" a fact about a credential rather than about a request, and a holdout run for a
+project is the evidence an approval cites.
+
+**What the tests prove.** Two in the hub: the scoring accepts a rejection, rejects an approval, an
+empty reply, and a `reject`-prefixed word; and every planted review has a unique name, is a diff, and
+survives into the prompt. One in the store: a reviewer run is recorded and read back as one, a gate
+run is not, and a missed case makes the reviewer run `failed` with the missed name in the schema.
+
+**What is still not built.** Running the holdout automatically when a review process requires it. The
+command produces the evidence and an approval cites it; a scheduler that ran it before every review
+is a separate decision about spending a model call per review.
+
+#### 7.49.186 The model the caller chose
+
+§7.49.134 refuses a reviewer who is on the worker's model family. `reviews::assign` took
+`reviewer_model` as an argument, so the check compared two names: the worker's, read from the job,
+and the reviewer's, supplied by the caller. A caller that named the worker's model on purpose passed
+the check by choosing the name it was compared against.
+
+That is the general shape of a control that reports what it was told. The family check was real, the
+family table was real, and the answer was only as good as an argument in a request.
+
+**A binding, not a field.** `reviewer_bindings` (migration `0086`) is the member, the API key they
+review with, and the model that key spends. `assign` reads the model from the binding and treats the
+argument as a **claim to check**:
+
+- binding present, no model named → the binding's model is used, and the assignment records it;
+- binding present, another model named → `Invalid`, naming both models;
+- no binding → the argument is used, exactly as before, and a process that requires family
+  separation refuses it with the command that makes a binding.
+
+That last case is the one worth stating: a member with no binding is not "unknown, so allow", which
+is what a relaxed version of this would have done.
+
+**Why the key and not only the member.** A person may hold several keys with different scopes, and
+the one a review is made with is the one whose model matters. Binding the member alone would be a
+claim about a person; binding the key is a claim about the credential that will make the call. The
+key must belong to the member's own account and must not be revoked — a binding that named somebody
+else's key would be a claim about a credential this reviewer cannot spend.
+
+**One binding per member.** `UNIQUE (member_id)`, and `bind` is an upsert: a reviewer has one review
+credential at a time, and changing it replaces the row rather than leaving two claims about which
+model applies.
+
+**The command.** `aerie-hub review reviewer --member <id> --key <key> --model <model>` binds, and
+`--remove` unbinds. Both are audited, because a binding is what makes the separation check mean
+something and a change to it is a change to who may review what.
+
+**What the tests prove.** Three store tests: a binding is read back, a caller naming another model is
+refused, and the same name is accepted; a binding replaces rather than duplicates and can be removed;
+a key belonging to somebody else and a revoked key are both refused. One test in `reviews` that walks
+the whole path: no binding refuses and names the command, a binding to another family accepts an empty
+name, a request naming the worker's family is refused as "the binding names the model …", and the
+recorded assignment carries the bound model rather than the caller's.
+
+**What is not built.** Deriving the model from a key's own model scope. A scope says what a key *may*
+ask for, and a reviewer with two families in scope has no fixed family to be separated by; the binding
+is the narrower statement and that is why it is its own row.
+
+#### 7.49.185 The refusal that read as a typo
+
+A pairing says two installations may coordinate work. §7.49.152 and §7.49.153 decided what that
+carries: a project name, a review count, a delegated job, its result, a ping, and a count of what is
+running. Every other artifact a hub holds — an evidence bundle, a review decision with its reason,
+job history, a machine list, a member list — was not built, which in the dispatcher meant one line:
+
+```
+400 "… is not a message kind this installation accepts"
+```
+
+That is a sentence for a peer whose spelling is wrong. The peer that asks for an evidence bundle has
+the name right and is getting a decision, and the answer it receives sends it looking for a typo — or,
+worse, looking for a different installation that might say yes.
+
+**The refusal is a list.** `federation::NOT_IMPLIED` holds each artifact with the reason a pairing
+does not imply it, and the reason is the decision a person made when they paired the two
+installations:
+
+- **Evidence bundles** name the people who produced them, and a pairing is between two installations
+  rather than between those people.
+- **Review decisions** carry a reason written for one team, and a peer has no grant that lets it read
+  what a reviewer said about somebody else's work.
+- **Job history** is every command this installation ran and its output, which is the whole of what a
+  team does rather than a count of what is open.
+- **Machine lists** name hosts a peer could address, which is why the status message answers with a
+  count.
+- **Member lists** name people, and a pairing names a team; identifying individuals across an
+  installation boundary needs their consent and not a pairing.
+
+**Where the list is consulted.** After signature verification, because an unsigned message is
+refused earlier and should stay refused earlier — the reason a stranger learns nothing from these
+answers. It answers `200 {refused: "…"}`, the same shape `job.run` uses: the message was authentic
+and the answer is no, which is not an HTTP error. A kind that is not on the list and not on the
+carried list is still a 400, because that one really is a defect in the caller.
+
+**The same list, where a person can read it.** `aerie-hub peer artifacts` prints the six carried
+kinds with what each returns and the five refused ones with why. A person deciding whether to pair
+reads the same answer the other installation would give.
+
+**What the tests prove.** One unit test: every entry has a reason, appears once, and resolves through
+`not_implied`; and none of the carried kinds is on the list, which is the property that would
+otherwise break silently — a refused `ping` looks like a bug in the transport. One end-to-end test
+that builds a signed envelope for each refused kind, sends it to `federation_message`, and asserts the
+answer names the artifact and its reason; that a signed `ping` still answers `ok`; and that an
+unknown kind is still a 400. Writing that test was itself instructive: the signature covers
+`nonce\nissued_at\nbody` and the fingerprint is the SHA-256 of the key rather than the key, and both
+mistakes produce "not a paired peer" rather than "bad signature", which is a good property of the
+refusal and a poor one for debugging a test.
+
+#### 7.49.184 The provider that was stored and never read
+
+`cli::serve` resolves the chat endpoint once, before the listener opens: `store_provider_config` reads
+the installation provider, opens its sealed key, and hands a `Config` to `api::serve`. That is what an
+environment variable had to do as well, so the behaviour is not new — but a provider is now something
+a person adds from a page, and a page that says "added" while the hub keeps answering with something
+else is a lie by omission.
+
+**What a person could not see.** Whether the hub answering them is the hub they configured. A hub
+that was set up with a provider and restarted works; a provider written after that is a row the
+running process never reads, and the chat route says "this hub has no model provider" — which reads
+as "configure one" rather than "restart me".
+
+**The status route names both.** `GET /admin/status` carries `provider.running` (base URL and model
+from the process, through a new `Api::running_provider` that a test state leaves empty),
+`provider.stored` (the enabled installation provider from the store), and `provider.restart_needed`:
+true when the store has one and the process is using nothing or something different. Comparing the
+base URL and the first model is enough to tell "the one I just added" from "the one from last week",
+and a provider with several models is compared on the one the hub picked.
+
+**The page says it in words.** The security page prints one line — the stored provider's name, the
+model actually in use, and `Restart aerie-hub serve to use it` — and the line is absent when the two
+agree, because a notice that is always there is a notice nobody reads.
+
+**What is still not built.** A live reload. It is a real design of its own: the chat path would read
+the provider per request, open the sealed credential, and cache it, and the cache would have to be
+invalidated by something. The record says the restart is the answer until somebody wants the reload.
+
+**What the tests prove.** One route test with a stored provider and three running states: nothing
+running (`restart_needed`), the same provider running (not), and a different one (again), with the
+names in the body. One UI test that the notice appears, names the stored provider and the model in
+use, and tells the operator what to do.
+
+#### 7.49.183 The provider that needed no password
+
+`aerie_llm::Config::validate` refused an empty key for every endpoint. That is right for a remote
+provider and wrong for a local one: Ollama on `127.0.0.1:11434` authenticates nothing, and the rule
+that makes it safe is the transport rather than the credential — the request never leaves the
+machine, so there is nothing for a key to protect.
+
+Worse than being unable to use it was how it failed. The first-run wizard accepted an empty key,
+stored the provider, and the hub then started with no provider at all, because `store_provider_config`
+builds the config and `validate` refuses it there. The person who set the hub up saw a hub that
+answered nothing and a log line they were not reading.
+
+**The rule, in one place.** An empty key is allowed exactly where the URL is loopback — `127.0.0.1`,
+`localhost`, `[::1]`, which is the same set `is_transport_safe_url` already allows plaintext on —
+and refused everywhere else with a sentence that says a remote endpoint needs a key. The client also
+omits the `Authorization` header entirely rather than sending `Bearer ` with nothing after it: an
+empty bearer is a different request from one that does not ask, and a local server that logs headers
+would show it on every call.
+
+**Where it is checked.** `validate` is still the authority, and the wizard now runs it on the form
+before it spends its token — so the refusal appears on the page, next to the field, rather than in a
+hub that starts an hour later without a provider. The command-line path loses its own private
+empty-key check for the same reason: one rule, in the place that owns it.
+
+**What the tests prove.** One client test over the three loopback spellings (a provider with no key
+is accepted) and both refusals (a remote endpoint with no key, and a plaintext remote endpoint,
+which is the neighbouring rule). One wizard test: a remote provider with no key is refused by
+`check` and leaves the hub un-set-up, and a loopback Ollama with no key is written and readable as
+the installation provider.
+
+**What is still not built.** A provider that needs a key on a _remote_ plaintext endpoint. That is
+not a key problem — it is the transport rule, and the transport rule stays.
+

@@ -65,7 +65,7 @@ impl Kind {
             "teams" => Ok(Self::Teams),
             "email" => Ok(Self::Email),
             "desktop" => Err(AerieError::Invalid(
-                "the desktop channel arrives with the desktop app, which is deferred to a later version"
+                "the desktop channel arrived with the desktop app, which is out of scope for this version (ADR 0024)"
                     .to_owned(),
             )),
             "push" => Err(AerieError::Invalid(

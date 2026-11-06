@@ -1,8 +1,8 @@
 # Notifications
 
-Status: delivery, the rules over audit actions, quiet hours, the digest at a chosen hour, and
-the retry with backoff are built. A channel table is not, and this page says so rather than
-implying otherwise.
+Status: delivery, the rules over audit actions, quiet hours, the digest at a chosen hour, the
+channel table, and the retry with backoff are built. Two channels are refused by name and this
+page says why rather than implying otherwise.
 
 The channel scope and the egress rule are decided in
 [ADR 0017](../decisions/0017-notification-transports.md): 1.0 carries in-app, desktop, push,
@@ -161,12 +161,13 @@ by the body alone.
 
 ## What is not built
 
-- **A digest per day at a chosen hour.** A digest leaves when a quiet window closes. A rule
-  with no window never produces one, and there is no "send the day at 09:00" setting.
+- **The desktop channel.** `desktop` is refused by name. The desktop app it would arrive with is
+  out of scope for this version by [ADR 0024](../decisions/0024-desktop-app-out-of-scope.md), so
+  this is a decision and not a gap.
+- **Push.** `push` is refused by name: it needs a device, which the optional mobile track in
+  Phase 11 would supply.
 - **A cap on held rows.** A rule that matches a thousand times during a quiet window keeps a
   thousand rows until it flushes, and the digest names only three of them.
-- **A channel table.** A rule holds its own target, so two rules can address two receivers.
-  There is no shared channel object, which keeps a secret with the rule that uses it.
 
 ## Why these choices
 
