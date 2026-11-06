@@ -185,14 +185,14 @@ Status: complete. Last update 2026-10-26.
 
 ## Phase 9 status
 
-Status: complete for the 1.0 scope, with one item carried.
+Status: complete for the 1.0 scope, with nothing carried.
 Last update 2026-11-06.
 
-The carried item is blocked on something other than effort: a frozen job releases
-to a kill instead of resuming, which needs a stream task that can be attached
-twice. The expected evidence hash no longer arrives only from the owner — it can
-be read from the commit status the build posts it under (§7.49.192), so the one
-thing that was waiting on the CI integration is built.
+Both items that were carried are built. The expected evidence hash can be read
+from the commit status the build posts it under (§7.49.192), and a frozen job
+resumes when its owner decides that it should: the output readers are a task that
+outlives the freeze, so a resumed process has somewhere to write (§7.49.195). One
+row stays `partial` and names why, and one is not implemented by decision.
 
 | Work package | State | Evidence |
 |---|---|---|
@@ -225,7 +225,7 @@ thing that was waiting on the CI integration is built.
 | Stop verification | done | `verify` reads the process group from `/proc`, counts listening sockets through `/proc/net/tcp` and the socket inodes, and errors rather than guessing when a table cannot be read |
 | A live caller for the freeze | done | migration 0019, `jobs.cancel_reason` from the closed set `owner`, `fleet`, `unclassified`; the hub sends the code, the agent maps it, an unknown code maps to `owner`, and an `unclassified` cancel freezes and then kills, with a `job.frozen` row that holds the counts and the summary |
 | Hold a frozen job until the owner decides, instead of killing it after the snapshot | done | `crates/agent/src/hold.rs`; the runner records the frozen job at `0600`, waits with no deadline, and kills only after `aerie-agent hold release`, with `job.held` and `job.released` in the audit chain. A hold survives a restart because it is a file |
-| Resume a frozen job from the hold | carried, blocked on the stream task | the output pipes belong to the stream task, which ends when the freeze begins, so a resumed process would write into pipes nobody drains and its output would be lost silently. Closing it means running the readers as a task that outlives the freeze and feeding the runner from a channel, which changes the path every job uses. A hold therefore releases to a kill, which keeps the evidence and loses no output |
+| Resume a frozen job from the hold | done | a hold has two decisions, and the file records which: `aerie-agent hold release --job-id <id>` kills the group as before, and `aerie-agent hold resume --job-id <id>` writes `resume`, so the runner sends `SIGCONT` to the group and waits for the job again. The output readers are a task of their own rather than a future inside the race, so they never stop at the freeze and a resumed process has somewhere to write (§7.49.195). The cancel that froze the job is not read again by the second race, the readers are not polled after they finish, and a resumed job gets the time it had left instead of a second full timeout. The freeze also wrote no evidence at all for a job with no egress allowlist, because the revoke step ran `nft` for every policy and an unprivileged agent is refused for a table that does not exist; `freeze::NoEgress` is the revoke for that job (§7.49.195). 4 `hold` tests, 2 `main` tests, and `runner::tests::a_resumed_job_keeps_the_output_on_both_sides_of_the_freeze`, which cancels a real script with `Cancel::Unclassified`, waits for the hold file, decides `Resume`, and asserts that the output on both sides of the freeze arrives and that the job ends with its own exit code and is not `cancelled` |
 | A triage bot whose family is not in the bundle | done | migration 0022, `crates/store/src/families.rs`; the registry stores a family per model with its source, and `independent` refuses a triage whose family matches the worker's, with both models and both families in the message |
 | An unknown family fails closed | done | `unknown` counts as the same family as anything, so a triage model with no recorded family is refused rather than allowed |
 | Dependent tasks wait for a done parent | done | `dispatch_children` refuses a parent that is not `done` with its state named, releases nothing for a `failed` or `cancelled` parent, and dispatches only `pending` children |

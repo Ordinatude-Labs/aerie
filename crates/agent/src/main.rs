@@ -500,11 +500,10 @@ fn agent_resume(config_path: Option<&std::path::Path>) -> Result<()> {
     Ok(())
 }
 
-/// Prints the doctor report and sets the exit code from it.
-/// Lists the held jobs, or releases one so the runner kills its group.
+/// Lists the held jobs, or decides one so the runner kills its group or resumes it.
 ///
 /// A hold keeps a frozen process group alive after an unknown-failure stop, so
-/// triage can read its state. Nothing releases a hold on a deadline: the owner
+/// triage can read its state. Nothing decides a hold on a deadline: the owner
 /// does, which is why this command exists.
 fn agent_hold(config_path: Option<&std::path::Path>, action: HoldAction) -> Result<()> {
     let config = AgentConfig::load(config_path)?;
@@ -520,7 +519,7 @@ fn agent_hold(config_path: Option<&std::path::Path>, action: HoldAction) -> Resu
                 println!(
                     "{}\t{}\t{}",
                     job.job_id,
-                    if job.released { "released" } else { "held" },
+                    job.decision.map_or("held", hold::Decision::as_str),
                     job.summary
                 );
             }
@@ -529,6 +528,11 @@ fn agent_hold(config_path: Option<&std::path::Path>, action: HoldAction) -> Resu
         HoldAction::Release { job_id } => {
             hold::release(&data_dir, &job_id)?;
             tracing::warn!(job_id = %job_id, "the held job is released; the runner kills its group");
+            Ok(())
+        }
+        HoldAction::Resume { job_id } => {
+            hold::resume(&data_dir, &job_id)?;
+            tracing::warn!(job_id = %job_id, "the held job is resumed; the runner continues its group");
             Ok(())
         }
     }
@@ -785,6 +789,15 @@ enum HoldAction {
     List,
     /// Release one held job, so the runner kills its group.
     Release {
+        /// The job identifier, as `hold list` prints it.
+        #[arg(long)]
+        job_id: String,
+    },
+    /// Resume one held job, so it finishes its work.
+    ///
+    /// The group is brought back and its output is read to the end, because the reader outlives
+    /// the freeze. A resumed job is a job whose evidence was read and judged safe to continue.
+    Resume {
         /// The job identifier, as `hold list` prints it.
         #[arg(long)]
         job_id: String,
@@ -1859,5 +1872,25 @@ mod tests {
     fn the_config_type_is_shared() {
         let config = AgentConfig::default();
         assert!(config.allowed_roots.is_empty());
+    }
+
+    #[test]
+    fn the_hold_command_names_its_decision() {
+        let cli = Cli::parse_from(["aerie-agent", "hold", "resume", "--job-id", "job-7"]);
+        let Command::Hold { action } = cli.command else {
+            panic!("the hold command did not parse as a hold");
+        };
+        assert!(
+            matches!(&action, HoldAction::Resume { job_id } if job_id == "job-7"),
+            "{action:?}"
+        );
+        let cli = Cli::parse_from(["aerie-agent", "hold", "release", "--job-id", "job-7"]);
+        let Command::Hold { action } = cli.command else {
+            panic!("the hold command did not parse as a hold");
+        };
+        assert!(
+            matches!(&action, HoldAction::Release { job_id } if job_id == "job-7"),
+            "{action:?}"
+        );
     }
 }

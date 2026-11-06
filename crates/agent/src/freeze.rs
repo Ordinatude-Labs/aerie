@@ -35,11 +35,10 @@ const STEP_CGROUP: &str = "cgroup freeze";
 const STEP_VERIFY: &str = "verify";
 /// The step name for the process group resume.
 ///
-/// The resume path has no caller yet: the runner freezes a group and then kills
-/// it, so nothing brings a stopped group back. Holding a frozen job until the
-/// owner decides is the work that needs a resume, and it lands with the lane's
-/// control plane. The tests prove both directions in the meantime.
-#[allow(dead_code)]
+/// A resume is the answer to a hold: the runner freezes an unclassified stop, waits for the
+/// owner's decision, and sends `SIGCONT` when the decision is
+/// [`crate::hold::Decision::Resume`]. The runner freezes no cgroup yet, so only the tests
+/// prove the thaw that a cgroup freeze would need.
 const STEP_RESUME: &str = "resume";
 
 /// One freeze, with the reason that the audit trail needs.
@@ -82,7 +81,6 @@ impl Freeze {
     ///
     /// Returns an error that names the resume step, for example when the group
     /// no longer exists.
-    #[allow(dead_code)]
     pub fn resume(&self) -> Result<()> {
         resume(self.pgid)
     }
@@ -95,7 +93,10 @@ impl Freeze {
     ///
     /// Returns an error that names the thaw step when the file exists and the
     /// write fails.
-    #[allow(dead_code)]
+    #[allow(
+        dead_code,
+        reason = "the runner freezes no cgroup yet, so only the tests call the thaw"
+    )]
     pub fn thaw(&self) -> Result<bool> {
         match self.cgroup.as_deref() {
             Some(cgroup) => thaw(cgroup),
@@ -201,6 +202,21 @@ impl EgressRevoke for NftRevoke {
     }
 }
 
+/// A revoke for a job that installed no allowlist.
+///
+/// The egress ruleset exists only when the job asked for an allowlist policy, so a job with
+/// `NetworkPolicy::None` has no table to delete. The step still runs first and still succeeds,
+/// because a freeze must not fail on work that was never done: as an unprivileged agent, `nft`
+/// refuses to touch a table that does not exist, and that refusal would discard the evidence.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct NoEgress;
+
+impl EgressRevoke for NoEgress {
+    fn revoke(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
 /// Returns the nftables family and name of the egress table.
 ///
 /// The value comes from the ruleset that [`crate::nft::render`] writes, so this
@@ -256,13 +272,12 @@ pub fn freeze(pgid: u32, cgroup: Option<&Path>, egress: &mut dyn EgressRevoke) -
 
 /// Sends `SIGCONT` to one process group.
 ///
-/// A snapshot can be followed by a decision only when the group runs again.
+/// A hold ends with a decision, and the resume decision brings the group back.
 ///
 /// # Errors
 ///
 /// Returns an error that names the resume step, for example when the group no
 /// longer exists.
-#[allow(dead_code)]
 pub fn resume(pgid: u32) -> Result<()> {
     signal_group(pgid, rustix::process::Signal::CONT, STEP_RESUME)
 }
@@ -276,7 +291,10 @@ pub fn resume(pgid: u32) -> Result<()> {
 ///
 /// Returns an error that names the thaw step when the file exists and the write
 /// fails.
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "the runner freezes no cgroup yet, so only the tests call the thaw"
+)]
 pub fn thaw(cgroup: &Path) -> Result<bool> {
     set_cgroup_freeze(cgroup, "0", "cgroup thaw")
 }

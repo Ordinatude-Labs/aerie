@@ -4438,6 +4438,7 @@ notification channel, and where fuzzing runs — are decided in
 | 221 | The Phase 13 row's `Not built:` sentence listed three things, two of which were built, because each increment appended "built since" notes to a sentence nobody re-read as a whole. | The row is one table cell that grew by accretion: `Not built: a reviewer-model holdout is built (§7.49.187…), deriving the reviewer's model from a credential binding is built (§7.49.186…), and any cross-hub artifact beyond a project name and a review count.` Read as written it claims the holdout and the binding are absent, and both have tests. It is the source of record for the phase, so the sentence is a false statement in the one place a reader trusts. The cell now says what is built for each item and marks the two refusals as decisions rather than gaps (§7.49.185 for artifacts, §7.49.189 and ADR 0023 for operations). | 7.49.193 |
 | 222 | `runner::tests::collected` ended a job's output on a hundred milliseconds of silence, so a two-command pipeline read as one line under a loaded suite. | `a_file_secret_is_private_and_removed_when_the_job_ends` runs `stat -c %a` and `sha256sum` in one shell, and `collected` broke out of its loop after a hundred quiet milliseconds. A full gate has sixty-odd test binaries running at once, and the gap between the two commands' output crossed the window: the test saw `600` and no digest, and failed with "exit None signal None" — which names the wrong cause, because the job had exited cleanly. The reader tasks are joined before `run` returns and the sink is unbounded, so every chunk is already in the channel when the test reads it: the four call sites drop their sender and `collected` reads to the end of the channel with a thirty-second deadline instead of guessing at a quiet window, which is the rule §7.49.181 added. | 7.49.194 |
 | 225 | The desktop-app row said `deferred to a later version`, which promises a later version will build it, and no host in this workspace can. | The row had one reason and it was recorded as a deferral rather than a decision, so it read as work waiting for a slot. Checked on 2026-11-05: the webview runtime is installed (`libwebkit2gtk-4.1.so.0` 2.52.6, `libgtk-3.so.0` 3.24.41) and the build files are not (`libwebkit2gtk-4.1-dev` and `libgtk-3-dev` are `Installed: (none)`, no GTK, WebKit, or libsoup `.pc` file exists, and a header probe fails); `cargo tauri` prints `error: no such command` and nothing in the tree names `tauri`; a display does exist, so the missing piece is the toolchain; and the container route is `permission denied`. The row is now `out of scope for this version, by decision`, [ADR 0024](../decisions/0024-desktop-app-out-of-scope.md) records the checks and the alternatives, the deferred table holds only the macOS package, and the Phase 10 status line says done with one work package out of scope. | 7.49.197 |
+| 223 | A resumed job was killed as `cancelled` at once, because the second race read the same cancel that froze it; and a freeze of a job with no egress allowlist failed on an unprivileged agent, so no hold was ever written. | The first draft cloned the caller's `watch` receiver for each race. The cancel that froze the job stays in the channel, so a clone made after the freeze still held it, `wait_for_cancel` returned `Cancel::Unclassified` on the resumed job's first poll, and the group was killed: the test reported `signal: Some(9), cancelled: true, chunks: 1`. The receiver now travels through `race` and comes back with the version it saw (`borrow_and_update`), and the second race waits for the next send. A finished `JoinHandle` is never polled again (`is_finished`), the select is `biased` toward the streams, and a resumed job gets `timeout - (elapsed - held)`, because the frozen time is the owner's and not the job's. The freeze's revoke step ran `nft` for every job, but a table exists only for an `allowlist` policy: as a non-root agent the revoke was refused, `freeze_before_kill` returned no report, and the lane kept no evidence at all. `freeze::NoEgress` is the revoke for a job with no table, chosen from the job's `NetworkPolicy`. The grace watchdog asked `Child::try_wait` whether the leader had exited, and that reaps it: the `child.wait()` at the end of the run then failed with `ECHILD` and the job's status was reported as unknown. Before a resume this almost never happened, because the streams close first; after a resume the leader exits while its group still holds the pipe, so the watchdog won. `leader_has_exited` reads `/proc` and treats a zombie as exited, so the final wait is the only waiter. | 7.49.195 |
 
 
 
@@ -12367,6 +12368,45 @@ the gate would accept, and the UI it would wrap is served by the hub and used on
 The deferred table now holds one row, the macOS package, because that one has a reason that survives a
 check — the scripts exist and have never run on a Mac. A deferral is a claim about the future; a
 decision is a claim about now. Only one of them can be true about a toolchain that is not installed.
+
+#### 7.49.195 A hold that could not resume
+
+Phase 9 kept a frozen job's process state for the owner and offered one decision: the kill. Issue #11 adds
+the second. `aerie-agent hold resume --job-id <id>` writes `resume` to the decision file, the runner sends
+`SIGCONT` to the job's group, and it waits for the job again. The output readers are now a task of their own
+rather than a future inside the race, so they never stop at the freeze and a resumed process has somewhere
+to write.
+
+**The first draft could not resume anything, and looked correct.** The runner cloned the caller's cancel
+receiver for each race. The cancel that froze the job is a value that stays in a `watch` channel, so a clone
+taken *after* the freeze still held it: the second race read the spent cancel on its first poll, killed the
+group, and reported `cancelled`. The test said it exactly — `signal: Some(9), cancelled: true, chunks: 1`
+with the audit rows `job.frozen`, `job.held`, `job.resume_decided`, `job.resumed`, `job.finished(cancelled)`.
+The receiver now travels through `race` and comes back with the version it saw, and the second race waits
+for the next send, so a cancel that arrives *during* the hold still ends the job and the one that started it
+does not.
+
+**Three more things the draft got wrong.** Polling a finished `JoinHandle` panics in `tokio`, so `race`
+returns at once when the readers are finished and the select is biased toward the streams. A resumed job was
+given a second full timeout, which doubled its wall clock; it now gets the time it had left, because the time
+a job spends frozen is the owner's time and not the job's. And the freeze itself never worked for most jobs:
+the revoke step ran `nft` unconditionally, a table exists only for an `allowlist` policy, and an unprivileged
+agent is refused for a table that does not exist — so `freeze_before_kill` produced no report and the lane
+kept **no evidence at all** for a job with `NetworkPolicy::None`. `freeze::NoEgress` is the revoke for that
+job, selected from the job's own policy.
+
+**What proves it.** `a_resumed_job_keeps_the_output_on_both_sides_of_the_freeze` runs a real script, cancels
+it with `Cancel::Unclassified`, waits for the hold file, decides `Resume`, and asserts two facts: the output
+written before and after the freeze both arrive, and the job ends with its own exit code and is not
+`cancelled`. A sixty-second deadline means a bug cannot hang the suite. The kill path keeps its test and its
+three audit rows, and four `hold` tests cover the decision file: a resume is listed, a decision file that is
+not text reads as the kill, and a resume of a job that is not held is refused.
+
+**What is not proved.** A resume of a job that has an egress allowlist needs root, so only the `NoEgress`
+branch runs here. A cancel that arrives during a hold is handled and not tested. A `SIGCONT` to a group that
+is gone is handled and not tested, and cgroup thaw on resume is not wired because the runner freezes no
+cgroup yet. A resumed job keeps the revoked egress: restoring a network is a separate decision, and the
+conservative direction is the one an operator can see.
 
 #### 7.49.194 The hundred milliseconds that were not enough
 

@@ -787,63 +787,115 @@ pub async fn run(
     // is bounded instead — the leader exits, the streams get a short grace to
     // drain, and then they are abandoned, which is recorded. Without the bound a
     // job that leaves a daemon never finishes at all.
-    let mut streams_abandoned = false;
-    let streams = async {
-        let watchdog = async {
-            loop {
-                tokio::time::sleep(Duration::from_millis(25)).await;
-                if let Ok(Some(_)) = child.try_wait() {
-                    break;
-                }
-            }
-            tokio::time::sleep(OUTPUT_GRACE).await;
-        };
-        let secret_values: Vec<String> = secrets.iter().map(|(_, value)| value.clone()).collect();
-        tokio::select! {
-            result = pump(
-                store,
-                spill_root,
-                &job_id,
-                stdout,
-                stderr,
-                &chunks,
-                *sink,
-                &secret_values,
-            ) => Some(result),
-            () = watchdog => None,
-        }
-    };
+    let secret_values: Vec<String> = secrets.iter().map(|(_, value)| value.clone()).collect();
+    // The readers are a task of their own rather than a future inside the race below. A freeze
+    // stops the job's group and the owner may resume it, and a resumed process writing into a pipe
+    // whose reader had been dropped would lose its output silently (§7.49.195). Everything the
+    // readers need is owned, so nothing here borrows the child.
+    let mut readers = tokio::spawn(pump(
+        store.clone(),
+        spill_root.to_path_buf(),
+        job_id.clone(),
+        stdout,
+        stderr,
+        std::sync::Arc::clone(&chunks),
+        sink.cloned(),
+        secret_values,
+    ));
     // Three outcomes race: the streams end, the clock runs out, or the caller
     // cancels. Whichever wins, the process group is killed before the wait, so a
     // grandchild cannot keep the pipe open.
-    let stopped = tokio::select! {
-        result = streams => {
-            match result {
-                Some(result) => result?,
-                None => streams_abandoned = true,
-            }
-            None
-        }
-        () = tokio::time::sleep(*timeout) => Some(Stop::Timeout),
-        reason = wait_for_cancel(*cancel) => Some(Stop::Cancel(reason)),
-    };
+    #[cfg_attr(
+        not(unix),
+        allow(unused_mut, unused_variables, reason = "the freeze lane is Unix only")
+    )]
+    let (mut stopped, mut streams_abandoned, mut cancel_after) = race(
+        &mut readers,
+        &mut child,
+        *timeout,
+        (*cancel).cloned(),
+        CancelFrom::Start,
+    )
+    .await?;
+    // A job is held once. A second unknown-failure stop after a resume is a job that failed twice,
+    // and the owner has already read its state and decided to continue it: `hold` would ask the
+    // same question again, so the second stop is a kill and not another hold.
     if stopped.is_some() {
         // The unknown-failure lane keeps the process state as evidence, so the
         // group is frozen before the kill. The other reasons kill only.
         #[cfg(unix)]
         if matches!(stopped, Some(Stop::Cancel(Cancel::Unclassified))) {
+            // `cancel_after` is the receiver the first race saw the cancel on, so the second race
+            // waits for the next cancel and not for the one that froze the job.
+            let frozen_at = Instant::now();
+            let allowlist = *network_policy == aerie_policy::NetworkPolicy::Allowlist;
             let report = freeze_before_kill(store, machine_id, &job_id, leader, |pgid| {
-                freeze_job_group(pgid, None, "unclassified")
+                freeze_job_group(pgid, None, "unclassified", allowlist)
             })
             .await;
-            // The group stays stopped until the owner releases it. The wait has
+            // The group stays stopped until the owner decides. The wait has
             // no deadline: a hold that expired would put an unknown failure back
             // on a timer, which the lane forbids.
             if let Some(summary) = report {
-                hold_frozen_job(store, data_dir, machine_id, &job_id, &summary).await;
+                match hold_frozen_job(store, data_dir, machine_id, &job_id, &summary).await {
+                    Some(crate::hold::Decision::Resume) => {
+                        // The group comes back and the readers, which never stopped, drain the rest
+                        // of the output. The time a job spends frozen is the owner's time and not
+                        // the job's, so the wall clock continues with the time that was left. The
+                        // egress revoke the freeze made is not undone — a job that resumes runs
+                        // with its network already removed, which is the conservative direction
+                        // and the one an operator can see.
+                        let held = frozen_at.elapsed();
+                        let remaining = timeout.saturating_sub(started.elapsed() - held);
+                        match resume_job_group(leader) {
+                            Ok(()) => {
+                                if let Err(error) = audit(
+                                    store,
+                                    machine_id,
+                                    "job.resumed",
+                                    &json!({"job_id": job_id}),
+                                )
+                                .await
+                                {
+                                    tracing::warn!(%error, job_id = %job_id, "audit row for job.resumed failed");
+                                }
+                                let (again, again_abandoned, _) = race(
+                                    &mut readers,
+                                    &mut child,
+                                    remaining,
+                                    cancel_after.take(),
+                                    CancelFrom::AfterFreeze,
+                                )
+                                .await?;
+                                stopped = again;
+                                streams_abandoned = again_abandoned;
+                            }
+                            Err(error) => {
+                                // A group that cannot be continued is a group to kill, and the
+                                // failure is recorded rather than swallowed.
+                                tracing::warn!(%error, job_id = %job_id, "the resume failed");
+                                if let Err(audit_error) = audit(
+                                    store,
+                                    machine_id,
+                                    "job.resume_failed",
+                                    &json!({"job_id": job_id, "reason": error.to_string()}),
+                                )
+                                .await
+                                {
+                                    tracing::warn!(%audit_error, job_id = %job_id, "audit row for job.resume_failed failed");
+                                }
+                            }
+                        }
+                    }
+                    Some(crate::hold::Decision::Kill) | None => {}
+                }
             }
         }
-        let _ = kill_group(&child);
+        // A resumed job that ended by itself has no stop here, so this is the kill for a timeout, a
+        // cancel, a refused resume, or a second stop.
+        if stopped.is_some() {
+            let _ = kill_group(&child);
+        }
         // Killing the group kills the client. A rootless runtime can leave the
         // container running, so the container is removed by the identifier the
         // run wrote down.
@@ -856,6 +908,19 @@ pub async fn run(
                 &job_id,
             );
             crate::container::remove(binary, &path).await;
+        }
+    }
+    // The readers end when the last writer to the pipes does: at once after a kill, and inside the
+    // grace the watchdog allows for a job that left a process behind. Waiting for the handle here is
+    // what makes a resumed job's tail part of what the job reported rather than a race with the
+    // report. A handle the race already took is finished and must not be polled again.
+    if !readers.is_finished() {
+        match tokio::time::timeout(OUTPUT_GRACE, &mut readers).await {
+            Ok(Ok(Ok(()))) | Err(_) => {}
+            Ok(Ok(Err(error))) => return Err(error),
+            Ok(Err(error)) => {
+                return Err(AerieError::Internal(format!("output task: {error}")));
+            }
         }
     }
     let timed_out = matches!(stopped, Some(Stop::Timeout));
@@ -1104,19 +1169,136 @@ enum Stop {
 
 /// Resolves with the cancel that the caller sent, or never when nobody is
 /// watching.
-async fn wait_for_cancel(cancel: Option<&tokio::sync::watch::Receiver<Option<Cancel>>>) -> Cancel {
-    let Some(cancel) = cancel else {
-        return std::future::pending::<Cancel>().await;
+///
+/// The receiver comes back with the version it saw, so a later wait on the same receiver does not
+/// see the same cancel again. [`CancelFrom::AfterFreeze`] is for a job that resumed: the cancel
+/// that froze it is spent, so the wait starts at the next one.
+async fn wait_for_cancel(
+    mut cancel: Option<tokio::sync::watch::Receiver<Option<Cancel>>>,
+    from: CancelFrom,
+) -> (Cancel, Option<tokio::sync::watch::Receiver<Option<Cancel>>>) {
+    let Some(receiver) = cancel.as_mut() else {
+        return (std::future::pending::<Cancel>().await, None);
     };
-    let mut cancel = cancel.clone();
+    if from == CancelFrom::AfterFreeze && receiver.changed().await.is_err() {
+        return (std::future::pending::<Cancel>().await, cancel);
+    }
     loop {
-        if let Some(value) = *cancel.borrow() {
-            return value;
+        let value = *receiver.borrow_and_update();
+        if let Some(value) = value {
+            return (value, cancel);
         }
-        if cancel.changed().await.is_err() {
-            return std::future::pending::<Cancel>().await;
+        if receiver.changed().await.is_err() {
+            return (std::future::pending::<Cancel>().await, cancel);
         }
     }
+}
+
+/// Which cancel ends a race.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CancelFrom {
+    /// The first cancel, whether it arrived before the race or not.
+    Start,
+    /// A cancel that arrives after this race began. The cancel that froze the job is spent and
+    /// does not end the resumed job.
+    AfterFreeze,
+}
+
+/// Returns true when the job's leader has exited, without reaping it.
+///
+/// `Child::try_wait` reaps, and a reap here is a second waiter for the leader: the `child.wait()`
+/// at the end of the run then fails with `ECHILD`, which the runner reports as a job whose status
+/// is unknown. Before a resume that almost never happened, because the streams closed first and the
+/// select is biased toward them; after a resume the leader exits while the pipe is still open for
+/// the rest of its group, so the watchdog won and the status was lost (§7.49.195). On Linux the
+/// state is in `/proc`, and a zombie is a leader that has exited and will be reaped by the final
+/// wait.
+#[cfg(unix)]
+fn leader_has_exited(_child: &mut tokio::process::Child, leader: Option<u32>) -> bool {
+    let Some(pid) = leader else {
+        return false;
+    };
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat
+            .rsplit_once(')')
+            .and_then(|(_, fields)| fields.split_whitespace().next())
+            .is_some_and(|state| state == "Z" || state == "X"),
+        // No entry: the leader is gone, and there is nothing left to wait for.
+        Err(_) => true,
+    }
+}
+
+/// The same question where there is no `/proc` to read.
+///
+/// Windows has no `ECHILD`: a `Child` that has been waited keeps its status, so the reaping
+/// `try_wait` is safe there.
+#[cfg(not(unix))]
+fn leader_has_exited(child: &mut tokio::process::Child, _leader: Option<u32>) -> bool {
+    matches!(child.try_wait(), Ok(Some(_)))
+}
+
+/// Races the output readers, the clock, and the caller's cancel.
+///
+/// `Ok((None, false))` is the ordinary end: the streams closed. `Ok((None, true))` is a job that
+/// left a process holding its output, so the readers were abandoned after a grace and the caller
+/// records it. The readers are borrowed rather than moved, so this returns without ending them: a
+/// freeze stops the job's group and the owner may resume it, and the readers have to still be there
+/// when it does (§7.49.195). The cancel receiver comes back, because a resumed job must not see the
+/// cancel that froze it a second time.
+///
+/// A handle that has already been joined cannot be polled again, so a race that begins after the
+/// streams ended returns at once and lets the child status decide the job.
+async fn race(
+    readers: &mut tokio::task::JoinHandle<Result<()>>,
+    child: &mut tokio::process::Child,
+    timeout: Duration,
+    cancel: Option<tokio::sync::watch::Receiver<Option<Cancel>>>,
+    from: CancelFrom,
+) -> Result<(
+    Option<Stop>,
+    bool,
+    Option<tokio::sync::watch::Receiver<Option<Cancel>>>,
+)> {
+    if readers.is_finished() {
+        return Ok((None, false, None));
+    }
+    let mut abandoned = false;
+    let leader = child.id();
+    let streams = async {
+        let watchdog = async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                if leader_has_exited(child, leader) {
+                    break;
+                }
+            }
+            tokio::time::sleep(OUTPUT_GRACE).await;
+        };
+        tokio::select! {
+            joined = &mut *readers => Some(joined),
+            () = watchdog => None,
+        }
+    };
+    // The streams are polled first, so a race that ended with the streams closed while a cancel
+    // was also waiting is reported as the ordinary end.
+    let (stopped, cancel) = tokio::select! {
+        biased;
+        result = streams => {
+            match result {
+                Some(joined) => {
+                    joined
+                        .map_err(|error| AerieError::Internal(format!("output task: {error}")))??;
+                }
+                None => abandoned = true,
+            }
+            (None, None)
+        }
+        () = tokio::time::sleep(timeout) => (Some(Stop::Timeout), None),
+        (reason, receiver) = wait_for_cancel(cancel, from) => {
+            (Some(Stop::Cancel(reason)), receiver)
+        }
+    };
+    Ok((stopped, abandoned, cancel))
 }
 
 #[allow(
@@ -1125,14 +1307,14 @@ async fn wait_for_cancel(cancel: Option<&tokio::sync::watch::Receiver<Option<Can
               and no clarity"
 )]
 async fn pump(
-    store: &aerie_store::Store,
-    spill_root: &std::path::Path,
-    job_id: &str,
+    store: aerie_store::Store,
+    spill_root: std::path::PathBuf,
+    job_id: String,
     stdout: Option<tokio::process::ChildStdout>,
     stderr: Option<tokio::process::ChildStderr>,
-    chunks: &std::sync::Arc<std::sync::atomic::AtomicU64>,
-    sink: Option<&EventSink>,
-    secrets: &[String],
+    chunks: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    sink: Option<EventSink>,
+    secrets: Vec<String>,
 ) -> Result<()> {
     let mut tasks = Vec::new();
     // One redactor per stream: a value split across two reads is a fact about one stream, and a
@@ -1141,24 +1323,24 @@ async fn pump(
     if let Some(stdout) = stdout {
         tasks.push(tokio::spawn(read_stream(
             store.clone(),
-            spill_root.to_path_buf(),
-            job_id.to_owned(),
+            spill_root.clone(),
+            job_id.clone(),
             Stream::Stdout,
             Box::new(stdout),
-            std::sync::Arc::clone(chunks),
-            sink.cloned(),
+            std::sync::Arc::clone(&chunks),
+            sink.clone(),
             crate::redact_value::Values::new(&values),
         )));
     }
     if let Some(stderr) = stderr {
         tasks.push(tokio::spawn(read_stream(
             store.clone(),
-            spill_root.to_path_buf(),
-            job_id.to_owned(),
+            spill_root,
+            job_id,
             Stream::Stderr,
             Box::new(stderr),
-            std::sync::Arc::clone(chunks),
-            sink.cloned(),
+            std::sync::Arc::clone(&chunks),
+            sink.clone(),
             crate::redact_value::Values::new(&values),
         )));
     }
@@ -1364,6 +1546,9 @@ fn group_members(leader: Option<u32>) -> Vec<u32> {
 /// process state is evidence and a kill destroys it. An owner cancel does not
 /// call it: that path kills the group, and a kill is the design there.
 ///
+/// `allowlist` is true when the job installed an egress allowlist. Only then does a table exist
+/// to revoke; a job with no allowlist has nothing to remove, and the revoke must not fail for it.
+///
 /// The freeze order and the report are proven by the tests in
 /// [`crate::freeze`].
 #[cfg(unix)]
@@ -1371,9 +1556,28 @@ pub(crate) fn freeze_job_group(
     pgid: u32,
     cgroup: Option<&std::path::Path>,
     reason: &str,
+    allowlist: bool,
 ) -> Result<crate::freeze::Report> {
     let freeze = crate::freeze::Freeze::new(pgid, cgroup, reason);
-    freeze.freeze(&mut crate::freeze::NftRevoke::for_group(pgid))
+    if allowlist {
+        freeze.freeze(&mut crate::freeze::NftRevoke::for_group(pgid))
+    } else {
+        freeze.freeze(&mut crate::freeze::NoEgress)
+    }
+}
+
+/// Brings a frozen job group back, so the work continues.
+///
+/// The owner decided this: the freeze kept the process state and the resume is the answer to what
+/// the state showed. A failure names itself and the caller kills the group instead.
+#[cfg(unix)]
+pub(crate) fn resume_job_group(pgid: Option<u32>) -> Result<()> {
+    let Some(pgid) = pgid else {
+        return Err(AerieError::Invalid(
+            "the frozen job has no process group to resume".to_owned(),
+        ));
+    };
+    crate::freeze::Freeze::new(pgid, None, "resume").resume()
 }
 
 /// Freezes the group of an unclassified stop and records the report.
@@ -1439,12 +1643,13 @@ async fn freeze_before_kill(
     }
 }
 
-/// Records a frozen job and waits for the owner to release it.
+/// Records a frozen job and waits for the owner's decision about it.
 ///
 /// The hold is a file, so it survives a restart of the agent and works when the
-/// store will not open. It never resumes the job: the output pipes belong to the
-/// stream task, which ended at the freeze, so a resumed process would write into
-/// pipes that nobody drains. The wait has no deadline, and the release ends it.
+/// store will not open. The decision is a file too: [`crate::hold::Decision::Kill`] releases the
+/// job to the kill, and [`crate::hold::Decision::Resume`] continues it. The readers outlive the
+/// freeze, so a resumed process has somewhere to write. The wait has no deadline, and the decision
+/// ends it. A hold that could not be recorded returns `None`, and the caller kills.
 #[cfg(unix)]
 async fn hold_frozen_job(
     store: &aerie_store::Store,
@@ -1452,10 +1657,10 @@ async fn hold_frozen_job(
     machine_id: &str,
     job_id: &str,
     summary: &str,
-) {
+) -> Option<crate::hold::Decision> {
     if let Err(error) = crate::hold::set(data_dir, job_id, summary) {
         tracing::warn!(%error, job_id = %job_id, "the job could not be held");
-        return;
+        return None;
     }
     if let Err(error) = audit(
         store,
@@ -1467,20 +1672,18 @@ async fn hold_frozen_job(
     {
         tracing::warn!(%error, job_id = %job_id, "audit row for job.held failed");
     }
-    crate::hold::wait_for_release(data_dir, job_id).await;
-    if let Err(error) = audit(
-        store,
-        machine_id,
-        "job.released",
-        &json!({"job_id": job_id}),
-    )
-    .await
-    {
-        tracing::warn!(%error, job_id = %job_id, "audit row for job.released failed");
+    let decision = crate::hold::wait_for_decision(data_dir, job_id).await;
+    let action = match decision {
+        crate::hold::Decision::Kill => "job.released",
+        crate::hold::Decision::Resume => "job.resume_decided",
+    };
+    if let Err(error) = audit(store, machine_id, action, &json!({"job_id": job_id})).await {
+        tracing::warn!(%error, job_id = %job_id, "audit row for {action} failed");
     }
     if let Err(error) = crate::hold::clear(data_dir, job_id) {
         tracing::warn!(%error, job_id = %job_id, "the hold files could not be cleared");
     }
+    Some(decision)
 }
 
 #[test]
@@ -2809,10 +3012,24 @@ mod tests {
         );
     }
 
+    /// Waits for the runner to write the hold for one job, with the test's own deadline.
+    async fn wait_for_hold(data_dir: &std::path::Path, job_id: &str) -> bool {
+        for _ in 0..400 {
+            if crate::hold::is_held(data_dir, job_id) {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        false
+    }
+
     #[cfg(unix)]
     #[tokio::test]
-    async fn an_unclassified_cancel_writes_the_freeze_row() {
+    async fn an_unclassified_cancel_freezes_holds_and_kills_on_release() {
         let (store, dir, machine) = fixture().await;
+        // The sandbox wrapper builds the plain binary on first use. That build is the test
+        // harness's and must not count against the deadline below.
+        let _ = crate::sandbox::agent_binary();
         let config = AgentConfig {
             allowed_roots: vec![dir.path().to_string_lossy().into_owned()],
             ..AgentConfig::default()
@@ -2832,7 +3049,7 @@ mod tests {
             egress: crate::egress::EgressMode::Off,
             network_policy: aerie_policy::NetworkPolicy::None,
             allowlist: None,
-            job_id: None,
+            job_id: Some("job-frozen"),
             grant: None,
             container: None,
             sink: None,
@@ -2842,13 +3059,25 @@ mod tests {
         let bundle = bundle();
         let caps = caps();
         let running = run(&config, &bundle, &caps, &store, &spec);
-        let cancel = async {
+        let control = async {
             tokio::time::sleep(Duration::from_millis(200)).await;
             let _ = sender.send(Some(Cancel::Unclassified));
+            let held = wait_for_hold(dir.path(), "job-frozen").await;
+            assert!(held, "the freeze wrote no hold");
+            // The kill decision is the one the lane had before the resume existed.
+            crate::hold::release(dir.path(), "job-frozen").unwrap();
         };
-        let (outcome, ()) = tokio::join!(running, cancel);
+        let (outcome, ()) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            tokio::join!(running, control)
+        })
+        .await
+        .expect("the held job did not end before the deadline");
         let outcome = outcome.unwrap();
         assert!(outcome.cancelled, "the job must still end cancelled");
+        assert!(
+            !outcome.timed_out,
+            "the group must be killed by the decision and not by the clock"
+        );
 
         let job = newest_job(&store).await;
         let rows = audit_rows(&store).await;
@@ -2857,12 +3086,132 @@ mod tests {
             .find(|(action, _)| action == "job.frozen")
             .expect("an unclassified cancel wrote no job.frozen row");
         assert_eq!(detail["job_id"], job);
-        // A host without `nft` or root records a failed freeze. The row is the
-        // record either way, so the test checks its shape and not its verdict.
-        assert!(detail["frozen"].is_boolean());
+        // The job installs no allowlist, so there is nothing to revoke and the freeze proceeds.
+        assert_eq!(detail["frozen"], true, "{detail}");
         assert!(detail["live_processes"].is_u64());
         assert!(detail["running_processes"].is_u64());
         assert!(detail["listening_sockets"].is_u64());
+        let actions: Vec<String> = rows.iter().map(|(action, _)| action.clone()).collect();
+        assert!(
+            actions.iter().any(|action| action == "job.held"),
+            "{actions:?}"
+        );
+        assert!(
+            actions.iter().any(|action| action == "job.released"),
+            "{actions:?}"
+        );
+        assert!(
+            !actions.iter().any(|action| action == "job.resumed"),
+            "{actions:?}"
+        );
+        store.close().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_resumed_job_keeps_the_output_on_both_sides_of_the_freeze() {
+        if !crate::sandbox::setpriv_available() {
+            eprintln!("skipped: setpriv is not installed, so no job runs here");
+            return;
+        }
+        let (store, dir, machine) = fixture().await;
+        // The sandbox wrapper builds the plain binary on first use. That build is the test
+        // harness's and must not count against the deadline below.
+        let _ = crate::sandbox::agent_binary();
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let mut config = grant_config(dir.path());
+        config.allowed_roots = vec![cwd.clone()];
+        // A script is the shortest job that writes, waits, and then ends by its own status. A shell
+        // string is R3 and the policy refuses it.
+        let script = dir.path().join("resume.sh");
+        std::fs::write(
+            &script,
+            "echo before the freeze\nsleep 2\necho after the freeze\nexit 7\n",
+        )
+        .unwrap();
+        let path = script.to_string_lossy().into_owned();
+        let (sender, receiver) = tokio::sync::watch::channel(None);
+        let (sink, mut chunks) = tokio::sync::mpsc::unbounded_channel();
+        let argv = argv(&["sh", &path]);
+        // A shell that runs a script is destructive to the classifier and needs the approval that
+        // a real owner would give.
+        let grant = signed_grant("a-resume", &machine, &argv, aerie_core::now_unix() + 600);
+        let spec = JobSpec {
+            cwd: Some(&cwd),
+            machine_id: &machine,
+            spill_root: dir.path(),
+            data_dir: dir.path(),
+            argv: &argv,
+            timeout: Duration::from_secs(30),
+            egress: crate::egress::EgressMode::Off,
+            network_policy: aerie_policy::NetworkPolicy::None,
+            allowlist: None,
+            job_id: Some("job-resumed"),
+            grant: Some(&grant),
+            container: None,
+            sink: Some(&sink),
+            cancel: Some(&receiver),
+            secrets: &[],
+        };
+        let bundle = bundle();
+        let caps = caps();
+        let running = run(&config, &bundle, &caps, &store, &spec);
+        let control = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let _ = sender.send(Some(Cancel::Unclassified));
+            let held = wait_for_hold(dir.path(), "job-resumed").await;
+            assert!(held, "the freeze wrote no hold");
+            crate::hold::resume(dir.path(), "job-resumed").unwrap();
+        };
+        let (outcome, ()) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            tokio::join!(running, control)
+        })
+        .await
+        .expect("the resumed job did not end before the deadline");
+        let outcome = outcome.unwrap();
+        assert!(
+            !outcome.cancelled,
+            "a resumed job ends by its own status and not as cancelled"
+        );
+        assert!(
+            !outcome.timed_out,
+            "the resumed job must not reach the clock"
+        );
+        assert_eq!(
+            outcome.exit_code,
+            Some(7),
+            "the job did not end by its own exit status"
+        );
+        drop(sink);
+        let text = collected(&mut chunks).await;
+        let before = text
+            .find("before the freeze")
+            .unwrap_or_else(|| panic!("the output before the freeze is missing: {text:?}"));
+        let after = text
+            .find("after the freeze")
+            .unwrap_or_else(|| panic!("the output after the freeze is missing: {text:?}"));
+        assert!(before < after, "the two halves are out of order: {text:?}");
+
+        let actions: Vec<String> = audit_rows(&store)
+            .await
+            .iter()
+            .map(|(action, _)| action.clone())
+            .collect();
+        for action in [
+            "job.frozen",
+            "job.held",
+            "job.resume_decided",
+            "job.resumed",
+        ] {
+            assert!(
+                actions.iter().any(|row| row == action),
+                "{action} is missing: {actions:?}"
+            );
+        }
+        assert!(
+            !actions.iter().any(|action| action == "job.released"),
+            "a resume is not a release: {actions:?}"
+        );
         store.close().await;
     }
 
