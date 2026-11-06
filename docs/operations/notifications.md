@@ -5,10 +5,13 @@ channel table, and the retry with backoff are built. Two channels are refused by
 page says why rather than implying otherwise.
 
 The channel scope and the egress rule are decided in
-[ADR 0017](../decisions/0017-notification-transports.md): 1.0 carries in-app, desktop, push,
-email, Slack, Teams, and webhook; a network destination is a per-rule URL on the rule's
-allowlist; and the payload is fixed and never carries an argv, output, prompt, reply, or secret.
-Push carries a device-token store until a mobile client exists.
+[ADR 0017](../decisions/0017-notification-transports.md): a network destination is a per-rule URL on
+the rule's allowlist, and the payload is fixed and never carries an argv, output, prompt, reply, or
+secret. ADR 0017 also carried `desktop` and `push`; neither is built, and each is refused by name.
+`desktop` needs the desktop app, which is out of scope by
+[ADR 0024](../decisions/0024-desktop-app-out-of-scope.md), and `push` needs a device, which no client
+registers, because the mobile track is dropped for this version by
+[ADR 0029](../decisions/0029-mobile-track-dropped.md).
 
 A notification leaves the machine, so it is a fixed shape and a signed request. One command
 sends it, and the receiver can verify it with the same recipe a trigger uses.
@@ -164,8 +167,9 @@ by the body alone.
 - **The desktop channel.** `desktop` is refused by name. The desktop app it would arrive with is
   out of scope for this version by [ADR 0024](../decisions/0024-desktop-app-out-of-scope.md), so
   this is a decision and not a gap.
-- **Push.** `push` is refused by name: it needs a device, which the optional mobile track in
-  Phase 11 would supply.
+- **Push.** `push` is refused by name: it needs a device, and no client registers one, because the
+  mobile track is dropped for this version by
+  [ADR 0029](../decisions/0029-mobile-track-dropped.md). This is a decision and not a gap.
 - **A cap on held rows.** A rule that matches a thousand times during a quiet window keeps a
   thousand rows until it flushes, and the digest names only three of them.
 

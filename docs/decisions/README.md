@@ -34,6 +34,7 @@ An ADR records one decision, its context, and its consequences. A decision that 
 | [0024](0024-desktop-app-out-of-scope.md) | The desktop app is out of scope for this version because no host here can build one | accepted |
 | [0026](0026-keepass-write.md) | A KeePass write is an explicit command, and a concurrent write is refused | accepted; the write is not implemented |
 | [0027](0027-freebsd-is-not-a-supported-platform.md) | FreeBSD is not a supported platform in this version | accepted |
+| [0029](0029-mobile-track-dropped.md) | The mobile track is dropped for this version because no host here can build a client | accepted |
 
 ## Format
 

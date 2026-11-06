@@ -85,7 +85,7 @@ This folder is the design source of record. A code change that alters behaviour 
 | [updates.md](features/updates.md) | Signed releases, canary, rollback. |
 | [desktop-containers.md](features/desktop-containers.md) | Headless Linux desktop and user takeover. |
 | [resource-broker.md](features/resource-broker.md) | Cross-machine resource discovery and grants. |
-| [mobile.md](features/mobile.md) | Android and iOS chat client. |
+| [mobile.md](features/mobile.md) | Why the mobile track is dropped, and what a phone user gets instead. |
 | [assistant-actions.md](features/assistant-actions.md) | Email, calendar, scheduling, reservations. |
 | [memory.md](features/memory.md) | Long-term memory with citations. |
 | [notifications.md](features/notifications.md) | Escalation and human handoff. |
