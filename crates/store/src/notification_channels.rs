@@ -69,7 +69,7 @@ impl Kind {
                     .to_owned(),
             )),
             "push" => Err(AerieError::Invalid(
-                "a push channel needs a device, which is Phase 11".to_owned(),
+                "a push channel needs a device, and the mobile track is dropped for this version (ADR 0029)".to_owned(),
             )),
             other => Err(AerieError::Invalid(format!(
                 "{other:?} is not a channel kind; use local, webhook, slack, teams, or email"
@@ -541,7 +541,7 @@ mod tests {
     fn a_kind_this_build_cannot_reach_is_refused_by_name() {
         for (text, expected) in [
             ("desktop", "desktop app"),
-            ("push", "Phase 11"),
+            ("push", "ADR 0029"),
             ("carrier-pigeon", "not a channel kind"),
         ] {
             let refused = Kind::parse(text).expect_err("an unknown kind was accepted");

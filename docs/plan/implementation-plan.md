@@ -4450,6 +4450,7 @@ notification channel, and where fuzzing runs — are decided in
 | 233 | The Phase 12 "Team accounts" row said `in progress` while its own evidence described finished work, so a reader could not tell what remained and the phase could not be closed. | The row names migration `0056` (the `users` rebuild and the dropped single-owner trigger on both dialects), `aerie-hub user add\|list\|role\|disable`, the store's refusal to leave no enabled owner, `apikey new --user`, and `--as <name>` as the acting account. All of it is built: `refuse_the_last_owner` and three tests guard the owner set, `enabled_owners` answers the oldest owner, and `acting_account` resolves the actor for every command that writes a row. The state is `done`, and the row's own text is the evidence. | 7.49.205 |
 | 234 | `docs/operations/notifications.md` said a channel table and a digest at a chosen hour were not built, and the `desktop` channel's refusal said it was deferred, all after both were built and after the desktop app became out of scope. | A document that describes what is *not* built goes stale silently: the page told an operator to keep a target on the rule because there was no channel object, when `notification_channels` (migration `0077`), `aerie_store::notification_channels`, and `aerie-hub notify channel add\|list\|enable\|disable\|remove` exist, and `--digest HH:MM` is read by `digest_due`. The page now says what is built and names the two channels that are refused (`desktop` with ADR 0024, `push` with Phase 11), and the refusal text says "out of scope for this version" rather than "deferred to a later version". | 7.49.206 |
 | 235 | The defect register and the story sections had stopped reading in order: rows ran `222, 225, 224, 229 … 223, 226` and stories ran `197, 203, 198, 204, 201 …`, because each increment was inserted next to a fixed anchor while the file grew around it. | Nothing checks the order, so `check-findings.py` passed and a reader walking the register met 204 before 203 and 226 after 231. The rows are now ascending and the stories newest-first, which is the order the rest of the file already used, and the sort was mechanical so nothing was retyped. | 7.49.207 |
+| 237 | Phase 11 promised an Android and iOS client that no host here can build, and three pages still named a mobile client or a Phase 11 device after the track had no evidence behind it. | The check: no `capacitor` or `cordova` in `ui/package.json` or `ui/pnpm-lock.yaml`; no `android/`, `ios/`, or `capacitor.config.*`; `command -v sdkmanager`, `adb`, `gradle`, `javac`, `xcodebuild`, `xcrun`, and `pod` all find nothing; `rustup target list --installed` prints only `x86_64-unknown-linux-gnu`; `grep -rn '\"device\.' crates/` exits 1; and no push transport or device-token table exists. [ADR 0029](../decisions/0029-mobile-track-dropped.md) drops the track for 1.0 and makes the hub page the supported phone client, `docs/plan/phases.md` gains a Phase 11 status section of `not built` rows, `docs/features/mobile.md` and the `docs/README.md` row say what a phone gets instead, `docs/operations/notifications.md` cites the record for `push`, and the `push` refusal string in `crates/store/src/notification_channels.rs` and its test now say "dropped for this version (ADR 0029)" instead of naming a phase that will not arrive. The pages claim no PWA, because the page has no media query, no safe-area inset, no manifest, and no phone-width test. | 7.49.209 |
 
 
 
@@ -12144,6 +12145,38 @@ empty range. The test caught it on its first run, and the helper now has its own
 **What a difference between the two means.** The ledger and the totals are separate on purpose, so
 they can be compared. A month whose ledger sums to less than `grant_usage` is a defect in one of
 them, and it is now a question somebody can ask.
+
+
+#### 7.49.209 The track that no host could build
+
+Phase 11 is an optional track: a Capacitor app over the Vue chat components, native plugins for device actions, push,
+biometrics, and secure storage, two store listings, certificate pinning, a token in the platform keystore, seven
+`device.*` capabilities with a consent UI, an offline queue, screenshot protection, and rooted-device detection. Its
+done-when has two arms, and the second is a record in the plan that says it is dropped and why.
+
+**What the check found.** There is no mobile dependency: `grep -inE 'capacitor|cordova'` finds nothing in
+`ui/package.json` or `ui/pnpm-lock.yaml`, and before this record the word `capacitor` appeared in exactly one file in the
+tree, the plan itself. There is no mobile project: no `android/`, no `ios/`, no `capacitor.config.*`, no `crates/mobile`.
+And no toolchain can build one here — `sdkmanager`, `adb`, `gradle`, `javac`, `xcodebuild`, `xcrun`, and `pod` all find
+nothing, `java` exists without a JDK, no Android SDK directory exists, and `rustup target list --installed` prints one
+line. The seven `device.*` names occur only in the plan, `crates/policy/src/capability.rs` has no device capability among
+its twenty, and `push` is refused by name because no device would ever register.
+
+**Why a second surface is the wrong answer here.** Phase 10 closed the desktop app on the same ground (ADR 0024), and
+Phase 11 depends on Phase 10. A native client would duplicate a page the hub already serves: `ui/index.html` declares a
+device-width viewport, every view is one `VContainer` column, and `ChatView.vue` is a message list with a prompt field.
+A phone browser opens that page today, over the same TLS listener as every other client, with no second token and no
+install.
+
+**What this record refuses to claim.** The page is not a PWA and the ADR says so in as many words: there is no media
+query, no safe-area inset, no web app manifest, no service worker, and the one browser test uses a desktop viewport. The
+alternative of "build the PWA part only" is recorded and rejected for this version as separate UI work with its own row,
+because it would supply none of what the track promised.
+
+**What is left behind.** No push, so `push`'s refusal now cites ADR 0029 instead of naming a phase that will not arrive —
+the last place in the tree where a decision was still written as a promise. No device capability, no keystore, no pinned
+certificate, no store presence. §7.31 and §12 Phase 11 stay as the design source, so a host with an SDK and a signing key
+reopens the row with a new ADR and does not start from nothing.
 
 #### 7.49.207 The register that stopped reading in order
 
