@@ -4445,6 +4445,7 @@ notification channel, and where fuzzing runs — are decided in
 | 223 | A resumed job was killed as `cancelled` at once, because the second race read the same cancel that froze it; and a freeze of a job with no egress allowlist failed on an unprivileged agent, so no hold was ever written. | The first draft cloned the caller's `watch` receiver for each race. The cancel that froze the job stays in the channel, so a clone made after the freeze still held it, `wait_for_cancel` returned `Cancel::Unclassified` on the resumed job's first poll, and the group was killed: the test reported `signal: Some(9), cancelled: true, chunks: 1`. The receiver now travels through `race` and comes back with the version it saw (`borrow_and_update`), and the second race waits for the next send. A finished `JoinHandle` is never polled again (`is_finished`), the select is `biased` toward the streams, and a resumed job gets `timeout - (elapsed - held)`, because the frozen time is the owner's and not the job's. The freeze's revoke step ran `nft` for every job, but a table exists only for an `allowlist` policy: as a non-root agent the revoke was refused, `freeze_before_kill` returned no report, and the lane kept no evidence at all. `freeze::NoEgress` is the revoke for a job with no table, chosen from the job's `NetworkPolicy`. The grace watchdog asked `Child::try_wait` whether the leader had exited, and that reaps it: the `child.wait()` at the end of the run then failed with `ECHILD` and the job's status was reported as unknown. Before a resume this almost never happened, because the streams close first; after a resume the leader exits while its group still holds the pipe, so the watchdog won. `leader_has_exited` reads `/proc` and treats a zombie as exited, so the final wait is the only waiter. | 7.49.195 |
 | 227 | [ADR 0016](../decisions/0016-secret-provider-interface.md) decided one secret provider interface and the resolver was a match over eleven kinds, so the decision had no code behind it. | `crates/hub/src/secret_provider.rs` holds the trait — `kind`, `resolve`, `verify`, and `health` — and every backend module implements it for a `Provider` that owns the host and the opened credential. `provider_for` is the only constructor, `manual` is refused by name, and the enabled flag, the allowlist, the minute budget, and the opened credential are checked in `secrets::resolve` before it is called, so a backend cannot skip one. `a_control_refuses_before_the_backend_is_reached` points a Vault provider at a closed port and asserts the refusal from each rule before the backend is reached. | 7.49.199 |
 | 228 | An approver of a persistence change saw a path and a hash and could not tell a comment from a key, so "an approval is a decision about content" was true only in name. | The agent sends a bounded summary beside the hash: added and removed line counts, the class of each changed line (code, comment, string, or blank), the size of each side, and a `truncated` flag when a side is over 64 KiB or is not text. It is an additive field in protocol 2.4, stored in `persist_pending.summary` by migration `0089`, printed by `aerie-hub persist list`, and copied into the `persist.approved` row; the agent test, the store test, and the audit test assert that the added key is absent from the summary, the stored row, and the audit row. The row stays `partial` because a summary is not the content. | 7.49.200 |
+| 232 | [ADR 0016](../decisions/0016-secret-provider-interface.md) decided a read-only KDBX path and said nothing about a write, so the last gap in the row had no decision and no record. | [ADR 0026](../decisions/0026-keepass-write.md) records the shape a writer must take: an explicit command with the value on standard input, the entry's existing group or a required `--group`, a `0600` lock that refuses a concurrent write, an atomic replacement, and `secret.written` with the byte count and both file hashes and never the value. The write is not implemented, because the crate set has no KDBX writer and the record does not authorize a hand-written one, and the row stays `partial` with that sentence. | 7.49.202 |
 
 
 
@@ -12455,6 +12456,35 @@ test writes a summary and reads it back without its content, then proves that a 
 as none. The audit test asserts that the `persist.approved` detail holds `added_lines` and neither
 `SECRETKEY` nor `ssh-ed25519`. The Phase 4 row stays `partial` because a summary is not the content.
 An approver still cannot read the change, and the hash remains the thing the grant binds.
+
+#### 7.49.202 The write the format could not make
+
+[ADR 0016](../decisions/0016-secret-provider-interface.md) put KeePass in the backend set and said
+"read-only KDBX 4 in process". It decided how a value leaves a database, and it said nothing about how
+a value enters one. The Phase 4 row named three open questions. The group of a new entry, the meeting
+of two writers, and the content of the audit row had no decision and no record.
+
+**Why the code is absent.** `crates/hub/src/keepass.rs` is a hand-written reader: it derives the key,
+decrypts the payload, and walks the XML tree, and it never produces a file. The workspace depends on no
+KDBX library, and the crates it uses — `aes`, `argon2`, `cbc`, `chacha20` — are primitives. A save
+rewrites the whole file. It writes a new master seed, a new IV, and a new key derivation. It writes a
+new payload HMAC, a new inner stream, and a new XML document. Adding a crate or hand-rolling that
+encryption is a decision with its own review, and this increment does not make it.
+
+**What the record decides.** [ADR 0026](../decisions/0026-keepass-write.md) states the shape a future
+writer must take. The write is an explicit command, `aerie-hub secret write <provider> <path>
+--value-stdin [--group <path>]`, and never a resolver call. The value arrives only on standard input.
+An existing entry keeps its group. A new entry needs `--group`, because a guessed group would put a
+credential where the owner does not look. A `0600` lock beside the database refuses a concurrent write
+instead of merging.
+
+The new file is written to a temporary file and renamed, so a reader sees the old file or the new
+one. The audit row is `secret.written`. It holds the provider, the path, the group, the byte count, and
+the file hash before and after the write, and never the value.
+
+**What is not proven.** There is no `aerie-hub secret write` command. The record says so in its
+consequences, the secrets page links it, and the Phase 4 row stays `partial` with that sentence. The
+read path is unchanged.
 
 #### 7.49.204 The moment a job looked like a daemon
 
