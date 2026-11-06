@@ -1,8 +1,10 @@
 # Memory
 
-Status: draft.
+Status: not built. Memory is a Phase 7 package, and its Phase 3 work package has no status row.
+The track is dropped for this version ([ADR 0028](../decisions/0028-phase-7-track-dropped.md)).
 
-Memory has source citations. The owner can review, pin, and forget an item. This document defines the store and the write rules.
+Memory would have source citations, and the owner could review, pin, and forget an item. This
+document defines the store and the write rules.
 
 Parent: [docs/README.md](../README.md).
 

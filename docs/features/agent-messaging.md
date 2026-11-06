@@ -1,8 +1,11 @@
 # Agent messaging
 
-Status: draft.
+Status: not built. The Phase 7 track is dropped for this version
+([ADR 0028](../decisions/0028-phase-7-track-dropped.md)), so no squad exists and the protocol
+carries no agent-to-agent frame.
 
-Agents in a squad can send typed messages to each other. The human can relay a message through a coordinator. A human origin is signed and cannot be forged.
+Agents in a squad would send typed messages to each other. The human would relay a message through
+a coordinator, and a human origin would be signed and could not be forged.
 
 Parent: [docs/README.md](../README.md).
 

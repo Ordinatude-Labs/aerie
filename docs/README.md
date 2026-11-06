@@ -57,7 +57,7 @@ This folder is the design source of record. A code change that alters behaviour 
 | [providers-and-projects.md](components/providers-and-projects.md) | Providers, keys, projects, fit detection. |
 | [orchestrator.md](components/orchestrator.md) | Planner loop, tools, queue, steering. |
 | [policy.md](components/policy.md) | Command classification and decision resolution. |
-| [plugins-and-mcp.md](components/plugins-and-mcp.md) | Domain packs, plugins, MCP. |
+| [docs/components/plugins-and-mcp.md](components/plugins-and-mcp.md) | Plugins and MCP. Domain packs are not built. |
 | [secrets.md](components/secrets.md) | Secret requests and injection. |
 | [quality-gate.md](components/quality-gate.md) | Criteria, guards, evidence, reviewers. |
 
@@ -80,14 +80,14 @@ This folder is the design source of record. A code change that alters behaviour 
 |---|---|
 | [scheduling-and-triggers.md](features/scheduling-and-triggers.md) | Schedules and event triggers. |
 | [agent-messaging.md](features/agent-messaging.md) | Agent-to-agent messages and human relay. |
-| [squads.md](features/squads.md) | Role bots in a shared workspace. |
+| [squads.md](features/squads.md) | Role bots in a shared workspace. Not built; Phase 7 is dropped. |
 | [signed-transfers.md](features/signed-transfers.md) | Signed file transfer between machines. |
 | [updates.md](features/updates.md) | Signed releases, canary, rollback. |
 | [desktop-containers.md](features/desktop-containers.md) | Headless Linux desktop and user takeover. |
 | [resource-broker.md](features/resource-broker.md) | Cross-machine resource discovery and grants. |
 | [mobile.md](features/mobile.md) | Android and iOS chat client. |
 | [assistant-actions.md](features/assistant-actions.md) | Email, calendar, scheduling, reservations. |
-| [memory.md](features/memory.md) | Long-term memory with citations. |
+| [memory.md](features/memory.md) | Long-term memory with citations. Not built; Phase 7 is dropped. |
 | [notifications.md](features/notifications.md) | Escalation and human handoff. |
 | [governance.md](features/governance.md) | Versioned policy, replay, audit export. |
 | [workspace-hygiene.md](features/workspace-hygiene.md) | Disk and context pressure, cleanup, compaction. |

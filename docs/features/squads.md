@@ -1,8 +1,11 @@
 # Bot squads
 
-Status: draft.
+Status: not built. The Phase 7 track is dropped for this version
+([ADR 0028](../decisions/0028-phase-7-track-dropped.md)), so no squad, role bot, or shared
+workspace exists.
 
-A squad is a set of role bots that share a workspace. Squads are optional in v1 and start from a template. The default profile is Solo: one bot with tools.
+A squad is a set of role bots that share a workspace. Squads are not in this version. The default
+and only profile is Solo: one bot with tools.
 
 Parent: [docs/README.md](../README.md).
 
