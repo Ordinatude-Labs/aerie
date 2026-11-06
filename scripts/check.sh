@@ -18,6 +18,15 @@ for argument in "$@"; do
   esac
 done
 
+echo "== stale processes =="
+# A script from an earlier run can leave its hub and agent alive, and a leaked hub holds a
+# SQLite lock: the next gate then reports "database is locked" as a failure of a tree that
+# is fine, which is indistinguishable from a real storage bug (issue #42). The self-test
+# proves the guard on a process shaped like the leak, and the guard then refuses to start
+# while one is alive. AERIE_ALLOW_STALE=1 continues with a warning.
+sh scripts/stale-guard-test.sh
+sh scripts/stale-guard.sh
+
 echo "== node =="
 # The UI needs Node 24. Use nvm when it is there, then refuse to continue on an
 # older runtime rather than producing a result that CI would not reproduce.

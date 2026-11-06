@@ -64,7 +64,6 @@ cleanup() {
     rm -rf "$dir"
   fi
 }
-trap cleanup EXIT INT TERM
 
 # The step the run is in, so an unguarded command that fails under `set -e` names
 # where it happened. Without this, `set -eu` turns any command whose output is
@@ -80,14 +79,25 @@ step() {
 # `EXIT` and not `ERR`: this script is `/bin/sh`, and `ERR` is a bash extension that
 # `dash` rejects with "bad trap" before the first line of work runs. An `EXIT` trap is
 # POSIX, fires on the same abort, and can tell a failure from a success by its status.
+reported=0
 on_exit() {
   status=$?
-  if [ "$status" -ne 0 ]; then
+  # A signal runs this handler and then `exit 130` runs it again through `EXIT`, so the
+  # one sentence is printed once.
+  if [ "$reported" -eq 0 ] && [ "$status" -ne 0 ]; then
+    reported=1
     printf '%s: the run stopped during "%s" (exit %s)\n' \
       "$prog" "$current_step" "$status" >&2
   fi
+  # One handler, because a second `trap … EXIT` replaces the first: this script used to
+  # register `cleanup` and then `on_exit`, so a failing run printed where it stopped and
+  # left its hub and agent alive. A leaked hub holds a SQLite lock and the next gate
+  # reports "database is locked" against a tree that is fine (issue #42).
+  cleanup
 }
 trap on_exit EXIT
+# A signal does not run the EXIT trap in `dash`, so both are named.
+trap 'on_exit; exit 130' INT TERM
 
 # Writes what a failed task left behind. An intermittent failure that prints
 # only "failed" costs the next reader a whole afternoon, so every branch that

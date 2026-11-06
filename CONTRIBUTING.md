@@ -68,9 +68,17 @@ the change and a static analysis comment is worth having before the merge. It
 scans and decorates; it is not a gate, and a verdict from it never replaces the
 local run.
 
-- `scripts/check.sh` runs format, clippy, the workspace tests, `cargo deny`,
-  `cargo audit`, the keystore tests, the identity check, the findings check, and
-  the UI lint, test, and build.
+- `scripts/check.sh` runs the stale-process guard, format, clippy, the workspace
+  tests, `cargo deny`, `cargo audit`, the keystore tests, the identity check, the
+  findings check, and the UI lint, test, and build.
+- The stale-process guard runs first. `smoke.sh`, `drill.sh`, and the desktop
+  scripts start a hub and an agent with a temporary data directory, and a run that
+  dies can leave one alive; a leaked hub holds a SQLite lock, and the next gate
+  reports `database is locked` as a failure of a tree that is fine (issue #42).
+  The guard refuses to start and prints `kill <pid>` for each one.
+  `AERIE_ALLOW_STALE=1` continues with a warning. A script that starts a hub or an
+  agent must kill it from a single `EXIT` trap: a second `trap … EXIT` replaces
+  the first, which is how the leak began.
 - `scripts/check.sh --full` also runs the TPM backend in its container. It takes
   minutes, so run it when a change touches the TPM path.
 - `.github/workflows/ci.yml`, `keystore.yml`, `tpm.yml`, and `build.yml` stay in

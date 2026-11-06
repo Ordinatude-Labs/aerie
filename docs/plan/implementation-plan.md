@@ -4452,6 +4452,7 @@ notification channel, and where fuzzing runs — are decided in
 | 235 | The defect register and the story sections had stopped reading in order: rows ran `222, 225, 224, 229 … 223, 226` and stories ran `197, 203, 198, 204, 201 …`, because each increment was inserted next to a fixed anchor while the file grew around it. | Nothing checks the order, so `check-findings.py` passed and a reader walking the register met 204 before 203 and 226 after 231. The rows are now ascending and the stories newest-first, which is the order the rest of the file already used, and the sort was mechanical so nothing was retyped. | 7.49.207 |
 | 236 | The Phase 7 optional track had fourteen work packages and no status, so a reader could not tell that nine of them were never built, and that the secret broker and the secret providers were already delivered under Phase 4 and the scheduler under Phase 9. | The issue's premise was that nothing of the track was built, and the audit found otherwise: `crates/store/src/secret_leases.rs` and `crates/hub/src/secret_leases.rs` are the lease broker with a lifetime of at most an hour, one delivery, one use, and `/v1/secrets/request`; the eleven provider kinds behind `crates/hub/src/secret_provider.rs` plus `aerie-hub inject` are the provider package minus the KeePass write ADR 0026 excludes; `crates/hub/src/scheduler.rs` with `crates/store/src/schedules.rs` gives the routines package a cron rule in an IANA zone, idempotent firing, pause and resume, a run limit, and auto-pause after three failures; `crates/hub/src/poll.rs` and `hooks.rs` give the connector package its inbound poll with a cursor and a sealed credential; and `crates/mcp/src/manifest.rs` reserves the two domain-pack kinds. The other nine have no bot, squad, squad role, agent message frame, supervisor, task board, versioned workspace, memory store, handoff record, lab inventory, resource lock, outbound connector, integrator queue, standing-rules engine, or page. `docs/plan/phases.md` now has a Phase 7 status table, [ADR 0028](../decisions/0028-phase-7-track-dropped.md) records the decision to drop the track for 1.0, and five pages that described squads, messaging, memory, or domain packs now say it is dropped. | 7.49.208 |
 | 237 | Phase 11 promised an Android and iOS client that no host here can build, and three pages still named a mobile client or a Phase 11 device after the track had no evidence behind it. | The check: no `capacitor` or `cordova` in `ui/package.json` or `ui/pnpm-lock.yaml`; no `android/`, `ios/`, or `capacitor.config.*`; `command -v sdkmanager`, `adb`, `gradle`, `javac`, `xcodebuild`, `xcrun`, and `pod` all find nothing; `rustup target list --installed` prints only `x86_64-unknown-linux-gnu`; `grep -rn '\"device\.' crates/` exits 1; and no push transport or device-token table exists. [ADR 0029](../decisions/0029-mobile-track-dropped.md) drops the track for 1.0 and makes the hub page the supported phone client, `docs/plan/phases.md` gains a Phase 11 status section of `not built` rows, `docs/features/mobile.md` and the `docs/README.md` row say what a phone gets instead, `docs/operations/notifications.md` cites the record for `push`, and the `push` refusal string in `crates/store/src/notification_channels.rs` and its test now say "dropped for this version (ADR 0029)" instead of naming a phase that will not arrive. The pages claim no PWA, because the page has no media query, no safe-area inset, no manifest, and no phone-width test. | 7.49.209 |
+| 238 | A failing smoke run left its hub and agent alive, and the next gate reported the SQLite lock they held as `database is locked` on a tree that was fine. | `smoke.sh` registered `trap cleanup EXIT INT TERM` and then `trap on_exit EXIT`, and a second `EXIT` trap replaces the first, so `cleanup` never ran: the run printed where it stopped and left its processes behind. Nine were alive at once, the oldest two days old, and the gate then failed twice at `smoke.sh: grant proc.pty …` with `(code: 517) database is locked`, which is indistinguishable from a real storage bug. `smoke.sh` now has one `EXIT` handler that reports and then cleans up, with `INT`/`TERM` named separately and a flag so the sentence prints once. `scripts/stale-guard.sh` refuses to start the gate while a process named `aerie-hub` or `aerie-agent` holds a temporary data directory, naming each pid and the `kill` line, with `AERIE_ALLOW_STALE=1` to continue; `scripts/stale-guard-test.sh` proves the refusal, the message, the escape hatch, the ignore of a real installation, and the clean pass, and `scripts/check.sh` runs both first. Verified by interrupting a smoke run at 60 s: the guard reports nothing afterwards. | 7.49.210 |
 
 
 
@@ -12148,6 +12149,77 @@ them, and it is now a question somebody can ask.
 
 
 
+
+#### 7.49.210 The trap that replaced the trap
+
+The gate failed twice at the same step, `smoke.sh: grant proc.pty and open a terminal`, with
+
+```
+storage error: error returned from database: (code: 517) database is locked
+```
+
+On a tree whose storage tests were green. The cause was not in the tree: `ps` showed **nine** `aerie-hub` and
+`aerie-agent` processes alive, the oldest two days old, every one of them with a `/tmp/tmp.*` data directory. Killing
+all nine made the gate pass on the next run.
+
+**How they were left behind.** `smoke.sh` registered `trap cleanup EXIT INT TERM`, and forty lines later registered
+`trap on_exit EXIT` so a failure would name the step it died in. A second `trap … EXIT` does not add a handler; it
+**replaces** the first. So the run printed where it stopped — which is the behaviour anyone would verify — and never
+ran `cleanup`, which nobody did. The two changes were each correct and each reviewed, and together they removed the
+only thing that stopped the processes.
+
+**The fix has two halves, because one half only hides the symptom.** `smoke.sh` now has a single `EXIT` handler that
+reports the step and then calls `cleanup`, with `INT` and `TERM` registered separately (a signal does not run an
+`EXIT` trap in `dash`) and a flag so the sentence prints once when a signal triggers both paths. And
+`scripts/stale-guard.sh` runs first in `scripts/check.sh`: it lists any process named `aerie-hub` or `aerie-agent`
+whose `--data-dir` is a temporary directory, prints its pid and the `kill` line, and refuses to start. That is
+narrow on purpose — a developer's own hub with a real data directory is not the gate's business — and
+`AERIE_ALLOW_STALE=1` continues with a warning.
+
+**Why the second half matters more.** The leak was the bug, but the *report* was the cost: two full gate runs at
+twenty-five minutes each, plus the time to disbelieve a storage error on a tree with passing storage tests. A gate
+that measures something is only useful if the thing it measures is the tree; a stale lock makes it measure a
+neighbour's leftovers.
+
+**How it is proved.** `scripts/stale-guard-test.sh` starts a real process whose `argv[0]` ends in `aerie-hub` and
+whose arguments carry `--data-dir` under `/tmp` — the exact shape of the leak, built with `exec -a` so no binary copy
+and no compiler is needed — then asserts that the guard refuses, names the pid, says how to stop it, honours the
+escape hatch, ignores a process with no data directory, and passes once the process is gone. And the fix itself was
+tested the way it failed: a smoke run interrupted with `TERM` at sixty seconds now leaves nothing behind, which the
+guard confirms by exiting 0.
+
+
+#### 7.49.209 The track that no host could build
+
+Phase 11 is an optional track: a Capacitor app over the Vue chat components, native plugins for device actions, push,
+biometrics, and secure storage, two store listings, certificate pinning, a token in the platform keystore, seven
+`device.*` capabilities with a consent UI, an offline queue, screenshot protection, and rooted-device detection. Its
+done-when has two arms, and the second is a record in the plan that says it is dropped and why.
+
+**What the check found.** There is no mobile dependency: `grep -inE 'capacitor|cordova'` finds nothing in
+`ui/package.json` or `ui/pnpm-lock.yaml`, and before this record the word `capacitor` appeared in exactly one file in the
+tree, the plan itself. There is no mobile project: no `android/`, no `ios/`, no `capacitor.config.*`, no `crates/mobile`.
+And no toolchain can build one here — `sdkmanager`, `adb`, `gradle`, `javac`, `xcodebuild`, `xcrun`, and `pod` all find
+nothing, `java` exists without a JDK, no Android SDK directory exists, and `rustup target list --installed` prints one
+line. The seven `device.*` names occur only in the plan, `crates/policy/src/capability.rs` has no device capability among
+its twenty, and `push` is refused by name because no device would ever register.
+
+**Why a second surface is the wrong answer here.** Phase 10 closed the desktop app on the same ground (ADR 0024), and
+Phase 11 depends on Phase 10. A native client would duplicate a page the hub already serves: `ui/index.html` declares a
+device-width viewport, every view is one `VContainer` column, and `ChatView.vue` is a message list with a prompt field.
+A phone browser opens that page today, over the same TLS listener as every other client, with no second token and no
+install.
+
+**What this record refuses to claim.** The page is not a PWA and the ADR says so in as many words: there is no media
+query, no safe-area inset, no web app manifest, no service worker, and the one browser test uses a desktop viewport. The
+alternative of "build the PWA part only" is recorded and rejected for this version as separate UI work with its own row,
+because it would supply none of what the track promised.
+
+**What is left behind.** No push, so `push`'s refusal now cites ADR 0029 instead of naming a phase that will not arrive —
+the last place in the tree where a decision was still written as a promise. No device capability, no keystore, no pinned
+certificate, no store presence. §7.31 and §12 Phase 11 stay as the design source, so a host with an SDK and a signing key
+reopens the row with a new ADR and does not start from nothing.
+
 #### 7.49.208 The track whose best half was already built
 
 Phase 7 is an optional track of fourteen work packages: usage profiles, a squad and bot model, agent messaging, a
@@ -12183,37 +12255,6 @@ says "dropped for 1.0, by decision", a Phase 12 row that no longer conditions on
 pages — squads, agent messaging, memory, plugins and MCP, and the feature index — that describe the track in the
 conditional and say it is dropped. The plan keeps the design and loses the schedule, which is the same shape ADR 0024
 and ADR 0029 took for the desktop app and the mobile client.
-
-#### 7.49.209 The track that no host could build
-
-Phase 11 is an optional track: a Capacitor app over the Vue chat components, native plugins for device actions, push,
-biometrics, and secure storage, two store listings, certificate pinning, a token in the platform keystore, seven
-`device.*` capabilities with a consent UI, an offline queue, screenshot protection, and rooted-device detection. Its
-done-when has two arms, and the second is a record in the plan that says it is dropped and why.
-
-**What the check found.** There is no mobile dependency: `grep -inE 'capacitor|cordova'` finds nothing in
-`ui/package.json` or `ui/pnpm-lock.yaml`, and before this record the word `capacitor` appeared in exactly one file in the
-tree, the plan itself. There is no mobile project: no `android/`, no `ios/`, no `capacitor.config.*`, no `crates/mobile`.
-And no toolchain can build one here — `sdkmanager`, `adb`, `gradle`, `javac`, `xcodebuild`, `xcrun`, and `pod` all find
-nothing, `java` exists without a JDK, no Android SDK directory exists, and `rustup target list --installed` prints one
-line. The seven `device.*` names occur only in the plan, `crates/policy/src/capability.rs` has no device capability among
-its twenty, and `push` is refused by name because no device would ever register.
-
-**Why a second surface is the wrong answer here.** Phase 10 closed the desktop app on the same ground (ADR 0024), and
-Phase 11 depends on Phase 10. A native client would duplicate a page the hub already serves: `ui/index.html` declares a
-device-width viewport, every view is one `VContainer` column, and `ChatView.vue` is a message list with a prompt field.
-A phone browser opens that page today, over the same TLS listener as every other client, with no second token and no
-install.
-
-**What this record refuses to claim.** The page is not a PWA and the ADR says so in as many words: there is no media
-query, no safe-area inset, no web app manifest, no service worker, and the one browser test uses a desktop viewport. The
-alternative of "build the PWA part only" is recorded and rejected for this version as separate UI work with its own row,
-because it would supply none of what the track promised.
-
-**What is left behind.** No push, so `push`'s refusal now cites ADR 0029 instead of naming a phase that will not arrive —
-the last place in the tree where a decision was still written as a promise. No device capability, no keystore, no pinned
-certificate, no store presence. §7.31 and §12 Phase 11 stay as the design source, so a host with an SDK and a signing key
-reopens the row with a new ADR and does not start from nothing.
 
 #### 7.49.207 The register that stopped reading in order
 
