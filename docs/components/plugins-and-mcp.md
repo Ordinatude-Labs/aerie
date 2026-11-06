@@ -2,7 +2,7 @@
 
 Status: draft.
 
-A plugin and an MCP server declare their permissions in a signed manifest. The core stays neutral to domain and vendor. Domain packs supply templates.
+A plugin and an MCP server declare their permissions in a signed manifest. The core stays neutral to domain and vendor. Domain packs supply templates, but no domain pack is built: the Phase 7 track that owns them is dropped for this version ([ADR 0028](../decisions/0028-phase-7-track-dropped.md)), and only the two reserved manifest kinds exist.
 
 Parent: [docs/README.md](../README.md).
 

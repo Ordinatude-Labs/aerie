@@ -4450,8 +4450,8 @@ notification channel, and where fuzzing runs — are decided in
 | 233 | The Phase 12 "Team accounts" row said `in progress` while its own evidence described finished work, so a reader could not tell what remained and the phase could not be closed. | The row names migration `0056` (the `users` rebuild and the dropped single-owner trigger on both dialects), `aerie-hub user add\|list\|role\|disable`, the store's refusal to leave no enabled owner, `apikey new --user`, and `--as <name>` as the acting account. All of it is built: `refuse_the_last_owner` and three tests guard the owner set, `enabled_owners` answers the oldest owner, and `acting_account` resolves the actor for every command that writes a row. The state is `done`, and the row's own text is the evidence. | 7.49.205 |
 | 234 | `docs/operations/notifications.md` said a channel table and a digest at a chosen hour were not built, and the `desktop` channel's refusal said it was deferred, all after both were built and after the desktop app became out of scope. | A document that describes what is *not* built goes stale silently: the page told an operator to keep a target on the rule because there was no channel object, when `notification_channels` (migration `0077`), `aerie_store::notification_channels`, and `aerie-hub notify channel add\|list\|enable\|disable\|remove` exist, and `--digest HH:MM` is read by `digest_due`. The page now says what is built and names the two channels that are refused (`desktop` with ADR 0024, `push` with Phase 11), and the refusal text says "out of scope for this version" rather than "deferred to a later version". | 7.49.206 |
 | 235 | The defect register and the story sections had stopped reading in order: rows ran `222, 225, 224, 229 … 223, 226` and stories ran `197, 203, 198, 204, 201 …`, because each increment was inserted next to a fixed anchor while the file grew around it. | Nothing checks the order, so `check-findings.py` passed and a reader walking the register met 204 before 203 and 226 after 231. The rows are now ascending and the stories newest-first, which is the order the rest of the file already used, and the sort was mechanical so nothing was retyped. | 7.49.207 |
+| 236 | The Phase 7 optional track had fourteen work packages and no status, so a reader could not tell that nine of them were never built, and that the secret broker and the secret providers were already delivered under Phase 4 and the scheduler under Phase 9. | The issue's premise was that nothing of the track was built, and the audit found otherwise: `crates/store/src/secret_leases.rs` and `crates/hub/src/secret_leases.rs` are the lease broker with a lifetime of at most an hour, one delivery, one use, and `/v1/secrets/request`; the eleven provider kinds behind `crates/hub/src/secret_provider.rs` plus `aerie-hub inject` are the provider package minus the KeePass write ADR 0026 excludes; `crates/hub/src/scheduler.rs` with `crates/store/src/schedules.rs` gives the routines package a cron rule in an IANA zone, idempotent firing, pause and resume, a run limit, and auto-pause after three failures; `crates/hub/src/poll.rs` and `hooks.rs` give the connector package its inbound poll with a cursor and a sealed credential; and `crates/mcp/src/manifest.rs` reserves the two domain-pack kinds. The other nine have no bot, squad, squad role, agent message frame, supervisor, task board, versioned workspace, memory store, handoff record, lab inventory, resource lock, outbound connector, integrator queue, standing-rules engine, or page. `docs/plan/phases.md` now has a Phase 7 status table, [ADR 0028](../decisions/0028-phase-7-track-dropped.md) records the decision to drop the track for 1.0, and five pages that described squads, messaging, memory, or domain packs now say it is dropped. | 7.49.208 |
 | 237 | Phase 11 promised an Android and iOS client that no host here can build, and three pages still named a mobile client or a Phase 11 device after the track had no evidence behind it. | The check: no `capacitor` or `cordova` in `ui/package.json` or `ui/pnpm-lock.yaml`; no `android/`, `ios/`, or `capacitor.config.*`; `command -v sdkmanager`, `adb`, `gradle`, `javac`, `xcodebuild`, `xcrun`, and `pod` all find nothing; `rustup target list --installed` prints only `x86_64-unknown-linux-gnu`; `grep -rn '\"device\.' crates/` exits 1; and no push transport or device-token table exists. [ADR 0029](../decisions/0029-mobile-track-dropped.md) drops the track for 1.0 and makes the hub page the supported phone client, `docs/plan/phases.md` gains a Phase 11 status section of `not built` rows, `docs/features/mobile.md` and the `docs/README.md` row say what a phone gets instead, `docs/operations/notifications.md` cites the record for `push`, and the `push` refusal string in `crates/store/src/notification_channels.rs` and its test now say "dropped for this version (ADR 0029)" instead of naming a phase that will not arrive. The pages claim no PWA, because the page has no media query, no safe-area inset, no manifest, and no phone-width test. | 7.49.209 |
-
 
 
 
@@ -12146,6 +12146,43 @@ empty range. The test caught it on its first run, and the helper now has its own
 they can be compared. A month whose ledger sums to less than `grant_usage` is a defect in one of
 them, and it is now a question somebody can ask.
 
+
+
+#### 7.49.208 The track whose best half was already built
+
+Phase 7 is an optional track of fourteen work packages: usage profiles, a squad and bot model, agent messaging, a
+supervisor loop and task board, a shared workspace, memory, handoff, routines, the secret broker, secret providers,
+lab locks, connectors, standing rules and domain packs, and the squad UI that ties them together. The issue recording
+it opened with "nothing of this track is built", and that sentence is wrong in both directions: nine packages do not
+exist at all, and five are partly or wholly delivered under other phases.
+
+**The part that was already built, and where.** The secret broker is Phase 4 work: `crates/store/src/secret_leases.rs`
+gives a lease a lifetime of at most an hour, one delivery, and one use, and `POST /v1/secrets/request` is the route a
+model's tool calls, with output redaction in the agent so the value cannot come back out. The eleven provider kinds
+behind `crates/hub/src/secret_provider.rs` and `aerie-hub inject` are the provider package, minus the KeePass write
+that ADR 0026 excludes. The routines package is the scheduler: a cron rule in an IANA zone with both daylight-saving
+directions, a window, a jitter, idempotent firing, pause and resume, a run limit, and auto-pause after three failures.
+The connector package has its inbound half — a poll with a cursor, a sealed credential, an OAuth refresh, and an
+`events` schema — and `crates/mcp/src/manifest.rs` reserves the two domain-pack kinds.
+
+**The part that does not exist.** No bot, squad, or squad-role row in any migration. No agent-to-agent frame in
+`crates/protocol/src/messages.rs`, whose envelope carries work and answers and never one bot talking to another. No
+supervisor, and `tasks` is a dispatch queue with a claim rather than a board with gated states. No versioned
+workspace, no memory store, no handoff record, no lab inventory or resource lock, no outbound connector or integrator
+queue, no standing-rules engine, and seven routes in the UI with none of them a squad page.
+
+**Why dropping it is the honest answer and not a shrug.** Nine packages of that size is not a sprint, and the two that
+were built prove the useful half was never waiting on the track: the secret broker and the provider set were needed by
+Phases 4 and 8 anyway, and the scheduler by Phase 9. A track whose nine remaining packages have no code at all, and
+whose useful half shipped where it was needed, is a scope statement that has drifted rather than a feature waiting for a
+slot. ADR 0028 records the drop, keeps
+the delivered work where it is, and leaves §7.31 and §12 as the design source for a host that reopens it.
+
+**What a reader now sees.** A Phase 7 status table with a state and an evidence cell per package, a summary row that
+says "dropped for 1.0, by decision", a Phase 12 row that no longer conditions on a track that will not run, and five
+pages — squads, agent messaging, memory, plugins and MCP, and the feature index — that describe the track in the
+conditional and say it is dropped. The plan keeps the design and loses the schedule, which is the same shape ADR 0024
+and ADR 0029 took for the desktop app and the mobile client.
 
 #### 7.49.209 The track that no host could build
 
