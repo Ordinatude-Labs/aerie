@@ -180,6 +180,39 @@ fn message(body: &[u8]) -> String {
     format!(": {text}")
 }
 
+/// The Vault backend as [`crate::secret_provider::SecretProvider`] sees it.
+pub struct Provider {
+    /// The `host:port` from the provider record.
+    pub host: String,
+    /// The token, opened from the provider's stored credential.
+    pub token: SecretValue,
+}
+
+impl crate::secret_provider::SecretProvider for Provider {
+    fn kind(&self) -> aerie_store::secrets::Kind {
+        aerie_store::secrets::Kind::Vault
+    }
+
+    fn resolve<'a>(&'a self, path: &'a str) -> crate::secret_provider::Answer<'a, SecretValue> {
+        Box::pin(async move { resolve(&self.host, &self.token, path).await })
+    }
+
+    fn verify(&self) -> crate::secret_provider::Answer<'_, crate::secret_provider::Reach> {
+        // Listing the mounts a token can read would be a read of the vault, so the token is
+        // proved by the first resolve and this proves the record.
+        Box::pin(async move {
+            Ok(crate::secret_provider::Reach {
+                proved: "the record holds a host and a token; the token is proved by the first \
+                         resolve",
+            })
+        })
+    }
+
+    fn health(&self) -> crate::secret_provider::Answer<'_, ()> {
+        Box::pin(async move { health(&self.host).await })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

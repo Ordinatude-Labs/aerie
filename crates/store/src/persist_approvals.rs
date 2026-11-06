@@ -17,8 +17,16 @@
 //! verifies it with the key it pinned, which is the only fact a compromise of this database
 //! cannot change.
 
-use aerie_core::{Result, now_unix};
+use aerie_core::{AerieError, Result, now_unix};
 use sqlx::{AnyPool, Row};
+
+/// One change as the agent reported it: path, baseline hash, live hash, and summary.
+pub type Reported = (
+    String,
+    Option<String>,
+    Option<String>,
+    Option<aerie_core::persist::Summary>,
+);
 
 /// One protected file whose live content differs from the baseline.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -29,6 +37,8 @@ pub struct Pending {
     pub baseline_hash: Option<String>,
     /// The hash of the live content. `None` means the file is gone.
     pub live_hash: Option<String>,
+    /// A bounded description of the change that holds no content, when the agent sent one.
+    pub summary: Option<aerie_core::persist::Summary>,
     /// When the agent reported it, in Unix seconds.
     pub reported_at: i64,
 }
@@ -63,7 +73,7 @@ pub struct Grant {
 pub async fn record_report(
     pool: &AnyPool,
     machine_id: &str,
-    pending: &[(String, Option<String>, Option<String>)],
+    pending: &[Reported],
 ) -> Result<usize> {
     let reported_at = now_unix();
     let mut transaction = pool.begin().await?;
@@ -71,15 +81,25 @@ pub async fn record_report(
         .bind(machine_id)
         .execute(&mut *transaction)
         .await?;
-    for (path, baseline_hash, live_hash) in pending {
+    for (path, baseline_hash, live_hash, summary) in pending {
+        // The summary is one value with one writer and one reader, so it is stored as its JSON
+        // and never as a set of columns that would have to move together.
+        let summary = summary
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|error| {
+                AerieError::Internal(format!("render the persistence summary: {error}"))
+            })?;
         sqlx::query(
             "INSERT INTO persist_pending (machine_id, path, baseline_hash, live_hash, \
-             reported_at) VALUES ($1, $2, $3, $4, $5)",
+             summary, reported_at) VALUES ($1, $2, $3, $4, $5, $6)",
         )
         .bind(machine_id)
         .bind(path)
         .bind(baseline_hash)
         .bind(live_hash)
+        .bind(&summary)
         .bind(reported_at)
         .execute(&mut *transaction)
         .await?;
@@ -95,7 +115,7 @@ pub async fn record_report(
 /// Returns [`AerieError::Storage`] when the read fails.
 pub async fn pending(pool: &AnyPool, machine_id: &str) -> Result<Vec<Pending>> {
     let rows = sqlx::query(
-        "SELECT path, baseline_hash, live_hash, reported_at FROM persist_pending \
+        "SELECT path, baseline_hash, live_hash, summary, reported_at FROM persist_pending \
          WHERE machine_id = $1 ORDER BY path",
     )
     .bind(machine_id)
@@ -103,11 +123,17 @@ pub async fn pending(pool: &AnyPool, machine_id: &str) -> Result<Vec<Pending>> {
     .await?;
     Ok(rows
         .into_iter()
-        .map(|row| Pending {
-            path: row.get("path"),
-            baseline_hash: row.get("baseline_hash"),
-            live_hash: row.get("live_hash"),
-            reported_at: row.get("reported_at"),
+        .map(|row| {
+            // A summary that this build cannot read is no summary, and not an error: the hash
+            // is what an approval is bound to, and the report is a hint.
+            let summary: Option<String> = row.get("summary");
+            Pending {
+                path: row.get("path"),
+                baseline_hash: row.get("baseline_hash"),
+                live_hash: row.get("live_hash"),
+                summary: summary.and_then(|text| serde_json::from_str(&text).ok()),
+                reported_at: row.get("reported_at"),
+            }
         })
         .collect())
 }
@@ -228,12 +254,68 @@ mod tests {
         path: &str,
         baseline: Option<&str>,
         live: Option<&str>,
-    ) -> (String, Option<String>, Option<String>) {
+    ) -> (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<aerie_core::persist::Summary>,
+    ) {
         (
             path.to_owned(),
             baseline.map(str::to_owned),
             live.map(str::to_owned),
+            None,
         )
+    }
+
+    fn described(
+        path: &str,
+    ) -> (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<aerie_core::persist::Summary>,
+    ) {
+        let summary =
+            aerie_core::persist::summarize(b"# keys\n", Some(b"# keys\nssh-ed25519 AAAA\n"));
+        (
+            path.to_owned(),
+            Some("aa".to_owned()),
+            Some("bb".to_owned()),
+            Some(summary),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_summary_is_stored_and_read_back_without_its_content() {
+        let store = store().await;
+        record_report(
+            store.pool(),
+            "m-1",
+            &[described("/etc/ssh/authorized_keys")],
+        )
+        .await
+        .unwrap();
+        let row = &pending(store.pool(), "m-1").await.unwrap()[0];
+        let summary = row.summary.as_ref().expect("the summary is stored");
+        assert_eq!(summary.added_lines, 1);
+        assert_eq!(summary.added.code, 1);
+        let text = summary.describe();
+        assert!(!text.contains("ssh-ed25519"), "{text}");
+
+        // A report that carries none reads back as none, which is what an older agent sends.
+        record_report(
+            store.pool(),
+            "m-1",
+            &[change("/etc/cron.d/x", Some("cc"), Some("dd"))],
+        )
+        .await
+        .unwrap();
+        assert!(
+            pending(store.pool(), "m-1").await.unwrap()[0]
+                .summary
+                .is_none()
+        );
     }
 
     #[tokio::test]

@@ -19,7 +19,8 @@ Design source: [7.14 Approved persistence changes](../plan/implementation-plan.m
 | The check | `crates/agent/src/persist.rs`, `check` |
 | When it runs | after every job the agent finishes, and on demand |
 | The commands | `aerie-agent persist baseline`, `persist check`, `persist status` |
-| The audit row | `persist.reverted`, with the path, the expected hash, the found hash, whether the revert worked, and why not |
+| The audit row | `persist.reverted`, with the path, the expected hash, the found hash, whether the revert worked, and why not; `persist.approved` adds the approval identifier and the change summary |
+| The change summary | `aerie_core::persist::Summary`: added and removed line counts, the class of each changed line, and the size of each side, with no line text |
 
 ## How a check decides
 
@@ -44,9 +45,10 @@ The guard would revert a legitimate edit forever without an approval path.
 [ADR 0018](../decisions/0018-persistence-approval-by-hash.md) decides the path, and it is
 built:
 
-1. The agent reports each protected file that differs, with its baseline hash and its live
-   hash, when it connects and once a minute after. `aerie-hub persist list --machine` shows
-   the report, so a pending change is visible without logging into the machine.
+1. The agent reports each protected file that differs, with its baseline hash, its live
+   hash, and a bounded summary of the change, when it connects and once a minute after.
+   `aerie-hub persist list --machine` shows the report, so a pending change is visible
+   without logging into the machine.
 2. `aerie-hub persist approve --machine <machine> --path <path>` issues the ordinary signed
    approval for that path and that hash. Without `--hash` it uses the hash from the last
    report, which must be less than five minutes old, because the file could have changed
@@ -62,9 +64,33 @@ built:
 The grant is single use and expires with every other approval. A file that changes again
 after approval is a new change and needs a new grant; there is no standing allowlist in 1.0.
 
-What an approver cannot see is the content. The report carries hashes and not bytes, so an
-approval is a decision about a hash; the diff the decision names is not built, and sending the
-content to the hub is an exposure decision nobody has taken.
+## What the approver sees
+
+The report carries hashes and a summary, and never bytes. The summary is the middle ground
+between a hash and a diff:
+
+- the number of added and removed lines, and the size of each side;
+- the class of each changed line: `code`, `comment`, `string`, or `blank`;
+- `comment` means the first non-blank character is `#` or `;`;
+- `string` means the line ends inside a quoted region, so the change is inside a string;
+- `blank` means the line holds whitespace only;
+- `truncated` is set, and every count is zero, when a side is larger than 64 KiB or is not
+  UTF-8.
+
+The counts are multiset counts, not a positional diff. A line that changed from one value to
+another is one added line and one removed line. A two-line change reads as `+2 -2 lines`, not
+as `2 lines changed`.
+
+The summary holds no line of any file. `aerie-agent` writes it into `persist.approved`, the
+hub stores it in `persist_pending.summary` as JSON, and one test asserts that the summary and
+the audit row do not contain the key that the change adds.
+
+What an approver still cannot see is the content. A summary tells an approver that one code
+line was added to `authorized_keys`, and not which key. An approval is therefore still a
+decision about a hash plus a shape, and sending the content to the hub remains an exposure
+decision nobody has taken. The class is also a hint and not a parser: the scan reads one line
+at a time, so a quoted region that starts on one line and ends on the next is reported as
+`string` only on the line where the quote opens.
 
 ## What it does not do
 
@@ -74,11 +100,8 @@ content to the hub is an exposure decision nobody has taken.
   one job, or one command — usually seconds, but not the instant of the write, so a fast
   attacker can act and finish inside the window. The timer catches a change that outlives
   it; it is not a prevention. This page states the window rather than implying a watch.
-- **It does not approve anything.** There is no approved-change path yet, so
-  every change is reverted whether or not somebody meant it. An operator who
-  means to change a protected file runs `aerie-agent persist baseline` afterwards,
-  which is deliberate and auditable. The approved-change workflow in §7.14 is not
-  built.
+- **It approves a hash and a shape, not content.** An approver sees the path, the hashes,
+  and the summary, and never a line of the file.
 - **It cannot stop a change while a job runs.** The revert is after the fact. A
   job that needs to write a persistence file is refused by the policy engine
   first (`fs.persist.manage` is off by default and the path is R3), so this is a
@@ -123,7 +146,7 @@ To approve a change:
 
 ```console
 $ aerie-hub persist list --machine <machine>
-/home/owner/.bashrc  41ab…  9f2c…  reported 12 s ago
+/home/owner/.bashrc  41ab…  9f2c…  +2 -1 lines (added: 2 code; removed: 1 code), 812 -> 861 bytes  reported 12 s ago
 $ aerie-hub persist approve --machine <machine> --path /home/owner/.bashrc
 3f9c2f1e-…
 the agent picks this up on its next report, within a minute; it makes the live content the

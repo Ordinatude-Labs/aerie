@@ -4444,6 +4444,9 @@ notification channel, and where fuzzing runs — are decided in
 | 231 | The Phase 12 row said FreeBSD was "closed as unprovable", which is a decision wearing a status, and `scripts/acceptance.sh` claimed support for a platform nothing can build. | The row's own sentence is the decision, but a reader cannot tell a closed decision from work waiting for a host. The checks: only `x86_64-unknown-linux-gnu` is installed; `cargo check --target x86_64-unknown-freebsd -p aerie-core` stops with `can't find crate for 'core'`; `clang --target=…` fails on `bits/libc-header-start.h` because there is no FreeBSD sysroot, and the bundled SQLite in `libsqlite3-sys` needs a C compiler for the target; the tree has no `cfg(target_os = "freebsd")`; and every control FreeBSD would need already refuses by name at run time, because the sandbox, the egress namespace, the container runtime, and the display backend are Linux features. [ADR 0027](../decisions/0027-freebsd-is-not-a-supported-platform.md) records the decision, the row says `done on Windows; FreeBSD is out of scope, by decision`, and `scripts/acceptance.sh` refuses FreeBSD with one line naming the missing controls and the ADR, before it builds. The Windows half is unchanged. | 7.49.203 |
 | 223 | A resumed job was killed as `cancelled` at once, because the second race read the same cancel that froze it; and a freeze of a job with no egress allowlist failed on an unprivileged agent, so no hold was ever written. | The first draft cloned the caller's `watch` receiver for each race. The cancel that froze the job stays in the channel, so a clone made after the freeze still held it, `wait_for_cancel` returned `Cancel::Unclassified` on the resumed job's first poll, and the group was killed: the test reported `signal: Some(9), cancelled: true, chunks: 1`. The receiver now travels through `race` and comes back with the version it saw (`borrow_and_update`), and the second race waits for the next send. A finished `JoinHandle` is never polled again (`is_finished`), the select is `biased` toward the streams, and a resumed job gets `timeout - (elapsed - held)`, because the frozen time is the owner's and not the job's. The freeze's revoke step ran `nft` for every job, but a table exists only for an `allowlist` policy: as a non-root agent the revoke was refused, `freeze_before_kill` returned no report, and the lane kept no evidence at all. `freeze::NoEgress` is the revoke for a job with no table, chosen from the job's `NetworkPolicy`. The grace watchdog asked `Child::try_wait` whether the leader had exited, and that reaps it: the `child.wait()` at the end of the run then failed with `ECHILD` and the job's status was reported as unknown. Before a resume this almost never happened, because the streams close first; after a resume the leader exits while its group still holds the pipe, so the watchdog won. `leader_has_exited` reads `/proc` and treats a zombie as exited, so the final wait is the only waiter. | 7.49.195 |
 | 226 | The drain stopped accepting work and called `registry.close_all()`, which closes the only channel a running job reports its exit on, so "finish the jobs it holds" was not what the stage did; and `jobs.served_by` did not exist, so a takeover could not tell which running rows were its predecessor's. | `hub_lease::Drain` now says which stop this is: `Stop` for a lost lease, and `Finish` for an operator's stop, which takes no new work and waits for the jobs the hub holds. `serve_until_with` reads the signal, sets the dispatcher gate, and waits on `jobs::held_by` for `DrainBudget` — ten seconds, or `--drain-grace` — before it closes a session. Migration `0090` adds `jobs.served_by`, stamped at dispatch; a hub that takes the term settles the running rows that name another holder, and `GET /admin/status` reports `hub_lease.jobs_held` beside the term. | 7.49.198 |
+| 227 | [ADR 0016](../decisions/0016-secret-provider-interface.md) decided one secret provider interface and the resolver was a match over eleven kinds, so the decision had no code behind it. | `crates/hub/src/secret_provider.rs` holds the trait — `kind`, `resolve`, `verify`, and `health` — and every backend module implements it for a `Provider` that owns the host and the opened credential. `provider_for` is the only constructor, `manual` is refused by name, and the enabled flag, the allowlist, the minute budget, and the opened credential are checked in `secrets::resolve` before it is called, so a backend cannot skip one. `a_control_refuses_before_the_backend_is_reached` points a Vault provider at a closed port and asserts the refusal from each rule before the backend is reached. | 7.49.199 |
+| 228 | An approver of a persistence change saw a path and a hash and could not tell a comment from a key, so "an approval is a decision about content" was true only in name. | The agent sends a bounded summary beside the hash: added and removed line counts, the class of each changed line (code, comment, string, or blank), the size of each side, and a `truncated` flag when a side is over 64 KiB or is not text. It is an additive field in protocol 2.4, stored in `persist_pending.summary` by migration `0089`, printed by `aerie-hub persist list`, and copied into the `persist.approved` row; the agent test, the store test, and the audit test assert that the added key is absent from the summary, the stored row, and the audit row. The row stays `partial` because a summary is not the content. | 7.49.200 |
+| 232 | [ADR 0016](../decisions/0016-secret-provider-interface.md) decided a read-only KDBX path and said nothing about a write, so the last gap in the row had no decision and no record. | [ADR 0026](../decisions/0026-keepass-write.md) records the shape a writer must take: an explicit command with the value on standard input, the entry's existing group or a required `--group`, a `0600` lock that refuses a concurrent write, an atomic replacement, and `secret.written` with the byte count and both file hashes and never the value. The write is not implemented, because the crate set has no KDBX writer and the record does not authorize a hand-written one, and the row stays `partial` with that sentence. | 7.49.202 |
 
 
 
@@ -12433,6 +12436,85 @@ signal, the gate, and the wait, and two store tests prove the column and the set
 takeover — two processes, one draining while the other takes the term — is not in the test set. The phase
 writes the running row with SQL and no agent reports an exit, so it proves the settlement path and not the
 graceful exit that the grace exists for.
+#### 7.49.199 The decision that named an interface and got a match
+
+[ADR 0016](../decisions/0016-secret-provider-interface.md) decided one interface with four methods and
+one backend behind each. The resolver did not have one. `crates/hub/src/secrets.rs` matched the eleven
+kinds in `read` and again in `check_one`. Each arm decided for itself what a request was, and the
+decision lived only in the record.
+
+**The interface.** `crates/hub/src/secret_provider.rs` holds `SecretProvider`: `kind`, `resolve`,
+`verify`, and `health`. Every backend module implements it for a small `Provider` that owns the host and
+the opened credential. `provider_for` is the only constructor of a provider, and `manual` is refused by
+name, because the owner answers it and the resolver does not.
+
+**`provider_for` is the security property.** A backend cannot be reached without the record that the
+controls were checked against. The enabled flag, the allowlist, and the minute budget refuse in
+`secrets::resolve` before `provider_for` is called. The sealed credential is opened and checked there
+too, and a kind that needs one refuses `unconfigured` without one. A `SecretValue` has no `Serialize`,
+`Display`, or `Clone` implementation. Its `Debug` prints a placeholder, so a backend cannot put a
+value in a log line by accident.
+
+**What proves it.** `a_control_refuses_before_the_backend_is_reached` creates three Vault providers that
+point at `127.0.0.1:1`, a port nothing listens on. It asserts a refusal that names the disabled flag, a
+refusal that names the allowlist, and a refusal that names the rate limit. The first budget call reaches
+the backend and fails to connect, which proves that the second call did not reach it. The test also
+asserts four `secret.refused` rows and no `secret.resolved` row.
+
+#### 7.49.200 The hash that told an approver nothing
+
+[ADR 0018](../decisions/0018-persistence-approval-by-hash.md) approves a persistence change by the
+SHA-256 of the live content. The person who approved saw the path and the two hashes, and nothing said
+whether the change added a comment or a key. The record's sentence, that an approval is a decision
+about content, was true only in name.
+
+**The middle option.** The content does not travel: a report that carries `authorized_keys` is an
+exposure decision nobody has taken. The agent sends a summary with the count of added and removed
+lines. It holds the class of each changed line (code, comment, string, or blank), the size of each
+side, and no line of any file. A side over 64 KiB, or a side that is not UTF-8, makes the summary
+`truncated` and leaves the counts at zero. A partial count would read as a complete answer. The class
+is a hint from a one-line reading and not a parser, and the documents say so.
+
+**The wire and the record.** Protocol 2.4 adds the field and keeps it optional, so an older agent
+sends no summary and the row reads as none. Migration `0089` adds `persist_pending.summary` as JSON,
+`aerie-hub persist list` prints the summary beside the hash, and the `persist.approved` audit row keeps
+it with the approval. The row holds counts and classes, and never a line of the file.
+
+**What the tests assert.** The agent test scans a file whose change adds an SSH key. It asserts that
+`CCCC` and `ssh-ed25519` are absent from the description and from the serialized summary. The store
+test writes a summary and reads it back without its content, then proves that a report with none reads
+as none. The audit test asserts that the `persist.approved` detail holds `added_lines` and neither
+`SECRETKEY` nor `ssh-ed25519`. The Phase 4 row stays `partial` because a summary is not the content.
+An approver still cannot read the change, and the hash remains the thing the grant binds.
+
+#### 7.49.202 The write the format could not make
+
+[ADR 0016](../decisions/0016-secret-provider-interface.md) put KeePass in the backend set and said
+"read-only KDBX 4 in process". It decided how a value leaves a database, and it said nothing about how
+a value enters one. The Phase 4 row named three open questions. The group of a new entry, the meeting
+of two writers, and the content of the audit row had no decision and no record.
+
+**Why the code is absent.** `crates/hub/src/keepass.rs` is a hand-written reader: it derives the key,
+decrypts the payload, and walks the XML tree, and it never produces a file. The workspace depends on no
+KDBX library, and the crates it uses — `aes`, `argon2`, `cbc`, `chacha20` — are primitives. A save
+rewrites the whole file. It writes a new master seed, a new IV, and a new key derivation. It writes a
+new payload HMAC, a new inner stream, and a new XML document. Adding a crate or hand-rolling that
+encryption is a decision with its own review, and this increment does not make it.
+
+**What the record decides.** [ADR 0026](../decisions/0026-keepass-write.md) states the shape a future
+writer must take. The write is an explicit command, `aerie-hub secret write <provider> <path>
+--value-stdin [--group <path>]`, and never a resolver call. The value arrives only on standard input.
+An existing entry keeps its group. A new entry needs `--group`, because a guessed group would put a
+credential where the owner does not look. A `0600` lock beside the database refuses a concurrent write
+instead of merging.
+
+The new file is written to a temporary file and renamed, so a reader sees the old file or the new
+one. The audit row is `secret.written`. It holds the provider, the path, the group, the byte count, and
+the file hash before and after the write, and never the value.
+
+**What is not proven.** There is no `aerie-hub secret write` command. The record says so in its
+consequences, the secrets page links it, and the Phase 4 row stays `partial` with that sentence. The
+read path is unchanged.
 
 #### 7.49.204 The moment a job looked like a daemon
 

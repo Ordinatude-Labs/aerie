@@ -1068,7 +1068,9 @@ pub struct SecretUsed {
 /// The agent sends this when it connects, so an operator can see a pending change without
 /// logging into the machine, and the hub answers with [`PersistGrants`]. The report carries
 /// hashes and not content: a diff of `authorized_keys` is a list of keys, and the hub does not
-/// need the keys to ask the owner whether the change was meant.
+/// need the keys to ask the owner whether the change was meant. Since protocol 2.4 each entry
+/// also carries a [`aerie_core::persist::Summary`], which is line counts and line classes and
+/// never a line of the file.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PersistStatus {
@@ -1092,6 +1094,10 @@ pub struct PersistPending {
     /// The SHA-256 of the live content, in hex. Absent when the file is gone.
     #[serde(default)]
     pub live_hash: Option<String>,
+    /// A bounded description of the change that holds no content. Absent from a report that an
+    /// agent older than protocol 2.4 sent, or when the agent could not read either side.
+    #[serde(default)]
+    pub summary: Option<aerie_core::persist::Summary>,
 }
 
 /// The persistence approvals that the hub holds for this machine.
@@ -1334,11 +1340,24 @@ mod tests {
                     path: "/etc/ssh/sshd_config".to_owned(),
                     baseline_hash: Some("aa".to_owned()),
                     live_hash: Some("bb".to_owned()),
+                    summary: Some(aerie_core::persist::Summary {
+                        added_lines: 1,
+                        removed_lines: 0,
+                        added: aerie_core::persist::Classes {
+                            code: 1,
+                            ..aerie_core::persist::Classes::default()
+                        },
+                        removed: aerie_core::persist::Classes::default(),
+                        baseline_bytes: 10,
+                        live_bytes: 42,
+                        truncated: false,
+                    }),
                 },
                 PersistPending {
                     path: "/etc/cron.d/x".to_owned(),
                     baseline_hash: None,
                     live_hash: None,
+                    summary: None,
                 },
             ],
         }));

@@ -8,6 +8,8 @@ Parent: [docs/README.md](../README.md).
 
 Decision: [ADR 0016](../decisions/0016-secret-provider-interface.md) — one provider interface,
 several backends, and a generic `secret://<provider>/<path>` reference.
+Decision for a KeePass write: [ADR 0026](../decisions/0026-keepass-write.md) — an explicit command,
+an existing or named group, a lock, and a `secret.written` row. The write is not built.
 
 ## What is built
 
@@ -86,8 +88,12 @@ several backends, and a generic `secret://<provider>/<path>` reference.
 
 ## Not built
 
-- Writing to a KeePass database. The format is read, not written, and a backend that wrote would
-  need to keep a second copy of the KDF's work in memory for every change.
+- Writing to a KeePass database. The format is read, not written, and the crate set has no KDBX
+  writer: a save would be a hand-written implementation of the encryption format, which
+  [ADR 0026](../decisions/0026-keepass-write.md) does not authorize. The record decides the shape a
+  write must take when it is built — an explicit command, the entry's existing group or a named one,
+  a lock that refuses a concurrent write, an atomic `0600` replacement, and a `secret.written` row
+  with the file hash before and after — and states why it is not built.
 - An interface that answers a request. The page shows the providers and the queue, and the way to
   answer stays on the command line, because a tab that could allow a secret would put the ability
   into any tab somebody forgot to close.

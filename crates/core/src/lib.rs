@@ -14,6 +14,7 @@ pub mod error;
 pub mod hash;
 pub mod host;
 pub mod id;
+pub mod persist;
 pub mod redact;
 pub mod secret;
 

@@ -28,11 +28,15 @@ use serde::{Deserialize, Serialize};
 /// machine, so the interface can show a banner while a screen, a microphone, or a camera is being
 /// read. The agent speaks, and every field is additive.
 ///
+/// Version 2.4 adds the optional change summary to `persist.status`: line counts and line classes
+/// for a protected file that differs, so an approver sees more than a hash and still sees no
+/// content. The field is additive and optional, and an agent that omits it is answered normally.
+///
 /// An additive bump is not free in the other direction. [`Version::is_compatible_with`]
 /// refuses a peer whose minor is newer, because that peer may send a field this
 /// side rejects, so a 2.0 agent refuses a 2.1 hub at the hello. The order of a
 /// rolling upgrade is therefore the agents first, and then the hub.
-pub const PROTOCOL_VERSION: Version = Version::new(2, 3);
+pub const PROTOCOL_VERSION: Version = Version::new(2, 4);
 
 /// A protocol version.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -73,7 +77,7 @@ mod tests {
 
     #[test]
     fn the_build_speaks_the_version_it_documents() {
-        assert_eq!(PROTOCOL_VERSION, Version::new(2, 3));
+        assert_eq!(PROTOCOL_VERSION, Version::new(2, 4));
     }
 
     #[test]
