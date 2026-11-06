@@ -337,7 +337,16 @@ pub enum PtyRequest {
 #[serde(tag = "event", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DesktopEvent {
     /// The stream is open. The protocol bytes follow as frames.
-    Opened,
+    ///
+    /// The machine names the image it started and the display it claimed,
+    /// because only the machine knows them. The listener in this process is
+    /// the only caller that can read them, so they travel here.
+    Opened {
+        /// The container image the machine started.
+        image: String,
+        /// The display the machine claimed, as `:N`.
+        display: String,
+    },
     /// One chunk of the display stream, as the agent sent it.
     Frame {
         /// The bytes in hex.
@@ -940,13 +949,19 @@ async fn desktop_stream(
             return Ok(());
         }
     };
-    send_desktop_event(&mut write, &DesktopEvent::Opened).await?;
     let mut line = String::new();
     loop {
         let event = tokio::select! {
             event = stream.events.recv() => {
                 match event {
-                    Some(crate::transport::DesktopEvent::Opened) => continue,
+                    Some(crate::transport::DesktopEvent::Opened { image, display }) => {
+                        send_desktop_event(
+                            &mut write,
+                            &DesktopEvent::Opened { image, display },
+                        )
+                        .await?;
+                        continue;
+                    }
                     Some(crate::transport::DesktopEvent::Frame(bytes)) => {
                         send_desktop_event(
                             &mut write,

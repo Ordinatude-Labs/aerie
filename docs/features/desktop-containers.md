@@ -10,9 +10,30 @@ Parent: [docs/README.md](../README.md).
 
 - [7.29 Linux desktop containers and user takeover](../plan/implementation-plan.md#729-linux-desktop-containers-and-user-takeover)
 
-## Open items
+## The lifecycle of a session
 
-- This document is a stub. Fill it from the design source at the phase gate that implements the area.
+A session is one row in `desktop_sessions` and one stream. The row is written
+first, because the ticket that opens the stream names it. At that point the row
+holds the display the caller passed and an empty image, because neither is the
+hub's to know.
+
+The machine owns both. Its configuration names the image, and a lock file under
+`desktops/` claims a display. When the agent starts the container it reports
+`desktop.opened` with the image and the display, and the hub replaces the
+caller's guess with that report. A row that never opened keeps its original
+values, and its end says why it did not start. The hub waits at most
+`DESKTOP_OPEN_TIMEOUT` (60 seconds) for that report.
+
+A stream ends in one of four ways: the viewer leaves, the machine reports an end
+with its own reason, the machine never answers, or the WebSocket handshake fails.
+All four run the same path. `desktop::finish` ends the row in one conditional
+update and reports whether this call ended it, so the `desktop.closed` audit row
+is written exactly once. The audit row names the session, machine, viewer, image,
+display, whether input was enabled, the start and end times, and the reason. It
+carries no keystroke.
+
+Before this, the row stayed live after the viewer left, and the machine refused
+every later desktop with `Busy`.
 
 ## How the browser path is checked
 

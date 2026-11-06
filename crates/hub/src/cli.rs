@@ -1410,7 +1410,10 @@ pub enum DesktopAction {
     /// Open a session on a machine and print its identifier.
     ///
     /// The image comes from the agent's configuration, so the hub does not name
-    /// one. The hub stores an empty image when it does not know the image.
+    /// one. The row is written before the machine is asked, so it holds an empty
+    /// image and the display given here; when the stream opens, the machine's own
+    /// report replaces both. A row that never opened keeps the values recorded
+    /// here, and its end says why it never started.
     Open {
         /// The machine identifier.
         machine: String,
@@ -9700,19 +9703,33 @@ async fn run_desktop(
             Ok(())
         }
         DesktopAction::Close { session, reason } => {
-            let session = aerie_store::desktop::close(pool, &session, &reason).await?;
-            append_audit(
-                pool,
-                Some(&actor.id),
-                None,
-                "desktop.closed",
-                &json!({
-                    "session": &session.id,
-                    "machine": &session.machine_id,
-                    "reason": &reason,
-                }),
-            )
-            .await?;
+            // A stream that ended already wrote the row for the session. Closing
+            // it again prints the record but writes nothing, so the history does
+            // not say two sessions ended where one did.
+            let ended = aerie_store::desktop::finish(pool, &session, &reason).await?;
+            let wrote = ended.is_some();
+            let session = match ended {
+                Some(session) => session,
+                None => aerie_store::desktop::get(pool, &session)
+                    .await?
+                    .ok_or_else(|| {
+                        aerie_core::AerieError::NotFound(format!("a desktop session {session}"))
+                    })?,
+            };
+            if wrote {
+                append_audit(
+                    pool,
+                    Some(&actor.id),
+                    None,
+                    "desktop.closed",
+                    &json!({
+                        "session": &session.id,
+                        "machine": &session.machine_id,
+                        "reason": &reason,
+                    }),
+                )
+                .await?;
+            }
             println!("{} {}", session.id, session.machine_id);
             tracing::info!(session = %session.id, machine = %session.machine_id, "desktop closed");
             Ok(())
@@ -13268,6 +13285,35 @@ mod budget_tests {
                 .unwrap()
                 .is_none(),
             "the session is still live after a close"
+        );
+
+        // A stream that ended already wrote the row. A second close prints the
+        // record and adds nothing, so the history counts one session.
+        run_desktop(
+            store.pool(),
+            DesktopAction::Close {
+                session: live.id.clone(),
+                reason: "the hub stopped".to_owned(),
+            },
+            &actor,
+        )
+        .await
+        .unwrap();
+        let audited: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM audit_events WHERE action = $1")
+                .bind("desktop.closed")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(audited, 1, "a second close writes no second row");
+        assert_eq!(
+            aerie_store::desktop::get(store.pool(), &live.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .ended_reason,
+            "the person left",
+            "the first reason is kept"
         );
         store.close().await;
     }

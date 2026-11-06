@@ -113,6 +113,13 @@ const STREAM_CHANNELS: usize = 64;
 /// The time allowed to read one request.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long a desktop stream may wait for the machine to open it.
+///
+/// The machine starts a container and waits for its VNC server to answer, which
+/// takes seconds. A minute covers a cold image without leaving a viewer on a
+/// stream that nothing will ever feed.
+const DESKTOP_OPEN_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// The reply identifiers are unique within one process.
 static REPLY_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -962,7 +969,12 @@ async fn desktop<A: Api, S>(
             return;
         }
     };
-    desktop_relay(stream, raw, session, session_id, options, peer).await;
+    let Some(pool) = state.pool() else {
+        // The admission check already refused a hub with no store, so this is
+        // unreachable; closing the stream is the safe answer if it happens.
+        return;
+    };
+    desktop_relay(stream, raw, pool, session, session_id, options, peer).await;
 }
 
 /// Returns the ticket that a `Sec-WebSocket-Protocol` header offers.
@@ -1159,6 +1171,7 @@ async fn desktop_admit<A: Api>(
 async fn desktop_relay<S>(
     stream: S,
     raw: &[u8],
+    pool: &AnyPool,
     session: aerie_store::desktop::Session,
     session_id: &str,
     options: &Options,
@@ -1173,6 +1186,7 @@ async fn desktop_relay<S>(
         Ok(socket) => socket,
         Err(error) => {
             tracing::warn!(%error, %peer, session = %session_id, "the desktop handshake failed");
+            end_desktop_session(pool, session_id, "the desktop handshake failed").await;
             return;
         }
     };
@@ -1187,12 +1201,42 @@ async fn desktop_relay<S>(
         Ok(desktop) => desktop,
         Err(error) => {
             tracing::warn!(%error, session = %session_id, "cannot open the desktop stream");
+            end_desktop_session(pool, session_id, "the machine did not open the desktop").await;
             let mut socket = socket;
             let _ = socket.close(None).await;
             return;
         }
     };
 
+    // The machine names what it started. A session whose machine never says so
+    // is over: the viewer has a socket that will never carry a pixel, and the
+    // record must not claim a desktop that may not exist.
+    let (started_image, started_display) = match desktop.opened().await {
+        Ok(report) => report,
+        Err(reason) => {
+            tracing::warn!(session = %session_id, %reason, "the desktop did not open");
+            end_desktop_session(pool, session_id, &reason).await;
+            let mut socket = socket;
+            let _ = socket.close(None).await;
+            return;
+        }
+    };
+    if let Err(error) =
+        aerie_store::desktop::adopt(pool, session_id, &started_image, &started_display).await
+    {
+        // The record is worth more than the stream, but a record that cannot be
+        // corrected is not a reason to drop a viewer who is already connected.
+        tracing::warn!(%error, session = %session_id, "cannot record what the machine started");
+    }
+    tracing::info!(
+        session = %session_id,
+        image = %started_image,
+        display_id = %started_display,
+        "desktop stream open"
+    );
+
+    // Why this stream ends. The first reason set is the one the record keeps.
+    let mut reason = "the viewer left".to_owned();
     let (mut sink, mut source) = socket.split();
     loop {
         tokio::select! {
@@ -1200,6 +1244,7 @@ async fn desktop_relay<S>(
                 Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(bytes))) => {
                     if let Err(error) = desktop.input(bytes.as_ref()).await {
                         tracing::warn!(%error, session = %session_id, "cannot send desktop input");
+                        reason = format!("the viewer's input was refused: {error}");
                         break;
                     }
                 }
@@ -1214,12 +1259,14 @@ async fn desktop_relay<S>(
                                 && let Err(error) = desktop.paste(&clipboard.text).await
                             {
                                 tracing::warn!(%error, session = %session_id, "cannot send a paste");
+                                reason = format!("the viewer's paste was refused: {error}");
                                 break;
                             }
                         }
                         Err(_) => {
                             if let Err(error) = desktop.input(text.as_bytes()).await {
                                 tracing::warn!(%error, session = %session_id, "cannot send desktop input");
+                                reason = format!("the viewer's input was refused: {error}");
                                 break;
                             }
                         }
@@ -1231,6 +1278,7 @@ async fn desktop_relay<S>(
                         .await
                         .is_err()
                     {
+                        reason = "the viewer went away".to_owned();
                         break;
                     }
                 }
@@ -1238,6 +1286,7 @@ async fn desktop_relay<S>(
                 Some(Ok(_)) => {}
                 Some(Err(error)) => {
                     tracing::warn!(%error, session = %session_id, "the browser connection failed");
+                    reason = format!("the viewer's connection failed: {error}");
                     break;
                 }
             },
@@ -1249,12 +1298,21 @@ async fn desktop_relay<S>(
                         .await
                         .is_err()
                     {
+                        reason = "the viewer went away".to_owned();
                         break;
                     }
                 }
-                Some(DesktopFrame::Ended) | None => break,
-                // Opened, input from the agent, and clipboard rows are not part
-                // of this route. The clipboard path is a side channel of its own.
+                Some(DesktopFrame::Ended { message }) => {
+                    // The machine's own reason is the one an operator reads.
+                    if let Some(message) = message {
+                        reason = message;
+                    }
+                    break;
+                }
+                None => break,
+                // A second open, input from the agent, and clipboard rows are
+                // not part of this route. The clipboard path is a side channel
+                // of its own.
                 Some(_) => {}
             },
         }
@@ -1262,6 +1320,52 @@ async fn desktop_relay<S>(
     let _ = sink.close().await;
     if let Err(error) = desktop.close().await {
         tracing::warn!(%error, session = %session_id, "cannot close the desktop session");
+    }
+    end_desktop_session(pool, session_id, &reason).await;
+}
+
+/// Ends one desktop session and writes the audit row for it, exactly once.
+///
+/// Two paths can end a stream — the viewer leaving and the machine reporting its
+/// own end — so the write belongs to the one that actually ends the row.
+/// [`aerie_store::desktop::finish`] reports that difference, and the audit row is
+/// written only when it is true. The row carries what an operator asks later:
+/// who watched, on which machine, whether they could type, when it ran, and why
+/// it ended. It carries no keystroke, because that would be a worse artifact
+/// than the one it means to control.
+async fn end_desktop_session(pool: &AnyPool, session_id: &str, reason: &str) {
+    let ended = match aerie_store::desktop::finish(pool, session_id, reason).await {
+        Ok(ended) => ended,
+        Err(error) => {
+            tracing::warn!(%error, session = %session_id, "cannot end the desktop session");
+            return;
+        }
+    };
+    let Some(ended) = ended else {
+        // Another path ended it first and wrote the row.
+        return;
+    };
+    let detail = json!({
+        "session": ended.id,
+        "machine": ended.machine_id,
+        "viewer": ended.viewer,
+        "input": ended.input,
+        "image": ended.image,
+        "display": ended.display,
+        "started_at": ended.started_at,
+        "ended_at": ended.ended_at,
+        "reason": ended.ended_reason,
+    });
+    if let Err(error) = aerie_store::append_audit(
+        pool,
+        None,
+        Some(&ended.machine_id),
+        "desktop.closed",
+        &detail,
+    )
+    .await
+    {
+        tracing::warn!(%error, session = %session_id, "cannot write the desktop audit row");
     }
 }
 
@@ -1292,8 +1396,18 @@ struct ClipboardFrame {
 enum DesktopFrame {
     /// Image bytes for the browser.
     Frame(Vec<u8>),
-    /// The stream ended.
-    Ended,
+    /// The machine named the image it started and the display it claimed.
+    Opened {
+        /// The container image.
+        image: String,
+        /// The display, as `:N`.
+        display: String,
+    },
+    /// The stream ended, with the machine's own reason when it gave one.
+    Ended {
+        /// The reason the machine gave, when it gave one.
+        message: Option<String>,
+    },
     /// An event that this route does not carry.
     Other,
 }
@@ -1321,9 +1435,13 @@ impl Desktop {
                 Some(crate::transport::DesktopEvent::Frame(bytes)) => {
                     Some(DesktopFrame::Frame(bytes))
                 }
-                Some(crate::transport::DesktopEvent::Ended { .. }) | None => {
-                    Some(DesktopFrame::Ended)
+                Some(crate::transport::DesktopEvent::Opened { image, display }) => {
+                    Some(DesktopFrame::Opened { image, display })
                 }
+                Some(crate::transport::DesktopEvent::Ended { message, .. }) => {
+                    Some(DesktopFrame::Ended { message })
+                }
+                None => Some(DesktopFrame::Ended { message: None }),
                 Some(_) => Some(DesktopFrame::Other),
             },
             Self::Relayed(stream) => match stream.events.recv().await {
@@ -1336,12 +1454,63 @@ impl Desktop {
                         }
                     }
                 }
-                Some(crate::admin::DesktopEvent::Closed { .. })
-                | Some(crate::admin::DesktopEvent::Error { .. })
-                | Some(crate::admin::DesktopEvent::Rejected { .. })
-                | None => Some(DesktopFrame::Ended),
-                Some(crate::admin::DesktopEvent::Opened) => Some(DesktopFrame::Other),
+                Some(crate::admin::DesktopEvent::Opened { image, display }) => {
+                    Some(DesktopFrame::Opened { image, display })
+                }
+                Some(crate::admin::DesktopEvent::Closed { message, .. }) => {
+                    Some(DesktopFrame::Ended { message })
+                }
+                Some(crate::admin::DesktopEvent::Error { message })
+                | Some(crate::admin::DesktopEvent::Rejected { message, .. }) => {
+                    Some(DesktopFrame::Ended {
+                        message: Some(message),
+                    })
+                }
+                None => Some(DesktopFrame::Ended { message: None }),
             },
+        }
+    }
+
+    /// Waits for the machine to say what it started.
+    ///
+    /// The session row is written before the machine is asked, so at this point
+    /// it holds the caller's guess. The machine's report is the fact that the
+    /// record keeps: it names the image that is running and the display it
+    /// claimed, and neither is knowable to the hub.
+    ///
+    /// The wait has a deadline because the machine may never answer — it may
+    /// have gone away between the ticket and the request — and a browser that
+    /// waits for ever is a stream that nothing ends.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason the stream did not open: the machine's own message,
+    /// or the fact that it did not answer inside [`DESKTOP_OPEN_TIMEOUT`].
+    async fn opened(&mut self) -> std::result::Result<(String, String), String> {
+        let wait = async {
+            loop {
+                match self.recv().await {
+                    Some(DesktopFrame::Opened { image, display }) => {
+                        return Ok((image, display));
+                    }
+                    Some(DesktopFrame::Ended { message }) => {
+                        return Err(message.unwrap_or_else(|| {
+                            "the machine ended the desktop before it opened".to_owned()
+                        }));
+                    }
+                    Some(_) => continue,
+                    None => {
+                        return Err("the machine ended the desktop before it opened".to_owned());
+                    }
+                }
+            }
+        };
+        match tokio::time::timeout(DESKTOP_OPEN_TIMEOUT, wait).await {
+            Ok(result) => result,
+            Err(_) => Err(format!(
+                "the machine did not answer within {} seconds",
+                DESKTOP_OPEN_TIMEOUT.as_secs()
+            )),
         }
     }
 
@@ -6599,6 +6768,15 @@ mod tests {
     /// Starts a listener with a store, so a desktop ticket can be checked.
     async fn desktop_listener() -> (SocketAddr, Store) {
         let store = Store::open_memory().await.unwrap();
+        let address = desktop_listener_with(&store).await;
+        (address, store)
+    }
+
+    /// Starts a desktop listener over a store that the caller already has.
+    ///
+    /// The end-to-end check needs one store behind both the API listener and the
+    /// agent transport, which is what a deployment with `serve --api-bind` is.
+    async fn desktop_listener_with(store: &Store) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let state = Arc::new(Fake {
@@ -6624,7 +6802,7 @@ mod tests {
             None,
             Arc::new(canonical_options(options).await.unwrap()),
         ));
-        (address, store)
+        address
     }
 
     /// Opens one desktop session in the store.
@@ -6781,5 +6959,335 @@ mod tests {
         aerie_store::desktop::consume_ticket(store.pool(), &ticket.token, &session.id)
             .await
             .expect("an ambiguous request does not consume the ticket");
+    }
+
+    /// The machine that the end-to-end check enrols.
+    const DESKTOP_MACHINE_IMAGE: &str = "registry.example/desktop:1";
+
+    /// Starts a hub transport listener over the store and returns its address and
+    /// the signal that drains it.
+    async fn desktop_transport(store: &Store) -> (SocketAddr, tokio::sync::watch::Sender<bool>) {
+        let context = std::sync::Arc::new(crate::transport::HubContext {
+            store: store.clone(),
+            registry: crate::session::SessionRegistry::new(),
+            approval_public_key: String::new(),
+            approval_key_id: String::new(),
+            heartbeat_interval_secs: 5,
+            spill_root: std::env::temp_dir(),
+            data_dir: std::path::PathBuf::new(),
+            allowed_subnets: Vec::new(),
+        });
+        let listener = crate::transport::bind("127.0.0.1:0", false).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (drain, signal) = tokio::sync::watch::channel(false);
+        tokio::spawn(crate::transport::serve_until(
+            listener, context, None, signal,
+        ));
+        (address, drain)
+    }
+
+    /// One agent over the real protocol: an enrolment, then a machine session.
+    async fn desktop_agent(
+        address: SocketAddr,
+        store: &Store,
+        owner: &aerie_core::UserId,
+    ) -> (
+        String,
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+    ) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+        async fn dial(
+            address: SocketAddr,
+            credential: &str,
+        ) -> tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        > {
+            let mut request = format!("ws://{address}/agent")
+                .into_client_request()
+                .unwrap();
+            request
+                .headers_mut()
+                .insert(crate::transport::AUTH_HEADER, credential.parse().unwrap());
+            tokio_tungstenite::connect_async(request).await.unwrap().0
+        }
+
+        fn hello() -> aerie_protocol::Envelope {
+            aerie_protocol::Envelope::new(aerie_protocol::Payload::Hello(
+                aerie_protocol::messages::Hello {
+                    agent_version: "0.0.0".to_owned(),
+                    machine_id: None,
+                    hostname: "desktop-host".to_owned(),
+                    os: "linux".to_owned(),
+                    arch: "x86_64".to_owned(),
+                    capabilities: Vec::new(),
+                },
+            ))
+        }
+
+        fn text(envelope: &aerie_protocol::Envelope) -> tokio_tungstenite::tungstenite::Message {
+            tokio_tungstenite::tungstenite::Message::Text(
+                String::from_utf8(envelope.to_bytes().unwrap())
+                    .unwrap()
+                    .into(),
+            )
+        }
+
+        let token = aerie_store::enrolment::issue_token(store.pool(), owner, 600)
+            .await
+            .unwrap();
+        let mut enrol = dial(address, &format!("Aerie-Enrol {}:end-to-end", token.token)).await;
+        enrol.send(text(&hello())).await.unwrap();
+        let receipt = aerie_protocol::enrolment::EnrolmentReceipt::from_frame(
+            &enrol.next().await.unwrap().unwrap().into_text().unwrap(),
+        )
+        .unwrap();
+        let _welcome = enrol.next().await.unwrap().unwrap();
+        let machine = receipt.machine_id.to_string();
+        let mut socket = dial(address, &format!("Aerie {machine}:{}", receipt.secret)).await;
+        socket.send(text(&hello())).await.unwrap();
+        let _welcome = socket.next().await.unwrap().unwrap();
+        (machine, socket)
+    }
+
+    /// Answers one desktop open and sends one frame, then waits for the close.
+    ///
+    /// This is the agent's side of the exchange, written with the protocol's own
+    /// messages: the report names the image and the display, and the frame is the
+    /// first pixel path a browser sees.
+    async fn answer_desktop(
+        mut socket: tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        frame: Vec<u8>,
+    ) {
+        use futures_util::{SinkExt, StreamExt};
+        while let Some(message) = socket.next().await {
+            let Ok(message) = message else { return };
+            let Ok(text) = message.into_text() else {
+                continue;
+            };
+            let Ok(envelope) = aerie_protocol::Envelope::from_bytes(text.as_bytes()) else {
+                continue;
+            };
+            match envelope.message {
+                aerie_protocol::Payload::DesktopOpen(open) => {
+                    for payload in [
+                        aerie_protocol::Payload::DesktopOpened(
+                            aerie_protocol::messages::DesktopOpened {
+                                session_id: open.session_id.clone(),
+                                terminal_id: "surface-1".to_owned(),
+                                container_image: DESKTOP_MACHINE_IMAGE.to_owned(),
+                                display: ":101".to_owned(),
+                            },
+                        ),
+                        aerie_protocol::Payload::DesktopFrame(
+                            aerie_protocol::messages::DesktopFrame {
+                                session_id: open.session_id,
+                                data_hex: aerie_core::hash::hex_encode(&frame),
+                            },
+                        ),
+                    ] {
+                        let text = String::from_utf8(
+                            aerie_protocol::Envelope::new(payload).to_bytes().unwrap(),
+                        )
+                        .unwrap();
+                        if socket.send(text.into()).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                aerie_protocol::Payload::DesktopClosed(_) => return,
+                _ => {}
+            }
+        }
+    }
+
+    /// Connects one browser to a desktop stream, and returns why it could not.
+    async fn browser_desktop(
+        address: SocketAddr,
+        session: &str,
+        ticket: &str,
+    ) -> std::result::Result<
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        String,
+    > {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut request = format!("ws://{address}{DESKTOP_PATH_PREFIX}{session}")
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert("origin", DESKTOP_ORIGIN.parse().unwrap());
+        request.headers_mut().insert(
+            "sec-websocket-protocol",
+            format!("{DESKTOP_SUBPROTOCOL_PREFIX}{ticket}, {DESKTOP_SUBPROTOCOL}")
+                .parse()
+                .unwrap(),
+        );
+        tokio_tungstenite::connect_async(request)
+            .await
+            .map(|(socket, _)| socket)
+            .map_err(|error| error.to_string())
+    }
+
+    #[tokio::test]
+    async fn a_desktop_stream_records_what_the_machine_started_and_ends_the_session() {
+        // The whole path, with the real transport, the real route, and one store:
+        // the machine opens the surface, the browser gets the first frame, and the
+        // record keeps the image and display the machine named. When the viewer
+        // goes, the session ends rather than holding the machine for ever.
+        let store = Store::open_memory().await.unwrap();
+        let owner =
+            aerie_store::bootstrap_owner(store.pool(), "owner", "correct horse battery", "Main")
+                .await
+                .unwrap();
+        let (transport, drain) = desktop_transport(&store).await;
+        let (machine, socket) = desktop_agent(transport, &store, &owner.user_id).await;
+        let frame = b"the first frame".to_vec();
+        tokio::spawn(answer_desktop(socket, frame.clone()));
+
+        let address = desktop_listener_with(&store).await;
+        let session = aerie_store::desktop::open(store.pool(), &machine, "", "", "owner", false)
+            .await
+            .unwrap();
+        let ticket = aerie_store::desktop::issue_ticket(store.pool(), &session.id, "owner", 0)
+            .await
+            .unwrap();
+
+        let mut browser = browser_desktop(address, &session.id, &ticket.token)
+            .await
+            .expect("the ticket opens the stream");
+        let first = tokio::time::timeout(std::time::Duration::from_secs(10), browser.next())
+            .await
+            .expect("the machine sent no frame")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            first.into_data().as_ref(),
+            frame.as_slice(),
+            "the browser receives the machine's bytes"
+        );
+
+        // The record is the machine's report, not the empty values the caller
+        // wrote before it asked.
+        let adopted = aerie_store::desktop::get(store.pool(), &session.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(adopted.image, DESKTOP_MACHINE_IMAGE);
+        assert_eq!(adopted.display, ":101");
+
+        drop(browser);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut ended = None;
+        while std::time::Instant::now() < deadline {
+            let row = aerie_store::desktop::get(store.pool(), &session.id)
+                .await
+                .unwrap()
+                .unwrap();
+            if row.ended_at.is_some() {
+                ended = Some(row);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let ended = ended.expect("a stream that ended must end its session");
+        assert!(
+            ended.ended_reason.contains("viewer"),
+            "the record says why it ended: {}",
+            ended.ended_reason
+        );
+        assert!(
+            aerie_store::desktop::live(store.pool(), &machine)
+                .await
+                .unwrap()
+                .is_none(),
+            "the machine is free for the next desktop"
+        );
+
+        // One audit row, not two: the route and the machine can both end a
+        // stream, and the history must not say two sessions ended.
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT action, detail_json FROM audit_events WHERE action = 'desktop.closed'",
+        )
+        .fetch_all(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(
+            rows[0].1.contains(DESKTOP_MACHINE_IMAGE),
+            "the audit row names the image: {}",
+            rows[0].1
+        );
+        assert!(
+            rows[0].1.contains(":101"),
+            "the audit row names the display: {}",
+            rows[0].1
+        );
+
+        drain.send(true).unwrap();
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_ticket_that_is_expired_reused_or_for_another_machine_opens_nothing() {
+        // Three refusals that a ticket must survive. Expiry is written in the past
+        // rather than waited for, reuse is the same token twice, and the last one
+        // presents a good ticket for one machine's session against another
+        // machine's session.
+        let store = Store::open_memory().await.unwrap();
+        let address = desktop_listener_with(&store).await;
+
+        let expired_session = desktop_session(&store, "machine-expired").await;
+        let expired =
+            aerie_store::desktop::issue_ticket(store.pool(), &expired_session.id, "owner", 0)
+                .await
+                .unwrap();
+        sqlx::query("UPDATE desktop_tickets SET expires_at = $1 WHERE id = $2")
+            .bind(aerie_core::now_unix() - 1)
+            .bind(&expired.id)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let refused = browser_desktop(address, &expired_session.id, &expired.token).await;
+        assert!(refused.is_err(), "an expired ticket opened a stream");
+
+        let reused_session = desktop_session(&store, "machine-reused").await;
+        let reused =
+            aerie_store::desktop::issue_ticket(store.pool(), &reused_session.id, "owner", 0)
+                .await
+                .unwrap();
+        // The first use is consumed directly, because the stream itself needs a
+        // machine behind it and this check is about the ticket.
+        aerie_store::desktop::consume_ticket(store.pool(), &reused.token, &reused_session.id)
+            .await
+            .unwrap();
+        let refused = browser_desktop(address, &reused_session.id, &reused.token).await;
+        assert!(refused.is_err(), "a used ticket opened a second stream");
+
+        let first = desktop_session(&store, "machine-one").await;
+        let second = desktop_session(&store, "machine-two").await;
+        let ticket = aerie_store::desktop::issue_ticket(store.pool(), &first.id, "owner", 0)
+            .await
+            .unwrap();
+        let refused = browser_desktop(address, &second.id, &ticket.token).await;
+        assert!(
+            refused.is_err(),
+            "a ticket for one machine opened another machine's desktop"
+        );
+        assert!(
+            aerie_store::desktop::live(store.pool(), "machine-two")
+                .await
+                .unwrap()
+                .is_some(),
+            "a refused stream leaves the session it targeted live"
+        );
+        store.close().await;
     }
 }

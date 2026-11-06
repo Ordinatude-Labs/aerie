@@ -172,6 +172,69 @@ pub async fn close(pool: &AnyPool, id: &str, reason: &str) -> Result<Session> {
         .ok_or_else(|| AerieError::NotFound(format!("a desktop session {id}")))
 }
 
+/// Reports what the machine started for a live session.
+///
+/// A session is recorded before the machine starts it, because the ticket that
+/// opens the stream needs an identifier. The image and the display are the
+/// machine's facts, though: the caller does not know which display the machine
+/// claimed, and an image the hub guessed is an audit row that answers nothing.
+/// So the record starts empty and this call fills it in from `desktop.opened`.
+///
+/// A session that is already ended is refused. The record of a session is the
+/// audit row for it, and a fact that arrives after the end would be a change to
+/// a record that is supposed to be history.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when no live session has that identifier,
+/// and [`AerieError::Storage`] when the update fails.
+pub async fn adopt(pool: &AnyPool, id: &str, image: &str, display: &str) -> Result<Session> {
+    let updated = sqlx::query(
+        "UPDATE desktop_sessions SET image = $2, display = $3 \
+         WHERE id = $1 AND ended_at IS NULL",
+    )
+    .bind(id)
+    .bind(image)
+    .bind(display)
+    .execute(pool)
+    .await?;
+    if updated.rows_affected() != 1 {
+        return Err(AerieError::NotFound(format!("a live desktop session {id}")));
+    }
+    get(pool, id)
+        .await?
+        .ok_or_else(|| AerieError::NotFound(format!("a desktop session {id}")))
+}
+
+/// Ends a live session and reports whether this call ended it.
+///
+/// [`close`] always returns the row, so a caller cannot tell its own close from
+/// one that happened first. A caller that writes an audit row for the end needs
+/// that difference: two paths end a stream — the viewer leaving and the machine
+/// reporting its own end — and a history with two rows for one session is a
+/// history that says two sessions ended.
+///
+/// The first reason wins, exactly as in [`close`].
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the update fails.
+pub async fn finish(pool: &AnyPool, id: &str, reason: &str) -> Result<Option<Session>> {
+    let updated = sqlx::query(
+        "UPDATE desktop_sessions SET ended_at = $2, ended_reason = $3 \
+         WHERE id = $1 AND ended_at IS NULL",
+    )
+    .bind(id)
+    .bind(aerie_core::now_unix())
+    .bind(reason)
+    .execute(pool)
+    .await?;
+    if updated.rows_affected() != 1 {
+        return Ok(None);
+    }
+    get(pool, id).await
+}
+
 /// Returns the most recent sessions, newest first.
 ///
 /// # Errors
@@ -666,6 +729,86 @@ mod tests {
         assert!(
             refused.to_string().contains("live desktop session"),
             "{refused}"
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_live_session_adopts_the_image_and_display_the_machine_reports() {
+        // The row is written before the machine starts, so the caller's guess is
+        // all it can hold. The machine's report replaces it, and the record is
+        // then the one an operator can act on.
+        let store = store().await;
+        let session = open(store.pool(), "m1", "", "", "owner", false)
+            .await
+            .unwrap();
+        assert_eq!(session.image, "", "the caller names no image");
+        let adopted = adopt(store.pool(), &session.id, "registry/xfce:1", ":101")
+            .await
+            .unwrap();
+        assert_eq!(adopted.image, "registry/xfce:1");
+        assert_eq!(adopted.display, ":101");
+        assert_eq!(
+            get(store.pool(), &session.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .display,
+            ":101",
+            "the record holds the machine's display, not the caller's"
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_closed_session_adopts_nothing() {
+        let store = store().await;
+        let session = open(store.pool(), "m1", "", "", "owner", false)
+            .await
+            .unwrap();
+        close(store.pool(), &session.id, "viewer left")
+            .await
+            .unwrap();
+        let refused = adopt(store.pool(), &session.id, "registry/xfce:1", ":101")
+            .await
+            .expect_err("a closed session is history");
+        assert_eq!(refused.code(), "not_found");
+        assert_eq!(
+            get(store.pool(), &session.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .ended_reason,
+            "viewer left"
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn only_the_first_finish_reports_that_it_ended_the_session() {
+        // Two paths end a stream. Only the one that wrote the end may write the
+        // audit row, or one session appears as two in the history.
+        let store = store().await;
+        let session = open(store.pool(), "m1", "img", ":99", "owner", false)
+            .await
+            .unwrap();
+        let first = finish(store.pool(), &session.id, "the viewer left")
+            .await
+            .unwrap();
+        let first = first.expect("the first finish ends the session");
+        assert_eq!(first.ended_reason, "the viewer left");
+        let second = finish(store.pool(), &session.id, "the machine ended it")
+            .await
+            .unwrap();
+        assert!(second.is_none(), "the second finish changes nothing");
+        assert_eq!(
+            get(store.pool(), &session.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .ended_reason,
+            "the viewer left",
+            "the first reason is kept"
         );
         store.close().await;
     }

@@ -4438,6 +4438,7 @@ notification channel, and where fuzzing runs — are decided in
 | 221 | The Phase 13 row's `Not built:` sentence listed three things, two of which were built, because each increment appended "built since" notes to a sentence nobody re-read as a whole. | The row is one table cell that grew by accretion: `Not built: a reviewer-model holdout is built (§7.49.187…), deriving the reviewer's model from a credential binding is built (§7.49.186…), and any cross-hub artifact beyond a project name and a review count.` Read as written it claims the holdout and the binding are absent, and both have tests. It is the source of record for the phase, so the sentence is a false statement in the one place a reader trusts. The cell now says what is built for each item and marks the two refusals as decisions rather than gaps (§7.49.185 for artifacts, §7.49.189 and ADR 0023 for operations). | 7.49.193 |
 | 222 | `runner::tests::collected` ended a job's output on a hundred milliseconds of silence, so a two-command pipeline read as one line under a loaded suite. | `a_file_secret_is_private_and_removed_when_the_job_ends` runs `stat -c %a` and `sha256sum` in one shell, and `collected` broke out of its loop after a hundred quiet milliseconds. A full gate has sixty-odd test binaries running at once, and the gap between the two commands' output crossed the window: the test saw `600` and no digest, and failed with "exit None signal None" — which names the wrong cause, because the job had exited cleanly. The reader tasks are joined before `run` returns and the sink is unbounded, so every chunk is already in the channel when the test reads it: the four call sites drop their sender and `collected` reads to the end of the channel with a thirty-second deadline instead of guessing at a quiet window, which is the rule §7.49.181 added. | 7.49.194 |
 | 225 | The desktop-app row said `deferred to a later version`, which promises a later version will build it, and no host in this workspace can. | The row had one reason and it was recorded as a deferral rather than a decision, so it read as work waiting for a slot. Checked on 2026-11-05: the webview runtime is installed (`libwebkit2gtk-4.1.so.0` 2.52.6, `libgtk-3.so.0` 3.24.41) and the build files are not (`libwebkit2gtk-4.1-dev` and `libgtk-3-dev` are `Installed: (none)`, no GTK, WebKit, or libsoup `.pc` file exists, and a header probe fails); `cargo tauri` prints `error: no such command` and nothing in the tree names `tauri`; a display does exist, so the missing piece is the toolchain; and the container route is `permission denied`. The row is now `out of scope for this version, by decision`, [ADR 0024](../decisions/0024-desktop-app-out-of-scope.md) records the checks and the alternatives, the deferred table holds only the macOS package, and the Phase 10 status line says done with one work package out of scope. | 7.49.197 |
+| 224 | A desktop session stayed live after its stream ended, so the first viewer who left left the machine `Busy` for every later desktop and no code path could clear it. | `desktop_sessions` was written before the machine was asked — the ticket needs an identifier — so the row held an empty image and the display the operator typed, and `desktop_relay` closed the agent's stream without ending the row. The machine now reports the image it started and the display it claims in `desktop.opened`, the hub waits at most 60 s for that report, and `desktop::adopt` replaces the caller's guess; `desktop::finish` is one conditional `UPDATE` that says whether this call ended the row, so the four exit paths (viewer left, machine ended it, no answer, failed handshake) write exactly one `desktop.closed` row naming session, machine, viewer, input, image, display, both times, and the reason, and no keystroke. `desktop close` uses the same call, so a stream end followed by a close writes no second row. Proven by a real transport, the real upgrade route, and one store against an agent over the protocol, plus store tests for adopt-on-live, adopt-on-closed, and first-versus-second finish, and an expired, reused, and foreign ticket each opening nothing. | 7.49.196 |
 | 223 | A resumed job was killed as `cancelled` at once, because the second race read the same cancel that froze it; and a freeze of a job with no egress allowlist failed on an unprivileged agent, so no hold was ever written. | The first draft cloned the caller's `watch` receiver for each race. The cancel that froze the job stays in the channel, so a clone made after the freeze still held it, `wait_for_cancel` returned `Cancel::Unclassified` on the resumed job's first poll, and the group was killed: the test reported `signal: Some(9), cancelled: true, chunks: 1`. The receiver now travels through `race` and comes back with the version it saw (`borrow_and_update`), and the second race waits for the next send. A finished `JoinHandle` is never polled again (`is_finished`), the select is `biased` toward the streams, and a resumed job gets `timeout - (elapsed - held)`, because the frozen time is the owner's and not the job's. The freeze's revoke step ran `nft` for every job, but a table exists only for an `allowlist` policy: as a non-root agent the revoke was refused, `freeze_before_kill` returned no report, and the lane kept no evidence at all. `freeze::NoEgress` is the revoke for a job with no table, chosen from the job's `NetworkPolicy`. The grace watchdog asked `Child::try_wait` whether the leader had exited, and that reaps it: the `child.wait()` at the end of the run then failed with `ECHILD` and the job's status was reported as unknown. Before a resume this almost never happened, because the streams close first; after a resume the leader exits while its group still holds the pipe, so the watchdog won. `leader_has_exited` reads `/proc` and treats a zombie as exited, so the final wait is the only waiter. | 7.49.195 |
 
 
@@ -12368,6 +12369,44 @@ the gate would accept, and the UI it would wrap is served by the hub and used on
 The deferred table now holds one row, the macOS package, because that one has a reason that survives a
 check — the scripts exist and have never run on a Mac. A deferral is a claim about the future; a
 decision is a claim about now. Only one of them can be true about a toolchain that is not installed.
+
+#### 7.49.196 The desktop record that outlived the stream
+
+A desktop row is written before the machine is asked, because the ticket that opens the stream needs an
+identifier. That order is right, and it made two facts the caller's that belong to the machine: the image,
+because the machine's configuration names it, and the display, because a lock file on the machine claims it.
+So the row held an empty image and the display the operator typed, and the audit row could answer neither
+"which image ran" nor "which display did it own". The second half was worse: `desktop_relay` closed the
+agent's stream and never ended the store row, so **the first viewer who left left the machine `Busy` for
+ever** — `desktop::open` refused every later desktop with the name of a session that was already over, and
+nothing but the command line could clear it.
+
+The machine now reports both facts in `desktop.opened`, the hub waits at most sixty seconds for that report,
+and `desktop::adopt` replaces the guess on a live session only. A machine that never answers ends the row
+with that reason instead of leaving a viewer on a socket that will never carry a pixel.
+
+One function now runs on every exit — the viewer leaving, the machine ending it, no answer, a failed
+handshake — and calls `desktop::finish`. That call is a single conditional `UPDATE`, so it can say whether
+*this* call ended the row; the route writes `desktop.closed` only when it did, and `desktop close` uses the
+same call, so a stream end followed by a close writes one audit row that keeps the first reason.
+
+The audit row is the session, as ADR 0015 decided: session, machine, viewer, whether input was enabled, the
+image, the display, both times, and the reason it ended. It carries no keystroke, because a key log would be
+a worse artefact than the one the row exists to control.
+
+**How it is proved.** Store tests cover adoption on a live session, refusal on a closed one, and the
+difference between the first and the second finish. An agent test proves the report carries the plan's image
+and display. The end-to-end test runs the real hub transport, the real upgrade route, and one store against
+an agent over the protocol: the ticket opens the stream, the machine's frame reaches the browser, the record
+adopts `registry.example/desktop:1` on `:101`, the viewer leaving ends the session, the machine is free
+again, and exactly one audit row names the image and the display. The same test refuses an expired ticket, a
+reused ticket, and a ticket for another machine's session.
+
+**What is a limit and not a gap.** A session recorded by `desktop open` that nobody connects to holds the
+machine until `desktop close`. It is visible in `desktop list`, its ticket has a lifetime, and the design has
+no deadline outside the short hold, so the operator is the deadline. The agent side of the end-to-end test
+speaks the protocol rather than linking the agent binary, because both crates are binary-only; the binary is
+covered by its own tests and by `scripts/desktop-e2e.sh`, which this increment did not run.
 
 #### 7.49.195 A hold that could not resume
 

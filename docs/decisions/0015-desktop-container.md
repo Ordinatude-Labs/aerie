@@ -1,6 +1,7 @@
 # The desktop container
 
-Status: accepted. Stage one (the plan) and stage two (the session record) are built.
+Status: accepted. Stage one (the plan), stage two (the session record), and the
+lifecycle of a session are built.
 
 ## The problem
 
@@ -132,6 +133,16 @@ whether input was enabled, and why it ended. `desktop::open` refuses with the li
 when one is already running, `close` keeps the first reason it was given, and `recent` is the
 history an operator reads. Tests cover the refusal, the freed machine, and the froze reason.
 
+**Stage three, the lifecycle.** A session is requested before the machine is asked, because the
+ticket names it. The image and the display are the machine's facts, though: its configuration
+names the image and its lock file claims the display, so the hub cannot know either. The machine
+therefore reports both in `desktop.opened`, and the hub replaces the caller's guess with that
+report. When the stream ends — the viewer leaving, the machine reporting an end, the machine never
+answering, or the handshake failing — one path ends the row and writes one `desktop.closed` audit
+row with the reason. `desktop::finish` reports whether this call ended the row, so two paths that
+race cannot write two rows for one session. Before this, the row stayed live for ever after the
+first viewer left and the machine refused every later desktop with `Busy`.
+
 ## The contract an image has to meet
 
 The agent publishes `127.0.0.1:<5900 + display number>` and passes `-e DISPLAY=<display>`. An image
@@ -146,8 +157,9 @@ and the contract is written down here because the failure is silent from the out
 
 - A desktop cannot be started by accident: the configuration has to name an image, and the
   command that reports the plan starts nothing either.
-- The framing between the browser and the agent is still owed: the records exist, the tunnel
-  does not. Until it does, `desktop_sessions` and `desktop_transfers` are tables nothing writes.
+- The framing between the browser and the agent is built: the agent starts the container on
+  `DesktopOpen`, connects to its loopback VNC port, and streams the session over the existing
+  channel. A stream that ends ends its record.
 - A clipboard paste is a way to move a secret without ever typing it. It is **allowed** — the
   feature does not work otherwise — so the control is the record and the session grant, not a
   refusal. An operator can answer "was a credential pasted into that session, and when" from

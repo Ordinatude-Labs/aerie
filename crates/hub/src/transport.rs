@@ -344,8 +344,13 @@ fn on_pty_closed(closed: &aerie_protocol::messages::PtyClosed, machine_id: &str)
 #[allow(dead_code)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DesktopEvent {
-    /// The agent opened the desktop.
-    Opened,
+    /// The agent opened the desktop, and named what it started.
+    Opened {
+        /// The container image the machine started.
+        image: String,
+        /// The display the machine claimed, as `:N`.
+        display: String,
+    },
     /// One image frame.
     Frame(Vec<u8>),
     /// Input that arrived from the agent.
@@ -541,7 +546,10 @@ pub async fn desktop_close(machine: &str, session_id: &str) -> Result<()> {
 fn on_desktop_opened(opened: &DesktopOpened, machine_id: &str) {
     match desktop_sender_for(&opened.session_id, machine_id) {
         Some(sender) => {
-            let _ = sender.send(DesktopEvent::Opened);
+            let _ = sender.send(DesktopEvent::Opened {
+                image: opened.container_image.clone(),
+                display: opened.display.clone(),
+            });
         }
         None => {
             tracing::warn!(session_id = %opened.session_id, "unexpected desktop open; dropped");

@@ -1511,6 +1511,10 @@ struct DesktopConnection {
     stream: tokio::net::TcpStream,
     /// How to stop the container, when this agent started one.
     stop: Option<DesktopStop>,
+    /// The image the machine started.
+    image: String,
+    /// The display the machine claimed.
+    display: String,
 }
 
 /// The handle that the session holds for one desktop.
@@ -1660,7 +1664,7 @@ impl Desktops {
     ///
     /// Returns [`AerieError::Busy`] when the session identifier is already
     /// open, and the error of the opener when the desktop does not start.
-    async fn open_desktop(&self, open: &DesktopOpen) -> Result<DesktopHandle> {
+    async fn open_desktop(&self, open: &DesktopOpen) -> Result<(DesktopHandle, String, String)> {
         {
             let sessions = self
                 .sessions
@@ -1709,6 +1713,8 @@ impl Desktops {
                 open.session_id
             )));
         }
+        let started_image = connection.image.clone();
+        let started_display = connection.display.clone();
         tokio::spawn(run_desktop(
             open.session_id.clone(),
             terminal_id,
@@ -1717,7 +1723,7 @@ impl Desktops {
             std::sync::Arc::clone(&self.sessions),
             self.sink.clone(),
         ));
-        Ok(handle)
+        Ok((handle, started_image, started_display))
     }
 
     /// Returns the handle of one open desktop.
@@ -1735,11 +1741,13 @@ impl Desktops {
 /// has no separate desktop error message.
 async fn on_desktop_open(desktops: &Desktops, open: DesktopOpen) {
     match desktops.open_desktop(&open).await {
-        Ok(handle) => {
+        Ok((handle, started_image, started_display)) => {
             tracing::info!(
                 session_id = %open.session_id,
                 terminal_id = %handle.terminal_id(),
                 read_only = handle.read_only(),
+                image = %started_image,
+                display = %started_display,
                 "desktop opened"
             );
             send_payload(
@@ -1747,6 +1755,8 @@ async fn on_desktop_open(desktops: &Desktops, open: DesktopOpen) {
                 Payload::DesktopOpened(DesktopOpened {
                     session_id: open.session_id,
                     terminal_id: handle.terminal_id().to_owned(),
+                    container_image: started_image,
+                    display: started_display,
                 }),
             );
         }
@@ -1906,7 +1916,7 @@ async fn run_desktop(
     sessions: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, DesktopHandle>>>,
     sink: tokio::sync::mpsc::UnboundedSender<String>,
 ) {
-    let DesktopConnection { stream, stop } = connection;
+    let DesktopConnection { stream, stop, .. } = connection;
     let (mut reader, mut writer) = stream.into_split();
     let mut buffer = vec![0u8; DESKTOP_CHUNK_BYTES];
     let message = loop {
@@ -2040,6 +2050,8 @@ fn start_desktop(
                         argv: crate::container::desktop_stop_argv(plan.runtime, &identifier),
                         files: vec![lock, identifier_file],
                     }),
+                    image: plan.image,
+                    display: plan.display,
                 });
             }
             Err(error) => last = error.to_string(),
@@ -3459,7 +3471,12 @@ mod tests {
                 let stream = tokio::net::TcpStream::from_std(stream).map_err(|error| {
                     AerieError::Internal(format!("the fake VNC listener: {error}"))
                 })?;
-                Ok(DesktopConnection { stream, stop: None })
+                Ok(DesktopConnection {
+                    stream,
+                    stop: None,
+                    image: "example/vnc".to_owned(),
+                    display: ":99".to_owned(),
+                })
             }),
             sink,
         };
@@ -3679,5 +3696,21 @@ mod tests {
     /// Reads the next frame as text.
     async fn first_frame(frames: &mut tokio::sync::mpsc::UnboundedReceiver<String>) -> String {
         frames.recv().await.expect("the desktop sent no frame")
+    }
+
+    #[tokio::test]
+    async fn a_desktop_opened_names_the_image_and_the_display_the_machine_started() {
+        // The hub records the image and the display for an operator, and it
+        // cannot know either one: the display comes from this machine's lock
+        // file and the image from this machine's configuration. So the report
+        // has to carry them, and the hub has to be able to read them.
+        let (_desktops, mut frames, _received, _session_id) = desktop_against_fake_vnc(false).await;
+        let opened = first_frame(&mut frames).await;
+        let envelope = aerie_protocol::Envelope::from_bytes(opened.as_bytes()).unwrap();
+        let aerie_protocol::Payload::DesktopOpened(opened) = envelope.message else {
+            panic!("the first frame is not desktop.opened");
+        };
+        assert_eq!(opened.container_image, "example/vnc");
+        assert_eq!(opened.display, ":99");
     }
 }

@@ -556,6 +556,16 @@ pub struct DesktopOpened {
     pub session_id: String,
     /// The identifier of the surface that the machine opened.
     pub terminal_id: String,
+    /// The container image the machine started.
+    ///
+    /// The machine owns the image and the display, because its configuration
+    /// names them and its lock file claims the display. The hub records what the
+    /// machine reports here rather than what the caller asked for: a display the
+    /// caller guessed can be in use, and an image the hub guessed answers no
+    /// question an operator asks.
+    pub container_image: String,
+    /// The display the machine claimed, as `:N`.
+    pub display: String,
 }
 
 /// One desktop image frame.
@@ -1202,6 +1212,8 @@ mod tests {
         round_trip(Payload::DesktopOpened(DesktopOpened {
             session_id: "s1".to_owned(),
             terminal_id: "t1".to_owned(),
+            container_image: "registry/xfce:1".to_owned(),
+            display: ":101".to_owned(),
         }));
         round_trip(Payload::DesktopFrame(DesktopFrame {
             session_id: "s1".to_owned(),
@@ -1406,6 +1418,18 @@ mod tests {
     fn desktop_clipboard_unknown_field_is_refused() {
         let text = format!(
             r#"{{"protocol":{{"major":1,"minor":0}},"request_id":"{}","message":{{"type":"desktop.clipboard","data":{{"session_id":"s1","direction":"in","text":"hello","sensitive_reason":"","extra":true}}}}}}"#,
+            RequestId::new()
+        );
+        assert!(Envelope::from_bytes(text.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn a_desktop_opened_without_the_machine_report_is_refused() {
+        // The record now says which image ran and which display it owned. A
+        // machine that reports neither leaves the hub with the caller's guess,
+        // which is the state this field exists to end.
+        let text = format!(
+            r#"{{"protocol":{{"major":1,"minor":0}},"request_id":"{}","message":{{"type":"desktop.opened","data":{{"session_id":"s1","terminal_id":"t1"}}}}}}"#,
             RequestId::new()
         );
         assert!(Envelope::from_bytes(text.as_bytes()).is_err());
