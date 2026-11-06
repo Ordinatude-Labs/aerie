@@ -4433,6 +4433,7 @@ notification channel, and where fuzzing runs — are decided in
 | 216 | The gate ran the binaries the smoke, drill, and failover steps needed without building them, so it tested whatever `target/debug` last held. | `scripts/check.sh` ran `cargo clippy` and `cargo test` and then the script steps, and `cargo test` builds test binaries rather than the `aerie-hub` and `aerie-agent` that `smoke.sh` executes — `smoke.sh` even refuses with "build the binaries first", which is a message the gate never saw because the files existed. A run of the gate over correct code failed on a stale binary from before a bind fix, and the reverse is the one that matters: a green gate over a binary nobody rebuilt passes code it never ran. The gate now has a `build` step before the test step, `cargo build --workspace --bins`. | 7.49.173, 7.49.188 |
 | 217 | A peer could ask this installation to change state — assign a review, sign a decision, cancel a job, evict a machine, approve a persistence change — and nothing said whose approval would count, so the answer was a `400` that read as a misspelling rather than as a decision. | The dispatcher matched six kinds and answered the rest with "not a message kind this installation accepts", which tells a peer to check its spelling: a peer that implements `review.cancel` and asks here learns nothing about whether it may, or which local call it should make instead. The decision is [ADR 0023](../decisions/0023-no-peer-actions.md): a pairing says two installations may coordinate work, and it does not make one of them able to act in the other, because every state change here is attributable to a person and a peer is not one. `federation::NOT_DELEGATED` lists the six operations with a reason each, the dispatcher consults it after the signature and before the match, and the answer is `200 {refused: …}` naming the operation and why — an escalation names people here, an approval is evidence signed for a reviewer this installation never had, and a cancelled job would put a peer where the audit row must name a person. `aerie-hub peer artifacts` prints a third group, `delegated`, so the CLI says what the wire says. | 7.49.189 |
 | 218 | Every UI test that needed a fleet status built the whole object, so adding a field to `AdminStatus` edited four files that did not care about it. | The status is a dozen fields — version, protocol, machines, jobs, audit, the fleet hold, the hub lease, the database, and the provider block — and `security.spec.ts`, `desktop.spec.ts`, `alerts.spec.ts`, and `admin.spec.ts` each wrote it out as a literal. Adding `provider` (§7.49.184) was mechanical in three of the four and a chance to mistype the fourth, and each literal restated nine values the test never reads, which is the place a copied fixture goes wrong quietly. `ui/src/__tests__/fixtures.ts` holds `adminStatus(overrides)`, the quiet-fleet default that every one of them now spreads, so a field is added there and a test states only the field it is about. | 7.49.190 |
+| 219 | The Phase 9 schedule row said `partial` and named nothing that was missing, so a reader could neither trust it nor act on it. | The row listed eighteen behaviours in the present tense — a cron rule in an IANA zone with both daylight-saving directions, a window, a jitter, `--max-runs`, `--missed-run skip`, a three-second lease, self-pause after three failures, webhook and API triggers with replay defence, connector polling with a cursor, an `events` schema, and an OAuth refresh — and then said `partial` without a word about which of them was not there. Every one is in the tree: `crates/hub/src/cron.rs` and `scheduler.rs` for the timing, `hooks.rs` for the triggers, `cli.rs` for the flags. What was actually wrong was the evidence at the end, which said three hub tests over loopback endpoints and named no test for the timing at all. The row is `done` and states what proves it: 12 cron tests, 6 scheduler unit tests and 11 that drive a tick, 22 hooks tests of which 4 use a loopback server, and the smoke steps that add a windowed and a cron schedule against a real hub. | 7.49.191 |
 
 
 
@@ -12333,6 +12334,43 @@ run is not, and a missed case makes the reviewer run `failed` with the missed na
 **What is still not built.** Running the holdout automatically when a review process requires it. The
 command produces the evidence and an approval cites it; a scheduler that ran it before every review
 is a separate decision about spending a model call per review.
+
+#### 7.49.191 The row that said partial and named nothing
+
+Phase 9 carries a row, "Interval and cron schedules", with the status `partial`. The row is two
+hundred words long and describes a complete surface in the present tense: a cron rule of five fields
+in an IANA zone, a window, a jitter, `--max-runs`, `--missed-run skip`, a three-second lease renewed
+every tick, a self-pause after three failed runs, webhook triggers with a timestamp window, an HMAC,
+a replay table and a rotating secret, an API ping that shares the same checks, a connector trigger
+that polls with a cursor, an `events` schema that deduplicates by `id`, and an OAuth refresh.
+
+A `partial` with no named gap is the worst of both states. A reader cannot tell whether the
+behaviours above are built or intended, so the row cannot be trusted for the ones that are, and
+cannot be acted on for the ones that are not.
+
+**What the check found.** Every clause is in the tree. `crates/hub/src/cron.rs` parses the five
+fields, resolves the zone and has both daylight-saving directions as tests — the skipped hour in New
+York fires the next day, the repeated hour fires once. `crates/hub/src/scheduler.rs` holds the window
+and jitter arithmetic, the three-second lease (`LEASE_SECS`, renewed each tick), the missed-window
+grace, the run limit and the self-pause after `FAILURES_BEFORE_PAUSE`. `crates/hub/src/hooks.rs` has
+the webhook, the ping, the connector poll with its cursor and credential, the `events` schema and the
+refresh. `crates/hub/src/cli.rs` has the flags, `schedule next`, and the `--on machine.online` kind
+that `transport.rs` fires when a session starts.
+
+**What was actually broken: the evidence.** The row ended "3 hub tests over real loopback
+endpoints", and by now `hooks.rs` has 22 tests, 4 of them against a server bound on loopback, and
+the row named no test at all for the timing — which is where the daylight-saving rules live and where
+a change is most likely to be wrong quietly.
+
+**The state is `done`, and the row says why.** It now names what proves each part: 12 `cron` tests,
+6 `scheduler` unit tests over the window and jitter and 11 that drive a real tick, 22 `hooks` tests
+with the 4 loopback ones called out, and the smoke steps that add a windowed schedule and a cron
+schedule against a real hub, print their next runs, and refuse a window that never agrees with its
+rule.
+
+**The general rule this adds.** A status of `partial` is a claim that something is missing. It has
+to name the thing, or it is a claim of incompleteness that costs a reader a day of checking — which
+is what happened here, in reverse: the work was finished and the row hid it.
 
 #### 7.49.190 The fixture that restated nine fields
 
