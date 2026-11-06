@@ -58,6 +58,8 @@ pub fn audit_rows(settled: &Settled) -> Vec<(&'static str, serde_json::Value)> {
                 "baseline": change.expected,
                 "live": change.found,
                 "approval_id": change.approved,
+                // Line counts and line classes, never a line of the file.
+                "summary": change.summary,
             }),
         ));
     }
@@ -139,6 +141,34 @@ pub fn settle(config: &AgentConfig, machine_id: &str, data_dir: &Path) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_approved_row_records_the_summary_and_no_content() {
+        let change = persist::Change {
+            path: "/etc/ssh/authorized_keys".to_owned(),
+            expected: "aa".repeat(32),
+            found: Some("bb".repeat(32)),
+            reverted: false,
+            problem: None,
+            approved: Some("approval-1".to_owned()),
+            summary: Some(aerie_core::persist::summarize(
+                b"ssh-ed25519 AAAA owner\n",
+                Some(b"ssh-ed25519 AAAA owner\nssh-ed25519 SECRETKEY intruder\n"),
+            )),
+        };
+        let settled = Settled {
+            approved: vec![change],
+            reverted: Vec::new(),
+        };
+        let rows = audit_rows(&settled);
+        let (action, detail) = &rows[0];
+        assert_eq!(*action, "persist.approved");
+        let text = detail.to_string();
+        assert!(text.contains("added_lines"), "{text}");
+        assert!(!text.contains("SECRETKEY"), "{text}");
+        assert!(!text.contains("ssh-ed25519"), "{text}");
+    }
+
     use aerie_core::Nonce;
     use aerie_policy::grant::{ApprovalGrant, GrantBody};
     use ed25519_dalek::SigningKey;

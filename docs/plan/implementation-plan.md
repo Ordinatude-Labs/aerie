@@ -4444,6 +4444,7 @@ notification channel, and where fuzzing runs — are decided in
 | 231 | The Phase 12 row said FreeBSD was "closed as unprovable", which is a decision wearing a status, and `scripts/acceptance.sh` claimed support for a platform nothing can build. | The row's own sentence is the decision, but a reader cannot tell a closed decision from work waiting for a host. The checks: only `x86_64-unknown-linux-gnu` is installed; `cargo check --target x86_64-unknown-freebsd -p aerie-core` stops with `can't find crate for 'core'`; `clang --target=…` fails on `bits/libc-header-start.h` because there is no FreeBSD sysroot, and the bundled SQLite in `libsqlite3-sys` needs a C compiler for the target; the tree has no `cfg(target_os = "freebsd")`; and every control FreeBSD would need already refuses by name at run time, because the sandbox, the egress namespace, the container runtime, and the display backend are Linux features. [ADR 0027](../decisions/0027-freebsd-is-not-a-supported-platform.md) records the decision, the row says `done on Windows; FreeBSD is out of scope, by decision`, and `scripts/acceptance.sh` refuses FreeBSD with one line naming the missing controls and the ADR, before it builds. The Windows half is unchanged. | 7.49.203 |
 | 223 | A resumed job was killed as `cancelled` at once, because the second race read the same cancel that froze it; and a freeze of a job with no egress allowlist failed on an unprivileged agent, so no hold was ever written. | The first draft cloned the caller's `watch` receiver for each race. The cancel that froze the job stays in the channel, so a clone made after the freeze still held it, `wait_for_cancel` returned `Cancel::Unclassified` on the resumed job's first poll, and the group was killed: the test reported `signal: Some(9), cancelled: true, chunks: 1`. The receiver now travels through `race` and comes back with the version it saw (`borrow_and_update`), and the second race waits for the next send. A finished `JoinHandle` is never polled again (`is_finished`), the select is `biased` toward the streams, and a resumed job gets `timeout - (elapsed - held)`, because the frozen time is the owner's and not the job's. The freeze's revoke step ran `nft` for every job, but a table exists only for an `allowlist` policy: as a non-root agent the revoke was refused, `freeze_before_kill` returned no report, and the lane kept no evidence at all. `freeze::NoEgress` is the revoke for a job with no table, chosen from the job's `NetworkPolicy`. The grace watchdog asked `Child::try_wait` whether the leader had exited, and that reaps it: the `child.wait()` at the end of the run then failed with `ECHILD` and the job's status was reported as unknown. Before a resume this almost never happened, because the streams close first; after a resume the leader exits while its group still holds the pipe, so the watchdog won. `leader_has_exited` reads `/proc` and treats a zombie as exited, so the final wait is the only waiter. | 7.49.195 |
 | 227 | [ADR 0016](../decisions/0016-secret-provider-interface.md) decided one secret provider interface and the resolver was a match over eleven kinds, so the decision had no code behind it. | `crates/hub/src/secret_provider.rs` holds the trait — `kind`, `resolve`, `verify`, and `health` — and every backend module implements it for a `Provider` that owns the host and the opened credential. `provider_for` is the only constructor, `manual` is refused by name, and the enabled flag, the allowlist, the minute budget, and the opened credential are checked in `secrets::resolve` before it is called, so a backend cannot skip one. `a_control_refuses_before_the_backend_is_reached` points a Vault provider at a closed port and asserts the refusal from each rule before the backend is reached. | 7.49.199 |
+| 228 | An approver of a persistence change saw a path and a hash and could not tell a comment from a key, so "an approval is a decision about content" was true only in name. | The agent sends a bounded summary beside the hash: added and removed line counts, the class of each changed line (code, comment, string, or blank), the size of each side, and a `truncated` flag when a side is over 64 KiB or is not text. It is an additive field in protocol 2.4, stored in `persist_pending.summary` by migration `0089`, printed by `aerie-hub persist list`, and copied into the `persist.approved` row; the agent test, the store test, and the audit test assert that the added key is absent from the summary, the stored row, and the audit row. The row stays `partial` because a summary is not the content. | 7.49.200 |
 
 
 
@@ -12428,6 +12429,32 @@ point at `127.0.0.1:1`, a port nothing listens on. It asserts a refusal that nam
 refusal that names the allowlist, and a refusal that names the rate limit. The first budget call reaches
 the backend and fails to connect, which proves that the second call did not reach it. The test also
 asserts four `secret.refused` rows and no `secret.resolved` row.
+
+#### 7.49.200 The hash that told an approver nothing
+
+[ADR 0018](../decisions/0018-persistence-approval-by-hash.md) approves a persistence change by the
+SHA-256 of the live content. The person who approved saw the path and the two hashes, and nothing said
+whether the change added a comment or a key. The record's sentence, that an approval is a decision
+about content, was true only in name.
+
+**The middle option.** The content does not travel: a report that carries `authorized_keys` is an
+exposure decision nobody has taken. The agent sends a summary with the count of added and removed
+lines. It holds the class of each changed line (code, comment, string, or blank), the size of each
+side, and no line of any file. A side over 64 KiB, or a side that is not UTF-8, makes the summary
+`truncated` and leaves the counts at zero. A partial count would read as a complete answer. The class
+is a hint from a one-line reading and not a parser, and the documents say so.
+
+**The wire and the record.** Protocol 2.4 adds the field and keeps it optional, so an older agent
+sends no summary and the row reads as none. Migration `0089` adds `persist_pending.summary` as JSON,
+`aerie-hub persist list` prints the summary beside the hash, and the `persist.approved` audit row keeps
+it with the approval. The row holds counts and classes, and never a line of the file.
+
+**What the tests assert.** The agent test scans a file whose change adds an SSH key. It asserts that
+`CCCC` and `ssh-ed25519` are absent from the description and from the serialized summary. The store
+test writes a summary and reads it back without its content, then proves that a report with none reads
+as none. The audit test asserts that the `persist.approved` detail holds `added_lines` and neither
+`SECRETKEY` nor `ssh-ed25519`. The Phase 4 row stays `partial` because a summary is not the content.
+An approver still cannot read the change, and the hash remains the thing the grant binds.
 
 #### 7.49.204 The moment a job looked like a daemon
 

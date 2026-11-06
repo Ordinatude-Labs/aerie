@@ -75,6 +75,10 @@ pub struct Change {
     /// became the new baseline and was not reverted.
     #[serde(default)]
     pub approved: Option<String>,
+    /// A bounded description of the change that holds no content, or `None` when
+    /// the baseline copy cannot be read.
+    #[serde(default)]
+    pub summary: Option<aerie_core::persist::Summary>,
 }
 
 /// Returns the baseline directory.
@@ -273,6 +277,20 @@ pub fn forget_grant(data_dir: &Path, approval_id: &str) -> Result<()> {
     write_grants(data_dir, &kept)
 }
 
+/// Describes one change without its content.
+///
+/// The baseline copy is the only side the agent holds that the live file no longer
+/// matches, so both are read here. A copy that cannot be read gives no summary
+/// rather than a wrong one.
+fn summary_of(
+    data_dir: &Path,
+    entry: &Entry,
+    live: Option<&[u8]>,
+) -> Option<aerie_core::persist::Summary> {
+    let copy = std::fs::read(dir(data_dir).join(&entry.copy)).ok()?;
+    Some(aerie_core::persist::summarize(&copy, live))
+}
+
 /// Compares every protected file with its baseline and reports what differs.
 ///
 /// Unlike [`check`], this changes nothing. It is what the agent reports to the
@@ -287,9 +305,9 @@ pub fn scan(data_dir: &Path) -> Result<Vec<Change>> {
     let entries = read_baseline(data_dir)?;
     let mut changes = Vec::new();
     for entry in entries {
-        let found = match std::fs::read(&entry.path) {
-            Ok(bytes) => Some(aerie_core::hash::sha256_hex(&bytes)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        let (found, live) = match std::fs::read(&entry.path) {
+            Ok(bytes) => (Some(aerie_core::hash::sha256_hex(&bytes)), Some(bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (None, None),
             Err(error) => {
                 changes.push(Change {
                     path: entry.path,
@@ -298,6 +316,7 @@ pub fn scan(data_dir: &Path) -> Result<Vec<Change>> {
                     reverted: false,
                     problem: Some(format!("read the file: {error}")),
                     approved: None,
+                    summary: None,
                 });
                 continue;
             }
@@ -305,9 +324,11 @@ pub fn scan(data_dir: &Path) -> Result<Vec<Change>> {
         if found.as_deref() == Some(entry.sha256.as_str()) {
             continue;
         }
+        let summary = summary_of(data_dir, &entry, live.as_deref());
         changes.push(Change {
             path: entry.path,
             expected: entry.sha256,
+            summary,
             found,
             reverted: false,
             problem: None,
@@ -381,9 +402,9 @@ pub fn check(data_dir: &Path) -> Result<Vec<Change>> {
     let base = dir(data_dir);
     let mut changes = Vec::new();
     for entry in entries {
-        let found = match std::fs::read(&entry.path) {
-            Ok(bytes) => Some(aerie_core::hash::sha256_hex(&bytes)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        let (found, live) = match std::fs::read(&entry.path) {
+            Ok(bytes) => (Some(aerie_core::hash::sha256_hex(&bytes)), Some(bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (None, None),
             Err(error) => {
                 changes.push(Change {
                     path: entry.path,
@@ -392,6 +413,7 @@ pub fn check(data_dir: &Path) -> Result<Vec<Change>> {
                     reverted: false,
                     problem: Some(format!("read the file: {error}")),
                     approved: None,
+                    summary: None,
                 });
                 continue;
             }
@@ -408,9 +430,11 @@ pub fn check(data_dir: &Path) -> Result<Vec<Change>> {
             ))
         })?;
         let outcome = crate::fsops::write_locked(Path::new(&entry.path), &bytes, None);
+        let summary = summary_of(data_dir, &entry, live.as_deref());
         changes.push(Change {
             path: entry.path,
             expected: entry.sha256,
+            summary,
             found,
             reverted: outcome.is_ok(),
             problem: outcome.err().map(|error| error.to_string()),
@@ -485,6 +509,33 @@ mod tests {
             before,
             "an unchanged file was rewritten"
         );
+    }
+
+    #[test]
+    fn a_scan_describes_the_change_and_holds_no_line_of_it() {
+        let temp = data_dir();
+        let file = protected(temp.path());
+        let agent = temp.path().join("agent");
+        record(&agent, &[file.to_string_lossy().into_owned()]).unwrap();
+        std::fs::write(
+            &file,
+            b"ssh-ed25519 AAAA owner\n# added by the owner\nssh-ed25519 CCCC second\n",
+        )
+        .unwrap();
+        let changes = scan(&agent).unwrap();
+        assert_eq!(changes.len(), 1);
+        let summary = changes[0].summary.as_ref().expect("a summary is made");
+        assert_eq!(summary.added_lines, 2);
+        assert_eq!(summary.added.comment, 1);
+        assert_eq!(summary.added.code, 1);
+
+        // The test that matters: the summary is what leaves the machine, and it does not
+        // carry the key that the change adds.
+        let text = summary.describe();
+        assert!(!text.contains("CCCC"), "{text}");
+        assert!(!text.contains("ssh-ed25519"), "{text}");
+        let json = serde_json::to_string(summary).unwrap();
+        assert!(!json.contains("CCCC"), "{json}");
     }
 
     #[test]

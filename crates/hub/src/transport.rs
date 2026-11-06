@@ -1485,7 +1485,7 @@ async fn on_persist_status<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let rows: Vec<(String, Option<String>, Option<String>)> = report
+    let rows: Vec<aerie_store::persist_approvals::Reported> = report
         .pending
         .iter()
         .map(|entry| {
@@ -1493,6 +1493,7 @@ where
                 entry.path.clone(),
                 entry.baseline_hash.clone(),
                 entry.live_hash.clone(),
+                entry.summary.clone(),
             )
         })
         .collect();
@@ -2492,6 +2493,18 @@ mod integration {
                         path: path.clone(),
                         baseline_hash: Some("cd".repeat(32)),
                         live_hash: Some(live.clone()),
+                        summary: Some(aerie_core::persist::Summary {
+                            added_lines: 2,
+                            removed_lines: 0,
+                            added: aerie_core::persist::Classes {
+                                code: 2,
+                                ..aerie_core::persist::Classes::default()
+                            },
+                            removed: aerie_core::persist::Classes::default(),
+                            baseline_bytes: 10,
+                            live_bytes: 64,
+                            truncated: false,
+                        }),
                     }],
                 },
             ))))
@@ -2508,6 +2521,15 @@ mod integration {
                 .unwrap();
         assert_eq!(reported.len(), 1);
         assert_eq!(reported[0].live_hash.as_deref(), Some(live.as_str()));
+        // The hub stores the summary that the agent sent, so `persist list` can show an
+        // approver what kind of change it is. The row holds no line of the file.
+        let summary = reported[0].summary.as_ref().expect("the summary is kept");
+        assert_eq!(summary.added_lines, 2);
+        assert!(
+            !summary.describe().contains(&live),
+            "{}",
+            summary.describe()
+        );
 
         // The operator approves the reported hash.
         let master = aerie_store::MasterKey::from_bytes([9u8; 32]);

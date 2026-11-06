@@ -2113,6 +2113,7 @@ fn persist_report(
                     path: change.path,
                     baseline_hash: Some(change.expected),
                     live_hash: change.found,
+                    summary: change.summary,
                 })
                 .collect(),
         }),

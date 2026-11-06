@@ -4998,11 +4998,18 @@ async fn persist(data_dir: &Path, pool: &sqlx::AnyPool, action: PersistAction) -
                 return Ok(());
             }
             for row in rows {
+                // The summary sits beside the hash: enough to tell a comment from a key, and
+                // never a line of the file.
+                let summary = row.summary.as_ref().map_or_else(
+                    || "no summary".to_owned(),
+                    aerie_core::persist::Summary::describe,
+                );
                 println!(
-                    "{}\t{}\t{}\treported {} s ago",
+                    "{}\t{}\t{}\t{}\treported {} s ago",
                     row.path,
                     row.baseline_hash.as_deref().unwrap_or("-"),
                     row.live_hash.as_deref().unwrap_or("gone"),
+                    summary,
                     aerie_core::now_unix().saturating_sub(row.reported_at)
                 );
             }
