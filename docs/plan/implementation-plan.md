@@ -4435,6 +4435,8 @@ notification channel, and where fuzzing runs — are decided in
 | 218 | Every UI test that needed a fleet status built the whole object, so adding a field to `AdminStatus` edited four files that did not care about it. | The status is a dozen fields — version, protocol, machines, jobs, audit, the fleet hold, the hub lease, the database, and the provider block — and `security.spec.ts`, `desktop.spec.ts`, `alerts.spec.ts`, and `admin.spec.ts` each wrote it out as a literal. Adding `provider` (§7.49.184) was mechanical in three of the four and a chance to mistype the fourth, and each literal restated nine values the test never reads, which is the place a copied fixture goes wrong quietly. `ui/src/__tests__/fixtures.ts` holds `adminStatus(overrides)`, the quiet-fleet default that every one of them now spreads, so a field is added there and a test states only the field it is about. | 7.49.190 |
 | 219 | The Phase 9 schedule row said `partial` and named nothing that was missing, so a reader could neither trust it nor act on it. | The row listed eighteen behaviours in the present tense — a cron rule in an IANA zone with both daylight-saving directions, a window, a jitter, `--max-runs`, `--missed-run skip`, a three-second lease, self-pause after three failures, webhook and API triggers with replay defence, connector polling with a cursor, an `events` schema, and an OAuth refresh — and then said `partial` without a word about which of them was not there. Every one is in the tree: `crates/hub/src/cron.rs` and `scheduler.rs` for the timing, `hooks.rs` for the triggers, `cli.rs` for the flags. What was actually wrong was the evidence at the end, which said three hub tests over loopback endpoints and named no test for the timing at all. The row is `done` and states what proves it: 12 cron tests, 6 scheduler unit tests and 11 that drive a tick, 22 hooks tests of which 4 use a loopback server, and the smoke steps that add a windowed and a cron schedule against a real hub. | 7.49.191 |
 | 220 | The expected bundle hash came from a flag, so an artefact was verified against a value the caller had typed, and a hash pasted from the wrong commit verified the bundle against itself. | `evidence receive --manifest-hash` is safe against a bot and weak against the owner's own mistake, and the row that recorded it said closing the gap needed a token, a repository configuration, and an egress path — which read as integrations work and was mostly one thing: where the hash really lives. `commit_status_sources` (migration `0088`) is one Git host, one repository, one status context, and a token sealed with the master key; `crates/store/src/commit_status.rs` holds the rows and refuses an owner or repository that is not one path component; `crates/hub/src/git_host.rs` builds `/repos/<owner>/<repo>/commits/<sha>/status`, sends the token over `http.rs` — the client the calendar and mail integrations already use, TLS to anything but loopback, so no second egress path — and reads the hash from the status whose context matches, refusing a status that is not `success`, one whose description is not sixty-four lowercase hex characters, and a context that is not there, naming the contexts that are. `evidence status add\|list\|remove` manages the sources with the token read from standard input, and `evidence receive --from-status <name>` takes the hash from the bundle's own commit. A status that disagrees with the artefact refuses the command with both hashes named and an `evidence.refused` audit row, because a quarantine is the record for a hash the caller vouched for and this hash the caller did not type. | 7.49.192 |
+| 221 | The Phase 13 row's `Not built:` sentence listed three things, two of which were built, because each increment appended "built since" notes to a sentence nobody re-read as a whole. | The row is one table cell that grew by accretion: `Not built: a reviewer-model holdout is built (§7.49.187…), deriving the reviewer's model from a credential binding is built (§7.49.186…), and any cross-hub artifact beyond a project name and a review count.` Read as written it claims the holdout and the binding are absent, and both have tests. It is the source of record for the phase, so the sentence is a false statement in the one place a reader trusts. The cell now says what is built for each item and marks the two refusals as decisions rather than gaps (§7.49.185 for artifacts, §7.49.189 and ADR 0023 for operations). | 7.49.193 |
+| 222 | `runner::tests::collected` ended a job's output on a hundred milliseconds of silence, so a two-command pipeline read as one line under a loaded suite. | `a_file_secret_is_private_and_removed_when_the_job_ends` runs `stat -c %a` and `sha256sum` in one shell, and `collected` broke out of its loop after a hundred quiet milliseconds. A full gate has sixty-odd test binaries running at once, and the gap between the two commands' output crossed the window: the test saw `600` and no digest, and failed with "exit None signal None" — which names the wrong cause, because the job had exited cleanly. The reader tasks are joined before `run` returns and the sink is unbounded, so every chunk is already in the channel when the test reads it: the four call sites drop their sender and `collected` reads to the end of the channel with a thirty-second deadline instead of guessing at a quiet window, which is the rule §7.49.181 added. | 7.49.194 |
 
 
 
@@ -12335,6 +12337,78 @@ run is not, and a missed case makes the reviewer run `failed` with the missed na
 **What is still not built.** Running the holdout automatically when a review process requires it. The
 command produces the evidence and an approval cites it; a scheduler that ran it before every review
 is a separate decision about spending a model call per review.
+
+#### 7.49.194 The hundred milliseconds that were not enough
+
+The gate failed on code that was correct, in a test about secret files:
+
+```
+thread 'runner::tests::a_file_secret_is_private_and_removed_when_the_job_ends' panicked at
+crates/agent/src/runner.rs:1720:
+assertion `left == right` failed: exit None signal None
+  left: None
+ right: Some("fb8c2e2b85ca81eb4350199faddd983cb26af3064614e737ea9f479621cfa57a")
+```
+
+The test runs one shell with two commands — `stat -c %a "$DB_PASSWORD_FILE"` and `sha256sum | cut -d' '
+-f1` — and asserts two lines: the mode and the digest. It got `600` and nothing else.
+
+**The message named the wrong cause.** "exit None signal None" is what the assertion's own message
+formatted, and it reads as a job that never ran. The job had run, exited cleanly, and produced both
+lines. The missing line was a test harness problem.
+
+**The harness.** `collected` read the run's event channel and stopped after a hundred milliseconds of
+silence, on the theory that a quiet channel has nothing more to say. That theory holds for a single
+command and fails for a pipeline: on a machine running sixty test binaries, the gap between `stat`
+finishing and the `sha256sum` pipeline writing can exceed a hundred milliseconds, and the reader
+then sees one line and reports a failure about hashes.
+
+**The fix is not a bigger window.** A hundred milliseconds is a guess, and a second is the same guess
+with a larger number; a loaded machine can beat any of them. The channel does have a definite end
+here, and the code already guaranteed it: `run` joins both output-reading tasks before it returns, and
+the sink is an unbounded channel, so every chunk is in the queue before the test reads anything. The
+only thing keeping the channel open was the test's own sender. The four call sites drop it and
+`collected` reads until `recv` returns `None`, with a thirty-second deadline that panics with a
+sentence rather than looping — the same shape §7.49.181 added for the `collected` variants that raced
+a reader task.
+
+**The general rule, again.** A test may wait for a fact; it may not wait for a duration. `None` from a
+closed channel is the fact "no more output"; a hundred quiet milliseconds is a hope.
+
+**What did not change.** No production code moved. The redaction, the secrets, and the join order of
+the reader tasks are the ones the earlier tests proved.
+
+#### 7.49.193 The sentence that grew by accretion
+
+The Phase 13 row in `docs/plan/phases.md` is a single table cell, and it is the source of record for
+the phase: the tracker issue is a view of it, not a second copy. It has been edited by every
+increment that finished something, and each edit did the honest thing in isolation — appended what
+had just landed. The result, before this change:
+
+> Not built: a reviewer-model holdout is built (§7.49.187 …), deriving the reviewer's model from a
+> credential binding is built (§7.49.186 …), and any cross-hub artifact beyond a project name and a
+> review count.
+
+Read as written, that says the holdout and the binding are not built. Both are: one scores four
+planted diffs and records a `holdout_runs.kind`, the other is a table with a migration and a CLI
+command, and both have tests in the gate. The phrase "built since that sentence was written" landed
+later in the same cell, which is how the contradiction became invisible — the correction was three
+hundred words away from the claim.
+
+**Why it happened.** An append is always locally true and globally unchecked. Nobody reads a
+six-hundred-word cell from the start, and a diff that adds a clause at the end looks correct in
+review, because it is correct: the sentence it extends was already wrong.
+
+**What the cell says now.** Each item is stated as built, with its section and its evidence, in the
+order the phase named them; and the two things that are genuinely absent are marked as decisions
+rather than gaps — an artifact beyond a project name and a review count is refused by name
+(§7.49.185), and an operation a peer might ask for is refused by name with a reason (ADR 0023,
+§7.49.189). A reader who wants to know what Phase 13 does not do now reads a decision instead of a
+stale wish.
+
+**The rule this adds.** A summary cell is rewritten when it is extended, not appended to. The cost is
+one reread of the cell being changed; the cost of not doing it is a source of record that says the
+opposite of the truth in the sentence a reviewer quotes.
 
 #### 7.49.192 The hash nobody typed
 

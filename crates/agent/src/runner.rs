@@ -1598,18 +1598,21 @@ mod tests {
     /// the channel to go quiet instead, with a deadline so a worker that leaked its sender cannot
     /// hang a test.
     async fn collected(received: &mut tokio::sync::mpsc::UnboundedReceiver<RunnerEvent>) -> String {
+        // The caller drops its sender before it reads, and `run` joins both output tasks before it
+        // returns, so every chunk that will ever arrive is already in the channel: the end of the
+        // channel is the end of the output. A quiet window is a guess, and under a loaded suite a
+        // two-command pipeline can be silent for longer than any window short enough to keep the
+        // tests quick (§7.49.181).
         let mut text = String::new();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
-            match tokio::time::timeout(std::time::Duration::from_millis(100), received.recv()).await
-            {
+            match tokio::time::timeout_at(deadline, received.recv()).await {
                 Ok(Some(RunnerEvent::Chunk { data, .. })) => {
                     text.push_str(&String::from_utf8_lossy(&data));
                 }
                 Ok(Some(_)) => {}
-                // The sender is gone: everything that was going to arrive has arrived.
                 Ok(None) => break,
-                // A quiet channel for a hundred milliseconds is a channel with nothing more to say.
-                Err(_) => break,
+                Err(_) => panic!("the sink was not closed within thirty seconds"),
             }
         }
         text
@@ -1656,6 +1659,9 @@ mod tests {
         )
         .await
         .unwrap();
+        // The run has returned, so every chunk has been sent. Dropping the sender closes the channel
+        // and `collected` reads to its end rather than guessing at a quiet window.
+        drop(sink);
         // The digest proves the child read the value: the same bytes hash the same way.
         let text = collected(&mut received).await;
         assert_eq!(
@@ -1710,6 +1716,8 @@ mod tests {
         )
         .await
         .unwrap();
+        // As above: the run has returned, so the channel is closed here and read to its end.
+        drop(sink);
         let text = collected(&mut received).await;
         let mut lines = text.lines();
         assert_eq!(
@@ -1774,6 +1782,8 @@ mod tests {
         )
         .await
         .unwrap();
+        // As above: the run has returned, so the channel is closed here and read to its end.
+        drop(sink);
         let text = collected(&mut received).await;
         // The value arrives on the inherited descriptor, which is plan 7.21's first preference,
         // and it is the only place it arrives.
@@ -1841,6 +1851,8 @@ mod tests {
         )
         .await
         .unwrap();
+        // As above: the run has returned, so the channel is closed here and read to its end.
+        drop(sink);
         let text = collected(&mut received).await;
         assert_eq!(
             text,
