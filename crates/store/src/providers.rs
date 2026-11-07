@@ -544,3 +544,210 @@ pub async fn sealed_count(pool: &AnyPool) -> Result<i64> {
     .await?;
     Ok(count)
 }
+
+/// Changes the address, the credential, and the model list of one provider.
+///
+/// The name is the identity and does not change: renaming would leave every bot and every binding
+/// that names this endpoint pointing at nothing, and a new name is a new endpoint. The credential is
+/// `None` when the caller is not changing it, which is the common case — a person who edits the
+/// address should not have to retype a key they cannot see.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when no such provider is visible, and
+/// [`AerieError::Invalid`] when the address or the model list fails [`validate`], because an
+/// endpoint that cannot serve a model is not worth saving.
+pub async fn update(
+    pool: &AnyPool,
+    owner: Option<&str>,
+    name: &str,
+    base_url: &str,
+    sealed_credential: Option<&str>,
+    models: &[String],
+) -> Result<()> {
+    let name = name.trim();
+    validate(name, base_url, models)?;
+    let models_json = serde_json::to_string(models)
+        .map_err(|e| AerieError::Invalid(format!("the models are not a list: {e}")))?;
+    let changed = match sealed_credential {
+        Some(sealed) => {
+            sqlx::query(
+                "UPDATE model_providers SET base_url = $1, sealed_credential = $2, \
+                 allowed_models_json = $3, updated_at = $4 \
+                 WHERE name = $5 AND ((owner_user_id = $6) OR (owner_user_id IS NULL AND $6 IS NULL))",
+            )
+            .bind(base_url.trim())
+            .bind(sealed.trim())
+            .bind(&models_json)
+            .bind(now_unix())
+            .bind(name)
+            .bind(owner)
+            .execute(pool)
+            .await?
+            .rows_affected()
+        }
+        None => {
+            sqlx::query(
+                "UPDATE model_providers SET base_url = $1, allowed_models_json = $2, updated_at = $3 \
+                 WHERE name = $4 AND ((owner_user_id = $5) OR (owner_user_id IS NULL AND $5 IS NULL))",
+            )
+            .bind(base_url.trim())
+            .bind(&models_json)
+            .bind(now_unix())
+            .bind(name)
+            .bind(owner)
+            .execute(pool)
+            .await?
+            .rows_affected()
+        }
+    };
+    if changed == 0 {
+        return Err(AerieError::NotFound(format!(
+            "a provider named {name:?} for this owner"
+        )));
+    }
+    Ok(())
+}
+
+/// Removes one provider.
+///
+/// A provider is removed rather than disabled when the endpoint is gone: a disabled row still shows
+/// in a picker and still counts as configured, which is the state that makes a person ask why a
+/// model is offered and then refused.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when no such provider is visible.
+pub async fn remove(pool: &AnyPool, owner: Option<&str>, name: &str) -> Result<()> {
+    let removed = sqlx::query(
+        "DELETE FROM model_providers WHERE name = $1 AND \
+         ((owner_user_id = $2) OR (owner_user_id IS NULL AND $2 IS NULL))",
+    )
+    .bind(name.trim())
+    .bind(owner)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if removed == 0 {
+        return Err(AerieError::NotFound(format!(
+            "a provider named {:?} for this owner",
+            name.trim()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod edit_tests {
+    use super::*;
+
+    async fn with_one(store: &crate::Store) -> String {
+        add(
+            store.pool(),
+            None,
+            "default",
+            Kind::OpenAICompatible,
+            "https://api.example.com/v1",
+            "sealed-one",
+            &["first-model".to_owned()],
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_edit_that_names_no_credential_keeps_the_stored_one() {
+        let store = crate::Store::open_memory().await.unwrap();
+        with_one(&store).await;
+        update(
+            store.pool(),
+            None,
+            "default",
+            "https://api.other.com/v1",
+            None,
+            &["second-model".to_owned()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            sealed_credential(store.pool(), None, "default")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("sealed-one"),
+            "the key a person cannot see survives an edit of the address"
+        );
+        let provider = resolve(store.pool(), None, "default").await.unwrap();
+        assert_eq!(provider.base_url, "https://api.other.com/v1");
+        assert_eq!(provider.models, vec!["second-model".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn an_edit_that_names_a_credential_replaces_it() {
+        let store = crate::Store::open_memory().await.unwrap();
+        with_one(&store).await;
+        update(
+            store.pool(),
+            None,
+            "default",
+            "https://api.example.com/v1",
+            Some("sealed-two"),
+            &["first-model".to_owned()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            sealed_credential(store.pool(), None, "default")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("sealed-two")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_edit_with_no_models_is_refused_and_changes_nothing() {
+        let store = crate::Store::open_memory().await.unwrap();
+        with_one(&store).await;
+        assert!(
+            update(
+                store.pool(),
+                None,
+                "default",
+                "https://api.example.com/v1",
+                None,
+                &[]
+            )
+            .await
+            .is_err()
+        );
+        let provider = resolve(store.pool(), None, "default").await.unwrap();
+        assert_eq!(provider.models, vec!["first-model".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn editing_something_that_is_not_there_says_so() {
+        let store = crate::Store::open_memory().await.unwrap();
+        assert!(
+            update(
+                store.pool(),
+                None,
+                "missing",
+                "https://api.example.com/v1",
+                None,
+                &["a-model".to_owned()]
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_removed_endpoint_is_gone_and_a_second_removal_says_so() {
+        let store = crate::Store::open_memory().await.unwrap();
+        with_one(&store).await;
+        remove(store.pool(), None, "default").await.unwrap();
+        assert!(list(store.pool(), None).await.unwrap().is_empty());
+        assert!(remove(store.pool(), None, "default").await.is_err());
+    }
+}
