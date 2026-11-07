@@ -37,21 +37,21 @@ platform credential store, notifications, and the tray, so `libdbus-1` and the c
 in the packages. The three Linux packages are built by `installer/desktop/build.sh`, which writes
 `SHA256SUMS` and signs it when `AERIE_RELEASE_KEY` is set.
 
-What the window does today, and what it does not. It is a sidebar of seven surfaces, and Chat opens
-first, because that is what the product is for.
+What the window does today, and what it does not. It is three columns around a conversation: the
+bots on the left, the conversation always in the middle, the selected bot's files and secrets on the
+right, settings behind the menu at the top left, and status as the footer line.
 
-| Surface | State |
+| Where | State |
 |---|---|
-| Chat | Works. A composer and a transcript; the whole conversation goes to the hub and the reply is drawn beside the prompt. No key is needed, because a loopback peer is the owner on the chat route (ADR 0032). A message sent while a reply is running waits in the hub's queue, the button reads **Steer**, and the line under the composer counts what is waiting and what the conversation costs in context tokens |
-| Files | Works, read only. The data directory and what is in it — the database, the master key, the logs — with sizes. Read from the machine, because that is where the files are |
-| Secrets | Works, read only. The secret providers a machine may ask, their last health check, and the requests waiting for a person. Reads `/window/secrets`, which is loopback only and accepts no write |
-| Settings | Works. The model provider with its base URL, models, key, and switch; the installation's name; the hub address; and which method holds this installation's key. A save is a loopback write (ADR 0037), takes effect on the next message, and an empty key field keeps the stored key. The key is never shown: the surface says whether one is stored |
-| Status | Works. The first run, in the window, and it is also where the hub lands when it has no owner yet: name, owner, password, model base URL, API key, and the models that endpoint serves. `Fetch models` asks `GET <base>/models`. The hub mints the token the route demands and the window never shows it |
-| Security | Works, read only. Counts, holds, the provider in use, the commands waiting for your approval, and the protected files whose content changed (with a summary, never the lines) |
-| Teams | Works, read only. Teams, their members, and the invitations nobody has accepted |
-| Tray and notifications | Works on Linux. The tray carries the installation's name and quits the program; notifications say when a hub takes the lease, when the fleet is held, when a machine is waiting for a secret, and when a command is waiting for your approval; a rule with a `desktop` channel also reaches the window. A session with no tray host or no notification daemon is a normal session |
-| Bots, per-bot models, profile default | Not built. A bot is a hub row, and that table does not exist yet |
+| Bots (left) | Works. The personas a conversation is held with: a name, a model, and the instructions it answers under. An empty model lets the router choose. The first read creates the installation's own assistant. `aerie-hub bot add\|list\|update\|rename\|enable` |
+| Conversation (middle) | Works, and always shown. A message sent while a reply is running waits in the hub's queue; the composer reads **Enter to send, Shift+Enter for a new line**, attaches text files through the desktop portal (`+`, at most 8, 64 KiB each), offers the models the installation stores with *Auto* first, and shows the context count and queue depth |
+| Files (right) | Works, read only. The data directory and what is in it — the database, the master key, the logs — with sizes. Read from the machine, because that is where the files are |
+| Secrets (right) | Works, read only. Every secret the selected bot may reach, labelled with its vault: its own, a team's, or the installation's. `aerie-hub vault put\|list\|reachable\|share\|remove`. No value is ever returned: a value goes to a program on a pipe, not to a model or a page |
+| Settings (☰) | Works. The model provider with its base URL, models, key, and switch; the installation's name and address; which method holds the master key; **Security**; and **Teams**. A provider save is a loopback write (ADR 0037), takes effect on the next message, and an empty key field keeps the stored key |
+| Status (footer) | Works. The hub's address, whether it has an owner, where the key lives, and where the data directory is. The first-run wizard is on the settings page, and a hub with no owner opens there |
+| Tray and notifications | Works on Linux. The tray carries the installation's name and quits the program; notifications say when a hub takes the lease, when the fleet is held, when a machine is waiting for a secret, and when a command is waiting for your approval |
 | Login, remote hub, edge mode | Not built. Today every window hosts its own hub, so two machines have two installations |
+| Reading a secret back in a chat | Not built. A value is opened only by the injector, because a value in a reply is a value in a transcript, a log, and a model's context |
 
 Editing the provider from the window is the answer to the mistake people actually make: a key pasted
 wrong, or rotated, or a vendor that moved its base URL. Before this the only way back was a terminal,

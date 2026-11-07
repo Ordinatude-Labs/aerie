@@ -1,49 +1,107 @@
-// Aerie's seven surfaces, drawn natively.
+// Aerie's window, drawn natively.
 //
 // No HTML, no CSS, no browser engine: this file is compiled into the binary and rendered by the
 // renderer, so a reply from the hub cannot script the client (ADR 0030).
 //
-// One source serves the desktop window and a phone. The window is a single column at every width;
-// below 600 logical pixels the header's row of surfaces becomes a bottom bar, the padding and type
-// shrink, and a hub address field appears, because a phone cannot host the hub (ADR 0031).
+// The shape is the product's, and it is three columns around a conversation:
+//
+//   * the **bots** are the left column — a persona is what a conversation is held with, so it is the
+//     navigation;
+//   * the **conversation** is the middle, and it is always there: chat is not a page a person
+//     navigates to, it is the thing the window is for;
+//   * **files and secrets** are the right column, and they are the selected bot's;
+//   * **settings** is behind the menu at the top left, and it holds the provider, the installation,
+//     security, and teams, because those are things a person changes once and not surfaces they live
+//     in;
+//   * **status** is the footer line, which is a fact and not a place.
+//
+// One source serves the desktop window and a phone. Below 720 logical pixels the two sidebars fold
+// away, the bot list becomes a picker in the top bar, and the right column moves into settings
+// (ADR 0031).
 
-import { LineEdit, Button, ScrollView, CheckBox } from "std-widgets.slint";
+import { LineEdit, Button, ScrollView, CheckBox, ComboBox, TextEdit } from "std-widgets.slint";
 
-// One message in the conversation as the window draws it. The role is the label ("You" or
-// "Aerie") and `mine` says which side of the column it belongs to, so the surface never has to
-// parse what it was given.
+// One message in the conversation as the window draws it. The role is the label ("You" or the bot's
+// name) and `mine` says which side of the column it belongs to, so the surface never has to parse
+// what it was given.
 export struct ChatRow {
     role: string,
     text: string,
     mine: bool,
 }
 
-// One line of a read-only surface: what it is, and what the hub says about it.
+// One file the composer is carrying: the name a person knows it by, and what it is. The path is not
+// here, because the transcript never shows one.
+export struct AttachedFile {
+    name: string,
+    detail: string,
+}
+
+// One bot in the left column: what it is called, and what answers for it.
+export struct BotRow {
+    name: string,
+    detail: string,
+}
+
+// One line of a read-only list: what the thing is, and what the hub says about it.
 export struct PanelRow {
     title: string,
     detail: string,
 }
 
-// One line of a list, as every surface draws it: what the thing is, and what the hub says about it.
-// A component rather than a copied block, because seven surfaces and their lists are seven chances
-// to disagree about a radius or a colour.
+// One line of a list, as every list draws it. A component rather than a copied block, because this
+// file has six lists and six chances to disagree about a radius or a colour.
 component RowCard inherits Rectangle {
     in property <string> title;
     in property <string> detail;
     border-radius: 8px;
-    background: #1b1f26;
+    background: #15181d;
     VerticalLayout {
-        padding: 12px;
-        spacing: 4px;
+        padding: 8px;
+        spacing: 2px;
         Text {
             text: root.title;
             color: #e8eaed;
-            font-size: 15px;
+            font-size: 13px;
         }
         Text {
             text: root.detail;
             color: #9aa4b2;
-            font-size: 13px;
+            font-size: 11px;
+            wrap: word-wrap;
+        }
+    }
+}
+
+// A heading and a list, which is what both right-column panels are.
+component Panel inherits Rectangle {
+    in property <string> title;
+    in property <string> empty;
+    in property <[PanelRow]> rows;
+    in property <string> message;
+    VerticalLayout {
+        alignment: start;
+        spacing: 6px;
+        Text {
+            text: root.title;
+            color: #6f7885;
+            font-size: 11px;
+            font-weight: 600;
+        }
+        if root.rows.length == 0 && root.message == "" : Text {
+            text: root.empty;
+            color: #6f7885;
+            font-size: 11px;
+            wrap: word-wrap;
+        }
+        for row[i] in root.rows : RowCard {
+            title: row.title;
+            detail: row.detail;
+        }
+        if root.message != "" : Text {
+            text: root.message;
+            color: #e8b4b4;
+            font-size: 11px;
             wrap: word-wrap;
         }
     }
@@ -52,84 +110,91 @@ component RowCard inherits Rectangle {
 export component AppWindow inherits Window {
     title: root.app-name;
     // The window size. Rust sets it before the window is shown: the desktop size, or the phone
-    // preview size. On a phone the platform resizes the window, which replaces this binding with
-    // the surface size. The declared values keep the width out of the layout's preferred size,
-    // which is what stops `compact` from forming a binding loop with it.
+    // preview size. On a phone the platform resizes the window, which replaces this binding.
     in-out property <length> window-width: 1180px;
     in-out property <length> window-height: 800px;
     width: window-width;
     height: window-height;
     background: #15181d;
 
-    in-out property <int> page: 0;
-    // The surfaces, in the order the sidebar and the phone's bottom bar draw them. One list, so a
-    // surface cannot be named in one place and missed in the other.
-    property <[string]> nav-labels: ["Chat", "Files", "Secrets", "Settings", "Status", "Security", "Teams"];
+    // What the installation calls itself. The hub owns it; the window only shows it.
+    in-out property <string> app-name: "Aerie";
+    // The footer line: where the hub is, whether it has an owner, where the key lives, and where the
+    // data directory is.
     in-out property <string> status-line: "Connecting to the hub…";
     // A phone reaches a hub on another machine, so the person types its address here.
     in-out property <string> hub-address: "";
-
-    // What the installation calls itself. The hub owns it; the window only shows it (see
-    // `/rename`), so two clients of one hub cannot disagree about its name.
-    in-out property <string> app-name: "Aerie";
     // True until an owner exists, which is when the first-run form is the way in.
     in-out property <bool> needs-setup: true;
-    // The line under the form: a refusal from the hub, or what happened.
+    // A line under the form: a refusal from the hub, or what happened.
     in-out property <string> setup-message: "";
-    // Where this installation's master key lives: `file` or `platform store` (ADR 0033). Two
-    // installations that behave differently should not look the same.
+    // Where this installation's master key lives: `file` or `platform store` (ADR 0033).
     in-out property <string> key-method: "";
 
-    // The first-run answers, as the person types them.
+    // The first-run answers, and the installation's name, as the person types them.
     in-out property <string> form-name: "Aerie";
     in-out property <string> form-owner: "";
     in-out property <string> form-password: "";
     in-out property <string> form-base-url: "";
     in-out property <string> form-api-key: "";
-    // The models that endpoint serves. The hub refuses a provider that serves none, so this is
-    // asked rather than assumed; a comma-separated list is enough for one endpoint.
     in-out property <string> form-models: "";
+    // A new bot's name, typed in the left column.
+    in-out property <string> form-bot-name: "";
 
     callback finish-setup(name: string, owner: string, password: string, base-url: string, api-key: string, models: string);
     callback rename(name: string);
-    // Asks the endpoint which models it serves, so the list is discovered rather than typed.
     callback discover(base-url: string, api-key: string);
 
-    // The conversation. The window holds it in memory and sends the whole thing with each prompt,
-    // so the provider sees the context that the person sees.
+    // The bots, and which one the conversation is held with.
+    in-out property <[BotRow]> bots: [];
+    // The same list as bare names, for the phone's picker, which takes strings.
+    in-out property <[string]> bot-names: [];
+    in-out property <int> bot-index: 0;
+    // The selected bot's model as it was stored: empty means the router chooses.
+    in-out property <string> bot-model: "";
+    callback bot-chosen(index: int);
+    callback bot-new(name: string);
+
+    // Settings is opened from the menu, and it is the whole body while it is open.
+    in-out property <bool> settings-open: false;
+    callback settings-toggle();
+
+    // The conversation. The window holds it in memory and sends the whole thing with each prompt.
     in-out property <[ChatRow]> chat-rows: [];
     in-out property <string> chat-prompt: "";
     // True while a reply is on its way, so the box cannot send twice.
     in-out property <bool> chat-busy: false;
     // A refusal from the hub, or why the reply did not arrive.
     in-out property <string> chat-message: "";
-    // How many messages are waiting behind the reply that is on its way. A message sent while one
-    // is running waits in the hub's queue instead of being refused, so the count is what the person
-    // needs to see rather than a disabled box.
+    // How many messages are waiting behind the reply that is on its way.
     in-out property <int> chat-queued: 0;
     // What the conversation is estimated to cost in context tokens, and the model's window when the
     // installation has stated one.
     in-out property <int> chat-tokens: 0;
     in-out property <int> chat-window: 0;
-    callback chat-send(prompt: string);
 
-    // The read-only surfaces. The hub answers each of them over its window prefix, and the window
-    // draws what it is given: nothing here is a control, so a surface cannot act on a value it
-    // shows (ADR 0032).
-    in-out property <[PanelRow]> security-rows: [];
-    in-out property <string> security-message: "";
-    in-out property <[PanelRow]> teams-rows: [];
-    in-out property <string> teams-message: "";
-    in-out property <[PanelRow]> secrets-rows: [];
-    in-out property <string> secrets-message: "";
-    // The files this installation keeps: the data directory and what is in it. Read from the
-    // machine the hub runs on, because that is where they are.
+    // The files the composer carries, and the models the picker offers. Index 0 is "Auto", which
+    // asks the hub to choose; a name asks for that model, and the hub's rules still decide.
+    in-out property <[AttachedFile]> chat-files: [];
+    in-out property <string> chat-file-message: "";
+    in-out property <[string]> chat-models: ["Auto"];
+    in-out property <int> chat-model: 0;
+    // False in a session with no desktop portal, where the attach button cannot open a dialog.
+    in-out property <bool> picker-available: true;
+    callback chat-send(prompt: string);
+    callback chat-attach();
+    callback chat-detach(index: int);
+    callback chat-model-chosen(index: int);
+    callback chat-attach-path(path: string);
+
+    // The right column, which belongs to the selected bot: the files it works from, and the secrets it
+    // may be asked for, each labelled with the vault it lives in.
     in-out property <[PanelRow]> files-rows: [];
     in-out property <string> files-message: "";
+    in-out property <[PanelRow]> secrets-rows: [];
+    in-out property <string> secrets-message: "";
 
-    // The model provider, as the settings surface shows and edits it. The key is typed into a
-    // password field and is empty for "keep the one that is stored", so correcting an endpoint
-    // does not require having the key to hand.
+    // Settings: the provider and its key, the installation, security, and teams.
     in-out property <[PanelRow]> provider-rows: [];
     in-out property <string> settings-name: "";
     in-out property <string> settings-base-url: "";
@@ -137,121 +202,84 @@ export component AppWindow inherits Window {
     in-out property <string> settings-api-key: "";
     in-out property <bool> settings-enabled: true;
     in-out property <string> settings-message: "";
-    // Loads one provider into the fields above: the row a person clicked.
+    in-out property <[PanelRow]> security-rows: [];
+    in-out property <string> security-message: "";
+    in-out property <[PanelRow]> teams-rows: [];
+    in-out property <string> teams-message: "";
     callback provider-chosen(name: string);
-    // Saves the fields, creating the provider when the name is a new one.
     callback provider-save(name: string, base-url: string, models: string, api-key: string, enabled: bool);
-    // Asks the endpoint in the fields which models it serves, the way the first run does.
     callback settings-discover(base-url: string, api-key: string);
-    // Re-reads the providers, so the surface shows what the hub holds and not what was typed.
     callback settings-refresh();
 
-    // The surface that was chosen, so the window can ask the hub for its rows.
-    callback page-chosen(page: int);
-
-    // A phone in portrait is 360 to 430 logical pixels wide. 720 is where a 232-pixel sidebar and
-    // a readable column fit side by side; below it the surfaces become a bottom bar and the
-    // content keeps the whole width.
+    // A phone in portrait is 360 to 430 logical pixels wide. 720 is where a 232-pixel bot column, a
+    // readable conversation, and a 280-pixel panel column fit side by side.
     property <bool> compact: self.width < 720px;
-    // A finger needs 44 pixels. Every surface button is at least 48, in both layouts.
-    property <length> touch-target: 48px;
+    // A finger needs 44 pixels. Every control is at least 44, in both layouts.
+    property <length> touch-target: 44px;
     property <length> field-height: compact ? 44px : 32px;
 
-    HorizontalLayout {
-        // The surfaces down the left, as one list, and the chosen one filling the rest of the
-        // window. Settings is in the list rather than behind a menu: the provider and its key are
-        // what a person comes back to correct, and a surface they cannot find is a surface that
-        // made them open a terminal.
-        if !compact : Rectangle {
-            width: 232px;
+    VerticalLayout {
+        // The top bar: the menu, the installation's name, and — on a phone, where the bot column is
+        // folded away — which bot answers.
+        Rectangle {
+            height: compact ? 56px : 52px;
             background: #1b1f26;
-            VerticalLayout {
-                padding-top: 20px;
-                padding-bottom: 16px;
-                padding-left: 10px;
-                padding-right: 10px;
-                spacing: 2px;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 16px;
+                spacing: 8px;
+                alignment: start;
+
+                Rectangle {
+                    width: root.touch-target;
+                    height: root.touch-target;
+                    border-radius: 6px;
+                    background: menu-area.has-hover ? #2b313b : transparent;
+                    Text {
+                        text: "☰";
+                        color: #9aa4b2;
+                        font-size: 18px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    menu-area := TouchArea {
+                        clicked => { root.settings-toggle(); }
+                    }
+                }
 
                 Text {
                     text: root.app-name;
-                    x: 12px;
                     color: #e8eaed;
-                    font-size: 20px;
+                    font-size: compact ? 16px : 17px;
                     font-weight: 600;
+                    vertical-alignment: center;
                 }
 
-                Rectangle { height: 14px; }
+                Rectangle { horizontal-stretch: 1; }
 
-                for label[idx] in root.nav-labels : Rectangle {
-                    height: root.touch-target;
-                    border-radius: 8px;
-                    background: page == idx ? #2b313b : transparent;
-                    Text {
-                        text: label;
-                        x: 12px;
-                        color: page == idx ? #ffffff : #9aa4b2;
-                        font-size: 15px;
-                        vertical-alignment: center;
-                    }
-                    TouchArea {
-                        clicked => {
-                            page = idx;
-                            root.page-chosen(idx);
-                        }
-                    }
-                }
-
-                Rectangle { vertical-stretch: 1; }
-
-                // Which method holds this installation's key belongs at the foot of the sidebar:
-                // it explains a refusal on every other surface, and it is not a thing to change
-                // from here (ADR 0033).
-                Text {
-                    text: "key: " + root.key-method;
-                    x: 12px;
-                    color: #6f7885;
-                    font-size: 11px;
-                    wrap: word-wrap;
+                if compact && !root.settings-open : ComboBox {
+                    model: root.bot-names;
+                    current-index <=> root.bot-index;
+                    width: 180px;
+                    selected(value) => { root.bot-chosen(root.bot-index); }
                 }
             }
         }
 
-        VerticalLayout {
-            // A phone keeps the product name, without the row: the surfaces move to the bottom.
-            if compact : Rectangle {
-                height: 56px;
-                background: #1b1f26;
-                HorizontalLayout {
-                    padding-left: 16px;
-                    padding-right: 16px;
-                    alignment: start;
-                    Text {
-                        text: root.app-name;
-                        color: #e8eaed;
-                        font-size: 18px;
-                        vertical-alignment: center;
-                    }
-                }
-            }
-
-        // The surface. One column, at every width.
-        Rectangle {
-            background: #15181d;
+        // The body.
+        if root.settings-open : ScrollView {
             VerticalLayout {
                 alignment: start;
-                padding: compact ? 16px : 32px;
-                spacing: compact ? 12px : 16px;
+                padding: compact ? 16px : 28px;
+                spacing: 12px;
 
                 Text {
-                    text: root.nav-labels[root.page];
+                    text: "Settings";
                     color: #e8eaed;
-                    font-size: compact ? 22px : 28px;
+                    font-size: 24px;
                 }
 
-                // The first run, which is the one thing a person must be able to do without a
-                // terminal: name the installation, create the owner, and say where models come
-                // from.
-                if page == 4 && needs-setup : VerticalLayout {
+                if root.needs-setup : VerticalLayout {
                     spacing: 8px;
                     Text {
                         text: "Set up " + root.app-name;
@@ -339,395 +367,457 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                // After the first run. The name and the provider live on Settings now, so this
-                // page says where the hub is and where its data is, and nothing else: a status
-                // surface with fields on it was two surfaces for one question.
-                if page == 4 && !needs-setup : VerticalLayout {
-                    spacing: 8px;
-                    Text {
-                        text: "This hub is set up. The provider, its key, and the installation name are on Settings.";
-                        color: #9aa4b2;
-                        font-size: 14px;
-                        wrap: word-wrap;
+                Rectangle { height: 8px; }
+
+                Text {
+                    text: "Model provider";
+                    color: #e8eaed;
+                    font-size: 18px;
+                }
+                Text {
+                    text: "Where model requests go. A save takes effect on the next message: the router reads these rows for every request, so nothing has to be restarted. A key left empty keeps the one that is stored.";
+                    color: #9aa4b2;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+                if root.provider-rows.length == 0 : Text {
+                    text: "No provider yet. Fill the fields below and save, or finish the first run above.";
+                    color: #9aa4b2;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+                for row[i] in root.provider-rows : Rectangle {
+                    border-radius: 8px;
+                    background: row.title == root.settings-name ? #2b313b : #1b1f26;
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 4px;
+                        Text { text: row.title; color: #e8eaed; font-size: 15px; }
+                        Text { text: row.detail; color: #9aa4b2; font-size: 13px; wrap: word-wrap; }
                     }
-                    Text {
-                        text: "A message sent while a reply is on its way waits in the queue instead of being refused; Steer sends it at the next step.";
-                        color: #9aa4b2;
-                        font-size: 14px;
-                        wrap: word-wrap;
-                    }
+                    TouchArea { clicked => { root.provider-chosen(row.title); } }
                 }
 
-                // The conversation. A prompt goes to the hub this window started, and the reply is
-                // drawn beside it. The whole conversation is sent each time, so a follow-up keeps
-                // its context.
-                if page == 0 : VerticalLayout {
+                Text { text: "Name"; color: #9aa4b2; font-size: 13px; }
+                LineEdit {
+                    text <=> root.settings-name;
+                    min-height: root.field-height;
+                    placeholder-text: "default";
+                }
+                Text { text: "Base URL"; color: #9aa4b2; font-size: 13px; }
+                LineEdit {
+                    text <=> root.settings-base-url;
+                    min-height: root.field-height;
+                    placeholder-text: "https://api.example.com/v1";
+                }
+                Text { text: "API key (empty keeps the stored key)"; color: #9aa4b2; font-size: 13px; }
+                LineEdit {
+                    text <=> root.settings-api-key;
+                    min-height: root.field-height;
+                    input-type: password;
+                    placeholder-text: "sk-…";
+                }
+                Text { text: "Models (comma separated)"; color: #9aa4b2; font-size: 13px; }
+                LineEdit {
+                    text <=> root.settings-models;
+                    min-height: root.field-height;
+                    placeholder-text: "gpt-4o-mini, gpt-4o";
+                }
+                CheckBox {
+                    text: "Enabled";
+                    checked <=> root.settings-enabled;
+                }
+                HorizontalLayout {
+                    alignment: start;
                     spacing: 12px;
+                    Button {
+                        text: "Fetch models";
+                        clicked => { root.settings-discover(root.settings-base-url, root.settings-api-key); }
+                    }
+                    Button {
+                        text: "Save provider";
+                        clicked => {
+                            root.provider-save(
+                                root.settings-name,
+                                root.settings-base-url,
+                                root.settings-models,
+                                root.settings-api-key,
+                                root.settings-enabled,
+                            );
+                        }
+                    }
+                    Button {
+                        text: "Reload";
+                        clicked => { root.settings-refresh(); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                if root.settings-message != "" : Text {
+                    text: root.settings-message;
+                    color: #9aa4b2;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
 
-                    if root.chat-rows.length == 0 : Text {
-                        text: "Send a prompt to start the conversation.";
-                        color: #9aa4b2;
-                        font-size: 14px;
-                        wrap: word-wrap;
+                Rectangle { height: 8px; }
+
+                Text { text: "Installation"; color: #e8eaed; font-size: 18px; }
+                Text { text: "Name this hub answers to"; color: #9aa4b2; font-size: 13px; }
+                HorizontalLayout {
+                    spacing: 12px;
+                    LineEdit {
+                        text <=> root.form-name;
+                        min-height: root.field-height;
+                        horizontal-stretch: 1;
+                    }
+                    Button {
+                        text: "Rename";
+                        clicked => { root.rename(root.form-name); }
+                    }
+                }
+                Text { text: "Hub address"; color: #9aa4b2; font-size: 13px; }
+                LineEdit {
+                    text <=> root.hub-address;
+                    min-height: root.field-height;
+                    placeholder-text: "https://hub.example.lan:8443";
+                }
+                Text {
+                    text: "Master key: " + root.key-method;
+                    color: #9aa4b2;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+
+                Rectangle { height: 8px; }
+
+                // Security and Teams live here, because they are things a person changes once and
+                // not places work happens. The rows are reads (ADR 0032).
+                Panel {
+                    title: "SECURITY";
+                    empty: "Reading the hub…";
+                    rows: root.security-rows;
+                    message: root.security-message;
+                }
+                Panel {
+                    title: "TEAMS";
+                    empty: "Reading the hub…";
+                    rows: root.teams-rows;
+                    message: root.teams-message;
+                }
+            }
+        }
+
+        if !root.settings-open : HorizontalLayout {
+            // The bots. A conversation is held with one, so this is the navigation.
+            if !compact : Rectangle {
+                width: 232px;
+                background: #1b1f26;
+                VerticalLayout {
+                    padding-top: 12px;
+                    padding-bottom: 12px;
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    spacing: 2px;
+
+                    Text {
+                        text: "BOTS";
+                        x: 12px;
+                        color: #6f7885;
+                        font-size: 11px;
+                        font-weight: 600;
                     }
 
-                    ScrollView {
-                        // The pane takes what the window has left, because the outer column packs
-                        // its children from the top and would otherwise leave the transcript small.
-                        height: max(240px, root.height - (compact ? 348px : 320px));
+                    Rectangle { height: 6px; }
 
+                    for bot[idx] in root.bots : Rectangle {
+                        height: root.touch-target;
+                        border-radius: 8px;
+                        background: idx == root.bot-index ? #2b313b : transparent;
                         VerticalLayout {
-                            // Children keep their preferred height: without this the rows split the
-                            // pane's height between them and one short message fills the window.
-                            alignment: start;
-                            spacing: 8px;
+                            alignment: center;
+                            padding-left: 12px;
+                            padding-right: 8px;
+                            spacing: 1px;
+                            Text {
+                                text: bot.name;
+                                color: idx == root.bot-index ? #ffffff : #e8eaed;
+                                font-size: 14px;
+                            }
+                            Text {
+                                text: bot.detail;
+                                color: #6f7885;
+                                font-size: 11px;
+                                overflow: elide;
+                            }
+                        }
+                        TouchArea {
+                            clicked => { root.bot-chosen(idx); }
+                        }
+                    }
 
-                            for row[i] in root.chat-rows : Rectangle {
-                                border-radius: 8px;
-                                background: row.mine ? #2b313b : #1b1f26;
-                                VerticalLayout {
-                                    padding: 12px;
-                                    spacing: 4px;
-                                    Text {
-                                        text: row.role;
-                                        color: #9aa4b2;
-                                        font-size: 12px;
-                                    }
-                                    Text {
-                                        text: row.text;
-                                        color: #e8eaed;
-                                        font-size: 15px;
-                                        wrap: word-wrap;
-                                    }
-                                }
+                    Rectangle { vertical-stretch: 1; }
+
+                    LineEdit {
+                        text <=> root.form-bot-name;
+                        min-height: root.field-height;
+                        placeholder-text: "New bot";
+                        accepted => {
+                            if (root.form-bot-name != "") {
+                                root.bot-new(root.form-bot-name);
+                                root.form-bot-name = "";
                             }
                         }
                     }
-
-                    HorizontalLayout {
-                        spacing: 8px;
-                        LineEdit {
-                            text <=> root.chat-prompt;
-                            min-height: root.field-height;
-                            horizontal-stretch: 1;
-                            placeholder-text: root.chat-busy ? "Waiting for Aerie…" : "Ask Aerie";
-                            accepted => { root.chat-send(root.chat-prompt); }
-                        }
-                        Button {
-                            // A message sent while a reply is running goes to the queue, so the
-                            // button stays live: a disabled box is how a person learns that the
-                            // second thing they thought of was thrown away.
-                            text: root.chat-busy ? "Steer" : "Send";
-                            enabled: root.chat-prompt != "";
-                            clicked => { root.chat-send(root.chat-prompt); }
-                        }
-                    }
-
-                    // The queue and the meter. Both are counts, because both answer "how much is
-                    // there" and neither is a control over the hub except the take-back.
-                    HorizontalLayout {
-                        spacing: 12px;
-                        if root.chat-queued > 0 : Text {
-                            text: root.chat-queued == 1 ? "1 message waiting" : "\{root.chat-queued} messages waiting";
-                            font-size: 12px;
-                            color: #9aa4b2;
-                        }
-                        if root.chat-tokens > 0 : Text {
-                            text: root.chat-window > 0
-                                ? "context \{root.chat-tokens} of \{root.chat-window}"
-                                : "context \{root.chat-tokens} tokens";
-                            font-size: 12px;
-                            color: root.chat-window > 0 && root.chat-tokens * 100 / root.chat-window >= 90 ? #e8b4b4 : #9aa4b2;
-                        }
-                    }
-
-                    if root.chat-message != "" : Text {
-                        text: root.chat-message;
-                        color: #e8b4b4;
-                        font-size: 14px;
-                        wrap: word-wrap;
-                    }
                 }
+            }
 
-                // The files this installation keeps. Read from the directory the hub runs in, so
-                // a person who has to find the store, the key, or a log knows where they are
-                // without a terminal.
-                if page == 1 : VerticalLayout {
-                    spacing: 8px;
-                    if root.files-rows.length == 0 && root.files-message == "" : Text {
-                        text: "Reading the data directory…";
-                        color: #9aa4b2;
-                        font-size: 14px;
-                    }
-                    for row[i] in root.files-rows : RowCard {
-                        title: row.title;
-                        detail: row.detail;
-                    }
-                    if root.files-message != "" : Text {
-                        text: root.files-message;
-                        color: #e8b4b4;
-                        font-size: 14px;
-                        wrap: word-wrap;
-                    }
-                }
+            // The conversation. Always here, whatever else is open: chat is not a page.
+            VerticalLayout {
+                padding: compact ? 12px : 20px;
+                spacing: 10px;
 
-                // Settings: the provider the hub answers with, and the name and address of the
-                // installation. This is the one surface whose fields write, and the write is a
-                // loopback route the hub trusts only from this machine (ADR 0037).
-                if page == 3 : ScrollView {
-                    height: max(240px, root.height - (compact ? 268px : 168px));
-
+                ScrollView {
+                    // The transcript takes what is left of the column after the composer.
+                    height: max(200px, root.height - (compact ? 300px : 300px));
                     VerticalLayout {
                         alignment: start;
-                        spacing: 10px;
-
-                        Text {
-                            text: "Model provider";
-                            color: #e8eaed;
-                            font-size: 18px;
-                        }
-                        Text {
-                            text: "Where model requests go. A save takes effect on the next message: the router reads these rows for every request, so nothing has to be restarted. A key left empty keeps the one that is stored.";
+                        spacing: 8px;
+                        if root.chat-rows.length == 0 : Text {
+                            text: "Send a prompt to start the conversation.";
                             color: #9aa4b2;
-                            font-size: 13px;
+                            font-size: 14px;
                             wrap: word-wrap;
                         }
-
-                        if root.provider-rows.length == 0 : Text {
-                            text: "No provider yet. Fill the fields below and save, or finish the first run on Status.";
-                            color: #9aa4b2;
-                            font-size: 13px;
-                            wrap: word-wrap;
-                        }
-                        for row[i] in root.provider-rows : Rectangle {
+                        for row[i] in root.chat-rows : Rectangle {
                             border-radius: 8px;
-                            background: page == 3 && row.title == root.settings-name ? #2b313b : #1b1f26;
+                            background: row.mine ? #2b313b : #1b1f26;
                             VerticalLayout {
                                 padding: 12px;
                                 spacing: 4px;
                                 Text {
-                                    text: row.title;
-                                    color: #e8eaed;
-                                    font-size: 15px;
+                                    text: row.role;
+                                    color: #9aa4b2;
+                                    font-size: 12px;
                                 }
                                 Text {
-                                    text: row.detail;
-                                    color: #9aa4b2;
-                                    font-size: 13px;
+                                    text: row.text;
+                                    color: #e8eaed;
+                                    font-size: 15px;
                                     wrap: word-wrap;
                                 }
                             }
-                            TouchArea {
-                                clicked => { root.provider-chosen(row.title); }
-                            }
                         }
+                    }
+                }
 
-                        Text { text: "Name"; color: #9aa4b2; font-size: 13px; }
-                        LineEdit {
-                            text <=> root.settings-name;
-                            min-height: root.field-height;
-                            placeholder-text: "default";
-                        }
+                // The composer: one box that holds a message, the files it carries, and the model
+                // that answers it. Enter sends, Shift+Enter is a new line.
+                Rectangle {
+                    border-radius: 10px;
+                    background: #1b1f26;
+                    border-width: 1px;
+                    border-color: chat-box.has-focus ? #3b4553 : #2b313b;
 
-                        Text { text: "Base URL"; color: #9aa4b2; font-size: 13px; }
-                        LineEdit {
-                            text <=> root.settings-base-url;
-                            min-height: root.field-height;
-                            placeholder-text: "https://api.example.com/v1";
-                        }
+                    VerticalLayout {
+                        padding: 8px;
+                        spacing: 6px;
 
-                        Text {
-                            text: "API key (empty keeps the stored key)";
-                            color: #9aa4b2;
-                            font-size: 13px;
-                        }
-                        LineEdit {
-                            text <=> root.settings-api-key;
-                            min-height: root.field-height;
-                            input-type: password;
-                            placeholder-text: "sk-…";
-                        }
-
-                        Text { text: "Models (comma separated)"; color: #9aa4b2; font-size: 13px; }
-                        LineEdit {
-                            text <=> root.settings-models;
-                            min-height: root.field-height;
-                            placeholder-text: "gpt-4o-mini, gpt-4o";
-                        }
-
-                        CheckBox {
-                            text: "Enabled";
-                            checked <=> root.settings-enabled;
-                        }
-
-                        HorizontalLayout {
+                        if root.chat-files.length > 0 : HorizontalLayout {
+                            spacing: 6px;
                             alignment: start;
-                            spacing: 12px;
-                            Button {
-                                text: "Fetch models";
-                                clicked => { root.settings-discover(root.settings-base-url, root.settings-api-key); }
-                            }
-                            Button {
-                                text: "Save provider";
-                                clicked => {
-                                    root.provider-save(
-                                        root.settings-name,
-                                        root.settings-base-url,
-                                        root.settings-models,
-                                        root.settings-api-key,
-                                        root.settings-enabled,
-                                    );
+                            for file[idx] in root.chat-files : Rectangle {
+                                border-radius: 6px;
+                                background: #2b313b;
+                                height: 26px;
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 4px;
+                                    spacing: 6px;
+                                    alignment: start;
+                                    Text {
+                                        text: file.name;
+                                        color: #e8eaed;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                    }
+                                    Text {
+                                        text: file.detail;
+                                        color: #6f7885;
+                                        font-size: 11px;
+                                        vertical-alignment: center;
+                                    }
+                                    Rectangle {
+                                        width: 22px;
+                                        height: 22px;
+                                        border-radius: 4px;
+                                        background: transparent;
+                                        Text {
+                                            text: "×";
+                                            color: #9aa4b2;
+                                            font-size: 14px;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                        TouchArea { clicked => { root.chat-detach(idx); } }
+                                    }
                                 }
-                            }
-                            Button {
-                                text: "Reload";
-                                clicked => { root.settings-refresh(); }
                             }
                             Rectangle { horizontal-stretch: 1; }
                         }
 
-                        if root.settings-message != "" : Text {
-                            text: root.settings-message;
-                            color: #9aa4b2;
-                            font-size: 13px;
+                        chat-box := TextEdit {
+                            text <=> root.chat-prompt;
+                            // A fixed height with a scroll of its own: a box sized from its own
+                            // content is the binding loop Slint refuses, and a composer that jumps
+                            // while a person types is worse than one that scrolls.
+                            height: compact ? 82px : 96px;
                             wrap: word-wrap;
+                            font-size: 15px;
+                            placeholder-text: root.chat-busy ? "Waiting… (a message now waits in the queue)" : "Ask " + root.app-name + " — Enter to send, Shift+Enter for a new line";
+                            key-pressed(event) => {
+                                if (event.text == "\n" && !event.modifiers.shift) {
+                                    root.chat-send(root.chat-prompt);
+                                    return EventResult.accept;
+                                }
+                                return EventResult.reject;
+                            }
                         }
 
-                        Rectangle { height: 10px; }
-
-                        Text {
-                            text: "Installation";
-                            color: #e8eaed;
-                            font-size: 18px;
-                        }
-                        Text { text: "Name this hub answers to"; color: #9aa4b2; font-size: 13px; }
                         HorizontalLayout {
-                            spacing: 12px;
-                            LineEdit {
-                                text <=> root.form-name;
-                                min-height: root.field-height;
-                                horizontal-stretch: 1;
+                            spacing: 8px;
+                            alignment: start;
+
+                            Rectangle {
+                                width: root.touch-target;
+                                height: 28px;
+                                border-radius: 6px;
+                                background: attach-area.has-hover ? #2b313b : transparent;
+                                Text {
+                                    text: "+";
+                                    color: root.picker-available ? #9aa4b2 : #4a515c;
+                                    font-size: 18px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                attach-area := TouchArea {
+                                    enabled: root.picker-available;
+                                    clicked => { root.chat-attach(); }
+                                }
                             }
-                            Button {
-                                text: "Rename";
-                                clicked => { root.rename(root.form-name); }
+
+                            ComboBox {
+                                model: root.chat-models;
+                                current-index <=> root.chat-model;
+                                width: 220px;
+                                enabled: root.chat-models.length > 1;
+                                selected(value) => { root.chat-model-chosen(root.chat-model); }
+                            }
+
+                            Rectangle { horizontal-stretch: 1; }
+
+                            if root.chat-queued > 0 : Text {
+                                text: root.chat-queued == 1 ? "1 waiting" : "\{root.chat-queued} waiting";
+                                font-size: 12px;
+                                color: #9aa4b2;
+                                vertical-alignment: center;
+                            }
+                            if root.chat-tokens > 0 : Text {
+                                text: root.chat-window > 0
+                                    ? "\{root.chat-tokens} / \{root.chat-window}"
+                                    : "\{root.chat-tokens} tokens";
+                                font-size: 12px;
+                                vertical-alignment: center;
+                                color: root.chat-window > 0 && root.chat-tokens * 100 / root.chat-window >= 90 ? #e8b4b4 : #9aa4b2;
+                            }
+
+                            Rectangle {
+                                width: 32px;
+                                height: 32px;
+                                border-radius: 16px;
+                                background: root.chat-prompt == "" ? #2b313b : #3b6ea5;
+                                Text {
+                                    text: "↑";
+                                    color: root.chat-prompt == "" ? #6f7885 : #ffffff;
+                                    font-size: 16px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                TouchArea {
+                                    clicked => {
+                                        if (root.chat-prompt != "") {
+                                            root.chat-send(root.chat-prompt);
+                                        }
+                                    }
+                                }
                             }
                         }
-                        Text { text: "Hub address"; color: #9aa4b2; font-size: 13px; }
-                        LineEdit {
-                            text <=> root.hub-address;
-                            min-height: root.field-height;
-                            placeholder-text: "https://hub.example.lan:8443";
-                        }
-                        Text {
-                            text: "Master key: " + root.key-method;
+
+                        if root.chat-file-message != "" : Text {
+                            text: root.chat-file-message;
                             color: #9aa4b2;
-                            font-size: 13px;
+                            font-size: 12px;
                             wrap: word-wrap;
                         }
+
+                        // A session with no desktop portal cannot open a dialog, so a path can be
+                        // typed instead. Hidden when the dialog works: two ways to do one thing is a
+                        // question nobody asked.
+                        if !root.picker-available : LineEdit {
+                            min-height: root.field-height;
+                            placeholder-text: "no file dialog here — type a path and press Enter";
+                            accepted(text) => {
+                                root.chat-attach-path(text);
+                                self.text = "";
+                            }
+                        }
                     }
                 }
 
-                // The read-only surfaces. Each is a list the hub answers, drawn as it is given:
-                // there is no control on any of them, because the authority for a change is a
-                // person at a terminal and not a window (ADR 0032).
-                if page == 5 : VerticalLayout {
-                    spacing: 8px;
-                    if root.security-rows.length == 0 && root.security-message == "" : Text {
-                        text: "Reading the hub…";
-                        color: #9aa4b2;
-                        font-size: 14px;
-                    }
-                    for row[i] in root.security-rows : RowCard {
-                        title: row.title;
-                        detail: row.detail;
-                    }
-                    if root.security-message != "" : Text {
-                        text: root.security-message;
-                        color: #e8b4b4;
-                        font-size: 14px;
-                        wrap: word-wrap;
-                    }
-                }
-
-                if page == 6 : VerticalLayout {
-                    spacing: 8px;
-                    if root.teams-rows.length == 0 && root.teams-message == "" : Text {
-                        text: "Reading the hub…";
-                        color: #9aa4b2;
-                        font-size: 14px;
-                    }
-                    for row[i] in root.teams-rows : RowCard {
-                        title: row.title;
-                        detail: row.detail;
-                    }
-                    if root.teams-message != "" : Text {
-                        text: root.teams-message;
-                        color: #e8b4b4;
-                        font-size: 14px;
-                        wrap: word-wrap;
-                    }
-                }
-
-                if page == 2 : VerticalLayout {
-                    spacing: 8px;
-                    if root.secrets-rows.length == 0 && root.secrets-message == "" : Text {
-                        text: "Reading the hub…";
-                        color: #9aa4b2;
-                        font-size: 14px;
-                    }
-                    for row[i] in root.secrets-rows : RowCard {
-                        title: row.title;
-                        detail: row.detail;
-                    }
-                    if root.secrets-message != "" : Text {
-                        text: root.secrets-message;
-                        color: #e8b4b4;
-                        font-size: 14px;
-                        wrap: word-wrap;
-                    }
-                }
-
-                Text {
-                    text: root.status-line;
-                    color: #9aa4b2;
-                    font-size: 15px;
-                    wrap: word-wrap;
-                }
-
-                if root.setup-message != "" : Text {
-                    text: root.setup-message;
+                if root.chat-message != "" : Text {
+                    text: root.chat-message;
                     color: #e8b4b4;
                     font-size: 14px;
                     wrap: word-wrap;
                 }
             }
+
+            // The right column: the selected bot's files and secrets.
+            if !compact : Rectangle {
+                width: 280px;
+                background: #1b1f26;
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 12px;
+                    Panel {
+                        title: "FILES";
+                        empty: "Reading the data directory…";
+                        rows: root.files-rows;
+                        message: root.files-message;
+                    }
+                    Panel {
+                        title: "SECRETS";
+                        empty: "Nothing in this bot's vault, the installation's, or a team's.";
+                        rows: root.secrets-rows;
+                        message: root.secrets-message;
+                    }
+                    Rectangle { vertical-stretch: 1; }
+                }
+            }
         }
 
-            // The phone navigation: the same surfaces, as a bottom bar of touch targets.
-            if compact : Rectangle {
-                height: 64px;
-                background: #1b1f26;
-                HorizontalLayout {
-                    for label[idx] in root.nav-labels : Rectangle {
-                        horizontal-stretch: 1;
-                        height: 64px;
-                        background: page == idx ? #2b313b : #1b1f26;
-                        Text {
-                            text: label;
-                            color: page == idx ? #ffffff : #9aa4b2;
-                            font-size: 11px;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                            wrap: word-wrap;
-                        }
-                        TouchArea {
-                            clicked => {
-                                page = idx;
-                                root.page-chosen(idx);
-                            }
-                        }
-                    }
+        // The footer: what the hub is and where it keeps its data. A fact, not a place.
+        Rectangle {
+            height: compact ? 44px : 30px;
+            background: #1b1f26;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                Text {
+                    text: root.status-line;
+                    color: #6f7885;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                    overflow: elide;
                 }
             }
         }

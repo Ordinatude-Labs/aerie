@@ -278,6 +278,8 @@ four routes exist for it:
 | `/rename` | `POST` | Loopback only | Names the installation |
 | `/window/{surface}` | `GET` | Loopback only | `status`, `secrets`, `teams`, `approvals`, `persist`, `notifications` — reads, and only reads (ADR 0032) |
 | `/providers` | `GET`, `POST` | Loopback only | The installation's model providers: what is stored, and one save that seals a key, moves an endpoint, fixes a model list, or turns a provider off (ADR 0037) |
+| `/bots` | `GET`, `POST` | Loopback only | The personas: name, model (empty means the router chooses), instructions, and the switch. The first read creates the installation's own assistant |
+| `/vault` | `GET`, `POST` | Loopback only | What one bot may reach — its own vault, the installation's, and its teams' — and one change: `put` (sealed with the master key), `share` (a move that keeps the ciphertext), or `remove`. **No answer carries a value** (ADR 0038) |
 
 `/providers` is the one write. The credential it takes is sealed with this installation's master key
 before the row is written — whichever method holds that key (ADR 0033) — and the answer carries
@@ -288,6 +290,11 @@ loopback, at least one model, and a key whenever the endpoint is remote.
 
 Nothing is restarted by a save. A chat request from the window names `auto`, and the router reads
 the provider rows for every such request (ADR 0036), so the next message uses what was saved.
+
+A model the window's picker chose travels in **`x-aerie-model`**, and is honoured only from a loopback
+peer: it is applied as a pin for that call and every other routing rule still runs, so it is a request
+and not a way around a grant, a residency requirement, or a budget. A model in the *body* still selects
+no destination (ADR 0013).
 
 ## Capabilities per machine
 

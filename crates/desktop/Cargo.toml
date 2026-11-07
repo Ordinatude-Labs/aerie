@@ -55,6 +55,12 @@ slint = { version = "1.18", default-features = false, features = [
   "std",
 ] }
 
+# The file picker, for the composer's attach button. The XDG desktop portal is used rather than
+# GTK: a portal is D-Bus and a dialog service the session already runs, while GTK is a system
+# library at build time, which is the one thing this window's dependency list refuses (ADR 0030).
+# A session without a portal gets a sentence and a field to type a path into, not a panic.
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal", "pollster"] }
+
 # A notification and a tray icon are the two ways the window reaches a person who is not looking
 # at it. Both speak the desktop's own session bus: no GTK, no libappindicator, and nothing that
 # needs a system library at build time, which is the same constraint the window itself is under

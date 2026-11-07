@@ -21,21 +21,40 @@ and signs it when `AERIE_RELEASE_KEY` is set.
 The window keeps its data in `~/.local/share/aerie`. Nothing is written beside the binary, and no
 path has to be chosen before the first run.
 
-## The surfaces
+## The window
 
-The window is a sidebar of seven surfaces. Chat opens first.
+Three columns around a conversation, and nothing to navigate to:
 
-| Surface | What it is for |
+| Where | What it is for |
 |---|---|
-| Chat | The conversation. A message sent while a reply is running waits in the hub's queue; the button reads **Steer**. The line under the composer says how many messages wait and what the conversation costs in context tokens, red at 90 % of the model's window |
-| Files | The data directory and what is in it, with sizes: `hub.db`, `master.key`, and the logs. Read from the machine |
-| Secrets | The secret providers a machine may ask, their last health check, and the requests waiting for a person |
-| Settings | The model provider, the installation's name, the hub address, and which method holds the master key |
-| Status | The first run, in the window, and where the hub lands when it has no owner |
-| Security | Machines, holds, the audit chain, the provider in use, approvals waiting, and protected files whose content changed |
-| Teams | Teams, their members, and the invitations nobody has accepted |
+| Left, **Bots** | The personas. A conversation is held with one, so this is the navigation; the box at the foot of the column adds one |
+| Middle, the **conversation** | Always there. Chat is not a page: it is the thing the window is for. A message sent while a reply is running waits in the hub's queue, and the line under the composer says how many and what the conversation costs in context tokens, red at 90 % of the model's window |
+| Right, **Files** and **Secrets** | The selected bot's. Files is the data directory and what is in it, with sizes, read from this machine. Secrets is every secret that bot may reach, each labelled with the vault it lives in |
+| Top left, **☰** | Settings: the provider and its key, the installation's name and address, the master key's method, **Security**, and **Teams** |
+| Footer | Status, as a line: the hub's address, whether it has an owner, where the key lives, and where the data directory is |
 
-Files, Secrets, Security, and Teams are reads. Only Settings writes.
+The right column and the bot column fold away below 720 logical pixels; the bot list becomes a picker
+in the top bar, and the panels are on the settings page (ADR 0031).
+
+## The composer
+
+One box, because a message is often more than one line and often has a document behind it.
+
+- **Enter sends, Shift+Enter is a new line.** The box scrolls rather than growing, so the transcript
+  keeps its height.
+- **`+` attaches files**, through the desktop portal's own dialog. A chip shows each one with its
+  size, and `×` takes it back. Text files only, at most 8 per message and 64 KiB each: a larger file
+  is refused with a sentence rather than read in part, because a truncated document that looks whole
+  is worse than a refusal.
+- **The picker chooses the model.** Index 0 is *Auto*, which asks the router for the cheapest capable
+  model. A name asks for that model on this message only; the grants, the residency requirement, and
+  the budget still decide, so a name is a request and not a way around a rule.
+- A session with no desktop portal cannot open a dialog, so the `+` is disabled and a path can be
+  typed instead.
+
+Attachments go with the message they were attached to and not the next one. Each file is folded into
+that message between `<<<FILE name>>>` markers, and the transcript shows the prompt with a line naming
+the files rather than their contents.
 
 ## The first run
 
@@ -52,7 +71,7 @@ at this machine" (ADR 0022). The window never shows the token.
 This is the thing people come back for: a key pasted wrong, a key rotated, or a vendor that moved its
 base URL. Settings is the surface for it.
 
-1. Open **Settings**. The list shows every provider this installation stores: whether it is enabled,
+1. Open **Settings** with ☰. The list shows every provider this installation stores: whether it is enabled,
    its base URL, its models, and whether a key is stored.
 2. Click one, or type a new name in the fields.
 3. Change the base URL, the model list, or the key. **The key field is empty when a provider is
@@ -93,15 +112,62 @@ be read refuses, rather than making a key that opens nothing — a new key would
 credential this hub holds. A `master.key` copied to another machine does not unlock an installation
 whose key is in that other machine's credential store, and the reverse.
 
+## Bots
+
+A bot is a name, a model, and the instructions it answers under. An empty model means the router
+chooses. It is a row in the hub, so the window and the command line see the same list:
+
+```bash
+aerie-hub bot list
+aerie-hub bot add Reviewer --model big-model --instructions "Be terse."
+aerie-hub bot update Reviewer --instructions "Be brief and concrete."
+aerie-hub bot rename Reviewer Critic
+aerie-hub bot enable Critic --enabled false
+```
+
+The first read creates the installation's own assistant, `Aerie`, so a fresh installation has
+something to talk to. Each bot keeps its own conversation in the window: switching to look at another
+persona does not send the first one's turns to the second.
+
+## Vaults
+
+A secret lives in one of three vaults, because a secret has three kinds of owner:
+
+| Vault | Holds |
+|---|---|
+| `bot` | What one persona was told. Reached when that bot is the one being asked |
+| `team` | What a group shares: a signing key, a vendor account. Reached by the bots of the people who are active members of that team |
+| `hub` | The installation's. Any bot may be asked to use it |
+
+```bash
+printf '%s' "$KEY" | aerie-hub vault put --scope hub deploy-key --description "the staging key"
+aerie-hub vault list --scope hub
+aerie-hub vault reachable Aerie
+aerie-hub vault share --scope bot --id <bot-id> deploy-key --to team --to-id <team-id>
+aerie-hub vault remove --scope hub deploy-key
+```
+
+The value is read from standard input and sealed with this installation's master key before the row is
+written; it is never an argument, never printed, and never returned by the window. **A share moves the
+entry and keeps its sealed value**, so a promoted secret does not exist twice with two values that
+drift, and it refuses to overwrite a name the destination already holds.
+
+**What is not built.** A bot cannot yet read a value back to a person in a chat: the one place a value
+is opened is the injector, which hands it to a program on a pipe, because a value in a reply is a
+value in a transcript, a log, and a model's context. Conversational retrieval needs the tool loop and
+is tracked in the plan.
+
 ## What the window does not do
 
-- No bots, per-bot models, or a profile default. A bot is a hub row, and that table does not exist.
 - No login, no remote hub, and no edge mode: every window hosts its own hub, so two machines are two
   installations.
-- No approvals. A surface shows a command waiting for a person; the decision is
+- No approvals. The security panel shows a command waiting for a person; the decision is
   `aerie-hub approve` or `deny` at a terminal, because a click is not a signature (ADR 0032).
-- No secret provider setup. That is `aerie-hub secret add --kind <kind> <name>`, and the surface says
-  so when the list is empty.
+- No secret provider setup from the window. That is
+  `aerie-hub secret add --kind <kind> <name>`, and the vault panel says which command to run when a
+  list is empty.
+- No editing a bot's instructions in the window yet. `aerie-hub bot update` is the way; settings
+  shows the provider and not the persona.
 - No GUI automation in the test suite. A Slint property is not testable without a display, and driving
   a real window to look at a badge proves nothing a person would accept.
 

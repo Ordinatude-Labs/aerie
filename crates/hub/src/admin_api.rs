@@ -80,6 +80,10 @@ impl Running {
 }
 
 /// The answer to one admin request: a status and a body.
+///
+/// `Debug` so a test can report what an unexpected answer was, and so a caller holding one can put it
+/// in a log line without unwrapping the body by hand.
+#[derive(Debug)]
 pub struct Answer {
     /// The HTTP status.
     pub status: u16,

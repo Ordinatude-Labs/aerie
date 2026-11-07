@@ -59,3 +59,4 @@ pub mod tls;
 pub mod transport;
 pub mod vault;
 pub mod whatif;
+pub mod workspace;

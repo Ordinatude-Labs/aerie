@@ -1,0 +1,318 @@
+//! Bots: a persona with a model and the instructions it answers under.
+//!
+//! A bot is what the window's left column lists and what a conversation is held with. It is
+//! deliberately three fields and a flag: a name, the model the bot asks for, and what it was told to
+//! be. Everything else a persona could be — a tool set, a temperature, a budget — is a decision with
+//! a schema behind it, and this row exists because the product had one assistant and nowhere to name
+//! a second.
+//!
+//! An **empty model** is not an error and not a missing field: it means the router chooses, cheapest
+//! capable first, which is what the installation's own provider is for (§7.49.239). A bot with a
+//! model asks for that model, and the hub's rules still decide whether it may answer — a bot is a
+//! request and not a permission, the same rule a pin follows.
+
+use aerie_core::{AerieError, Result, now_unix};
+use sqlx::{AnyPool, Row as _};
+
+/// The name the installation's own assistant is created with.
+pub const DEFAULT_NAME: &str = "Aerie";
+
+/// One bot.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Bot {
+    /// The identifier.
+    pub id: String,
+    /// The name, unique across the installation.
+    pub name: String,
+    /// The model it asks for, or empty for the router's choice.
+    pub model: String,
+    /// What it was told to be.
+    pub instructions: String,
+    /// False once it is turned off. A disabled bot keeps its row and its conversations.
+    pub enabled: bool,
+}
+
+/// Checks the parts of a bot that do not need the database.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for an empty name and a name holding a character a person cannot
+/// type back. The rule is the same one provider names follow, because both are words a reference
+/// can carry.
+pub fn validate(name: &str, model: &str) -> Result<()> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(AerieError::Invalid("a bot needs a name".to_owned()));
+    }
+    if name.chars().count() > 64 {
+        return Err(AerieError::Invalid(
+            "a bot name is at most 64 characters".to_owned(),
+        ));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(AerieError::Invalid(
+            "a bot name holds a control character".to_owned(),
+        ));
+    }
+    if model.chars().any(char::is_control) {
+        return Err(AerieError::Invalid(
+            "a model name holds a control character".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Adds one bot, and returns its identifier.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a name the store will not take, including a name another bot
+/// already has, and [`AerieError::Storage`] when the row cannot be written.
+pub async fn add(pool: &AnyPool, name: &str, model: &str, instructions: &str) -> Result<String> {
+    validate(name, model)?;
+    let name = name.trim();
+    let existing: Option<String> = sqlx::query_scalar("SELECT id FROM bots WHERE name = $1")
+        .bind(name)
+        .fetch_optional(pool)
+        .await?;
+    if existing.is_some() {
+        return Err(AerieError::Invalid(format!(
+            "a bot named {name:?} already exists"
+        )));
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = now_unix();
+    sqlx::query(
+        "INSERT INTO bots (id, name, model, instructions, enabled, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, 1, $5, $5)",
+    )
+    .bind(&id)
+    .bind(name)
+    .bind(model.trim())
+    .bind(instructions)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(id)
+}
+
+/// Returns every bot, in name order.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the rows cannot be read.
+pub async fn list(pool: &AnyPool) -> Result<Vec<Bot>> {
+    let rows =
+        sqlx::query("SELECT id, name, model, instructions, enabled FROM bots ORDER BY name, id")
+            .fetch_all(pool)
+            .await?;
+    Ok(rows.iter().map(row_to_bot).collect())
+}
+
+/// Returns one bot by name or identifier.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when no such bot exists.
+pub async fn resolve(pool: &AnyPool, name_or_id: &str) -> Result<Bot> {
+    let name_or_id = name_or_id.trim();
+    let row = sqlx::query(
+        "SELECT id, name, model, instructions, enabled FROM bots WHERE name = $1 OR id = $1",
+    )
+    .bind(name_or_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| AerieError::NotFound(format!("no bot called {name_or_id:?}")))?;
+    Ok(row_to_bot(&row))
+}
+
+/// Changes a bot's model and instructions. The name is what a conversation names it by, so it is
+/// not changed here; a rename is [`rename`].
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when no such bot exists.
+pub async fn update(pool: &AnyPool, name: &str, model: &str, instructions: &str) -> Result<()> {
+    validate(name, model)?;
+    let changed = sqlx::query(
+        "UPDATE bots SET model = $2, instructions = $3, updated_at = $4 WHERE name = $1",
+    )
+    .bind(name.trim())
+    .bind(model.trim())
+    .bind(instructions)
+    .bind(now_unix())
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if changed == 0 {
+        return Err(AerieError::NotFound(format!(
+            "no bot called {:?}",
+            name.trim()
+        )));
+    }
+    Ok(())
+}
+
+/// Renames one bot.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the new name is one the store will not take, and
+/// [`AerieError::NotFound`] when no such bot exists.
+pub async fn rename(pool: &AnyPool, from: &str, to: &str) -> Result<()> {
+    validate(to, "")?;
+    let changed =
+        sqlx::query("UPDATE bots SET name = $2, updated_at = $3 WHERE name = $1 OR id = $1")
+            .bind(from.trim())
+            .bind(to.trim())
+            .bind(now_unix())
+            .execute(pool)
+            .await?
+            .rows_affected();
+    if changed == 0 {
+        return Err(AerieError::NotFound(format!(
+            "no bot called {:?}",
+            from.trim()
+        )));
+    }
+    Ok(())
+}
+
+/// Turns a bot on or off.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when no such bot exists.
+pub async fn set_enabled(pool: &AnyPool, name: &str, enabled: bool) -> Result<()> {
+    let changed =
+        sqlx::query("UPDATE bots SET enabled = $2, updated_at = $3 WHERE name = $1 OR id = $1")
+            .bind(name.trim())
+            .bind(i64::from(u8::from(enabled)))
+            .bind(now_unix())
+            .execute(pool)
+            .await?
+            .rows_affected();
+    if changed == 0 {
+        return Err(AerieError::NotFound(format!(
+            "no bot called {:?}",
+            name.trim()
+        )));
+    }
+    Ok(())
+}
+
+/// Returns the installation's own bot, creating it when the installation has none.
+///
+/// The window has to open with something in its left column on a fresh install, and a person who has
+/// just finished the first run has not been asked to name a persona. So the default is created here
+/// rather than at setup: a hub that never opens a window never has one, and a hub whose bots were all
+/// deleted gets this one back instead of an empty screen with no way forward.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the row cannot be read or written.
+pub async fn default_bot(pool: &AnyPool) -> Result<Bot> {
+    let existing = sqlx::query(
+        "SELECT id, name, model, instructions, enabled FROM bots ORDER BY created_at, id LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await?;
+    if let Some(row) = existing {
+        return Ok(row_to_bot(&row));
+    }
+    // No bot at all. The installation's assistant is created with the default name, and an empty
+    // model, which means the router decides.
+    add(pool, DEFAULT_NAME, "", "").await?;
+    resolve(pool, DEFAULT_NAME).await
+}
+
+fn row_to_bot(row: &sqlx::any::AnyRow) -> Bot {
+    Bot {
+        id: row.get::<String, _>("id"),
+        name: row.get::<String, _>("name"),
+        model: row.get::<String, _>("model"),
+        instructions: row.get::<String, _>("instructions"),
+        enabled: row.get::<i64, _>("enabled") != 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn store() -> crate::Store {
+        crate::Store::open_memory().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_bot_is_a_name_a_model_and_what_it_was_told() {
+        let store = store().await;
+        let id = add(store.pool(), "Reviewer", "big-model", "Be terse.")
+            .await
+            .unwrap();
+        let bots = list(store.pool()).await.unwrap();
+        assert_eq!(bots.len(), 1);
+        assert_eq!(bots[0].id, id);
+        assert_eq!(bots[0].name, "Reviewer");
+        assert_eq!(bots[0].model, "big-model");
+        assert_eq!(bots[0].instructions, "Be terse.");
+        assert!(bots[0].enabled);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_second_bot_with_one_name_is_refused() {
+        let store = store().await;
+        add(store.pool(), "Reviewer", "", "").await.unwrap();
+        let refused = add(store.pool(), "reviewer", "", "").await;
+        // Names are compared exactly: `reviewer` and `Reviewer` are different words, and a person
+        // who typed the second one meant it.
+        assert!(refused.is_ok(), "names are case-sensitive");
+        let refused = add(store.pool(), "Reviewer", "", "").await;
+        assert!(refused.is_err(), "the same name twice was accepted");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_default_bot_is_created_once_and_come_back_when_it_is_the_last_one() {
+        let store = store().await;
+        let first = default_bot(store.pool()).await.unwrap();
+        assert_eq!(first.name, DEFAULT_NAME);
+        let again = default_bot(store.pool()).await.unwrap();
+        assert_eq!(again.id, first.id, "a second read created a second bot");
+        assert_eq!(list(store.pool()).await.unwrap().len(), 1);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_bot_can_be_renamed_retuned_and_turned_off() {
+        let store = store().await;
+        add(store.pool(), "Reviewer", "", "").await.unwrap();
+        rename(store.pool(), "Reviewer", "Critic").await.unwrap();
+        update(store.pool(), "Critic", "small-model", "Say less.")
+            .await
+            .unwrap();
+        set_enabled(store.pool(), "Critic", false).await.unwrap();
+        let bot = resolve(store.pool(), "Critic").await.unwrap();
+        assert_eq!(bot.model, "small-model");
+        assert_eq!(bot.instructions, "Say less.");
+        assert!(!bot.enabled);
+        assert!(
+            resolve(store.pool(), "Reviewer").await.is_err(),
+            "the old name still resolves"
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_empty_name_is_refused_with_a_sentence() {
+        let store = store().await;
+        let refused = add(store.pool(), "   ", "", "").await.unwrap_err();
+        assert!(
+            refused.message().contains("needs a name"),
+            "{}",
+            refused.message()
+        );
+        store.close().await;
+    }
+}

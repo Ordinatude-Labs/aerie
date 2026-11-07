@@ -339,8 +339,25 @@ pub trait Api: Send + Sync {
     /// several providers has one configured and no way for `auto` to mean anything else.
     fn routed_forward(
         &self,
+        user_id: &str,
+        prompt: &str,
+    ) -> impl Future<Output = Result<crate::route::Routed>> + Send {
+        self.routed_forward_pinned(user_id, prompt, None)
+    }
+
+    /// Routes one call with a model the caller named for this call only.
+    ///
+    /// A model in a request body is not a provider selection: ADR 0013 makes the hub's configuration
+    /// the destination, and a client's key never chooses one. This exists for the one caller that is
+    /// not a remote client — the window on the machine the hub runs on — where the person who pays
+    /// for the tokens is choosing which model answers. The rest of the routing rules still apply.
+    ///
+    /// The default routes as though nothing were named, so a test state needs no change.
+    fn routed_forward_pinned(
+        &self,
         _user_id: &str,
         _prompt: &str,
+        _pin: Option<&str>,
     ) -> impl Future<Output = Result<crate::route::Routed>> + Send {
         async {
             Err(AerieError::Config(
@@ -625,7 +642,12 @@ impl Api for Hub {
     ///
     /// The credential comes from the row the router chose, not from the configured provider: the
     /// call is charged to the account the grant admits and must be made with the key that pays.
-    async fn routed_forward(&self, user_id: &str, prompt: &str) -> Result<crate::route::Routed> {
+    async fn routed_forward_pinned(
+        &self,
+        user_id: &str,
+        prompt: &str,
+        pin: Option<&str>,
+    ) -> Result<crate::route::Routed> {
         let Some(data_dir) = self.data_dir.as_ref() else {
             return Err(AerieError::Config(
                 "a routed call needs the hub data directory, because the credential of the chosen \
@@ -634,13 +656,14 @@ impl Api for Hub {
             ));
         };
         let day = crate::cli::utc_day(aerie_core::now_unix());
-        crate::route::choose(
+        crate::route::choose_pinned(
             &self.pool,
             data_dir,
             user_id,
             aerie_store::grants::Purpose::General,
             &day,
             &aerie_store::routing::limits_for(prompt),
+            pin,
         )
         .await
     }
@@ -918,6 +941,9 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAd
     }
     if path == crate::provider_config::PATH {
         return providers_route(state, method, raw, end, options, peer).await;
+    }
+    if path == crate::workspace::BOTS || path == crate::workspace::VAULT {
+        return workspace_route(state, method, path, target, raw, end, options, peer).await;
     }
     if let Some(name) = path.strip_prefix(WINDOW_PATH_PREFIX) {
         if method != "GET" {
@@ -1949,6 +1975,49 @@ async fn rename<A: Api>(state: &A, raw: &[u8], end: usize, peer: SocketAddr) -> 
     }
 }
 
+/// Answers the bots and vault routes: the window's own lists, and its one place to store a secret.
+///
+/// Loopback reads and writes for the same reason `/providers` is (ADR 0037). No answer carries a
+/// secret value: a vault entry is its name, its description, and which of the three vaults it is in.
+#[allow(clippy::too_many_arguments)]
+async fn workspace_route<A: Api>(
+    state: &A,
+    method: &str,
+    path: &str,
+    target: &str,
+    raw: &[u8],
+    end: usize,
+    options: &Options,
+    peer: SocketAddr,
+) -> Response {
+    if !peer.ip().is_loopback() {
+        return error_response(
+            ApiErrorCode::PolicyDenied,
+            "the window's bots and vaults are changed from the machine the hub runs on",
+        );
+    }
+    let Some(pool) = state.pool() else {
+        return error_response(ApiErrorCode::NotFound, "this hub has no store");
+    };
+    if method != "GET" && method != "POST" {
+        return method_not_allowed("use GET or POST");
+    }
+    let body = (method == "POST").then(|| raw.get(end..).unwrap_or_default());
+    let answer = if path == crate::workspace::BOTS {
+        crate::workspace::bots(pool, body).await
+    } else {
+        let Some(data_dir) = options.data_dir.as_deref() else {
+            return error_response(ApiErrorCode::NotFound, "this hub has no data directory");
+        };
+        let query = target.split_once('?').map_or("", |(_, query)| query);
+        crate::workspace::vault(pool, data_dir, query, body).await
+    };
+    match answer {
+        Ok(answer) => json_response(answer.status, &answer.body),
+        Err(error) => error_response(ApiErrorCode::InvalidRequest, error.message()),
+    }
+}
+
 /// Answers the installation's provider route, which is how the window changes the endpoint it uses.
 ///
 /// A loopback write, like the rename: the peer must be on the machine the hub runs on. The read is
@@ -2351,7 +2420,9 @@ async fn chat<A: Api>(
     // key never picks a destination. The machine header does not apply: the hub runs
     // nothing here, so there is no machine to narrow.
     let response = if pass_through {
-        match destination(state, &caller, body).await {
+        // The window's picker travels in a header of its own, and only this machine may use it.
+        let pin_header = header_value(headers, PIN_HEADER).map(str::to_owned);
+        match destination(state, &caller, body, peer.ip().is_loopback(), pin_header).await {
             Ok(destination) => forward(&destination, body).await,
             Err(refusal) => refusal,
         }
@@ -2701,6 +2772,14 @@ fn requested_model(body: &[u8]) -> Option<String> {
 
 /// The header that names the project a request is for.
 const PROJECT_HEADER: &str = "x-project";
+
+/// The header that names the model one call should use, from this machine only.
+///
+/// It exists because a model in the *body* is a name the provider is asked for, and a body may come
+/// from anywhere (ADR 0013). The window's picker is a person at the machine the hub runs on saying
+/// "answer with this one", which is a different claim and gets its own header so neither rule has to
+/// bend for the other (ADR 0038).
+const PIN_HEADER: &str = "x-aerie-model";
 
 /// Returns the names of every project, for a header check.
 ///
@@ -3669,10 +3748,25 @@ async fn destination<A: Api>(
     state: &A,
     caller: &Caller,
     body: &[u8],
+    local: bool,
+    pin_header: Option<String>,
 ) -> std::result::Result<Destination, Response> {
-    if requested_model(body).as_deref() == Some(crate::route::AUTO) {
+    let requested = requested_model(body);
+    // `auto` asks the hub to choose. A model named in the `x-aerie-model` header asks for that model
+    // on this call, and is honoured only from the machine the hub runs on: it is the window's own
+    // picker, where the person choosing is the person paying. The grants, the residency requirement,
+    // and the budget still decide whether it may answer. A model in the body selects no destination
+    // (ADR 0013), whatever machine it came from.
+    let local_choice = local
+        .then_some(pin_header.as_deref())
+        .flatten()
+        .filter(|model| !model.is_empty() && *model != crate::route::AUTO);
+    if requested.as_deref() == Some(crate::route::AUTO) || local_choice.is_some() {
         let prompt = last_user_content(body).unwrap_or_default();
-        return match state.routed_forward(&caller.user_id, &prompt).await {
+        return match state
+            .routed_forward_pinned(&caller.user_id, &prompt, local_choice)
+            .await
+        {
             Ok(routed) => Ok(Destination {
                 base_url: routed.config.base_url.clone(),
                 key: routed.config.api_key.expose().to_owned(),

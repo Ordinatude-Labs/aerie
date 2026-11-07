@@ -63,10 +63,75 @@ pub async fn choose(
     day: &str,
     limits: &Limits,
 ) -> Result<Routed> {
+    choose_pinned(pool, data_dir, user_id, purpose, day, limits, None).await
+}
+
+/// Turns a model name into the pin the router takes.
+///
+/// A pin is a `(provider, model)` pair, because a model name alone is not unique across providers.
+/// A window offers model names — that is what a person thinks in — so the provider is looked up
+/// here: the first enabled provider in name order that serves it. Two providers serving one model
+/// name are two rows a person can see in Settings, and picking the same one every time is the only
+/// answer that does not make the picker a coin toss.
+///
+/// # Errors
+///
+/// Returns [`AerieError::PolicyDenied`] when no enabled provider serves the model, naming what is
+/// stored, because "no model" is not something a person can act on.
+pub async fn pin_for_model(pool: &AnyPool, model: &str) -> Result<aerie_store::model_fit::Pin> {
+    let providers = aerie_store::providers::all(pool).await?;
+    let mut served: Vec<String> = Vec::new();
+    for provider in &providers {
+        if !provider.enabled {
+            continue;
+        }
+        if provider.models.iter().any(|served| served == model) {
+            return Ok(aerie_store::model_fit::Pin {
+                provider: provider.name.clone(),
+                model: model.to_owned(),
+            });
+        }
+        served.extend(provider.models.iter().cloned());
+    }
+    served.sort();
+    let known = if served.is_empty() {
+        "no provider is enabled".to_owned()
+    } else {
+        format!("this hub serves {}", served.join(", "))
+    };
+    Err(AerieError::PolicyDenied(format!(
+        "no enabled provider serves {model:?}; {known}"
+    )))
+}
+
+/// Chooses a provider, with a model the caller named for this call.
+///
+/// [`choose`] applies the pin the installation or the account stored. A model chosen in the window
+/// for **one message** is not that: it is a person at the machine saying "answer with this one", and
+/// it must not be written down or remembered. So it is applied after the policy and over it, and the
+/// rest of the rules still run — a model the grants do not admit, or that the residency requirement
+/// excludes, is refused with the reason rather than answered because somebody picked it.
+///
+/// # Errors
+///
+/// The same refusals as [`choose`], plus the pin's own: a model no provider serves is refused with
+/// the list of what is admissible.
+pub async fn choose_pinned(
+    pool: &AnyPool,
+    data_dir: &Path,
+    user_id: &str,
+    purpose: aerie_store::grants::Purpose,
+    day: &str,
+    limits: &Limits,
+    pin: Option<&str>,
+) -> Result<Routed> {
     // The installation's policy and the caller's pin, which are the difference between a route
     // the product makes and a route a flag describes.
     let mut limits = limits.clone();
     aerie_store::routing::apply_policy(pool, user_id, None, &mut limits).await?;
+    if let Some(model) = pin.map(str::trim).filter(|model| !model.is_empty()) {
+        limits.pin = Some(pin_for_model(pool, model).await?);
+    }
     let limits = &limits;
     let admitted = aerie_store::routing::admitted(pool, user_id, purpose, day).await?;
     let choice =
@@ -345,6 +410,77 @@ mod tests {
             "{}",
             refused.message()
         );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_model_named_for_one_call_wins_and_is_not_remembered() {
+        // The window's picker: a person says "answer with this one". It is a pin for the call and
+        // not a stored preference, so the next call without one is cheapest again.
+        let (dir, store, user) = fixture().await;
+        let limits = aerie_store::routing::limits_for("which model should answer this?");
+        let chosen = choose_pinned(
+            store.pool(),
+            dir.path(),
+            &user,
+            aerie_store::grants::Purpose::General,
+            "2026-11-07",
+            &limits,
+            Some("big"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(chosen.config.model, "big");
+        assert_eq!(chosen.provider.name, "cloud");
+        assert_eq!(
+            chosen.choice.reason.as_str(),
+            "pinned",
+            "a chosen model is not a price comparison"
+        );
+
+        let next = choose(
+            store.pool(),
+            dir.path(),
+            &user,
+            aerie_store::grants::Purpose::General,
+            "2026-11-07",
+            &limits,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            next.config.model, "llama",
+            "the choice was remembered when it should have lasted one call"
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_model_no_provider_serves_is_refused_with_what_is_served() {
+        let (dir, store, user) = fixture().await;
+        let refused = choose_pinned(
+            store.pool(),
+            dir.path(),
+            &user,
+            aerie_store::grants::Purpose::General,
+            "2026-11-07",
+            &aerie_store::routing::limits_for("hello"),
+            Some("gpt-9"),
+        )
+        .await;
+        let message = match refused {
+            Err(error) => error.message().to_owned(),
+            Ok(routed) => panic!(
+                "{} answered for a model nobody serves",
+                routed.provider.name
+            ),
+        };
+        assert!(message.contains("gpt-9"), "{message}");
+        assert!(
+            message.contains("big"),
+            "the sentence names what is served: {message}"
+        );
+        assert!(message.contains("llama"), "{message}");
         store.close().await;
     }
 }

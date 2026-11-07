@@ -29,8 +29,15 @@ impl Drop for Scratch {
     }
 }
 
-/// A provider on loopback that answers every request, and records the `Authorization` it was sent.
-async fn start_provider(reply: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
+/// What one provider request carried, as the provider saw it.
+#[derive(Clone, Debug, Default)]
+struct Recorded {
+    authorization: String,
+    request: String,
+}
+
+/// A provider on loopback that answers every request, and records what it was sent.
+async fn start_provider(reply: &'static str) -> (String, Arc<Mutex<Vec<Recorded>>>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("a provider port");
@@ -58,7 +65,10 @@ async fn start_provider(reply: &'static str) -> (String, Arc<Mutex<Vec<String>>>
                         })
                     })
                     .unwrap_or_default();
-                recorded.lock().unwrap().push(authorization);
+                recorded.lock().unwrap().push(Recorded {
+                    authorization,
+                    request,
+                });
                 let body = serde_json::json!({
                     "id": "chatcmpl-test",
                     "object": "chat.completion",
@@ -163,7 +173,7 @@ async fn the_key_typed_at_setup_can_be_replaced_from_the_window() {
     let seen = seen.lock().unwrap().clone();
     let last = seen.last().cloned().unwrap_or_default();
     assert!(
-        last.ends_with(new_key),
+        last.authorization.ends_with(new_key),
         "the provider was not sent the key that replaced the old one"
     );
 }
@@ -201,7 +211,7 @@ async fn a_saved_endpoint_is_the_one_the_next_message_uses() {
     let seen = right_seen.lock().unwrap().clone();
     let last = seen.last().cloned().unwrap_or_default();
     assert!(
-        last.ends_with(stored_key),
+        last.authorization.ends_with(stored_key),
         "an edit that typed no key did not keep the stored one"
     );
 }
@@ -278,4 +288,150 @@ async fn a_refusal_names_what_is_wrong_and_changes_nothing() {
         .await
         .expect("the surface still reads the provider");
     assert_eq!(listed[0].base_url, base_url, "the row was not changed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_picked_in_the_window_is_the_model_the_provider_is_asked_for() {
+    // The composer's picker: the person says "answer with this one". The name travels in a header of
+    // its own so the hub routes to it, and the provider it chose is the one that answers.
+    let scratch = Scratch::new("pick-model");
+    let (base_url, _seen) = start_provider("from the chosen model").await;
+    let running = started(&scratch, &base_url, "sk-one").await;
+
+    let reply = hub::chat_with(&running.address, &question(), &[], Some("test-model"))
+        .await
+        .expect("the chosen model answers");
+    assert_eq!(reply, "from the chosen model");
+
+    // A model nobody serves is a refusal with the names that exist, not a silent substitution.
+    let refused = hub::chat_with(&running.address, &question(), &[], Some("gpt-9"))
+        .await
+        .expect_err("a model nobody serves answered");
+    assert!(
+        refused.message().contains("gpt-9"),
+        "the refusal names the model: {}",
+        refused.message()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bot_is_a_listed_row_whose_instructions_and_model_are_its_own() {
+    let scratch = Scratch::new("bots");
+    let (base_url, seen) = start_provider("from the reviewer").await;
+    let running = started(&scratch, &base_url, "sk-one").await;
+
+    // A fresh installation lists the one assistant it comes with.
+    let bots = hub::bots(&running.address).await.expect("the list answers");
+    assert_eq!(bots.len(), 1);
+    assert_eq!(bots[0].name, "Aerie");
+
+    let bots = hub::save_bot(
+        &running.address,
+        "Reviewer",
+        "test-model",
+        "You are terse.",
+        true,
+        "",
+    )
+    .await
+    .expect("the bot is saved");
+    assert_eq!(bots.len(), 2);
+    let reviewer = bots
+        .iter()
+        .find(|bot| bot.name == "Reviewer")
+        .expect("the saved bot is listed");
+    assert_eq!(reviewer.model, "test-model");
+    assert_eq!(reviewer.instructions, "You are terse.");
+
+    // A conversation held with it carries what it was told to be, as a system turn.
+    let reply = hub::chat_with(
+        &running.address,
+        &[
+            hub::ChatMessage {
+                role: "system",
+                content: reviewer.instructions.clone(),
+            },
+            hub::ChatMessage {
+                role: "user",
+                content: "Are you there?".to_owned(),
+            },
+        ],
+        &[],
+        Some(&reviewer.model),
+    )
+    .await
+    .expect("the bot answers");
+    assert_eq!(reply, "from the reviewer");
+    let request = seen
+        .lock()
+        .unwrap()
+        .last()
+        .map(|recorded| recorded.request.clone())
+        .unwrap_or_default();
+    assert!(
+        request.contains("You are terse."),
+        "the instructions did not reach the provider"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_right_column_lists_the_secrets_a_bot_may_reach() {
+    let scratch = Scratch::new("vault-list");
+    let (base_url, _seen) = start_provider("unused").await;
+    let running = started(&scratch, &base_url, "sk-one").await;
+
+    // The window reads its bots first, which is what creates the installation's own assistant.
+    let bots = hub::bots(&running.address)
+        .await
+        .expect("the bot list answers");
+    assert_eq!(bots[0].name, "Aerie");
+
+    // Nothing is stored yet, and the panel says so with an empty list rather than a refusal.
+    let empty = hub::vault(&running.address, "Aerie")
+        .await
+        .expect("the read answers");
+    assert!(empty.is_empty());
+
+    // The hub's own route stores one, sealed; the window only ever sees the name and the vault.
+    put_secret(&running, "hub", "shared-key", "hunter2").await;
+    let entries = hub::vault(&running.address, "Aerie")
+        .await
+        .expect("the read answers");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].name, "shared-key");
+    assert_eq!(entries[0].scope, "hub");
+    assert!(
+        !format!("{entries:?}").contains("hunter2"),
+        "a value reached the window"
+    );
+}
+
+/// Stores one secret through the hub's own route, the way the window's dialog will.
+async fn put_secret(running: &hub::Running, scope: &str, name: &str, value: &str) {
+    let target = aerie_hub::http::Target::parse(&running.address).expect("a target");
+    let body = serde_json::json!({
+        "action": "put",
+        "scope": scope,
+        "for_selected_bot": true,
+        "name": name,
+        "value": value,
+    });
+    let bytes = serde_json::to_vec(&body).expect("a body");
+    let request = aerie_hub::http::post_request(
+        &target,
+        aerie_hub::workspace::VAULT,
+        &[],
+        "application/json",
+        &bytes,
+    )
+    .expect("a request");
+    let answer = aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request)
+        .await
+        .expect("the hub answers");
+    assert_eq!(
+        answer.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&answer.body)
+    );
 }

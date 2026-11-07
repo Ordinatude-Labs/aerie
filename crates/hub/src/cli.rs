@@ -544,6 +544,18 @@ pub enum Command {
         #[command(subcommand)]
         action: SecretAction,
     },
+    /// Bot commands: the personas a conversation is held with.
+    Bot {
+        /// The bot action.
+        #[command(subcommand)]
+        action: BotAction,
+    },
+    /// Vault commands: the secrets a bot, a team, or the installation stores.
+    Vault {
+        /// The vault action.
+        #[command(subcommand)]
+        action: VaultAction,
+    },
     /// Ask one question and print the reply.
     Ask {
         /// Continue a conversation. Without it, a new conversation starts.
@@ -1119,6 +1131,111 @@ pub enum ResidencyAction {
     /// Remove one provider's record, so a requirement excludes it again.
     Clear {
         /// The provider name.
+        name: String,
+    },
+}
+
+/// Bot actions.
+#[derive(Clone, Debug, Subcommand)]
+pub enum BotAction {
+    /// Add one bot.
+    Add {
+        /// The name a person sees and a conversation names.
+        name: String,
+        /// The model it asks for. Empty asks the router to choose.
+        #[arg(long, default_value = "")]
+        model: String,
+        /// What it was told to be.
+        #[arg(long, default_value = "")]
+        instructions: String,
+    },
+    /// List the bots.
+    List,
+    /// Change one bot's model and instructions.
+    Update {
+        /// The bot's name.
+        name: String,
+        /// The model it asks for. Empty asks the router to choose.
+        #[arg(long, default_value = "")]
+        model: String,
+        /// What it was told to be.
+        #[arg(long, default_value = "")]
+        instructions: String,
+    },
+    /// Rename one bot.
+    Rename {
+        /// The name it has.
+        from: String,
+        /// The name to give it.
+        to: String,
+    },
+    /// Turn a bot on or off.
+    Enable {
+        /// The bot's name.
+        name: String,
+        /// False to turn it off.
+        #[arg(long, default_value_t = true)]
+        enabled: bool,
+    },
+}
+
+/// Vault actions: the secrets a bot, a team, or the installation stores.
+#[derive(Clone, Debug, Subcommand)]
+pub enum VaultAction {
+    /// Store one secret in a vault. The value is read from standard input and sealed.
+    Put {
+        /// The scope: bot, team, or hub.
+        #[arg(long)]
+        scope: String,
+        /// The bot or team it belongs to. Omit for the installation's vault.
+        #[arg(long = "id", default_value = "")]
+        scope_id: String,
+        /// The name a person and a bot refer to it by.
+        name: String,
+        /// What it is for. It is shown; the value is not.
+        #[arg(long, default_value = "")]
+        description: String,
+    },
+    /// List the names in one vault.
+    List {
+        /// The scope: bot, team, or hub.
+        #[arg(long)]
+        scope: String,
+        /// The bot or team it belongs to. Omit for the installation's vault.
+        #[arg(long = "id", default_value = "")]
+        scope_id: String,
+    },
+    /// List every secret one bot may reach: its own, the installation's, and its teams'.
+    Reachable {
+        /// The bot's name or identifier.
+        bot: String,
+    },
+    /// Move a secret to another vault, keeping its sealed value.
+    Share {
+        /// The scope it is in: bot, team, or hub.
+        #[arg(long)]
+        scope: String,
+        /// The bot or team it belongs to. Omit for the installation's vault.
+        #[arg(long = "id", default_value = "")]
+        scope_id: String,
+        /// The name it is stored under.
+        name: String,
+        /// The scope to move it to.
+        #[arg(long = "to")]
+        to: String,
+        /// The bot or team it belongs to. Omit for the installation's vault.
+        #[arg(long = "to-id", default_value = "")]
+        to_id: String,
+    },
+    /// Remove a secret from a vault.
+    Remove {
+        /// The scope: bot, team, or hub.
+        #[arg(long)]
+        scope: String,
+        /// The bot or team it belongs to. Omit for the installation's vault.
+        #[arg(long = "id", default_value = "")]
+        scope_id: String,
+        /// The name it is stored under.
         name: String,
     },
 }
@@ -3585,6 +3702,11 @@ impl Cli {
                 let actor = acting_account(store.pool(), acting_as.as_deref()).await?;
                 run_secret(&data_dir, store.pool(), action, &actor.id.to_string()).await
             }
+            Command::Bot { action } => run_bot(store.pool(), action).await,
+            Command::Vault { action } => {
+                let actor = acting_account(store.pool(), acting_as.as_deref()).await?;
+                run_vault(&data_dir, store.pool(), action, &actor.id.to_string()).await
+            }
             Command::Ask {
                 conversation,
                 prompt,
@@ -4075,6 +4197,163 @@ async fn setup_token(pool: &sqlx::AnyPool, name: &str, kind: &str, actor: &str) 
 /// A provider is a record plus a backend. Adding one reads the credential from
 /// standard input and seals it, the same way a trigger credential is stored;
 /// resolving one prints the size and never the value.
+async fn run_bot(pool: &sqlx::AnyPool, action: BotAction) -> Result<()> {
+    use aerie_store::bots;
+    match action {
+        BotAction::Add {
+            name,
+            model,
+            instructions,
+        } => {
+            let id = bots::add(pool, &name, &model, &instructions).await?;
+            println!("{id}\t{name}");
+        }
+        BotAction::List => {
+            // The installation's own assistant is created by the first read, the same way the window's
+            // list creates it: a hub with no bots has nothing to hold a conversation with.
+            bots::default_bot(pool).await?;
+            for bot in bots::list(pool).await? {
+                println!(
+                    "{}\t{}\t{}\t{}",
+                    bot.name,
+                    if bot.model.is_empty() {
+                        "-"
+                    } else {
+                        bot.model.as_str()
+                    },
+                    if bot.enabled { "enabled" } else { "disabled" },
+                    bot.id
+                );
+            }
+        }
+        BotAction::Update {
+            name,
+            model,
+            instructions,
+        } => {
+            bots::update(pool, &name, &model, &instructions).await?;
+            println!("updated {name}");
+        }
+        BotAction::Rename { from, to } => {
+            bots::rename(pool, &from, &to).await?;
+            println!("renamed {from} to {to}");
+        }
+        BotAction::Enable { name, enabled } => {
+            bots::set_enabled(pool, &name, enabled).await?;
+            println!(
+                "{name} is now {}",
+                if enabled { "enabled" } else { "disabled" }
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn run_vault(
+    data_dir: &Path,
+    pool: &sqlx::AnyPool,
+    action: VaultAction,
+    actor: &str,
+) -> Result<()> {
+    use aerie_store::vault::{self, Scope};
+    let read_scope = |text: &str| -> Result<Scope> {
+        Scope::parse(text).ok_or_else(|| {
+            AerieError::Invalid(format!("{text:?} is not a vault; use {}", Scope::names()))
+        })
+    };
+    match action {
+        VaultAction::Put {
+            scope,
+            scope_id,
+            name,
+            description,
+        } => {
+            let scope = read_scope(&scope)?;
+            // The value is read from a pipe and not from an argument: an argument is visible in the
+            // process table and in a shell history, which is the whole reason `inject` exists.
+            let value = read_provider_key()?;
+            if value.is_empty() {
+                return Err(AerieError::Invalid(
+                    "the value is empty; pipe it on standard input".to_owned(),
+                ));
+            }
+            let sealer = aerie_store::SecretStore::new(&open_master_key(data_dir)?)?;
+            let sealed = sealer.seal(&value)?;
+            vault::put(
+                pool,
+                scope,
+                &scope_id,
+                &name,
+                &description,
+                &sealed,
+                Some(actor),
+            )
+            .await?;
+            // The name and the vault are the facts; the value is never printed, and neither is its
+            // length.
+            println!("stored {name} in the {} vault", scope.as_str());
+        }
+        VaultAction::List { scope, scope_id } => {
+            let scope = read_scope(&scope)?;
+            for entry in vault::list(pool, scope, &scope_id).await? {
+                println!(
+                    "{}\t{}\t{}",
+                    entry.name,
+                    if entry.description.is_empty() {
+                        "-"
+                    } else {
+                        entry.description.as_str()
+                    },
+                    entry.updated_at
+                );
+            }
+        }
+        VaultAction::Reachable { bot } => {
+            let bot = match aerie_store::bots::resolve(pool, &bot).await {
+                Ok(bot) => bot,
+                // A hub nobody has opened a window on has no bot row yet, and the operator asking
+                // what "Aerie" may reach means the assistant every installation has.
+                Err(AerieError::NotFound(_)) => aerie_store::bots::default_bot(pool).await?,
+                Err(error) => return Err(error),
+            };
+            for entry in vault::visible(pool, &bot.id, actor).await? {
+                println!(
+                    "{}\t{}\t{}",
+                    entry.name,
+                    entry.scope.as_str(),
+                    if entry.description.is_empty() {
+                        "-"
+                    } else {
+                        entry.description.as_str()
+                    }
+                );
+            }
+        }
+        VaultAction::Share {
+            scope,
+            scope_id,
+            name,
+            to,
+            to_id,
+        } => {
+            let from = read_scope(&scope)?;
+            let to = read_scope(&to)?;
+            vault::share(pool, from, &scope_id, &name, to, &to_id).await?;
+            println!("moved {name} to the {} vault", to.as_str());
+        }
+        VaultAction::Remove {
+            scope,
+            scope_id,
+            name,
+        } => {
+            let scope = read_scope(&scope)?;
+            vault::remove(pool, scope, &scope_id, &name).await?;
+            println!("removed {name} from the {} vault", scope.as_str());
+        }
+    }
+    Ok(())
+}
+
 async fn run_secret(
     data_dir: &Path,
     pool: &sqlx::AnyPool,

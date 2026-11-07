@@ -1,0 +1,477 @@
+//! Bots and vaults, as the window reads and changes them.
+//!
+//! Two loopback routes, because both are the window's own surfaces and neither is a remote client's:
+//!
+//! - `GET`/`POST /bots` lists and saves the personas the left column draws;
+//! - `GET`/`POST /vault` lists what a bot may reach, stores a secret in one of the three vaults, moves
+//!   one to another vault, or removes one.
+//!
+//! Both are loopback reads and writes for the reason `/providers` is (ADR 0037): the person at the
+//! machine the hub runs on already has the files. What they add is the scope rule — a bot reaches its
+//! own vault, the installation's, and the vaults of the teams the person is in — and the one thing
+//! they never do, which is return a value. A vault entry answers with its name, its description and
+//! where it lives; the ciphertext is opened only by the injector, which hands it to a program on a
+//! pipe.
+
+use aerie_core::{AerieError, Result};
+use sqlx::AnyPool;
+
+use crate::admin_api::Answer;
+
+/// The path that lists and saves bots.
+pub const BOTS: &str = "/bots";
+
+/// The path that lists and changes the vaults.
+pub const VAULT: &str = "/vault";
+
+/// The account a loopback write is attributed to: the oldest enabled owner.
+///
+/// It is the same account the command line acts as when it is not told, and the same one a loopback
+/// chat request is answered for (ADR 0032). A hub with no owner has no vault to show.
+async fn actor(pool: &AnyPool) -> Result<String> {
+    let users = aerie_store::users::list(pool).await?;
+    users
+        .into_iter()
+        .find(|user| !user.disabled && user.role == aerie_store::users::Role::Owner)
+        .map(|user| user.id)
+        .ok_or_else(|| {
+            AerieError::PolicyDenied("this hub has no owner yet, so it has no vault".to_owned())
+        })
+}
+
+/// Answers the bots route: the list, or one save.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the body is not one bot, and [`AerieError::Storage`] when the
+/// rows cannot be read or written.
+pub async fn bots(pool: &AnyPool, body: Option<&[u8]>) -> Result<Answer> {
+    // A fresh installation has no bot and the window has nothing to list, so the installation's own
+    // assistant is created before anything else happens. It is created here rather than at first run
+    // because a hub nobody opens a window on does not need one, and before a save because otherwise
+    // the first bot a person added would *become* the installation's assistant.
+    aerie_store::bots::default_bot(pool).await?;
+    if let Some(body) = body {
+        save_bot(pool, body).await?;
+    }
+    let bots = aerie_store::bots::list(pool).await?;
+    Ok(Answer {
+        status: 200,
+        body: serde_json::json!({
+            "bots": bots
+                .iter()
+                .map(|bot| serde_json::json!({
+                    "id": bot.id,
+                    "name": bot.name,
+                    "model": bot.model,
+                    "instructions": bot.instructions,
+                    "enabled": bot.enabled,
+                }))
+                .collect::<Vec<_>>(),
+        }),
+    })
+}
+
+/// One bot as the window sends it.
+#[derive(serde::Deserialize)]
+struct BotRequest {
+    name: String,
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    instructions: String,
+    #[serde(default = "default_enabled")]
+    enabled: bool,
+    /// True to rename the row the name used to have, when the window edits a name in place.
+    #[serde(default)]
+    rename_from: String,
+}
+
+/// A bot is enabled unless the request says otherwise.
+const fn default_enabled() -> bool {
+    true
+}
+
+async fn save_bot(pool: &AnyPool, body: &[u8]) -> Result<()> {
+    let Ok(request) = serde_json::from_slice::<BotRequest>(body) else {
+        return Err(AerieError::Invalid(
+            "the body is not a bot: it needs a name".to_owned(),
+        ));
+    };
+    let rename_from = request.rename_from.trim();
+    if !rename_from.is_empty() && rename_from != request.name.trim() {
+        aerie_store::bots::rename(pool, rename_from, &request.name).await?;
+    }
+    let known = aerie_store::bots::resolve(pool, &request.name).await;
+    match known {
+        Ok(_) => {
+            aerie_store::bots::update(pool, &request.name, &request.model, &request.instructions)
+                .await?;
+        }
+        Err(AerieError::NotFound(_)) => {
+            aerie_store::bots::add(pool, &request.name, &request.model, &request.instructions)
+                .await?;
+        }
+        Err(error) => return Err(error),
+    }
+    aerie_store::bots::set_enabled(pool, &request.name, request.enabled).await?;
+    Ok(())
+}
+
+/// Answers the vault route: what one bot may reach, or one change.
+///
+/// `bot` names the bot the window has selected; without it the installation's own bot is used, which
+/// is what a window that has not drawn its list yet asks for.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a body that is not one change, [`AerieError::PolicyDenied`]
+/// when the hub has no owner, and [`AerieError::Storage`] when the rows cannot be read or written.
+pub async fn vault(
+    pool: &AnyPool,
+    data_dir: &std::path::Path,
+    query: &str,
+    body: Option<&[u8]>,
+) -> Result<Answer> {
+    let actor = actor(pool).await?;
+    let bot = match value_of(query, "bot") {
+        Some(name) => aerie_store::bots::resolve(pool, &name).await?,
+        None => aerie_store::bots::default_bot(pool).await?,
+    };
+    if let Some(body) = body {
+        change(pool, data_dir, &actor, &bot.id, body).await?;
+    }
+    let entries = aerie_store::vault::visible(pool, &bot.id, &actor).await?;
+    Ok(Answer {
+        status: 200,
+        body: serde_json::json!({
+            "bot": { "id": bot.id, "name": bot.name },
+            // Which vault each entry is in is the fact the surface draws, and the only two facts
+            // about a secret that leave the store are its name and where it lives.
+            "entries": entries
+                .iter()
+                .map(|entry| serde_json::json!({
+                    "id": entry.id,
+                    "scope": entry.scope.as_str(),
+                    "scope_id": entry.scope_id,
+                    "name": entry.name,
+                    "description": entry.description,
+                    "updated_at": entry.updated_at,
+                }))
+                .collect::<Vec<_>>(),
+        }),
+    })
+}
+
+/// One change to a vault, as the window sends it.
+#[derive(serde::Deserialize)]
+struct VaultRequest {
+    /// `put`, `share`, or `remove`.
+    #[serde(default)]
+    action: String,
+    #[serde(default)]
+    scope: String,
+    #[serde(default)]
+    scope_id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    description: String,
+    /// The plaintext value, for `put`. It is sealed before it is written and never echoed.
+    #[serde(default)]
+    value: String,
+    #[serde(default)]
+    to_scope: String,
+    #[serde(default)]
+    to_scope_id: String,
+    /// True when a bot vault's owner is the bot the window has selected.
+    #[serde(default)]
+    for_selected_bot: bool,
+}
+
+async fn change(
+    pool: &AnyPool,
+    data_dir: &std::path::Path,
+    actor: &str,
+    bot_id: &str,
+    body: &[u8],
+) -> Result<()> {
+    let Ok(request) = serde_json::from_slice::<VaultRequest>(body) else {
+        return Err(AerieError::Invalid(
+            "the body is not a vault change".to_owned(),
+        ));
+    };
+    let scope = read_scope(&request.scope)?;
+    // The window says "this bot" rather than naming an identifier, so a stale list cannot write into
+    // the wrong vault.
+    let scope_id = if request.for_selected_bot && scope == aerie_store::vault::Scope::Bot {
+        bot_id.to_owned()
+    } else {
+        request.scope_id.clone()
+    };
+    match request.action.as_str() {
+        "put" => {
+            let sealed = crate::secrets::sealer_for(pool, data_dir)
+                .await?
+                .seal(&request.value)?;
+            aerie_store::vault::put(
+                pool,
+                scope,
+                &scope_id,
+                &request.name,
+                &request.description,
+                &sealed,
+                Some(actor),
+            )
+            .await?;
+        }
+        "share" => {
+            let to = read_scope(&request.to_scope)?;
+            let to_id = if request.for_selected_bot && to == aerie_store::vault::Scope::Bot {
+                bot_id.to_owned()
+            } else {
+                request.to_scope_id.clone()
+            };
+            aerie_store::vault::share(pool, scope, &scope_id, &request.name, to, &to_id).await?;
+        }
+        "remove" => {
+            aerie_store::vault::remove(pool, scope, &scope_id, &request.name).await?;
+        }
+        other => {
+            return Err(AerieError::Invalid(format!(
+                "{other:?} is not a vault action; use put, share, or remove"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Reads a scope name, or says which ones exist.
+fn read_scope(text: &str) -> Result<aerie_store::vault::Scope> {
+    aerie_store::vault::Scope::parse(text).ok_or_else(|| {
+        AerieError::Invalid(format!(
+            "{text:?} is not a vault; use {}",
+            aerie_store::vault::Scope::names()
+        ))
+    })
+}
+
+/// The value of one parameter in a query string, percent-decoded as far as a name needs.
+fn value_of(query: &str, name: &str) -> Option<String> {
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=')?;
+        if key == name && !value.is_empty() {
+            let decoded = value.replace("%20", " ").replace("%2F", "/");
+            return Some(decoded);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn store() -> (aerie_store::Store, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = aerie_store::Store::open(&dir.path().join("hub.db"))
+            .await
+            .unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        aerie_store::secret_store::MasterKey::from_bytes([41u8; 32])
+            .write_new(&dir.path().join("master.key"))
+            .unwrap();
+        (store, dir)
+    }
+
+    #[tokio::test]
+    async fn the_first_read_creates_the_installation_bot_and_a_save_adds_a_second() {
+        let (store, dir) = store().await;
+        let listed = bots(store.pool(), None).await.unwrap();
+        assert_eq!(listed.body["bots"].as_array().unwrap().len(), 1);
+        assert_eq!(listed.body["bots"][0]["name"], "Aerie");
+
+        let body = serde_json::to_vec(&serde_json::json!({
+            "name": "Reviewer",
+            "model": "big",
+            "instructions": "Be terse.",
+        }))
+        .unwrap();
+        let saved = bots(store.pool(), Some(&body)).await.unwrap();
+        assert_eq!(saved.body["bots"].as_array().unwrap().len(), 2);
+        let names: Vec<&str> = saved.body["bots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|bot| bot["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["Aerie", "Reviewer"]);
+        store.close().await;
+        drop(dir);
+    }
+
+    #[tokio::test]
+    async fn a_saved_bot_can_be_renamed_in_place() {
+        let (store, dir) = store().await;
+        let body = serde_json::to_vec(&serde_json::json!({ "name": "Reviewer" })).unwrap();
+        bots(store.pool(), Some(&body)).await.unwrap();
+        let renamed = serde_json::to_vec(&serde_json::json!({
+            "name": "Critic",
+            "rename_from": "Reviewer",
+        }))
+        .unwrap();
+        let saved = bots(store.pool(), Some(&renamed)).await.unwrap();
+        let names: Vec<&str> = saved.body["bots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|bot| bot["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["Aerie", "Critic"]);
+        store.close().await;
+        drop(dir);
+    }
+
+    #[tokio::test]
+    async fn a_secret_saved_in_a_bots_vault_is_stored_and_its_value_never_comes_back() {
+        let (store, dir) = store().await;
+        let body = serde_json::to_vec(&serde_json::json!({
+            "action": "put",
+            "scope": "bot",
+            "for_selected_bot": true,
+            "name": "deploy-key",
+            "description": "the staging key",
+            "value": "hunter2",
+        }))
+        .unwrap();
+        let answer = vault(store.pool(), dir.path(), "", Some(&body))
+            .await
+            .unwrap();
+        let entries = answer.body["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["name"], "deploy-key");
+        assert_eq!(entries[0]["scope"], "bot");
+        assert_eq!(entries[0]["description"], "the staging key");
+        assert!(
+            !answer.body.to_string().contains("hunter2"),
+            "the value came back in the answer"
+        );
+        // It is stored sealed, so a copy of the database is not a set of working secrets.
+        let sealed = aerie_store::vault::sealed_named(
+            store.pool(),
+            aerie_store::vault::Scope::Bot,
+            answer.body["bot"]["id"].as_str().unwrap(),
+            "deploy-key",
+        )
+        .await
+        .unwrap();
+        assert!(!sealed.contains("hunter2"));
+        assert!(!sealed.is_empty());
+        store.close().await;
+        drop(dir);
+    }
+
+    #[tokio::test]
+    async fn a_secret_shared_with_the_hub_is_reachable_from_any_bot() {
+        let (store, dir) = store().await;
+        let put = serde_json::to_vec(&serde_json::json!({
+            "action": "put",
+            "scope": "bot",
+            "for_selected_bot": true,
+            "name": "deploy-key",
+            "value": "hunter2",
+        }))
+        .unwrap();
+        vault(store.pool(), dir.path(), "", Some(&put))
+            .await
+            .unwrap();
+        let share = serde_json::to_vec(&serde_json::json!({
+            "action": "share",
+            "scope": "bot",
+            "for_selected_bot": true,
+            "name": "deploy-key",
+            "to_scope": "hub",
+        }))
+        .unwrap();
+        let shared = vault(store.pool(), dir.path(), "", Some(&share))
+            .await
+            .unwrap();
+        let entries = shared.body["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["scope"], "hub");
+        // Another bot sees it, which is the whole point of the installation's vault.
+        let other = serde_json::to_vec(&serde_json::json!({ "name": "Reviewer" })).unwrap();
+        bots(store.pool(), Some(&other)).await.unwrap();
+        let listed = vault(store.pool(), dir.path(), "bot=Reviewer", None)
+            .await
+            .unwrap();
+        assert_eq!(listed.body["entries"].as_array().unwrap().len(), 1);
+        store.close().await;
+        drop(dir);
+    }
+
+    #[tokio::test]
+    async fn a_removal_takes_it_out_of_the_vault_it_names() {
+        let (store, dir) = store().await;
+        let put = serde_json::to_vec(&serde_json::json!({
+            "action": "put",
+            "scope": "hub",
+            "name": "shared",
+            "value": "hunter2",
+        }))
+        .unwrap();
+        vault(store.pool(), dir.path(), "", Some(&put))
+            .await
+            .unwrap();
+        let remove = serde_json::to_vec(&serde_json::json!({
+            "action": "remove",
+            "scope": "hub",
+            "name": "shared",
+        }))
+        .unwrap();
+        let answer = vault(store.pool(), dir.path(), "", Some(&remove))
+            .await
+            .unwrap();
+        assert!(answer.body["entries"].as_array().unwrap().is_empty());
+        store.close().await;
+        drop(dir);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_action_or_vault_is_refused_with_the_words_to_use() {
+        let (store, dir) = store().await;
+        let bad_action = serde_json::to_vec(&serde_json::json!({
+            "action": "delete",
+            "scope": "hub",
+            "name": "x",
+        }))
+        .unwrap();
+        let refused = vault(store.pool(), dir.path(), "", Some(&bad_action))
+            .await
+            .unwrap_err();
+        assert!(
+            refused.message().contains("put, share, or remove"),
+            "{}",
+            refused.message()
+        );
+        let bad_scope = serde_json::to_vec(&serde_json::json!({
+            "action": "put",
+            "scope": "pocket",
+            "name": "x",
+            "value": "y",
+        }))
+        .unwrap();
+        let refused = vault(store.pool(), dir.path(), "", Some(&bad_scope))
+            .await
+            .unwrap_err();
+        assert!(
+            refused.message().contains("bot, team, hub"),
+            "{}",
+            refused.message()
+        );
+        store.close().await;
+        drop(dir);
+    }
+}

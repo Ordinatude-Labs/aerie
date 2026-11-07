@@ -481,23 +481,56 @@ pub struct ChatMessage {
 ///
 /// Returns [`aerie_core::AerieError`] when the request cannot be made, or the hub refuses it.
 pub async fn chat(address: &str, messages: &[ChatMessage]) -> Result<String> {
+    chat_with(address, messages, &[], None).await
+}
+
+/// Sends the conversation with the files and the model the composer chose.
+///
+/// `model` is `None` for the hub's own choice — the router, cheapest capable first — and a model
+/// name for "answer with this one". The hub applies it as a pin for this call only: the grants, the
+/// region requirement, and the budget still decide whether it may answer (ADR 0038), so a name is a
+/// request and not a way around a rule.
+///
+/// The attached files are folded into the **last user message**, each between its own markers, so a
+/// provider sees one message with the documents in it rather than a shape it may not accept. The
+/// transcript keeps them separate: the window draws the prompt and the names, so a 60 KB file does
+/// not fill the conversation the person is reading.
+///
+/// # Errors
+///
+/// The same refusals as [`chat`], plus a hub that will not serve the model that was chosen.
+pub async fn chat_with(
+    address: &str,
+    messages: &[ChatMessage],
+    files: &[crate::attach::Attachment],
+    model: Option<&str>,
+) -> Result<String> {
     // Waits for the hub without a sleep, the way the rename does.
     setup_state(address).await?;
     let target = aerie_hub::http::Target::parse(address)?;
+    let composition = compose(messages, files);
     let body = serde_json::json!({
-        // `auto` is the hub's word for "choose"; see the doc comment above.
-        "model": aerie_hub::route::AUTO,
-        "messages": messages
+        // `auto` is the hub's word for "choose". A chosen model is also sent here, because a provider
+        // that is spoken to directly needs the name; the header is what makes the hub route to it
+        // rather than pass it on (ADR 0038).
+        "model": model.unwrap_or(aerie_hub::route::AUTO),
+        "messages": composition
             .iter()
             .map(|message| serde_json::json!({ "role": message.role, "content": message.content }))
             .collect::<Vec<_>>(),
     });
     let bytes = serde_json::to_vec(&body)
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the conversation: {e}")))?;
+    // The chosen model travels in a header of its own: a model in the body is a name the provider is
+    // asked for, and the hub keeps that distinct from a person at this machine choosing (ADR 0038).
+    let headers: Vec<(&str, &str)> = model
+        .filter(|model| !model.is_empty())
+        .map(|model| vec![("x-aerie-model", model)])
+        .unwrap_or_default();
     let request = aerie_hub::http::post_request(
         &target,
         aerie_hub::api::CHAT_PATH,
-        &[],
+        &headers,
         "application/json",
         &bytes,
     )?;
@@ -515,6 +548,66 @@ pub async fn chat(address: &str, messages: &[ChatMessage]) -> Result<String> {
             "the hub answered with no reply".to_owned(),
         )),
     }
+}
+
+/// Folds the attached files into the last user message.
+///
+/// The markers are plain text rather than a fenced block because a file may itself contain fences,
+/// and a document that ends inside a code fence is a document a model reads half of. The name is
+/// the file's own name and never its path.
+///
+/// Nothing is appended when there are no files, so a conversation without one is byte-for-byte what
+/// it was before this existed.
+#[must_use]
+pub fn compose(messages: &[ChatMessage], files: &[crate::attach::Attachment]) -> Vec<ChatMessage> {
+    let mut composed: Vec<ChatMessage> = messages.to_vec();
+    if files.is_empty() {
+        return composed;
+    }
+    let Some(last) = composed.iter_mut().rfind(|message| message.role == "user") else {
+        return composed;
+    };
+    let mut content = String::with_capacity(
+        last.content.len() + files.iter().map(|file| file.text.len() + 64).sum::<usize>(),
+    );
+    content.push_str(&format!(
+        "The person attached {} file{}. Their contents follow.\n",
+        files.len(),
+        if files.len() == 1 { "" } else { "s" }
+    ));
+    for file in files {
+        content.push_str(&format!(
+            "\n<<<FILE {}>>>\n{}\n<<<END {}>>>\n",
+            file.name,
+            file.text.trim_end_matches('\n'),
+            file.name
+        ));
+    }
+    content.push('\n');
+    content.push_str(&last.content);
+    last.content = content;
+    composed
+}
+
+/// The model names the composer can offer, without repeats, in name order.
+///
+/// They come from the providers the installation stores, which is the same list the Settings surface
+/// shows: a name offered here is a name some enabled provider serves, so choosing it cannot fail for
+/// the reason "nobody serves that".
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub cannot be asked.
+pub async fn models(address: &str) -> Result<Vec<String>> {
+    let mut names: Vec<String> = providers(address)
+        .await?
+        .into_iter()
+        .filter(|provider| provider.enabled)
+        .flat_map(|provider| provider.models)
+        .collect();
+    names.sort();
+    names.dedup();
+    Ok(names)
 }
 
 /// Reads one of the hub's read-only surfaces for the window.
@@ -934,4 +1027,216 @@ pub async fn save_provider(
     let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
         .map_err(|e| aerie_core::AerieError::Storage(format!("the provider answer: {e}")))?;
     Ok(providers_in(&parsed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::attach::Attachment;
+
+    fn user(text: &str) -> ChatMessage {
+        ChatMessage {
+            role: "user",
+            content: text.to_owned(),
+        }
+    }
+
+    fn file(name: &str, text: &str) -> Attachment {
+        Attachment {
+            name: name.to_owned(),
+            text: text.to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_conversation_with_no_files_is_unchanged() {
+        let messages = vec![user("hello")];
+        assert_eq!(compose(&messages, &[]), messages);
+    }
+
+    #[test]
+    fn a_file_goes_into_the_last_users_message_with_its_name_and_not_its_path() {
+        let messages = vec![
+            ChatMessage {
+                role: "assistant",
+                content: "earlier".to_owned(),
+            },
+            user("what does this do?"),
+        ];
+        let composed = compose(&messages, &[file("notes.md", "# Title\n")]);
+        assert_eq!(composed.len(), 2);
+        assert_eq!(
+            composed[0].content, "earlier",
+            "an earlier turn is untouched"
+        );
+        let content = &composed[1].content;
+        assert!(content.contains("<<<FILE notes.md>>>"), "{content}");
+        assert!(content.contains("# Title"), "{content}");
+        assert!(
+            content.ends_with("what does this do?"),
+            "the question is still the last thing said: {content}"
+        );
+        assert!(!content.contains("/home/"), "{content}");
+    }
+
+    #[test]
+    fn two_files_are_each_marked_and_a_code_fence_in_one_does_not_end_another() {
+        let messages = vec![user("compare")];
+        let composed = compose(
+            &messages,
+            &[
+                file("a.rs", "```\nfn main() {}\n```"),
+                file("b.rs", "fn other() {}"),
+            ],
+        );
+        let content = &composed[0].content;
+        assert!(content.contains("2 files"), "{content}");
+        assert_eq!(content.matches("<<<END").count(), 2, "{content}");
+        assert!(content.contains("<<<END a.rs>>>"), "{content}");
+        assert!(content.contains("<<<END b.rs>>>"), "{content}");
+    }
+}
+
+/// One bot, as the window's left column shows it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct BotInfo {
+    /// The identifier.
+    pub id: String,
+    /// The name a person sees and a conversation names.
+    pub name: String,
+    /// The model it asks for, or empty for the router's choice.
+    pub model: String,
+    /// What it was told to be.
+    pub instructions: String,
+    /// False when it is turned off.
+    pub enabled: bool,
+}
+
+/// One secret in a vault, without its value.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct VaultEntry {
+    /// Which vault: `bot`, `team`, or `hub`.
+    pub scope: String,
+    /// The name a person asks for it by.
+    pub name: String,
+    /// What it is for.
+    pub description: String,
+}
+
+/// Reads the bots, creating the installation's own on a hub that has none.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn bots(address: &str) -> Result<Vec<BotInfo>> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::get_request(&target, aerie_hub::workspace::BOTS, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the bot list: {e}")))?;
+    Ok(bots_in(&parsed))
+}
+
+/// The bots one answer holds.
+fn bots_in(body: &serde_json::Value) -> Vec<BotInfo> {
+    body["bots"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .map(|row| BotInfo {
+                    id: row["id"].as_str().unwrap_or_default().to_owned(),
+                    name: row["name"].as_str().unwrap_or_default().to_owned(),
+                    model: row["model"].as_str().unwrap_or_default().to_owned(),
+                    instructions: row["instructions"].as_str().unwrap_or_default().to_owned(),
+                    enabled: row["enabled"].as_bool().unwrap_or(false),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Saves one bot, and returns the list as it now stands.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the body cannot be built, the hub refuses, or it cannot be
+/// reached.
+pub async fn save_bot(
+    address: &str,
+    name: &str,
+    model: &str,
+    instructions: &str,
+    enabled: bool,
+    rename_from: &str,
+) -> Result<Vec<BotInfo>> {
+    let body = serde_json::json!({
+        "name": name,
+        "model": model,
+        "instructions": instructions,
+        "enabled": enabled,
+        "rename_from": rename_from,
+    });
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|e| aerie_core::AerieError::Invalid(format!("the bot: {e}")))?;
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::post_request(
+        &target,
+        aerie_hub::workspace::BOTS,
+        &[],
+        "application/json",
+        &bytes,
+    )?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the bot list: {e}")))?;
+    Ok(bots_in(&parsed))
+}
+
+/// Reads what one bot may reach: its own vault, the installation's, and its teams'.
+///
+/// No value is in the answer, because the hub does not send one: an entry is a name, what it is for,
+/// and which of the three vaults it lives in.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn vault(address: &str, bot: &str) -> Result<Vec<VaultEntry>> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let path = if bot.is_empty() {
+        aerie_hub::workspace::VAULT.to_owned()
+    } else {
+        format!(
+            "{}?bot={}",
+            aerie_hub::workspace::VAULT,
+            bot.replace(' ', "%20")
+        )
+    };
+    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the vault answer: {e}")))?;
+    Ok(parsed["entries"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .map(|row| VaultEntry {
+                    scope: row["scope"].as_str().unwrap_or_default().to_owned(),
+                    name: row["name"].as_str().unwrap_or_default().to_owned(),
+                    description: row["description"].as_str().unwrap_or_default().to_owned(),
+                })
+                .collect()
+        })
+        .unwrap_or_default())
 }

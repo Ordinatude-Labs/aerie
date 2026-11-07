@@ -22,6 +22,7 @@ pub mod audit;
 pub mod auth;
 pub mod backup;
 pub mod bootstrap;
+pub mod bots;
 pub mod bundles;
 pub mod calendar;
 pub mod capabilities;
@@ -82,6 +83,7 @@ pub mod tpm;
 pub mod triggers;
 pub mod unclassified;
 pub mod users;
+pub mod vault;
 pub mod workflow;
 
 pub use audit::{AuditVerification, append_audit, verify_chain};
