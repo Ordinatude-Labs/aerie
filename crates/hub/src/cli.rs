@@ -520,6 +520,12 @@ pub enum Command {
         #[command(subcommand)]
         action: PeerAction,
     },
+    /// Context commands: how full a conversation is, and what to do about it.
+    Context {
+        /// The context action.
+        #[command(subcommand)]
+        action: ContextAction,
+    },
     /// Provider commands.
     Provider {
         /// The provider action.
@@ -758,6 +764,72 @@ pub enum ProviderAction {
         /// A discount in whole percent.
         #[arg(long, default_value_t = 0)]
         discount_percent: i64,
+        /// The discount stops applying at this time, as a Unix second. Without it, forever.
+        #[arg(long)]
+        discount_until: Option<i64>,
+        /// The model costs nothing: a local one, or a free tier. The rates must then be zero.
+        #[arg(long)]
+        free: bool,
+        /// Where the number came from, for a person reading it.
+        #[arg(long)]
+        source: Option<String>,
+        /// How much to trust it: reported, published, or unknown.
+        #[arg(long, default_value = "unknown")]
+        confidence: String,
+    },
+    /// What a model claims it can do, and how good it is.
+    ///
+    /// A route that requires a capability excludes a model with no record: nobody described it is
+    /// not the same answer as "it cannot".
+    Traits {
+        /// The traits action.
+        #[command(subcommand)]
+        action: TraitsAction,
+    },
+    /// Which model a scope pins, and which right-sizing answers are remembered.
+    Fit {
+        /// The fit action.
+        #[command(subcommand)]
+        action: FitAction,
+    },
+    /// Spend that is out of line with the days before it.
+    Anomalies {
+        /// The day or month, as `YYYY-MM-DD` or `YYYY-MM`. Defaults to today.
+        #[arg(long)]
+        day: Option<String>,
+        /// Compare today with its baseline and record what is new.
+        #[arg(long)]
+        record: bool,
+    },
+    /// Show a cheaper model that could have done the same work.
+    Rightsize {
+        /// The model the work would use now.
+        #[arg(long)]
+        model: String,
+        /// The provider of that model. Defaults to the one that serves the model.
+        #[arg(long)]
+        provider: Option<String>,
+        /// What the call is for: verification, cheap-subtask, summarization, or general.
+        #[arg(long, default_value = "general")]
+        purpose: String,
+        /// The input tokens to estimate with.
+        #[arg(long, default_value_t = 1_000)]
+        tokens_in: i64,
+        /// The output tokens to estimate with.
+        #[arg(long, default_value_t = 500)]
+        tokens_out: i64,
+        /// A task class, so a remembered answer is respected.
+        #[arg(long)]
+        task_class: Option<String>,
+    },
+    /// What a provider says about where it processes a call, and on what terms.
+    ///
+    /// A call can require a region or a no-training statement; a provider with no record is
+    /// excluded by such a requirement rather than assumed to be safe.
+    Residency {
+        /// The residency action.
+        #[command(subcommand)]
+        action: ResidencyAction,
     },
     /// Show which model would answer a call of this size, and why.
     ///
@@ -774,6 +846,21 @@ pub enum ProviderAction {
         /// The output tokens to estimate with.
         #[arg(long, default_value_t = 500)]
         tokens_out: i64,
+        /// The region the work may be processed in. A provider with no residency record is excluded.
+        #[arg(long)]
+        region: Option<String>,
+        /// Require the provider to state that it does not train on the data.
+        #[arg(long)]
+        no_training: bool,
+        /// A capability the model must claim. Repeat for each.
+        #[arg(long = "capability")]
+        capabilities: Vec<String>,
+        /// The lowest quality score a model may have.
+        #[arg(long, default_value_t = 0)]
+        min_quality: i64,
+        /// Ignore the scope's pin, which otherwise wins when it is admissible.
+        #[arg(long)]
+        no_pin: bool,
     },
     /// Send one request to a provider, directly and without the broker.
     ///
@@ -785,6 +872,163 @@ pub enum ProviderAction {
         /// The model identifier.
         #[arg(long)]
         model: String,
+    },
+}
+
+/// Context actions.
+#[derive(Clone, Debug, Subcommand)]
+pub enum ContextAction {
+    /// Show how much of a window a set of messages uses, and what to do about it.
+    Usage {
+        /// A message file: one message per line, as `role: content`.
+        #[arg(long)]
+        file: String,
+        /// The model's context window in tokens. Without it there is no scale to report against.
+        #[arg(long, default_value_t = 0)]
+        window: i64,
+    },
+    /// Compact a set of messages to a token budget and print what it kept and dropped.
+    Compact {
+        /// A message file: one message per line, as `role: content`.
+        #[arg(long)]
+        file: String,
+        /// The token budget to compact to.
+        #[arg(long)]
+        budget: i64,
+        /// What the conversation is about, kept with the record.
+        #[arg(long)]
+        focus: Option<String>,
+        /// Record the compaction against this conversation.
+        #[arg(long)]
+        conversation: Option<String>,
+        /// Why it happened: suggested, forced, or manual.
+        #[arg(long, default_value = "manual")]
+        decision: String,
+    },
+    /// Show the compactions recorded for one conversation.
+    History {
+        /// The conversation identifier.
+        conversation: String,
+        /// How many to show.
+        #[arg(long, default_value_t = 10)]
+        limit: i64,
+    },
+}
+
+/// Model trait actions.
+#[derive(Clone, Debug, Subcommand)]
+pub enum TraitsAction {
+    /// Record what one model claims it can do.
+    Set {
+        /// The provider name.
+        #[arg(long)]
+        provider: String,
+        /// The model.
+        #[arg(long)]
+        model: String,
+        /// A capability it has: tools, vision, reasoning, long-context, or your own word. Repeat.
+        #[arg(long = "capability")]
+        capabilities: Vec<String>,
+        /// A quality score on one scale, used consistently.
+        #[arg(long, default_value_t = 0)]
+        quality: i64,
+    },
+    /// Show what one model claims, or that it claims nothing.
+    Show {
+        /// The provider name.
+        #[arg(long)]
+        provider: String,
+        /// The model.
+        #[arg(long)]
+        model: String,
+    },
+    /// List every model that claims something.
+    List,
+}
+
+/// Model fit actions: pins and remembered right-sizing answers.
+#[derive(Clone, Debug, Subcommand)]
+pub enum FitAction {
+    /// Pin one model for one scope.
+    Pin {
+        /// Where it applies: installation, user, or project.
+        #[arg(long, default_value = "user")]
+        scope: String,
+        /// The scope identifier: an account or project name. Omit for the installation.
+        #[arg(long)]
+        scope_id: Option<String>,
+        /// The provider name.
+        #[arg(long)]
+        provider: String,
+        /// The model.
+        #[arg(long)]
+        model: String,
+    },
+    /// Show the pins, the most specific first.
+    Pins,
+    /// Remove one scope's pin.
+    Unpin {
+        /// Where it applied: installation, user, or project.
+        #[arg(long)]
+        scope: String,
+        /// The scope identifier. Omit for the installation.
+        #[arg(long)]
+        scope_id: Option<String>,
+    },
+    /// Remember an answer to a right-sizing suggestion.
+    Prefer {
+        /// Where it applies: installation, user, or project.
+        #[arg(long, default_value = "user")]
+        scope: String,
+        /// The scope identifier: an account or project name. Omit for the installation.
+        #[arg(long)]
+        scope_id: Option<String>,
+        /// The task class the answer is about.
+        #[arg(long)]
+        task_class: String,
+        /// The answer: allow, allow-always, deny, or deny-always.
+        #[arg(long)]
+        decision: String,
+    },
+    /// Show the remembered answer for a task class.
+    Preference {
+        /// The task class.
+        #[arg(long)]
+        task_class: String,
+    },
+}
+
+/// Provider residency actions.
+#[derive(Clone, Debug, Subcommand)]
+pub enum ResidencyAction {
+    /// Record what one provider says about its processing.
+    Set {
+        /// The provider name.
+        name: String,
+        /// Where it processes: eu, us, local, or your own label.
+        #[arg(long)]
+        region: String,
+        /// The provider states that it does not train on the data.
+        #[arg(long)]
+        no_training: bool,
+        /// The provider's retention statement, in its own words.
+        #[arg(long)]
+        retention: Option<String>,
+        /// Where this statement came from.
+        #[arg(long)]
+        source: Option<String>,
+    },
+    /// Show what one provider says, or that it has said nothing.
+    Show {
+        /// The provider name.
+        name: String,
+    },
+    /// List every provider that has a residency record.
+    List,
+    /// Remove one provider's record, so a requirement excludes it again.
+    Clear {
+        /// The provider name.
+        name: String,
     },
 }
 
@@ -3231,6 +3475,7 @@ impl Cli {
             } => restore(&data_dir, &store, &from, &to, &signing_key, json).await,
             Command::Doctor { json } => doctor(&data_dir, &store, json).await,
             // The provider command returned before the store opened.
+            Command::Context { action } => run_context(store.pool(), action).await,
             Command::Provider { action } => {
                 let actor = local_actor().ok_or_else(|| {
                     AerieError::Config(
@@ -3672,6 +3917,14 @@ async fn scoped_machine(pool: &sqlx::AnyPool, machine: Option<String>) -> Result
 /// The store keeps days as `YYYY-MM-DD` strings, so the month is the first seven characters of the
 /// day this hub would write now. Arithmetic on a calendar in a command that only needs "this month"
 /// would be eleven lines of leap-year reasoning for one default value.
+/// Every default of a routing limit, with the token counts set by the caller.
+///
+/// `Limits` has grown a field per filter — residency, capabilities, quality, pin — and a call site
+/// that lists them all is a call site that forgets one when the next is added.
+fn aeriestore_limits() -> aerie_store::routing::Limits {
+    aerie_store::routing::Limits::default()
+}
+
 fn chrono_month(now: i64) -> String {
     utc_day(now).chars().take(7).collect()
 }
@@ -4409,7 +4662,17 @@ async fn run_provider_rows(
             input_micros_per_million,
             output_micros_per_million,
             discount_percent,
+            discount_until,
+            free,
+            source,
+            confidence,
         } => {
+            let confidence =
+                aerie_store::prices::Confidence::parse(&confidence).ok_or_else(|| {
+                    AerieError::Invalid(format!(
+                        "{confidence:?} is not a confidence; use reported, published, or unknown"
+                    ))
+                })?;
             let provider = aerie_store::providers::resolve(pool, Some(actor), &name).await?;
             aerie_store::prices::set(
                 pool,
@@ -4419,6 +4682,10 @@ async fn run_provider_rows(
                     input_micros_per_million,
                     output_micros_per_million,
                     discount_percent,
+                    free,
+                    discount_until,
+                    source: source.clone(),
+                    confidence,
                 },
             )
             .await?;
@@ -4433,16 +4700,390 @@ async fn run_provider_rows(
                     "input_micros_per_million": input_micros_per_million,
                     "output_micros_per_million": output_micros_per_million,
                     "discount_percent": discount_percent,
+                    "discount_until": discount_until,
+                    "free": free,
+                    "confidence": confidence.as_str(),
                 }),
             )
             .await?;
             println!("{name}\t{model}\tpriced");
             Ok(())
         }
+        ProviderAction::Traits { action } => match action {
+            TraitsAction::Set {
+                provider,
+                model,
+                capabilities,
+                quality,
+            } => {
+                let row = aerie_store::providers::resolve(pool, Some(actor), &provider).await?;
+                aerie_store::model_fit::set_traits(
+                    pool,
+                    &row.id,
+                    &model,
+                    &aerie_store::model_fit::Traits {
+                        capabilities: capabilities.clone(),
+                        quality,
+                    },
+                )
+                .await?;
+                append_audit(
+                    pool,
+                    Some(actor),
+                    None,
+                    "provider.traits_recorded",
+                    &json!({
+                        "provider": provider,
+                        "model": model,
+                        "capabilities": capabilities,
+                        "quality": quality,
+                    }),
+                )
+                .await?;
+                println!("{provider}\t{model}\trecorded");
+                Ok(())
+            }
+            TraitsAction::Show { provider, model } => {
+                let row = aerie_store::providers::resolve(pool, Some(actor), &provider).await?;
+                match aerie_store::model_fit::traits_of(pool, &row.id, &model).await? {
+                    Some(traits) => println!(
+                        "{provider}\t{model}\t{}\t{}",
+                        traits.quality,
+                        traits.capabilities.join(",")
+                    ),
+                    None => println!("{provider}\t{model}\tnone\tno traits recorded"),
+                }
+                Ok(())
+            }
+            TraitsAction::List => {
+                for (provider, model, quality, capabilities) in
+                    aerie_store::model_fit::all_traits(pool).await?
+                {
+                    println!("{provider}\t{model}\t{quality}\t{capabilities}");
+                }
+                Ok(())
+            }
+        },
+        ProviderAction::Fit { action } => match action {
+            FitAction::Pin {
+                scope,
+                scope_id,
+                provider,
+                model,
+            } => {
+                let scope = aerie_store::model_fit::Scope::parse(&scope).ok_or_else(|| {
+                    AerieError::Invalid(format!(
+                        "{scope:?} is not a scope; use installation, user, or project"
+                    ))
+                })?;
+                let scope_id = match (scope, scope_id.as_deref()) {
+                    (aerie_store::model_fit::Scope::Installation, _) => String::new(),
+                    (_, Some(id)) => id.to_owned(),
+                    (_, None) => {
+                        return Err(AerieError::Invalid(
+                            "name the scope identifier for a user or project pin".to_owned(),
+                        ));
+                    }
+                };
+                aerie_store::model_fit::set_pin(pool, scope, &scope_id, &provider, &model).await?;
+                append_audit(
+                    pool,
+                    Some(actor),
+                    None,
+                    "provider.pinned",
+                    &json!({
+                        "scope": scope.as_str(),
+                        "scope_id": scope_id,
+                        "provider": provider,
+                        "model": model,
+                    }),
+                )
+                .await?;
+                println!("{}\t{scope_id}\t{provider}\t{model}", scope.as_str());
+                Ok(())
+            }
+            FitAction::Pins => {
+                for (scope, scope_id, pin) in aerie_store::model_fit::pins(pool).await? {
+                    println!("{scope}\t{scope_id}\t{}\t{}", pin.provider, pin.model);
+                }
+                Ok(())
+            }
+            FitAction::Unpin { scope, scope_id } => {
+                let scope = aerie_store::model_fit::Scope::parse(&scope).ok_or_else(|| {
+                    AerieError::Invalid(format!(
+                        "{scope:?} is not a scope; use installation, user, or project"
+                    ))
+                })?;
+                let scope_id = match (scope, scope_id.as_deref()) {
+                    (aerie_store::model_fit::Scope::Installation, _) => "",
+                    (_, Some(id)) => id,
+                    (_, None) => {
+                        return Err(AerieError::Invalid(
+                            "name the scope identifier for a user or project pin".to_owned(),
+                        ));
+                    }
+                };
+                aerie_store::model_fit::clear_pin(pool, scope, scope_id).await?;
+                println!("{}\t{scope_id}\tunpinned", scope.as_str());
+                Ok(())
+            }
+            FitAction::Prefer {
+                scope,
+                scope_id,
+                task_class,
+                decision,
+            } => {
+                let scope = aerie_store::model_fit::Scope::parse(&scope).ok_or_else(|| {
+                    AerieError::Invalid(format!(
+                        "{scope:?} is not a scope; use installation, user, or project"
+                    ))
+                })?;
+                let decision =
+                    aerie_store::model_fit::Preference::parse(&decision).ok_or_else(|| {
+                        AerieError::Invalid(format!(
+                            "{decision:?} is not an answer; use allow, allow-always, deny, or \
+                             deny-always"
+                        ))
+                    })?;
+                let scope_id = match (scope, scope_id.as_deref()) {
+                    (aerie_store::model_fit::Scope::Installation, _) => String::new(),
+                    (_, Some(id)) => id.to_owned(),
+                    (_, None) => actor.to_owned(),
+                };
+                aerie_store::model_fit::remember(pool, scope, &scope_id, &task_class, decision)
+                    .await?;
+                append_audit(
+                    pool,
+                    Some(actor),
+                    None,
+                    "provider.preference",
+                    &json!({
+                        "scope": scope.as_str(),
+                        "scope_id": scope_id,
+                        "task_class": task_class,
+                        "decision": decision.as_str(),
+                    }),
+                )
+                .await?;
+                println!("{task_class}\t{}", decision.as_str());
+                Ok(())
+            }
+            FitAction::Preference { task_class } => {
+                let preference =
+                    aerie_store::model_fit::preference_for(pool, actor, None, &task_class).await?;
+                match preference {
+                    Some(preference) => println!("{task_class}\t{}", preference.as_str()),
+                    None => println!("{task_class}\tnone"),
+                }
+                Ok(())
+            }
+        },
+        ProviderAction::Anomalies { day, record } => {
+            let day = day.unwrap_or_else(|| utc_day(aerie_core::now_unix()));
+            if record {
+                for anomaly in aerie_store::cost_anomaly::sweep(pool, &day).await? {
+                    append_audit(
+                        pool,
+                        Some(actor),
+                        None,
+                        "cost.anomaly",
+                        &json!({
+                            "provider": anomaly.provider,
+                            "day": anomaly.day,
+                            "spent_micros": anomaly.spent_micros,
+                            "baseline_micros": anomaly.baseline_micros,
+                            "ratio_percent": anomaly.ratio_percent,
+                        }),
+                    )
+                    .await?;
+                    println!("{}", anomaly.summary());
+                }
+                return Ok(());
+            }
+            let rows = aerie_store::cost_anomaly::reports(pool, &day).await?;
+            if rows.is_empty() {
+                println!("no cost anomaly is recorded for {day}");
+            }
+            for row in rows {
+                println!(
+                    "{}\t{}\t{}\t{}\t{}",
+                    row.day, row.provider, row.spent_micros, row.baseline_micros, row.ratio_percent
+                );
+            }
+            Ok(())
+        }
+        ProviderAction::Rightsize {
+            model,
+            provider,
+            purpose,
+            tokens_in,
+            tokens_out,
+            task_class,
+        } => {
+            let purpose = aerie_store::grants::Purpose::parse(&purpose).ok_or_else(|| {
+                AerieError::Invalid(format!(
+                    "{purpose:?} is not a purpose; use verification, cheap-subtask, \
+                     summarization, or general"
+                ))
+            })?;
+            let day = utc_day(aerie_core::now_unix());
+            // A remembered "never" is an answer to the question, so it is answered before any
+            // model is compared: suggesting one after the person said never is the behaviour that
+            // makes a person stop reading suggestions.
+            if let Some(class) = task_class.as_deref() {
+                let remembered =
+                    aerie_store::model_fit::preference_for(pool, actor, None, class).await?;
+                if remembered == Some(aerie_store::model_fit::Preference::DenyAlways) {
+                    return Err(AerieError::PolicyDenied(format!(
+                        "the operator answered deny-always for {class}; no suggestion is made"
+                    )));
+                }
+            }
+            let admitted = aerie_store::routing::admitted(pool, actor, purpose, &day).await?;
+            let provider = match provider {
+                Some(name) => name,
+                None => {
+                    // The current model's provider, when only one serves it.
+                    let mut serving = admitted
+                        .candidates
+                        .iter()
+                        .filter(|candidate| candidate.model == model)
+                        .map(|candidate| candidate.provider.clone());
+                    match (serving.next(), serving.next()) {
+                        (Some(name), None) => name,
+                        _ => {
+                            return Err(AerieError::Invalid(format!(
+                                "more than one provider serves {model:?}; name one with --provider"
+                            )));
+                        }
+                    }
+                }
+            };
+            let limits = aerie_store::routing::Limits {
+                input_tokens: tokens_in,
+                output_tokens: tokens_out,
+                ..aeriestore_limits()
+            };
+            match aerie_store::routing::suggest(
+                &admitted.candidates,
+                &limits,
+                &admitted.disabled,
+                (&provider, &model),
+            ) {
+                Some(suggestion) => {
+                    println!(
+                        "{}\t{}\t{}\t{}\t{}\t{}",
+                        suggestion.provider,
+                        suggestion.model,
+                        suggestion.estimate_micros.unwrap_or(-1),
+                        suggestion.current_micros.unwrap_or(-1),
+                        suggestion.saving_micros().unwrap_or(-1),
+                        suggestion.reason.as_str()
+                    );
+                    Ok(())
+                }
+                None => {
+                    println!("no cheaper model can do this work");
+                    Ok(())
+                }
+            }
+        }
+        ProviderAction::Residency { action } => match action {
+            ResidencyAction::Set {
+                name,
+                region,
+                no_training,
+                retention,
+                source,
+            } => {
+                let provider = aerie_store::providers::resolve(pool, Some(actor), &name).await?;
+                aerie_store::residency::set(
+                    pool,
+                    &provider.id,
+                    &aerie_store::residency::Record {
+                        region: region.clone(),
+                        no_training,
+                        retention_hint: retention,
+                        source: source.clone(),
+                    },
+                )
+                .await?;
+                append_audit(
+                    pool,
+                    Some(actor),
+                    None,
+                    "provider.residency_recorded",
+                    &json!({
+                        "provider": name,
+                        "region": region,
+                        "no_training": no_training,
+                        "source": source,
+                    }),
+                )
+                .await?;
+                println!("{name}\t{region}\trecorded");
+                Ok(())
+            }
+            ResidencyAction::Show { name } => {
+                let provider = aerie_store::providers::resolve(pool, Some(actor), &name).await?;
+                match aerie_store::residency::get(pool, &provider.id).await? {
+                    Some(record) => {
+                        println!(
+                            "{}\t{}\t{}\t{}",
+                            name,
+                            record.region,
+                            if record.no_training {
+                                "no-training"
+                            } else {
+                                "trains"
+                            },
+                            record.retention_hint.as_deref().unwrap_or("-")
+                        );
+                    }
+                    None => println!("{name}\tnone\tno residency record"),
+                }
+                Ok(())
+            }
+            ResidencyAction::List => {
+                for (name, record) in aerie_store::residency::list(pool).await? {
+                    println!(
+                        "{}\t{}\t{}\t{}",
+                        name,
+                        record.region,
+                        if record.no_training {
+                            "no-training"
+                        } else {
+                            "trains"
+                        },
+                        record.retention_hint.as_deref().unwrap_or("-")
+                    );
+                }
+                Ok(())
+            }
+            ResidencyAction::Clear { name } => {
+                let provider = aerie_store::providers::resolve(pool, Some(actor), &name).await?;
+                aerie_store::residency::clear(pool, &provider.id).await?;
+                append_audit(
+                    pool,
+                    Some(actor),
+                    None,
+                    "provider.residency_cleared",
+                    &json!({"provider": name}),
+                )
+                .await?;
+                println!("{name}\tcleared");
+                Ok(())
+            }
+        },
         ProviderAction::Route {
             purpose,
             tokens_in,
             tokens_out,
+            region,
+            no_training,
+            capabilities,
+            min_quality,
+            no_pin,
         } => {
             let purpose = aerie_store::grants::Purpose::parse(&purpose).ok_or_else(|| {
                 AerieError::Invalid(format!(
@@ -4457,9 +5098,24 @@ async fn run_provider_rows(
             }
             let day = utc_day(aerie_core::now_unix());
             let admitted = aerie_store::routing::admitted(pool, actor, purpose, &day).await?;
+            // A pin is the scope's request standing in front of the price comparison. It is read
+            // here rather than passed, because the caller of a route is the person the pin applies
+            // to and a flag would let a script disagree with the row.
+            let pin = if no_pin {
+                None
+            } else {
+                aerie_store::model_fit::pin_for(pool, actor, None).await?
+            };
             let limits = aerie_store::routing::Limits {
                 input_tokens: tokens_in,
                 output_tokens: tokens_out,
+                requirement: aerie_store::residency::Requirement {
+                    region: region.clone(),
+                    no_training,
+                },
+                capabilities: capabilities.clone(),
+                min_quality,
+                pin,
             };
             let choice = match aerie_store::routing::choose(
                 &admitted.candidates,
@@ -10335,6 +10991,122 @@ async fn run_project(pool: &sqlx::AnyPool, action: ProjectAction) -> Result<()> 
 }
 
 /// Runs an API key action.
+/// Runs one context action.
+///
+/// The messages come from a file and never from an argument, so a conversation is not in the
+/// process list. Each line is `role: content`; a line without a colon is refused rather than
+/// guessed at, because a mis-parsed role changes what the meter measures.
+async fn run_context(pool: &sqlx::AnyPool, action: ContextAction) -> Result<()> {
+    use aerie_store::context::{self, Decision};
+    match action {
+        ContextAction::Usage { file, window } => {
+            let turns = read_turns(&file)?;
+            let used = context::tokens(&turns);
+            let advice = context::advice(used, window);
+            if window > 0 {
+                println!(
+                    "{}\t{}\t{}\t{}",
+                    used,
+                    window,
+                    used.saturating_mul(100).saturating_div(window),
+                    advice.as_str()
+                );
+            } else {
+                println!("{}\t-\t-\t{}", used, advice.as_str());
+            }
+            Ok(())
+        }
+        ContextAction::Compact {
+            file,
+            budget,
+            focus,
+            conversation,
+            decision,
+        } => {
+            if budget < 0 {
+                return Err(AerieError::Invalid(
+                    "a compaction budget is not negative".to_owned(),
+                ));
+            }
+            let turns = read_turns(&file)?;
+            let compaction = context::compact(&turns, budget, focus.as_deref());
+            println!(
+                "{}\t{}\t{}\t{}",
+                compaction.tokens_before,
+                compaction.tokens_after,
+                compaction.dropped,
+                compaction.kept.len()
+            );
+            for turn in &compaction.kept {
+                println!("{}\t{}", turn.role, turn.content);
+            }
+            if let Some(conversation) = conversation {
+                let decision = Decision::parse(&decision).ok_or_else(|| {
+                    AerieError::Invalid(format!(
+                        "{decision:?} is not a decision; use suggested, forced, or manual"
+                    ))
+                })?;
+                let id = context::record(pool, &conversation, decision, &compaction).await?;
+                eprintln!("recorded\t{id}\t{conversation}");
+            }
+            Ok(())
+        }
+        ContextAction::History {
+            conversation,
+            limit,
+        } => {
+            let rows = context::history(pool, &conversation, limit).await?;
+            if rows.is_empty() {
+                println!("no compaction is recorded for {conversation}");
+            }
+            for row in rows {
+                println!(
+                    "{}\t{}\t{}\t{}\t{}",
+                    row.created_at,
+                    row.decision,
+                    row.tokens_before,
+                    row.tokens_after,
+                    row.focus_hint.as_deref().unwrap_or("-")
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Reads a message file: one message per line, as `role: content`.
+///
+/// A blank line is skipped, and a line with no colon is refused. The file is read as UTF-8 and a
+/// line that is not is an error rather than a replacement character, because a lost byte changes
+/// the token estimate silently.
+fn read_turns(path: &str) -> Result<Vec<aerie_store::context::Turn>> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| AerieError::Invalid(format!("read {path}: {e}")))?;
+    let mut turns = Vec::new();
+    for (number, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Some((role, content)) = line.split_once(':') else {
+            return Err(AerieError::Invalid(format!(
+                "{}:{}: a message is `role: content`",
+                path,
+                number + 1
+            )));
+        };
+        let role = role.trim();
+        if !matches!(role, "system" | "user" | "assistant") {
+            return Err(AerieError::Invalid(format!(
+                "{}:{}: {role:?} is not a role; use system, user, or assistant",
+                path,
+                number + 1
+            )));
+        }
+        turns.push(aerie_store::context::Turn::new(role, content.trim_start()));
+    }
+    Ok(turns)
+}
+
 async fn run_api_key(pool: &sqlx::AnyPool, action: ApiKeyAction, actor: &str) -> Result<()> {
     match action {
         ApiKeyAction::New { label, admin, user } => {

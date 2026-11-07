@@ -45,6 +45,13 @@ pub struct Candidate {
     pub price: Option<Price>,
     /// True when the provider is on loopback, where a call costs the operator nothing.
     pub local: bool,
+    /// What the model claims it can do, or `None` when it claims nothing.
+    pub traits: Option<crate::model_fit::Traits>,
+    /// What the provider says about where it processes a call, or `None` when it says nothing.
+    ///
+    /// It travels with the candidate because the requirement is a filter over candidates, and a
+    /// second query inside the pure decision would make the decision a function of the database.
+    pub residency: Option<crate::residency::Record>,
     /// What the grant that admits this model has left of its cost cap, in millionths of a dollar,
     /// or `None` when the grant has no cost cap.
     ///
@@ -55,6 +62,17 @@ pub struct Candidate {
 }
 
 impl Candidate {
+    /// How well evidenced this candidate's price is.
+    ///
+    /// An unpriced candidate is the worst evidenced of all: nobody has said what it costs, so it
+    /// never wins a tie against a model with a number, even a stale one.
+    #[must_use]
+    pub fn confidence(&self) -> crate::prices::Confidence {
+        self.price
+            .as_ref()
+            .map_or(crate::prices::Confidence::Unknown, |price| price.confidence)
+    }
+
     /// Returns the estimated cost of one call, and whether the number is a fact.
     ///
     /// A local provider is `Some(0)` because loopback really is free. An unpriced remote model is
@@ -65,17 +83,28 @@ impl Candidate {
             return Some(0);
         }
         self.price
+            .as_ref()
             .map(|price| price.cost_micros(input_tokens, output_tokens))
     }
 }
 
-/// The size of the call the route is for.
-#[derive(Clone, Copy, Debug, Default)]
+/// The size of the call the route is for, and what it requires of the provider.
+#[derive(Clone, Debug, Default)]
 pub struct Limits {
     /// Tokens in, for the estimate.
     pub input_tokens: i64,
     /// Tokens out, for the estimate.
     pub output_tokens: i64,
+    /// Where the work may be processed, and on what terms. Empty admits every provider.
+    pub requirement: crate::residency::Requirement,
+    /// Capabilities the model must claim. A model with no claims satisfies none of them.
+    pub capabilities: Vec<String>,
+    /// The lowest quality score a model may have. Zero admits every recorded score, and a model
+    /// with no traits is still admitted unless a capability is required — a quality bar is about
+    /// the number, and a missing number is asked about only when capabilities are.
+    pub min_quality: i64,
+    /// A provider and model a person pinned, which wins over price when it is admissible.
+    pub pin: Option<crate::model_fit::Pin>,
 }
 
 /// The reply length a route is estimated at, because the reply has not happened yet.
@@ -96,6 +125,7 @@ pub fn limits_for(prompt: &str) -> Limits {
     Limits {
         input_tokens: (bytes / 4).max(1),
         output_tokens: ASSUMED_REPLY_TOKENS,
+        ..Limits::default()
     }
 }
 
@@ -108,6 +138,8 @@ pub enum Reason {
     Cheapest,
     /// It was the cheapest, and nothing priced could answer, so an unpriced model was used.
     Unpriced,
+    /// A person pinned this model for the scope, and it was admissible.
+    Pinned,
 }
 
 impl Reason {
@@ -118,6 +150,7 @@ impl Reason {
             Self::OnlyCandidate => "only-candidate",
             Self::Cheapest => "cheapest",
             Self::Unpriced => "unpriced",
+            Self::Pinned => "pinned",
         }
     }
 }
@@ -164,6 +197,43 @@ pub fn choose(candidates: &[Candidate], limits: &Limits, disabled: &[String]) ->
             ));
             continue;
         }
+        // Residency is asked before price: a model the work may not be sent to is not a candidate,
+        // and the cheapest one in the wrong region is not a saving.
+        if let Some(reason) = limits.requirement.fails(
+            &format!("{}/{}", candidate.provider, candidate.model),
+            candidate.residency.as_ref(),
+        ) {
+            excluded.push(reason);
+            continue;
+        }
+        // Capabilities and the quality bar are asked after residency and before price: a model that
+        // cannot do the work is not cheaper, it is wrong. A model with no recorded traits satisfies
+        // no capability, because "nobody recorded it" is not "it has it".
+        if !limits.capabilities.is_empty() {
+            let satisfies = candidate
+                .traits
+                .as_ref()
+                .is_some_and(|traits| traits.satisfies(&limits.capabilities));
+            if !satisfies {
+                excluded.push(format!(
+                    "{}/{}: cannot do {}",
+                    candidate.provider,
+                    candidate.model,
+                    limits.capabilities.join(", ")
+                ));
+                continue;
+            }
+        }
+        if limits.min_quality > 0 {
+            let quality = candidate.traits.as_ref().map_or(0, |traits| traits.quality);
+            if quality < limits.min_quality {
+                excluded.push(format!(
+                    "{}/{}: quality {quality} is below the bar of {}",
+                    candidate.provider, candidate.model, limits.min_quality
+                ));
+                continue;
+            }
+        }
         let estimate = candidate.estimate(limits.input_tokens, limits.output_tokens);
         if let (Some(estimated), Some(remaining)) = (estimate, candidate.remaining_micros)
             && estimated > remaining
@@ -182,8 +252,31 @@ pub fn choose(candidates: &[Candidate], limits: &Limits, disabled: &[String]) ->
             excluded.join("; ")
         )));
     }
+    // A pin is a request, not a permission: every rule above has already been applied, so what is
+    // left is a model the caller may use. If the pinned model is among those, it wins without a
+    // price comparison, and the reason says a person chose it.
+    if let Some(pin) = &limits.pin
+        && let Some((pinned, estimate)) = open
+            .iter()
+            .find(|(candidate, _)| {
+                candidate.provider == pin.provider && candidate.model == pin.model
+            })
+            .copied()
+    {
+        return Ok(Choice {
+            provider_id: pinned.provider_id.clone(),
+            provider: pinned.provider.clone(),
+            model: pinned.model.clone(),
+            estimate_micros: estimate,
+            reason: Reason::Pinned,
+        });
+    }
     // A priced model always beats an unpriced one, and cost then decides. The local providers are
     // already `Some(0)`, so they win on the same rule rather than by a special case.
+    //
+    // Two models at the same cost are not the same bet: one price may have been reported by the
+    // provider and the other typed by an operator from a page last month. The better-evidenced one
+    // wins the tie, and only then does the name decide (§7.49.233).
     open.sort_by(|(left, left_cost), (right, right_cost)| {
         match (left_cost, right_cost) {
             (Some(a), Some(b)) => a.cmp(b),
@@ -191,6 +284,7 @@ pub fn choose(candidates: &[Candidate], limits: &Limits, disabled: &[String]) ->
             (None, Some(_)) => std::cmp::Ordering::Greater,
             (None, None) => std::cmp::Ordering::Equal,
         }
+        .then_with(|| right.confidence().rank().cmp(&left.confidence().rank()))
         .then_with(|| left.provider.cmp(&right.provider))
         .then_with(|| left.model.cmp(&right.model))
     });
@@ -223,7 +317,73 @@ pub struct Admitted {
     pub refused: Vec<String>,
 }
 
-/// Builds the candidates one account may route to for a purpose on a day.
+/// A cheaper model that could have done the same work.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Suggestion {
+    /// The provider of the cheaper model.
+    pub provider: String,
+    /// The cheaper model.
+    pub model: String,
+    /// What it would cost, in millionths of a dollar.
+    pub estimate_micros: Option<i64>,
+    /// What the current model would cost, or `None` when it is unpriced.
+    pub current_micros: Option<i64>,
+    /// Why the cheaper one is admissible, which is the route's own reason.
+    pub reason: Reason,
+}
+
+impl Suggestion {
+    /// What the model would save, or `None` when either side has no price.
+    #[must_use]
+    pub fn saving_micros(&self) -> Option<i64> {
+        match (self.current_micros, self.estimate_micros) {
+            (Some(current), Some(cheaper)) => Some(current.saturating_sub(cheaper)),
+            _ => None,
+        }
+    }
+}
+
+/// Returns a cheaper admissible model than `current`, when one exists.
+///
+/// A right-sizing suggestion is the same decision as a route, asked with the current model already
+/// chosen: the candidates are filtered by the same rules — grant, residency, capabilities, quality,
+/// budget — and the answer is the cheapest one that is not the current model and costs less. When
+/// the current model is unpriced, nothing is suggested: a suggestion needs two numbers to compare.
+#[must_use]
+pub fn suggest(
+    candidates: &[Candidate],
+    limits: &Limits,
+    disabled: &[String],
+    current: (&str, &str),
+) -> Option<Suggestion> {
+    let current_estimate = candidates
+        .iter()
+        .find(|candidate| candidate.provider == current.0 && candidate.model == current.1)
+        .and_then(|candidate| candidate.estimate(limits.input_tokens, limits.output_tokens));
+    let current_estimate = current_estimate?;
+    // The pin is the current model in this question, so it must not decide the answer.
+    let unpinned = Limits {
+        pin: None,
+        ..limits.clone()
+    };
+    let choice = choose(candidates, &unpinned, disabled).ok()?;
+    if choice.provider == current.0 && choice.model == current.1 {
+        return None;
+    }
+    let cheaper = choice.estimate_micros?;
+    if cheaper >= current_estimate {
+        return None;
+    }
+    Some(Suggestion {
+        provider: choice.provider,
+        model: choice.model,
+        estimate_micros: Some(cheaper),
+        current_micros: Some(current_estimate),
+        reason: choice.reason,
+    })
+}
+
+/// Builds the candidates one account may route to for a purpose on a day./// Builds the candidates one account may route to for a purpose on a day.
 ///
 /// The gate is [`crate::grants::permits`], not a copy of its rules: expiry, revocation, caps, team
 /// membership, and the owner's own rows are all answered there, and a router that re-implemented
@@ -254,6 +414,8 @@ pub async fn admitted(
                 model: model.clone(),
                 price: crate::prices::price_of(pool, &provider.id, model).await?,
                 local: is_loopback(&provider.base_url),
+                traits: crate::model_fit::traits_of(pool, &provider.id, model).await?,
+                residency: crate::residency::get(pool, &provider.id).await?,
                 remaining_micros: None,
             };
             match crate::grants::remaining_micros(
@@ -315,12 +477,10 @@ mod tests {
             provider_id: format!("id-{provider}"),
             provider: provider.to_owned(),
             model: model.to_owned(),
-            price: Some(Price {
-                input_micros_per_million: input,
-                output_micros_per_million: output,
-                discount_percent: 0,
-            }),
+            price: Some(Price::per_million(input, output)),
             local: false,
+            traits: None,
+            residency: None,
             remaining_micros: None,
         }
     }
@@ -332,6 +492,8 @@ mod tests {
             model: model.to_owned(),
             price: None,
             local: false,
+            traits: None,
+            residency: None,
             remaining_micros: None,
         }
     }
@@ -343,6 +505,8 @@ mod tests {
             model: model.to_owned(),
             price: None,
             local: true,
+            traits: None,
+            residency: None,
             remaining_micros: None,
         }
     }
@@ -356,6 +520,8 @@ mod tests {
         let limits = Limits {
             input_tokens: 1_000,
             output_tokens: 500,
+            requirement: crate::residency::Requirement::default(),
+            ..Limits::default()
         };
         let choice = choose(&candidates, &limits, &[]).unwrap();
         assert_eq!(choice.model, "small");
@@ -398,6 +564,8 @@ mod tests {
         let limits = Limits {
             input_tokens: 1_000,
             output_tokens: 1_000,
+            requirement: crate::residency::Requirement::default(),
+            ..Limits::default()
         };
         let choice = choose(&candidates, &limits, &[]).unwrap();
         assert_eq!(choice.provider, "ollama");
@@ -419,6 +587,8 @@ mod tests {
         let limits = Limits {
             input_tokens: 1_000,
             output_tokens: 1_000,
+            requirement: crate::residency::Requirement::default(),
+            ..Limits::default()
         };
         let choice = choose(&[rich.clone(), spent], &limits, &[]).unwrap();
         assert_eq!(choice.provider, "rich");
@@ -455,6 +625,8 @@ mod tests {
         let limits = Limits {
             input_tokens: 1000,
             output_tokens: 1000,
+            requirement: crate::residency::Requirement::default(),
+            ..Limits::default()
         };
         let choice = choose(&candidates, &limits, &[]).unwrap();
         assert_eq!(choice.model, "small", "the route ignored the cap");
@@ -477,6 +649,34 @@ mod tests {
     }
 
     #[test]
+    fn two_models_at_the_same_price_are_broken_by_how_well_the_price_is_known() {
+        // The same cost is not the same bet. A price the provider reported beats one an operator
+        // typed, which beats an unpriced model that only looks free because nobody said otherwise.
+        let reported = Candidate {
+            price: Some(crate::prices::Price {
+                confidence: crate::prices::Confidence::Reported,
+                ..crate::prices::Price::per_million(5, 5)
+            }),
+            ..priced("zulu", "same", 5, 5)
+        };
+        let typed = Candidate {
+            price: Some(crate::prices::Price {
+                confidence: crate::prices::Confidence::Unknown,
+                ..crate::prices::Price::per_million(5, 5)
+            }),
+            ..priced("alpha", "same", 5, 5)
+        };
+        for _ in 0..5 {
+            let choice =
+                choose(&[typed.clone(), reported.clone()], &Limits::default(), &[]).unwrap();
+            assert_eq!(
+                choice.provider, "zulu",
+                "the better-evidenced price lost the tie"
+            );
+        }
+    }
+
+    #[test]
     fn two_equal_prices_are_broken_the_same_way_every_time() {
         let candidates = [priced("beta", "same", 5, 5), priced("alpha", "same", 5, 5)];
         for _ in 0..5 {
@@ -493,6 +693,8 @@ mod tests {
         let limits = Limits {
             input_tokens: 1_000,
             output_tokens: 0,
+            requirement: crate::residency::Requirement::default(),
+            ..Limits::default()
         };
         let refused = choose(&candidates, &limits, &["id-off".to_owned()]).unwrap_err();
         let message = refused.message();
@@ -548,11 +750,7 @@ mod tests {
                 .unwrap()
                 .id,
             "big",
-            Price {
-                input_micros_per_million: 10_000_000,
-                output_micros_per_million: 10_000_000,
-                discount_percent: 0,
-            },
+            Price::per_million(10_000_000, 10_000_000),
         )
         .await
         .unwrap();
@@ -600,6 +798,8 @@ mod tests {
         let limits = Limits {
             input_tokens: 1_000,
             output_tokens: 1_000,
+            requirement: crate::residency::Requirement::default(),
+            ..Limits::default()
         };
         let choice = choose(&admitted.candidates, &limits, &admitted.disabled).unwrap();
         assert_eq!(choice.provider, "local", "the paid route beat the free one");
@@ -612,6 +812,167 @@ mod tests {
         assert_eq!(limits_for("hold").input_tokens, 1);
         assert_eq!(limits_for(&"a".repeat(4_000)).input_tokens, 1_000);
         assert_eq!(limits_for("hold").output_tokens, ASSUMED_REPLY_TOKENS);
+    }
+
+    #[test]
+    fn a_call_that_may_not_leave_a_region_never_routes_to_the_cheaper_one() {
+        // The cheapest model is in the wrong region. Price is checked after residency, so the
+        // cheaper one is not a candidate at all and the refusal names why.
+        let mut cheap = priced("cheap", "small", 1, 1);
+        cheap.residency = Some(crate::residency::Record {
+            region: "us".to_owned(),
+            no_training: true,
+            ..crate::residency::Record::default()
+        });
+        let mut dear = priced("dear", "big", 9, 9);
+        dear.residency = Some(crate::residency::Record {
+            region: "eu".to_owned(),
+            no_training: true,
+            ..crate::residency::Record::default()
+        });
+        let limits = Limits {
+            requirement: crate::residency::Requirement {
+                region: Some("eu".to_owned()),
+                no_training: true,
+            },
+            ..Limits::default()
+        };
+        let choice = choose(&[cheap.clone(), dear], &limits, &[]).unwrap();
+        assert_eq!(choice.provider, "dear");
+
+        // With the region requirement alone, the same provider is still excluded.
+        let refused = choose(
+            &[cheap],
+            &Limits {
+                requirement: crate::residency::Requirement {
+                    region: Some("eu".to_owned()),
+                    no_training: false,
+                },
+                ..Limits::default()
+            },
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            refused.message().contains("cheap/small") && refused.message().contains("\"us\""),
+            "{}",
+            refused.message()
+        );
+    }
+
+    #[test]
+    fn a_model_that_cannot_do_the_work_is_not_a_cheaper_option() {
+        // The cheapest model cannot call tools. Capability is asked before price, so it is not a
+        // candidate at all — a model that cannot do the work is not cheaper, it is wrong.
+        let mut cheap = priced("cheap", "small", 1, 1);
+        cheap.traits = Some(crate::model_fit::Traits {
+            capabilities: vec!["vision".to_owned()],
+            quality: 9,
+        });
+        let mut dear = priced("dear", "big", 9, 9);
+        dear.traits = Some(crate::model_fit::Traits {
+            capabilities: vec!["tools".to_owned()],
+            quality: 7,
+        });
+        let limits = Limits {
+            capabilities: vec!["tools".to_owned()],
+            ..Limits::default()
+        };
+        let choice = choose(&[cheap.clone(), dear.clone()], &limits, &[]).unwrap();
+        assert_eq!(choice.provider, "dear");
+
+        // A quality bar excludes the model below it, and names the number it read.
+        let refused = choose(
+            &[dear],
+            &Limits {
+                min_quality: 9,
+                ..Limits::default()
+            },
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            refused
+                .message()
+                .contains("quality 7 is below the bar of 9"),
+            "{}",
+            refused.message()
+        );
+        // A model with no traits satisfies no capability: a missing record is not a yes.
+        let mut bare = priced("bare", "plain", 1, 1);
+        bare.traits = None;
+        let refused = choose(&[bare], &limits, &[]).unwrap_err();
+        assert!(
+            refused.message().contains("cannot do tools"),
+            "{}",
+            refused.message()
+        );
+    }
+
+    #[test]
+    fn a_pin_wins_over_price_and_still_has_to_be_admissible() {
+        let candidates = [priced("cheap", "small", 1, 1), priced("dear", "big", 9, 9)];
+        let limits = Limits {
+            pin: Some(crate::model_fit::Pin {
+                provider: "dear".to_owned(),
+                model: "big".to_owned(),
+            }),
+            ..Limits::default()
+        };
+        let choice = choose(&candidates, &limits, &[]).unwrap();
+        assert_eq!(choice.provider, "dear");
+        assert_eq!(choice.reason, Reason::Pinned);
+        assert_eq!(choice.reason.as_str(), "pinned");
+
+        // A pin the grant or the budget does not admit is not a route: the pin is a request, and
+        // the ordinary rules still answer it.
+        let mut broke = priced("dear", "big", 10_000_000, 10_000_000);
+        broke.remaining_micros = Some(0);
+        let refused = choose(
+            &[broke],
+            &Limits {
+                input_tokens: 1_000,
+                pin: limits.pin.clone(),
+                ..Limits::default()
+            },
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            refused.message().contains("exceeds"),
+            "{}",
+            refused.message()
+        );
+    }
+
+    #[test]
+    fn a_suggestion_is_the_cheapest_admissible_model_that_costs_less_than_the_current_one() {
+        let candidates = [
+            priced("cheap", "small", 1_000_000, 1_000_000),
+            priced("dear", "big", 10_000_000, 10_000_000),
+            priced("middle", "mid", 5_000_000, 5_000_000),
+        ];
+        let limits = Limits {
+            input_tokens: 1_000,
+            ..Limits::default()
+        };
+        let suggestion = suggest(&candidates, &limits, &[], ("dear", "big")).expect("a suggestion");
+        assert_eq!(suggestion.provider, "cheap");
+        assert!(suggestion.saving_micros().unwrap() > 0, "{suggestion:?}");
+        // The cheapest model itself has nothing cheaper to suggest.
+        assert!(suggest(&candidates, &limits, &[], ("cheap", "small")).is_none());
+        // An unpriced current model has no number to compare, so nothing is suggested.
+        assert!(suggest(&candidates, &limits, &[], ("mystery", "unknown")).is_none());
+        // The pin is the current model in this question, so it cannot decide it.
+        let pinned = Limits {
+            pin: Some(crate::model_fit::Pin {
+                provider: "dear".to_owned(),
+                model: "big".to_owned(),
+            }),
+            ..limits
+        };
+        let suggestion = suggest(&candidates, &pinned, &[], ("dear", "big")).expect("a suggestion");
+        assert_eq!(suggestion.provider, "cheap");
     }
 
     #[test]

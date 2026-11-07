@@ -12183,6 +12183,38 @@ them, and it is now a question somebody can ask.
 
 
 
+#### 7.49.233 The price that did not say what it was
+
+A price row held three integers: two rates and a discount. That is enough to compute a charge and not enough to route on, because it cannot say *why* a number is low. A promotional rate and a permanent one were the same row, so the cheapest route could follow a discount that ends tomorrow; and a price an operator typed from a page last month looked exactly like one the provider reported through its own API.
+
+`model_prices` gained `free`, `discount_until`, `source`, and `confidence`, and the arithmetic uses all of them. A **free** price is a fact about the model — a local one, or a free tier — and not a rate of zero, so it costs nothing whatever its rates say; a row that sets `free` and a rate is refused as a contradiction rather than guessed at. A discount **past its end** does not apply, which is why [`Price::cost_micros_at`] takes the second: a route compares the price now, because a call made today is not charged next month's price. **Confidence** breaks ties: two models at the same cost are not the same bet, and the better-evidenced price wins before the name does.
+
+There is deliberately **no per-price free quota**. A quota is what a grant carries, and a second allowance on the price row would be a cap nobody checks.
+
+#### 7.49.234 The region nobody had written down
+
+Routing had one input besides price: whether the grant admitted the model. A provider's processing terms were not a column anywhere, so "send this to a model in the EU, and to nobody who trains on it" was a sentence in a policy document and not a filter the router could apply. It is now a row per provider — `region`, `no_training`, a `retention_hint` that is displayed and never parsed, and where the statement came from — and a requirement the route applies **before price**, because the cheapest model in a region the work may not leave is not a saving.
+
+The two ways to fail are two sentences. A provider with a record in the wrong region says so and names the region it read. A provider with **no record** says that: "no residency record, and this call requires one". They need different work — one needs a different provider, the other needs somebody to write the row — and an operator who reads the second sentence when the first is true goes looking for a typo.
+
+#### 7.49.235 Ten dollars of pennies
+
+Cost caps are a ceiling, not an alarm: a cap set high enough not to interrupt work is also high enough to hide a runaway loop until the month ends. `cost_anomaly` compares a day with the mean of the fourteen days before it and reports a day at three times that mean, once. The baseline is a mean over a bounded window rather than a median, because an operator can reproduce a mean with a calculator and this number leads to a decision about money. A **floor** of ten dollars is checked before the ratio: two cents against half a cent is four hundred percent and nothing anybody can act on. The report is a row keyed by `(provider, day)`, so the sweep that runs every few minutes reports a day once rather than waking somebody every five minutes.
+
+#### 7.49.236 The conversation that had no meter
+
+A conversation that grows past the window is either compacted or it fails, and nothing in the build measured one. `context` answers three questions: how many tokens a set of turns is estimated at (four bytes to a token, the rule the router already uses), what to do about it (fine below seventy percent, **suggest** from seventy, **must** from ninety), and what a compaction keeps — the leading system prompt because it is the instruction the conversation runs under, and the newest turns that fit, newest first so the budget is spent on what the conversation is about now. A turn is never split, and a conversation whose newest turn alone exceeds the budget keeps that turn anyway.
+
+The record is arithmetic — dropped count, token counts on both sides, the focus hint, and the roles kept — and not a model-written summary, because a summary written by a model costs the call it is trying to save and cannot be reviewed without another one. It is stored in `context_compactions` with the decision that caused it: `suggested`, `forced`, or `manual`.
+
+#### 7.49.237 The cheapest model that could not do the work
+
+Four statements were missing from routing and they are not the same kind of thing. **Capabilities and quality** are claims about a model (`model_traits`), and a model with no row satisfies no capability, because "nobody recorded it" is not "it has it". A **pin** (`model_pins`) is a request by scope — installation, user, project, the most specific winning — and it is not a permission: the grant, the residency requirement, and the budget are applied first, so a pin on a model the caller may not use is refused with the reason the grant gave, and a pin that is admissible wins without a price comparison and records the reason `pinned`. A **preference** (`model_preferences`) is the answer to a right-sizing suggestion, remembered by scope and task class; `allow` and `deny` apply once, `allow-always` and `deny-always` silence the class, and they are four values rather than a boolean because "no" and "never again" are different answers.
+
+Right-sizing itself is the same decision as a route asked with the current model already chosen: `suggest` filters by the same rules, then answers with the cheapest admissible model that is not the current one and costs less. An unpriced current model gets no suggestion, because a suggestion needs two numbers to compare, and a pin is ignored in the comparison because the pinned model *is* the current one in this question.
+
+**Proved on the command line, in one data directory.** A priced cloud model and a free local one, traits recorded for both: a route that requires `vision` excludes the local model; a route that requires quality eight does the same; an installation pin on the cloud model answers `pinned` and `--no-pin` answers `cheapest`; and after `fit prefer --decision deny-always`, a right-sizing suggestion for that task class is refused with the sentence the person's answer earned.
+
 #### 7.49.232 The freeze that reported the machine's load as its own result
 
 `scripts/check.sh` went red once in `freeze::tests::a_missing_cgroup_file_still_freezes_the_group`, passed alone, and passed again in two full runs. That is the profile of a flake, and it was not one: the test asserts a real property and the code under it answered the wrong question.

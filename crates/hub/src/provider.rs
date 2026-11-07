@@ -475,11 +475,7 @@ mod tests {
             store.pool(),
             &provider.id,
             "qwen3-coder",
-            aerie_store::prices::Price {
-                input_micros_per_million: 1_000_000,
-                output_micros_per_million: 2_000_000,
-                discount_percent: 0,
-            },
+            aerie_store::prices::Price::per_million(1_000_000, 2_000_000),
         )
         .await
         .unwrap();

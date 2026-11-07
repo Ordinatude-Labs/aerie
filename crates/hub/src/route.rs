@@ -144,11 +144,7 @@ mod tests {
             store.pool(),
             &cloud.id,
             "big",
-            aerie_store::prices::Price {
-                input_micros_per_million: 10_000_000,
-                output_micros_per_million: 10_000_000,
-                discount_percent: 0,
-            },
+            aerie_store::prices::Price::per_million(10_000_000, 10_000_000),
         )
         .await
         .unwrap();
