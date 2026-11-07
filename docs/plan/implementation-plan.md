@@ -4453,6 +4453,8 @@ notification channel, and where fuzzing runs — are decided in
 | 236 | The Phase 7 optional track had fourteen work packages and no status, so a reader could not tell that nine of them were never built, and that the secret broker and the secret providers were already delivered under Phase 4 and the scheduler under Phase 9. | The issue's premise was that nothing of the track was built, and the audit found otherwise: `crates/store/src/secret_leases.rs` and `crates/hub/src/secret_leases.rs` are the lease broker with a lifetime of at most an hour, one delivery, one use, and `/v1/secrets/request`; the eleven provider kinds behind `crates/hub/src/secret_provider.rs` plus `aerie-hub inject` are the provider package minus the KeePass write ADR 0026 excludes; `crates/hub/src/scheduler.rs` with `crates/store/src/schedules.rs` gives the routines package a cron rule in an IANA zone, idempotent firing, pause and resume, a run limit, and auto-pause after three failures; `crates/hub/src/poll.rs` and `hooks.rs` give the connector package its inbound poll with a cursor and a sealed credential; and `crates/mcp/src/manifest.rs` reserves the two domain-pack kinds. The other nine have no bot, squad, squad role, agent message frame, supervisor, task board, versioned workspace, memory store, handoff record, lab inventory, resource lock, outbound connector, integrator queue, standing-rules engine, or page. `docs/plan/phases.md` now has a Phase 7 status table, [ADR 0028](../decisions/0028-phase-7-track-dropped.md) records the decision to drop the track for 1.0, and five pages that described squads, messaging, memory, or domain packs now say it is dropped. | 7.49.208 |
 | 237 | Phase 11 promised an Android and iOS client that no host here can build, and three pages still named a mobile client or a Phase 11 device after the track had no evidence behind it. | The check: no `capacitor` or `cordova` in `ui/package.json` or `ui/pnpm-lock.yaml`; no `android/`, `ios/`, or `capacitor.config.*`; `command -v sdkmanager`, `adb`, `gradle`, `javac`, `xcodebuild`, `xcrun`, and `pod` all find nothing; `rustup target list --installed` prints only `x86_64-unknown-linux-gnu`; `grep -rn '\"device\.' crates/` exits 1; and no push transport or device-token table exists. [ADR 0029](../decisions/0029-mobile-track-dropped.md) drops the track for 1.0 and makes the hub page the supported phone client, `docs/plan/phases.md` gains a Phase 11 status section of `not built` rows, `docs/features/mobile.md` and the `docs/README.md` row say what a phone gets instead, `docs/operations/notifications.md` cites the record for `push`, and the `push` refusal string in `crates/store/src/notification_channels.rs` and its test now say "dropped for this version (ADR 0029)" instead of naming a phase that will not arrive. The pages claim no PWA, because the page has no media query, no safe-area inset, no manifest, and no phone-width test. | 7.49.209 |
 | 238 | A failing smoke run left its hub and agent alive, and the next gate reported the SQLite lock they held as `database is locked` on a tree that was fine. | `smoke.sh` registered `trap cleanup EXIT INT TERM` and then `trap on_exit EXIT`, and a second `EXIT` trap replaces the first, so `cleanup` never ran: the run printed where it stopped and left its processes behind. Nine were alive at once, the oldest two days old, and the gate then failed twice at `smoke.sh: grant proc.pty …` with `(code: 517) database is locked`, which is indistinguishable from a real storage bug. `smoke.sh` now has one `EXIT` handler that reports and then cleans up, with `INT`/`TERM` named separately and a flag so the sentence prints once. `scripts/stale-guard.sh` refuses to start the gate while a process named `aerie-hub` or `aerie-agent` holds a temporary data directory, naming each pid and the `kill` line, with `AERIE_ALLOW_STALE=1` to continue; `scripts/stale-guard-test.sh` proves the refusal, the message, the escape hatch, the ignore of a real installation, and the clean pass, and `scripts/check.sh` runs both first. Verified by interrupting a smoke run at 60 s: the guard reports nothing afterwards. | 7.49.210 |
+| 239 | The desktop row was closed on a false premise: it measured GTK and WebKit, which only Tauri needs, and concluded that no desktop application could be built here; and the hub could not be embedded because it was a binary only. | `pkg-config x11` returns 1.8.7 and `xcb` 1.15, `DISPLAY=:0` exists with two render nodes, `cargo add winit && cargo build` finishes in 59 s, and slint with `backend-winit` and `renderer-software` builds in 3 m 50 s and opens a 1200x800 window (`xwininfo`). `crates/hub/src/lib.rs` exposes the 43 modules as a library so a front end can start the hub in its own process; `crates/desktop` is `aerie-desktop`, one Slint window with the five surfaces and no webview, and `crates/desktop/src/hub.rs` starts the hub on loopback and reads `/setup` over that API. Verified on `:0`: the window reads "hub 127.0.0.1:46761 · no owner yet: this is the first run · data /home/rmarrs/.local/share/aerie", which matches `GET /setup`. [ADR 0030](../decisions/0030-native-desktop-app.md) supersedes ADR 0024. | 7.49.211 |
+| 240 | The desktop smoke check searched the window tree for any window titled `Aerie`, so it could pass a binary that never drew one, and three such windows from an earlier run were already on the display. | The check passed in zero seconds against `/bin/true`. It now records the windows present before the start, requires a window that was not there, and requires `_NET_WM_PID` to be the process it started; the refusal is proved with `/bin/true` and the message says the process exited before it drew a window. `installer/desktop/build.sh` builds `aerie-desktop` and refuses when the build produces no binary, stages one tree, and makes a `.deb` (6.8 MB), an `.rpm` (8.5 MB), and an AppImage (9.0 MB) from it, so the three cannot drift. Dependencies are measured: `ldd` on the built binary, mapped soname by soname, and an unknown soname stops the build; the list is fontconfig, freetype, expat, zlib, bzip2, libpng, and brotli, with no GL, EGL, GTK, or WebKit. `appimagetool` is fetched from its official release with a recorded SHA-256 and asked for its version before it packages anything. | 7.49.212 |
 
 
 
@@ -12149,6 +12151,40 @@ them, and it is now a question somebody can ask.
 
 
 
+
+#### 7.49.212 Three packages from one tree
+
+The desktop application had no Linux artefact. The only Linux packaging in the tree, `installer/linux/`, installs
+`aerie-hub`, `aerie-agent`, and `aerie-install` with two systemd units and a data directory under `/var/lib`. ADR 0030
+makes the application the primary surface and makes the hub something the application starts for itself, so that tree
+is the wrong shape for it, and a second tree is the honest answer. `installer/desktop/build.sh` builds the binary from
+this workspace, stages one tree, and makes a `.deb`, an `.rpm`, and an AppImage from it, so the three cannot drift.
+
+**The dependencies are a measurement.** The script runs `ldd` on the binary it has just built, prints the answer, and
+maps each soname to a Debian name and an RPM name; a soname it does not know stops the build rather than producing a
+package that installs and then fails to start. The minimum glibc comes from the highest `GLIBC_` symbol version in
+`objdump -T`, which on this host is 2.39. The list names the one thing that surprises a reader: fontconfig, freetype,
+expat, zlib, bzip2, libpng, and brotli, because Slint's text stack resolves fonts through fontconfig. There is no GL,
+EGL, GTK, or WebKit in it, which is what ADR 0030 promised and what ADR 0024 assumed was impossible.
+
+**No unit is installed, and the packages say so where an operator would look.** The application starts its own hub on
+`127.0.0.1`, so a unit would be a second hub with a second data directory, and it would put back the command line that
+ADR 0030 removed. The icon is drawn by `installer/desktop/make-icon.py` from the panel colour in `app.slint`, so it is a
+build output with provenance rather than a blob. `appimagetool` is not installed here, so the script fetches the official
+continuous build into `dist/desktop`, records its SHA-256, asks it for its version before it packages anything, and
+reuses the copy next time.
+
+**The check is the window, and its first version was wrong in a way this plan has recorded before.** A process that
+starts and draws nothing has not started, and an exit code cannot tell the difference. The first version searched the
+window tree for any window titled `Aerie` — and this display already held three, left by an earlier debug run, so the
+check passed in zero seconds without the new process drawing anything. It now records the windows before the start,
+requires one that was not there, and requires `_NET_WM_PID` to be the process it started. `/bin/true` fails it, and the
+message says the process exited before it drew a window.
+
+**What is not proved is written down instead of implied.** Nothing is signed, no test installs a package, the RPM
+requirement names were read back with `rpm -qpR` and never resolved by `dnf`, and the AppImage carries no AppStream
+metadata, which `appimagetool` reports as a warning. The version is `0.0.0` because `Cargo.toml` says so; when the
+workspace version moves, all three artefacts move with it, because all three read it from the same place.
 
 #### 7.49.210 The trap that replaced the trap
 
