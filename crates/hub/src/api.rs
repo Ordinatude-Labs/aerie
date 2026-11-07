@@ -325,6 +325,23 @@ pub trait Api: Send + Sync {
     fn provider_forward(&self) -> Option<(&str, &str)> {
         None
     }
+
+    /// Returns where a routed pass-through request goes, or `None` when this hub cannot route.
+    ///
+    /// Pass-through forwards rather than planning, so the model that answers is the provider's and
+    /// the hub only chooses the destination. That still needs the router: a pass-through hub with
+    /// several providers has one configured and no way for `auto` to mean anything else.
+    fn routed_forward(
+        &self,
+        _user_id: &str,
+        _prompt: &str,
+    ) -> impl Future<Output = Result<crate::route::Routed>> + Send {
+        async {
+            Err(AerieError::Config(
+                "this hub cannot route; it has no data directory or no store".to_owned(),
+            ))
+        }
+    }
 }
 
 /// The production implementation: the store for keys and the provider for
@@ -478,12 +495,7 @@ impl Api for Hub {
         }))
     }
 
-    async fn ask(
-        &self,
-        user_id: &str,
-        prompt: &str,
-        model: Option<&str>,
-    ) -> Result<Answered> {
+    async fn ask(&self, user_id: &str, prompt: &str, model: Option<&str>) -> Result<Answered> {
         if model == Some(crate::route::AUTO) {
             return self.ask_routed(user_id, prompt).await;
         }
@@ -599,6 +611,30 @@ impl Api for Hub {
         self.config
             .as_ref()
             .map(|config| (config.base_url.as_str(), config.api_key.expose()))
+    }
+
+    /// Chooses a provider for a pass-through request from the caller's grants.
+    ///
+    /// The credential comes from the row the router chose, not from the configured provider: the
+    /// call is charged to the account the grant admits and must be made with the key that pays.
+    async fn routed_forward(&self, user_id: &str, prompt: &str) -> Result<crate::route::Routed> {
+        let Some(data_dir) = self.data_dir.as_ref() else {
+            return Err(AerieError::Config(
+                "a routed call needs the hub data directory, because the credential of the chosen \
+                 provider is sealed with the master key that lives there"
+                    .to_owned(),
+            ));
+        };
+        let day = crate::cli::utc_day(aerie_core::now_unix());
+        crate::route::choose(
+            &self.pool,
+            data_dir,
+            user_id,
+            aerie_store::grants::Purpose::General,
+            &day,
+            &aerie_store::routing::limits_for(prompt),
+        )
+        .await
     }
 
     fn running_provider(&self) -> Option<(&str, &str)> {
@@ -2246,7 +2282,10 @@ async fn chat<A: Api>(
     // key never picks a destination. The machine header does not apply: the hub runs
     // nothing here, so there is no machine to narrow.
     let response = if pass_through {
-        forward(state, body).await
+        match destination(state, &caller, body).await {
+            Ok(destination) => forward(&destination, body).await,
+            Err(refusal) => refusal,
+        }
     } else {
         if let Err(response) = machine_scope(&caller, headers) {
             return response;
@@ -3099,7 +3138,10 @@ async fn turn<A: Api>(state: &A, user_id: &str, body: &[u8]) -> Response {
 
     // A routed turn does not know which model will answer until it has answered, so the reply
     // names the model that did rather than the one the hub is configured with.
-    match state.ask(user_id, &prompt, requested_model(body).as_deref()).await {
+    match state
+        .ask(user_id, &prompt, requested_model(body).as_deref())
+        .await
+    {
         Ok(answered) => {
             let Answered {
                 reply,
@@ -3367,24 +3409,110 @@ fn usage(usage: aerie_llm::TokenUsage) -> aerie_openai_api::Usage {
     aerie_openai_api::Usage::new(usage.input_tokens, usage.output_tokens)
 }
 
-/// Forwards one chat request to the configured provider and returns its answer.
+/// Where one pass-through request goes, and as which model.
+struct Destination {
+    /// The provider's base URL.
+    base_url: String,
+    /// The key to send. It is the configured provider's or the routed row's, never the client's.
+    key: String,
+    /// The model the provider is asked for, or `None` to send the client's own choice.
+    ///
+    /// It is `Some` only for `auto`, where the hub chose and the client's word is not a model name.
+    /// A named model is forwarded unchanged: the provider is the authority on which model names
+    /// exist, and a hub that rewrote one would answer with a different model under a name the client
+    /// did not ask for.
+    model: Option<String>,
+}
+
+/// Returns the destination a pass-through request goes to, or the refusal.
 ///
-/// The body goes unchanged, so the client's model, messages, tools, and stream flag
-/// are the provider's problem. The hub's key is the only credential the provider
-/// sees, and the client's key is never forwarded.
-///
-/// A client that asked for `stream: true` receives the provider's bytes as they
-/// arrive, so the first token reaches the client when the provider made it. Every
-/// other request is buffered and answered at once.
-async fn forward<A: Api>(state: &A, body: &[u8]) -> Response {
-    let Some((base_url, key)) = state.provider_forward() else {
-        return error_response(
+/// `auto` routes, and the model it chose is written into the body because `auto` is an instruction
+/// and not a model name. Anything else is the configured provider with the body as the client sent
+/// it: ADR 0013 says the client selects no provider, and it says nothing about the model the
+/// provider is asked for, so the provider remains the authority on its own model names.
+async fn destination<A: Api>(
+    state: &A,
+    caller: &Caller,
+    body: &[u8],
+) -> std::result::Result<Destination, Response> {
+    if requested_model(body).as_deref() == Some(crate::route::AUTO) {
+        let prompt = last_user_content(body).unwrap_or_default();
+        return match state.routed_forward(&caller.user_id, &prompt).await {
+            Ok(routed) => Ok(Destination {
+                base_url: routed.config.base_url.clone(),
+                key: routed.config.api_key.expose().to_owned(),
+                model: Some(routed.config.model.clone()),
+            }),
+            Err(AerieError::PolicyDenied(message)) => {
+                Err(error_response(ApiErrorCode::PolicyDenied, message))
+            }
+            Err(error) => Err(error_response(ApiErrorCode::Internal, error.message())),
+        };
+    }
+    match state.provider_forward() {
+        Some((base_url, key)) => Ok(Destination {
+            base_url: base_url.to_owned(),
+            key: key.to_owned(),
+            model: None,
+        }),
+        None => Err(error_response(
             ApiErrorCode::Internal,
             "this hub has no model provider, so it cannot pass a request through",
-        );
+        )),
+    }
+}
+
+/// Returns the text of the last user message in a body, or `None`.
+///
+/// The router estimates a call from its prompt, so a pass-through request has to be read far enough
+/// to find one. A body that does not parse gives `None`, and the estimate is then the size of an
+/// empty prompt rather than a refusal: the provider judges the body, not the hub.
+fn last_user_content(body: &[u8]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let messages = value.get("messages")?.as_array()?;
+    messages
+        .iter()
+        .rev()
+        .find(|message| message.get("role").and_then(|role| role.as_str()) == Some("user"))
+        .and_then(|message| message.get("content").and_then(|content| content.as_str()))
+        .map(str::to_owned)
+}
+
+/// Returns a body whose model is the one the destination serves.
+///
+/// A body that is not a JSON object is sent as it is: the hub has nothing to correct, and the
+/// provider's own complaint is the better message.
+fn set_model(body: &[u8], model: &str) -> Vec<u8> {
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return body.to_vec();
     };
-    let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
-    let authorization = format!("Bearer {key}");
+    if !value.is_object() {
+        return body.to_vec();
+    }
+    value["model"] = serde_json::Value::String(model.to_owned());
+    serde_json::to_vec(&value).unwrap_or_else(|_| body.to_vec())
+}
+
+/// Forwards one chat request to its destination and returns the answer.
+///
+/// The body goes as the client sent it, except when the destination names a model: that happens only
+/// for `auto`, where the hub chose and the client's word was an instruction. The hub's chosen key is
+/// the only credential the provider sees, and the client's key is never forwarded.
+///
+/// A client that asked for `stream: true` receives the provider's bytes as they arrive, so the first
+/// token reaches the client when the provider made it. Every other request is buffered and answered
+/// at once.
+async fn forward(destination: &Destination, body: &[u8]) -> Response {
+    let url = format!(
+        "{}/chat/completions",
+        destination.base_url.trim_end_matches('/')
+    );
+    let authorization = format!("Authorization: Bearer {}", destination.key);
+    let chosen = destination
+        .model
+        .as_deref()
+        .map(|model| set_model(body, model));
+    let body = chosen.as_deref().unwrap_or(body);
     // The answer's content type follows the request: a client that asked to stream
     // gets the provider's event stream back with the type that says so, even though
     // this build buffers it.
@@ -4068,12 +4196,7 @@ mod tests {
             }))
         }
 
-        async fn ask(
-            &self,
-            user_id: &str,
-            prompt: &str,
-            _model: Option<&str>,
-        ) -> Result<Answered> {
+        async fn ask(&self, user_id: &str, prompt: &str, _model: Option<&str>) -> Result<Answered> {
             self.prompts
                 .lock()
                 .unwrap()
@@ -6233,10 +6356,125 @@ mod tests {
             request.contains(r#""content":"hi""#),
             "the client's body goes unchanged: {request}"
         );
+        // A named model is forwarded as it is: the provider is the authority on its own model names,
+        // and a hub that substituted one would answer under a name the client did not ask for.
+        assert!(
+            request.contains(r#""model":"ignored""#),
+            "the client's model name did not reach the provider: {request}"
+        );
         assert!(
             !request.contains(r#""stream""#),
             "a request that does not stream is not made to: {request}"
         );
+    }
+
+    #[tokio::test]
+    async fn an_auto_pass_through_routes_and_forwards_to_the_provider_it_chose() {
+        // The provider stands in for the model server: it records what it was asked and answers.
+        let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider_address = provider.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(String::new()));
+        let recorded = Arc::clone(&seen);
+        tokio::spawn(async move {
+            let (mut stream, _) = provider.accept().await.unwrap();
+            let mut buffer = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let count = stream.read(&mut chunk).await.unwrap();
+                if count == 0 {
+                    break;
+                }
+                buffer.extend_from_slice(&chunk[..count]);
+                if let Some(end) = head_end(&buffer) {
+                    let length = content_length(&buffer[..end]).unwrap_or(0);
+                    if buffer.len() >= end + length {
+                        break;
+                    }
+                }
+            }
+            *recorded.lock().unwrap() = String::from_utf8_lossy(&buffer).into_owned();
+            let body = r#"{"id":"routed-1","choices":[{"index":0,"message":{"role":"assistant","content":"from the routed provider"}}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        // A store with the installation's own provider row, and the master key that opens it.
+        let dir = tempfile::tempdir().unwrap();
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        let owner =
+            aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+                .await
+                .unwrap();
+        let user = owner.user_id.to_string();
+        aerie_store::secret_store::MasterKey::from_bytes([41u8; 32])
+            .write_new(&dir.path().join("master.key"))
+            .unwrap();
+        let sealer = aerie_store::secret_store::SecretStore::new(
+            &aerie_store::secret_store::MasterKey::from_bytes([41u8; 32]),
+        )
+        .unwrap();
+        aerie_store::providers::add(
+            store.pool(),
+            Some(&user),
+            "laptop",
+            aerie_store::providers::Kind::OpenAICompatible,
+            &format!("http://{provider_address}"),
+            &sealer.seal("the-routed-key").unwrap(),
+            &["llama".to_owned()],
+        )
+        .await
+        .unwrap();
+        let issued = aerie_store::api_keys::issue_with(store.pool(), &user, "window", false)
+            .await
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let hub = std::sync::Arc::new(Hub::new(
+            store.pool().clone(),
+            None,
+            0,
+            Some(dir.path().to_path_buf()),
+        ));
+        tokio::spawn(serve_listener(
+            listener,
+            hub,
+            None,
+            Arc::new(Options {
+                pass_through: true,
+                ..Options::default()
+            }),
+        ));
+
+        // The window's own request: `auto`, because it does not know which model will answer.
+        let body =
+            br#"{"model":"auto","messages":[{"role":"user","content":"which model answers?"}]}"#;
+        let (status, answer) = send(
+            address,
+            &head("POST", CHAT_PATH, Some(&issued.token), body.len()),
+            body,
+        )
+        .await;
+        assert_eq!(status, 200, "the routed provider's answer: {answer}");
+        assert_eq!(answer["id"], "routed-1");
+
+        let request = seen.lock().unwrap().clone();
+        assert!(
+            request.contains(r#""model":"llama""#),
+            "the routed model was not asked for: {request}"
+        );
+        assert!(
+            request.contains("the-routed-key"),
+            "the routed provider's own key was not used: {request}"
+        );
+        assert!(
+            !request.contains(&issued.token),
+            "the client's key reached the provider: {request}"
+        );
+        store.close().await;
     }
 
     #[tokio::test]
@@ -7825,11 +8063,7 @@ mod tests {
     /// installation has: its providers are rows, not environment variables.
     async fn routing_hub(
         data_dir: Option<PathBuf>,
-    ) -> (
-        aerie_store::Store,
-        std::sync::Arc<Hub>,
-        String,
-    ) {
+    ) -> (aerie_store::Store, std::sync::Arc<Hub>, String) {
         let store = aerie_store::Store::open_memory().await.unwrap();
         let owner =
             aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")

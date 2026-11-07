@@ -304,9 +304,14 @@ pub async fn permits(
     // caller does not own is reachable only through a grant. That is why the lookup
     // is by name and not by the caller's own rows: the grant is the permission, so a
     // provider the caller cannot see anywhere else is still usable here.
+    //
+    // A provider with no owner is the *installation's*, which every enabled account can see
+    // (`providers::list` says so) and which ADR 0013 makes the hub's own key. Requiring a grant for
+    // it refused every call to the provider the desktop's first run writes, because that row has no
+    // owner to grant from.
     let own = sqlx::query_scalar::<_, String>(
-        "SELECT id FROM model_providers WHERE name = $1 AND owner_user_id = $2 \
-         AND enabled = 1 LIMIT 1",
+        "SELECT id FROM model_providers WHERE name = $1 AND (owner_user_id = $2 OR owner_user_id IS NULL) \
+         AND enabled = 1 ORDER BY owner_user_id IS NULL, id LIMIT 1",
     )
     .bind(provider_name)
     .bind(user_id)
@@ -844,6 +849,61 @@ mod tests {
             tokens_per_month: None,
             micros_per_month: None,
         }
+    }
+
+    #[tokio::test]
+    async fn the_installation_provider_needs_no_grant_and_another_accounts_does() {
+        let f = fixture().await;
+        // The row a first run writes has no owner: it is the installation's provider, which every
+        // enabled account can see and which ADR 0013 makes the hub's own key. It was refused, which
+        // made the desktop's own chat fail with "no grant names the model".
+        let installation = crate::providers::add(
+            f.store.pool(),
+            None,
+            "everyone",
+            crate::providers::Kind::OpenAICompatible,
+            "http://127.0.0.1:11434",
+            "",
+            &["llama".to_owned()],
+        )
+        .await
+        .unwrap();
+        let permitted = permits(
+            f.store.pool(),
+            &f.grantee,
+            "everyone",
+            "llama",
+            Purpose::General,
+            DAY,
+        )
+        .await
+        .expect("the installation provider is not refused");
+        assert_eq!(permitted.provider_id, installation);
+        // It has no grant, so there is nothing to charge: an empty identifier is what the call path
+        // reads to decide the call is the hub's own.
+        assert!(
+            permitted.id.is_empty(),
+            "the installation provider has no grant"
+        );
+
+        // Another account's provider is still reachable only through a grant, which is the rule the
+        // installation case must not weaken.
+        let refused = permits(
+            f.store.pool(),
+            &f.grantee,
+            "mine",
+            "qwen3-max",
+            Purpose::General,
+            DAY,
+        )
+        .await
+        .expect_err("an ungranted model of another owner was permitted");
+        assert!(
+            refused.message().contains("qwen3-max"),
+            "{}",
+            refused.message()
+        );
+        f.store.close().await;
     }
 
     #[tokio::test]

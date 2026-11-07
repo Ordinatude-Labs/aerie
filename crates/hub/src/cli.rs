@@ -1884,7 +1884,9 @@ pub enum ProjectAction {
 /// API key actions.
 #[derive(Debug, Subcommand)]
 pub enum ApiKeyAction {
-    /// Issue a key for the owner and print the token once.
+    /// Issue a key for an account and print the token once.
+    ///
+    /// The token prints once and the hub keeps no copy of it.
     New {
         /// A label, so a user can tell two keys apart.
         #[arg(long)]
@@ -1892,7 +1894,8 @@ pub enum ApiKeyAction {
         /// Give the key the admin role, so it may read `/admin/*` for the interface.
         #[arg(long)]
         admin: bool,
-        /// The account the key spends for. Defaults to the owner.
+        /// The account the key spends for. Defaults to the account this command acts as
+        /// (`--as`), which is the owner.
         #[arg(long)]
         user: Option<String>,
     },
@@ -3069,7 +3072,10 @@ impl Cli {
             }
             Command::Key { action } => run_key(&data_dir, action, &store).await,
             Command::Project { action } => run_project(store.pool(), action).await,
-            Command::ApiKey { action } => run_api_key(store.pool(), action).await,
+            Command::ApiKey { action } => {
+                let actor = acting_account(store.pool(), acting_as.as_deref()).await?;
+                run_api_key(store.pool(), action, &actor.id.to_string()).await
+            }
             Command::Policy { action } => run_policy(store.pool(), action).await,
             Command::Artefact { action } => run_artefact(store.pool(), action).await,
             Command::Cancel { job } => {
@@ -4455,21 +4461,23 @@ async fn run_provider_rows(
                 input_tokens: tokens_in,
                 output_tokens: tokens_out,
             };
-            let choice =
-                match aerie_store::routing::choose(&admitted.candidates, &limits, &admitted.disabled)
-                {
-                    Ok(choice) => choice,
-                    // A refusal that lists only what the choice excluded would hide the models the
-                    // grants refused before the choice was reached.
-                    Err(error) if admitted.refused.is_empty() => return Err(error),
-                    Err(error) => {
-                        return Err(AerieError::PolicyDenied(format!(
-                            "{}; {}",
-                            error.message(),
-                            admitted.refused.join("; ")
-                        )));
-                    }
-                };
+            let choice = match aerie_store::routing::choose(
+                &admitted.candidates,
+                &limits,
+                &admitted.disabled,
+            ) {
+                Ok(choice) => choice,
+                // A refusal that lists only what the choice excluded would hide the models the
+                // grants refused before the choice was reached.
+                Err(error) if admitted.refused.is_empty() => return Err(error),
+                Err(error) => {
+                    return Err(AerieError::PolicyDenied(format!(
+                        "{}; {}",
+                        error.message(),
+                        admitted.refused.join("; ")
+                    )));
+                }
+            };
             append_audit(
                 pool,
                 Some(actor),
@@ -10327,14 +10335,16 @@ async fn run_project(pool: &sqlx::AnyPool, action: ProjectAction) -> Result<()> 
 }
 
 /// Runs an API key action.
-async fn run_api_key(pool: &sqlx::AnyPool, action: ApiKeyAction) -> Result<()> {
+async fn run_api_key(pool: &sqlx::AnyPool, action: ApiKeyAction, actor: &str) -> Result<()> {
     match action {
         ApiKeyAction::New { label, admin, user } => {
-            // A key spends for an account, so the account is the one that is
-            // named. With one account the owner is the only answer, and that is
-            // the default.
+            // A key spends for an account, so the account is the one that is named. `--user` names
+            // another account; with no `--user` the account is the one this command acts as, which
+            // is the owner by default. Reading the owner here instead made `--as rev apikey new`
+            // issue a key for the *owner* while the audit row said rev, which is a key that spends
+            // for somebody other than the account the operator named.
             let user_id = match user {
-                None => current_owner(pool).await?.user_id.to_string(),
+                None => actor.to_owned(),
                 Some(name) => {
                     let account = aerie_store::users::get(pool, &name)
                         .await?
@@ -13900,6 +13910,57 @@ mod budget_tests {
                 .await
                 .unwrap();
         assert_eq!(unused, 1);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_key_issued_as_another_account_spends_for_that_account() {
+        let store = Store::open_memory().await.unwrap();
+        let owner = bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let member = aerie_store::users::create(
+            store.pool(),
+            "rev",
+            "a long password 2",
+            aerie_store::users::Role::Member,
+        )
+        .await
+        .unwrap();
+        // `--as rev apikey new` with no `--user`: the key must spend for rev. The handler used to
+        // read the owner here, which issued a key for the owner while the audit row said rev — a
+        // key that spends for an account the operator did not name.
+        run_api_key(
+            store.pool(),
+            ApiKeyAction::New {
+                label: "rev-key".to_owned(),
+                admin: false,
+                user: None,
+            },
+            &member.id.to_string(),
+        )
+        .await
+        .unwrap();
+        let keys = aerie_store::api_keys::list(store.pool()).await.unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].owner.as_deref(), Some("rev"));
+
+        // `--user` still names an account other than the actor, which is how an owner issues a key
+        // for somebody else.
+        run_api_key(
+            store.pool(),
+            ApiKeyAction::New {
+                label: "for-rev".to_owned(),
+                admin: false,
+                user: Some("rev".to_owned()),
+            },
+            &owner.user_id.to_string(),
+        )
+        .await
+        .unwrap();
+        let keys = aerie_store::api_keys::list(store.pool()).await.unwrap();
+        assert_eq!(keys.len(), 2);
+        assert!(keys.iter().all(|key| key.owner.as_deref() == Some("rev")));
         store.close().await;
     }
 }

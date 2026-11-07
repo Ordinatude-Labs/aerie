@@ -64,20 +64,20 @@ pub async fn choose(
     limits: &Limits,
 ) -> Result<Routed> {
     let admitted = aerie_store::routing::admitted(pool, user_id, purpose, day).await?;
-    let choice = match aerie_store::routing::choose(&admitted.candidates, limits, &admitted.disabled)
-    {
-        Ok(choice) => choice,
-        // The refusals that never became candidates are part of the answer: a caller whose every
-        // model was refused by the grant gate needs those sentences, not "no model".
-        Err(error) if admitted.refused.is_empty() => return Err(error),
-        Err(error) => {
-            return Err(AerieError::PolicyDenied(format!(
-                "{}; {}",
-                error.message(),
-                admitted.refused.join("; ")
-            )));
-        }
-    };
+    let choice =
+        match aerie_store::routing::choose(&admitted.candidates, limits, &admitted.disabled) {
+            Ok(choice) => choice,
+            // The refusals that never became candidates are part of the answer: a caller whose every
+            // model was refused by the grant gate needs those sentences, not "no model".
+            Err(error) if admitted.refused.is_empty() => return Err(error),
+            Err(error) => {
+                return Err(AerieError::PolicyDenied(format!(
+                    "{}; {}",
+                    error.message(),
+                    admitted.refused.join("; ")
+                )));
+            }
+        };
     let provider = aerie_store::providers::by_id(pool, &choice.provider_id).await?;
     let sealed = aerie_store::providers::sealed_credential_of(pool, &provider.id).await?;
     let key = match sealed {
@@ -111,14 +111,10 @@ mod tests {
     async fn fixture() -> (tempfile::TempDir, Store, String) {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("aerie.db")).await.unwrap();
-        let owner = aerie_store::bootstrap_owner(
-            store.pool(),
-            "owner",
-            "a long password 1",
-            "Default",
-        )
-        .await
-        .unwrap();
+        let owner =
+            aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Default")
+                .await
+                .unwrap();
         let user = owner.user_id.to_string();
         aerie_store::secret_store::MasterKey::from_bytes([31u8; 32])
             .write_new(&dir.path().join("master.key"))
@@ -200,7 +196,11 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(refused.message().contains("no model provider"), "{}", refused.message());
+        assert!(
+            refused.message().contains("no model provider"),
+            "{}",
+            refused.message()
+        );
         store.close().await;
     }
 

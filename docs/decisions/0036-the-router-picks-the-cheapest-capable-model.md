@@ -73,6 +73,11 @@ cheaper model widen what an account may reach.
 - A key's model scope still applies before the route: an API key limited to a list of models must
   name `auto` to use it, which is a change an operator makes deliberately rather than one a key
   inherits.
+- A **pass-through** listener routes too, and only for `auto`. The chosen provider's own credential is
+  used and the chosen model is written into the body, because `auto` is an instruction and not a
+  model name. Every other body is forwarded as the client sent it: the provider is the authority on
+  its own model names. The desktop window sends `auto`, because it is the one caller that cannot know
+  which model an installation serves.
 - A routed turn is charged to the grant that admitted it, and the `routing.decided` row is written
   after the reply. Proving it took a member, a team grant, and a real HTTP provider: the member's
   call was answered by the owner's provider, spent the owner's credential, and left one

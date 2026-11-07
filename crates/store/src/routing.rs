@@ -64,7 +64,8 @@ impl Candidate {
         if self.local {
             return Some(0);
         }
-        self.price.map(|price| price.cost_micros(input_tokens, output_tokens))
+        self.price
+            .map(|price| price.cost_micros(input_tokens, output_tokens))
     }
 }
 
@@ -147,11 +148,7 @@ pub struct Choice {
 /// Returns [`AerieError::PolicyDenied`] when the limit admits nothing, and the message names every
 /// candidate with the reason it was excluded. A refusal that says "no model" and stops is the one
 /// an operator cannot act on.
-pub fn choose(
-    candidates: &[Candidate],
-    limits: &Limits,
-    disabled: &[String],
-) -> Result<Choice> {
+pub fn choose(candidates: &[Candidate], limits: &Limits, disabled: &[String]) -> Result<Choice> {
     if candidates.is_empty() {
         return Err(AerieError::PolicyDenied(
             "no model provider is enabled, so no model can answer".to_owned(),
@@ -394,7 +391,10 @@ mod tests {
     fn a_local_provider_costs_zero_and_beats_a_remote_one() {
         // At real token counts the remote model costs something and the local one still costs
         // nothing, so the local provider wins on the same rule rather than a special case.
-        let candidates = [priced("cloud", "big", 10_000_000, 10_000_000), local("ollama", "llama")];
+        let candidates = [
+            priced("cloud", "big", 10_000_000, 10_000_000),
+            local("ollama", "llama"),
+        ];
         let limits = Limits {
             input_tokens: 1_000,
             output_tokens: 1_000,
@@ -426,8 +426,16 @@ mod tests {
         // With the rich grant spent too, the answer names what it excluded.
         rich.remaining_micros = Some(0);
         let refused = choose(&[rich], &limits, &[]).unwrap_err();
-        assert!(refused.message().contains("exceeds"), "{}", refused.message());
-        assert!(refused.message().contains("rich/small"), "{}", refused.message());
+        assert!(
+            refused.message().contains("exceeds"),
+            "{}",
+            refused.message()
+        );
+        assert!(
+            refused.message().contains("rich/small"),
+            "{}",
+            refused.message()
+        );
     }
 
     #[test]
@@ -456,16 +464,21 @@ mod tests {
         let mut broke = cheap;
         broke.remaining_micros = Some(0);
         let refused = choose(&[broke], &limits, &[]).unwrap_err();
-        assert!(refused.message().contains("exceeds"), "{}", refused.message());
-        assert!(refused.message().contains("cheap/small"), "{}", refused.message());
+        assert!(
+            refused.message().contains("exceeds"),
+            "{}",
+            refused.message()
+        );
+        assert!(
+            refused.message().contains("cheap/small"),
+            "{}",
+            refused.message()
+        );
     }
 
     #[test]
     fn two_equal_prices_are_broken_the_same_way_every_time() {
-        let candidates = [
-            priced("beta", "same", 5, 5),
-            priced("alpha", "same", 5, 5),
-        ];
+        let candidates = [priced("beta", "same", 5, 5), priced("alpha", "same", 5, 5)];
         for _ in 0..5 {
             let choice = choose(&candidates, &Limits::default(), &[]).unwrap();
             assert_eq!(choice.provider, "alpha", "the tie-break is not stable");
@@ -483,7 +496,10 @@ mod tests {
         };
         let refused = choose(&candidates, &limits, &["id-off".to_owned()]).unwrap_err();
         let message = refused.message();
-        assert!(message.contains("off/big: the provider is disabled"), "{message}");
+        assert!(
+            message.contains("off/big: the provider is disabled"),
+            "{message}"
+        );
         assert!(message.contains("spent/tiny: an estimated"), "{message}");
     }
 
@@ -497,15 +513,13 @@ mod tests {
             .await
             .unwrap();
         let grantor = owner.user_id.to_string();
-        let team = crate::teams::create(pool, "Lab", "lab", &grantor).await.unwrap();
-        let member = crate::users::create(
-            pool,
-            "rev",
-            "a long password 2",
-            crate::users::Role::Member,
-        )
-        .await
-        .unwrap();
+        let team = crate::teams::create(pool, "Lab", "lab", &grantor)
+            .await
+            .unwrap();
+        let member =
+            crate::users::create(pool, "rev", "a long password 2", crate::users::Role::Member)
+                .await
+                .unwrap();
         let member = member.id.to_string();
         crate::teams::add_member(pool, &team, &member, "active")
             .await

@@ -1047,12 +1047,7 @@ async fn spill_append(
 /// A chunk that was entirely inside the removed region loses its offset: its bytes are gone, and the
 /// honest answer to "where are they" is nowhere. This runs on the trim path only, which happens at
 /// most once per chunk past [`SPILL_CAP`].
-async fn shift_offsets(
-    pool: &AnyPool,
-    job_id: &str,
-    stream: Stream,
-    removed: u64,
-) -> Result<()> {
+async fn shift_offsets(pool: &AnyPool, job_id: &str, stream: Stream, removed: u64) -> Result<()> {
     let removed = i64::try_from(removed).unwrap_or(i64::MAX);
     sqlx::query(
         "UPDATE job_outputs SET spill_offset = \
@@ -1615,8 +1610,14 @@ mod tests {
         for thread in noise {
             thread.join().unwrap();
         }
-        assert_eq!(short, 0, "{short} of 400 spilled chunks were not readable at once");
-        assert_eq!(misplaced, 0, "{misplaced} of 400 offsets pointed past the file");
+        assert_eq!(
+            short, 0,
+            "{short} of 400 spilled chunks were not readable at once"
+        );
+        assert_eq!(
+            misplaced, 0,
+            "{misplaced} of 400 offsets pointed past the file"
+        );
         store.close().await;
     }
 

@@ -822,6 +822,8 @@ Authentication:
 
 Model identifiers:
 
+- `auto`: the hub chooses the provider and the model from the caller's grants, cheapest first, and
+  records the reason (ADR 0036). This is the name the desktop window sends.
 - `aerie`: the Aerie planner. The hub runs its own tool loop, executes fleet tools, and returns the final assistant message.
 - `aerie/<model>`: the Aerie planner with an explicit upstream model.
 - `provider/<model>`: a pass-through proxy to the configured provider. The hub forwards the request and streams the response.
@@ -832,7 +834,9 @@ Request behavior:
 
 - Support `stream: true` and `stream: false`.
 - Support `messages`, `model`, `temperature`, `top_p`, `max_tokens`, `stop`, `tools`, `tool_choice`, `response_format`, and `user`.
-- In pass-through mode, forward supported fields unchanged to the provider.
+- In pass-through mode, forward supported fields unchanged to the provider, except `auto`: that is
+  an instruction to the hub, which routes and writes the chosen model into the body. A named model is
+  forwarded as written, because the provider is the authority on its own names (§7.49.231).
 - In fleet mode, the hub maps the last user message to a planner task. The response is a normal assistant message with usage.
 - In fleet mode, client `tools` are rejected with `400`. The client cannot mix its own tool loop with the fleet tool loop. This rule prevents ambiguous tool results.
 - Return standard OpenAI error envelopes: `{"error":{"message","type","param","code"}}`.
@@ -12167,6 +12171,23 @@ them, and it is now a question somebody can ask.
 
 
 
+
+#### 7.49.231 The window that named a model nobody serves
+
+The desktop sends its chat request with `"model": "aerie"`. That is not a model any provider serves: it is the name of this product. The window's hub runs the API in pass-through mode, which forwards the body to the provider as the client sent it, so a real provider was being asked for a model called `aerie` and would have answered `404 model_not_found`. The window's own tests passed because the fake provider ignores the model, which is the kind of evidence that makes a broken request look proven.
+
+**Four things were wrong and only one of them was the name.**
+
+1. **`auto` was unreachable.** ADR 0036 gave the chat route a way to ask the hub to choose, and the window — the one caller that cannot know which model a person's installation serves — had no path to it. `forward` took no notice of the model at all.
+2. **Pass-through could not route.** It forwards to the *configured* provider, so even a body that said `auto` would have been forwarded verbatim. A pass-through hub with several providers had one destination and no way to choose.
+3. **The installation's own provider needed a grant.** `grants::permits` looked for the caller's own row and found nothing for a provider with no owner, which is exactly the row a first run writes (`providers::add(pool, None, …)`). It fell through to the grant list and refused: *no grant of "default" names the model "test-model"*. So the window's chat, routed or not, could not use the provider it had just been given. This was found by the desktop's own end-to-end test once the window asked for `auto`, and it is the more serious of the four.
+4. **The model the client named was treated as fact.** ADR 0013 says the client selects no provider; it says nothing about the model, and the design says pass-through forwards fields unchanged. Those two silence each other, and the code chose to forward.
+
+**What the code does now.** `auto` routes: the hub chooses the provider and model from the caller's grants (ADR 0036), opens that provider's own sealed credential, and forwards to *it*, with the chosen model written into the body — `auto` is an instruction, so it is the one field the hub replaces. Every other body goes as the client sent it: the provider is the authority on its own model names, and a hub that substituted one silently would answer under a name the client did not ask for. That is why the first draft of this change, which rewrote the model to the configured one, was undone: silence in the permissive direction is how these defects happen.
+
+`grants::permits` now finds a provider with **no owner** as the installation's own. It is visible to every enabled account by design (`providers::list` says so) and it is the hub's own key in ADR 0013's words, and `own_grant` gives it an empty identifier, which is the signal the call path already reads as "there is no grant to charge". Another account's provider still needs a grant, and the test asserts both halves so the fix cannot be widened by accident.
+
+**Proved where it broke.** The desktop test that failed is now the test that proves it: a real embedded hub, a real loopback provider, no API key, `auto` — the reply comes back and the provider sees the routed model and the routed key. `an_auto_pass_through_routes_and_forwards_to_the_provider_it_chose` does the same against a store and a recording provider, and asserts the client's key does not reach it. `a_pass_through_request_reaches_the_provider_unchanged` still asserts a named model is forwarded as written.
 
 #### 7.49.230 The spill file that was not there yet
 

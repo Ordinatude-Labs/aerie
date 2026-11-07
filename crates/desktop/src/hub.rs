@@ -472,6 +472,11 @@ pub struct ChatMessage {
 /// which is what makes the window usable without a key command (ADR 0032). A hub that refuses says
 /// so in a sentence, and that sentence is what the surface draws.
 ///
+/// The request names the model `auto`, which asks the hub to choose: the provider and model come
+/// from the installation's own rows, cheapest first, and the reply names the model that answered
+/// (ADR 0036). A name like `aerie` is not a model any provider serves, and a window that sent one
+/// was relying on the hub replacing it.
+///
 /// # Errors
 ///
 /// Returns [`aerie_core::AerieError`] when the request cannot be made, or the hub refuses it.
@@ -480,7 +485,8 @@ pub async fn chat(address: &str, messages: &[ChatMessage]) -> Result<String> {
     setup_state(address).await?;
     let target = aerie_hub::http::Target::parse(address)?;
     let body = serde_json::json!({
-        "model": "aerie",
+        // `auto` is the hub's word for "choose"; see the doc comment above.
+        "model": aerie_hub::route::AUTO,
         "messages": messages
             .iter()
             .map(|message| serde_json::json!({ "role": message.role, "content": message.content }))
