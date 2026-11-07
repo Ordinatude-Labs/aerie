@@ -426,9 +426,16 @@ pub fn verify(pgid: u32) -> Result<Report> {
 }
 
 /// Returns the live processes in one group, each with a flag that is true when
-/// the process is not stopped.
+/// the process can still run.
 ///
 /// A zombie is not live: it holds no work, and its parent reaps it.
+///
+/// A task in an **uninterruptible wait** (`D`) cannot run either, and it is not reported as running
+/// here. A stop signal sent to it stays pending until the system call it is in returns, and then it
+/// stops; between the signal and that moment it executes no user code, so "can it still run" is
+/// answered no. The distinction matters in both directions: a stressed machine keeps a task in `D`
+/// for as long as its call takes, and calling that "still running" made a freeze report a partial
+/// state it had in fact completed (plan §7.49.108, §7.49.232).
 #[cfg(target_os = "linux")]
 fn group_members(pgid: u32) -> Result<Vec<(u32, bool)>> {
     let entries = std::fs::read_dir("/proc")
@@ -449,10 +456,18 @@ fn group_members(pgid: u32) -> Result<Vec<(u32, bool)>> {
             && group == pgid
             && state != 'Z'
         {
-            members.push((pid, state != 'T' && state != 't'));
+            members.push((pid, can_run(state)));
         }
     }
     Ok(members)
+}
+
+/// Returns true when a `/proc` state letter means the task can still execute code.
+///
+/// `T` and `t` are stopped. `D` is an uninterruptible wait, which runs no user code and takes a
+/// pending stop as soon as its call returns. `X` is dead. Everything else — `R`, `S`, `I` — can run.
+fn can_run(state: char) -> bool {
+    !matches!(state, 'T' | 't' | 'D' | 'X')
 }
 
 /// A platform without `/proc` cannot verify the stop.
@@ -636,6 +651,36 @@ mod tests {
     /// the case the test exists to catch.
     const SETTLE: Duration = Duration::from_secs(30);
 
+    /// Returns every member of one process group with its raw state character.
+    ///
+    /// The test that needs it is Linux-only, like the `/proc` it reads.
+    #[cfg(target_os = "linux")]
+    fn members(pgid: u32) -> Vec<(u32, char)> {
+        let mut out = Vec::new();
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return out;
+        };
+        for entry in entries.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            if let Some((state, group)) = stat_fields(&stat)
+                && group == pgid
+            {
+                out.push((pid, state));
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
     /// Returns the state of one process.
     #[cfg(target_os = "linux")]
     fn proc_state(pid: u32) -> Option<char> {
@@ -713,6 +758,23 @@ mod tests {
     }
 
     #[test]
+    fn the_states_that_cannot_run_are_named_and_every_other_one_can() {
+        // The defect this pins: a task in an uninterruptible wait was counted as running, so a
+        // freeze that had done its job reported itself partial whenever the machine was busy
+        // (§7.49.232). The letters are the whole rule, so they are asserted one by one.
+        for state in ['T', 't', 'D', 'X'] {
+            assert!(!can_run(state), "{state} was called able to run");
+        }
+        for state in ['R', 'S', 'I', 'W', 'P'] {
+            assert!(can_run(state), "{state} was called unable to run");
+        }
+        // A group of two held tasks and nothing listening is a complete freeze.
+        assert!(judge(2, 0, 0).frozen);
+        // One that can run is not, whatever else is true.
+        assert!(!judge(2, 1, 0).frozen);
+    }
+
+    #[test]
     fn a_listening_socket_alone_is_not_frozen() {
         let report = judge(1, 0, 1);
         assert!(
@@ -745,7 +807,12 @@ mod tests {
         // lose the notification to another test's reaper, or consume one that
         // belongs to another test. Reading the state has no such coupling, and it is
         // the same source `verify` reports from.
-        wait_for(limit, || proc_state(pid) == Some('T'))
+        // "Cannot run" and not "is T": a task in an uninterruptible wait has a stop pending and
+        // executes nothing until its call returns, which is the state a loaded machine puts it in
+        // (§7.49.232). Requiring `T` made the assertion a statement about the machine's load.
+        wait_for(limit, || {
+            proc_state(pid).is_some_and(|state| !can_run(state))
+        })
     }
 
     #[cfg(target_os = "linux")]
@@ -858,18 +925,22 @@ mod tests {
         let (mut child, pgid) = spawn_sleep();
         let report = freeze(pgid, Some(dir.path()), &mut Recording::default()).unwrap();
         assert!(!dir.path().join(CGROUP_FREEZE_FILE).exists());
-        assert!(report.live_processes >= 1);
+        // A group that cannot run is what the freeze claims, and a task in an uninterruptible wait
+        // counts: its stop is pending and it executes nothing until its call returns (§7.49.232).
+        let frozen = wait_for(SETTLE, || {
+            members(pgid).iter().all(|(_, state)| !can_run(*state))
+        });
         assert!(
-            wait_stopped(pgid, SETTLE),
+            frozen,
             // A timeout here has two causes that need telling apart: the stop never happened, or
             // the process is in a state the kernel will not report as a stop. The state and the
             // report say which, so the next occurrence of this is diagnosable rather than a
             // mystery that a rerun hides.
-            "the kernel never reported the child stopped: state {:?}, report frozen {} over {} \
-             process(es)",
-            proc_state(pgid),
+            "the group could still run after the freeze: report frozen {} over {} process(es), \
+             states {:?}",
             report.frozen,
-            report.live_processes
+            report.live_processes,
+            members(pgid)
         );
         resume(pgid).unwrap();
         clean_up(pgid, &mut child);

@@ -12172,6 +12172,22 @@ them, and it is now a question somebody can ask.
 
 
 
+#### 7.49.232 The freeze that reported the machine's load as its own result
+
+`scripts/check.sh` went red once in `freeze::tests::a_missing_cgroup_file_still_freezes_the_group`, passed alone, and passed again in two full runs. That is the profile of a flake, and it was not one: the test asserts a real property and the code under it answered the wrong question.
+
+**Reproduced with load, not with a rerun.** Six busy loops on twenty-four cores, then the freeze group forty times: **thirteen runs failed**, every one after exactly 30.0 s, which is the test's own settle budget. Without load it never failed. A first attempt at a hammer in Python — 200 process groups, `SIGSTOP` to each, poll for `T` — found nothing, which is why the reproduction had to keep the test binary's own shape: thirteen tests on parallel threads, several spawning children, on a loaded machine.
+
+**The message was already carrying the answer.** Once the failure printed the `/proc` states of every group member rather than just the leader's, every failure read `state Some('D')`: the child sat in an **uninterruptible wait** for its whole 30-second life. So the stop signal was delivered, the child could not run, and the assertion — "the kernel reports it as `T`" — was unsatisfiable. The earlier `state None` was the same thing seen at the end: at 30 s the child exited and its `/proc` entry was gone.
+
+**Two places asked the wrong question.** `group_members` and `judge` counted a task as *running* unless it was `T` or `t`, so a group of tasks in `D` produced `report.frozen = false` — a freeze reporting itself partial immediately after doing its job, because the machine was busy. And the test asked for `T` rather than for the property it cares about. A task in `D` has a stop pending, executes no user code until the system call it is in returns, and stops when it does; "can it still run" is answered no.
+
+The rule is now one function, `can_run` in `crates/agent/src/freeze.rs`, and it is asserted letter by letter: `T`, `t`, `D`, and `X` cannot run, and `R`, `S`, `I`, `W`, `P` can. `group_members` uses it, and the test asks whether any member can still run rather than whether the leader is `T`.
+
+**The counter-evidence.** With the same load, the old rule failed 6 of 20 runs and the new one failed 0 of 30. That comparison is the whole case: the change is not a tolerance widened until the test passed, it is the product answering "can this task execute code" instead of "is this task in exactly one of the two states a quiet machine produces".
+
+**What this is not.** A task in `D` is not proven safe in every sense — it may be in the middle of a system call that writes — but it cannot execute user code, which is what a freeze is for, and the process is still counted as live and reported, so the count that triage reads is unchanged.
+
 #### 7.49.231 The window that named a model nobody serves
 
 The desktop sends its chat request with `"model": "aerie"`. That is not a model any provider serves: it is the name of this product. The window's hub runs the API in pass-through mode, which forwards the body to the provider as the client sent it, so a real provider was being asked for a model called `aerie` and would have answered `404 model_not_found`. The window's own tests passed because the fake provider ignores the model, which is the kind of evidence that makes a broken request look proven.
