@@ -81,4 +81,4 @@ sealed credentials is a refusal — never a new key — has to survive the secon
 - [ADR 0007](0007-envelope-encryption-and-key-classes.md), [ADR 0022](0022-first-run-setup.md),
   [ADR 0030](0030-native-desktop-app.md), [ADR 0031](0031-mobile-clients-are-unverified.md)
 - `crates/store/src/keystore.rs`, `crates/hub/src/secrets.rs`, `crates/desktop/src/hub.rs`
-- Plan [§7.49.198](../plan/implementation-plan.md#749198-the-key-that-was-only-a-file)
+- Plan [§7.49.221](../plan/implementation-plan.md#749221-the-key-that-was-only-a-file)

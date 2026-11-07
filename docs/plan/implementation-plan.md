@@ -12168,6 +12168,204 @@ them, and it is now a question somebody can ask.
 
 
 
+#### 7.49.223 The approval the window could not see
+
+The Phase 10 acceptance says the desktop app shows an approval notification. The window showed
+none, because there was nothing to read: a model's request to run a command lives in
+`api_approvals`, the client polls `/v1/approvals/<id>` for its own request, and no route listed the
+requests waiting for a person.
+
+**The read is the missing piece.** `api_approvals::pending` returns the requests that are still
+inside their window, oldest first; `admin_api::APPROVALS` answers them with the machine, the
+argument vector, the action hash, and the wait, and the window reads it through `/window/approvals`
+like the other three surfaces. It is a read, and only a read: approving is a person's act on a
+different route, and nothing on this surface can perform it.
+
+**Two places draw it.** The Security surface shows one line per request — `Approve? sh -c rm -rf
+/srv/build/cache`, the machine, the wait, and the first twelve characters of the hash the approval
+binds to — and says `Nothing waiting for approval` when the queue is empty, because an empty panel
+reads as a failure to load. The watcher announces each request once by its identifier, so a person
+who has not answered is not told the same sentence every minute.
+
+**A defect found by testing the whole path.** The watcher took its first snapshot a minute after
+start, so a request that arrived in that minute was folded into the baseline and never announced —
+which is exactly what happened when the approval was inserted six seconds in. The wait before the
+first snapshot is now two seconds and the minute applies after it, so the baseline is established
+while the person is still reading the window. Re-run with the insertion after the baseline, one
+`Notify` call arrived naming `Aerie` and `A command is waiting for your approval`.
+
+#### 7.49.222 The packages nobody could check
+
+The desktop `.deb`, `.rpm`, and AppImage were built and inspected and carried no checksum and no
+signature. The Linux tree had both since §7.49.158: `scripts/release.sh` writes `SHA256SUMS` inside
+`dist/linux` and signs it with `aerie-install sign`. The desktop tree produced artefacts a consumer
+could only trust because of where they came from.
+
+**The same shape, not a second scheme.** `installer/desktop/build.sh` now writes
+`dist/desktop/SHA256SUMS` over exactly the files it produced — the `.deb` and `.rpm`, and the
+AppImage when it was built, so the file never names something that is not there — and signs it with
+the same command and the same key file when `AERIE_RELEASE_KEY` is set to a `0600` file. Without the
+key it builds and says `unsigned` rather than leaving the absence to be guessed. `verify` checks the
+signature first and the hash second, so a replaced checksum file fails before a hash is compared.
+
+**The release script covers both trees.** It builds the desktop packages, writes one SBOM per tree,
+rewrites both checksum files *after* the SBOM so the signature covers it, and signs both. The
+desktop build signs as it goes; the release rewrites the file and signs again, because the SBOM was
+written after it.
+
+**A dependency change this exposed.** Turning on the platform credential store (ADR 0033) linked
+D-Bus, which brought `libsystemd`, `libcap`, `libgcrypt`, `liblz4`, `liblzma`, `libzstd`, and
+`libgpg-error` into the binary's `ldd` closure. The build script fails closed on a soname it has no
+package name for, and it failed on `libcap.so.2` — which is the control working. Every one is now
+mapped for both package systems, and the README says why they are there.
+
+**Proved here.** With a throwaway key: `aerie-install verify` printed "signed by the key" and the
+matching hash for `aerie-desktop_0.0.0_amd64.deb`, and refused a file the checksum file does not
+name. The build with `AERIE_RELEASE_KEY` set printed the signing step and wrote `SHA256SUMS.sig`.
+
+**What is still absent.** A GPG signature inside the packages (`dpkg-sig`, `rpmsign`) is a different
+key and a different decision; AppStream metadata is still missing, and `appimagetool` still warns
+about it; and no automated test installs a package.
+
+#### 7.49.221 The key that was only a file
+
+The desktop kept its master key in `~/.local/share/aerie/master.key` at `0600`, and that file was the
+only thing standing between a copy of the data directory and every credential the hub holds. The
+store had a platform-store backend since ADR 0007 and the CLI could enrol into it; the desktop never
+did.
+
+**The window is the reason to use it.** It is the one installation where a login session exists and a
+keyring daemon usually does, so [ADR 0033](../decisions/0033-the-master-key-lives-in-the-platform-store-when-one-can-hold-it.md)
+takes the decision: the method is chosen once, when the key is created, and recorded by *where the
+key is* — a file means file, a live `keystore` envelope means the platform store. A first run prefers
+the store when the probe really wrote and read a value on this machine, and writes the file when it
+did not.
+
+**The decision is a pure function.** `hub::key_plan(file, envelope, sealed, usable)` is the whole
+matrix, tested without a keyring: an existing key wins wherever it is, a sealed credential with no key
+anywhere is a refusal with the count, and only an empty installation chooses. That is also what makes
+the row-245 rule survive a second location, which was the real risk in this slice.
+
+**No fallback at unlock time.** `secrets::sealer_for(pool, dir)` opens the file when it exists and the
+platform store when an envelope names it; an envelope whose store cannot be read is a refusal with the
+reason. It is used by the two paths that write a credential — the first run and the provider route —
+so a hub started on a store-held key seals and opens correctly.
+
+**Three defects found while proving it.** The first: the desktop read the method into a copied string
+before the hub had set it, so the status line said `key: none` while the key was in the store; the
+slot is shared now, not copied, and read after the hub answers. The second: the keyring label was the
+hex of the key's path, which for two installations under `/tmp/tmp.…` is the same sixteen characters
+— the label is the SHA-256 of the path now, so two installations cannot share an entry. The third:
+`aerie-hub`'s new feature did not imply `keystore`, so the hub compiled the "no backend" arm while the
+desktop wrote to the store; the round-trip test is what caught it.
+
+**The mobile builds must not carry it.** The Secret Service backend links D-Bus, which Android and
+iOS do not have, so the desktop's `keystore` feature is a default feature and the two mobile
+commands pass `--no-default-features`. Those commands are recorded in `installer/mobile/README.md` and
+named in the two build files; neither has been run here (ADR 0031).
+
+**Proved on `:0`.** A fresh data directory holds `hub.db` and no `master.key`, one `key_envelopes`
+row of method `keystore`, and the status line reads `key: platform store`. The integration test
+round-trips a secret through the real session keyring and proves a second start does not make a second
+key.
+
+#### 7.49.220 The window that only spoke when watched
+
+The desktop window reported what it knew only while somebody was looking at it. Two of the things
+it knows are not like that: a machine can be waiting for a secret a person has to answer, and a
+second hub can take the lease. Both happen whether or not the window has focus.
+
+**Two transports, chosen for the same reason as the window itself.** `notify-rust` and `ksni` speak
+the session bus directly — no GTK, no `libappindicator`, and nothing that needs a system library at
+build time, which is the constraint [ADR 0030](../decisions/0030-native-desktop-app.md) put on the
+whole crate. `tray-icon`, the usual choice, would have added GTK on Linux and undone it.
+
+**The decision is what is news, and it is a pure function.** `watch::snapshot` reads the four facts
+worth interrupting for and `watch::notices` compares two snapshots. The first snapshot is not news,
+so opening the window does not announce a fleet that was already held. A handover is a *new* holder,
+not a lost one. A hold is news when it starts, not while it lasts. A waiting request is news by its
+lease identifier, so a person who has not answered is not told the same sentence every minute.
+
+**Best effort, and it says so.** No notification daemon is a normal machine — a container, a bare X
+session, a person who turned notifications off. A failure is logged at debug and nothing depends on
+the message arriving; there is no retry and no state that waits for it. The tray is the same: a
+session with no tray host refuses the registration, `notify::start` returns false, and the window
+opens anyway.
+
+**The tray is one action on purpose.** `Show` would need a handle on the window from another
+thread, and Slint does not expose one on Linux. Rather than a menu item that does nothing, the menu
+carries the installation's stored name and `Quit Aerie`, which ends the event loop and therefore the
+process.
+
+**Proved on `:0`.** The item registers as `org.kde.StatusNotifierItem-<pid>-1` and appears in
+`RegisteredStatusNotifierItems`; a pending `secret_leases` row inserted into the running hub's store
+produced exactly one `Notify` call from `Aerie` with the summary "A machine is waiting for a
+secret", captured with `dbus-monitor`.
+
+**What did not change.** The keyring is not wired. The store has an envelope-based `keystore`
+backend, and using it means the desktop writes an envelope and the hub's `sealer` unlocks through it
+rather than opening `master.key` — a change to the fail-closed rule row 245 protects, and one that
+needs its own record rather than an edit to this one.
+
+#### 7.49.219 The three surfaces that had nothing to show
+
+Security, Teams, and Secrets were empty panels, and the reason was the same one Chat had: every read
+they needed lives on `/admin/`, which asks for an admin key.
+
+**A prefix, not a widening.** `WINDOW_PATH_PREFIX` is `/window/`, answered by `window_view`: it accepts
+`GET` and nothing else, refuses a peer that is not loopback, refuses a name with a slash so the prefix
+cannot walk to another route, and then calls the *same* `admin_api::route` the admin page calls. The
+two cannot disagree, and the admin surface's one write — adding a provider, which needs a setup token —
+is not reachable through it. Approvals and secret requests stay on their own routes, where the
+authority is a person's.
+
+**What each surface says.** Security is the counts and the two facts that stop work: machines and how
+many are active, open jobs, the audit chain's length and head, the fleet hold with its reason, the
+provider in use, and a named row when a provider is stored and not in use (the consequence §7.49.184
+made visible, now visible in the window). Teams is one line per team with its members, invitations,
+and roles. Secrets is the providers a machine may ask with their last health, and every request
+waiting for a person, with the machine, the job, the field, and the wait.
+
+**No value crosses this surface.** The admin `secrets` answer already held no credential, and
+`surfaces::secrets` adds nothing; the test that proves it asserts the sealed value and the plaintext
+are absent from the body, and the window draws only fields the hub named.
+
+**A surface is read when it is chosen.** The click calls `page-chosen`, and the read runs on its own
+thread, so a person who never opens Secrets costs one read fewer and the answer is as fresh as the
+click. Empty is a line and not a blank panel: a fleet with no machines, no teams, or no providers is a
+fact the owner needs, and a blank surface reads as a failure to load.
+
+#### 7.49.218 The chat that had no key
+
+The Chat surface was the last of the five with an empty body, and it could not be filled: the window
+has no API key, `POST /v1/chat/completions` demanded one, and nothing in the desktop minted keys.
+
+**The refusal was real, not a missing form.** `authenticate` reads a bearer token, and a token is a
+row in `api_keys` with a hash, a model scope, a project, and a rate limit. A window that made one up
+would be rejected; a window that was handed one would need a key file beside the master key, with
+its own mode, its own rotation, and its own story for a lost value. [ADR 0022](../decisions/0022-first-run-setup.md)
+had already refused a key file for the first run.
+
+**The decision is the peer, not the key.** [ADR 0032](../decisions/0032-a-loopback-peer-is-the-owner-on-the-chat-route.md)
+makes a loopback peer with *no* `Authorization` header the installation's owner on the chat route and
+nowhere else. `authenticate_chat` tries a key first, so a wrong key from a local process is refused
+rather than upgraded; then, and only when the peer is loopback, it reads the owner through
+`bootstrap::current_owner`. A hub with no owner has nobody to attribute to, so the answer is the same
+`401` a missing key always earned. The audit row carries `authentication: "key"` or `"loopback"`, so a
+local request is legible in the chain as one.
+
+**What the trust buys, and what it costs.** The window can send a prompt without a key command. On a
+machine with other local accounts, any account that can reach the loopback port can spend the owner's
+tokens — the same boundary `POST /rename` already drew, and the one the desktop was asked to pay. A
+hub started for a network keeps its key requirement on every request, including one that arrives on
+loopback, because the fallback reads the owner and a served hub's owner is not a process.
+
+**The surface.** `chat-rows` is a model of `{role, text, mine}`, `chat-busy` stops a double send, and
+`chat-message` is the sentence a refusal gives. The conversation is held in the window and sent whole
+with each prompt, so a follow-up keeps its context. A refusal pops the question it could not answer,
+because an error is not a turn. The tests found a race on the way: `complete_setup` posted before the
+hub had bound, which `rename` and `chat` already avoided by waiting on `/setup`; it waits now.
+
 #### 7.49.217 The key that would have been invented
 
 `ensure_master_key` was written for one case and got a second one wrong. A first launch has no key and needs one, so the
@@ -12832,204 +13030,6 @@ branch runs here. A cancel that arrives during a hold is handled and not tested.
 is gone is handled and not tested, and cgroup thaw on resume is not wired because the runner freezes no
 cgroup yet. A resumed job keeps the revoked egress: restoring a network is a separate decision, and the
 conservative direction is the one an operator can see.
-
-#### 7.49.200 The approval the window could not see
-
-The Phase 10 acceptance says the desktop app shows an approval notification. The window showed
-none, because there was nothing to read: a model's request to run a command lives in
-`api_approvals`, the client polls `/v1/approvals/<id>` for its own request, and no route listed the
-requests waiting for a person.
-
-**The read is the missing piece.** `api_approvals::pending` returns the requests that are still
-inside their window, oldest first; `admin_api::APPROVALS` answers them with the machine, the
-argument vector, the action hash, and the wait, and the window reads it through `/window/approvals`
-like the other three surfaces. It is a read, and only a read: approving is a person's act on a
-different route, and nothing on this surface can perform it.
-
-**Two places draw it.** The Security surface shows one line per request — `Approve? sh -c rm -rf
-/srv/build/cache`, the machine, the wait, and the first twelve characters of the hash the approval
-binds to — and says `Nothing waiting for approval` when the queue is empty, because an empty panel
-reads as a failure to load. The watcher announces each request once by its identifier, so a person
-who has not answered is not told the same sentence every minute.
-
-**A defect found by testing the whole path.** The watcher took its first snapshot a minute after
-start, so a request that arrived in that minute was folded into the baseline and never announced —
-which is exactly what happened when the approval was inserted six seconds in. The wait before the
-first snapshot is now two seconds and the minute applies after it, so the baseline is established
-while the person is still reading the window. Re-run with the insertion after the baseline, one
-`Notify` call arrived naming `Aerie` and `A command is waiting for your approval`.
-
-#### 7.49.199 The packages nobody could check
-
-The desktop `.deb`, `.rpm`, and AppImage were built and inspected and carried no checksum and no
-signature. The Linux tree had both since §7.49.158: `scripts/release.sh` writes `SHA256SUMS` inside
-`dist/linux` and signs it with `aerie-install sign`. The desktop tree produced artefacts a consumer
-could only trust because of where they came from.
-
-**The same shape, not a second scheme.** `installer/desktop/build.sh` now writes
-`dist/desktop/SHA256SUMS` over exactly the files it produced — the `.deb` and `.rpm`, and the
-AppImage when it was built, so the file never names something that is not there — and signs it with
-the same command and the same key file when `AERIE_RELEASE_KEY` is set to a `0600` file. Without the
-key it builds and says `unsigned` rather than leaving the absence to be guessed. `verify` checks the
-signature first and the hash second, so a replaced checksum file fails before a hash is compared.
-
-**The release script covers both trees.** It builds the desktop packages, writes one SBOM per tree,
-rewrites both checksum files *after* the SBOM so the signature covers it, and signs both. The
-desktop build signs as it goes; the release rewrites the file and signs again, because the SBOM was
-written after it.
-
-**A dependency change this exposed.** Turning on the platform credential store (ADR 0033) linked
-D-Bus, which brought `libsystemd`, `libcap`, `libgcrypt`, `liblz4`, `liblzma`, `libzstd`, and
-`libgpg-error` into the binary's `ldd` closure. The build script fails closed on a soname it has no
-package name for, and it failed on `libcap.so.2` — which is the control working. Every one is now
-mapped for both package systems, and the README says why they are there.
-
-**Proved here.** With a throwaway key: `aerie-install verify` printed "signed by the key" and the
-matching hash for `aerie-desktop_0.0.0_amd64.deb`, and refused a file the checksum file does not
-name. The build with `AERIE_RELEASE_KEY` set printed the signing step and wrote `SHA256SUMS.sig`.
-
-**What is still absent.** A GPG signature inside the packages (`dpkg-sig`, `rpmsign`) is a different
-key and a different decision; AppStream metadata is still missing, and `appimagetool` still warns
-about it; and no automated test installs a package.
-
-#### 7.49.198 The key that was only a file
-
-The desktop kept its master key in `~/.local/share/aerie/master.key` at `0600`, and that file was the
-only thing standing between a copy of the data directory and every credential the hub holds. The
-store had a platform-store backend since ADR 0007 and the CLI could enrol into it; the desktop never
-did.
-
-**The window is the reason to use it.** It is the one installation where a login session exists and a
-keyring daemon usually does, so [ADR 0033](../decisions/0033-the-master-key-lives-in-the-platform-store-when-one-can-hold-it.md)
-takes the decision: the method is chosen once, when the key is created, and recorded by *where the
-key is* — a file means file, a live `keystore` envelope means the platform store. A first run prefers
-the store when the probe really wrote and read a value on this machine, and writes the file when it
-did not.
-
-**The decision is a pure function.** `hub::key_plan(file, envelope, sealed, usable)` is the whole
-matrix, tested without a keyring: an existing key wins wherever it is, a sealed credential with no key
-anywhere is a refusal with the count, and only an empty installation chooses. That is also what makes
-the row-245 rule survive a second location, which was the real risk in this slice.
-
-**No fallback at unlock time.** `secrets::sealer_for(pool, dir)` opens the file when it exists and the
-platform store when an envelope names it; an envelope whose store cannot be read is a refusal with the
-reason. It is used by the two paths that write a credential — the first run and the provider route —
-so a hub started on a store-held key seals and opens correctly.
-
-**Three defects found while proving it.** The first: the desktop read the method into a copied string
-before the hub had set it, so the status line said `key: none` while the key was in the store; the
-slot is shared now, not copied, and read after the hub answers. The second: the keyring label was the
-hex of the key's path, which for two installations under `/tmp/tmp.…` is the same sixteen characters
-— the label is the SHA-256 of the path now, so two installations cannot share an entry. The third:
-`aerie-hub`'s new feature did not imply `keystore`, so the hub compiled the "no backend" arm while the
-desktop wrote to the store; the round-trip test is what caught it.
-
-**The mobile builds must not carry it.** The Secret Service backend links D-Bus, which Android and
-iOS do not have, so the desktop's `keystore` feature is a default feature and the two mobile
-commands pass `--no-default-features`. Those commands are recorded in `installer/mobile/README.md` and
-named in the two build files; neither has been run here (ADR 0031).
-
-**Proved on `:0`.** A fresh data directory holds `hub.db` and no `master.key`, one `key_envelopes`
-row of method `keystore`, and the status line reads `key: platform store`. The integration test
-round-trips a secret through the real session keyring and proves a second start does not make a second
-key.
-
-#### 7.49.197 The window that only spoke when watched
-
-The desktop window reported what it knew only while somebody was looking at it. Two of the things
-it knows are not like that: a machine can be waiting for a secret a person has to answer, and a
-second hub can take the lease. Both happen whether or not the window has focus.
-
-**Two transports, chosen for the same reason as the window itself.** `notify-rust` and `ksni` speak
-the session bus directly — no GTK, no `libappindicator`, and nothing that needs a system library at
-build time, which is the constraint [ADR 0030](../decisions/0030-native-desktop-app.md) put on the
-whole crate. `tray-icon`, the usual choice, would have added GTK on Linux and undone it.
-
-**The decision is what is news, and it is a pure function.** `watch::snapshot` reads the four facts
-worth interrupting for and `watch::notices` compares two snapshots. The first snapshot is not news,
-so opening the window does not announce a fleet that was already held. A handover is a *new* holder,
-not a lost one. A hold is news when it starts, not while it lasts. A waiting request is news by its
-lease identifier, so a person who has not answered is not told the same sentence every minute.
-
-**Best effort, and it says so.** No notification daemon is a normal machine — a container, a bare X
-session, a person who turned notifications off. A failure is logged at debug and nothing depends on
-the message arriving; there is no retry and no state that waits for it. The tray is the same: a
-session with no tray host refuses the registration, `notify::start` returns false, and the window
-opens anyway.
-
-**The tray is one action on purpose.** `Show` would need a handle on the window from another
-thread, and Slint does not expose one on Linux. Rather than a menu item that does nothing, the menu
-carries the installation's stored name and `Quit Aerie`, which ends the event loop and therefore the
-process.
-
-**Proved on `:0`.** The item registers as `org.kde.StatusNotifierItem-<pid>-1` and appears in
-`RegisteredStatusNotifierItems`; a pending `secret_leases` row inserted into the running hub's store
-produced exactly one `Notify` call from `Aerie` with the summary "A machine is waiting for a
-secret", captured with `dbus-monitor`.
-
-**What did not change.** The keyring is not wired. The store has an envelope-based `keystore`
-backend, and using it means the desktop writes an envelope and the hub's `sealer` unlocks through it
-rather than opening `master.key` — a change to the fail-closed rule row 245 protects, and one that
-needs its own record rather than an edit to this one.
-
-#### 7.49.195 The chat that had no key
-
-The Chat surface was the last of the five with an empty body, and it could not be filled: the window
-has no API key, `POST /v1/chat/completions` demanded one, and nothing in the desktop minted keys.
-
-**The refusal was real, not a missing form.** `authenticate` reads a bearer token, and a token is a
-row in `api_keys` with a hash, a model scope, a project, and a rate limit. A window that made one up
-would be rejected; a window that was handed one would need a key file beside the master key, with
-its own mode, its own rotation, and its own story for a lost value. [ADR 0022](../decisions/0022-first-run-setup.md)
-had already refused a key file for the first run.
-
-**The decision is the peer, not the key.** [ADR 0032](../decisions/0032-a-loopback-peer-is-the-owner-on-the-chat-route.md)
-makes a loopback peer with *no* `Authorization` header the installation's owner on the chat route and
-nowhere else. `authenticate_chat` tries a key first, so a wrong key from a local process is refused
-rather than upgraded; then, and only when the peer is loopback, it reads the owner through
-`bootstrap::current_owner`. A hub with no owner has nobody to attribute to, so the answer is the same
-`401` a missing key always earned. The audit row carries `authentication: "key"` or `"loopback"`, so a
-local request is legible in the chain as one.
-
-**What the trust buys, and what it costs.** The window can send a prompt without a key command. On a
-machine with other local accounts, any account that can reach the loopback port can spend the owner's
-tokens — the same boundary `POST /rename` already drew, and the one the desktop was asked to pay. A
-hub started for a network keeps its key requirement on every request, including one that arrives on
-loopback, because the fallback reads the owner and a served hub's owner is not a process.
-
-**The surface.** `chat-rows` is a model of `{role, text, mine}`, `chat-busy` stops a double send, and
-`chat-message` is the sentence a refusal gives. The conversation is held in the window and sent whole
-with each prompt, so a follow-up keeps its context. A refusal pops the question it could not answer,
-because an error is not a turn. The tests found a race on the way: `complete_setup` posted before the
-hub had bound, which `rename` and `chat` already avoided by waiting on `/setup`; it waits now.
-
-#### 7.49.196 The three surfaces that had nothing to show
-
-Security, Teams, and Secrets were empty panels, and the reason was the same one Chat had: every read
-they needed lives on `/admin/`, which asks for an admin key.
-
-**A prefix, not a widening.** `WINDOW_PATH_PREFIX` is `/window/`, answered by `window_view`: it accepts
-`GET` and nothing else, refuses a peer that is not loopback, refuses a name with a slash so the prefix
-cannot walk to another route, and then calls the *same* `admin_api::route` the admin page calls. The
-two cannot disagree, and the admin surface's one write — adding a provider, which needs a setup token —
-is not reachable through it. Approvals and secret requests stay on their own routes, where the
-authority is a person's.
-
-**What each surface says.** Security is the counts and the two facts that stop work: machines and how
-many are active, open jobs, the audit chain's length and head, the fleet hold with its reason, the
-provider in use, and a named row when a provider is stored and not in use (the consequence §7.49.184
-made visible, now visible in the window). Teams is one line per team with its members, invitations,
-and roles. Secrets is the providers a machine may ask with their last health, and every request
-waiting for a person, with the machine, the job, the field, and the wait.
-
-**No value crosses this surface.** The admin `secrets` answer already held no credential, and
-`surfaces::secrets` adds nothing; the test that proves it asserts the sealed value and the plaintext
-are absent from the body, and the window draws only fields the hub named.
-
-**A surface is read when it is chosen.** The click calls `page-chosen`, and the read runs on its own
-thread, so a person who never opens Secrets costs one read fewer and the answer is as fresh as the
-click. Empty is a line and not a blank panel: a fleet with no machines, no teams, or no providers is a
-fact the owner needs, and a blank surface reads as a failure to load.
 
 #### 7.49.194 The hundred milliseconds that were not enough
 
