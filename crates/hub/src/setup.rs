@@ -25,6 +25,7 @@
 //!
 //! [ADR 0022]: ../docs/decisions/0022-first-run-setup.md
 
+use serde::{Deserialize, Serialize};
 use aerie_core::{AerieError, Result};
 use sqlx::AnyPool;
 
@@ -35,7 +36,11 @@ pub const TOKEN_HEADER: &str = "x-aerie-setup-token";
 pub const PATH: &str = "/setup";
 
 /// What a reader of the first-run route learns.
-#[derive(Clone, Debug, Eq, PartialEq)]
+///
+/// `Deserialize` as well as `Serialize`: the window that runs the hub in its own process asks this
+/// route for the same answer a remote client gets, instead of opening a second handle on the store.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Status {
     /// True while the hub has no owner and the wizard is the way in.
     pub needs_setup: bool,
