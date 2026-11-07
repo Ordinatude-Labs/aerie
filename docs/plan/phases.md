@@ -150,6 +150,16 @@ Every row in the table below is `done`; the two that were `partial` closed with 
 §7.49.224 and §7.49.225, and the one item that is still absent — a KeePass write — is
 refused by [ADR 0026](../decisions/0026-keepass-write.md) rather than unfinished.
 
+The design's acceptance line reads "the user asks to add an SSH key, reviews the diff,
+approves it with step-up auth, and reverts it in one click". Read against this build:
+the diff is `aerie-agent persist diff` on the machine that holds the file (§7.49.224),
+the approval is `aerie-hub persist approve`, which mints the signed single-use grant
+the agent verifies, and the one-click revert is the guard itself — a change that is not
+approved is put back on the next check. What is **not** built is a one-click *rollback
+of an approved change*, and a browser surface that offers it: approving replaces the
+baseline copy, so there is no previous content to go back to. That is the deferred row
+below, not a silent omission.
+
 | Work package | State | Evidence |
 |---|---|---|
 | Approval budget and denial record | done | `approvals::BUDGET_PER_HOUR` (6), `issued_since`, `approved_since`, `denied_since`, `record_denial`; `aerie-hub approve --budget <n> --over-budget` and `aerie-hub deny --machine -- <argv>`. The seventh approval in an hour is refused with the count, three denials of one action stop the question, a second approval of one action prints a suggestion to write a policy rule, and an override writes `approval.over_budget`. The `approval.issued` row moved into `approvals::issue`, so every caller is counted (row 102). 5 CLI tests, 1 store test, and 4 smoke steps |
@@ -263,7 +273,7 @@ Status: done, with three items `by design` and named below. The desktop work pac
 | The hub runs inside the application | done | `crates/hub/src/lib.rs` exposes 43 modules, so `crates/desktop/src/hub.rs` starts `aerie_hub::api::serve` in a thread with its own tokio runtime against `<data_dir>/hub.db`, and the window reports the address and the setup state it read back from `GET /setup` over loopback |
 | First-run setup from the window, with no command line | done | the Status surface is the first run: name, owner, password, model base URL, API key, and the models that endpoint serves. The window mints the token `POST /setup` demands and never shows it, and creates the master key the provider needs, in the platform credential store or at `0600` (ADR 0033). Verified on `:0` with `xdotool` against a fresh data directory: `Setup finished.` and `GET /setup` returning `{"has_owner":true,"has_provider":true}` |
 | A name the installation answers to, and a way to change it | done | `crates/store/src/settings.rs` holds `app_name`, default `Aerie`; the form writes it, `POST /rename` changes it for a loopback peer only, and the header and title read what the hub stored |
-| Five surfaces with real data | done | Chat has a composer and a transcript: the whole conversation goes to `POST /v1/chat/completions` and the reply is drawn beside the prompt, with the send on its own thread and a refusal shown as a sentence (plan §7.49.218). Security, Teams, and Secrets read the hub's `/window/` prefix, which is a loopback-only read of the same answers the admin page builds, so the fields are counts, names, and pending requests and never a credential (plan §7.49.219). Verified on `:0` with `xdotool`: a first run against a local provider, a prompt answered as `You said: Second question`, and all three surfaces showing the hub's own numbers |
+| Five surfaces with real data | done | Chat has a composer and a transcript: the whole conversation goes to `POST /v1/chat/completions` and the reply is drawn beside the prompt, with the send on its own thread and a refusal shown as a sentence (plan §7.49.218). Security, Teams, and Secrets read the hub's `/window/` prefix, which is a loopback-only read of the same answers the admin page builds, so the fields are counts, names, pending requests, and the summary of a changed protected file, and never a credential or a line of a protected file (plan §7.49.219, §7.49.224). Verified on `:0` with `xdotool`: a first run against a local provider, a prompt answered as `You said: Second question`, and all three surfaces showing the hub's own numbers |
 | Packaging as `.deb`, `.rpm`, and AppImage | done | `installer/desktop/build.sh`; 6.8 MB `.deb`, 8.5 MB `.rpm`, 9.0 MB AppImage, each inspected with `dpkg-deb -I`/`-c` and `rpm -qip`/`-qlp`/`-qpR` and each launched to a window, with dependencies measured by `ldd` on the built binary |
 | Tray and native notifications | done | `crates/desktop/src/notify.rs` links `notify-rust` and `ksni`, both over the session bus with no GTK and no system library at build time; the tray registers as `org.kde.StatusNotifierItem-<pid>-1` with the stored installation name and one action, and `crates/desktop/src/watch.rs` polls `/window/status`, `/window/secrets`, and `/window/approvals` and notifies on a handover, a new fleet hold, a provider that needs a restart, a secret request waiting for a person, and a command waiting for an approval — the last of which is the Phase 10 acceptance line, and is shown on the Security surface as `Approve? <command>` with the hash it binds to (plan §7.49.220, §7.49.223). Verified on `:0`: the item appears in `RegisteredStatusNotifierItems`, a pending lease produced one `Notify` naming `Aerie`, and an inserted approval produced one `Notify` reading `A command is waiting for your approval` |
 | Keyring | done | the desktop picks its method once, when the key is created, and records it by where the key is: the platform credential store when a session's Secret Service can hold it, the `0600` file when it cannot, with no fallback at unlock time and the row-245 refusal covering both places ([ADR 0033](../decisions/0033-the-master-key-lives-in-the-platform-store-when-one-can-hold-it.md), plan §7.49.221). Verified on `:0`: a fresh data directory holds `hub.db` and no `master.key`, one `keystore` envelope, and the status line reads `key: platform store` |
@@ -427,13 +437,14 @@ Skia. Any claim stronger than that needs a host with the SDKs and a device.
 | Item | Why it is not in this version |
 |---|---|
 | macOS `.pkg` | The owner has no Mac to test on. The scripts in `installer/macos/` are written and have never run, and an installer nobody has executed is not an installer. It moves to the next version, where it can be built and run on a Mac before it is offered. |
+| One-click rollback of an approved persistence change | Approving a change makes the live content the new baseline and replaces the copy, so there is no previous content to go back to and a rollback needs a kept history. The approval itself, the revert of an unapproved change, and the read that shows what is waiting are all built (§7.49.224); the history is a store and a decision of its own. Issue #43. |
 
 Nothing else is deferred. Every other row in Phases 0 to 6 is `done`, names a
 control it cannot have in this build (Landlock and seccomp need `unsafe` or a
 crate the workspace forbids), or is `partial` or `pending` with the missing work
-named. Phase 4 carries the three `partial` rows — the persistence watcher, the
-secret providers, and the notification channels — and they are the reason its
-status says partial.
+named. Phase 4 no longer carries a `partial` row: the persistence watcher, the
+secret providers, and the notification channels each closed or named what it leaves
+out by decision.
 
 ### Phase 1 gate
 

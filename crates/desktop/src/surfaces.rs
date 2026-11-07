@@ -37,7 +37,7 @@ fn plural(value: u64, one: &str, many: &str) -> String {
 /// Every line is a count or a name the hub answered. A count of zero is a line too: a fleet with no
 /// machines is a fact the owner needs, and an empty surface would look like a failure to load.
 #[must_use]
-pub fn security(status: &Value, approvals: &Value) -> Vec<PanelRow> {
+pub fn security(status: &Value, approvals: &Value, persist: &Value) -> Vec<PanelRow> {
     let mut rows = Vec::new();
     if !status.is_object() {
         return rows;
@@ -128,6 +128,41 @@ pub fn security(status: &Value, approvals: &Value) -> Vec<PanelRow> {
                 text(lease.get("holder")),
                 count(&lease["epoch"]),
                 plural(count(&lease["jobs_held"]), "job", "jobs")
+            )
+            .into(),
+        });
+    }
+
+    // A change to a protected file waiting for a decision. The summary is what the agent reported
+    // and the content stays on the machine, so this says how much changed and never what
+    // (ADR 0035).
+    let changes = persist["changes"].as_array().cloned().unwrap_or_default();
+    if changes.is_empty() {
+        rows.push(PanelRow {
+            title: "No protected file has changed".into(),
+            detail: "Every file on the guard's list matches the copy this hub approved.".into(),
+        });
+    }
+    for change in &changes {
+        let summary = change["summary"]["added_lines"]
+            .as_u64()
+            .map(|_| {
+                format!(
+                    "+{} -{} lines, {} -> {} bytes",
+                    count(&change["summary"]["added_lines"]),
+                    count(&change["summary"]["removed_lines"]),
+                    count(&change["summary"]["baseline_bytes"]),
+                    count(&change["summary"]["live_bytes"])
+                )
+            })
+            .unwrap_or_else(|| "no summary".to_owned());
+        rows.push(PanelRow {
+            title: format!("Changed: {}", text(change.get("path"))).into(),
+            detail: format!(
+                "on {}, {} · reported {} ago",
+                text(change.get("machine")),
+                summary,
+                plural(count(&change["reported_age_secs"]), "second", "seconds")
             )
             .into(),
         });
@@ -306,7 +341,7 @@ mod tests {
             "hub_lease": { "holder": "hub-a", "epoch": 3, "jobs_held": 1 },
             "provider": { "running": null, "stored": null, "restart_needed": false },
         });
-        let rows = security(&status, &json!({}));
+        let rows = security(&status, &json!({}), &json!({}));
         let text = details(&rows);
         assert!(text.contains("2 enrolled, 1 active"), "{text}");
         assert!(text.contains("1 queued or running"), "{text}");
@@ -333,7 +368,7 @@ mod tests {
                 "restart_needed": true,
             },
         });
-        let text = details(&security(&status, &json!({})));
+        let text = details(&security(&status, &json!({}), &json!({})));
         assert!(
             text.contains("Nothing waiting for approval"),
             "an empty approval queue says so: {text}"
@@ -355,11 +390,40 @@ mod tests {
             "id": "a-1", "machine": "m-1", "argv": ["sh", "-c", "rm -rf build"],
             "action_hash": "abcdef0123456789", "waiting_secs": 30,
         }]});
-        let text = details(&security(&json!({}), &approvals));
+        let text = details(&security(&json!({}), &approvals, &json!({})));
         assert!(text.contains("Approve? sh -c rm -rf build"), "{text}");
         assert!(text.contains("on m-1, waiting 30 seconds"), "{text}");
         assert!(text.contains("abcdef012345"), "{text}");
         assert!(!text.contains("Nothing waiting"), "{text}");
+    }
+
+    #[test]
+    fn a_changed_protected_file_is_a_line_with_a_summary_and_no_content() {
+        let persist = json!({ "changes": [{
+            "machine": "m-1",
+            "path": "/home/owner/.ssh/authorized_keys",
+            "live_hash": "aa",
+            "baseline_hash": "bb",
+            "summary": {
+                "added_lines": 1, "removed_lines": 0,
+                "baseline_bytes": 21, "live_bytes": 47,
+            },
+            "reported_age_secs": 12,
+        }]});
+        let text = details(&security(&json!({}), &json!({}), &persist));
+        assert!(
+            text.contains("Changed: /home/owner/.ssh/authorized_keys"),
+            "{text}"
+        );
+        assert!(
+            text.contains("on m-1, +1 -0 lines, 21 -> 47 bytes"),
+            "{text}"
+        );
+        assert!(text.contains("reported 12 seconds ago"), "{text}");
+
+        // A guard list with nothing changed says so rather than showing a blank panel.
+        let empty = details(&security(&json!({}), &json!({}), &json!({})));
+        assert!(empty.contains("No protected file has changed"), "{empty}");
     }
 
     #[test]

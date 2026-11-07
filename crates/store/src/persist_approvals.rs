@@ -138,6 +138,40 @@ pub async fn pending(pool: &AnyPool, machine_id: &str) -> Result<Vec<Pending>> {
         .collect())
 }
 
+/// Returns every machine's last report, as `(machine, one change)`.
+///
+/// The window draws this beside the approvals and the secret requests, so an owner can see a
+/// change waiting for them without naming a machine first. There is one row per changed path; a
+/// machine whose files all match its baseline has no row at all.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the read fails.
+pub async fn all_pending(pool: &AnyPool) -> Result<Vec<(String, Pending)>> {
+    let rows = sqlx::query(
+        "SELECT machine_id, path, baseline_hash, live_hash, summary, reported_at \
+         FROM persist_pending ORDER BY machine_id, path",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let summary: Option<String> = row.get("summary");
+            (
+                row.get::<String, _>("machine_id"),
+                Pending {
+                    path: row.get("path"),
+                    baseline_hash: row.get("baseline_hash"),
+                    live_hash: row.get("live_hash"),
+                    summary: summary.and_then(|text| serde_json::from_str(&text).ok()),
+                    reported_at: row.get("reported_at"),
+                },
+            )
+        })
+        .collect())
+}
+
 /// Returns one reported change, so an approval can name the hash the machine sent.
 ///
 /// # Errors
@@ -284,6 +318,38 @@ mod tests {
             Some("bb".to_owned()),
             Some(summary),
         )
+    }
+
+    #[tokio::test]
+    async fn every_machines_report_reads_as_one_list() {
+        let store = store().await;
+        record_report(
+            store.pool(),
+            "m-1",
+            &[change("/etc/a", Some("aa"), Some("bb"))],
+        )
+        .await
+        .unwrap();
+        record_report(
+            store.pool(),
+            "m-2",
+            &[change("/etc/b", Some("cc"), Some("dd"))],
+        )
+        .await
+        .unwrap();
+        let rows = all_pending(store.pool()).await.unwrap();
+        let named: Vec<(String, String)> = rows
+            .into_iter()
+            .map(|(machine, row)| (machine, row.path))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ("m-1".to_owned(), "/etc/a".to_owned()),
+                ("m-2".to_owned(), "/etc/b".to_owned())
+            ]
+        );
+        store.close().await;
     }
 
     #[tokio::test]

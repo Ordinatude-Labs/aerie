@@ -46,6 +46,9 @@ pub const APPROVALS: &str = "/admin/approvals";
 /// The path of the notifications a rule delivered to the window (ADR 0034).
 pub const NOTIFICATIONS: &str = "/admin/notifications";
 
+/// The path of the changes to protected files that a machine reported and nobody has decided.
+pub const PERSIST: &str = "/admin/persist";
+
 /// The header that carries the setup token.
 pub const SETUP_TOKEN_HEADER: &str = "x-aerie-setup-token";
 
@@ -108,6 +111,7 @@ pub async fn route(
         CAPTURES => Ok(Some(captures(pool).await?)),
         APPROVALS => Ok(Some(approvals(pool).await?)),
         NOTIFICATIONS => Ok(Some(notifications(pool).await?)),
+        PERSIST => Ok(Some(persist(pool).await?)),
         _ => Ok(None),
     }
 }
@@ -494,6 +498,42 @@ async fn notifications(pool: &AnyPool) -> Result<Answer> {
     Ok(Answer {
         status: 200,
         body: json!({ "notifications": rows }),
+    })
+}
+
+/// The changes to protected files that are waiting for a decision.
+///
+/// This is the read half of the persistence approval flow. `aerie-hub persist approve` writes the
+/// grant and the agent applies it; this names what that command would act on, with the summary the
+/// agent reported and never a line of the file ([ADR 0035](../decisions/0035-the-content-of-a-protected-file-is-read-where-the-file-is.md)).
+/// The content is read where the file is, with `aerie-agent persist diff`.
+///
+/// There is no approve and no revert here, and that is the decision rather than an omission: an
+/// approval is a person's act with a signed grant, and a route that could write one would be a
+/// second way to grant a change.
+async fn persist(pool: &AnyPool) -> Result<Answer> {
+    let now = aerie_core::now_unix();
+    let rows: Vec<serde_json::Value> = aerie_store::persist_approvals::all_pending(pool)
+        .await?
+        .into_iter()
+        .map(|(machine, change)| {
+            json!({
+                "machine": machine,
+                "path": change.path,
+                "live_hash": change.live_hash,
+                "baseline_hash": change.baseline_hash,
+                // The summary is the agent's own JSON, passed through unchanged: a summary this
+                // build cannot read is absent rather than an error, because the hash is what an
+                // approval binds to.
+                "summary": change.summary,
+                "reported_at": change.reported_at,
+                "reported_age_secs": now.saturating_sub(change.reported_at),
+            })
+        })
+        .collect();
+    Ok(Answer {
+        status: 200,
+        body: json!({ "changes": rows }),
     })
 }
 

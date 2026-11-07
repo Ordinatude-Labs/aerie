@@ -394,7 +394,8 @@ fn wire_surfaces(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
                         2 => {
                             let status = hub::window_view(&address, "status").await?;
                             let approvals = hub::window_view(&address, "approvals").await?;
-                            surfaces::security(&status, &approvals)
+                            let persist = hub::window_view(&address, "persist").await?;
+                            surfaces::security(&status, &approvals, &persist)
                         }
                         3 => {
                             let answer = hub::window_view(&address, "teams").await?;
