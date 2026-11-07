@@ -402,7 +402,7 @@ pub async fn installation_provider(
     };
     Ok(Some(aerie_llm::Config {
         base_url: provider.base_url.clone(),
-        api_key: api_key,
+        api_key,
         model,
     }))
 }
