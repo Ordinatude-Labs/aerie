@@ -6919,6 +6919,17 @@ Security gates for every phase:
 ## 16. Decisions taken
 
 - New standalone repository at `/home/rmarrs/code/aerie`.
+- The client is a native Rust desktop window (ADR 0030) with one layout for desktop and phone; there is no webview and no second interface (ADR 0031).
+- A bot is a hub row, never a device-local object. Every device shows the same bots because it reads the same rows; nothing is synchronised, because nothing is copied.
+- A device that cannot reach its hub fails honestly with the address it tried. There is no default local cache of bots or transcripts: a stale transcript shown as current is worse than an empty screen.
+- One writer owns shared state. A hub holds the write lease; replicas serve reads and take over when the lease lapses. Multi-writer federation of shared state is out of scope, because two histories of one bot need either a merge rule that discards an edit or a data model built for it.
+- There are three modes and the window names the one in use: the hub runs on this machine, this client is an edge of a named master, or this machine is a standalone local hub. An edge answers reads from its cache and forwards writes to the master; it never originates a change.
+- A refused write during a promotion window is a visible retry, never a silent replay.
+- The installation's master key is created once at `0600` and never replaced. A missing key beside sealed credentials is a refusal, because a new key opens nothing (row 245).
+- A phone is a machine, not a bot: it enrolls with a narrow capability grant (`device.info`, per-file sharing, signed transfer) and no shell, PTY, or file root, and it works only while its app is open.
+- Work belongs to a resumable step, never to a device. A step declares checkpoints so any machine can take it over, a machine that stops answering is orphaned after its heartbeat lapses rather than complete, and a step that cannot checkpoint is cancelled with a reason instead of restarted under the pretence of continuing.
+- The NeuralWatt preset is `https://api.neuralwatt.com/v1`; its `/v1/models` answers without a key, so a preset can populate the model list before a key is entered, and its replies carry an extra `energy` object that the client must tolerate.
+
 - Hub and agent are Rust. UI is Vue 3 with Vuetify.
 - Agents connect outbound to a hub on the tailnet.
 - Target OSes: Linux, Windows, FreeBSD, and macOS.
