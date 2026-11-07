@@ -358,7 +358,7 @@ and each names its evidence.
 
 ## Phase 3 status
 
-Status: started. The eighteen packages below are built; the rest of the design's packages are not, and
+Status: started. The nineteen packages below are built; the rest of the design's packages are not, and
 are named after the table. Last update 2026-11-07.
 
 | Work package | State | Evidence |
@@ -382,6 +382,8 @@ are named after the table. Last update 2026-11-07.
 | Context hygiene | done | migration `0097`, `crates/store/src/context.rs`: a token meter that reuses the router's estimate, advice at seventy and ninety percent, a compaction that keeps the system prompt and the newest turns that fit, and a record of what was dropped with the focus hint and the decision. `context usage\|compact\|history`. [§7.49.236](implementation-plan.md#749236-the-conversation-that-had-no-meter) |
 | Capability filters, quality bar, pins, budgets in routing | done | migration `0098`, `crates/store/src/model_fit.rs`: `model_traits` (capabilities and a quality score), `model_pins` by scope, and `model_preferences` for right-sizing answers. Routing filters on capability and quality before price, admits a pin only after every other rule, and records `pinned` as the reason. `provider traits\|fit`. [§7.49.237](implementation-plan.md#749237-the-cheapest-model-that-could-not-do-the-work) |
 | Model right-sizing suggestions | done | `routing::suggest` asks the same decision with the current model already chosen and answers only when the cheaper model costs less; `provider rightsize --model --task-class` refuses to suggest for a class the operator answered `deny-always`. [§7.49.237](implementation-plan.md#749237-the-cheapest-model-that-could-not-do-the-work) |
+
+| Message queue | done | migration `0099`, `crates/store/src/message_queue.rs`: a message sent during a turn waits, can be **steered** into the running turn (read before anything older), or **cancelled** before it is read and kept as cancelled. `take_next` claims with a conditional update, so two turns cannot both take one message. `aerie-hub message send\|list\|steer\|cancel\|next`. [§7.49.238](implementation-plan.md#749238-the-second-message-that-started-a-second-turn) |
 
 Not built, from the same design: rightsizing, context compaction, project-fit matching, cost
 anomaly detection, long-term memory, residency flags, presets and model roles, domain packs, and the

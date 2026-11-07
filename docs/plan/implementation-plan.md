@@ -12207,6 +12207,20 @@ A conversation that grows past the window is either compacted or it fails, and n
 
 The record is arithmetic — dropped count, token counts on both sides, the focus hint, and the roles kept — and not a model-written summary, because a summary written by a model costs the call it is trying to save and cannot be reviewed without another one. It is stored in `context_compactions` with the decision that caused it: `suggested`, `forced`, or `manual`.
 
+#### 7.49.238 The second message that started a second turn
+
+A turn can take a minute. Without a queue the second message either starts a second turn — which asks the assistant to answer a question the first turn is about to make irrelevant — or is refused, and both are wrong. `message_queue` is the row per message the design asks for: it waits, it can be steered into the running turn, or it can be taken back before it is read.
+
+**The order is the only order.** A message's place is `(created_at, id)`, so two messages sent in the same second are ordered by identifier and two clients that send at once agree about which came first. A **steering** message is read before a pending one whatever its age, because the person asked for it to join the turn that is running, and the turn that ignores it until later is the turn that answered the wrong question.
+
+**Steering is a request, not a delivery.** `steer` marks a message `steering`; the running turn reads it and *that* marks it `sent`. Marking it sent when the person asks would be a promise the turn has not kept. A **cancelled** message is kept: taking something back is a fact about the conversation, and deleting the row would make the transcript a guess.
+
+**One message, one turn.** `take_next` reads the message, then claims it with an update conditional on the state it read. Two turns racing cannot both take the same message: the second update matches nothing and the first still owns it.
+
+The first version of `transition` set the state without binding the message identifier, so `steer` and `cancel` both silently matched no row. The test that caught it was the one about a cancelled message never being read; the test that *had* passed was the ordering one, which happened to pass because a UUID comparison put the second message first. Fixing the bind turned that test into one that asserts the steering preference instead of a coin toss.
+
+**Proved on the command line.** Two messages queued while a turn is "running": both `pending`. Steering the second: `message next` returns it, marked `sent`. Cancelling the first: it is `cancelled`, still listed with `--all`, and `message next` then answers that nothing is waiting.
+
 #### 7.49.237 The cheapest model that could not do the work
 
 Four statements were missing from routing and they are not the same kind of thing. **Capabilities and quality** are claims about a model (`model_traits`), and a model with no row satisfies no capability, because "nobody recorded it" is not "it has it". A **pin** (`model_pins`) is a request by scope — installation, user, project, the most specific winning — and it is not a permission: the grant, the residency requirement, and the budget are applied first, so a pin on a model the caller may not use is refused with the reason the grant gave, and a pin that is admissible wins without a price comparison and records the reason `pinned`. A **preference** (`model_preferences`) is the answer to a right-sizing suggestion, remembered by scope and task class; `allow` and `deny` apply once, `allow-always` and `deny-always` silence the class, and they are four values rather than a boolean because "no" and "never again" are different answers.

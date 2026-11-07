@@ -49,6 +49,7 @@ pub mod keystore;
 pub mod leases;
 pub mod mail;
 pub mod master_key;
+pub mod message_queue;
 pub mod model_fit;
 pub mod notification_channels;
 pub mod notification_rules;

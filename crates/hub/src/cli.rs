@@ -520,6 +520,12 @@ pub enum Command {
         #[command(subcommand)]
         action: PeerAction,
     },
+    /// Message commands: what a person said while the assistant was working.
+    Message {
+        /// The message action.
+        #[command(subcommand)]
+        action: MessageAction,
+    },
     /// Context commands: how full a conversation is, and what to do about it.
     Context {
         /// The context action.
@@ -872,6 +878,57 @@ pub enum ProviderAction {
         /// The model identifier.
         #[arg(long)]
         model: String,
+    },
+}
+
+/// Message queue actions.
+///
+/// A message sent during a turn waits, can be steered into the turn, or can be taken back. The
+/// queue is per conversation and ordered by when it arrived.
+#[derive(Clone, Debug, Subcommand)]
+pub enum MessageAction {
+    /// Queue one message for a conversation.
+    Send {
+        /// The conversation identifier.
+        #[arg(long)]
+        conversation: String,
+        /// The message. Read from standard input, so it is not in the process list.
+        #[arg(long)]
+        stdin: bool,
+        /// The message itself. It is in the process list, so prefer `--stdin`.
+        #[arg(long)]
+        body: Option<String>,
+    },
+    /// List a conversation's queue, oldest first.
+    List {
+        /// The conversation identifier.
+        #[arg(long)]
+        conversation: String,
+        /// Include the messages a turn has read and the ones taken back.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Fold one queued message into the running turn at its next safe point.
+    Steer {
+        /// The conversation identifier.
+        #[arg(long)]
+        conversation: String,
+        /// The message identifier.
+        id: String,
+    },
+    /// Take one queued message back before a turn reads it.
+    Cancel {
+        /// The conversation identifier.
+        #[arg(long)]
+        conversation: String,
+        /// The message identifier.
+        id: String,
+    },
+    /// Take the next message a turn should read, and mark it read.
+    Next {
+        /// The conversation identifier.
+        #[arg(long)]
+        conversation: String,
     },
 }
 
@@ -3476,6 +3533,10 @@ impl Cli {
             Command::Doctor { json } => doctor(&data_dir, &store, json).await,
             // The provider command returned before the store opened.
             Command::Context { action } => run_context(store.pool(), action).await,
+            Command::Message { action } => {
+                let actor = acting_account(store.pool(), acting_as.as_deref()).await?;
+                run_message(store.pool(), action, &actor.id.to_string()).await
+            }
             Command::Provider { action } => {
                 let actor = local_actor().ok_or_else(|| {
                     AerieError::Config(
@@ -11070,6 +11131,105 @@ async fn run_context(pool: &sqlx::AnyPool, action: ContextAction) -> Result<()> 
                 );
             }
             Ok(())
+        }
+    }
+}
+
+/// Runs one message-queue action.
+async fn run_message(pool: &sqlx::AnyPool, action: MessageAction, user_id: &str) -> Result<()> {
+    use aerie_store::message_queue;
+    match action {
+        MessageAction::Send {
+            conversation,
+            stdin,
+            body,
+        } => {
+            let body = match (stdin, body) {
+                (true, _) => {
+                    use std::io::Read as _;
+                    let mut text = String::new();
+                    std::io::stdin()
+                        .read_to_string(&mut text)
+                        .map_err(|e| AerieError::Invalid(format!("read standard input: {e}")))?;
+                    text
+                }
+                (false, Some(body)) => body,
+                (false, None) => {
+                    return Err(AerieError::Invalid(
+                        "give --stdin or --body; a message from neither is empty".to_owned(),
+                    ));
+                }
+            };
+            let id = message_queue::enqueue(pool, &conversation, user_id, &body).await?;
+            let waiting = message_queue::waiting(pool, &conversation).await?;
+            append_audit(
+                pool,
+                Some(user_id),
+                None,
+                "message.queued",
+                &json!({"conversation": conversation, "message": id, "waiting": waiting}),
+            )
+            .await?;
+            println!("{id}\twaiting={waiting}");
+            Ok(())
+        }
+        MessageAction::List { conversation, all } => {
+            let rows = if all {
+                message_queue::all(pool, &conversation, 200).await?
+            } else {
+                message_queue::open(pool, &conversation).await?
+            };
+            if rows.is_empty() {
+                println!("no message is waiting for {conversation}");
+            }
+            for row in rows {
+                println!(
+                    "{}\t{}\t{}\t{}",
+                    row.id,
+                    row.state.as_str(),
+                    row.created_at,
+                    row.body.replace('\n', " ")
+                );
+            }
+            Ok(())
+        }
+        MessageAction::Steer { conversation, id } => {
+            message_queue::steer(pool, &conversation, &id).await?;
+            append_audit(
+                pool,
+                Some(user_id),
+                None,
+                "message.steered",
+                &json!({"conversation": conversation, "message": id}),
+            )
+            .await?;
+            println!("{id}\tsteering");
+            Ok(())
+        }
+        MessageAction::Cancel { conversation, id } => {
+            message_queue::cancel(pool, &conversation, &id).await?;
+            append_audit(
+                pool,
+                Some(user_id),
+                None,
+                "message.cancelled",
+                &json!({"conversation": conversation, "message": id}),
+            )
+            .await?;
+            println!("{id}\tcancelled");
+            Ok(())
+        }
+        MessageAction::Next { conversation } => {
+            match message_queue::take_next(pool, &conversation).await? {
+                Some(row) => {
+                    println!("{}\t{}\t{}", row.id, row.user_id, row.body);
+                    Ok(())
+                }
+                None => {
+                    println!("no message is waiting for {conversation}");
+                    Ok(())
+                }
+            }
         }
     }
 }
