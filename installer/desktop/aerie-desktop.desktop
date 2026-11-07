@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Aerie
+GenericName=Multi-machine assistant
+Comment=Open Aerie, which starts its own hub on loopback
+Exec=aerie-desktop
+Icon=aerie-desktop
+Terminal=false
+Categories=Utility;
+Keywords=aerie;assistant;agents;hub;
+StartupNotify=true
+StartupWMClass=aerie-desktop

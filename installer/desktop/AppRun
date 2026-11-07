@@ -1,0 +1,9 @@
+#!/bin/sh
+# AppRun for the Aerie AppImage.
+#
+# The AppImage mounts the AppDir at this directory. The binary inside it is the
+# same one the .deb and the .rpm install. No library is bundled: glibc must not
+# be, and the binary needs nothing else beyond what the package depends on.
+set -eu
+here=$(dirname "$(readlink -f "$0")")
+exec "$here/usr/bin/aerie-desktop" "$@"
