@@ -77,6 +77,27 @@ pub struct Limits {
     pub output_tokens: i64,
 }
 
+/// The reply length a route is estimated at, because the reply has not happened yet.
+///
+/// A cost comparison needs both sides of a call and only the prompt is known. A thousand tokens is
+/// a short answer, and the assumption is stated rather than hidden: for the linear prices this
+/// table holds, a larger assumed reply moves cost but only reorders two models whose output price
+/// differs more than their input price does.
+pub const ASSUMED_REPLY_TOKENS: i64 = 1_024;
+
+/// Estimates a call's size from its prompt.
+///
+/// Four bytes to a token is the usual rule of thumb for English, rounded up so an empty prompt is
+/// still one token. It is an estimate and the audit row is where the number actually spent lands.
+#[must_use]
+pub fn limits_for(prompt: &str) -> Limits {
+    let bytes = i64::try_from(prompt.len()).unwrap_or(i64::MAX);
+    Limits {
+        input_tokens: (bytes / 4).max(1),
+        output_tokens: ASSUMED_REPLY_TOKENS,
+    }
+}
+
 /// Why the chosen model was chosen.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Reason {
@@ -569,6 +590,14 @@ mod tests {
         let choice = choose(&admitted.candidates, &limits, &admitted.disabled).unwrap();
         assert_eq!(choice.provider, "local", "the paid route beat the free one");
         assert_eq!(choice.estimate_micros, Some(0));
+    }
+
+    #[test]
+    fn a_prompt_gives_the_estimate_and_an_empty_one_is_still_a_token() {
+        assert_eq!(limits_for("").input_tokens, 1);
+        assert_eq!(limits_for("hold").input_tokens, 1);
+        assert_eq!(limits_for(&"a".repeat(4_000)).input_tokens, 1_000);
+        assert_eq!(limits_for("hold").output_tokens, ASSUMED_REPLY_TOKENS);
     }
 
     #[test]

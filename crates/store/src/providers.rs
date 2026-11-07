@@ -287,6 +287,33 @@ pub async fn by_base_url(pool: &AnyPool, base_url: &str) -> Result<Option<Provid
     }
 }
 
+/// Returns one provider row by its identifier, whoever owns it.
+///
+/// A route names a provider by identifier because the identifier is what the price row and the
+/// grant row hold; only a person has the name. This is the read that turns the answer back into a
+/// row, and it deliberately does not filter by owner: the whole point of a grant is that the
+/// provider is not the caller's.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when a row cannot be read, and
+/// [`AerieError::NotFound`] when there is no such provider.
+pub async fn by_id(pool: &AnyPool, id: &str) -> Result<Provider> {
+    let rows = sqlx::query(
+        "SELECT id, owner_user_id, name, kind, base_url, allowed_models_json, enabled \
+         FROM model_providers WHERE id = $1 LIMIT 1",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await?;
+    match rows.first() {
+        Some(row) => row_to_provider(row),
+        None => Err(AerieError::NotFound(format!(
+            "a provider with the identifier {id:?}"
+        ))),
+    }
+}
+
 /// Returns the sealed credential of one provider.
 ///
 /// The caller opens it with the master key. This function returns bytes that are
@@ -315,6 +342,24 @@ pub async fn sealed_credential(
             "a provider named {name:?} for this owner"
         ))),
     }
+}
+
+/// Returns the sealed credential of one provider, by identifier.
+///
+/// A route has the identifier and not necessarily a row it may look up by owner: the provider it
+/// chose is usually somebody else's. The value is still sealed, so the caller needs the master key
+/// either way.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn sealed_credential_of(pool: &AnyPool, provider_id: &str) -> Result<Option<String>> {
+    let sealed: Option<String> =
+        sqlx::query_scalar("SELECT sealed_credential FROM model_providers WHERE id = $1")
+            .bind(provider_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(sealed.filter(|value| !value.trim().is_empty()))
 }
 
 /// Sets whether one provider is enabled.

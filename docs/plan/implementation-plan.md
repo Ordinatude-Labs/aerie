@@ -12168,6 +12168,22 @@ them, and it is now a question somebody can ask.
 
 
 
+#### 7.49.229 The route the chat call did not take
+
+§7.49.227 ended with the router answering a question nobody asked: `provider route` printed the choice, and the chat call still used whichever provider the hub was configured with. A decision that no path consults is a report, not a route. This is the wiring.
+
+**`model: "auto"` is the request, and it is the only one.** ADR 0013 makes the hub's configuration the destination and a client's key never a selector, so every other model name still goes where it went before. `auto` is a client saying "you choose", which is a different statement from naming a model. The alternative — routing whenever the named model is unavailable — would move money on a request nobody asked to be routed.
+
+**The key belongs to whoever pays.** The chosen provider is usually somebody else's, so its credential is sealed in its own row. `crates/hub/src/route.rs` turns the identifier from the decision into a row, opens that row's credential with the master key, and builds the client configuration from it — endpoint, model, and key. Building the call from the hub's configured key would charge one account for a call made with another's credential. A hub with no master key refuses the route rather than calling with an empty key, and a provider with no credential (the ordinary loopback case) sends an empty bearer token on purpose.
+
+**The reply names the model that answered.** A routed turn does not know the model until it has one, so the trait's answer carries it and the OpenAI response reports it. `state.model()` would have named a model that never ran.
+
+**The seam is testable without a provider.** `route::choose` is asserted on the parts that matter: the endpoint, the model, and the key, with two providers whose credentials are distinguishable strings. The hub-level tests assert that `auto` reaches the router (its refusal sentence, not the configuration one), that a named model does not, and that a route with no data directory says what it needs. Then the whole thing was run for real.
+
+**Proven on a live hub with a fake provider.** A Python HTTP server answered as an OpenAI-compatible provider on loopback. With a priced remote provider beside it, `POST /v1/chat/completions {"model":"auto"}` answered from the local model, and the chain holds `routing.decided` (`laptop`, `llama`, estimate 0, `cheapest`) immediately before `provider.call` (12 in, 5 out). Disabling both providers turned the same request into `403 policydenied` with the router's sentence. And as a member holding a team grant on both providers, the same request was answered by the owner's provider, spent the owner's credential, and left one `grant_usage` row of 17 tokens — which is the claim that a routed call is charged to the grant that admitted it.
+
+**An estimate on a routed call is stated rather than hidden.** A route needs both sides of a call and only the prompt exists, so input is a quarter of a byte per character and the reply is assumed to be 1 024 tokens. The audit row records both numbers, so a reader can see what the comparison assumed.
+
 #### 7.49.228 The two servers the gate could not tell apart
 
 `scripts/postgres-check.sh` went green earlier and red now with nothing changed in the schema. The new failure was `password authentication failed for user "aerie"` inside `the_two_dialects_have_the_same_catalogue`, after the script's own precheck had connected successfully.

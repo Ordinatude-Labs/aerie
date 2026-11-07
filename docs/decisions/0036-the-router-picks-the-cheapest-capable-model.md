@@ -48,6 +48,16 @@ cheaper model widen what an account may reach.
 - `aerie-hub provider route --purpose --tokens-in --tokens-out` prints the provider, the model, the
   estimate (or `unpriced`), and the reason, puts each refusal on standard error, and records
   `routing.decided` in the audit chain. A route is a decision about money, so it is recorded.
+- **A chat request routes when it asks to.** The `model` field stays the hub's configuration
+  (ADR 0013) with one exception: `auto` asks the hub to choose. The chosen provider's own sealed
+  credential is opened and spent, so a call is made with the key of the account that pays for it,
+  and the reply reports the model that answered rather than the one the hub is configured with. A
+  hub with no environment provider can route, because its providers are rows; a hub with no master
+  key cannot, and says so rather than calling with an empty key.
+- **The estimate of an unrouted call is stated.** A route needs both sides of a call and only the
+  prompt exists: input is a quarter of a byte per character and the reply is assumed to be 1 024
+  tokens (`ASSUMED_REPLY_TOKENS`). For linear prices a larger assumed reply moves cost but only
+  reorders two models whose output price differs more than their input price does.
 
 ## Consequences
 
@@ -60,9 +70,13 @@ cheaper model widen what an account may reach.
   the permission (ADR 0019): a member's models are reachable precisely because they are not theirs.
 - The decision is a function of rows, so it is testable without a hub, without a provider, and
   without a key. Nine tests cover the rules and one covers the query against a real store.
-- Not built, and named so the record is honest: the router does not yet *pick* the route for the
-  chat call — `provider route` answers the question and the chat client still names its model. That
-  wiring is the next increment and does not change this decision.
+- A key's model scope still applies before the route: an API key limited to a list of models must
+  name `auto` to use it, which is a change an operator makes deliberately rather than one a key
+  inherits.
+- A routed turn is charged to the grant that admitted it, and the `routing.decided` row is written
+  after the reply. Proving it took a member, a team grant, and a real HTTP provider: the member's
+  call was answered by the owner's provider, spent the owner's credential, and left one
+  `grant_usage` row of 17 tokens on the grant.
 
 ## Alternatives considered
 
@@ -82,4 +96,7 @@ cheaper model widen what an account may reach.
 - [ADR 0019](0019-model-providers-and-grants.md) — a provider is a per-user record, and sharing is a grant
 - Plan [§7.49.227](../plan/implementation-plan.md#749227-the-cheapest-model-that-may-answer)
 - `crates/store/src/routing.rs`, `crates/store/src/grants.rs`, `crates/store/src/providers.rs`
+- `crates/hub/src/route.rs` — the chosen identifier becomes an endpoint, a model, and that
+  provider's own opened credential
+- `crates/hub/src/api.rs` — `model: "auto"` on `POST /v1/chat/completions`
 - `crates/hub/src/cli.rs` — `aerie-hub provider route`

@@ -236,6 +236,21 @@ impl Limiter {
     }
 }
 
+/// One answer from a model, with the model that gave it.
+///
+/// The name is not decoration: a routed request does not know which model will answer until it has
+/// answered, and the OpenAI shape reports the model that did. Reporting the configured one would
+/// name a model that never ran.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Answered {
+    /// The reply text.
+    pub reply: String,
+    /// The tokens the provider reported.
+    pub usage: aerie_llm::TokenUsage,
+    /// The model that answered.
+    pub model: String,
+}
+
 /// The reply source that the listener calls after it checks a caller.
 ///
 /// The listener takes this trait, so a test injects a fake and needs no store
@@ -253,13 +268,19 @@ pub trait Api: Send + Sync {
         async { Ok(None) }
     }
 
-    /// Asks one question for an authenticated user and returns the reply with
-    /// the token usage that the provider reported.
+    /// Asks one question for an authenticated user and returns the reply, the token usage that the
+    /// provider reported, and the model that answered.
+    ///
+    /// `model` is the name the request carried. [`crate::route::AUTO`] asks for a route, which the
+    /// production implementation answers from the caller's grants and the price table; every other
+    /// name is ignored and the configured provider answers, because ADR 0013 makes the hub's
+    /// configuration the destination and a client's key never a selector.
     fn ask(
         &self,
         user_id: &str,
         prompt: &str,
-    ) -> impl Future<Output = Result<(String, aerie_llm::TokenUsage)>> + Send;
+        model: Option<&str>,
+    ) -> impl Future<Output = Result<Answered>> + Send;
 
     /// Returns one embedding vector per input.
     fn embed(
@@ -315,17 +336,105 @@ struct Hub {
     /// interface and the webhooks has none, and every model request says so
     /// instead of the listener refusing to start.
     config: Option<Config>,
+    /// The hub data directory, where the master key is. A routed call needs it to open the
+    /// credential of the provider it chose; a hub without one cannot route.
+    data_dir: Option<PathBuf>,
     limiter: Limiter,
 }
 
 impl Hub {
-    fn new(pool: AnyPool, config: Option<Config>, requests_per_minute: u32) -> Self {
+    fn new(
+        pool: AnyPool,
+        config: Option<Config>,
+        requests_per_minute: u32,
+        data_dir: Option<PathBuf>,
+    ) -> Self {
         Self {
             pool,
             broker: crate::broker::Broker::new(),
             config,
+            data_dir,
             limiter: Limiter::new(requests_per_minute),
         }
+    }
+
+    /// Answers one call by choosing a provider from the caller's grants.
+    ///
+    /// The choice is recorded before the reply is returned, so a route that spends money is in the
+    /// chain whether or not the provider answers. A failed audit write is a warning: the reply is
+    /// not lost because the log is busy, and the provider call has its own row.
+    async fn ask_routed(&self, user_id: &str, prompt: &str) -> Result<Answered> {
+        let Some(data_dir) = self.data_dir.as_ref() else {
+            return Err(AerieError::Config(
+                "a routed call needs the hub data directory, because the credential of the chosen \
+                 provider is sealed with the master key that lives there"
+                    .to_owned(),
+            ));
+        };
+        let day = crate::cli::utc_day(aerie_core::now_unix());
+        let limits = aerie_store::routing::limits_for(prompt);
+        let routed = crate::route::choose(
+            &self.pool,
+            data_dir,
+            user_id,
+            aerie_store::grants::Purpose::General,
+            &day,
+            &limits,
+        )
+        .await?;
+        // The gate is the same rule the configured path uses: a credential that belongs to another
+        // account is charged to a grant. Here the chosen provider is usually somebody else's, which
+        // is exactly the case the gate exists for.
+        let gate = routed
+            .provider
+            .owner_user_id
+            .as_deref()
+            .filter(|owner| *owner != user_id)
+            .map(|_| crate::provider::Gate {
+                pool: &self.pool,
+                user_id,
+                provider_name: &routed.provider.name,
+                purpose: aerie_store::grants::Purpose::General,
+                day: &day,
+            });
+        let model = routed.choice.model.clone();
+        let provider = crate::provider::Context {
+            broker: &self.broker,
+            key: crate::broker::InstanceKey::new("api", "routed"),
+            pace: crate::broker::Pace::default(),
+            gate: gate.as_ref(),
+            config: routed.config,
+        };
+        let context = crate::ask::Context {
+            provider: &provider,
+            pool: &self.pool,
+            owner_user_id: user_id,
+        };
+        let (reply, usage) = crate::ask::ask(&context, None, prompt.to_owned()).await?;
+        if let Err(error) = aerie_store::append_audit(
+            &self.pool,
+            Some(user_id),
+            None,
+            "routing.decided",
+            &json!({
+                "purpose": aerie_store::grants::Purpose::General.as_str(),
+                "provider": routed.choice.provider,
+                "model": model,
+                "estimate_micros": routed.choice.estimate_micros,
+                "reason": routed.choice.reason.as_str(),
+                "input_tokens": limits.input_tokens,
+                "output_tokens": limits.output_tokens,
+            }),
+        )
+        .await
+        {
+            tracing::warn!(%error, "cannot write the routing audit row");
+        }
+        Ok(Answered {
+            reply,
+            usage,
+            model,
+        })
     }
 }
 
@@ -369,10 +478,19 @@ impl Api for Hub {
         }))
     }
 
-    async fn ask(&self, user_id: &str, prompt: &str) -> Result<(String, aerie_llm::TokenUsage)> {
+    async fn ask(
+        &self,
+        user_id: &str,
+        prompt: &str,
+        model: Option<&str>,
+    ) -> Result<Answered> {
+        if model == Some(crate::route::AUTO) {
+            return self.ask_routed(user_id, prompt).await;
+        }
         let Some(configured) = self.config.as_ref() else {
             return Err(AerieError::Config(
-                "this hub has no model provider; set AERIE_BASE_URL, AERIE_MODEL, and a key"
+                "this hub has no model provider; set AERIE_BASE_URL, AERIE_MODEL, and a key, or \
+                 add a provider and ask for the model `auto`"
                     .to_owned(),
             ));
         };
@@ -405,6 +523,7 @@ impl Api for Hub {
                 purpose: aerie_store::grants::Purpose::General,
                 day: &day,
             });
+        let config_model = config.model.clone();
         let provider = crate::provider::Context {
             broker: &self.broker,
             key: crate::broker::InstanceKey::new("api", "configured"),
@@ -417,7 +536,12 @@ impl Api for Hub {
             pool: &self.pool,
             owner_user_id: user_id,
         };
-        crate::ask::ask(&context, None, prompt.to_owned()).await
+        let (reply, usage) = crate::ask::ask(&context, None, prompt.to_owned()).await?;
+        Ok(Answered {
+            reply,
+            usage,
+            model: config_model,
+        })
     }
 
     fn model(&self) -> &str {
@@ -500,9 +624,13 @@ struct Response {
 
 /// Starts the API listener and runs until the process stops.
 ///
-/// The model name in a request is ignored; the configured provider model is
-/// used. When `options` names a UI directory, the listener also serves the
-/// built user interface and falls back to `index.html` for a client route.
+/// The model name in a request is ignored, with one exception: `auto` asks the
+/// hub to choose, from the caller's grants and the price table, the cheapest
+/// model that may answer (ADR 0036). Every other name leaves the configured
+/// provider in charge, because ADR 0013 makes the hub's configuration the
+/// destination and a client's key never a selector. When `options` names a UI
+/// directory, the listener also serves the built user interface and falls back
+/// to `index.html` for a client route.
 ///
 /// # Errors
 ///
@@ -551,6 +679,7 @@ pub async fn serve(
             store.pool().clone(),
             config,
             options.requests_per_minute,
+            options.data_dir.clone(),
         )),
         tls,
         options,
@@ -2968,10 +3097,17 @@ async fn turn<A: Api>(state: &A, user_id: &str, body: &[u8]) -> Response {
         return error_response(ApiErrorCode::InvalidRequest, "the user message is empty");
     }
 
-    match state.ask(user_id, &prompt).await {
-        Ok((reply, usage)) => {
+    // A routed turn does not know which model will answer until it has answered, so the reply
+    // names the model that did rather than the one the hub is configured with.
+    match state.ask(user_id, &prompt, requested_model(body).as_deref()).await {
+        Ok(answered) => {
+            let Answered {
+                reply,
+                usage,
+                model,
+            } = answered;
             if request.requests_tools()
-                && let Some(response) = tool_reply(state.model(), &reply, state.pool()).await
+                && let Some(response) = tool_reply(&model, &reply, state.pool()).await
             {
                 return response;
             }
@@ -2979,10 +3115,15 @@ async fn turn<A: Api>(state: &A, user_id: &str, body: &[u8]) -> Response {
                 // A streamed reply carries no usage object: the OpenAI shape puts
                 // usage in a final chunk only when the client asks for it, and
                 // this hub does not read `stream_options`.
-                stream_response(state.model(), reply)
+                stream_response(&model, reply)
             } else {
-                json_response(200, &completion(state.model(), reply, usage))
+                json_response(200, &completion(&model, reply, usage))
             }
+        }
+        // A policy refusal says which models were excluded and why, and it is the caller's to act
+        // on: reporting it as an internal failure would send them to the logs for a 403.
+        Err(AerieError::PolicyDenied(message)) => {
+            error_response(ApiErrorCode::PolicyDenied, message)
         }
         Err(error) => {
             tracing::error!(%error, "the chat turn failed");
@@ -3931,13 +4072,18 @@ mod tests {
             &self,
             user_id: &str,
             prompt: &str,
-        ) -> Result<(String, aerie_llm::TokenUsage)> {
+            _model: Option<&str>,
+        ) -> Result<Answered> {
             self.prompts
                 .lock()
                 .unwrap()
                 .push((user_id.to_owned(), prompt.to_owned()));
             let Some(endpoint) = &self.endpoint else {
-                return Ok((self.reply.clone(), self.usage));
+                return Ok(Answered {
+                    reply: self.reply.clone(),
+                    usage: self.usage,
+                    model: "test-model".to_owned(),
+                });
             };
             let context = crate::provider::Context {
                 broker: &endpoint.broker,
@@ -3953,7 +4099,12 @@ mod tests {
             let messages = [aerie_llm::Message::User {
                 content: prompt.to_owned(),
             }];
-            crate::provider::call_with_usage(&context, &messages).await
+            let (reply, usage) = crate::provider::call_with_usage(&context, &messages).await?;
+            Ok(Answered {
+                reply,
+                usage,
+                model: "test-model".to_owned(),
+            })
         }
 
         fn model(&self) -> &str {
@@ -5269,7 +5420,8 @@ mod tests {
             &self,
             _user_id: &str,
             _prompt: &str,
-        ) -> Result<(String, aerie_llm::TokenUsage)> {
+            _model: Option<&str>,
+        ) -> Result<Answered> {
             Err(AerieError::Config("the first run asks no model".to_owned()))
         }
 
@@ -7665,6 +7817,61 @@ mod tests {
                 .unwrap()
                 .is_some(),
             "a refused stream leaves the session it targeted live"
+        );
+        store.close().await;
+    }
+
+    /// A hub over a store with one owner and no configured provider, which is the shape a routed
+    /// installation has: its providers are rows, not environment variables.
+    async fn routing_hub(
+        data_dir: Option<PathBuf>,
+    ) -> (
+        aerie_store::Store,
+        std::sync::Arc<Hub>,
+        String,
+    ) {
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        let owner =
+            aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+                .await
+                .unwrap();
+        let user = owner.user_id.to_string();
+        let hub = std::sync::Arc::new(Hub::new(store.pool().clone(), None, 0, data_dir));
+        (store, hub, user)
+    }
+
+    #[tokio::test]
+    async fn a_request_for_auto_reaches_the_router_and_is_answered_with_its_refusal() {
+        let (store, hub, user) = routing_hub(None).await;
+        // The sentence is the router's, not the configured path's: a hub asked for `auto` must not
+        // fall back to "set AERIE_BASE_URL", because the answer is in the rows.
+        let refused = hub.ask(&user, "hello", Some("auto")).await.unwrap_err();
+        assert!(
+            refused.message().contains("data directory"),
+            "{}",
+            refused.message()
+        );
+        let (store2, hub2, user2) = routing_hub(Some(PathBuf::from("/nonexistent"))).await;
+        let refused = hub2.ask(&user2, "hello", Some("auto")).await.unwrap_err();
+        assert!(
+            refused.message().contains("no model provider is enabled"),
+            "{}",
+            refused.message()
+        );
+        store.close().await;
+        store2.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_request_that_names_a_model_is_not_routed() {
+        // ADR 0013 still holds: only `auto` asks the hub to choose. A named model leaves the
+        // configured provider in charge, which is why the refusal below is about configuration.
+        let (store, hub, user) = routing_hub(Some(PathBuf::from("/nonexistent"))).await;
+        let refused = hub.ask(&user, "hello", Some("big")).await.unwrap_err();
+        assert!(
+            refused.message().contains("AERIE_BASE_URL"),
+            "{}",
+            refused.message()
         );
         store.close().await;
     }

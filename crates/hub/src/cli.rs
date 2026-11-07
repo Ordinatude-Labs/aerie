@@ -3564,7 +3564,7 @@ pub(crate) fn open_master_key(data_dir: &Path) -> Result<MasterKey> {
 }
 
 /// Loads the master key that this hub already has.
-fn open_master(data_dir: &Path) -> Result<SecretStore> {
+pub(crate) fn open_master(data_dir: &Path) -> Result<SecretStore> {
     let path = data_dir.join("master.key");
     if !path.is_file() {
         return Err(AerieError::NotFound(format!(

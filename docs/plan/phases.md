@@ -351,7 +351,7 @@ and each names its evidence.
 
 ## Phase 3 status
 
-Status: started. The ten packages below are built; the rest of the design's packages are not, and
+Status: started. The eleven packages below are built; the rest of the design's packages are not, and
 are named after the table. Last update 2026-11-07.
 
 | Work package | State | Evidence |
@@ -365,7 +365,8 @@ are named after the table. Last update 2026-11-07.
 | Planner and orchestrator | done | `crates/hub/src/planner.rs`: strict JSON proposal, policy gate that refuses R2 and R3, bounded loop over the admin channel, `planner.step` audit per executed step |
 | Chat surface in the UI | done | `ui/src/views/ChatView.vue` against the hub's `POST /v1/chat/completions`: it takes the hub API key in memory, refuses to send until it has one, and switches to the mock client only when no base URL is configured. 12 view tests, route `/chat`, and one test that reads the bearer header off the request |
 | Approval grants for R2 | done | migration 0011, `crates/store/src/approvals.rs`, `aerie-hub approve` and `approvals`; a grant is single use, consumed in the same transaction as the job insert, and signed with HMAC-SHA256 under a key derived from the master key, so an edited row is refused |
-| Cost-aware routing | done | `crates/store/src/routing.rs`: `admitted` asks `grants::permits` per model and keeps each refusal as a sentence, `remaining_micros` gives each candidate its own grant's headroom, and `choose` is a pure function — disabled out, over-budget out, cheapest priced wins, an unpriced model never cheapest, loopback is a real zero, ties broken by name. `aerie-hub provider route --purpose --tokens-in --tokens-out` prints the choice and the reason and records `routing.decided` in the audit chain. 10 tests, one of them against a real store. [ADR 0036](../decisions/0036-the-router-picks-the-cheapest-capable-model.md), [§7.49.227](implementation-plan.md#749227-the-cheapest-model-that-may-answer) |
+| Cost-aware routing | done | `crates/store/src/routing.rs`: `admitted` asks `grants::permits` per model and keeps each refusal as a sentence, `remaining_micros` gives each candidate its own grant's headroom, and `choose` is a pure function — disabled out, over-budget out, cheapest priced wins, an unpriced model never cheapest, loopback is a real zero, ties broken by name. `aerie-hub provider route --purpose --tokens-in --tokens-out` prints the choice and the reason and records `routing.decided` in the audit chain. 11 tests, one of them against a real store. [ADR 0036](../decisions/0036-the-router-picks-the-cheapest-capable-model.md), [§7.49.227](implementation-plan.md#749227-the-cheapest-model-that-may-answer) |
+| Routing wired into the chat call | done | `POST /v1/chat/completions` with `model: "auto"` routes: `crates/hub/src/route.rs` opens the chosen provider's own sealed credential and builds the client from it, `crates/hub/src/api.rs` reports the model that answered, and a refusal is `403 policydenied` with the router's sentence. Every other model name still goes to the configured provider (ADR 0013). Proved on a live hub with a fake provider: local model chosen over a priced one, `routing.decided` before `provider.call` in the chain, and a member's call answered by the owner's provider with 17 tokens charged to the team grant. [ADR 0036](../decisions/0036-the-router-picks-the-cheapest-capable-model.md), [§7.49.229](implementation-plan.md#749229-the-route-the-chat-call-did-not-take) |
 
 Not built, from the same design: rightsizing, context compaction, project-fit matching, cost
 anomaly detection, long-term memory, residency flags, presets and model roles, domain packs, and the
