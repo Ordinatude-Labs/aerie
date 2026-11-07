@@ -1,0 +1,60 @@
+# Aerie desktop for RPM based distributions.
+#
+# Build from a staged tree, not from a source archive: the binary comes from the
+# same release build as the Debian package and the AppImage, so the three cannot
+# drift.
+#
+#   rpmbuild -bb --define "_topdir <top>" --define "stage <stage>" \
+#     --define "app_version <version>" aerie-desktop.spec
+#
+# installer/desktop/build.sh fills in __VERSION__, __DATE__, and __REQUIRES__.
+# The Requires lines come from `ldd` of the binary it just built, not from a
+# guess. There is no systemd unit: the application starts its own hub.
+
+Name:           aerie-desktop
+Version:        %{?app_version}%{!?app_version:__VERSION__}
+Release:        1%{?dist}
+Summary:        The Aerie desktop application
+License:        Apache-2.0
+URL:            https://github.com/Ordinatude-Labs/aerie
+BuildArch:      x86_64
+__REQUIRES__
+
+%description
+Aerie runs commands on several machines from one control plane. This package
+installs the native desktop application: one window, drawn with no webview or
+browser engine, that starts its own hub on 127.0.0.1 in the same process.
+
+There is no service unit. The application starts its own hub, keeps its data in
+the user's own directory, and needs no command to set it up.
+
+%prep
+# The binary is staged; nothing to unpack.
+test -x %{stage}/usr/bin/aerie-desktop
+
+%build
+# Nothing to build.
+
+%install
+rm -rf %{buildroot}
+install -d %{buildroot}%{_bindir}
+install -m 0755 %{stage}/usr/bin/aerie-desktop %{buildroot}%{_bindir}/aerie-desktop
+install -d %{buildroot}%{_datadir}/applications
+install -m 0644 %{stage}/usr/share/applications/aerie-desktop.desktop \
+    %{buildroot}%{_datadir}/applications/aerie-desktop.desktop
+install -d %{buildroot}%{_datadir}/icons/hicolor/256x256/apps
+install -m 0644 %{stage}/usr/share/icons/hicolor/256x256/apps/aerie-desktop.png \
+    %{buildroot}%{_datadir}/icons/hicolor/256x256/apps/aerie-desktop.png
+install -d %{buildroot}%{_docdir}/aerie-desktop
+install -m 0644 %{stage}/usr/share/doc/aerie-desktop/LICENSE \
+    %{buildroot}%{_docdir}/aerie-desktop/LICENSE
+
+%files
+%{_bindir}/aerie-desktop
+%{_datadir}/applications/aerie-desktop.desktop
+%{_datadir}/icons/hicolor/256x256/apps/aerie-desktop.png
+%license %{_docdir}/aerie-desktop/LICENSE
+
+%changelog
+* __DATE__ Ryan Marrs <rmarrs@gmail.com> - __VERSION__-1
+- First package of the desktop application.

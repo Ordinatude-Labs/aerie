@@ -1,0 +1,177 @@
+# The Aerie desktop packages
+
+These are the Linux artefacts of **`aerie-desktop`**, the native application from
+[ADR 0030](../decisions/0030-native-desktop-app.md). They are not the hub and
+agent packages in [`installer/linux/`](../linux/). That tree installs three
+command line tools and two systemd units; this tree installs one window.
+
+The application starts its own hub on `127.0.0.1` in the same process. There is
+therefore **no service unit, and its absence is deliberate**. A unit would give a
+second hub a second data directory, and the person would have to start it.
+
+## What each artefact contains
+
+All three hold the same four files, built from one staged tree in
+`dist/desktop/stage`:
+
+| Path | What |
+|---|---|
+| `/usr/bin/aerie-desktop` | The binary, from `cargo build --release -p aerie-desktop`. |
+| `/usr/share/applications/aerie-desktop.desktop` | The menu entry. It runs `aerie-desktop` and names the icon. |
+| `/usr/share/icons/hicolor/256x256/apps/aerie-desktop.png` | The icon, 256×256 RGBA. |
+| `/usr/share/doc/aerie-desktop/LICENSE` | The Apache-2.0 text. |
+
+| Artefact | Name | Package system |
+|---|---|---|
+| Debian package | `aerie-desktop_<version>_amd64.deb` | `dpkg`, `apt` |
+| RPM package | `aerie-desktop-<version>-1.x86_64.rpm` | `rpm`, `dnf` |
+| AppImage | `aerie-desktop-<version>-x86_64.AppImage` | None. It is one file. |
+
+The version comes from `[workspace.package] version` in `Cargo.toml`, so all
+three agree with the binary and with each other. The maintainer line is the one
+`installer/linux/debian/control` uses.
+
+## Install
+
+```bash
+sudo apt install ./aerie-desktop_<version>_amd64.deb
+sudo dnf install ./aerie-desktop-<version>-1.x86_64.rpm
+chmod +x aerie-desktop-<version>-x86_64.AppImage && ./aerie-desktop-<version>-x86_64.AppImage
+```
+
+The AppImage needs no install and no root. Run it from any directory; it mounts
+itself, starts the binary, and unmounts on exit. If FUSE is not available, run it
+with `--appimage-extract-and-run`.
+
+None of the three creates a user, a group, a directory under `/var/lib`, or a
+unit file. The application creates its own data directory on first run, in the
+user's own home.
+
+## What the application needs at run time
+
+The dependencies were read from `ldd` of the binary that was packaged, not
+guessed. On this host that is:
+
+```
+libfontconfig.so.1  libfreetype.so.6  libexpat.so.1  libz.so.1
+libbz2.so.1.0       libpng16.so.16    libbrotlidec.so.1
+libbrotlicommon.so.1 libgcc_s.so.1    libm.so.6      libc.so.6
+```
+
+`libc` is the highest demand: the binary references `GLIBC_2.39` symbols, so the
+package requires `libc6 (>= 2.39)` on Debian and `glibc >= 2.39` on RPM. The
+`installer/desktop/build.sh` script reads that number from `objdump -T` and fails
+when it meets a soname it has no package name for.
+
+Two more things are needed and neither is a library:
+
+- **An X11 or Wayland display.** The window comes from `winit` and the software
+  renderer, so there is no GL, EGL, GTK, or WebKit dependency.
+- **Fonts.** `fontconfig` finds them. A host with fontconfig and no font draws a
+  window with no text.
+
+The AppImage bundles no library on purpose. glibc must not be bundled, and the
+other libraries are the host's, exactly as the packages declare them.
+
+## Build
+
+```bash
+export CARGO_TARGET_DIR=$PWD/target
+export CARGO_BUILD_JOBS=4
+installer/desktop/build.sh                 # all three
+installer/desktop/build.sh --no-appimage   # the .deb and the .rpm only
+```
+
+The script builds the binary first. It refuses to package when
+`target/release/aerie-desktop` is missing after the build, in the same way
+`scripts/smoke.sh` refuses. Everything lands in `dist/desktop`.
+
+Build one artefact from the staged tree:
+
+```bash
+# the .deb
+dpkg-deb --build --root-owner-group dist/desktop/deb dist/desktop/aerie-desktop_0.0.0_amd64.deb
+
+# the .rpm
+rpmbuild -bb --define "_topdir $PWD/dist/desktop/rpmbuild" \
+  --define "stage $PWD/dist/desktop/stage" \
+  --define "app_version 0.0.0" dist/desktop/aerie-desktop.spec
+
+# the AppImage
+ARCH=x86_64 dist/desktop/appimagetool-x86_64.AppImage \
+  dist/desktop/AppDir dist/desktop/aerie-desktop-0.0.0-x86_64.AppImage
+```
+
+`installer/desktop/build.sh` writes `dist/desktop/deb/DEBIAN/control` and
+`dist/desktop/aerie-desktop.spec` from the `*.in` files in this directory, so
+both carry the version, the architecture, and the dependencies it just measured.
+
+### The AppImage tool
+
+`appimagetool` is not installed on this host. The script downloads the official
+continuous release into the build directory on the first run:
+
+```
+https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+```
+
+It then records the SHA-256 of what it fetched and runs `--version` before it
+packages anything. The file lives in `dist/desktop`, so a second run uses the
+copy it already has and no network is touched. The tool downloads its own
+runtime from `https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64`.
+
+## Check an artefact
+
+```bash
+dpkg-deb -I dist/desktop/aerie-desktop_0.0.0_amd64.deb
+dpkg-deb -c dist/desktop/aerie-desktop_0.0.0_amd64.deb
+rpm -qip dist/desktop/aerie-desktop-0.0.0-1.x86_64.rpm
+rpm -qlp dist/desktop/aerie-desktop-0.0.0-1.x86_64.rpm
+rpm -qpR dist/desktop/aerie-desktop-0.0.0-1.x86_64.rpm
+```
+
+The window is the property, so the check starts the application and looks for
+it:
+
+```bash
+DISPLAY=:0 installer/desktop/smoke.sh dist/desktop/aerie-desktop-0.0.0-x86_64.AppImage
+DISPLAY=:0 installer/desktop/smoke.sh dist/desktop/AppDir/AppRun
+```
+
+The script waits up to 30 seconds for a **new** window titled `Aerie` whose
+`_NET_WM_PID` is the process it started, prints the line `xwininfo` gave, and
+stops the process. A window that was already on the display cannot pass the
+check, because it belongs to another process.
+
+To check the package rather than the build tree, unpack it and run the binary
+from the unpacked tree. `dpkg-deb -x` and `rpm2cpio | cpio -idm` are enough, and
+neither needs root.
+
+## The icon
+
+The tree holds no icon, so it is drawn. `installer/desktop/make-icon.py` draws a
+256×256 RGBA PNG from geometry in the file: the panel colour of
+`crates/desktop/ui/app.slint` and a capital A made of two strokes and a crossbar.
+It uses the Python standard library only. To draw it by hand:
+
+```bash
+python3 installer/desktop/make-icon.py dist/desktop/aerie-desktop.png
+```
+
+The script draws it into `dist/desktop` on every run, so the file is a build
+output and never a blob of unknown origin.
+
+## What is not done
+
+- **Nothing is signed.** The `.deb`, the `.rpm`, and the AppImage carry no
+  signature. A release needs `dpkg-sig` or `rpmsign`, and an AppImage needs a
+  detached signature or an embedded one.
+- **No AppStream metadata.** `appimagetool` warns that
+  `usr/share/metainfo/aerie-desktop.appdata.xml` is missing. It is a warning, not
+  an error, and the file does not exist yet.
+- **No installed-artefact test.** The packages were built and inspected, and the
+  binary inside each was run from the unpacked tree. No automated test installs
+  one, so `apt install` and `dnf install` depend on the declarations above being
+  right.
+- **The RPM requirements were not resolved by `dnf` on this host.** The names
+  come from the mapping in `build.sh` and were read back with `rpm -qpR`.

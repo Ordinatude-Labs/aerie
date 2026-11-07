@@ -1,0 +1,16 @@
+Package: aerie-desktop
+Version: __VERSION__
+Section: utils
+Priority: optional
+Architecture: __ARCH__
+Maintainer: Ryan Marrs <rmarrs@gmail.com>
+Installed-Size: __SIZE__
+Depends: __DEPENDS__
+Homepage: https://github.com/Ordinatude-Labs/aerie
+Description: The Aerie desktop application
+ Aerie runs commands on several machines from one control plane. This package
+ installs the native desktop application: one window, drawn with no webview or
+ browser engine, that starts its own hub on 127.0.0.1 in the same process.
+ .
+ There is no service unit. The application starts its own hub, keeps its data
+ in the user's own directory, and needs no command to set it up.
