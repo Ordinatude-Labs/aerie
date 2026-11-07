@@ -147,6 +147,28 @@ pub fn notices(previous: &Snapshot, next: &Snapshot) -> Vec<Notice> {
     notices
 }
 
+/// Reads the notifications a `desktop` channel delivered, as `(id, title, body)`.
+///
+/// These are not a state change: a rule fired once and the row is the record of it (ADR 0034). So
+/// they are announced by identifier, once each, and the window does not try to decide whether the
+/// situation is still true.
+#[must_use]
+pub fn delivered(answer: &Value) -> Vec<(String, String, String)> {
+    answer["notifications"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    let id = row["id"].as_str()?;
+                    let event = row["event"].as_str().unwrap_or("Aerie");
+                    let summary = row["summary"].as_str().unwrap_or_default();
+                    Some((id.to_owned(), format!("Aerie: {event}"), summary.to_owned()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -240,6 +262,20 @@ mod tests {
                 }))
                 .collect::<Vec<_>>(),
         })
+    }
+
+    #[test]
+    fn a_delivered_notification_is_one_title_and_one_line() {
+        let answer = json!({ "notifications": [
+            { "id": "n-1", "event": "job.failed", "summary": "job.failed on m-1", "severity": "warning" },
+            { "id": "n-2", "event": "schedule.paused", "summary": "the schedule paused" },
+        ]});
+        let rows = delivered(&answer);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, "n-1");
+        assert_eq!(rows[0].1, "Aerie: job.failed");
+        assert_eq!(rows[0].2, "job.failed on m-1");
+        assert!(delivered(&json!({})).is_empty());
     }
 
     #[test]

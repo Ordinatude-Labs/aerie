@@ -85,12 +85,24 @@ The summary holds no line of any file. `aerie-agent` writes it into `persist.app
 hub stores it in `persist_pending.summary` as JSON, and one test asserts that the summary and
 the audit row do not contain the key that the change adds.
 
-What an approver still cannot see is the content. A summary tells an approver that one code
-line was added to `authorized_keys`, and not which key. An approval is therefore still a
-decision about a hash plus a shape, and sending the content to the hub remains an exposure
-decision nobody has taken. The class is also a hint and not a parser: the scan reads one line
-at a time, so a quoted region that starts on one line and ends on the next is reported as
-`string` only on the line where the quote opens.
+A remote approver still cannot see the content, and that is now a decision rather than a gap
+([ADR 0035](../decisions/0035-the-content-of-a-protected-file-is-read-where-the-file-is.md)).
+A summary tells an approver that one code line was added to `authorized_keys`, and not which
+key; the lines are read where the file is, with
+
+```
+aerie-agent persist diff /home/owner/.ssh/authorized_keys
+```
+
+which prints each removed line as `-` and each added line as `+`, redacted and bounded at
+16 KiB, and refuses a path the baseline does not list. The content is never sent: the report
+the hub holds is hashes and the summary, and no route, command, or frame carries a protected
+file's bytes to the hub. So an approver who is not at the machine decides from the shape and
+asks someone who is, or does not approve.
+
+The class is also a hint and not a parser: the scan reads one line at a time, so a quoted
+region that starts on one line and ends on the next is reported as `string` only on the line
+where the quote opens.
 
 ## What it does not do
 

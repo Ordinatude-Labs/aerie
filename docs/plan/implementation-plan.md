@@ -12168,6 +12168,59 @@ them, and it is now a question somebody can ask.
 
 
 
+#### 7.49.225 The channel that was refused for a reason that expired
+
+`notification_channels` refused `desktop` by name, and the sentence it gave was true when it was
+written: "the desktop channel arrived with the desktop app, which is out of scope for this version
+(ADR 0024)". ADR 0030 put the application in scope and §7.49.220 gave it a notification call, so the
+refusal outlived its reason and the Phase 4 row stayed `partial` on it.
+
+**A channel to a window cannot be a push.** The window starts its own hub on loopback and reads it
+over HTTP; a hub on a server has no window at all. So the delivery is a row: `desktop_notifications`
+holds the fixed payload every transport carries — event, severity, summary, time, link — and the rule
+that fired. `/admin/notifications` and the window's `/window/notifications` answer it, and the
+window's watcher announces each identifier once ([ADR 0034](../decisions/0034-a-desktop-notification-is-a-row-the-window-reads.md)).
+
+**The schema was the interesting part.** `0077` constrained `kind` inline, and SQLite cannot alter a
+CHECK constraint in place, so migration `0093` rebuilds the table for SQLite and replaces the named
+constraint in place for PostgreSQL. The SQLite rebuild keeps the table's name, so the reference from
+`notification_rules` survives.
+
+**A trap worth naming.** `sqlx::migrate!` embeds the SQL at compile time, and adding a migration file
+does not by itself make Cargo rebuild the crate that embeds it. The new kind was refused by a
+constraint the tree no longer contained: the test binary was running the previous set of migrations.
+Touching a source file in `aerie-store` cleared it. A clean checkout is unaffected, and this is
+written down so the next migration that "does not apply" is diagnosed in a minute rather than an hour.
+
+**Proved on `:0`.** `notify channel add window --kind desktop --target local`, then
+`notify send job.failed --severity warning --summary "job.failed on m-1" --channel window` printed
+`sent` and left one `desktop_notifications` row; a row inserted into a running window's store produced
+one `Notify` call from `Aerie` with the summary `Aerie: job.failed` and the body `job.failed on m-1`.
+
+#### 7.49.224 The diff that could not travel
+
+The persistence guard showed an approver a summary and not the change, and the row said why: "a
+summary is not the content, so the diff the decision names is still missing, and the report carrying
+content remains an exposure decision nobody has taken". The second half of that sentence was the real
+blocker, and it is now decided.
+
+**The decision is where content may be read, not whether it may be shown.**
+[ADR 0035](../decisions/0035-the-content-of-a-protected-file-is-read-where-the-file-is.md) decides
+that the lines are read on the machine that holds the file and never travel: `aerie-agent persist
+diff <path>` prints each removed line as `-` and each added line as `+`, redacted and bounded at
+16 KiB. The report to the hub is unchanged — hashes, counts, classes, sizes, and no content — so the
+hub, the audit chain, and the window still never hold a protected file's bytes.
+
+**What the command refuses.** The path must be in the baseline, so a typo cannot read an arbitrary
+file on the machine. A binary side, a side over 64 KiB, or a missing file has no diff, which is the
+same condition under which the summary reports `truncated`; the command says so and points at the
+summary. Every line goes through the redactor first, because a config file is exactly where a
+credential lives.
+
+**What it is.** A line multiset, like the counts: a changed line appears once as `-` and once as `+`,
+grouped rather than interleaved. It says what changed, not where. A positional diff reads better and
+is the next increment if an approver asks; it changes nothing about what may travel.
+
 #### 7.49.223 The approval the window could not see
 
 The Phase 10 acceptance says the desktop app shows an approval notification. The window showed

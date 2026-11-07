@@ -186,6 +186,82 @@ pub fn summarize(baseline: &[u8], live: Option<&[u8]>) -> Summary {
     }
 }
 
+/// The largest diff this module will produce, in bytes.
+///
+/// A diff is read by a person deciding whether to trust an edit, and a person reads a screen.
+/// A change larger than this is one nobody reads, so the output stops and says so.
+pub const MAX_DIFF_BYTES: usize = 16 * 1024;
+
+/// Describes one change *with* its lines, redacted and bounded.
+///
+/// This is the content [`summarize`] deliberately leaves out. It exists because an approver who is
+/// shown `+1 -1 lines (added: code)` and not the line is approving a shape, not a change.
+///
+/// The safety of this function is the conditions around it, not the function itself:
+///
+/// - Every line goes through [`aerie_core::redact`], so a credential shape in a config file is
+///   replaced before anybody reads it. Redaction is a net and not a permission, and the caller
+///   must not treat the result as safe to publish.
+/// - A side that is too large or is not UTF-8 produces `None`, the same rule [`summarize`] uses.
+///   The caller then has a summary and no content, which is the honest pair.
+/// - The output is a line *multiset* diff, like the counts: a changed line appears once as `-`
+///   and once as `+`, and the lines are grouped rather than interleaved. It says what changed and
+///   not where, which is what an approval needs to know and the simplest thing that cannot lie.
+///
+/// The caller decides where the text may go. Plan §7.49.224 decides that it stays on the machine
+/// that holds the file.
+#[must_use]
+pub fn describe_diff(baseline: &[u8], live: Option<&[u8]>) -> Option<String> {
+    let live = live?;
+    if baseline.len() > MAX_SUMMARY_BYTES || live.len() > MAX_SUMMARY_BYTES {
+        return None;
+    }
+    let (Ok(before), Ok(after)) = (std::str::from_utf8(baseline), std::str::from_utf8(live)) else {
+        return None;
+    };
+    let redactor = crate::redact::Redactor::new();
+    let removed = unmatched(before, after);
+    let added = unmatched(after, before);
+    if removed.is_empty() && added.is_empty() {
+        return Some(String::new());
+    }
+    let mut out = String::new();
+    for line in removed {
+        if !push_line(&mut out, '-', line, &redactor) {
+            break;
+        }
+    }
+    for line in added {
+        if !push_line(&mut out, '+', line, &redactor) {
+            break;
+        }
+    }
+    Some(out)
+}
+
+/// Appends one redacted diff line, or returns false when the cap is reached.
+///
+/// The marker is written even for the line that crosses the cap, so a reader can tell a truncated
+/// diff from one that ends. The sentence that follows says which.
+fn push_line(
+    out: &mut String,
+    marker: char,
+    line: &str,
+    redactor: &crate::redact::Redactor,
+) -> bool {
+    if out.len() >= MAX_DIFF_BYTES {
+        out.push_str("... the diff is longer than ");
+        out.push_str(&MAX_DIFF_BYTES.to_string());
+        out.push_str(" bytes and stops here\n");
+        return false;
+    }
+    out.push(marker);
+    let redacted = redactor.redact(line);
+    out.push_str(redacted.trim_end_matches('\r'));
+    out.push('\n');
+    true
+}
+
 /// Returns the lines of `left` whose count exceeds their count in `right`.
 fn unmatched<'a>(left: &'a str, right: &str) -> Vec<&'a str> {
     use std::collections::HashMap;
@@ -283,6 +359,49 @@ mod tests {
         assert_eq!(summary.removed_lines, 1);
         assert_eq!(summary.added.code, 1);
         assert_eq!(summary.removed.code, 1);
+    }
+
+    #[test]
+    fn the_diff_names_the_lines_the_summary_only_counts() {
+        let diff = describe_diff(b"Key=old\n# keep\n", Some(b"Key=new\n# keep\n"))
+            .expect("two text sides have a diff");
+        assert_eq!(diff, "-Key=old\n+Key=new\n");
+    }
+
+    #[test]
+    fn a_removed_file_shows_what_was_there() {
+        // `live` is `None` when the file is gone, so there is no content to compare and no diff.
+        assert!(describe_diff(b"a\n", None).is_none());
+        // An empty live side is a file emptied, which is a change with content on one side only.
+        let diff = describe_diff(b"a\nb\n", Some(b"")).expect("the baseline is text");
+        assert_eq!(diff, "-a\n-b\n");
+    }
+
+    #[test]
+    fn a_credential_shape_is_redacted_before_it_reaches_the_diff() {
+        let live = b"github_token = ghp_0123456789abcdefghijABCDEFGHIJ012345\n";
+        let diff = describe_diff(b"", Some(live)).expect("text");
+        assert!(
+            !diff.contains("ghp_0123456789abcdefghijABCDEFGHIJ012345"),
+            "the token reached the diff: {diff}"
+        );
+        assert!(diff.contains(crate::redact::PLACEHOLDER), "{diff}");
+    }
+
+    #[test]
+    fn a_binary_or_oversized_side_has_no_diff() {
+        assert!(describe_diff(b"", Some(b"\x00\xff\xfe")).is_none());
+        let big = vec![b'a'; MAX_SUMMARY_BYTES + 1];
+        assert!(describe_diff(b"", Some(&big)).is_none());
+    }
+
+    #[test]
+    fn a_long_diff_stops_at_the_cap_and_says_so() {
+        let line = "a long line of configuration, repeated enough to reach the cap\n";
+        let live = line.repeat(MAX_DIFF_BYTES / line.len() + 10);
+        let diff = describe_diff(b"", Some(live.as_bytes())).expect("text");
+        assert!(diff.len() < MAX_DIFF_BYTES + 200, "the cap did not hold");
+        assert!(diff.contains("stops here"), "the cap is not announced");
     }
 
     #[test]

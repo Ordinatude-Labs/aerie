@@ -675,6 +675,13 @@ fn agent_persist(config_path: Option<&std::path::Path>, action: PersistAction) -
             }
             Ok(())
         }
+        PersistAction::Diff { path } => {
+            // The path is listed rather than trusted: the baseline is the authority on what this
+            // machine protects, and a typo should say so instead of reading any file.
+            let text = persist::describe_change(&data_dir, &path)?;
+            print!("{text}");
+            Ok(())
+        }
         PersistAction::Status => {
             // The interval is part of the answer: an operator asking what the guard
             // covers also wants to know how long a change survives.
@@ -749,6 +756,15 @@ enum PersistAction {
     Check,
     /// List the baseline without touching a file.
     Status,
+    /// Show what changed in one protected file, with its lines.
+    ///
+    /// The text stays on this machine: the hub is told counts and classes, and never
+    /// content (ADR 0035). Run this where the file is, read it, then decide whether to
+    /// approve.
+    Diff {
+        /// The absolute path of the protected file.
+        path: String,
+    },
 }
 
 /// Prints the reference with the local image's digest.

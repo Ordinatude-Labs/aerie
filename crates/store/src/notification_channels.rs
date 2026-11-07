@@ -7,16 +7,20 @@
 //!
 //! # The kinds are a closed set
 //!
-//! `local`, `webhook`, `slack`, `teams`, and `email`. Desktop and push are absent on
-//! purpose: the desktop app is deferred to a later version and a push needs a device,
-//! which is Phase 11. A command that asks for one is refused by name, so the absence is a
-//! sentence and not a row nothing reads.
+//! `local`, `desktop`, `webhook`, `slack`, `teams`, and `email`. Push is absent on purpose: it
+//! needs a device, which is Phase 11, so a command that asks for it is refused by name and the
+//! absence is a sentence rather than a row nothing reads.
+//!
+//! `desktop` was refused the same way while the desktop application was out of scope. It is in
+//! scope now ([ADR 0030](../decisions/0030-native-desktop-app.md)), so the kind is a row the
+//! window draws ([ADR 0034](../decisions/0034-a-desktop-notification-is-a-row-the-window-reads.md)).
 //!
 //! # A target is checked against its kind
 //!
 //! A URL over TLS, or plaintext to loopback, for the three HTTP kinds — the same rule the
 //! secret providers, the model providers, and the peers follow. `smtp://` or `smtps://`
-//! for email, with plaintext allowed only to loopback. `local` takes no target at all.
+//! for email, with plaintext allowed only to loopback. `local` and `desktop` take no target at
+//! all.
 
 use aerie_core::{AerieError, Result, now_unix};
 use sqlx::{AnyPool, Row};
@@ -34,6 +38,8 @@ pub enum Kind {
     Teams,
     /// One message submitted over SMTP.
     Email,
+    /// A row the window on this machine draws (ADR 0034).
+    Desktop,
 }
 
 impl Kind {
@@ -46,6 +52,7 @@ impl Kind {
             Self::Slack => "slack",
             Self::Teams => "teams",
             Self::Email => "email",
+            Self::Desktop => "desktop",
         }
     }
 
@@ -64,15 +71,12 @@ impl Kind {
             "slack" => Ok(Self::Slack),
             "teams" => Ok(Self::Teams),
             "email" => Ok(Self::Email),
-            "desktop" => Err(AerieError::Invalid(
-                "the desktop channel arrived with the desktop app, which is out of scope for this version (ADR 0024)"
-                    .to_owned(),
-            )),
+            "desktop" => Ok(Self::Desktop),
             "push" => Err(AerieError::Invalid(
                 "a push channel needs a device, and the mobile track is dropped for this version (ADR 0029)".to_owned(),
             )),
             other => Err(AerieError::Invalid(format!(
-                "{other:?} is not a channel kind; use local, webhook, slack, teams, or email"
+                "{other:?} is not a channel kind; use local, desktop, webhook, slack, teams, or email"
             ))),
         }
     }
@@ -166,13 +170,14 @@ fn mail_target_safe(target: &str) -> bool {
 /// Returns [`AerieError::Invalid`] with the sentence that says what the kind takes.
 fn check_target(kind: Kind, target: &str) -> Result<()> {
     match kind {
-        Kind::Local => {
+        Kind::Local | Kind::Desktop => {
             if target == "local" {
                 Ok(())
             } else {
-                Err(AerieError::Invalid(
-                    "a local channel has no target; write `local`".to_owned(),
-                ))
+                Err(AerieError::Invalid(format!(
+                    "a {} channel has no target; write `local`",
+                    kind.as_str()
+                )))
             }
         }
         Kind::Email => {
@@ -540,7 +545,6 @@ mod tests {
     #[test]
     fn a_kind_this_build_cannot_reach_is_refused_by_name() {
         for (text, expected) in [
-            ("desktop", "desktop app"),
             ("push", "ADR 0029"),
             ("carrier-pigeon", "not a channel kind"),
         ] {

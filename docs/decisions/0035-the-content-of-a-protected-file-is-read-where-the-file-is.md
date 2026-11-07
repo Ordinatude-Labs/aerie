@@ -1,0 +1,79 @@
+# 0035: The content of a protected file is read where the file is, and never sent
+
+Status: accepted. Closes the open exposure question the Phase 4 persistence row named.
+
+Parent: [docs/README.md](../README.md).
+
+## Context
+
+The persistence guard keeps a copy of each protected path and puts it back when it changes
+(ADR 0018). An approved change makes the live content the new baseline. To decide, the approver has
+to know what changed — and for two increments the answer was a *summary*: the count of added and
+removed lines, the class of each (code, comment, string, blank), the size of each side, and a
+`truncated` flag. It holds no line of the file.
+
+That was not an oversight. Sending the content would make the hub, and therefore the audit chain and
+whatever reads it, a place where the contents of an `authorized_keys`, an `sshd_config`, or a
+`.env` file accumulate. The summary was built to avoid that, and the row stayed `partial` because
+the honest statement was "a summary is not the content, and nobody has decided whether the content
+may travel".
+
+The window is a second reason to decide now. The desktop surface shows what the hub answered, so
+anything the hub holds becomes something a process on the hub's machine can draw.
+
+## Decision
+
+**The content is read on the machine that holds the file, and it never travels.**
+
+- `aerie-agent persist diff <path>` prints the change with its lines: each removed line prefixed
+  `-`, each added line `+`, in baseline order then live order, and nothing else. The path must be
+  in the baseline; a path that is not protected is refused, so a typo cannot read an arbitrary file.
+- Every line goes through the redactor before it is printed. Redaction is a net and not a
+  permission: it replaces the credential shapes the project knows, and it does not make the output
+  safe to publish.
+- The diff is bounded at 16 KiB. Past that it stops and says it stopped. A side that is not UTF-8,
+  a side over 64 KiB, or a file that is gone has no diff — the same conditions under which the
+  summary reports `truncated`, so the pair is consistent.
+- The report the agent sends to the hub is unchanged: hashes, counts, classes, sizes, and no
+  content. The hub's `persist list` and `persist approve` are unchanged. There is no route, no
+  command, and no frame that carries a protected file's content to the hub.
+- The diff is a line *multiset*, like the counts: a changed line appears once as `-` and once as
+  `+`, grouped rather than interleaved. It says what changed, not where. A positional diff would
+  read better and would be the next increment if an approver asks for it; it does not change what
+  may travel.
+
+## Consequences
+
+- An approver who is on the machine can read the change before approving it, which is what ADR 0018
+  needed and what the summary could not give.
+- An approver who is remote sees the summary and must decide without the lines, or ask someone at
+  the machine. That is a real limitation and it is the price of the rule. The alternative — content
+  in the hub — would put every protected file's contents into the one place the guard exists to keep
+  them out of.
+- Nothing new is stored. The diff is printed and forgotten: it is not written to the audit chain, not
+  put in a report, and not cached. A person cannot ask the hub for yesterday's diff.
+- Redaction can miss a shape, and the diff is more likely to contain one than the summary ever was,
+  because it is the file. The command prints to the terminal the operator already used to run
+  `persist approve`, which is the same trust boundary as `cat` on that host.
+- The guard's own controls are unchanged: the baseline copy is `0600`, the revert is per path, and
+  the approval is a single-use grant bound to the live hash.
+
+## Alternatives considered
+
+- **Send the content to the hub, with the summary.** Rejected: it is the accumulation the guard
+  exists to prevent, and it would make the audit chain and the window a reader of every protected
+  file.
+- **Send a redacted diff to the hub.** Rejected for the same reason with a smaller number: redaction
+  is a net, so a miss becomes a stored secret rather than a displayed one.
+- **Store the diff in the audit chain, hashed.** Rejected: a hash of a diff is a verifier for a
+  guess, and the summary's counts already give the audit a shape to compare.
+- **Do nothing and keep the row `partial`.** Rejected only because the decision is now taken; the
+  gap was in the record, not in the code, and leaving it open invited a later increment to decide it
+  by accident.
+
+## References
+
+- [ADR 0018](0018-persistence-approval-by-hash.md) — an approved persistence change is bound to the hash
+- Plan [§7.49.224](../plan/implementation-plan.md#749224-the-diff-that-could-not-travel)
+- [Persistence guard](../security/persistence-guard.md)
+- `crates/core/src/persist.rs`, `crates/agent/src/persist.rs`, `crates/agent/src/main.rs`

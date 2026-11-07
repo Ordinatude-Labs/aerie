@@ -40,6 +40,8 @@ An ADR records one decision, its context, and its consequences. A decision that 
 | [0031](0031-mobile-clients-are-unverified.md) | The mobile clients exist as code and build configuration, and no artefact has been produced or run | accepted; configured, not executed |
 | [0032](0032-a-loopback-peer-is-the-owner-on-the-chat-route.md) | A loopback peer is the owner on the chat route | accepted |
 | [0033](0033-the-master-key-lives-in-the-platform-store-when-one-can-hold-it.md) | The master key lives in the platform store when one can hold it | accepted |
+| [0034](0034-a-desktop-notification-is-a-row-the-window-reads.md) | A desktop notification is a row the window reads | accepted; supersedes the `desktop` refusal in ADR 0017 |
+| [0035](0035-the-content-of-a-protected-file-is-read-where-the-file-is.md) | The content of a protected file is read where the file is, and never sent | accepted |
 
 ## Format
 

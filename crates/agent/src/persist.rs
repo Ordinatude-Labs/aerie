@@ -338,6 +338,42 @@ pub fn scan(data_dir: &Path) -> Result<Vec<Change>> {
     Ok(changes)
 }
 
+/// Describes one protected file's change *with* its lines, redacted and bounded.
+///
+/// This is what an approver reads on the command line. It is deliberately not part of [`scan`]:
+/// the report the agent sends to the hub carries a summary and no content, and this function is
+/// how the content is read where the file is (ADR 0035, plan §7.49.224).
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when the path is not protected, and
+/// [`AerieError::Storage`] when the baseline copy or the file cannot be read.
+pub fn describe_change(data_dir: &Path, path: &str) -> Result<String> {
+    let entries = read_baseline(data_dir)?;
+    let entry = entries
+        .into_iter()
+        .find(|entry| entry.path == path)
+        .ok_or_else(|| AerieError::NotFound(format!("{path} is not a protected path")))?;
+    let copy = std::fs::read(dir(data_dir).join(&entry.copy))
+        .map_err(|e| AerieError::Storage(format!("read the baseline copy: {e}")))?;
+    let live = match std::fs::read(path) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(AerieError::Storage(format!("read {path}: {error}"))),
+    };
+    match aerie_core::persist::describe_diff(&copy, live.as_deref()) {
+        Some(diff) if diff.is_empty() => {
+            Ok("the file matches the baseline; there is no diff".to_owned())
+        }
+        Some(diff) => Ok(diff),
+        None => Err(AerieError::Invalid(format!(
+            "{path} is a binary file, a missing file, or larger than {} bytes, so it has no \
+             readable diff; the summary is what the hub reported",
+            aerie_core::persist::MAX_SUMMARY_BYTES
+        ))),
+    }
+}
+
 /// Makes the live content of one path the protected content.
 ///
 /// This is what an approved change does: the file stays as it is, and the
@@ -480,6 +516,34 @@ mod tests {
             "ssh-ed25519 AAAA owner\n",
             "the file was not restored"
         );
+    }
+
+    #[test]
+    fn the_diff_shows_an_edit_and_refuses_a_path_this_machine_does_not_protect() {
+        let temp = data_dir();
+        let file = protected(temp.path());
+        let data = temp.path().join("agent");
+        record(&data, &[file.to_string_lossy().into_owned()]).unwrap();
+        std::fs::write(&file, b"ssh-ed25519 AAAA owner\nssh-ed25519 CCCC second\n").unwrap();
+
+        let diff = describe_change(&data, &file.to_string_lossy()).unwrap();
+        assert!(diff.contains("+ssh-ed25519 CCCC second"), "{diff}");
+        assert!(!diff.contains("-ssh-ed25519 AAAA owner"), "{diff}");
+
+        // The baseline is the authority on what this machine protects, so a path that is not in it
+        // is refused rather than read.
+        let refused = describe_change(&data, "/etc/shadow").unwrap_err();
+        assert!(matches!(refused, AerieError::NotFound(_)), "{refused:?}");
+    }
+
+    #[test]
+    fn a_file_that_matches_its_baseline_has_no_diff() {
+        let temp = data_dir();
+        let file = protected(temp.path());
+        let data = temp.path().join("agent");
+        record(&data, &[file.to_string_lossy().into_owned()]).unwrap();
+        let text = describe_change(&data, &file.to_string_lossy()).unwrap();
+        assert!(text.contains("matches the baseline"), "{text}");
     }
 
     #[test]

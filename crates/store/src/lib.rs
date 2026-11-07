@@ -30,6 +30,7 @@ pub mod conversations;
 pub mod criteria;
 pub mod criteria_gap;
 pub mod desktop;
+pub mod desktop_notifications;
 pub mod enrolment;
 pub mod evidence;
 pub mod families;

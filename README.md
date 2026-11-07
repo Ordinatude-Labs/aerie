@@ -16,7 +16,7 @@ Aerie is pre-release. The design is complete and the build is in progress.
 |---|---|
 | Design | Complete, `Status: draft` |
 | Toolchain | Pinned to Rust `1.99.1` in `rust-toolchain.toml`; bump deliberately |
-| Code | In progress: Phases 0, 1, 2, 6, and 9 complete; Phases 3, 4, 5, 8, 10, and 12 partly built; see [phases.md](docs/plan/phases.md) |
+| Code | In progress: Phases 0, 1, 2, 4, 6, 8, 9, and 10 complete; Phases 3, 5, and 12 partly built; see [phases.md](docs/plan/phases.md) |
 | Release 1.0 | Phases 0 to 12; Phases 7 and 11 are optional tracks |
 | Teams | Version 2 (Phase 13): schema, roles and bindings, and invitations are built; the interface, provider grants, reviews, and federation are not |
 
@@ -45,7 +45,7 @@ What the window does today, and what it does not:
 | Rename | Works. `POST /rename`, refused for a peer that is not loopback |
 | Chat | Works. A composer and a transcript; the whole conversation goes to the hub and the reply is drawn beside the prompt. No key is needed, because a loopback peer is the owner on the chat route (ADR 0032) |
 | Security, Teams, Secrets | Works, read only. Counts, holds, the provider in use, the commands waiting for your approval, teams and their members, secret providers and the requests waiting for a person. They read `/window/`, which is loopback only and accepts no write |
-| Tray and notifications | Works on Linux. The tray carries the installation's name and quits the program; notifications say when a hub takes the lease, when the fleet is held, when a stored provider needs a restart, when a machine is waiting for a secret, and when a command is waiting for your approval. A session with no tray host or no notification daemon is a normal session |
+| Tray and notifications | Works on Linux. The tray carries the installation's name and quits the program; notifications say when a hub takes the lease, when the fleet is held, when a stored provider needs a restart, when a machine is waiting for a secret, and when a command is waiting for your approval; a rule with a `desktop` channel also reaches the window. A session with no tray host or no notification daemon is a normal session |
 | Bots, per-bot models, profile default | Not built. A bot is a hub row, and that table does not exist yet |
 | Login, remote hub, edge mode | Not built. Today every window hosts its own hub, so two machines have two installations |
 

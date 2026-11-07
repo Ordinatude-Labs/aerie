@@ -5841,6 +5841,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_window_reads_the_notifications_a_desktop_rule_delivered() {
+        // The desktop channel is a row and the window's read is the delivery (ADR 0034). This is the
+        // whole path from the row to the answer the window draws.
+        let (store, address) = window_listener().await;
+        aerie_store::desktop_notifications::push(
+            store.pool(),
+            &aerie_store::desktop_notifications::New {
+                event: "job.failed",
+                severity: "warning",
+                summary: "job.failed on m-1",
+                ts: 1_700_000_000,
+                link: None,
+                rule: Some("ops"),
+            },
+        )
+        .await
+        .unwrap();
+
+        let (status, body) =
+            send(address, &head("GET", "/window/notifications", None, 0), b"").await;
+        assert_eq!(status, 200, "{body}");
+        let rows = body["notifications"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["event"], "job.failed");
+        assert_eq!(rows[0]["summary"], "job.failed on m-1");
+        assert_eq!(rows[0]["rule"], "ops");
+
+        // A read is a read: a second call still sees the row, and nothing was pruned or marked.
+        let (status, again) =
+            send(address, &head("GET", "/window/notifications", None, 0), b"").await;
+        assert_eq!(status, 200);
+        assert_eq!(again["notifications"].as_array().unwrap().len(), 1);
+        store.close().await;
+    }
+
+    #[tokio::test]
     async fn the_window_view_refuses_a_write_and_an_unknown_surface() {
         let (store, address) = window_listener().await;
         let (status, body) = send(address, &head("POST", "/window/teams", None, 0), b"").await;

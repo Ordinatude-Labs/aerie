@@ -43,6 +43,9 @@ pub const PROVIDERS: &str = "/admin/providers";
 /// command; it may not approve one, and this is the read that makes the queue visible.
 pub const APPROVALS: &str = "/admin/approvals";
 
+/// The path of the notifications a rule delivered to the window (ADR 0034).
+pub const NOTIFICATIONS: &str = "/admin/notifications";
+
 /// The header that carries the setup token.
 pub const SETUP_TOKEN_HEADER: &str = "x-aerie-setup-token";
 
@@ -104,6 +107,7 @@ pub async fn route(
         SECRETS => Ok(Some(secrets(pool).await?)),
         CAPTURES => Ok(Some(captures(pool).await?)),
         APPROVALS => Ok(Some(approvals(pool).await?)),
+        NOTIFICATIONS => Ok(Some(notifications(pool).await?)),
         _ => Ok(None),
     }
 }
@@ -473,6 +477,23 @@ async fn approvals(pool: &AnyPool) -> Result<Answer> {
     Ok(Answer {
         status: 200,
         body: json!({ "approvals": rows }),
+    })
+}
+
+/// The notifications a `desktop` channel delivered, ready for the window to draw.
+///
+/// The row is the delivery, so this is the transport's other half: the window asks from the last
+/// identifier it announced and raises one notification per row (ADR 0034). The answer holds the
+/// fixed payload and nothing else — no argv, no output, no prompt, no reply, no secret — because
+/// the table has no column for one.
+///
+/// The table prunes itself by age when a notification is written, so this is a read and only a
+/// read: a route that deleted rows would contradict what the window's prefix promises (ADR 0032).
+async fn notifications(pool: &AnyPool) -> Result<Answer> {
+    let rows = aerie_store::desktop_notifications::recent(pool, 0, MAX_ROWS).await?;
+    Ok(Answer {
+        status: 200,
+        body: json!({ "notifications": rows }),
     })
 }
 

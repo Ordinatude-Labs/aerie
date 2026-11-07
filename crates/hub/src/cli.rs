@@ -1507,9 +1507,10 @@ pub enum NotifyAction {
     /// Manage the channels a rule sends through.
     ///
     /// A channel is where a notification goes and a rule is what to tell somebody. The
-    /// kinds this build delivers to are `local`, `webhook`, `slack`, `teams`, and `email`;
-    /// `desktop` arrives with the desktop app and `push` needs a device, so both are
-    /// refused by name.
+    /// kinds this build delivers to are `local`, `desktop`, `webhook`, `slack`, `teams`, and
+    /// `email`. `desktop` is a row the window on this machine draws (ADR 0034), so it
+    /// announces nothing when no window is running. `push` needs a device, so it is refused
+    /// by name.
     Channel {
         /// The channel action.
         #[command(subcommand)]
@@ -1524,10 +1525,10 @@ pub enum ChannelAction {
     Add {
         /// The channel name, with no spaces.
         name: String,
-        /// `local`, `webhook`, `slack`, `teams`, or `email`.
+        /// `local`, `desktop`, `webhook`, `slack`, `teams`, or `email`.
         #[arg(long)]
         kind: String,
-        /// `local` for the local kind, an http(s) URL for the HTTP kinds, or
+        /// `local` for the local and desktop kinds, an http(s) URL for the HTTP kinds, or
         /// `smtp://host:port` for email.
         #[arg(long)]
         target: String,

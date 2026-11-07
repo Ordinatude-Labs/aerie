@@ -259,6 +259,27 @@ pub async fn deliver_channel(
         record(pool, rule, note, "local", None).await?;
         return Ok(true);
     }
+    // The desktop kind is a row the window reads (ADR 0034). It is deliberately not a transport:
+    // the hub and the window are not connected, and a hub on a server has no window at all. A hub
+    // nobody is looking at therefore stores the row and announces nothing, which is the honest
+    // answer and the same one the local transport gives a machine with no terminal attached.
+    if kind == Kind::Desktop {
+        let ts = aerie_core::now_unix();
+        aerie_store::desktop_notifications::push(
+            pool,
+            &aerie_store::desktop_notifications::New {
+                event: &note.event,
+                severity: note.severity.as_str(),
+                summary: &note.summary,
+                ts,
+                link: note.link.as_deref(),
+                rule,
+            },
+        )
+        .await?;
+        record(pool, rule, note, "desktop", None).await?;
+        return Ok(true);
+    }
     let Some(target) = notification_channels::target_of(pool, channel_id).await? else {
         return Ok(false);
     };
@@ -366,9 +387,9 @@ pub async fn deliver_channel(
                 }
             }
         }
-        // The local kind is handled above; this arm keeps the match closed if a kind is
-        // added to the store and not to this function.
-        Kind::Local => Ok(false),
+        // The local and desktop kinds are handled above; this arm keeps the match closed if a
+        // kind is added to the store and not to this function.
+        Kind::Local | Kind::Desktop => Ok(false),
     }
 }
 
@@ -735,6 +756,76 @@ mod tests {
         .unwrap();
         assert!(detail.contains("\"channel\":\"ops\""), "{detail}");
         assert!(detail.contains("\"transport\":\"slack\""), "{detail}");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_rule_that_names_the_desktop_channel_stores_a_row_the_window_reads() {
+        // The delivery is the row (ADR 0034): there is no transport to fail, and a hub nobody is
+        // looking at stores it rather than announcing it.
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let channel_id = aerie_store::notification_channels::add(
+            store.pool(),
+            &aerie_store::notification_channels::NewChannel {
+                name: "window",
+                kind: aerie_store::notification_channels::Kind::Desktop,
+                target: "local",
+                username: None,
+                recipient: None,
+                secret_encrypted: None,
+            },
+        )
+        .await
+        .unwrap();
+        let rule = Rule {
+            id: "r".to_owned(),
+            name: "window-rule".to_owned(),
+            action: "job.finished".to_owned(),
+            filter: None,
+            severity: "warning".to_owned(),
+            target: "channel".to_owned(),
+            cooldown_secs: 0,
+            last_sent_at: None,
+            enabled: true,
+            quiet_start: None,
+            quiet_end: None,
+            timezone: Some("UTC".to_owned()),
+            digest_at: None,
+            attempts: 0,
+            retry_after: None,
+            channel_id: Some(channel_id),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let note = Notification::new(
+            "job.finished",
+            Severity::Warning,
+            "job.finished: failed on m-1",
+            None,
+        )
+        .unwrap();
+        let sent = send(store.pool(), dir.path(), &rule, &note).await.unwrap();
+        assert!(sent, "the desktop delivery was reported as refused");
+
+        let rows = aerie_store::desktop_notifications::recent(store.pool(), 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].event, "job.finished");
+        assert_eq!(rows[0].severity, "warning");
+        assert_eq!(rows[0].summary, "job.finished: failed on m-1");
+        assert_eq!(rows[0].rule.as_deref(), Some("window-rule"));
+
+        // The audit row names the transport, and it holds the payload the table holds and no more.
+        let detail: String = sqlx::query_scalar(
+            "SELECT detail_json FROM audit_events WHERE action = 'notification'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert!(detail.contains("\"transport\":\"desktop\""), "{detail}");
         store.close().await;
     }
 

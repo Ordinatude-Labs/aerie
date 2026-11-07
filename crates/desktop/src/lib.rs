@@ -437,6 +437,10 @@ fn wire_watch(slot: &Arc<Mutex<Embedded>>) {
         .name("aerie-watch".to_owned())
         .spawn(move || {
             let mut seen: Option<watch::Snapshot> = None;
+            // The rows a `desktop` channel delivered are announced once each and then forgotten by
+            // this set, not by the hub: the hub keeps them for a day so a window that starts late
+            // still shows them (ADR 0034).
+            let mut announced: std::collections::HashSet<String> = std::collections::HashSet::new();
             loop {
                 // The first snapshot is the baseline and the one that matters most: a request that
                 // arrives before it is taken would never be announced. So the watcher waits only a
@@ -457,6 +461,13 @@ fn wire_watch(slot: &Arc<Mutex<Embedded>>) {
                 }) else {
                     continue;
                 };
+                if let Ok(delivered) = block_on(hub::window_view(&address, "notifications")) {
+                    for (id, title, body) in watch::delivered(&delivered) {
+                        if announced.insert(id) {
+                            notify::send(&title, &body);
+                        }
+                    }
+                }
                 let next = watch::snapshot(&status, &secrets, &approvals);
                 if let Some(previous) = &seen {
                     for notice in watch::notices(previous, &next) {
