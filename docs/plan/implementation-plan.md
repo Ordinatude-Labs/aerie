@@ -4455,6 +4455,7 @@ notification channel, and where fuzzing runs — are decided in
 | 238 | A failing smoke run left its hub and agent alive, and the next gate reported the SQLite lock they held as `database is locked` on a tree that was fine. | `smoke.sh` registered `trap cleanup EXIT INT TERM` and then `trap on_exit EXIT`, and a second `EXIT` trap replaces the first, so `cleanup` never ran: the run printed where it stopped and left its processes behind. Nine were alive at once, the oldest two days old, and the gate then failed twice at `smoke.sh: grant proc.pty …` with `(code: 517) database is locked`, which is indistinguishable from a real storage bug. `smoke.sh` now has one `EXIT` handler that reports and then cleans up, with `INT`/`TERM` named separately and a flag so the sentence prints once. `scripts/stale-guard.sh` refuses to start the gate while a process named `aerie-hub` or `aerie-agent` holds a temporary data directory, naming each pid and the `kill` line, with `AERIE_ALLOW_STALE=1` to continue; `scripts/stale-guard-test.sh` proves the refusal, the message, the escape hatch, the ignore of a real installation, and the clean pass, and `scripts/check.sh` runs both first. Verified by interrupting a smoke run at 60 s: the guard reports nothing afterwards. | 7.49.210 |
 | 239 | The desktop row was closed on a false premise: it measured GTK and WebKit, which only Tauri needs, and concluded that no desktop application could be built here; and the hub could not be embedded because it was a binary only. | `pkg-config x11` returns 1.8.7 and `xcb` 1.15, `DISPLAY=:0` exists with two render nodes, `cargo add winit && cargo build` finishes in 59 s, and slint with `backend-winit` and `renderer-software` builds in 3 m 50 s and opens a 1200x800 window (`xwininfo`). `crates/hub/src/lib.rs` exposes the 43 modules as a library so a front end can start the hub in its own process; `crates/desktop` is `aerie-desktop`, one Slint window with the five surfaces and no webview, and `crates/desktop/src/hub.rs` starts the hub on loopback and reads `/setup` over that API. Verified on `:0`: the window reads "hub 127.0.0.1:46761 · no owner yet: this is the first run · data /home/rmarrs/.local/share/aerie", which matches `GET /setup`. [ADR 0030](../decisions/0030-native-desktop-app.md) supersedes ADR 0024. | 7.49.211 |
 | 240 | The desktop smoke check searched the window tree for any window titled `Aerie`, so it could pass a binary that never drew one, and three such windows from an earlier run were already on the display. | The check passed in zero seconds against `/bin/true`. It now records the windows present before the start, requires a window that was not there, and requires `_NET_WM_PID` to be the process it started; the refusal is proved with `/bin/true` and the message says the process exited before it drew a window. `installer/desktop/build.sh` builds `aerie-desktop` and refuses when the build produces no binary, stages one tree, and makes a `.deb` (6.8 MB), an `.rpm` (8.5 MB), and an AppImage (9.0 MB) from it, so the three cannot drift. Dependencies are measured: `ldd` on the built binary, mapped soname by soname, and an unknown soname stops the build; the list is fontconfig, freetype, expat, zlib, bzip2, libpng, and brotli, with no GL, EGL, GTK, or WebKit. `appimagetool` is fetched from its official release with a recorded SHA-256 and asked for its version before it packages anything. | 7.49.212 |
+| 241 | Phase 11 reopened when ADR 0030 made the product one Slint application, and the mobile clients had neither a layout that fits a phone nor any packaging, so a phone had nothing to build. | The check: `command -v sdkmanager adb ndk-build aapt2 gradle javac` and `command -v xcodebuild xcrun xcodegen` all return nothing, and `rustup target list --installed` is one line, so neither an APK nor an `.app` can be produced here; the Windows route was measured at the same time and fails to link on the absent `x86_64-w64-mingw32-gcc`, with `rust-lld` and `link-self-contained=yes` failing on the mingw import libraries, so the missing part is one package and not a flag. Below 600 logical pixels the five surfaces become a bottom bar with a slim top bar and a hub address field, no element carries a fixed width, and every surface button is at least 48 pixels; `crates/desktop` exports `android_main` and `aerie_ios_main` and renders with Skia on both mobile targets, which the per-target features name. `android/` is a Gradle project over `android.app.NativeActivity` and `ios/project.yml` is the XcodeGen description with a bridging header and a scene manifest whose delegate UIKit reads before any code runs. Proven: the desktop window at 1180x800 and `AERIE_UI_PREVIEW=phone` at 400x840 with the bottom bar 64 pixels high, both captured. Not proved, and not claimed: no APK, `.app`, or `.ipa` exists, nothing ran on a device, and the preview has no touch. [ADR 0031](../decisions/0031-mobile-clients-are-unverified.md) records both clients as configured and not executed and lists what a verifier must do before a store submission. | 7.49.213 |
 
 
 
@@ -12151,6 +12152,80 @@ them, and it is now a question somebody can ask.
 
 
 
+
+#### 7.49.213 One layout, two shapes, and two clients nobody has built
+
+Phase 11 promised an Android client and an iPhone client, and [ADR 0029](../decisions/0029-mobile-track-dropped.md)
+dropped the track because a client then meant a second application: a Capacitor shell over the Vue pages, with its own
+consent screens, its own token storage, and its own seven device capabilities. ADR 0030 reopened the question for a
+different reason. The product is now a Slint application, and Slint builds for Android and iOS from the same source, so
+the second interface no longer exists to be written. What remains is packaging, and packaging that nothing executed is a
+claim with a size.
+
+**The measurement came first, and it decided the row.** `command -v sdkmanager adb ndk-build aapt2 gradle javac`
+returns nothing, `command -v xcodebuild xcrun xcodegen` returns nothing, `rustup target list --installed` is one line,
+and `uname -s` is Linux. No APK and no `.app` can be produced here, and inventing one in prose is the failure this
+register exists to record. The Windows route was measured at the same time, because the same question was open:
+`rustup target add x86_64-pc-windows-gnu` succeeds, and the link then fails on `x86_64-w64-mingw32-gcc`, which is
+absent. `RUSTFLAGS="-C linker=rust-lld -C link-self-contained=yes"` fails on the mingw import libraries
+(`-lkernel32`, `-lmsvcrt`, `-lmingwex`), so the missing part is one system package and not a flag. Wine 9.0 is installed
+and has nothing to run, Inno Setup is absent, and the Docker route is closed by a socket this account cannot open.
+
+**What changed in the code is real and small.** The five surfaces now take their shape from the window width. Below 600
+logical pixels the row of surfaces becomes a bottom bar, the padding and the type shrink, and a hub address field
+appears, because a phone cannot host a hub and needs the address of one it can reach. No element carries a fixed width,
+and every surface button is at least 48 pixels high. The window moved into a library, `crates/desktop/src/lib.rs`, so
+Android can load a `cdylib` and iOS can link a static library, and the Slint dependency became per target. That last
+change found something the plan had assumed the other way round: Slint 1.18 renders with Skia on both mobile backends,
+and the software renderer that keeps the desktop build cheap and dependency-free is not available there.
+
+**What was proved, and what a preview is not.** The desktop window still opens at 1180 by 800 logical pixels and still
+reports what the hub it started says about itself. `AERIE_UI_PREVIEW=phone` opens the same binary at 400 by 840, and a
+capture shows the slim top bar, the hub address field, and the five-cell bottom bar 64 logical pixels high with the
+selected cell filling it. The preview is a window. It proves the layout at that width and it proves nothing about
+touch, the Android backend, or Skia, and the row does not claim otherwise.
+
+**The record.** [ADR 0031](../decisions/0031-mobile-clients-are-unverified.md) says the clients exist as code and build
+configuration, that no APK, `.app`, or `.ipa` has been produced or run, and that the shared UI is the reason this is
+cheap rather than a rewrite. It also lists what a verifier must do before a store submission: build and run each on a
+device, connect each to a hub over the network, check three phone widths, sign both, and write the privacy
+declarations. `installer/mobile/README.md` holds the toolchain and the exact commands for each, so the work left is a
+host with the SDKs and a person with a phone, and not a design.
+
+#### 7.49.211 The window that starts its own hub
+
+The desktop row was closed on a premise that did not survive being measured. ADR 0024 counted the GTK and WebKit
+headers, found `libwebkit2gtk-4.1-dev` and `libgtk-3-dev` missing, and concluded that no desktop application could be
+built on this host. Those headers are what Tauri needs. A native application needs a display and a renderer, and this
+host has X.Org 21.1.11 on `DISPLAY=:0`, `x11` 1.8.7, `xcb` 1.15, fontconfig, freetype, and two render nodes. `winit`
+builds in 59 seconds. Slint with `backend-winit` and `renderer-software` builds in three minutes fifty and opens a
+window. The measurement was correct and the conclusion was not, because it measured one toolkit and answered for all of
+them.
+
+**The second half of the premise was also wrong: the hub could not be embedded.** `crates/hub` was a binary crate, so
+a front end had no way to start it in its own process and no way to ship it inside one program. `crates/hub/src/lib.rs`
+now exposes the 43 modules as a library and `main.rs` is reduced to `aerie_hub::cli::Cli::parse().run()`. That is a
+mechanical change with one consequence worth naming: `aerie-hub` is both a library and a binary, so the packaging, the
+service units, and the CLI are unchanged while a window can now be a hub.
+
+**What the application is.** `crates/desktop` is `aerie-desktop`: one Slint window with the five surfaces — Status,
+Chat, Security, Teams, Secrets — and no browser engine anywhere in the process. `crates/desktop/src/hub.rs` opens a
+store at `<data dir>/hub.db`, reserves a loopback port, serves `aerie_hub::api::serve` on it from a thread with its own
+tokio runtime, and then asks `GET /setup` what that hub thinks of itself and paints the answer. The window is drawn
+first and the line fills in, because a person who double-clicks an icon should see a window and not an empty screen
+while a store opens. On `:0` the window reads
+
+```
+hub 127.0.0.1:46761 · no owner yet: this is the first run · data /home/rmarrs/.local/share/aerie
+```
+
+which is what `curl /setup` returns. The first version of that line was a hardcoded string with nothing behind it, and
+that is a defect this register has recorded before in other forms: a status that cannot be wrong is a status that is not
+a status.
+
+**What is still missing is named in the row and not in a footnote.** The five panel bodies are empty past the status
+line, and there is no first-run form, so the owner account, the provider, and the API key still need a terminal. That is
+the next slice, and it is the one that makes ADR 0030's promise — no command line — true rather than intended.
 
 #### 7.49.212 Three packages from one tree
 

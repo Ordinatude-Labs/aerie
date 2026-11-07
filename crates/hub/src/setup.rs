@@ -25,8 +25,8 @@
 //!
 //! [ADR 0022]: ../docs/decisions/0022-first-run-setup.md
 
-use serde::{Deserialize, Serialize};
 use aerie_core::{AerieError, Result};
+use serde::{Deserialize, Serialize};
 use sqlx::AnyPool;
 
 /// The header that carries the first-run token.

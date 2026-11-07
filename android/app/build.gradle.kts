@@ -1,0 +1,38 @@
+// The Android application. Configured, not executed: no host in this workspace has the Android
+// SDK, a JDK, or Gradle, so no APK has been built or run (ADR 0031).
+//
+// `src/main/jniLibs/<abi>/libaerie_desktop.so` is not in the repository. `cargo ndk` writes it;
+// see installer/mobile/README.md for the command.
+
+plugins {
+    id("com.android.application")
+}
+
+android {
+    namespace = "dev.aerie.client"
+    compileSdk = 35
+
+    defaultConfig {
+        applicationId = "dev.aerie.client"
+        minSdk = 26
+        targetSdk = 35
+        versionCode = 1
+        versionName = "0.0.0"
+
+        // The two ABIs a phone and an emulator use. A 32-bit build needs its own Rust target and
+        // its own entry in this list.
+        ndk {
+            abiFilters += listOf("arm64-v8a", "x86_64")
+        }
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+        }
+    }
+
+    // The Rust build writes the libraries here, and `android.app.NativeActivity` loads
+    // `libaerie_desktop.so` by the name in the manifest.
+    sourceSets["main"].jniLibs.srcDir("src/main/jniLibs")
+}

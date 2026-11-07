@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The Android application. Configured, not executed: no APK has been built (ADR 0031).
+
+     There is no Java or Kotlin activity. `android.app.NativeActivity` loads
+     `libaerie_desktop.so` and the `android-activity` crate in it calls `android_main`, which
+     `crates/desktop/src/lib.rs` exports. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- A phone cannot host the hub, so the application reaches one on another machine. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <application
+        android:allowBackup="false"
+        android:hasCode="false"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@android:style/Theme.Material.NoActionBar"
+        android:usesCleartextTraffic="true">
+
+        <!-- Cleartext is allowed because a self-hosted hub on a local network may speak HTTP.
+             A person who runs the hub with TLS should set this to false. -->
+
+        <activity
+            android:name="android.app.NativeActivity"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode"
+            android:exported="true"
+            android:screenOrientation="fullSensor">
+
+            <meta-data
+                android:name="android.app.lib_name"
+                android:value="aerie_desktop" />
+
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

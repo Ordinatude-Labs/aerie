@@ -1,0 +1,57 @@
+name: Aerie
+
+# The iOS application. Configured, not executed: no host in this workspace has macOS, Xcode, or
+# the iOS SDK, so no .app or .ipa has been built or run (ADR 0031).
+#
+# XcodeGen turns this file into Aerie.xcodeproj. The Rust side is a static library that Xcode
+# links; see installer/mobile/README.md for the command that writes it.
+
+options:
+  bundleIdPrefix: dev.aerie
+  deploymentTarget:
+    iOS: "15.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    # The Rust library exports `aerie_ios_main`, which the Swift `main` calls.
+    SWIFT_OBJC_BRIDGING_HEADER: Aerie/BridgingHeader.h
+    # `cargo build --target aarch64-apple-ios --release -p aerie-desktop` writes the library here.
+    LIBRARY_SEARCH_PATHS:
+      - $(SRCROOT)/../target/aarch64-apple-ios/release
+    OTHER_LDFLAGS:
+      - -laerie_desktop
+      # Slint renders with Skia on iOS, so the C++ runtime and the system frameworks the Skia
+      # build names are part of the link. This list is the minimum a Slint static library needs;
+      # the Skia build may name more, and nothing here has been linked (ADR 0031).
+      - -lc++
+      - -framework
+      - Metal
+      - -framework
+      - QuartzCore
+      - -framework
+      - CoreGraphics
+      - -framework
+      - CoreText
+      - -framework
+      - UIKit
+      - -framework
+      - Foundation
+      - -framework
+      - Security
+
+targets:
+  Aerie:
+    type: application
+    platform: iOS
+    sources:
+      - path: Aerie
+        excludes:
+          - Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.aerie.client
+        GENERATE_INFOPLIST_FILE: false
+        INFOPLIST_FILE: Aerie/Info.plist
+        TARGETED_DEVICE_FAMILY: "1,2"

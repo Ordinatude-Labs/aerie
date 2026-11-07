@@ -1,27 +1,47 @@
 // Aerie's five surfaces, drawn natively.
 //
 // No HTML, no CSS, no browser engine: this file is compiled into the binary and rendered by the
-// software renderer, so a reply from the hub cannot script the client (ADR 0030).
+// renderer, so a reply from the hub cannot script the client (ADR 0030).
+//
+// One source serves the desktop window and a phone. The window is a single column at every width;
+// below 600 logical pixels the header's row of surfaces becomes a bottom bar, the padding and type
+// shrink, and a hub address field appears, because a phone cannot host the hub (ADR 0031).
+
+import { LineEdit } from "std-widgets.slint";
 
 export component AppWindow inherits Window {
     title: "Aerie";
-    width: 1180px;
-    height: 800px;
+    // The window size. Rust sets it before the window is shown: the desktop size, or the phone
+    // preview size. On a phone the platform resizes the window, which replaces this binding with
+    // the surface size. The declared values keep the width out of the layout's preferred size,
+    // which is what stops `compact` from forming a binding loop with it.
+    in-out property <length> window-width: 1180px;
+    in-out property <length> window-height: 800px;
+    width: window-width;
+    height: window-height;
     background: #15181d;
 
     in-out property <int> page: 0;
     in-out property <string> status-line: "Connecting to the hub…";
+    // A phone reaches a hub on another machine, so the person types its address here.
+    in-out property <string> hub-address: "";
+
+    // A phone in portrait is 360 to 430 logical pixels wide. 600 leaves room for a small tablet
+    // to keep the desktop header, and no element below depends on a fixed width.
+    property <bool> compact: self.width < 600px;
+    // A finger needs 44 pixels. Every surface button is at least 48, in both layouts.
+    property <length> touch-target: 48px;
 
     VerticalLayout {
-        // The header: the product name and the surfaces.
-        Rectangle {
+        // The desktop header: the product name and the surfaces in one row.
+        if !compact : Rectangle {
             height: 64px;
             background: #1b1f26;
             HorizontalLayout {
                 padding-left: 24px;
                 padding-right: 24px;
                 alignment: start;
-                spacing: 8px;
+                spacing: 4px;
 
                 Text {
                     text: "Aerie";
@@ -30,11 +50,11 @@ export component AppWindow inherits Window {
                     vertical-alignment: center;
                 }
 
-                Rectangle { width: 24px; }
+                Rectangle { horizontal-stretch: 1; }
 
                 for label[idx] in ["Status", "Chat", "Security", "Teams", "Secrets"] : Rectangle {
-                    width: 116px;
-                    height: 40px;
+                    min-width: 88px;
+                    height: touch-target;
                     border-radius: 8px;
                     background: page == idx ? #2b313b : transparent;
                     Text {
@@ -51,23 +71,80 @@ export component AppWindow inherits Window {
             }
         }
 
-        // The surface.
+        // A phone keeps the product name, without the row: the surfaces move to the bottom.
+        if compact : Rectangle {
+            height: 56px;
+            background: #1b1f26;
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                alignment: start;
+                Text {
+                    text: "Aerie";
+                    color: #e8eaed;
+                    font-size: 18px;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        // The surface. One column, at every width.
         Rectangle {
             background: #15181d;
             VerticalLayout {
                 alignment: start;
-                padding: 32px;
-                spacing: 16px;
+                padding: compact ? 16px : 32px;
+                spacing: compact ? 12px : 16px;
+
                 Text {
                     text: page == 0 ? "Status" : page == 1 ? "Chat" : page == 2 ? "Security" : page == 3 ? "Teams" : "Secrets";
                     color: #e8eaed;
-                    font-size: 28px;
+                    font-size: compact ? 22px : 28px;
                 }
+
+                if compact : VerticalLayout {
+                    spacing: 4px;
+                    Text {
+                        text: "Hub address";
+                        color: #9aa4b2;
+                        font-size: 13px;
+                    }
+                    LineEdit {
+                        text <=> hub-address;
+                        min-height: 44px;
+                        placeholder-text: "https://hub.example.lan:8443";
+                    }
+                }
+
                 Text {
-                    text: status-line;
+                    text: root.status-line;
                     color: #9aa4b2;
                     font-size: 15px;
                     wrap: word-wrap;
+                }
+            }
+        }
+
+        // The phone navigation: the same five surfaces, as a bottom bar of touch targets.
+        if compact : Rectangle {
+            height: 64px;
+            background: #1b1f26;
+            HorizontalLayout {
+                for label[idx] in ["Status", "Chat", "Security", "Teams", "Secrets"] : Rectangle {
+                    horizontal-stretch: 1;
+                    height: 64px;
+                    background: page == idx ? #2b313b : transparent;
+                    Text {
+                        text: label;
+                        color: page == idx ? #ffffff : #9aa4b2;
+                        font-size: 12px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                    }
+                    TouchArea {
+                        clicked => { page = idx; }
+                    }
                 }
             }
         }

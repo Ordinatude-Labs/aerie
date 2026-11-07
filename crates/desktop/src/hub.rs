@@ -21,10 +21,10 @@ pub fn default_data_dir() -> PathBuf {
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
-    if cfg!(target_os = "windows") {
-        if let Some(appdata) = std::env::var_os("APPDATA") {
-            return PathBuf::from(appdata).join("Aerie");
-        }
+    if cfg!(target_os = "windows")
+        && let Some(appdata) = std::env::var_os("APPDATA")
+    {
+        return PathBuf::from(appdata).join("Aerie");
     }
     home.join(".local").join("share").join("aerie")
 }
@@ -64,8 +64,9 @@ fn reserve_port() -> Result<(u16, TcpListener)> {
 ///
 /// Returns [`aerie_core::AerieError`] when the store cannot be opened or the port cannot be bound.
 pub fn start(data_dir: &Path) -> Result<Running> {
-    std::fs::create_dir_all(data_dir)
-        .map_err(|e| aerie_core::AerieError::Config(format!("create {}: {e}", data_dir.display())))?;
+    std::fs::create_dir_all(data_dir).map_err(|e| {
+        aerie_core::AerieError::Config(format!("create {}: {e}", data_dir.display()))
+    })?;
     let (port, listener) = reserve_port()?;
     // The listener is released before the server binds, so the port is free for it. Keeping it
     // would be better and needs a server entry point that accepts a listener; that is recorded as a
