@@ -180,10 +180,17 @@ async fn the_master_key_is_created_once_and_left_alone() {
     let envelope = aerie_store::master_key::has_keystore_envelope(store.pool())
         .await
         .expect("the envelope query");
-    let first = if envelope {
-        aerie_store::keystore::unlock_keystore(store.pool())
-            .await
-            .expect("the key in the platform store")
+    let first: [u8; 32] = if envelope {
+        #[cfg(feature = "keystore")]
+        {
+            aerie_store::keystore::unlock_keystore(store.pool())
+                .await
+                .expect("the key in the platform store")
+        }
+        #[cfg(not(feature = "keystore"))]
+        {
+            unreachable!("an envelope without a keystore backend is a bug in the plan")
+        }
     } else {
         std::fs::read(scratch.0.join("master.key"))
             .expect("the key file")
@@ -194,10 +201,17 @@ async fn the_master_key_is_created_once_and_left_alone() {
     hub::ensure_master_key(&scratch.0, &store)
         .await
         .expect("a second start is not an error");
-    let second = if envelope {
-        aerie_store::keystore::unlock_keystore(store.pool())
-            .await
-            .expect("the key in the platform store")
+    let second: [u8; 32] = if envelope {
+        #[cfg(feature = "keystore")]
+        {
+            aerie_store::keystore::unlock_keystore(store.pool())
+                .await
+                .expect("the key in the platform store")
+        }
+        #[cfg(not(feature = "keystore"))]
+        {
+            unreachable!("an envelope without a keystore backend is a bug in the plan")
+        }
     } else {
         std::fs::read(scratch.0.join("master.key"))
             .expect("the key file")

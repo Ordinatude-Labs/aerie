@@ -49,6 +49,7 @@ fn key_plan(file: bool, envelope: bool, sealed: u64, usable: bool) -> KeyPlan {
 }
 
 #[test]
+#[cfg(feature = "keystore")]
 fn the_first_run_follows_this_machine_and_says_which_method_it_used() {
     // The choice is made by the machine, not by this test, so the assertion is the pair: exactly one
     // of the two places holds the key afterwards, and the name matches where it is.
