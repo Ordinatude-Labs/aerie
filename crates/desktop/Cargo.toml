@@ -47,6 +47,15 @@ slint = { version = "1.18", default-features = false, features = [
   "std",
 ] }
 
+# A notification and a tray icon are the two ways the window reaches a person who is not looking
+# at it. Both speak the desktop's own session bus: no GTK, no libappindicator, and nothing that
+# needs a system library at build time, which is the same constraint the window itself is under
+# (ADR 0030). They are Linux-only because the protocol named here is; a Windows or macOS tray is a
+# different crate and a different decision.
+[target.'cfg(target_os = "linux")'.dependencies]
+notify-rust = { version = "4", default-features = false, features = ["d"] }
+ksni = "0.3"
+
 [target.'cfg(target_os = "android")'.dependencies]
 slint = { version = "1.18", default-features = false, features = [
   "backend-android-activity-06",

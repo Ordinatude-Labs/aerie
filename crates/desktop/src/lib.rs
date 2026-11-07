@@ -16,7 +16,11 @@ slint::include_modules!();
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod hub;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod notify;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod surfaces;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod watch;
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::path::Path;
@@ -78,6 +82,14 @@ pub fn run() -> Result<(), slint::PlatformError> {
         wire_setup(&window, &data_dir, &address);
         wire_chat(&window, &address);
         wire_surfaces(&window, &address);
+        // The name is the one the hub stores, so the tray and the title cannot disagree.
+        //
+        // A session with no tray host is a normal session, so the answer is logged and nothing
+        // depends on it.
+        if !notify::start(&window.get_app_name()) {
+            tracing::debug!("this session has no tray icon");
+        }
+        wire_watch(&address);
     }
     window.run()
 }
@@ -370,6 +382,57 @@ fn wire_surfaces(window: &AppWindow, slot: &Arc<Mutex<String>>) {
         }
     });
 }
+
+/// Watches the two things a person has to be told about, and says so.
+///
+/// The window is not the only thing happening: a machine can wait for a secret, and a second hub
+/// can take the lease, while nobody is looking at this screen. One thread polls both answers on a
+/// timer and notifies on a change, which is the sentence the window cannot draw for somebody who is
+/// not there.
+///
+/// The first pass only records what it saw, so opening the window does not announce a fleet that
+/// was already held.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn wire_watch(slot: &Arc<Mutex<String>>) {
+    let slot = Arc::clone(slot);
+    std::thread::Builder::new()
+        .name("aerie-watch".to_owned())
+        .spawn(move || {
+            let mut seen: Option<watch::Snapshot> = None;
+            loop {
+                std::thread::sleep(WATCH_INTERVAL);
+                let address = slot.lock().expect("the address lock").clone();
+                if address.is_empty() {
+                    continue;
+                }
+                // A refused read is not news and not an error worth a message: the hub may be
+                // restarting, and the next pass will say whether anything changed.
+                let (Ok(status), Ok(secrets)) = block_on(async {
+                    (
+                        hub::window_view(&address, "status").await,
+                        hub::window_view(&address, "secrets").await,
+                    )
+                }) else {
+                    continue;
+                };
+                let next = watch::snapshot(&status, &secrets);
+                if let Some(previous) = &seen {
+                    for notice in watch::notices(previous, &next) {
+                        notify::send(&notice.summary, &notice.body);
+                    }
+                }
+                seen = Some(next);
+            }
+        })
+        .ok();
+}
+
+/// How often the watcher asks the hub whether anything needs a person.
+///
+/// A minute is the order of the events: a secret request waits for a person, and a lease is held in
+/// terms of minutes. Asking faster would be a poll nobody asked for; asking slower would make the
+/// notification arrive after the person has found the problem themselves.
+const WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Draws one read-only surface, or the sentence that says why it is empty.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]

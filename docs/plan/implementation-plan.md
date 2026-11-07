@@ -12833,6 +12833,44 @@ is gone is handled and not tested, and cgroup thaw on resume is not wired becaus
 cgroup yet. A resumed job keeps the revoked egress: restoring a network is a separate decision, and the
 conservative direction is the one an operator can see.
 
+#### 7.49.197 The window that only spoke when watched
+
+The desktop window reported what it knew only while somebody was looking at it. Two of the things
+it knows are not like that: a machine can be waiting for a secret a person has to answer, and a
+second hub can take the lease. Both happen whether or not the window has focus.
+
+**Two transports, chosen for the same reason as the window itself.** `notify-rust` and `ksni` speak
+the session bus directly — no GTK, no `libappindicator`, and nothing that needs a system library at
+build time, which is the constraint [ADR 0030](../decisions/0030-native-desktop-app.md) put on the
+whole crate. `tray-icon`, the usual choice, would have added GTK on Linux and undone it.
+
+**The decision is what is news, and it is a pure function.** `watch::snapshot` reads the four facts
+worth interrupting for and `watch::notices` compares two snapshots. The first snapshot is not news,
+so opening the window does not announce a fleet that was already held. A handover is a *new* holder,
+not a lost one. A hold is news when it starts, not while it lasts. A waiting request is news by its
+lease identifier, so a person who has not answered is not told the same sentence every minute.
+
+**Best effort, and it says so.** No notification daemon is a normal machine — a container, a bare X
+session, a person who turned notifications off. A failure is logged at debug and nothing depends on
+the message arriving; there is no retry and no state that waits for it. The tray is the same: a
+session with no tray host refuses the registration, `notify::start` returns false, and the window
+opens anyway.
+
+**The tray is one action on purpose.** `Show` would need a handle on the window from another
+thread, and Slint does not expose one on Linux. Rather than a menu item that does nothing, the menu
+carries the installation's stored name and `Quit Aerie`, which ends the event loop and therefore the
+process.
+
+**Proved on `:0`.** The item registers as `org.kde.StatusNotifierItem-<pid>-1` and appears in
+`RegisteredStatusNotifierItems`; a pending `secret_leases` row inserted into the running hub's store
+produced exactly one `Notify` call from `Aerie` with the summary "A machine is waiting for a
+secret", captured with `dbus-monitor`.
+
+**What did not change.** The keyring is not wired. The store has an envelope-based `keystore`
+backend, and using it means the desktop writes an envelope and the hub's `sealer` unlocks through it
+rather than opening `master.key` — a change to the fail-closed rule row 245 protects, and one that
+needs its own record rather than an edit to this one.
+
 #### 7.49.195 The chat that had no key
 
 The Chat surface was the last of the five with an empty body, and it could not be filled: the window
