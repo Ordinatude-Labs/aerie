@@ -63,6 +63,11 @@ pub async fn choose(
     day: &str,
     limits: &Limits,
 ) -> Result<Routed> {
+    // The installation's policy and the caller's pin, which are the difference between a route
+    // the product makes and a route a flag describes.
+    let mut limits = limits.clone();
+    aerie_store::routing::apply_policy(pool, user_id, None, &mut limits).await?;
+    let limits = &limits;
     let admitted = aerie_store::routing::admitted(pool, user_id, purpose, day).await?;
     let choice =
         match aerie_store::routing::choose(&admitted.candidates, limits, &admitted.disabled) {
@@ -172,6 +177,123 @@ mod tests {
         assert_eq!(routed.config.api_key.expose(), "key-for-laptop");
         assert_eq!(routed.choice.reason.as_str(), "cheapest");
         store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_chat_route_obeys_the_installation_policy_and_the_scope_pin() {
+        // The defect this pins: `provider route` obeyed the pin, the residency requirement, and the
+        // capability filter, and the chat path built its own limits and obeyed none of them, so a
+        // policy set with a command was true of the command and not of the product.
+        let (dir, store, user) = fixture().await;
+        let general = aerie_store::grants::Purpose::General;
+        let limits = aerie_store::routing::limits_for("which model answers this?");
+        let unpinned = choose(
+            store.pool(),
+            dir.path(),
+            &user,
+            general,
+            "2026-11-07",
+            &limits,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            unpinned.provider.name, "laptop",
+            "the free provider wins by default"
+        );
+
+        // A pin on the priced provider is read by the route, not passed in.
+        aerie_store::model_fit::set_pin(
+            store.pool(),
+            aerie_store::model_fit::Scope::User,
+            &user,
+            "cloud",
+            "big",
+        )
+        .await
+        .unwrap();
+        let pinned = choose(
+            store.pool(),
+            dir.path(),
+            &user,
+            general,
+            "2026-11-07",
+            &limits,
+        )
+        .await
+        .unwrap();
+        assert_eq!(pinned.provider.name, "cloud");
+        assert_eq!(pinned.choice.reason.as_str(), "pinned");
+
+        // A capability the local model does not claim moves the route back, and one nothing claims
+        // refuses with the reason.
+        aerie_store::model_fit::set_traits(
+            store.pool(),
+            &pinned.provider.id,
+            "big",
+            &aerie_store::model_fit::Traits {
+                capabilities: vec!["tools".to_owned()],
+                quality: 8,
+            },
+        )
+        .await
+        .unwrap();
+        aerie_store::settings::set_requirement(
+            store.pool(),
+            &aerie_store::settings::RequirementPolicy {
+                capabilities: vec!["tools".to_owned()],
+                ..aeriestore_policy()
+            },
+        )
+        .await
+        .unwrap();
+        // With the pin cleared, the requirement still excludes the local model.
+        aerie_store::model_fit::clear_pin(store.pool(), aerie_store::model_fit::Scope::User, &user)
+            .await
+            .unwrap();
+        let required = choose(
+            store.pool(),
+            dir.path(),
+            &user,
+            general,
+            "2026-11-07",
+            &limits,
+        )
+        .await
+        .unwrap();
+        assert_eq!(required.provider.name, "cloud");
+
+        // A residency requirement the providers do not meet refuses, and says which.
+        aerie_store::settings::set_requirement(
+            store.pool(),
+            &aerie_store::settings::RequirementPolicy {
+                region: Some("eu".to_owned()),
+                ..aeriestore_policy()
+            },
+        )
+        .await
+        .unwrap();
+        let refused = choose(
+            store.pool(),
+            dir.path(),
+            &user,
+            general,
+            "2026-11-07",
+            &limits,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            refused.message().contains("no residency record"),
+            "{}",
+            refused.message()
+        );
+        store.close().await;
+    }
+
+    /// An empty policy, so a test names only the fields it is about.
+    fn aeriestore_policy() -> aerie_store::settings::RequirementPolicy {
+        aerie_store::settings::RequirementPolicy::default()
     }
 
     #[tokio::test]

@@ -390,6 +390,8 @@ impl Hub {
         };
         let day = crate::cli::utc_day(aerie_core::now_unix());
         let limits = aerie_store::routing::limits_for(prompt);
+        // `route::choose` applies the installation's policy and the caller's pin, so the chat path
+        // obeys the same rules the `provider route` command describes.
         let routed = crate::route::choose(
             &self.pool,
             data_dir,

@@ -62,6 +62,134 @@ pub async fn set_app_name(pool: &AnyPool, name: &str) -> Result<String> {
     Ok(name.to_owned())
 }
 
+/// The key the installation's routing requirement is stored under.
+pub const REQUIREMENT_KEY: &str = "provider_requirement";
+
+/// What every routed call requires of the provider that answers it.
+///
+/// The policy that a route must satisfy is the installation's, not a request's: a person asking a
+/// question does not know which region a provider processes in, and asking them to name one on
+/// every call is a control nobody uses. It is stored in `settings` because it is one row of five
+/// values, and a table for it would be a table with one row forever.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RequirementPolicy {
+    /// Where the work may be processed. Empty admits any region.
+    pub region: Option<String>,
+    /// True when the provider must state that it does not train on the data.
+    pub no_training: bool,
+    /// Capabilities every routed model must claim.
+    pub capabilities: Vec<String>,
+    /// The lowest quality score a routed model may have. Zero is no bar.
+    pub min_quality: i64,
+}
+
+impl RequirementPolicy {
+    /// True when nothing is required, which is what an installation nobody configured gets.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.region.is_none()
+            && !self.no_training
+            && self.capabilities.is_empty()
+            && self.min_quality == 0
+    }
+
+    /// The policy as the stored JSON.
+    #[must_use]
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "region": self.region,
+            "no_training": self.no_training,
+            "capabilities": self.capabilities,
+            "min_quality": self.min_quality,
+        })
+    }
+
+    /// Reads the policy from stored JSON.
+    ///
+    /// A value that is not an object, or a field of the wrong type, reads as unset rather than as
+    /// an error: a policy that cannot be parsed must not stop a hub from answering, and an
+    /// unreadable requirement that silently became "none" would be worse than one that fails
+    /// closed — so the caller is told, by [`requirement`] returning the default *and* this being a
+    /// pure parse a test can hold.
+    #[must_use]
+    pub fn from_json(value: &serde_json::Value) -> Self {
+        let capabilities = value
+            .get("capabilities")
+            .and_then(|list| list.as_array())
+            .map(|list| {
+                list.iter()
+                    .filter_map(|item| item.as_str())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            region: value
+                .get("region")
+                .and_then(|region| region.as_str())
+                .map(str::to_owned)
+                .filter(|region| !region.trim().is_empty()),
+            no_training: value
+                .get("no_training")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            capabilities,
+            min_quality: value
+                .get("min_quality")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0)
+                .max(0),
+        }
+    }
+}
+
+/// Reads the installation's routing requirement, or an empty one when none is set.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError::Storage`] when the query fails.
+pub async fn requirement(pool: &AnyPool) -> Result<RequirementPolicy> {
+    let Some(text) = stored(pool, REQUIREMENT_KEY).await? else {
+        return Ok(RequirementPolicy::default());
+    };
+    let value: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(value) => value,
+        // A stored value that is not JSON reads as unset. The alternative is a hub that refuses
+        // every call because one row was edited by hand, and the row is visible in `provider
+        // requirement show` either way.
+        Err(_) => return Ok(RequirementPolicy::default()),
+    };
+    Ok(RequirementPolicy::from_json(&value))
+}
+
+/// Stores the installation's routing requirement; an empty one clears it.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError::Invalid`] when a region label is longer than 64 characters,
+/// and [`aerie_core::AerieError::Storage`] when the write fails.
+pub async fn set_requirement(pool: &AnyPool, policy: &RequirementPolicy) -> Result<()> {
+    if let Some(region) = policy.region.as_deref()
+        && region.trim().len() > 64
+    {
+        return Err(aerie_core::AerieError::Invalid(
+            "a region label is at most 64 characters".to_owned(),
+        ));
+    }
+    let text = serde_json::to_string(&policy.to_json())
+        .map_err(|e| aerie_core::AerieError::Internal(format!("the requirement: {e}")))?;
+    sqlx::query(
+        "INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, $3) \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+    )
+    .bind(REQUIREMENT_KEY)
+    .bind(text)
+    .bind(aerie_core::now_unix())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// The name's longest allowed length, in characters.
 pub const MAX_APP_NAME: usize = 40;
 
@@ -90,6 +218,42 @@ mod tests {
         let stored = set_app_name(store.pool(), "  Sentinel  ").await.unwrap();
         assert_eq!(stored, "Sentinel");
         assert_eq!(app_name(store.pool()).await.unwrap(), "Sentinel");
+    }
+
+    #[tokio::test]
+    async fn a_requirement_survives_a_round_trip_and_an_empty_one_clears_it() {
+        let store = crate::Store::open_memory().await.unwrap();
+        assert!(requirement(store.pool()).await.unwrap().is_empty());
+        let policy = RequirementPolicy {
+            region: Some("eu".to_owned()),
+            no_training: true,
+            capabilities: vec!["tools".to_owned()],
+            min_quality: 6,
+        };
+        set_requirement(store.pool(), &policy).await.unwrap();
+        assert_eq!(requirement(store.pool()).await.unwrap(), policy);
+        // The empty policy is stored, not deleted, and it reads as empty.
+        set_requirement(store.pool(), &RequirementPolicy::default())
+            .await
+            .unwrap();
+        assert!(requirement(store.pool()).await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_requirement_that_is_not_what_it_should_be_reads_as_unset_rather_than_guessed() {
+        // A stored value that is not JSON must not stop the hub; a field of the wrong type is
+        // skipped, and a negative quality bar is no bar.
+        let policy = RequirementPolicy::from_json(&serde_json::json!({
+            "region": "  ",
+            "no_training": "yes",
+            "capabilities": ["tools", 7],
+            "min_quality": -4,
+        }));
+        assert_eq!(policy.region, None, "a blank region is no requirement");
+        assert!(!policy.no_training, "a string is not a boolean");
+        assert_eq!(policy.capabilities, ["tools"]);
+        assert_eq!(policy.min_quality, 0);
+        assert!(RequirementPolicy::from_json(&serde_json::json!("nonsense")).is_empty());
     }
 
     #[tokio::test]

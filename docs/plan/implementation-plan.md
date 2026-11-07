@@ -12207,6 +12207,18 @@ A conversation that grows past the window is either compacted or it fails, and n
 
 The record is arithmetic — dropped count, token counts on both sides, the focus hint, and the roles kept — and not a model-written summary, because a summary written by a model costs the call it is trying to save and cannot be reviewed without another one. It is stored in `context_compactions` with the decision that caused it: `suggested`, `forced`, or `manual`.
 
+#### 7.49.239 The policy the chat path could not see
+
+The five packages above were built and proved on the command line, and the chat path obeyed none of them: `Hub::ask_routed` and `routed_forward` built their limits from `limits_for(prompt)`, which sets two token counts and nothing else. A pin, a residency requirement, and a capability filter were true of `provider route` and false of every call the product actually makes — the same shape as §7.49.229, this time caught by asking what reads the decision rather than by a defect report.
+
+Two things were missing, and only one of them was wiring.
+
+**Where a policy comes from.** A requirement belongs to the installation, not to a request: a person asking a question does not know which region a provider processes in, and a control that must be restated per request is a control nobody uses. `settings` gained `provider_requirement` — region, no-training, capabilities, minimum quality — read by `settings::requirement` and written by `provider requirement set|show|clear`. A stored value that is not JSON reads as **unset** rather than refusing every call: one hand-edited row must not stop a hub, and the row is visible in `provider requirement show` either way.
+
+**One composition, used by both paths.** `routing::apply_policy` fills a `Limits` from the policy and the caller's pin, and `route::choose` calls it, so the chat path and the pass-through path obey the same rules. The command composes the same way and adds its flags on top: capabilities union, quality the higher of the two, no-training either, and a region is *replaced* rather than joined, because two regions is not a narrower requirement, it is an impossible one.
+
+**The proof.** The test in `route.rs` walks the whole thing against a real store: unpinned route takes the free provider; a user pin moves it to the priced one with reason `pinned`; a capability the pinned model claims keeps it there while the requirement excludes the free one; and a region requirement refuses both providers with "no residency record" — the sentence that says the row is missing rather than that the region is wrong. On the command line, `provider requirement set --region eu` turns the same route into that refusal, and `clear` restores the cheapest answer.
+
 #### 7.49.238 The second message that started a second turn
 
 A turn can take a minute. Without a queue the second message either starts a second turn — which asks the assistant to answer a question the first turn is about to make irrelevant — or is refused, and both are wrong. `message_queue` is the row per message the design asks for: it waits, it can be steered into the running turn, or it can be taken back before it is read.

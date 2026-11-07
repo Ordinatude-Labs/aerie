@@ -783,6 +783,16 @@ pub enum ProviderAction {
         #[arg(long, default_value = "unknown")]
         confidence: String,
     },
+    /// What every routed call requires of the provider that answers it.
+    ///
+    /// The policy is the installation's: a person asking a question does not know which region a
+    /// provider processes in, so a requirement per request is a control nobody uses. The chat path
+    /// and `provider route` both read this row.
+    Requirement {
+        /// The requirement action.
+        #[command(subcommand)]
+        action: RequirementAction,
+    },
     /// What a model claims it can do, and how good it is.
     ///
     /// A route that requires a capability excludes a model with no record: nobody described it is
@@ -970,6 +980,30 @@ pub enum ContextAction {
         #[arg(long, default_value_t = 10)]
         limit: i64,
     },
+}
+
+/// Routing requirement actions.
+#[derive(Clone, Debug, Subcommand)]
+pub enum RequirementAction {
+    /// Set the installation's routing requirement. A value left out is cleared.
+    Set {
+        /// The region the work may be processed in.
+        #[arg(long)]
+        region: Option<String>,
+        /// Require the provider to state that it does not train on the data.
+        #[arg(long)]
+        no_training: bool,
+        /// A capability every routed model must claim. Repeat for each.
+        #[arg(long = "capability")]
+        capabilities: Vec<String>,
+        /// The lowest quality score a routed model may have.
+        #[arg(long, default_value_t = 0)]
+        min_quality: i64,
+    },
+    /// Show the installation's routing requirement.
+    Show,
+    /// Clear the requirement, so every provider is admitted again.
+    Clear,
 }
 
 /// Model trait actions.
@@ -4770,6 +4804,51 @@ async fn run_provider_rows(
             println!("{name}\t{model}\tpriced");
             Ok(())
         }
+        ProviderAction::Requirement { action } => match action {
+            RequirementAction::Set {
+                region,
+                no_training,
+                capabilities,
+                min_quality,
+            } => {
+                let policy = aerie_store::settings::RequirementPolicy {
+                    region,
+                    no_training,
+                    capabilities,
+                    min_quality,
+                };
+                aerie_store::settings::set_requirement(pool, &policy).await?;
+                append_audit(
+                    pool,
+                    Some(actor),
+                    None,
+                    "provider.requirement",
+                    &policy.to_json(),
+                )
+                .await?;
+                println!("{}", policy.to_json());
+                Ok(())
+            }
+            RequirementAction::Show => {
+                let policy = aerie_store::settings::requirement(pool).await?;
+                println!("{}", policy.to_json());
+                Ok(())
+            }
+            RequirementAction::Clear => {
+                let empty = aerie_store::settings::RequirementPolicy::default();
+                aerie_store::settings::set_requirement(pool, &empty).await?;
+                append_audit(
+                    pool,
+                    Some(actor),
+                    None,
+                    "provider.requirement",
+                    &empty.to_json(),
+                )
+                .await?;
+                println!("cleared");
+                Ok(())
+            }
+        },
         ProviderAction::Traits { action } => match action {
             TraitsAction::Set {
                 provider,
@@ -5159,6 +5238,17 @@ async fn run_provider_rows(
             }
             let day = utc_day(aerie_core::now_unix());
             let admitted = aerie_store::routing::admitted(pool, actor, purpose, &day).await?;
+            // The installation's policy applies here exactly as it does to a chat call, and the
+            // flags narrow it. This composition is why the command answers the same question the
+            // product answers: a policy set with `provider requirement` and a route run without
+            // flags must agree (plan §7.49.239).
+            let policy = aerie_store::settings::requirement(pool).await?;
+            let mut required = policy.capabilities.clone();
+            for capability in &capabilities {
+                if !required.contains(capability) {
+                    required.push(capability.clone());
+                }
+            }
             // A pin is the scope's request standing in front of the price comparison. It is read
             // here rather than passed, because the caller of a route is the person the pin applies
             // to and a flag would let a script disagree with the row.
@@ -5171,11 +5261,13 @@ async fn run_provider_rows(
                 input_tokens: tokens_in,
                 output_tokens: tokens_out,
                 requirement: aerie_store::residency::Requirement {
-                    region: region.clone(),
-                    no_training,
+                    // A region is a place, not a list: a second one is not a narrower requirement,
+                    // it is an impossible one. The flag replaces the policy rather than joining it.
+                    region: region.clone().or(policy.region.clone()),
+                    no_training: no_training || policy.no_training,
                 },
-                capabilities: capabilities.clone(),
-                min_quality,
+                capabilities: required,
+                min_quality: min_quality.max(policy.min_quality),
                 pin,
             };
             let choice = match aerie_store::routing::choose(

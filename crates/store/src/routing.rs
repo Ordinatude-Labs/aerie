@@ -383,7 +383,34 @@ pub fn suggest(
     })
 }
 
-/// Builds the candidates one account may route to for a purpose on a day./// Builds the candidates one account may route to for a purpose on a day.
+/// Fills `limits` from the installation's policy and the caller's pin.
+///
+/// Every route the product makes goes through this, so the policy is stated once: the installation
+/// says where the work may go and what a model must be able to do (`settings::RequirementPolicy`),
+/// and a person says which model they want for a scope. Leaving either to a command-line flag is
+/// how the CLI came to obey a policy the chat path did not (plan §7.49.239).
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the policy or the pin cannot be read.
+pub async fn apply_policy(
+    pool: &AnyPool,
+    user: &str,
+    project: Option<&str>,
+    limits: &mut Limits,
+) -> Result<()> {
+    let policy = crate::settings::requirement(pool).await?;
+    limits.requirement = crate::residency::Requirement {
+        region: policy.region,
+        no_training: policy.no_training,
+    };
+    limits.capabilities = policy.capabilities;
+    limits.min_quality = policy.min_quality;
+    limits.pin = crate::model_fit::pin_for(pool, user, project).await?;
+    Ok(())
+}
+
+/// Builds the candidates one account may route to for a purpose on a day./// Builds the candidates one account may route to for a purpose on a day./// Builds the candidates one account may route to for a purpose on a day.
 ///
 /// The gate is [`crate::grants::permits`], not a copy of its rules: expiry, revocation, caps, team
 /// membership, and the owner's own rows are all answered there, and a router that re-implemented
