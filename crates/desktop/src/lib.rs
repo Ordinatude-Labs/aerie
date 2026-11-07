@@ -393,7 +393,8 @@ fn wire_surfaces(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
                     let rows = match page {
                         2 => {
                             let status = hub::window_view(&address, "status").await?;
-                            surfaces::security(&status)
+                            let approvals = hub::window_view(&address, "approvals").await?;
+                            surfaces::security(&status, &approvals)
                         }
                         3 => {
                             let answer = hub::window_view(&address, "teams").await?;
@@ -437,22 +438,26 @@ fn wire_watch(slot: &Arc<Mutex<Embedded>>) {
         .spawn(move || {
             let mut seen: Option<watch::Snapshot> = None;
             loop {
-                std::thread::sleep(WATCH_INTERVAL);
+                // The first snapshot is the baseline and the one that matters most: a request that
+                // arrives before it is taken would never be announced. So the watcher waits only a
+                // moment until the hub has answered once, and a minute after that.
+                std::thread::sleep(watch_interval(seen.is_some()));
                 let address = slot.lock().expect("the address lock").address.clone();
                 if address.is_empty() {
                     continue;
                 }
                 // A refused read is not news and not an error worth a message: the hub may be
                 // restarting, and the next pass will say whether anything changed.
-                let (Ok(status), Ok(secrets)) = block_on(async {
+                let (Ok(status), Ok(secrets), Ok(approvals)) = block_on(async {
                     (
                         hub::window_view(&address, "status").await,
                         hub::window_view(&address, "secrets").await,
+                        hub::window_view(&address, "approvals").await,
                     )
                 }) else {
                     continue;
                 };
-                let next = watch::snapshot(&status, &secrets);
+                let next = watch::snapshot(&status, &secrets, &approvals);
                 if let Some(previous) = &seen {
                     for notice in watch::notices(previous, &next) {
                         notify::send(&notice.summary, &notice.body);
@@ -469,6 +474,23 @@ fn wire_watch(slot: &Arc<Mutex<Embedded>>) {
 /// A minute is the order of the events: a secret request waits for a person, and a lease is held in
 /// terms of minutes. Asking faster would be a poll nobody asked for; asking slower would make the
 /// notification arrive after the person has found the problem themselves.
+///
+/// Before the first answer the wait is short, because that answer is the baseline: a window that
+/// slept a minute first would have no snapshot at the moment a request arrived, and would learn
+/// about it only by never reporting it.
+#[must_use]
+const fn watch_interval(seen: bool) -> std::time::Duration {
+    if seen {
+        WATCH_INTERVAL
+    } else {
+        WATCH_FIRST_INTERVAL
+    }
+}
+
+/// The wait before the watcher has its baseline.
+const WATCH_FIRST_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The wait between polls once it has one.
 const WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Draws one read-only surface, or the sentence that says why it is empty.

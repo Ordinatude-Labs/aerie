@@ -12833,6 +12833,32 @@ is gone is handled and not tested, and cgroup thaw on resume is not wired becaus
 cgroup yet. A resumed job keeps the revoked egress: restoring a network is a separate decision, and the
 conservative direction is the one an operator can see.
 
+#### 7.49.200 The approval the window could not see
+
+The Phase 10 acceptance says the desktop app shows an approval notification. The window showed
+none, because there was nothing to read: a model's request to run a command lives in
+`api_approvals`, the client polls `/v1/approvals/<id>` for its own request, and no route listed the
+requests waiting for a person.
+
+**The read is the missing piece.** `api_approvals::pending` returns the requests that are still
+inside their window, oldest first; `admin_api::APPROVALS` answers them with the machine, the
+argument vector, the action hash, and the wait, and the window reads it through `/window/approvals`
+like the other three surfaces. It is a read, and only a read: approving is a person's act on a
+different route, and nothing on this surface can perform it.
+
+**Two places draw it.** The Security surface shows one line per request — `Approve? sh -c rm -rf
+/srv/build/cache`, the machine, the wait, and the first twelve characters of the hash the approval
+binds to — and says `Nothing waiting for approval` when the queue is empty, because an empty panel
+reads as a failure to load. The watcher announces each request once by its identifier, so a person
+who has not answered is not told the same sentence every minute.
+
+**A defect found by testing the whole path.** The watcher took its first snapshot a minute after
+start, so a request that arrived in that minute was folded into the baseline and never announced —
+which is exactly what happened when the approval was inserted six seconds in. The wait before the
+first snapshot is now two seconds and the minute applies after it, so the baseline is established
+while the person is still reading the window. Re-run with the insertion after the baseline, one
+`Notify` call arrived naming `Aerie` and `A command is waiting for your approval`.
+
 #### 7.49.199 The packages nobody could check
 
 The desktop `.deb`, `.rpm`, and AppImage were built and inspected and carried no checksum and no

@@ -39,6 +39,10 @@ pub const CAPTURES: &str = "/admin/captures";
 /// The path that adds one provider. It is the only write on this surface.
 pub const PROVIDERS: &str = "/admin/providers";
 
+/// The path of the command requests waiting for a person. A model may propose a
+/// command; it may not approve one, and this is the read that makes the queue visible.
+pub const APPROVALS: &str = "/admin/approvals";
+
 /// The header that carries the setup token.
 pub const SETUP_TOKEN_HEADER: &str = "x-aerie-setup-token";
 
@@ -99,6 +103,7 @@ pub async fn route(
         AUDIT => Ok(Some(audit(pool).await?)),
         SECRETS => Ok(Some(secrets(pool).await?)),
         CAPTURES => Ok(Some(captures(pool).await?)),
+        APPROVALS => Ok(Some(approvals(pool).await?)),
         _ => Ok(None),
     }
 }
@@ -439,6 +444,36 @@ pub fn refused() -> Answer {
             }
         }),
     }
+}
+
+/// The command requests that are waiting for a person.
+///
+/// A model may propose a command; it may not approve one. This is the queue that
+/// makes that visible: each row names the machine, the argument vector, and the
+/// hash the approval will be bound to, and nothing here can approve anything. The
+/// answer is a read, so a page — or the window — can show the request and leave the
+/// decision where it belongs.
+async fn approvals(pool: &AnyPool) -> Result<Answer> {
+    let now = aerie_core::now_unix();
+    let waiting = aerie_store::api_approvals::pending(pool).await?;
+    let rows: Vec<serde_json::Value> = waiting
+        .into_iter()
+        .map(|approval| {
+            json!({
+                "id": approval.id,
+                "machine": approval.machine_id,
+                "argv": approval.argv,
+                "action_hash": approval.action_hash,
+                "requested_at": approval.created_at,
+                "expires_at": approval.expires_at,
+                "waiting_secs": now.saturating_sub(approval.created_at),
+            })
+        })
+        .collect();
+    Ok(Answer {
+        status: 200,
+        body: json!({ "approvals": rows }),
+    })
 }
 
 /// The hub's state in one answer.

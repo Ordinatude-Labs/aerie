@@ -44,8 +44,8 @@ What the window does today, and what it does not:
 | First run | Works. Name, owner, password, model base URL, API key, and the models that endpoint serves. `Fetch models` asks `GET <base>/models`. The hub mints the token the route demands and the window never shows it |
 | Rename | Works. `POST /rename`, refused for a peer that is not loopback |
 | Chat | Works. A composer and a transcript; the whole conversation goes to the hub and the reply is drawn beside the prompt. No key is needed, because a loopback peer is the owner on the chat route (ADR 0032) |
-| Security, Teams, Secrets | Works, read only. Counts, holds, the provider in use, teams and their members, secret providers and the requests waiting for a person. They read `/window/`, which is loopback only and accepts no write |
-| Tray and notifications | Works on Linux. The tray carries the installation's name and quits the program; notifications say when a hub takes the lease, when the fleet is held, when a stored provider needs a restart, and when a machine is waiting for a secret. A session with no tray host or no notification daemon is a normal session |
+| Security, Teams, Secrets | Works, read only. Counts, holds, the provider in use, the commands waiting for your approval, teams and their members, secret providers and the requests waiting for a person. They read `/window/`, which is loopback only and accepts no write |
+| Tray and notifications | Works on Linux. The tray carries the installation's name and quits the program; notifications say when a hub takes the lease, when the fleet is held, when a stored provider needs a restart, when a machine is waiting for a secret, and when a command is waiting for your approval. A session with no tray host or no notification daemon is a normal session |
 | Bots, per-bot models, profile default | Not built. A bot is a hub row, and that table does not exist yet |
 | Login, remote hub, edge mode | Not built. Today every window hosts its own hub, so two machines have two installations |
 

@@ -24,6 +24,8 @@ pub struct Snapshot {
     pub restart_needed: bool,
     /// The secret requests waiting for a person, as `(lease, one line about it)`.
     pub waiting: Vec<(String, String)>,
+    /// The command requests waiting for a person, as `(approval, one line about it)`.
+    pub approvals: Vec<(String, String)>,
 }
 
 /// One thing worth telling somebody about.
@@ -35,13 +37,14 @@ pub struct Notice {
     pub body: String,
 }
 
-/// Reads a snapshot from the two answers the watcher asks for.
+/// Reads a snapshot from the answers the watcher asks for.
 ///
-/// `status` is `/window/status` and `secrets` is `/window/secrets`. A field that is absent is read
-/// as unchanged rather than as empty, so a hub that does not answer one of them does not produce a
-/// notification about a change that did not happen.
+/// `status` is `/window/status`, `secrets` is `/window/secrets`, and `approvals` is
+/// `/window/approvals`. A field that is absent is read as unchanged rather than as empty, so a hub
+/// that does not answer one of them does not produce a notification about a change that did not
+/// happen.
 #[must_use]
-pub fn snapshot(status: &Value, secrets: &Value) -> Snapshot {
+pub fn snapshot(status: &Value, secrets: &Value, approvals: &Value) -> Snapshot {
     let lease = &status["hub_lease"];
     let lease_holder = lease["holder"].as_str().map(str::to_owned);
     let fleet_hold = status["fleet_hold"]["reason"].as_str().map(str::to_owned);
@@ -63,11 +66,30 @@ pub fn snapshot(status: &Value, secrets: &Value) -> Snapshot {
                 .collect()
         })
         .unwrap_or_default();
+    // A command a model proposed is the one thing here a person must answer before work can go on,
+    // so it is read the same way: by identifier, so a request already shown is not shown again.
+    let approvals = approvals["approvals"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    let id = row["id"].as_str()?;
+                    let argv: Vec<&str> = row["argv"]
+                        .as_array()
+                        .map(|words| words.iter().filter_map(Value::as_str).collect())
+                        .unwrap_or_default();
+                    let machine = row["machine"].as_str().unwrap_or("a machine");
+                    Some((id.to_owned(), format!("{machine}: {}", argv.join(" "))))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     Snapshot {
         lease_holder,
         fleet_hold,
         restart_needed,
         waiting,
+        approvals,
     }
 }
 
@@ -112,6 +134,16 @@ pub fn notices(previous: &Snapshot, next: &Snapshot) -> Vec<Notice> {
             });
         }
     }
+    // The same rule for a command that needs an approval: this is the sentence the Phase 10
+    // acceptance asks the window to show.
+    for (id, line) in &next.approvals {
+        if !previous.approvals.iter().any(|(seen, _)| seen == id) {
+            notices.push(Notice {
+                summary: "A command is waiting for your approval".to_owned(),
+                body: line.clone(),
+            });
+        }
+    }
     notices
 }
 
@@ -145,6 +177,7 @@ mod tests {
         let snapshot = snapshot(
             &status(Some("hub-a"), Some("an operator stopped the fleet"), true),
             &secrets(&[("l-1", "the migration needs a password")]),
+            &json!({}),
         );
         assert_eq!(snapshot.lease_holder.as_deref(), Some("hub-a"));
         assert_eq!(
@@ -158,16 +191,25 @@ mod tests {
 
     #[test]
     fn the_first_snapshot_is_not_news() {
-        let first = snapshot(&status(Some("hub-a"), Some("held"), false), &secrets(&[]));
+        let first = snapshot(
+            &status(Some("hub-a"), Some("held"), false),
+            &secrets(&[]),
+            &json!({}),
+        );
         assert!(notices(&first, &first).is_empty());
     }
 
     #[test]
     fn a_handover_a_hold_and_a_stored_provider_are_each_said_once() {
-        let before = snapshot(&status(Some("hub-a"), None, false), &secrets(&[]));
+        let before = snapshot(
+            &status(Some("hub-a"), None, false),
+            &secrets(&[]),
+            &json!({}),
+        );
         let after = snapshot(
             &status(Some("hub-b"), Some("an operator stopped the fleet"), true),
             &secrets(&[]),
+            &json!({}),
         );
         let told = notices(&before, &after);
         assert_eq!(told.len(), 3, "{told:?}");
@@ -180,9 +222,44 @@ mod tests {
 
     #[test]
     fn a_lost_lease_is_not_announced_as_a_handover() {
-        let before = snapshot(&status(Some("hub-a"), None, false), &secrets(&[]));
-        let after = snapshot(&status(None, None, false), &secrets(&[]));
+        let before = snapshot(
+            &status(Some("hub-a"), None, false),
+            &secrets(&[]),
+            &json!({}),
+        );
+        let after = snapshot(&status(None, None, false), &secrets(&[]), &json!({}));
         assert!(notices(&before, &after).is_empty());
+    }
+
+    fn approvals(rows: &[(&str, &str)]) -> Value {
+        json!({
+            "approvals": rows
+                .iter()
+                .map(|(id, command)| json!({
+                    "id": id, "machine": "m-1", "argv": ["sh", "-c", command],
+                }))
+                .collect::<Vec<_>>(),
+        })
+    }
+
+    #[test]
+    fn a_command_waiting_for_approval_is_announced_once() {
+        let before = snapshot(&status(None, None, false), &secrets(&[]), &json!({}));
+        let after = snapshot(
+            &status(None, None, false),
+            &secrets(&[]),
+            &approvals(&[("a-1", "rm -rf build")]),
+        );
+        let told = notices(&before, &after);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(told[0].summary, "A command is waiting for your approval");
+        assert!(
+            told[0].body.contains("sh -c rm -rf build"),
+            "{}",
+            told[0].body
+        );
+        // The same request on the next tick is not news again.
+        assert!(notices(&after, &after).is_empty());
     }
 
     #[test]
@@ -190,10 +267,12 @@ mod tests {
         let first = snapshot(
             &status(None, None, false),
             &secrets(&[("l-1", "a password")]),
+            &json!({}),
         );
         let second = snapshot(
             &status(None, None, false),
             &secrets(&[("l-1", "a password")]),
+            &json!({}),
         );
         assert_eq!(notices(&Snapshot::default(), &first).len(), 1);
         assert!(notices(&first, &second).is_empty());
@@ -202,6 +281,7 @@ mod tests {
         let third = snapshot(
             &status(None, None, false),
             &secrets(&[("l-1", "a password"), ("l-2", "a token")]),
+            &json!({}),
         );
         let told = notices(&second, &third);
         assert_eq!(told.len(), 1);

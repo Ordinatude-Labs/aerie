@@ -31,12 +31,13 @@ fn plural(value: u64, one: &str, many: &str) -> String {
     }
 }
 
-/// The security surface: what the fleet is, and whether the hub is serving what it was set up with.
+/// The security surface: what the fleet is, whether the hub is serving what it was set up with, and
+/// what is waiting for a person.
 ///
 /// Every line is a count or a name the hub answered. A count of zero is a line too: a fleet with no
 /// machines is a fact the owner needs, and an empty surface would look like a failure to load.
 #[must_use]
-pub fn security(status: &Value) -> Vec<PanelRow> {
+pub fn security(status: &Value, approvals: &Value) -> Vec<PanelRow> {
     let mut rows = Vec::new();
     if !status.is_object() {
         return rows;
@@ -127,6 +128,44 @@ pub fn security(status: &Value) -> Vec<PanelRow> {
                 text(lease.get("holder")),
                 count(&lease["epoch"]),
                 plural(count(&lease["jobs_held"]), "job", "jobs")
+            )
+            .into(),
+        });
+    }
+
+    // A command a model proposed and a person has to answer. It is first on the list of things to
+    // do and last on the list of facts, so it reads as an item and not as a statistic.
+    let waiting = approvals["approvals"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if waiting.is_empty() {
+        rows.push(PanelRow {
+            title: "Nothing waiting for approval".into(),
+            detail: "No model has asked to run a command on a machine.".into(),
+        });
+    }
+    for approval in &waiting {
+        let argv: Vec<String> = approval["argv"]
+            .as_array()
+            .map(|words| {
+                words
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        rows.push(PanelRow {
+            title: format!("Approve? {}", argv.join(" ")).into(),
+            detail: format!(
+                "on {}, waiting {} · hash {}",
+                text(approval.get("machine")),
+                plural(count(&approval["waiting_secs"]), "second", "seconds"),
+                text(approval.get("action_hash"))
+                    .chars()
+                    .take(12)
+                    .collect::<String>()
             )
             .into(),
         });
@@ -267,7 +306,7 @@ mod tests {
             "hub_lease": { "holder": "hub-a", "epoch": 3, "jobs_held": 1 },
             "provider": { "running": null, "stored": null, "restart_needed": false },
         });
-        let rows = security(&status);
+        let rows = security(&status, &json!({}));
         let text = details(&rows);
         assert!(text.contains("2 enrolled, 1 active"), "{text}");
         assert!(text.contains("1 queued or running"), "{text}");
@@ -294,7 +333,11 @@ mod tests {
                 "restart_needed": true,
             },
         });
-        let text = details(&security(&status));
+        let text = details(&security(&status, &json!({})));
+        assert!(
+            text.contains("Nothing waiting for approval"),
+            "an empty approval queue says so: {text}"
+        );
         assert!(
             text.contains("held since 1700000000: an operator stopped the fleet"),
             "{text}"
@@ -304,6 +347,19 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("default is stored and not in use"), "{text}");
+    }
+
+    #[test]
+    fn a_command_waiting_for_approval_is_a_line_with_what_it_would_run() {
+        let approvals = json!({ "approvals": [{
+            "id": "a-1", "machine": "m-1", "argv": ["sh", "-c", "rm -rf build"],
+            "action_hash": "abcdef0123456789", "waiting_secs": 30,
+        }]});
+        let text = details(&security(&json!({}), &approvals));
+        assert!(text.contains("Approve? sh -c rm -rf build"), "{text}");
+        assert!(text.contains("on m-1, waiting 30 seconds"), "{text}");
+        assert!(text.contains("abcdef012345"), "{text}");
+        assert!(!text.contains("Nothing waiting"), "{text}");
     }
 
     #[test]

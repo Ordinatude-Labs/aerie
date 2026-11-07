@@ -112,6 +112,43 @@ pub async fn get(pool: &AnyPool, id: &str) -> Result<Option<ApiApproval>> {
     }))
 }
 
+/// Returns the requests that are still waiting for a person, oldest first.
+///
+/// This is the read the window draws and the watcher notifies on: a model asked for
+/// permission to run a command on a machine, and the answer is a person's. A request
+/// past its time is not waiting, so it is not listed — the client's poll is what finds
+/// out it expired, and a window is not a queue of things that already failed.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails, and [`AerieError::Internal`]
+/// when a stored vector does not parse.
+pub async fn pending(pool: &AnyPool) -> Result<Vec<ApiApproval>> {
+    use sqlx::Row as _;
+    let rows = sqlx::query(
+        "SELECT id, machine_id, action_hash, argv_json, created_at, expires_at \
+         FROM api_approvals WHERE expires_at > $1 ORDER BY created_at ASC, id ASC",
+    )
+    .bind(aerie_core::now_unix())
+    .fetch_all(pool)
+    .await?;
+    let mut waiting = Vec::with_capacity(rows.len());
+    for row in rows {
+        let argv_json: String = row.try_get("argv_json")?;
+        let argv: Vec<String> = serde_json::from_str(&argv_json)
+            .map_err(|e| AerieError::Internal(format!("decode the command: {e}")))?;
+        waiting.push(ApiApproval {
+            id: row.try_get("id")?,
+            machine_id: row.try_get("machine_id")?,
+            action_hash: row.try_get("action_hash")?,
+            argv,
+            created_at: row.try_get("created_at")?,
+            expires_at: row.try_get("expires_at")?,
+        });
+    }
+    Ok(waiting)
+}
+
 /// Records that a client was told the request is still waiting.
 ///
 /// # Errors
