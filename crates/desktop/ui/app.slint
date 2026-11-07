@@ -43,6 +43,18 @@ export struct BotRow {
     detail: string,
 }
 
+// One team in settings: what it is called, and who is in it.
+export struct TeamRow {
+    name: string,
+    detail: string,
+}
+
+// One person in a team, and whether they are still in it.
+export struct MemberRow {
+    name: string,
+    status: string,
+}
+
 // One line of a read-only list: what the thing is, and what the hub says about it.
 export struct PanelRow {
     title: string,
@@ -204,8 +216,18 @@ export component AppWindow inherits Window {
     in-out property <string> settings-message: "";
     in-out property <[PanelRow]> security-rows: [];
     in-out property <string> security-message: "";
-    in-out property <[PanelRow]> teams-rows: [];
+    // Teams are managed here and not at a terminal: a team is who shares a secret and whose work is
+    // reviewed by whom, which is a thing a person changes while looking at the program.
+    in-out property <[TeamRow]> teams: [];
+    in-out property <int> team-index: 0;
+    in-out property <[MemberRow]> team-members: [];
+    in-out property <string> form-team-name: "";
+    in-out property <string> form-team-member: "";
     in-out property <string> teams-message: "";
+    callback team-create(name: string);
+    callback team-chosen(index: int);
+    callback team-add-member(team: string, username: string);
+    callback team-remove-member(team: string, username: string);
     callback provider-chosen(name: string);
     callback provider-save(name: string, base-url: string, models: string, api-key: string, enabled: bool);
     callback settings-discover(base-url: string, api-key: string);
@@ -498,11 +520,145 @@ export component AppWindow inherits Window {
                     rows: root.security-rows;
                     message: root.security-message;
                 }
-                Panel {
-                    title: "TEAMS";
-                    empty: "Reading the hub…";
-                    rows: root.teams-rows;
-                    message: root.teams-message;
+                Text { text: "Teams"; color: #e8eaed; font-size: 18px; }
+                Text {
+                    text: "Who shares a vault and whose projects are reviewed by whom. A team's secrets reach a bot when a member of that team is the one talking to it.";
+                    color: #9aa4b2;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+
+                if root.teams.length == 0 : Text {
+                    text: "No teams yet. Name one below; the account you are signed in as becomes its first owner.";
+                    color: #9aa4b2;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+
+                for team[idx] in root.teams : Rectangle {
+                    border-radius: 8px;
+                    background: idx == root.team-index ? #2b313b : #1b1f26;
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 4px;
+                        Text { text: team.name; color: #e8eaed; font-size: 15px; }
+                        Text { text: team.detail; color: #9aa4b2; font-size: 12px; wrap: word-wrap; }
+                    }
+                    TouchArea { clicked => { root.team-chosen(idx); } }
+                }
+
+                HorizontalLayout {
+                    spacing: 12px;
+                    LineEdit {
+                        text <=> root.form-team-name;
+                        min-height: root.field-height;
+                        horizontal-stretch: 1;
+                        placeholder-text: "New team name";
+                        accepted => {
+                            if (root.form-team-name != "") {
+                                root.team-create(root.form-team-name);
+                                root.form-team-name = "";
+                            }
+                        }
+                    }
+                    Button {
+                        text: "Create team";
+                        enabled: root.form-team-name != "";
+                        clicked => {
+                            root.team-create(root.form-team-name);
+                            root.form-team-name = "";
+                        }
+                    }
+                }
+
+                if root.teams.length > 0 : VerticalLayout {
+                    spacing: 6px;
+                    Text {
+                        text: "Members of " + (root.teams.length > 0 ? root.teams[root.team-index].name : "");
+                        color: #9aa4b2;
+                        font-size: 13px;
+                    }
+                    if root.team-members.length == 0 : Text {
+                        text: "Nobody yet.";
+                        color: #6f7885;
+                        font-size: 12px;
+                    }
+                    for member[idx] in root.team-members : Rectangle {
+                        height: 30px;
+                        border-radius: 6px;
+                        background: #1b1f26;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 6px;
+                            spacing: 8px;
+                            Text {
+                                text: member.name;
+                                color: member.status == "left" ? #6f7885 : #e8eaed;
+                                font-size: 13px;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                text: member.status == "active" ? "" : member.status;
+                                color: #6f7885;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            if member.status != "left" : Rectangle {
+                                width: 24px;
+                                height: 24px;
+                                border-radius: 4px;
+                                Text {
+                                    text: "×";
+                                    color: #9aa4b2;
+                                    font-size: 14px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                TouchArea {
+                                    clicked => {
+                                        root.team-remove-member(root.teams[root.team-index].name, member.name);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 12px;
+                        LineEdit {
+                            text <=> root.form-team-member;
+                            min-height: root.field-height;
+                            horizontal-stretch: 1;
+                            placeholder-text: "An account name to add";
+                            accepted => {
+                                if (root.form-team-member != "") {
+                                    root.team-add-member(root.teams[root.team-index].name, root.form-team-member);
+                                    root.form-team-member = "";
+                                }
+                            }
+                        }
+                        Button {
+                            text: "Add member";
+                            enabled: root.form-team-member != "";
+                            clicked => {
+                                root.team-add-member(root.teams[root.team-index].name, root.form-team-member);
+                                root.form-team-member = "";
+                            }
+                        }
+                    }
+                    Text {
+                        text: "An invitation is an email, and sending one is still `aerie-hub team invite` at the hub's terminal.";
+                        color: #6f7885;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+                }
+
+                if root.teams-message != "" : Text {
+                    text: root.teams-message;
+                    color: #9aa4b2;
+                    font-size: 13px;
+                    wrap: word-wrap;
                 }
             }
         }

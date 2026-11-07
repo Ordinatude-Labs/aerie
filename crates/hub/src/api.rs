@@ -942,7 +942,10 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAd
     if path == crate::provider_config::PATH {
         return providers_route(state, method, raw, end, options, peer).await;
     }
-    if path == crate::workspace::BOTS || path == crate::workspace::VAULT {
+    if path == crate::workspace::BOTS
+        || path == crate::workspace::VAULT
+        || path == crate::workspace::TEAMS
+    {
         return workspace_route(state, method, path, target, raw, end, options, peer).await;
     }
     if let Some(name) = path.strip_prefix(WINDOW_PATH_PREFIX) {
@@ -1975,7 +1978,8 @@ async fn rename<A: Api>(state: &A, raw: &[u8], end: usize, peer: SocketAddr) -> 
     }
 }
 
-/// Answers the bots and vault routes: the window's own lists, and its one place to store a secret.
+/// Answers the bots, vault, and team routes: the window's own lists, its one place to store a secret,
+/// and the teams a person manages.
 ///
 /// Loopback reads and writes for the same reason `/providers` is (ADR 0037). No answer carries a
 /// secret value: a vault entry is its name, its description, and which of the three vaults it is in.
@@ -2005,6 +2009,9 @@ async fn workspace_route<A: Api>(
     let body = (method == "POST").then(|| raw.get(end..).unwrap_or_default());
     let answer = if path == crate::workspace::BOTS {
         crate::workspace::bots(pool, body).await
+    } else if path == crate::workspace::TEAMS {
+        // Teams need no data directory: a team is rows, and nothing about it is sealed.
+        crate::workspace::teams(pool, body).await
     } else {
         let Some(data_dir) = options.data_dir.as_deref() else {
             return error_response(ApiErrorCode::NotFound, "this hub has no data directory");

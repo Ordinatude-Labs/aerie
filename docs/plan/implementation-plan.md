@@ -4474,6 +4474,7 @@ notification channel, and where fuzzing runs — are decided in
 | 253 | A pending persistence change was reported only through the admin channel. | The owner looks at the Security surface, so a decision that waits was invisible in the place they look. `/admin/persist` and a Security line now show it. | 7.49.224 |
 | 254 | The `aerie` role did not exist on this host, and both Postgres scripts reported that as "no server; skipped". | A refused login is a setup step and a missing server is nothing to test; the scripts said the same sentence for both, so the gate reported a skip where there was work to do. They now separate the two, and the smoke asserts what the desktop channel does instead of asserting it is refused. | 7.49.228 |
 | 255 | `aerie-hub pty` exited 0 for a command the hub refused, about one try in 150. | The client's reader returned on a failed control write and dropped an unread refusal, and a closed channel with no event was read as success. Silence is now an error, and a non-zero exit status is that status. | 7.49.226 |
+| 262 | The Teams panel told a person to create a team at the hub's command line. | The window has a Teams page with no control to make a team, and the empty state was the only instruction on it: a page that looks finished and sends the person out of the program. `/teams` now creates, adds, and removes, and the panel is an editor. | 7.49.243 |
 | 259 | Bots had no row and no surface, so the window's navigation was a set of tabs and a persona could not be named. | The product could not express "a different assistant" and nothing could be listed. `bots` is now a table with a name, a model (empty means the router chooses), instructions, and a switch, read and written from the window and from `aerie-hub bot`. | 7.49.242 |
 | 260 | A secret had nowhere to live, and a value would have had no scope. | Every secret was a backend reference: there was no row for "this bot was told this", "this team shares this", or "any bot may use this", so the only way to hold a value was to configure a whole provider. `vault_entries` holds one secret with a scope, sealed before it is written, and the visibility rule is one query. | 7.49.242 |
 | 261 | A model chosen in the window could not reach the router without letting every API client select a provider. | A model in the body is a name the provider is asked for (ADR 0013), so the picker had no way to say "this one" that did not also hand that power to a remote client. The choice now travels in `x-aerie-model`, honoured only from a loopback peer and applied as a pin for one call. | 7.49.242 |
@@ -12227,6 +12228,29 @@ The conversation is named by the client and the hub has no other name for it: th
 **The meter.** `context` (§7.49.236) could already estimate a conversation and say whether to compact; nothing displayed it. `paint_context` sets `chat-tokens` from `context::tokens` after every turn, and the line turns red at ninety percent of `chat-window` — the threshold at which the store's answer becomes `must`, so the colour and the rule agree. **The window is not stated anywhere yet**, so it defaults to zero and the line shows a count without a percentage. Drawing a percentage against a denominator this build invented would be a number that looks like a measurement and is not one; the honest surface until a model's window is recorded is the count, and the percentage appears by itself once something sets it.
 
 **What the evidence is.** The route has a test that queues two messages, lists them, steers one and reads the state back, and is refused with the two action names when it asks for an action that does not exist. The window's half is compile-checked and its logic is the store's tested logic: there is no automated test for a Slint property, and this build does not claim one. Driving a real window to look at a badge is not evidence that the badge is right; it is a test of the person's patience. The meter's arithmetic is `context`'s, which is tested.
+
+#### 7.49.243 The control that told a person to leave
+
+The Teams panel said what the product could not do: "A team is created from the hub's command line,
+`aerie-hub team create`." That is an empty state that is also an admission — the program has a Teams
+page and no way to make a team — and it is the shape of defect a window is most likely to hide,
+because the sentence is accurate and the page looks finished.
+
+Teams are now managed where they are shown. `GET`/`POST /teams` lists them with their members and
+answers one change: `create` (the slug is derived from the name, because a person naming a team is
+naming a team and not typing an identifier), `add-member` by **account name** rather than by
+identifier, and `remove-member`. The membership display resolves each account's username, and a member
+whose account is gone is shown by identifier rather than hidden: an audit that cannot see a member is
+not an audit.
+
+**A removal is a status, not a deleted row.** The bindings that name a membership would dangle, and a
+person who was removed last month is a fact an audit needs, so `set_member_status` writes `left` and
+every read of "who is in this team" filters it out. The window shows the row greyed and drops the `×`.
+
+**An invitation stays on the command line**, and says so in the panel. An invitation is an email, and
+this hub has no mail configuration in a window's reach; a button that would need one is a button that
+fails in the place a person cannot fix it. The count of outstanding invitations is shown, and
+`aerie-hub team invite` and `team revoke` are named.
 
 #### 7.49.242 The window that was a set of tabs, and the secret with no owner
 

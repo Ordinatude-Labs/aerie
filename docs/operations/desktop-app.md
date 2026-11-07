@@ -129,6 +129,22 @@ The first read creates the installation's own assistant, `Aerie`, so a fresh ins
 something to talk to. Each bot keeps its own conversation in the window: switching to look at another
 persona does not send the first one's turns to the second.
 
+## Teams
+
+Teams are managed in **Settings**, because a team is who shares a vault and whose work is reviewed by
+whom — a thing a person changes while looking at the program, not a command they leave it to run.
+
+- **Create team** names one. The account you are signed in as becomes its first member and its owner,
+  and the slug a reference uses is derived from the name (`Lab Crew` becomes `lab-crew`).
+- Select a team to see **its members**. `Add member` takes an account name that already exists; `×`
+  removes that person.
+- A removal is a status and not a deleted row: the bindings that name a membership survive, and the
+  team's reads stop counting the person.
+
+An **invitation is still `aerie-hub team invite`** at the hub's terminal, because an invitation is an
+email and a window has no mail configuration in reach. The count of outstanding invitations is shown
+on the team, and `aerie-hub team revoke` takes one back.
+
 ## Vaults
 
 A secret lives in one of three vaults, because a secret has three kinds of owner:

@@ -215,9 +215,11 @@ pub fn teams(answer: &Value) -> Vec<PanelRow> {
         return Vec::new();
     };
     if teams.is_empty() {
+        // The window creates teams now; this list is kept for the summary a caller may still want,
+        // and its empty sentence must not send a person to a terminal for something the program does.
         return vec![PanelRow {
             title: "No teams yet".into(),
-            detail: "A team is created from the hub's command line, `aerie-hub team create`."
+            detail: "Name one in Settings; the account you are signed in as becomes its owner."
                 .into(),
         }];
     }

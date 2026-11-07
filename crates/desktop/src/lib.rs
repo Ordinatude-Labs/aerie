@@ -657,6 +657,9 @@ fn wire_workspace(
     slot: &Arc<Mutex<Embedded>>,
     workspace: &Arc<Mutex<Workspace>>,
 ) {
+    // The teams, held so a click on one does not have to ask the hub again for a list the page
+    // already drew.
+    let teams_cache: Arc<Mutex<Vec<hub::TeamInfo>>> = Arc::new(Mutex::new(Vec::new()));
     // The first pass, so the columns are populated before a person clicks anything.
     load_bots(window, slot, workspace);
 
@@ -665,6 +668,7 @@ fn wire_workspace(
     window.on_settings_toggle({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
+        let teams_cache = Arc::clone(&teams_cache);
         move || {
             let Some(window) = weak.upgrade() else {
                 return;
@@ -679,6 +683,7 @@ fn wire_workspace(
                     return;
                 }
                 let weak = weak.clone();
+                let teams_cache = Arc::clone(&teams_cache);
                 std::thread::spawn(move || {
                     let security = block_on(async {
                         let status = hub::window_view(&address, "status").await?;
@@ -688,10 +693,7 @@ fn wire_workspace(
                             &status, &approvals, &persist,
                         ))
                     });
-                    let teams = block_on(async {
-                        let answer = hub::window_view(&address, "teams").await?;
-                        Ok::<_, aerie_core::AerieError>(surfaces::teams(&answer))
-                    });
+                    let teams = block_on(hub::teams(&address));
                     let _ = slint::invoke_from_event_loop(move || {
                         let Some(window) = weak.upgrade() else {
                             return;
@@ -706,11 +708,11 @@ fn wire_workspace(
                             Err(error) => window.set_security_message(error.message().into()),
                         }
                         match teams {
-                            Ok(rows) => {
-                                window.set_teams_rows(slint::ModelRc::new(slint::VecModel::from(
-                                    rows,
-                                )));
-                                window.set_teams_message(slint::SharedString::default());
+                            Ok(list) => {
+                                // The list is kept, so choosing a team is a redraw and not a
+                                // second read of the same rows.
+                                *teams_cache.lock().expect("the team cache") = list.clone();
+                                paint_teams(&window, &list, 0);
                             }
                             Err(error) => window.set_teams_message(error.message().into()),
                         }
@@ -855,7 +857,162 @@ fn wire_workspace(
     // per-bot default needs somewhere to land.
     window.on_chat_model_chosen(|_| {});
 
+    // Teams: created, added to, and left from settings. Invitations are the exception, because an
+    // invitation is an email and a window has no mail configuration.
+    window.on_team_create({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let teams_cache = Arc::clone(&teams_cache);
+        move |name| {
+            save_team(&weak, &slot, &teams_cache, "create", "", "", name.as_str());
+        }
+    });
+    window.on_team_chosen({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let teams = Arc::clone(&teams_cache);
+        move |index| {
+            let Ok(index) = usize::try_from(index) else {
+                return;
+            };
+            if let Some(window) = weak.upgrade() {
+                let list = teams.lock().expect("the team cache").clone();
+                paint_teams(&window, &list, index);
+            }
+            let _ = &slot;
+        }
+    });
+    window.on_team_add_member({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let teams_cache = Arc::clone(&teams_cache);
+        move |team, username| {
+            save_team(
+                &weak,
+                &slot,
+                &teams_cache,
+                "add-member",
+                team.as_str(),
+                username.as_str(),
+                "",
+            );
+        }
+    });
+    window.on_team_remove_member({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let teams_cache = Arc::clone(&teams_cache);
+        move |team, username| {
+            save_team(
+                &weak,
+                &slot,
+                &teams_cache,
+                "remove-member",
+                team.as_str(),
+                username.as_str(),
+                "",
+            );
+        }
+    });
+
     let _ = data_dir;
+}
+
+/// Sends one team change and paints the result, saying why when the hub refuses.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn save_team(
+    weak: &slint::Weak<AppWindow>,
+    slot: &Arc<Mutex<Embedded>>,
+    cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
+    action: &str,
+    team: &str,
+    username: &str,
+    name: &str,
+) {
+    let address = slot.lock().expect("the address lock").address.clone();
+    if address.is_empty() {
+        return;
+    }
+    let weak = weak.clone();
+    let cache = Arc::clone(cache);
+    let action = action.to_owned();
+    let team = team.to_owned();
+    let username = username.to_owned();
+    let name = name.to_owned();
+    std::thread::spawn(move || {
+        let outcome = block_on(hub::save_team(&address, &action, &team, &username, &name));
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            match outcome {
+                Ok(teams) => {
+                    *cache.lock().expect("the team cache") = teams.clone();
+                    // A create selects the team it made; anything else keeps the current one.
+                    let selected = if action == "create" {
+                        teams
+                            .iter()
+                            .position(|entry| entry.name == name)
+                            .unwrap_or(0)
+                    } else {
+                        window.get_team_index().try_into().unwrap_or(0)
+                    };
+                    paint_teams(&window, &teams, selected);
+                    window.set_teams_message(slint::SharedString::default());
+                }
+                Err(error) => window.set_teams_message(error.message().into()),
+            }
+        });
+    });
+}
+
+/// Draws the teams, and the members of the chosen one.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_teams(window: &AppWindow, teams: &[hub::TeamInfo], selected: usize) {
+    let rows: Vec<TeamRow> = teams
+        .iter()
+        .map(|team| TeamRow {
+            name: team.name.clone().into(),
+            detail: {
+                let active = team
+                    .members
+                    .iter()
+                    .filter(|(_, status)| status != "left")
+                    .count();
+                format!(
+                    "{} · {} · {}",
+                    team.slug,
+                    if active == 1 {
+                        "1 member".to_owned()
+                    } else {
+                        format!("{active} members")
+                    },
+                    if team.invitations == 1 {
+                        "1 invitation".to_owned()
+                    } else {
+                        format!("{} invitations", team.invitations)
+                    }
+                )
+            }
+            .into(),
+        })
+        .collect();
+    let index = selected.min(teams.len().saturating_sub(1));
+    let members: Vec<MemberRow> = teams
+        .get(index)
+        .map(|team| {
+            team.members
+                .iter()
+                .map(|(name, status)| MemberRow {
+                    name: name.clone().into(),
+                    status: status.clone().into(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    window.set_teams(slint::ModelRc::new(slint::VecModel::from(rows)));
+    window.set_team_index(i32::try_from(index).unwrap_or(0));
+    window.set_team_members(slint::ModelRc::new(slint::VecModel::from(members)));
 }
 
 /// Reads the bots and paints the left column, then what belongs to the selected one.

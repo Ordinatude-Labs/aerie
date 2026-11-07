@@ -146,6 +146,45 @@ pub async fn add_member(
     Ok(id)
 }
 
+/// Changes one membership's status.
+///
+/// Removing somebody from a team is a status and not a deleted row: the bindings that name a
+/// membership would dangle, and a person who was removed last month is a fact an audit needs. `left`
+/// is how a removal is spelled, and every read of "who is in this team" filters it out.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for an unknown status and [`AerieError::NotFound`] when no such
+/// membership exists.
+pub async fn set_member_status(
+    pool: &AnyPool,
+    team_id: &str,
+    user_id: &str,
+    status: &str,
+) -> Result<()> {
+    if !matches!(status, "invited" | "active" | "suspended" | "left") {
+        return Err(AerieError::Invalid(format!(
+            "a membership status is invited, active, suspended, or left, not {status:?}"
+        )));
+    }
+    let changed = sqlx::query(
+        "UPDATE team_members SET status = $3 WHERE team_id = $1 AND user_id = $2 \
+         AND status <> 'left'",
+    )
+    .bind(team_id)
+    .bind(user_id)
+    .bind(status)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if changed == 0 {
+        return Err(AerieError::NotFound(
+            "that person is not in this team".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// Returns a team's members, in the order they joined.
 ///
 /// # Errors

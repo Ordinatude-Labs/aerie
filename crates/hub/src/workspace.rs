@@ -24,6 +24,9 @@ pub const BOTS: &str = "/bots";
 /// The path that lists and changes the vaults.
 pub const VAULT: &str = "/vault";
 
+/// The path that lists and changes teams.
+pub const TEAMS: &str = "/teams";
+
 /// The account a loopback write is attributed to: the oldest enabled owner.
 ///
 /// It is the same account the command line acts as when it is not told, and the same one a loopback
@@ -116,6 +119,152 @@ async fn save_bot(pool: &AnyPool, body: &[u8]) -> Result<()> {
     }
     aerie_store::bots::set_enabled(pool, &request.name, request.enabled).await?;
     Ok(())
+}
+
+/// Answers the teams route: the teams and who is in them, or one change.
+///
+/// Teams are a person's, not a machine's: a team is who shares a secret and whose projects are
+/// reviewed by whom. So this is the window's route and not only the command line's — the sentence
+/// "create one with `aerie-hub team create`" on an empty panel was a control that made a person leave
+/// the program to use it.
+///
+/// Invitations are the exception and stay on the command line: an invite is an email, and this hub
+/// has no mail configuration in a window's reach.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a body that is not one change, [`AerieError::NotFound`] for a
+/// team or an account that does not exist, and [`AerieError::Storage`] when the rows cannot be read
+/// or written.
+pub async fn teams(pool: &AnyPool, body: Option<&[u8]>) -> Result<Answer> {
+    if let Some(body) = body {
+        change_team(pool, body).await?;
+    }
+    let overview = aerie_store::teams::overview(pool).await?;
+    let mut teams = Vec::with_capacity(overview.len());
+    for team in overview {
+        let mut members = Vec::new();
+        for member in &team.members {
+            // A membership names an account by identifier; the window shows a person their name.
+            // A member whose account is gone still has a row, and is shown by identifier rather than
+            // hidden: an audit that cannot see a member is not an audit.
+            let name = aerie_store::users::get_by_id(pool, &member.user_id)
+                .await
+                .ok()
+                .flatten()
+                .map(|user| user.username)
+                .unwrap_or_else(|| member.user_id.clone());
+            members.push(serde_json::json!({
+                "user_id": member.user_id,
+                "name": name,
+                "status": member.status,
+            }));
+        }
+        teams.push(serde_json::json!({
+            "id": team.team.id,
+            "name": team.team.name,
+            "slug": team.team.slug,
+            "members": members,
+            "invitations": team.invitations.len(),
+            "roles": team.roles.iter().map(|role| role.name.clone()).collect::<Vec<_>>(),
+        }));
+    }
+    Ok(Answer {
+        status: 200,
+        body: serde_json::json!({ "teams": teams }),
+    })
+}
+
+/// One change to a team, as the window sends it.
+#[derive(serde::Deserialize)]
+struct TeamRequest {
+    /// `create`, `add-member`, or `remove-member`.
+    #[serde(default)]
+    action: String,
+    /// The team, by name or slug, for a change to one that exists.
+    #[serde(default)]
+    team: String,
+    /// The account, by username.
+    #[serde(default)]
+    username: String,
+    /// The team's name, for `create`.
+    #[serde(default)]
+    name: String,
+}
+
+async fn change_team(pool: &AnyPool, body: &[u8]) -> Result<()> {
+    let Ok(request) = serde_json::from_slice::<TeamRequest>(body) else {
+        return Err(AerieError::Invalid(
+            "the body is not a team change".to_owned(),
+        ));
+    };
+    let actor = actor(pool).await?;
+    match request.action.as_str() {
+        "create" => {
+            let name = request.name.trim();
+            // The slug is what a reference can carry: lowercase, digits, and dashes, derived from
+            // the name so a person types one thing. A name with nothing usable in it is refused by
+            // the store with its own sentence.
+            let slug = slug_of(name);
+            aerie_store::teams::create(pool, name, &slug, &actor).await?;
+        }
+        "add-member" => {
+            let team = aerie_store::teams::resolve(pool, &request.team).await?;
+            let Some(user) = aerie_store::users::get(pool, request.username.trim()).await? else {
+                return Err(AerieError::NotFound(format!(
+                    "no account called {:?}; the account is made first",
+                    request.username.trim()
+                )));
+            };
+            aerie_store::teams::add_member(pool, &team, &user.id, "active").await?;
+        }
+        "remove-member" => {
+            let team = aerie_store::teams::resolve(pool, &request.team).await?;
+            let Some(user) = aerie_store::users::get(pool, request.username.trim()).await? else {
+                return Err(AerieError::NotFound(format!(
+                    "no account called {:?}",
+                    request.username.trim()
+                )));
+            };
+            // A removal is a status: the bindings that name the membership survive, and the read of
+            // who is in the team filters it out.
+            aerie_store::teams::set_member_status(pool, &team, &user.id, "left").await?;
+        }
+        other => {
+            return Err(AerieError::Invalid(format!(
+                "{other:?} is not a team action; use create, add-member, or remove-member"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The slug a team's name implies: lowercase, digits, and single dashes.
+///
+/// It is derived rather than asked for, because a person naming a team is naming a team and not
+/// typing an identifier. A name with nothing usable in it becomes `team`, which the store then
+/// refuses if that slug is taken — a sentence a person can act on, unlike a blank field.
+#[must_use]
+fn slug_of(name: &str) -> String {
+    let mut slug = String::with_capacity(name.len());
+    let mut dash = false;
+    for character in name.trim().chars() {
+        if character.is_ascii_alphanumeric() {
+            slug.extend(character.to_lowercase());
+            dash = false;
+        } else if !dash && !slug.is_empty() {
+            slug.push('-');
+            dash = true;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        "team".to_owned()
+    } else {
+        slug
+    }
 }
 
 /// Answers the vault route: what one bot may reach, or one change.
@@ -468,6 +617,107 @@ mod tests {
             .unwrap_err();
         assert!(
             refused.message().contains("bot, team, hub"),
+            "{}",
+            refused.message()
+        );
+        store.close().await;
+        drop(dir);
+    }
+
+    #[tokio::test]
+    async fn a_team_is_created_from_the_window_and_its_members_are_the_people_it_names() {
+        let (store, dir) = store().await;
+        aerie_store::users::create(
+            store.pool(),
+            "second",
+            "a long password 2",
+            aerie_store::users::Role::Owner,
+        )
+        .await
+        .unwrap();
+        let create = serde_json::to_vec(&serde_json::json!({
+            "action": "create",
+            "name": "Lab Crew",
+        }))
+        .unwrap();
+        let answer = teams(store.pool(), Some(&create)).await.unwrap();
+        let teams_out = answer.body["teams"].as_array().unwrap();
+        assert_eq!(teams_out.len(), 1);
+        assert_eq!(teams_out[0]["name"], "Lab Crew");
+        assert_eq!(
+            teams_out[0]["slug"], "lab-crew",
+            "the slug comes from the name"
+        );
+        // The creator is a member and an owner, which is what makes the team usable.
+        let members = teams_out[0]["members"].as_array().unwrap();
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0]["name"], "owner");
+        assert_eq!(members[0]["status"], "active");
+
+        let add = serde_json::to_vec(&serde_json::json!({
+            "action": "add-member",
+            "team": "lab-crew",
+            "username": "second",
+        }))
+        .unwrap();
+        let answer = teams(store.pool(), Some(&add)).await.unwrap();
+        let members = answer.body["teams"][0]["members"].as_array().unwrap();
+        assert_eq!(members.len(), 2);
+
+        let remove = serde_json::to_vec(&serde_json::json!({
+            "action": "remove-member",
+            "team": "Lab Crew",
+            "username": "second",
+        }))
+        .unwrap();
+        let answer = teams(store.pool(), Some(&remove)).await.unwrap();
+        let members = answer.body["teams"][0]["members"].as_array().unwrap();
+        let second = members
+            .iter()
+            .find(|member| member["name"] == "second")
+            .expect("a removal is a status, not a deleted row");
+        assert_eq!(second["status"], "left");
+        store.close().await;
+        drop(dir);
+    }
+
+    #[tokio::test]
+    async fn a_team_change_that_names_nothing_real_says_which_part_is_missing() {
+        let (store, dir) = store().await;
+        let no_account = serde_json::to_vec(&serde_json::json!({
+            "action": "add-member",
+            "team": "nowhere",
+            "username": "ghost",
+        }))
+        .unwrap();
+        let refused = teams(store.pool(), Some(&no_account)).await.unwrap_err();
+        assert!(
+            refused.message().contains("nowhere"),
+            "{}",
+            refused.message()
+        );
+
+        let create = serde_json::to_vec(&serde_json::json!({
+            "action": "create",
+            "name": "Lab",
+        }))
+        .unwrap();
+        teams(store.pool(), Some(&create)).await.unwrap();
+        let no_user = serde_json::to_vec(&serde_json::json!({
+            "action": "add-member",
+            "team": "Lab",
+            "username": "ghost",
+        }))
+        .unwrap();
+        let refused = teams(store.pool(), Some(&no_user)).await.unwrap_err();
+        assert!(refused.message().contains("ghost"), "{}", refused.message());
+
+        let bad = serde_json::to_vec(&serde_json::json!({ "action": "archive" })).unwrap();
+        let refused = teams(store.pool(), Some(&bad)).await.unwrap_err();
+        assert!(
+            refused
+                .message()
+                .contains("create, add-member, or remove-member"),
             "{}",
             refused.message()
         );

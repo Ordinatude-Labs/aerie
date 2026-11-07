@@ -1240,3 +1240,108 @@ pub async fn vault(address: &str, bot: &str) -> Result<Vec<VaultEntry>> {
         })
         .unwrap_or_default())
 }
+
+/// One team, as the settings page shows it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TeamInfo {
+    /// The name a person sees and a change names.
+    pub name: String,
+    /// The slug a reference can carry.
+    pub slug: String,
+    /// Who is in it: a username and its status.
+    pub members: Vec<(String, String)>,
+    /// How many invitations are outstanding.
+    pub invitations: usize,
+}
+
+/// Reads the teams and who is in them.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn teams(address: &str) -> Result<Vec<TeamInfo>> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::get_request(&target, aerie_hub::workspace::TEAMS, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the team answer: {e}")))?;
+    Ok(teams_in(&parsed))
+}
+
+/// The teams one answer holds.
+fn teams_in(body: &serde_json::Value) -> Vec<TeamInfo> {
+    body["teams"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .map(|row| TeamInfo {
+                    name: row["name"].as_str().unwrap_or_default().to_owned(),
+                    slug: row["slug"].as_str().unwrap_or_default().to_owned(),
+                    members: row["members"]
+                        .as_array()
+                        .map(|members| {
+                            members
+                                .iter()
+                                .map(|member| {
+                                    (
+                                        member["name"].as_str().unwrap_or_default().to_owned(),
+                                        member["status"].as_str().unwrap_or_default().to_owned(),
+                                    )
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    invitations: row["invitations"]
+                        .as_u64()
+                        .and_then(|count| usize::try_from(count).ok())
+                        .unwrap_or(0),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// One change to a team, and the list as it now stands.
+///
+/// `action` is `create`, `add-member`, or `remove-member`. A create names the team in `name`; the
+/// other two name an existing team in `team` and an account in `username`.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses the change or cannot be reached.
+pub async fn save_team(
+    address: &str,
+    action: &str,
+    team: &str,
+    username: &str,
+    name: &str,
+) -> Result<Vec<TeamInfo>> {
+    let body = serde_json::json!({
+        "action": action,
+        "team": team,
+        "username": username,
+        "name": name,
+    });
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|e| aerie_core::AerieError::Invalid(format!("the team: {e}")))?;
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::post_request(
+        &target,
+        aerie_hub::workspace::TEAMS,
+        &[],
+        "application/json",
+        &bytes,
+    )?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the team answer: {e}")))?;
+    Ok(teams_in(&parsed))
+}

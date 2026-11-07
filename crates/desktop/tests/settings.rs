@@ -435,3 +435,52 @@ async fn put_secret(running: &hub::Running, scope: &str, name: &str, value: &str
         String::from_utf8_lossy(&answer.body)
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn teams_are_created_and_managed_from_the_window() {
+    // The sentence this replaces was "a team is created from the hub's command line": a control that
+    // made a person leave the program to use it.
+    let scratch = Scratch::new("teams");
+    let (base_url, _seen) = start_provider("unused").await;
+    let running = started(&scratch, &base_url, "sk-one").await;
+
+    let empty = hub::teams(&running.address)
+        .await
+        .expect("the list answers");
+    assert!(empty.is_empty());
+
+    let teams = hub::save_team(&running.address, "create", "", "", "Lab Crew")
+        .await
+        .expect("the team is created");
+    assert_eq!(teams.len(), 1);
+    assert_eq!(teams[0].name, "Lab Crew");
+    assert_eq!(teams[0].slug, "lab-crew");
+    // The account that made it is its first member and its owner.
+    assert_eq!(teams[0].members.len(), 1);
+    assert_eq!(teams[0].members[0].0, "owner");
+    assert_eq!(teams[0].members[0].1, "active");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_team_change_that_cannot_work_says_why_and_leaves_the_list_alone() {
+    let scratch = Scratch::new("teams-refuse");
+    let (base_url, _seen) = start_provider("unused").await;
+    let running = started(&scratch, &base_url, "sk-one").await;
+    hub::save_team(&running.address, "create", "", "", "Lab")
+        .await
+        .expect("the team is created");
+
+    let refused = hub::save_team(&running.address, "add-member", "Lab", "ghost", "")
+        .await
+        .expect_err("an account that does not exist was added");
+    assert!(
+        refused.message().contains("ghost"),
+        "the sentence names the account: {}",
+        refused.message()
+    );
+    let teams = hub::teams(&running.address)
+        .await
+        .expect("the list answers");
+    assert_eq!(teams.len(), 1);
+    assert_eq!(teams[0].members.len(), 1);
+}

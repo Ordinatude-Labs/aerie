@@ -279,6 +279,7 @@ four routes exist for it:
 | `/window/{surface}` | `GET` | Loopback only | `status`, `secrets`, `teams`, `approvals`, `persist`, `notifications` — reads, and only reads (ADR 0032) |
 | `/providers` | `GET`, `POST` | Loopback only | The installation's model providers: what is stored, and one save that seals a key, moves an endpoint, fixes a model list, or turns a provider off (ADR 0037) |
 | `/bots` | `GET`, `POST` | Loopback only | The personas: name, model (empty means the router chooses), instructions, and the switch. The first read creates the installation's own assistant |
+| `/teams` | `GET`, `POST` | Loopback only | The teams and who is in them, and one change: `create` (the slug comes from the name), `add-member` (by account name), or `remove-member`. An invitation stays on the command line, because it is an email |
 | `/vault` | `GET`, `POST` | Loopback only | What one bot may reach — its own vault, the installation's, and its teams' — and one change: `put` (sealed with the master key), `share` (a move that keeps the ciphertext), or `remove`. **No answer carries a value** (ADR 0038) |
 
 `/providers` is the one write. The credential it takes is sealed with this installation's master key
