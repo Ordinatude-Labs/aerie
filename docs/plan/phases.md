@@ -385,9 +385,12 @@ are named after the table. Last update 2026-11-07.
 
 | Message queue | done | migration `0099`, `crates/store/src/message_queue.rs`: a message sent during a turn waits, can be **steered** into the running turn (read before anything older), or **cancelled** before it is read and kept as cancelled. `take_next` claims with a conditional update, so two turns cannot both take one message. `aerie-hub message send\|list\|steer\|cancel\|next`. [§7.49.238](implementation-plan.md#749238-the-second-message-that-started-a-second-turn) |
 
-Not built, from the same design: rightsizing, context compaction, project-fit matching, cost
-anomaly detection, long-term memory, residency flags, presets and model roles, domain packs, and the
-message queue. Each is a package rather than a defect, and none of them is claimed by a row above.
+Not built, from the same design, and tracked in #45: rightsizing **suggestions in the window** (the
+command answers, the chat surface does not offer them), project-fit detection and its card, long-term
+memory, provider presets and model roles, domain packs, key pools with per-key cost attribution,
+latency classes and a deferred queue, subtask delegation with typed input and output, a model picker
+that shows price and the routing reason, and the setup security checklist. Each is a package rather
+than a defect, and none of them is claimed by a row above.
 
 ## Phase 2 status
 
