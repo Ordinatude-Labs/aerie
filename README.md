@@ -20,6 +20,36 @@ Aerie is pre-release. The design is complete and the build is in progress.
 | Release 1.0 | Phases 0 to 12; Phases 7 and 11 are optional tracks |
 | Teams | Version 2 (Phase 13): schema, roles and bindings, and invitations are built; the interface, provider grants, reviews, and federation are not |
 
+## Run the desktop application
+
+The product is a native Rust window that starts its own hub on loopback (ADR 0030). There is no
+service to install and no command to run after the first one.
+
+```
+cargo build -p aerie-desktop
+./target/debug/aerie-desktop
+```
+
+Linux needs the X11 client libraries and the font stack, and nothing else: `libx11`, `libxcb`,
+`fontconfig`, and `freetype`. There is no GTK, WebKit, GL, or EGL in the dependency list, which is
+what makes the build cheap and the packaged artefacts small. The three Linux packages are built by
+`installer/desktop/build.sh`.
+
+What the window does today, and what it does not:
+
+| Surface | State |
+|---|---|
+| First run | Works. Name, owner, password, model base URL, API key, and the models that endpoint serves. `Fetch models` asks `GET <base>/models`. The hub mints the token the route demands and the window never shows it |
+| Rename | Works. `POST /rename`, refused for a peer that is not loopback |
+| Chat | Not built. The surface has no composer |
+| Security, Teams, Secrets | Not built. The surfaces exist and are empty |
+| Bots, per-bot models, profile default | Not built. A bot is a hub row, and that table does not exist yet |
+| Login, remote hub, edge mode | Not built. Today every window hosts its own hub, so two machines have two installations |
+
+The desktop keeps its data in `~/.local/share/aerie`: `hub.db` and `master.key`. The key is created
+once at `0600` and never replaced — a missing key beside sealed credentials is a refusal, because a
+new key cannot open them (row 245).
+
 ## Read the plan
 
 - [docs/README.md](docs/README.md): documentation index and reading order.
