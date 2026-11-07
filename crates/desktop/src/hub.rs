@@ -124,6 +124,16 @@ pub fn start(data_dir: &Path) -> Result<Running> {
                         return;
                     }
                 };
+                // The provider is read once, at start, because that is when the hub builds the
+                // client it answers with: a provider added after this point is visible in `/setup`
+                // and not in use until the application is opened again.
+                let config = match installation_provider(&store, &dir).await {
+                    Ok(config) => config,
+                    Err(error) => {
+                        tracing::warn!(%error, "the installation provider could not be loaded");
+                        None
+                    }
+                };
                 let options = aerie_hub::api::Options {
                     ui_dir: None,
                     allow_origins: Vec::new(),
@@ -132,7 +142,7 @@ pub fn start(data_dir: &Path) -> Result<Running> {
                     pass_through: true,
                 };
                 if let Err(error) =
-                    aerie_hub::api::serve(&store, &serve_address, None, None, options).await
+                    aerie_hub::api::serve(&store, &serve_address, config, None, options).await
                 {
                     tracing::error!(%error, "the embedded hub stopped");
                 }
@@ -339,4 +349,120 @@ fn reason(body: &[u8]) -> String {
         })
         .or_else(|| std::str::from_utf8(body).ok().map(str::to_owned))
         .unwrap_or_else(|| "the hub refused the request".to_owned())
+}
+
+/// Reads the provider this installation was set up with, ready to serve.
+///
+/// The credential is sealed at rest, so it is opened here with the master key and handed to the
+/// hub's client. The first model of the endpoint is the one a chat request uses when it names none.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the store or the sealer cannot be read. A hub with no
+/// provider is `Ok(None)`, which is a real deployment: it answers every model request by saying it
+/// has none.
+pub async fn installation_provider(
+    store: &aerie_store::Store,
+    data_dir: &Path,
+) -> Result<Option<aerie_llm::Config>> {
+    let providers = aerie_store::providers::list(store.pool(), None).await?;
+    let Some(provider) = providers.into_iter().find(|p| p.enabled) else {
+        return Ok(None);
+    };
+    let Some(model) = provider.models.first().cloned() else {
+        return Ok(None);
+    };
+    let sealed = aerie_store::providers::sealed_credential(store.pool(), None, &provider.name)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    // An empty credential is a real case: a local endpoint serves without a key, so the sealed
+    // value is absent rather than unreadable, and only a value that exists is opened.
+    let api_key = if sealed.is_empty() {
+        aerie_llm::SecretKey::new("")
+    } else {
+        let opened = aerie_hub::secrets::sealer(data_dir)?.open(&sealed)?;
+        aerie_llm::SecretKey::new(opened.expose())
+    };
+    Ok(Some(aerie_llm::Config {
+        base_url: provider.base_url.clone(),
+        api_key: api_key,
+        model,
+    }))
+}
+
+/// Asks an endpoint which models it serves.
+///
+/// This is the same route the OpenAI clients use, so a key that cannot list models here is a key
+/// that will not answer a chat request either. It is called while a person is filling the first-run
+/// form, which is why a failure is returned as a sentence rather than logged: it is the only thing
+/// the person can act on.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the base URL is not a URL, the request fails, or the
+/// answer is not a model list.
+pub async fn discover_models(base_url: &str, api_key: &str) -> Result<Vec<String>> {
+    let base = base_url.trim();
+    if base.is_empty() {
+        return Err(aerie_core::AerieError::Invalid(
+            "a base URL is needed to find its models".to_owned(),
+        ));
+    }
+    let (tls, rest) = if let Some(rest) = base.strip_prefix("https://") {
+        (true, rest)
+    } else if let Some(rest) = base.strip_prefix("http://") {
+        (false, rest)
+    } else {
+        return Err(aerie_core::AerieError::Invalid(
+            "the base URL starts with https:// or http://".to_owned(),
+        ));
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(at) => (&rest[..at], &rest[at..]),
+        None => (rest, ""),
+    };
+    // A URL names a scheme and often no port; a `Target` names a port and no scheme. The default
+    // for the scheme is what a browser would use, so the two agree.
+    let port = if tls { 443 } else { 80 };
+    let authority = if authority.contains(':') {
+        authority.to_owned()
+    } else {
+        format!("{authority}:{port}")
+    };
+    let mut target = aerie_hub::http::Target::parse(&authority)?;
+    target.tls = tls;
+    let models_path = format!("{}/models", path.trim_end_matches('/'));
+    let authorization = format!("Bearer {}", api_key.trim());
+    let request = aerie_hub::http::get_request(
+        &target,
+        &models_path,
+        &[("authorization", authorization.as_str())],
+    )?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(format!(
+            "{} answered {} for {models_path}",
+            target.host, answer.status
+        )));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Invalid(format!("the model list: {e}")))?;
+    let models: Vec<String> = parsed["data"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| row["id"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    if models.is_empty() {
+        return Err(aerie_core::AerieError::Invalid(format!(
+            "{} named no models",
+            target.host
+        )));
+    }
+    Ok(models)
 }

@@ -93,6 +93,7 @@ version = "0.0.0"
 dependencies = [
  "aerie-core",
  "aerie-hub",
+ "aerie-llm",
  "aerie-store",
  "serde",
  "serde_json",

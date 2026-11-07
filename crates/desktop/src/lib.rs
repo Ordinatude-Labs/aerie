@@ -149,6 +149,30 @@ fn wire_setup(window: &AppWindow, data_dir: &Path, slot: &Arc<Mutex<String>>) {
         }
     });
 
+    window.on_discover({
+        let weak = window.as_weak();
+        move |base_url, api_key| {
+            let weak = weak.clone();
+            std::thread::spawn(move || {
+                let answer = block_on(hub::discover_models(base_url.as_str(), api_key.as_str()));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    match answer {
+                        Ok(models) => {
+                            window.set_form_models(models.join(", ").into());
+                            window.set_setup_message(
+                                format!("{} models found.", models.len()).into(),
+                            );
+                        }
+                        Err(error) => window.set_setup_message(error.message().into()),
+                    }
+                });
+            });
+        }
+    });
+
     window.on_rename({
         let weak = window.as_weak();
         let dir = data_dir.to_path_buf();

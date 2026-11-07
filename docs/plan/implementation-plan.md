@@ -4458,6 +4458,7 @@ notification channel, and where fuzzing runs — are decided in
 | 241 | Phase 11 reopened when ADR 0030 made the product one Slint application, and the mobile clients had neither a layout that fits a phone nor any packaging, so a phone had nothing to build. | The check: `command -v sdkmanager adb ndk-build aapt2 gradle javac` and `command -v xcodebuild xcrun xcodegen` all return nothing, and `rustup target list --installed` is one line, so neither an APK nor an `.app` can be produced here; the Windows route was measured at the same time and fails to link on the absent `x86_64-w64-mingw32-gcc`, with `rust-lld` and `link-self-contained=yes` failing on the mingw import libraries, so the missing part is one package and not a flag. Below 600 logical pixels the five surfaces become a bottom bar with a slim top bar and a hub address field, no element carries a fixed width, and every surface button is at least 48 pixels; `crates/desktop` exports `android_main` and `aerie_ios_main` and renders with Skia on both mobile targets, which the per-target features name. `android/` is a Gradle project over `android.app.NativeActivity` and `ios/project.yml` is the XcodeGen description with a bridging header and a scene manifest whose delegate UIKit reads before any code runs. Proven: the desktop window at 1180x800 and `AERIE_UI_PREVIEW=phone` at 400x840 with the bottom bar 64 pixels high, both captured. Not proved, and not claimed: no APK, `.app`, or `.ipa` exists, nothing ran on a device, and the preview has no touch. [ADR 0031](../decisions/0031-mobile-clients-are-unverified.md) records both clients as configured and not executed and lists what a verifier must do before a store submission. | 7.49.213 |
 | 242 | Making `aerie-hub` a library to embed it in the window turned two undocumented items into gate failures, because `missing-docs` cannot fire for a `pub` item in a binary crate and always fires in a library. | The gate stopped at `clippy` with `error: missing documentation for a constant` at `crates/hub/src/cli.rs:24` (`DEFAULT_POLICY_BUNDLE`) and `error: missing documentation for a function` at `crates/hub/src/provider.rs:123` (`call_with_usage`). Both are now documented rather than silenced: the constant says it is compiled in so a fresh install has a policy before it has a data directory, and the function says it is the usage-recording path every model call takes. `cargo clippy --workspace --all-targets` is clean afterwards. | 7.49.214 |
 | 243 | The window could not create the owner, so the first run still needed a terminal, and the hub had no name: it called itself Aerie in a hardcoded string and nothing could change it. | The first run is a form in the Status surface and `POST /setup` is what it calls; the hub mints the one token that route demands (`hub::first_run_token`) and the window never shows it, so a browser that finds the loopback port still cannot complete the wizard. The installation name is a row in `settings` (`crates/store/src/settings.rs`, `app_name`, default `Aerie`, trimmed and capped at 40 characters), the form asks for it and writes it during the first run, and `POST /rename` changes it afterwards, refused for any peer that is not loopback because a hub with no owner has no session to check. The header and the window title read the stored name. The provider step asks for a base URL, an API key, and the models that endpoint serves, because the route refuses a provider that serves none. Verified on `:0` with `xdotool` against a fresh data directory: the form filled, `Finish setup` answered `Setup finished.`, `GET /setup` returned `{"has_owner":true,"has_provider":true}`, and a rename to `Sentinel` changed the header and the route. Three tests in `crates/desktop/tests/first_run.rs` hold the path without a window. | 7.49.215 |
+| 244 | The first run could set up a provider and the embedded hub then started with none, so every model request would have been refused; and the model list was typed by hand although the endpoint publishes it. | `installation_provider` reads the installation's provider from the store at start, opens the sealed credential with the master key, and passes it to `api::serve`, so a hub restarted after setup answers with the provider it was given; a hub with no provider stays a real deployment that answers every model request by saying it has none. `discover_models` asks `GET <base>/models` with the key and fills the list, offering `Fetch models` beside `Finish setup`. Verified on `:0`: pressing it against a name that does not resolve puts `connect: failed to lookup address information: Name or service not known` under the button, which proves the request is built with the scheme, the default port, and the path. Not proved: a successful discovery, because no endpoint with a key was available to this session. | 7.49.216 |
 
 
 
@@ -12154,6 +12155,29 @@ them, and it is now a question somebody can ask.
 
 
 
+
+#### 7.49.216 A provider the hub never loaded, and a list nobody asked for
+
+Two halves of the same defect: the first run stored a provider and the hub did not use it, and a person typed a model list
+that the endpoint would have published for the asking.
+
+The first half is the worse one. `api::serve` takes the provider as an argument because that is when the client is built,
+and the embedded hub passed `None`, so a hub that had just been set up with a key would refuse every request with "this hub
+has none". Nothing tested it because nothing had sent a chat request yet. `installation_provider` now reads the row at
+start, opens the sealed credential with the master key, and hands the client the base URL, the key, and the endpoint's
+first model. A provider added after the hub starts is visible in `/setup` and not in use until the application is opened
+again, and that is a limitation of a hub that builds its client once rather than one of the form.
+
+The second half is smaller and was wrong twice. `Target::parse` takes `host:port` and no scheme, because the hub only ever
+talked to loopback; a URL is the other shape, so the first version passed `api.example.com` and was told it named no port.
+It now reads the scheme, defaults the port from it, keeps the path, and sets `tls` from the scheme rather than from the host,
+which is what lets a local `http://` endpoint work. The refusal it produces for a name that does not resolve — `connect:
+failed to lookup address information: Name or service not known` — is the proof that the request is built and attempted,
+and it is the most this session could prove: a successful discovery needs an endpoint with a working key, and none was
+available here.
+
+What the person sees is the point of both: `Fetch models` fills the list from the endpoint instead of asking for it, and a
+failure is a sentence under the button rather than a line in a log.
 
 #### 7.49.215 The first run, and a name
 

@@ -23,6 +23,7 @@ path = "src/main.rs"
 [dependencies]
 aerie-core.workspace = true
 aerie-hub.workspace = true
+aerie-llm.workspace = true
 aerie-store.workspace = true
 serde.workspace = true
 serde_json.workspace = true

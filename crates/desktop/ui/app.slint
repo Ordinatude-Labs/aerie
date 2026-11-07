@@ -46,6 +46,8 @@ export component AppWindow inherits Window {
 
     callback finish-setup(name: string, owner: string, password: string, base-url: string, api-key: string, models: string);
     callback rename(name: string);
+    // Asks the endpoint which models it serves, so the list is discovered rather than typed.
+    callback discover(base-url: string, api-key: string);
 
     // A phone in portrait is 360 to 430 logical pixels wide. 600 leaves room for a small tablet
     // to keep the desktop header, and no element below depends on a fixed width.
@@ -194,6 +196,10 @@ export component AppWindow inherits Window {
                     HorizontalLayout {
                         alignment: start;
                         spacing: 12px;
+                        Button {
+                            text: "Fetch models";
+                            clicked => { root.discover(root.form-base-url, root.form-api-key); }
+                        }
                         Button {
                             text: "Finish setup";
                             clicked => {
