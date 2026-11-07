@@ -2224,15 +2224,55 @@ sleep 0.3
   sed -n '1,20p' "$dir/channel.err" >&2 || true
   exit 1
 }
-# A channel that is not there, and a kind this build cannot reach, are both refused by name.
-if "$hub" --data-dir "$dir" notify channel add nowhere --kind desktop --target local \
-  >/dev/null 2>"$dir/channel-desktop.err"; then
-  echo "$prog: a desktop channel was stored" >&2
+# A kind that needs a device is refused by name. Push is the one left: it needs a client that
+# registers, and the mobile track is dropped (ADR 0029).
+if "$hub" --data-dir "$dir" notify channel add nowhere --kind push --target local \
+  >/dev/null 2>"$dir/channel-push.err"; then
+  echo "$prog: a push channel was stored" >&2
   exit 1
 fi
-if ! grep -q "desktop app" "$dir/channel-desktop.err"; then
-  echo "$prog: the refusal did not name the phase that supplies the desktop channel" >&2
-  sed -n '1,5p' "$dir/channel-desktop.err" >&2 || true
+if ! grep -q "ADR 0029" "$dir/channel-push.err"; then
+  echo "$prog: the refusal did not name the decision that drops the push channel" >&2
+  sed -n '1,5p' "$dir/channel-push.err" >&2 || true
+  exit 1
+fi
+# The desktop kind is a row the window reads (ADR 0034), so it is accepted and a send through it
+# leaves exactly one row with the fixed payload.
+"$hub" --data-dir "$dir" notify channel add window --kind desktop --target local \
+  >"$dir/channel-desktop.out" 2>"$dir/channel-desktop.err" || {
+  echo "$prog: the desktop channel was refused" >&2
+  sed -n '1,10p' "$dir/channel-desktop.err" >&2 || true
+  exit 1
+}
+"$hub" --data-dir "$dir" notify send job.finished --severity warning \
+  --summary "a job finished in the smoke run" --channel window \
+  >"$dir/desktop-send.out" 2>"$dir/desktop-send.err" || {
+  echo "$prog: the notification was not delivered to the desktop channel" >&2
+  sed -n '1,10p' "$dir/desktop-send.err" >&2 || true
+  exit 1
+}
+desktop_rows=""
+if [ -n "${AERIE_DATABASE_URL:-}" ]; then
+  if command -v psql >/dev/null 2>&1; then
+    desktop_rows=$(psql "$AERIE_DATABASE_URL" -tAc \
+      "SELECT COUNT(*) FROM desktop_notifications WHERE event = 'job.finished'" 2>/dev/null || true)
+  fi
+else
+  desktop_rows=$(python3 - "$dir" <<'PYDESKTOP'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1] + "/aerie.db")
+print(c.execute(
+    "SELECT COUNT(*) FROM desktop_notifications WHERE event = 'job.finished'"
+).fetchone()[0])
+PYDESKTOP
+)
+fi
+if [ -z "$desktop_rows" ]; then
+  echo "$prog: the desktop row count is not readable here" >&2
+  exit 1
+fi
+if [ "$desktop_rows" -ne 1 ]; then
+  echo "$prog: the desktop channel stored $desktop_rows rows, and the delivery is exactly one" >&2
   exit 1
 fi
 # The listing masks the path, because a Slack URL is the credential.

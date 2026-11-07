@@ -30,8 +30,18 @@ if ! command -v psql >/dev/null 2>&1; then
     echo "postgres-smoke: psql is not installed; skipped"
     exit 0
 fi
-if ! psql "$base/postgres" -tAc 'SELECT 1' >/dev/null 2>&1; then
-    echo "postgres-smoke: no server at $base; skipped"
+# A refused login is a setup step and a missing server is nothing to test here: say which, so
+# that "skipped" is not read as "there was no server" when there was one and the role was missing.
+if ! out=$(psql "$base/postgres" -tAc 'SELECT 1' 2>&1); then
+    case "$out" in
+        *"authentication failed"*|*"no password supplied"*|*"password authentication"*)
+            echo "postgres-smoke: $base answered and refused the login; create the role once:"
+            echo "  sudo -u postgres psql -c \"CREATE ROLE aerie LOGIN PASSWORD 'aerie' CREATEDB\""
+            ;;
+        *)
+            echo "postgres-smoke: no server at $base; skipped"
+            ;;
+    esac
     exit 0
 fi
 
