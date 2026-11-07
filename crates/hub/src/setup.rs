@@ -48,6 +48,8 @@ pub struct Status {
     pub has_owner: bool,
     /// True when an installation provider exists, so the wizard can say the hub answers.
     pub has_provider: bool,
+    /// What the installation calls itself, so a window can introduce it by name.
+    pub name: String,
 }
 
 /// Returns what the first-run route should say.
@@ -69,6 +71,7 @@ pub async fn status(pool: &AnyPool) -> Result<Status> {
         needs_setup: !has_owner,
         has_owner,
         has_provider: provider.is_some(),
+        name: aerie_store::settings::app_name(pool).await?,
     })
 }
 
@@ -81,9 +84,14 @@ pub struct FirstRun {
     pub password: String,
     /// The workspace name, or empty for the default.
     pub workspace: String,
+    /// What the installation calls itself, or empty for [`NAME_DEFAULT`].
+    pub name: String,
     /// The model endpoint, when the hub should answer model requests.
     pub provider: Option<Provider>,
 }
+
+/// The name an installation uses when the first run does not choose one.
+pub const NAME_DEFAULT: &str = aerie_store::settings::DEFAULT_APP_NAME;
 
 /// The installation's model provider.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -131,6 +139,14 @@ pub async fn complete(pool: &AnyPool, data_dir: &std::path::Path, run: &FirstRun
         None => None,
     };
     aerie_store::bootstrap_owner(pool, run.owner.trim(), &run.password, workspace).await?;
+    // The name is the installation's, not the owner's, so it is stored before the provider: a hub
+    // with no provider still introduces itself by name.
+    let name = if run.name.trim().is_empty() {
+        NAME_DEFAULT
+    } else {
+        run.name.trim()
+    };
+    aerie_store::settings::set_app_name(pool, name).await?;
     let Some(provider) = &run.provider else {
         // A hub with no model provider is a real deployment: it serves the interface, the agents,
         // and the webhooks, and every model request says that it has none.
@@ -285,6 +301,7 @@ mod tests {
             owner: "owner".to_owned(),
             password: "a long password 1".to_owned(),
             workspace: String::new(),
+            name: String::new(),
             provider,
         }
     }

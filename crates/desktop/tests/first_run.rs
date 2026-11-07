@@ -1,0 +1,129 @@
+//! The first run, end to end, without a window.
+//!
+//! The form is the one thing a person must be able to complete without a terminal, so the path it
+//! takes is tested where it can fail quietly: start the embedded hub, mint the token the route
+//! demands, submit the answers, and read the route back. The window is only a set of fields over
+//! these calls.
+
+use std::path::PathBuf;
+
+use aerie_desktop::hub::{self, SetupForm};
+
+/// A directory that is removed when the test ends.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        let dir =
+            std::env::temp_dir().join(format!("aerie-first-run-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        Self(dir)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_can_name_the_hub_and_create_the_owner_without_a_terminal() {
+    let scratch = Scratch::new("setup");
+    let running = hub::start(&scratch.0).expect("the embedded hub starts");
+
+    let before = hub::setup_state(&running.address)
+        .await
+        .expect("the route answers before setup");
+    assert!(before.needs_setup, "a fresh hub needs setup");
+    assert_eq!(before.name, "Aerie", "a fresh hub is called Aerie");
+
+    let token = hub::first_run_token(&scratch.0, "the test")
+        .await
+        .expect("a first-run token");
+    hub::complete_setup(
+        &running.address,
+        &token,
+        &SetupForm {
+            name: "Sentinel".to_owned(),
+            owner: "owner".to_owned(),
+            password: "a long enough password".to_owned(),
+            base_url: String::new(),
+            api_key: String::new(),
+            models: String::new(),
+        },
+    )
+    .await
+    .expect("the first run is accepted");
+
+    let after = hub::setup_state(&running.address)
+        .await
+        .expect("the route answers after setup");
+    assert!(after.has_owner, "the owner exists");
+    assert!(!after.needs_setup, "the wizard is closed");
+    assert_eq!(after.name, "Sentinel", "the hub took the name it was given");
+    assert!(!after.has_provider, "no provider was asked for");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_route_refuses_a_first_run_with_no_token() {
+    let scratch = Scratch::new("no-token");
+    let running = hub::start(&scratch.0).expect("the embedded hub starts");
+
+    let refused = hub::complete_setup(
+        &running.address,
+        "",
+        &SetupForm {
+            name: "Sentinel".to_owned(),
+            owner: "owner".to_owned(),
+            password: "a long enough password".to_owned(),
+            base_url: String::new(),
+            api_key: String::new(),
+            models: String::new(),
+        },
+    )
+    .await;
+    assert!(
+        refused.is_err(),
+        "a hub with no owner still needs its token"
+    );
+    assert!(
+        hub::setup_state(&running.address)
+            .await
+            .expect("the route answers")
+            .needs_setup,
+        "the refused run changed nothing"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_hub_can_be_renamed_afterwards() {
+    let scratch = Scratch::new("rename");
+    let running = hub::start(&scratch.0).expect("the embedded hub starts");
+
+    let stored = hub::rename(&running.address, "  Beacon  ")
+        .await
+        .expect("a rename is accepted");
+    assert_eq!(stored, "Beacon", "the name is trimmed");
+    assert_eq!(
+        hub::setup_state(&running.address)
+            .await
+            .expect("the route answers")
+            .name,
+        "Beacon"
+    );
+
+    assert!(
+        hub::rename(&running.address, "   ").await.is_err(),
+        "an empty name is refused"
+    );
+    assert_eq!(
+        hub::setup_state(&running.address)
+            .await
+            .expect("the route answers")
+            .name,
+        "Beacon",
+        "a refused rename leaves the old name"
+    );
+}

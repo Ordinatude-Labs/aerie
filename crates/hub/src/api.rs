@@ -703,6 +703,12 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAd
     if path == crate::setup::PATH {
         return setup(state, method, &headers, raw, end, options).await;
     }
+    if path == RENAME_PATH {
+        if method != "POST" {
+            return method_not_allowed("use POST to rename the installation");
+        }
+        return rename(state, raw, end, peer).await;
+    }
     if path.starts_with("/admin/") {
         // One write, and it is not the surface changing its mind: adding a provider needs a setup
         // token issued at the hub's own terminal, so the browser is still not trusted with the
@@ -1637,6 +1643,38 @@ async fn open_desktop(
 /// The row for a valid key is written after the work, because it holds the
 /// status that the listener returns. The row never holds the token, the body,
 /// or the prompt.
+/// The route that changes what the installation calls itself.
+///
+/// The name is drawn in a title and a navigation bar and nothing else: it grants no permission and
+/// reaches no decision. It is still not open to the network, because the one hub that has no owner
+/// yet has no session to check and an unowned installation should not be rechristened from another
+/// machine. The peer must be loopback, which is where the window that runs this hub already is.
+pub const RENAME_PATH: &str = "/rename";
+
+/// Answers a rename.
+async fn rename<A: Api>(state: &A, raw: &[u8], end: usize, peer: SocketAddr) -> Response {
+    if !peer.ip().is_loopback() {
+        return error_response(
+            ApiErrorCode::PolicyDenied,
+            "the installation can be renamed from the machine it runs on",
+        );
+    }
+    let Some(pool) = state.pool() else {
+        return error_response(ApiErrorCode::NotFound, "this hub has no name to change");
+    };
+    #[derive(serde::Deserialize)]
+    struct Request {
+        name: String,
+    }
+    let Ok(request) = serde_json::from_slice::<Request>(&raw[end..]) else {
+        return error_response(ApiErrorCode::InvalidRequest, "the body is not a name");
+    };
+    match aerie_store::settings::set_app_name(pool, &request.name).await {
+        Ok(name) => json_response(200, &serde_json::json!({ "name": name })),
+        Err(error) => error_response(ApiErrorCode::InvalidRequest, error.message()),
+    }
+}
+
 /// Answers the first-run route, which is the one route that works before an owner exists.
 ///
 /// `GET` says whether the wizard is open. `POST` completes it, and it requires the token the hub
@@ -1663,6 +1701,7 @@ async fn setup<A: Api>(
                     "needs_setup": status.needs_setup,
                     "has_owner": status.has_owner,
                     "has_provider": status.has_provider,
+                    "name": status.name,
                 }),
             ),
             Err(error) => {
@@ -1748,6 +1787,8 @@ fn parse_first_run(body: &[u8]) -> std::result::Result<crate::setup::FirstRun, S
         #[serde(default)]
         workspace: String,
         #[serde(default)]
+        name: String,
+        #[serde(default)]
         provider: Option<ProviderRequest>,
     }
     let request: Request = serde_json::from_slice(body)
@@ -1756,6 +1797,7 @@ fn parse_first_run(body: &[u8]) -> std::result::Result<crate::setup::FirstRun, S
         owner: request.owner,
         password: request.password,
         workspace: request.workspace,
+        name: request.name,
         provider: request.provider.map(|provider| crate::setup::Provider {
             name: provider.name,
             kind: provider.kind,

@@ -38,6 +38,35 @@ pub struct Running {
     pub data_dir: PathBuf,
 }
 
+/// Creates the key the hub seals stored credentials with, if this installation has none.
+///
+/// The installer makes one on a server; a person who double-clicks an icon has no installer, and
+/// without the key the first run cannot store a provider key and says so. So the application makes
+/// it, at `0600`, beside the store it protects. A key that already exists is left exactly as it is:
+/// replacing it would make every stored secret unreadable.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the key cannot be created or its permissions cannot be
+/// set.
+fn ensure_master_key(data_dir: &Path) -> Result<()> {
+    let path = data_dir.join("master.key");
+    if path.exists() {
+        return Ok(());
+    }
+    aerie_store::MasterKey::load_or_create(&path)
+        .map_err(|e| aerie_core::AerieError::Config(format!("the master key: {e}")))?;
+    // `load_or_create` writes with the mode the OS gives a new file. The key is the one thing here
+    // that must not be readable by another account on the machine.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| aerie_core::AerieError::Config(format!("mode 0600: {e}")))?;
+    }
+    Ok(())
+}
+
 /// A bound port and the listener that holds it.
 ///
 /// The address has to be known before the server starts, because the front end shows it and the
@@ -67,6 +96,7 @@ pub fn start(data_dir: &Path) -> Result<Running> {
     std::fs::create_dir_all(data_dir).map_err(|e| {
         aerie_core::AerieError::Config(format!("create {}: {e}", data_dir.display()))
     })?;
+    ensure_master_key(data_dir)?;
     let (port, listener) = reserve_port()?;
     // The listener is released before the server binds, so the port is free for it. Keeping it
     // would be better and needs a server entry point that accepts a listener; that is recorded as a
@@ -159,4 +189,154 @@ async fn ask(target: &aerie_hub::http::Target) -> Result<aerie_hub::setup::Statu
     }
     serde_json::from_slice(&answer.body)
         .map_err(|e| aerie_core::AerieError::Storage(format!("the setup answer: {e}")))
+}
+
+/// Issues the one token the first-run route demands.
+///
+/// The route exists before there is an account, so it asks for a value only the process that
+/// started the hub can have. That process is this one: the token is minted here, kept in memory,
+/// and never drawn, so a browser on the same machine cannot complete the wizard by finding the
+/// port.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the store cannot be opened or the token cannot be
+/// written.
+pub async fn first_run_token(data_dir: &Path, holder: &str) -> Result<String> {
+    let store = aerie_store::Store::open(&data_dir.join("hub.db")).await?;
+    let token = aerie_store::enrolment::random_secret();
+    let hash = aerie_store::enrolment::hash_secret(&token);
+    let issued = aerie_store::setup_tokens::issue(
+        store.pool(),
+        aerie_store::setup_tokens::Purpose::FirstRun,
+        "",
+        "",
+        &hash,
+        holder,
+        aerie_core::now_unix(),
+    )
+    .await;
+    store.close().await;
+    issued?;
+    Ok(token)
+}
+
+/// Completes the first run, and says why when it cannot.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the request cannot be made, or the hub refuses it.
+pub async fn complete_setup(address: &str, token: &str, form: &SetupForm) -> Result<()> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let body = serde_json::json!({
+        "name": form.name,
+        "owner": form.owner,
+        "password": form.password,
+        "provider": form.provider(),
+    });
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|e| aerie_core::AerieError::Invalid(format!("the form: {e}")))?;
+    let request = aerie_hub::http::post_request(
+        &target,
+        aerie_hub::setup::PATH,
+        &[(aerie_hub::setup::TOKEN_HEADER, token)],
+        "application/json",
+        &bytes,
+    )?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status == 200 {
+        return Ok(());
+    }
+    // The route answers with the sentence a person needs, so it is shown rather than replaced.
+    Err(aerie_core::AerieError::Invalid(reason(&answer.body)))
+}
+
+/// Renames the installation.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the request cannot be made, or the hub refuses it.
+pub async fn rename(address: &str, name: &str) -> Result<String> {
+    // The server binds on its own thread, so the first request can arrive before it listens. Asking
+    // the setup route first waits for the hub without a sleep and without a second copy of the wait.
+    setup_state(address).await?;
+    let target = aerie_hub::http::Target::parse(address)?;
+    let bytes = serde_json::to_vec(&serde_json::json!({ "name": name }))
+        .map_err(|e| aerie_core::AerieError::Invalid(format!("the name: {e}")))?;
+    let request = aerie_hub::http::post_request(
+        &target,
+        aerie_hub::api::RENAME_PATH,
+        &[],
+        "application/json",
+        &bytes,
+    )?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the rename answer: {e}")))?;
+    Ok(parsed["name"].as_str().unwrap_or(name).to_owned())
+}
+
+/// The first-run answers, as the window collected them.
+#[derive(Clone, Debug, Default)]
+pub struct SetupForm {
+    /// What the installation calls itself.
+    pub name: String,
+    /// The owner account.
+    pub owner: String,
+    /// The owner's password.
+    pub password: String,
+    /// The model endpoint, or empty for a hub that answers no model requests.
+    pub base_url: String,
+    /// The key for that endpoint, or empty for a local one.
+    pub api_key: String,
+    /// The models it serves, comma separated, or empty when no endpoint was given.
+    pub models: String,
+}
+
+impl SetupForm {
+    /// The provider object the route expects, or `None` when no endpoint was given.
+    #[must_use]
+    pub fn provider(&self) -> Option<serde_json::Value> {
+        let base_url = self.base_url.trim();
+        if base_url.is_empty() {
+            return None;
+        }
+        // The kind and the name are the route's vocabulary. A person who types a URL is adding an
+        // OpenAI-compatible endpoint; the presets that name others are a later surface, and guessing
+        // `ollama` from a port would be a guess.
+        let kind = "openai-compatible";
+        let models: Vec<&str> = self
+            .models
+            .split(',')
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .collect();
+        Some(serde_json::json!({
+            "name": "default",
+            "kind": kind,
+            "base_url": base_url,
+            "api_key": self.api_key,
+            "models": models,
+        }))
+    }
+}
+
+/// Reads the `error` field of a refusal, or the whole body when it has none.
+fn reason(body: &[u8]) -> String {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("error")
+                .and_then(|error| error.get("message"))
+                .and_then(|message| message.as_str())
+                .map(str::to_owned)
+        })
+        .or_else(|| std::str::from_utf8(body).ok().map(str::to_owned))
+        .unwrap_or_else(|| "the hub refused the request".to_owned())
 }

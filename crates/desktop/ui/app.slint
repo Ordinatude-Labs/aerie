@@ -7,10 +7,10 @@
 // below 600 logical pixels the header's row of surfaces becomes a bottom bar, the padding and type
 // shrink, and a hub address field appears, because a phone cannot host the hub (ADR 0031).
 
-import { LineEdit } from "std-widgets.slint";
+import { LineEdit, Button } from "std-widgets.slint";
 
 export component AppWindow inherits Window {
-    title: "Aerie";
+    title: root.app-name;
     // The window size. Rust sets it before the window is shown: the desktop size, or the phone
     // preview size. On a phone the platform resizes the window, which replaces this binding with
     // the surface size. The declared values keep the width out of the layout's preferred size,
@@ -26,11 +26,33 @@ export component AppWindow inherits Window {
     // A phone reaches a hub on another machine, so the person types its address here.
     in-out property <string> hub-address: "";
 
+    // What the installation calls itself. The hub owns it; the window only shows it (see
+    // `/rename`), so two clients of one hub cannot disagree about its name.
+    in-out property <string> app-name: "Aerie";
+    // True until an owner exists, which is when the first-run form is the way in.
+    in-out property <bool> needs-setup: true;
+    // The line under the form: a refusal from the hub, or what happened.
+    in-out property <string> setup-message: "";
+
+    // The first-run answers, as the person types them.
+    in-out property <string> form-name: "Aerie";
+    in-out property <string> form-owner: "";
+    in-out property <string> form-password: "";
+    in-out property <string> form-base-url: "";
+    in-out property <string> form-api-key: "";
+    // The models that endpoint serves. The hub refuses a provider that serves none, so this is
+    // asked rather than assumed; a comma-separated list is enough for one endpoint.
+    in-out property <string> form-models: "";
+
+    callback finish-setup(name: string, owner: string, password: string, base-url: string, api-key: string, models: string);
+    callback rename(name: string);
+
     // A phone in portrait is 360 to 430 logical pixels wide. 600 leaves room for a small tablet
     // to keep the desktop header, and no element below depends on a fixed width.
     property <bool> compact: self.width < 600px;
     // A finger needs 44 pixels. Every surface button is at least 48, in both layouts.
     property <length> touch-target: 48px;
+    property <length> field-height: compact ? 44px : 32px;
 
     VerticalLayout {
         // The desktop header: the product name and the surfaces in one row.
@@ -44,7 +66,7 @@ export component AppWindow inherits Window {
                 spacing: 4px;
 
                 Text {
-                    text: "Aerie";
+                    text: root.app-name;
                     color: #e8eaed;
                     font-size: 22px;
                     vertical-alignment: center;
@@ -80,7 +102,7 @@ export component AppWindow inherits Window {
                 padding-right: 16px;
                 alignment: start;
                 Text {
-                    text: "Aerie";
+                    text: root.app-name;
                     color: #e8eaed;
                     font-size: 18px;
                     vertical-alignment: center;
@@ -100,6 +122,115 @@ export component AppWindow inherits Window {
                     text: page == 0 ? "Status" : page == 1 ? "Chat" : page == 2 ? "Security" : page == 3 ? "Teams" : "Secrets";
                     color: #e8eaed;
                     font-size: compact ? 22px : 28px;
+                }
+
+                // The first run, which is the one thing a person must be able to do without a
+                // terminal: name the installation, create the owner, and say where models come
+                // from.
+                if page == 0 && needs-setup : VerticalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: "Set up " + root.app-name;
+                        color: #e8eaed;
+                        font-size: 18px;
+                    }
+                    Text {
+                        text: "The hub has no owner yet. This creates it, names the hub, and says where model requests go.";
+                        color: #9aa4b2;
+                        font-size: 14px;
+                        wrap: word-wrap;
+                    }
+
+                    Text { text: "Name"; color: #9aa4b2; font-size: 13px; }
+                    LineEdit {
+                        text <=> root.form-name;
+                        min-height: root.field-height;
+                        placeholder-text: "Aerie";
+                    }
+
+                    Text { text: "Owner"; color: #9aa4b2; font-size: 13px; }
+                    LineEdit {
+                        text <=> root.form-owner;
+                        min-height: root.field-height;
+                        placeholder-text: "the account this hub belongs to";
+                    }
+
+                    Text { text: "Password (at least ten characters)"; color: #9aa4b2; font-size: 13px; }
+                    LineEdit {
+                        text <=> root.form-password;
+                        min-height: root.field-height;
+                        input-type: password;
+                        placeholder-text: "a long one";
+                    }
+
+                    Text {
+                        text: "Model provider. Leave the base URL empty to run a hub that answers no model requests.";
+                        color: #9aa4b2;
+                        font-size: 13px;
+                        wrap: word-wrap;
+                    }
+                    Text { text: "Base URL"; color: #9aa4b2; font-size: 13px; }
+                    LineEdit {
+                        text <=> root.form-base-url;
+                        min-height: root.field-height;
+                        placeholder-text: "https://api.openai.com/v1";
+                    }
+
+                    Text { text: "API key"; color: #9aa4b2; font-size: 13px; }
+                    LineEdit {
+                        text <=> root.form-api-key;
+                        min-height: root.field-height;
+                        input-type: password;
+                        placeholder-text: "the key for that endpoint";
+                    }
+
+                    Text { text: "Models (comma separated)"; color: #9aa4b2; font-size: 13px; }
+                    LineEdit {
+                        text <=> root.form-models;
+                        min-height: root.field-height;
+                        placeholder-text: "gpt-4o-mini, gpt-4o";
+                    }
+
+                    HorizontalLayout {
+                        alignment: start;
+                        spacing: 12px;
+                        Button {
+                            text: "Finish setup";
+                            clicked => {
+                                root.finish-setup(
+                                    root.form-name,
+                                    root.form-owner,
+                                    root.form-password,
+                                    root.form-base-url,
+                                    root.form-api-key,
+                                    root.form-models,
+                                );
+                            }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                }
+
+                // After the first run: the name, and a way to change it.
+                if page == 0 && !needs-setup : VerticalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: "Name this hub answers to";
+                        color: #9aa4b2;
+                        font-size: 13px;
+                    }
+                    HorizontalLayout {
+                        spacing: 12px;
+                        LineEdit {
+                            text <=> root.form-name;
+                            min-height: root.field-height;
+                            horizontal-stretch: 1;
+                        }
+                        Button {
+                            text: "Rename";
+                            clicked => { root.rename(root.form-name); }
+                        }
+                    }
                 }
 
                 if compact : VerticalLayout {
@@ -122,6 +253,13 @@ export component AppWindow inherits Window {
                     font-size: 15px;
                     wrap: word-wrap;
                 }
+
+                if root.setup-message != "" : Text {
+                    text: root.setup-message;
+                    color: #e8b4b4;
+                    font-size: 14px;
+                    wrap: word-wrap;
+                }
             }
         }
 
@@ -133,7 +271,7 @@ export component AppWindow inherits Window {
                 for label[idx] in ["Status", "Chat", "Security", "Teams", "Secrets"] : Rectangle {
                     horizontal-stretch: 1;
                     height: 64px;
-                    background: page == idx ? #2b313b : transparent;
+                    background: page == idx ? #2b313b : #1b1f26;
                     Text {
                         text: label;
                         color: page == idx ? #ffffff : #9aa4b2;

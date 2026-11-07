@@ -14,7 +14,12 @@
 slint::include_modules!();
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-mod hub;
+pub mod hub;
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use std::path::Path;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use std::sync::{Arc, Mutex};
 
 /// The size of the desktop window.
 const DESKTOP_SIZE: (f32, f32) = (1180.0, 800.0);
@@ -62,43 +67,134 @@ pub fn run() -> Result<(), slint::PlatformError> {
             )));
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    start_own_hub(&window);
+    {
+        let data_dir = hub::default_data_dir();
+        // One slot for the address of the hub this process started. It is empty until the hub
+        // binds, so the form reads it when a person submits rather than when the window opens.
+        let address = Arc::new(Mutex::new(String::new()));
+        start_own_hub(&window, &data_dir, &address);
+        wire_setup(&window, &data_dir, &address);
+    }
     window.run()
 }
 
-/// Starts the hub this desktop owns and paints what it reports.
+/// Starts the hub this desktop owns, then paints what it reports.
 ///
 /// The window is already open, because a person who double-clicks an icon should see a window and
 /// not an empty screen while a store opens. The hub runs on a thread of its own with a runtime of
-/// its own, so a slow first start cannot stall the window, and the status line is set from the
-/// event loop once the answer exists.
+/// its own, so a slow first start cannot stall the window, and every property is set from the event
+/// loop once the answer exists.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn start_own_hub(window: &AppWindow) {
-    let data_dir = hub::default_data_dir();
+fn start_own_hub(window: &AppWindow, data_dir: &Path, address: &Arc<Mutex<String>>) {
     let weak = window.as_weak();
+    let dir = data_dir.to_path_buf();
+    let address = Arc::clone(address);
     std::thread::spawn(move || {
-        let status = match hub::start(&data_dir) {
-            Ok(running) => {
-                let owner = match block_on(hub::setup_state(&running.address)) {
-                    Ok(state) if state.has_owner => "owner created",
-                    Ok(_) => "no owner yet: this is the first run",
-                    Err(_) => "the setup state could not be read",
-                };
-                format!(
-                    "hub {} \u{b7} {} \u{b7} data {}",
-                    running.address,
-                    owner,
-                    running.data_dir.display()
-                )
-            }
-            Err(error) => format!("the embedded hub did not start: {error}"),
-        };
+        let started = hub::start(&dir);
         let _ = slint::invoke_from_event_loop(move || {
-            if let Some(window) = weak.upgrade() {
-                window.set_status_line(status.into());
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            match started {
+                Ok(running) => {
+                    *address.lock().expect("the address lock") = running.address.clone();
+                    refresh(&window, &running.address, &running.data_dir);
+                }
+                Err(error) => {
+                    window
+                        .set_status_line(format!("the embedded hub did not start: {error}").into());
+                }
             }
         });
     });
+}
+
+/// Connects the first-run form and the rename control to the hub.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn wire_setup(window: &AppWindow, data_dir: &Path, slot: &Arc<Mutex<String>>) {
+    let first_run = Arc::clone(slot);
+    let renamer = Arc::clone(slot);
+    window.on_finish_setup({
+        let weak = window.as_weak();
+        let dir = data_dir.to_path_buf();
+        move |name, owner, password, base_url, api_key, models| {
+            let form = hub::SetupForm {
+                name: name.to_string(),
+                owner: owner.to_string(),
+                password: password.to_string(),
+                base_url: base_url.to_string(),
+                api_key: api_key.to_string(),
+                models: models.to_string(),
+            };
+            let weak = weak.clone();
+            let dir = dir.clone();
+            let slot = Arc::clone(&first_run);
+            std::thread::spawn(move || {
+                let address = slot.lock().expect("the address lock").clone();
+                let outcome = block_on(async {
+                    let token = hub::first_run_token(&dir, "the application").await?;
+                    hub::complete_setup(&address, &token, &form).await
+                });
+                let message = match outcome {
+                    Ok(()) => "Setup finished.".to_owned(),
+                    Err(error) => error.message().to_owned(),
+                };
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(window) = weak.upgrade() {
+                        window.set_setup_message(message.into());
+                        refresh(&window, &address, &dir);
+                    }
+                });
+            });
+        }
+    });
+
+    window.on_rename({
+        let weak = window.as_weak();
+        let dir = data_dir.to_path_buf();
+        let slot = renamer;
+        move |name| {
+            let address = slot.lock().expect("the address lock").clone();
+            let outcome = block_on(hub::rename(&address, name.as_str()));
+            if let Some(window) = weak.upgrade() {
+                match outcome {
+                    Ok(stored) => window.set_setup_message(format!("Now called {stored}.").into()),
+                    Err(error) => window.set_setup_message(error.message().into()),
+                }
+                refresh(&window, &address, &dir);
+            }
+        }
+    });
+}
+
+/// Re-reads the setup route and paints what the hub now says.
+///
+/// The name comes from the hub and not from the field, so a refusal leaves the old name on screen
+/// and a rename that was trimmed shows what was stored.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn refresh(window: &AppWindow, address: &str, data_dir: &Path) {
+    match block_on(hub::setup_state(address)) {
+        Ok(status) => {
+            window.set_app_name(status.name.clone().into());
+            window.set_form_name(status.name.into());
+            window.set_needs_setup(status.needs_setup);
+            window.set_status_line(
+                format!(
+                    "hub {address} · {} · {}",
+                    if status.has_owner {
+                        "owner created"
+                    } else {
+                        "no owner yet: this is the first run"
+                    },
+                    data_dir.display()
+                )
+                .into(),
+            );
+        }
+        Err(error) => {
+            window.set_status_line(format!("the hub did not answer: {error}").into());
+        }
+    }
 }
 
 /// Runs one future to completion on a private runtime.
