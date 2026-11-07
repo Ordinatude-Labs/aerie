@@ -127,3 +127,57 @@ async fn the_hub_can_be_renamed_afterwards() {
         "a refused rename leaves the old name"
     );
 }
+
+/// A key beside sealed credentials is never replaced.
+///
+/// The difference between a first launch and a launch after the key file was lost is one query, and
+/// getting it wrong is the worst failure this application has: a new key opens nothing, so every
+/// stored API key becomes unreadable while the window reports a normal start.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_master_key_is_refused_rather_than_replaced() {
+    let scratch = Scratch::new("lost-key");
+    let store = aerie_store::Store::open(&scratch.0.join("hub.db"))
+        .await
+        .expect("a store");
+    aerie_store::providers::add(
+        store.pool(),
+        None,
+        "default",
+        aerie_store::providers::Kind::OpenAICompatible,
+        "https://api.example.com/v1",
+        "sealed-value",
+        &["a-model".to_owned()],
+    )
+    .await
+    .expect("a provider with a sealed credential");
+
+    let refused = hub::ensure_master_key(&scratch.0, &store).await;
+    assert!(
+        refused.is_err(),
+        "a missing key beside a sealed value is an error"
+    );
+    assert!(
+        !scratch.0.join("master.key").exists(),
+        "no key was invented to sit beside credentials it cannot open"
+    );
+}
+
+/// A fresh installation gets its key, once, and keeps it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_master_key_is_created_once_and_left_alone() {
+    let scratch = Scratch::new("master-key");
+    let store = aerie_store::Store::open(&scratch.0.join("hub.db"))
+        .await
+        .expect("a store");
+
+    hub::ensure_master_key(&scratch.0, &store)
+        .await
+        .expect("a fresh installation gets a key");
+    let first = std::fs::read(scratch.0.join("master.key")).expect("the key");
+
+    hub::ensure_master_key(&scratch.0, &store)
+        .await
+        .expect("a second start is not an error");
+    let second = std::fs::read(scratch.0.join("master.key")).expect("the key");
+    assert_eq!(first, second, "the key does not change between starts");
+}

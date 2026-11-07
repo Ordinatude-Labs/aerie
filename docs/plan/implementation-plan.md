@@ -4459,6 +4459,7 @@ notification channel, and where fuzzing runs — are decided in
 | 242 | Making `aerie-hub` a library to embed it in the window turned two undocumented items into gate failures, because `missing-docs` cannot fire for a `pub` item in a binary crate and always fires in a library. | The gate stopped at `clippy` with `error: missing documentation for a constant` at `crates/hub/src/cli.rs:24` (`DEFAULT_POLICY_BUNDLE`) and `error: missing documentation for a function` at `crates/hub/src/provider.rs:123` (`call_with_usage`). Both are now documented rather than silenced: the constant says it is compiled in so a fresh install has a policy before it has a data directory, and the function says it is the usage-recording path every model call takes. `cargo clippy --workspace --all-targets` is clean afterwards. | 7.49.214 |
 | 243 | The window could not create the owner, so the first run still needed a terminal, and the hub had no name: it called itself Aerie in a hardcoded string and nothing could change it. | The first run is a form in the Status surface and `POST /setup` is what it calls; the hub mints the one token that route demands (`hub::first_run_token`) and the window never shows it, so a browser that finds the loopback port still cannot complete the wizard. The installation name is a row in `settings` (`crates/store/src/settings.rs`, `app_name`, default `Aerie`, trimmed and capped at 40 characters), the form asks for it and writes it during the first run, and `POST /rename` changes it afterwards, refused for any peer that is not loopback because a hub with no owner has no session to check. The header and the window title read the stored name. The provider step asks for a base URL, an API key, and the models that endpoint serves, because the route refuses a provider that serves none. Verified on `:0` with `xdotool` against a fresh data directory: the form filled, `Finish setup` answered `Setup finished.`, `GET /setup` returned `{"has_owner":true,"has_provider":true}`, and a rename to `Sentinel` changed the header and the route. Three tests in `crates/desktop/tests/first_run.rs` hold the path without a window. | 7.49.215 |
 | 244 | The first run could set up a provider and the embedded hub then started with none, so every model request would have been refused; and the model list was typed by hand although the endpoint publishes it. | `installation_provider` reads the installation's provider from the store at start, opens the sealed credential with the master key, and passes it to `api::serve`, so a hub restarted after setup answers with the provider it was given; a hub with no provider stays a real deployment that answers every model request by saying it has none. `discover_models` asks `GET <base>/models` with the key and fills the list, offering `Fetch models` beside `Finish setup`. Verified on `:0`: pressing it against a name that does not resolve puts `connect: failed to lookup address information: Name or service not known` under the button, which proves the request is built with the scheme, the default port, and the path. Not proved: a successful discovery, because no endpoint with a key was available to this session. | 7.49.216 |
+| 245 | The application created its master key whenever the file was missing, so a data directory whose key was lost would silently get a new one that opens nothing, and every stored provider credential would become unreadable while the window reported a normal start. | `ensure_master_key` now asks `providers::sealed_count` first: a key is created only when nothing is sealed, and when rows hold a sealed credential the start fails with a sentence naming the directory, the count, and the missing file. Verified by test rather than by hand: `a_lost_master_key_is_refused_rather_than_replaced` inserts a provider with a sealed value, calls the check, and asserts both the error and that no `master.key` was invented; `the_master_key_is_created_once_and_left_alone` reads the key, starts again, and asserts the bytes are identical. The first attempt to prove this by copying a real data directory proved nothing, because that installation's provider was saved with an empty API key and therefore sealed nothing. | 7.49.217 |
 
 
 
@@ -12155,6 +12156,26 @@ them, and it is now a question somebody can ask.
 
 
 
+
+#### 7.49.217 The key that would have been invented
+
+`ensure_master_key` was written for one case and got a second one wrong. A first launch has no key and needs one, so the
+function created it; a launch after the key file was lost also has no key, and creating one there is the worst failure
+this application can have, because a new key opens nothing. Every provider credential sealed under the old key becomes
+unreadable, and the window would have said nothing — it would have started, shown an owner, and failed later at a model
+request with a message about a credential rather than about a key.
+
+The difference between the two cases is one query. `providers::sealed_count` counts the rows that hold a sealed value;
+zero means there is nothing to lose and the key is created at `0600`, and anything else is a refusal that names the
+directory, the count, and the file, and tells the reader to restore the key rather than make a new one.
+
+**The first attempt to prove it proved nothing.** Copying a real data directory, deleting its key, and watching the
+window start looked like a reproduction and was not: that installation had been set up with an empty API key, so its
+provider row sealed nothing, `sealed_count` was zero, and creating a key was the right answer. A test that can only pass
+is not a test. The behaviour is now held by two tests over a store built for the purpose: one inserts a provider with a
+sealed value and asserts the refusal and the absence of a new file, and the other reads the key across two starts and
+asserts the bytes are identical, which is the property the owner asked for — the key is stable for the life of the data
+directory or the stored credentials are worthless.
 
 #### 7.49.216 A provider the hub never loaded, and a list nobody asked for
 

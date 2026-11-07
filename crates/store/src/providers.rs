@@ -526,3 +526,21 @@ mod tests {
         store.close().await;
     }
 }
+
+/// Returns how many provider rows hold a sealed credential.
+///
+/// A caller that is about to create a master key asks this first: a key is only safe to create when
+/// nothing is sealed, because a new key cannot open an old value.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn sealed_count(pool: &AnyPool) -> Result<i64> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM model_providers \
+         WHERE sealed_credential IS NOT NULL AND sealed_credential <> ''",
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(count)
+}

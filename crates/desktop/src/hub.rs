@@ -49,10 +49,22 @@ pub struct Running {
 ///
 /// Returns [`aerie_core::AerieError`] when the key cannot be created or its permissions cannot be
 /// set.
-fn ensure_master_key(data_dir: &Path) -> Result<()> {
+pub async fn ensure_master_key(data_dir: &Path, pool: &aerie_store::Store) -> Result<()> {
     let path = data_dir.join("master.key");
     if path.exists() {
         return Ok(());
+    }
+    // A missing key beside stored credentials is not a first run: it is a key that was lost, and
+    // making a new one would leave every sealed value unreadable with nothing to say so. The
+    // difference between "nothing to lose" and "everything to lose" is one query.
+    let sealed = aerie_store::providers::sealed_count(pool.pool()).await?;
+    if sealed > 0 {
+        return Err(aerie_core::AerieError::Config(format!(
+            "{} holds {sealed} sealed credential(s) but {} is missing; restore the key rather \
+             than creating a new one, because a new key cannot open them",
+            data_dir.display(),
+            path.display()
+        )));
     }
     aerie_store::MasterKey::load_or_create(&path)
         .map_err(|e| aerie_core::AerieError::Config(format!("the master key: {e}")))?;
@@ -96,7 +108,6 @@ pub fn start(data_dir: &Path) -> Result<Running> {
     std::fs::create_dir_all(data_dir).map_err(|e| {
         aerie_core::AerieError::Config(format!("create {}: {e}", data_dir.display()))
     })?;
-    ensure_master_key(data_dir)?;
     let (port, listener) = reserve_port()?;
     // The listener is released before the server binds, so the port is free for it. Keeping it
     // would be better and needs a server entry point that accepts a listener; that is recorded as a
@@ -124,6 +135,10 @@ pub fn start(data_dir: &Path) -> Result<Running> {
                         return;
                     }
                 };
+                if let Err(error) = ensure_master_key(&dir, &store).await {
+                    tracing::error!(%error, "the embedded hub has no master key");
+                    return;
+                }
                 // The provider is read once, at start, because that is when the hub builds the
                 // client it answers with: a provider added after this point is visible in `/setup`
                 // and not in use until the application is opened again.
