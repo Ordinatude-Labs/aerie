@@ -931,7 +931,7 @@ pub async fn append_output(
         return Ok(());
     }
 
-    let (path, offset) = spill_append(spill_root, job_id, stream, bytes).await?;
+    let (path, offset) = spill_append(pool, spill_root, job_id, stream, bytes).await?;
     insert_row(
         pool,
         ChunkRow {
@@ -990,6 +990,7 @@ async fn insert_row(pool: &AnyPool, row: ChunkRow<'_>) -> Result<()> {
 
 /// Appends bytes to a per-job file and returns the path and the offset.
 async fn spill_append(
+    pool: &AnyPool,
     spill_root: &Path,
     job_id: &str,
     stream: Stream,
@@ -1005,8 +1006,6 @@ async fn spill_append(
         Ok(meta) => meta.len(),
         Err(_) => 0,
     };
-    let offset = existing;
-
     let mut file = tokio::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -1016,12 +1015,56 @@ async fn spill_append(
     tokio::io::AsyncWriteExt::write_all(&mut file, bytes)
         .await
         .map_err(|e| AerieError::Storage(format!("write spill file: {e}")))?;
+    // `write_all` hands the bytes to the file's own buffer, and that buffer is written out when the
+    // handle is dropped — which is a race, not a guarantee. Everything after this call reads the
+    // file by path: the `offset` below is what the row records, and the next append computes its
+    // own offset from the file's length. A chunk that has not landed yet produces a row whose
+    // offset points into the middle of another chunk, so the flush is part of the write and not an
+    // optimisation. It is a flush and not an `fsync`: this claims the bytes are visible to the next
+    // reader, not that they survive a power cut.
+    tokio::io::AsyncWriteExt::flush(&mut file)
+        .await
+        .map_err(|e| AerieError::Storage(format!("flush spill file: {e}")))?;
 
-    let total = offset + u64::try_from(bytes.len()).unwrap_or(0);
+    let length = u64::try_from(bytes.len()).unwrap_or(0);
+    let total = existing + length;
+    let mut offset = existing;
     if total > SPILL_CAP {
+        // The file is a ring buffer: what is past the cap is trimmed from the front, so every
+        // recorded position moves back by the same amount. The offset is asserted against the file
+        // it names (`a_spilled_chunk_is_readable_the_moment_the_append_returns`), because a row that
+        // points at somebody else's bytes is worse than a row that says it does not know.
+        let removed = total - SPILL_CAP;
         trim_to_cap(&path, SPILL_CAP).await?;
+        shift_offsets(pool, job_id, stream, removed).await?;
+        offset = SPILL_CAP.saturating_sub(length);
     }
     Ok((path, offset))
+}
+
+/// Moves the recorded start of every spilled chunk back by the bytes a trim removed.
+///
+/// A chunk that was entirely inside the removed region loses its offset: its bytes are gone, and the
+/// honest answer to "where are they" is nowhere. This runs on the trim path only, which happens at
+/// most once per chunk past [`SPILL_CAP`].
+async fn shift_offsets(
+    pool: &AnyPool,
+    job_id: &str,
+    stream: Stream,
+    removed: u64,
+) -> Result<()> {
+    let removed = i64::try_from(removed).unwrap_or(i64::MAX);
+    sqlx::query(
+        "UPDATE job_outputs SET spill_offset = \
+         CASE WHEN spill_offset - $1 >= 0 THEN spill_offset - $1 ELSE NULL END \
+         WHERE job_id = $2 AND stream = $3 AND spill_offset IS NOT NULL",
+    )
+    .bind(removed)
+    .bind(job_id)
+    .bind(stream.as_str())
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// Keeps the newest `cap` bytes of a file.
@@ -1036,9 +1079,18 @@ async fn trim_to_cap(path: &Path, cap: u64) -> Result<()> {
     }
     let keep = &bytes[len - cap_usize..];
     let temporary = path.with_extension("trim");
-    tokio::fs::write(&temporary, keep)
+    // Written and flushed before the rename, for the same reason the append is: a rename of a file
+    // whose bytes are still in a buffer publishes the name before the content.
+    let mut file = tokio::fs::File::create(&temporary)
+        .await
+        .map_err(|e| AerieError::Storage(format!("create trimmed spill: {e}")))?;
+    tokio::io::AsyncWriteExt::write_all(&mut file, keep)
         .await
         .map_err(|e| AerieError::Storage(format!("write trimmed spill: {e}")))?;
+    tokio::io::AsyncWriteExt::flush(&mut file)
+        .await
+        .map_err(|e| AerieError::Storage(format!("flush trimmed spill: {e}")))?;
+    drop(file);
     tokio::fs::rename(&temporary, path)
         .await
         .map_err(|e| AerieError::Storage(format!("replace spill file: {e}")))?;
@@ -1442,6 +1494,129 @@ mod tests {
         assert_eq!(data, "hello\n");
         assert_eq!(len, 6);
         assert!(spill.is_none());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_spilled_chunk_is_readable_the_moment_the_append_returns() {
+        let (store, dir, machine) = store_with_machine().await;
+        let job = new_job(store.pool(), &machine).await;
+        // Load on the same runtime and on real threads, because the race this looks for is a
+        // file-system write that is still in a buffer when the read arrives.
+        let mut noise = Vec::new();
+        for index in 0..4 {
+            let path = dir.path().join(format!("noise-{index}"));
+            noise.push(std::thread::spawn(move || {
+                for _ in 0..60 {
+                    let _ = std::fs::write(&path, vec![b'n'; 64 * 1024]);
+                    let _ = std::fs::read(&path);
+                }
+            }));
+        }
+        // The row's offset is where a person reconstructing the file from the rows would look, so it
+        // is checked against the file itself and not against a running total: an offset that is one
+        // chunk out reads somebody else's bytes.
+        let mut short = 0;
+        let mut misplaced = 0;
+        for attempt in 0..400u64 {
+            let seq = i64::try_from(attempt).unwrap();
+            // A byte per attempt, so a recorded offset can be checked by what it points at.
+            let chunk = vec![u8::try_from(attempt % 251).unwrap(); INLINE_LIMIT + 10];
+            append_output(store.pool(), dir.path(), &job, seq, Stream::Stdout, &chunk)
+                .await
+                .unwrap();
+            let path = dir.path().join(&job).join("stdout.log");
+            let length = tokio::fs::metadata(&path).await.unwrap().len();
+            let written = u64::try_from(INLINE_LIMIT + 10).unwrap() * (attempt + 1);
+            // Past the cap the file keeps its newest bytes, so the length stops growing.
+            if length != written.min(SPILL_CAP) {
+                short += 1;
+                eprintln!("attempt {attempt}: {length} of {written}");
+            }
+            let (offset, previous, recorded_length): (Option<i64>, Option<i64>, i64) =
+                sqlx::query_as(
+                    "SELECT \
+                       (SELECT spill_offset FROM job_outputs WHERE job_id = $1 AND seq = $2), \
+                       (SELECT spill_offset FROM job_outputs WHERE job_id = $1 AND seq = $3), \
+                       (SELECT CAST(data_len AS BIGINT) FROM job_outputs \
+                         WHERE job_id = $1 AND seq = $2)",
+                )
+                .bind(&job)
+                .bind(seq)
+                .bind(seq - 1)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+            assert_eq!(recorded_length, 0, "a spilled chunk holds no inline bytes");
+            // Consecutive chunks are one chunk apart, whether or not a trim fell between them: the
+            // trim moves both by the same amount. A row that keeps its old position breaks this the
+            // moment the file is first trimmed.
+            match (offset, previous) {
+                (Some(offset), Some(previous))
+                    if previous + i64::try_from(chunk.len()).unwrap() == offset => {}
+                (Some(offset), Some(previous)) => {
+                    misplaced += 1;
+                    eprintln!(
+                        "attempt {attempt}: chunk at {offset} follows {previous}, not one chunk apart"
+                    );
+                }
+                _ => {}
+            }
+            // The chunk is a distinct byte per attempt, so the offset can be checked by content: a
+            // position that is one chunk out reads another chunk's byte.
+            let Some(offset) = offset.and_then(|offset| u64::try_from(offset).ok()) else {
+                // Only a chunk whose bytes the trim removed has no offset, and that cannot happen
+                // for the chunk just written.
+                misplaced += 1;
+                eprintln!("attempt {attempt}: the newest chunk has no offset");
+                continue;
+            };
+            let ends = offset + u64::try_from(chunk.len()).unwrap();
+            if ends != length {
+                misplaced += 1;
+                eprintln!("attempt {attempt}: the newest chunk ends at {ends}, not {length}");
+            }
+            let mut file = tokio::fs::File::open(&path).await.unwrap();
+            tokio::io::AsyncSeekExt::seek(&mut file, std::io::SeekFrom::Start(offset))
+                .await
+                .unwrap();
+            let mut found = vec![0u8; chunk.len()];
+            match tokio::io::AsyncReadExt::read_exact(&mut file, &mut found).await {
+                Ok(read) if read == chunk.len() && found == chunk => {}
+                Ok(_) => {
+                    misplaced += 1;
+                    eprintln!("attempt {attempt}: offset {offset} holds another chunk");
+                }
+                Err(error) => {
+                    misplaced += 1;
+                    eprintln!("attempt {attempt}: offset {offset} could not be read: {error}");
+                }
+            }
+            // Every row, not only the newest: a trim moves the position of chunks that were
+            // written long before it, and a row that keeps its old position points past the end of
+            // the file it names.
+            if attempt % 8 == 0 {
+                let past: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM job_outputs WHERE job_id = $1 AND \
+                     spill_offset IS NOT NULL AND spill_offset + $2 > $3",
+                )
+                .bind(&job)
+                .bind(i64::try_from(chunk.len()).unwrap())
+                .bind(i64::try_from(length).unwrap())
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+                if past > 0 {
+                    misplaced += 1;
+                    eprintln!("attempt {attempt}: {past} chunk positions are past the file end");
+                }
+            }
+        }
+        for thread in noise {
+            thread.join().unwrap();
+        }
+        assert_eq!(short, 0, "{short} of 400 spilled chunks were not readable at once");
+        assert_eq!(misplaced, 0, "{misplaced} of 400 offsets pointed past the file");
         store.close().await;
     }
 

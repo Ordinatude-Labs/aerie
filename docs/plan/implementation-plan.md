@@ -5007,7 +5007,7 @@ Add `api_requests(id, api_key_id, user_id, model, status, prompt_tokens, complet
 Output storage in v1:
 
 - The first 256 KiB of each job stays in `job_outputs` as text, because the UI reads the tail often and a small row is cheaper than a file open.
-- Beyond that, chunks go to a per-job file under `<data>/jobs/<job_id>/<stream>.log`, written as an append-only ring buffer capped by bytes and time. The row keeps `spill_path`, `spill_offset`, `data_len`, and `chunk_sha256`, and `data` is empty.
+- Beyond that, chunks go to a per-job file under `<data>/jobs/<job_id>/<stream>.log`, written as an append-only ring buffer capped by bytes and time. The row keeps `spill_path`, `spill_offset`, `data_len`, and `chunk_sha256`, and `data` is empty. The offset is the chunk's start in the file as it is now: a trim moves every recorded position back by what it removed and clears those whose bytes are gone, and an append does not return until its bytes are visible to the next reader (§7.49.230).
 - A large build log then costs file space, not write-ahead log space. A 500 MB compile log in SQLite pays for itself twice: the WAL grows, and every checkpoint copies it again.
 - The ring buffer keeps the newest bytes and a byte-accurate index, so the tail stays readable after a roll.
 - A job summary, the exit status, and the hash of the whole stream are always kept, whatever the retention does to the bytes.
@@ -12167,6 +12167,20 @@ them, and it is now a question somebody can ask.
 
 
 
+
+#### 7.49.230 The spill file that was not there yet
+
+`jobs::tests::a_chunk_past_the_limit_spills` failed once in a full workspace run and passed alone, which is the profile of a test that is timing-sensitive rather than wrong. §7.49.226 chased the same profile in `pty` and found a real defect; this one is real too, and much easier to prove.
+
+**A hammer first.** A test that appends a spilled chunk and reads the file the moment the write returns, under load on real threads: 400 attempts, `204 of 400 spilled chunks were not readable at once`. The short reads were not marginal — attempt 31 wanted 8 388 928 bytes and found 8 257 536, roughly half a chunk missing.
+
+**The cause is a buffer nobody flushed.** `tokio::fs::File::write_all` hands the bytes to the file's own write buffer; that buffer reaches the operating system when the handle is dropped, which is a race against whatever reads the path next and not a guarantee. Three things downstream read the path: the caller's test, `read_tail`, and — the damaging one — the next append, which computes its own `spill_offset` from the file's length. A chunk that has not landed gives the next chunk an offset that points into the middle of another chunk. The fix is `flush` before returning, with a comment saying it is a flush and not an `fsync`: the claim is that the bytes are visible to the next reader, not that they survive a power cut. `trim_to_cap` had the same shape one step worse — `tokio::fs::write` then `rename`, which publishes the name before the content — and is now create, write, flush, close, rename.
+
+**The stricter test found a second defect.** With the write fixed, the assertion that the recorded offset names the chunk it describes failed past 64 MiB: the spill file is a ring buffer, so a trim removes bytes from the front, and every recorded position was left where it had been. Nothing read `spill_offset`, so nothing was visibly wrong — but a row that points at somebody else's bytes is worse than a row that admits it does not know. `shift_offsets` moves every recorded position back by what the trim removed and clears the ones whose bytes are gone, and the newest chunk's offset is recomputed to `cap - len` after the trim.
+
+**Three assertions, each shown to fail on the old code.** The file's length and the newest chunk's bytes at its offset catch the missing flush (from attempt 13, or 45 with a lighter load). "Chunk N follows chunk N-1 by exactly one chunk" catches the missing shift (attempt 255, where the position first goes stale) — a scan for positions past the end of the file does not, because a one-chunk trim keeps the stale positions just inside it. And every row with an offset must fit inside the file, sampled every eighth attempt.
+
+**What this says about the gate.** The original test was not flaky in the sense of being wrong: it read the file and sometimes the bytes were not there, which is the defect stated plainly. It passed alone because the drop-flush usually wins when the machine is idle, and the suite is where the machine is busy.
 
 #### 7.49.229 The route the chat call did not take
 

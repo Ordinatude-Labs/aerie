@@ -311,6 +311,14 @@ a per-job file and the row keeps the offset and the chunk hash. One spilled
 stream is capped at 64 MiB, and the oldest bytes are dropped first. A chunk is
 never split across the boundary, so a row is either inline or spilled.
 
+Two things the offset means, because both were once false. It is the chunk's
+start in the file *as the file is now*, so a trim moves every recorded position
+back by what it removed, and a chunk whose bytes the trim removed keeps no
+offset at all. And the bytes are flushed before the append returns: a reader
+that opens the file after a chunk arrives sees that chunk, rather than racing
+the file's write buffer. A chunk is never fsynced, so this is visibility and not
+durability.
+
 The value of the whole stream is a hash chain over the chunk hashes. The chain
 can extend as chunks arrive, so the agent does not hold the whole stream in
 memory.
