@@ -120,6 +120,10 @@ async fn admit(context: &Context<'_>) -> Result<Option<aerie_store::grants::Gran
     Ok(Some(permit))
 }
 
+/// Calls the configured provider and returns the answer with the tokens it cost.
+///
+/// This is `call` for the callers that record usage, which is every path the model runs on: the
+/// planner loop, the surfaces, and the OpenAI-compatible server.
 pub async fn call_with_usage(
     context: &Context<'_>,
     messages: &[Message],

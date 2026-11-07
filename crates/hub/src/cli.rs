@@ -21,6 +21,10 @@ use serde_json::json;
 /// request is twice this size; the admin limit is set to carry that.
 pub const FILE_LIMIT: usize = 1024 * 1024;
 
+/// The policy bundle the hub starts from when nobody has applied one.
+///
+/// It is compiled in rather than read from disk, so a fresh install has a policy before it has a
+/// data directory and cannot start with none.
 pub const DEFAULT_POLICY_BUNDLE: &str = include_str!("../../../bundles/policy/default-1.1.0.json");
 
 /// The requests that one API key may make in a minute, as `api` defaults it.

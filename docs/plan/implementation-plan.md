@@ -4456,6 +4456,7 @@ notification channel, and where fuzzing runs — are decided in
 | 239 | The desktop row was closed on a false premise: it measured GTK and WebKit, which only Tauri needs, and concluded that no desktop application could be built here; and the hub could not be embedded because it was a binary only. | `pkg-config x11` returns 1.8.7 and `xcb` 1.15, `DISPLAY=:0` exists with two render nodes, `cargo add winit && cargo build` finishes in 59 s, and slint with `backend-winit` and `renderer-software` builds in 3 m 50 s and opens a 1200x800 window (`xwininfo`). `crates/hub/src/lib.rs` exposes the 43 modules as a library so a front end can start the hub in its own process; `crates/desktop` is `aerie-desktop`, one Slint window with the five surfaces and no webview, and `crates/desktop/src/hub.rs` starts the hub on loopback and reads `/setup` over that API. Verified on `:0`: the window reads "hub 127.0.0.1:46761 · no owner yet: this is the first run · data /home/rmarrs/.local/share/aerie", which matches `GET /setup`. [ADR 0030](../decisions/0030-native-desktop-app.md) supersedes ADR 0024. | 7.49.211 |
 | 240 | The desktop smoke check searched the window tree for any window titled `Aerie`, so it could pass a binary that never drew one, and three such windows from an earlier run were already on the display. | The check passed in zero seconds against `/bin/true`. It now records the windows present before the start, requires a window that was not there, and requires `_NET_WM_PID` to be the process it started; the refusal is proved with `/bin/true` and the message says the process exited before it drew a window. `installer/desktop/build.sh` builds `aerie-desktop` and refuses when the build produces no binary, stages one tree, and makes a `.deb` (6.8 MB), an `.rpm` (8.5 MB), and an AppImage (9.0 MB) from it, so the three cannot drift. Dependencies are measured: `ldd` on the built binary, mapped soname by soname, and an unknown soname stops the build; the list is fontconfig, freetype, expat, zlib, bzip2, libpng, and brotli, with no GL, EGL, GTK, or WebKit. `appimagetool` is fetched from its official release with a recorded SHA-256 and asked for its version before it packages anything. | 7.49.212 |
 | 241 | Phase 11 reopened when ADR 0030 made the product one Slint application, and the mobile clients had neither a layout that fits a phone nor any packaging, so a phone had nothing to build. | The check: `command -v sdkmanager adb ndk-build aapt2 gradle javac` and `command -v xcodebuild xcrun xcodegen` all return nothing, and `rustup target list --installed` is one line, so neither an APK nor an `.app` can be produced here; the Windows route was measured at the same time and fails to link on the absent `x86_64-w64-mingw32-gcc`, with `rust-lld` and `link-self-contained=yes` failing on the mingw import libraries, so the missing part is one package and not a flag. Below 600 logical pixels the five surfaces become a bottom bar with a slim top bar and a hub address field, no element carries a fixed width, and every surface button is at least 48 pixels; `crates/desktop` exports `android_main` and `aerie_ios_main` and renders with Skia on both mobile targets, which the per-target features name. `android/` is a Gradle project over `android.app.NativeActivity` and `ios/project.yml` is the XcodeGen description with a bridging header and a scene manifest whose delegate UIKit reads before any code runs. Proven: the desktop window at 1180x800 and `AERIE_UI_PREVIEW=phone` at 400x840 with the bottom bar 64 pixels high, both captured. Not proved, and not claimed: no APK, `.app`, or `.ipa` exists, nothing ran on a device, and the preview has no touch. [ADR 0031](../decisions/0031-mobile-clients-are-unverified.md) records both clients as configured and not executed and lists what a verifier must do before a store submission. | 7.49.213 |
+| 242 | Making `aerie-hub` a library to embed it in the window turned two undocumented items into gate failures, because `missing-docs` cannot fire for a `pub` item in a binary crate and always fires in a library. | The gate stopped at `clippy` with `error: missing documentation for a constant` at `crates/hub/src/cli.rs:24` (`DEFAULT_POLICY_BUNDLE`) and `error: missing documentation for a function` at `crates/hub/src/provider.rs:123` (`call_with_usage`). Both are now documented rather than silenced: the constant says it is compiled in so a fresh install has a policy before it has a data directory, and the function says it is the usage-recording path every model call takes. `cargo clippy --workspace --all-targets` is clean afterwards. | 7.49.214 |
 
 
 
@@ -12152,6 +12153,25 @@ them, and it is now a question somebody can ask.
 
 
 
+
+#### 7.49.214 What the library split made visible
+
+`missing-docs` is denied across the workspace, and in a binary crate it can never fire: a `pub` item in a crate nothing
+can link against is not reachable, so the lint has nothing to complain about. `aerie-hub` was a binary crate for its
+whole life, and two items lived there undocumented without ever failing anything. Making it a library — the change that
+lets the window start a hub in its own process — made every `pub` item surface, and the gate stopped on the first run:
+
+```
+error: missing documentation for a constant
+  --> crates/hub/src/cli.rs:24:1
+error: missing documentation for a function
+   --> crates/hub/src/provider.rs:123:1
+```
+
+This is the same shape as the rest of this register: a check that could not fail is not a check, and a change that moves
+an item across a visibility boundary moves it across a lint boundary at the same time. Neither item was wrong, and both
+are documented rather than hidden behind `#[allow(missing_docs)]`, because the reason the lint exists is that a
+library's surface belongs to whoever reads it, and the window is now a reader.
 
 #### 7.49.213 One layout, two shapes, and two clients nobody has built
 
