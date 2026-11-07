@@ -12168,6 +12168,41 @@ them, and it is now a question somebody can ask.
 
 
 
+#### 7.49.226 The terminal that reported a command it never ran
+
+The gate went red once, at the smoke step that proves an R2 command in a terminal is refused
+without an approval, and green on a rerun with nothing changed. That is the shape of a flaky test,
+and this one was a real defect in the client.
+
+**Reproduced without the smoke.** Against a hub with one active agent and `proc.exec.write`
+granted, 300 attempts at `aerie-hub pty -- /usr/bin/touch <file>` gave `refused=298
+exited_zero=2`, with both false successes leaving an empty stderr and no file. Roughly one in a
+hundred and fifty: the command was refused, nothing ran, and the caller was told it worked.
+
+**Two defects, and the second hid the first.** `pty_session` spawns a reader that selects between
+the socket and the control channel. The client sends `Close` the moment its standard input ends, so
+`</dev/null` sends it at once; once the hub had refused and closed, that write failed, and the
+reader task `return`ed — dropping a refusal it had not read yet. The refusal was on the wire and
+thrown away. Then `run_pty` turned a closed channel with no event into `Ok(())`, so the lost
+refusal became exit 0. `Closed { exit_code: Some(non-zero) }` was also reported as success, which is
+its own wrong answer for a command that failed.
+
+**The fixes are small and both are about what silence means.** The reader stops *sending* when a
+control write fails and keeps reading to the end of the connection, so the hub's last word still
+arrives. The client treats a channel that closes without an event as an error that says the command
+did not run, and a non-zero exit status as that status. Only a clean open and close is success, and
+`pty --help` now says so, because the exit status is the only thing a script reads.
+
+**The tests fail on the old code.** A fake admin socket answers one request with nothing, with a
+non-zero exit, and with a refusal that arrives just before it closes; the three tests assert the
+error each time. The same hammer after the fix: `refused=300 exited_zero=0 ran_anyway=0`.
+
+**What this says about the gate.** The smoke was right and its message was honest: it named the
+step and exited 1. It looked like a flaky test because it fails only when the race is lost, so the
+next run usually passes — and that is exactly why it had to be chased. A gate step that reports a
+false success is worse than one that fails, because the rerun that passes reads as evidence that
+the first failure was noise.
+
 #### 7.49.225 The channel that was refused for a reason that expired
 
 `notification_channels` refused `desktop` by name, and the sentence it gave was true when it was

@@ -1821,6 +1821,12 @@ pub async fn pty_session(data_dir: &Path, request: &Request) -> Result<PtyConnec
         tokio::spawn(async move {
             let mut reader = BufReader::new(read);
             let mut line = String::new();
+            // A control line that cannot be written means the connection is gone, and that is a
+            // reason to stop *sending* and not a reason to stop reading: the hub's last word — a
+            // refusal, an exit code — may still be in flight, and dropping the reader here lost it.
+            // The client then saw a closed channel and reported success for a command that never
+            // ran (issue #44).
+            let mut can_send = true;
             loop {
                 tokio::select! {
                     read = reader.read_line(&mut line) => {
@@ -1846,16 +1852,20 @@ pub async fn pty_session(data_dir: &Path, request: &Request) -> Result<PtyConnec
                         }
                         line.clear();
                     }
-                    control = controls.recv() => {
+                    control = controls.recv(), if can_send => {
                         let Some(control) = control else {
-                            return;
+                            // Every sender is gone, so there is nothing left to send and the
+                            // session is still worth reading.
+                            can_send = false;
+                            continue;
                         };
                         let Ok(mut text) = serde_json::to_string(&control) else {
-                            return;
+                            can_send = false;
+                            continue;
                         };
                         text.push('\n');
                         if write.write_all(text.as_bytes()).await.is_err() {
-                            return;
+                            can_send = false;
                         }
                     }
                 }

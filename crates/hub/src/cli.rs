@@ -246,6 +246,11 @@ pub enum Command {
     /// stopping this command. Ctrl+] closes the terminal, and the end of
     /// standard input closes it too. A standard input that is not a terminal
     /// keeps its current mode.
+    ///
+    /// The exit status is the command's own: a remote program that exited
+    /// non-zero, a refusal, and a session that ended without an answer all
+    /// return non-zero. Only a terminal that opened and closed cleanly is a
+    /// success, so a script can trust `pty` the way it trusts `run`.
     Pty {
         /// The terminal action. With no action, the command opens a terminal.
         #[command(subcommand)]
@@ -7562,7 +7567,15 @@ async fn run_pty(
                     }
                     Some(crate::admin::PtyEvent::Closed { exit_code }) => {
                         tracing::info!(exit_code = ?exit_code, "terminal closed");
-                        return Ok(());
+                        // A command that failed must not look like a command that worked: the
+                        // caller's exit status is the only thing a script reads. An unknown code
+                        // stays a success, because inventing a failure is worse than leaving it.
+                        return match exit_code {
+                            Some(code) if code != 0 => Err(AerieError::Internal(format!(
+                                "the command exited with status {code}"
+                            ))),
+                            _ => Ok(()),
+                        };
                     }
                     Some(crate::admin::PtyEvent::Error { message }) => {
                         return Err(AerieError::Internal(message));
@@ -7570,7 +7583,17 @@ async fn run_pty(
                     Some(crate::admin::PtyEvent::Rejected { code, message }) => {
                         return Err(rejection(&code, &message));
                     }
-                    None => return Ok(()),
+                    // The hub closed the channel without saying how the terminal ended. That is
+                    // not success: a refusal, a crash, and a lost event all look the same from
+                    // here, and reporting them as success is how a refused command looked like it
+                    // had run (issue #44).
+                    None => {
+                        return Err(AerieError::Protocol(
+                            "the terminal ended without an answer from the hub; the command did \
+                             not run"
+                                .to_owned(),
+                        ));
+                    }
                 }
             }
             _ = window_change.recv() => {
@@ -11462,6 +11485,100 @@ fn print_review(review: &aerie_store::mail::Review) {
 mod tests {
     use super::*;
     use aerie_store::Store;
+
+    /// A fake admin socket that answers one terminal request with `lines`, then closes.
+    ///
+    /// It exists so the client's own handling of the *last* event can be tested without a hub, an
+    /// agent, or a terminal: the flake this covers was a client that called silence success.
+    async fn fake_admin(
+        dir: &std::path::Path,
+        lines: Vec<String>,
+        keep_reading: std::time::Duration,
+    ) -> tokio::task::JoinHandle<()> {
+        use tokio::io::AsyncBufReadExt as _;
+        let path = crate::admin::socket_path(dir);
+        // The socket's directory is the data directory, and it must exist.
+        let listener = tokio::net::UnixListener::bind(&path).expect("a fake admin socket");
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let (read, mut write) = stream.into_split();
+            let mut reader = tokio::io::BufReader::new(read);
+            let mut request = String::new();
+            let _ = reader.read_line(&mut request).await;
+            use tokio::io::AsyncWriteExt as _;
+            for line in lines {
+                let _ = write.write_all(line.as_bytes()).await;
+                let _ = write.write_all(b"\n").await;
+            }
+            // Some tests need the socket to stay open so the client's control writer is what
+            // closes it; others want the hub's word to be the last thing on the wire.
+            tokio::time::sleep(keep_reading).await;
+            let _ = read; // dropped here, which closes the connection
+        })
+    }
+
+    fn terminal_argv() -> Vec<String> {
+        vec!["/usr/bin/touch".to_owned(), "/tmp/probe".to_owned()]
+    }
+
+    #[tokio::test]
+    async fn a_terminal_that_closes_without_an_answer_is_not_a_success() {
+        // A refusal, a crash, and a dropped event are the same thing from here. Reporting `Ok`
+        // made a refused command look like it had run, which is what made the smoke flake
+        // (issue #44).
+        let dir = tempfile::tempdir().unwrap();
+        let server = fake_admin(dir.path(), Vec::new(), std::time::Duration::from_millis(50)).await;
+        let result = run_pty(dir.path(), "m-1", "/tmp", None, &terminal_argv()).await;
+        let _ = server.await;
+        let error = result.expect_err("a terminal that said nothing was reported as success");
+        assert!(
+            error.message().contains("did not run"),
+            "the error did not say the command never ran: {}",
+            error.message()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_terminal_that_reports_a_failed_command_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = fake_admin(
+            dir.path(),
+            vec![r#"{"event":"closed","exit_code":3}"#.to_owned()],
+            std::time::Duration::from_millis(50),
+        )
+        .await;
+        let result = run_pty(dir.path(), "m-1", "/tmp", None, &terminal_argv()).await;
+        let _ = server.await;
+        let error = result.expect_err("exit status 3 was reported as success");
+        assert!(error.message().contains('3'), "{}", error.message());
+    }
+
+    #[tokio::test]
+    async fn a_refusal_reaches_the_client_before_the_connection_closes() {
+        // The client asks to close the terminal the moment its input ends, and that write can fail
+        // once the hub has gone. The reader used to stop there and drop the refusal it had not read
+        // yet; it must keep reading to the end of the connection.
+        let dir = tempfile::tempdir().unwrap();
+        let server = fake_admin(
+            dir.path(),
+            vec![
+                r#"{"event":"rejected","code":"policy_denied","message":"this command needs a per-action approval"}"#
+                    .to_owned(),
+            ],
+            std::time::Duration::from_millis(200),
+        )
+        .await;
+        let result = run_pty(dir.path(), "m-1", "/tmp", None, &terminal_argv()).await;
+        let _ = server.await;
+        let error = result.expect_err("a refusal was reported as success");
+        assert!(
+            error.message().contains("approval"),
+            "the refusal was lost: {}",
+            error.message()
+        );
+    }
 
     #[test]
     fn a_month_is_seven_characters_and_the_month_a_second_falls_in_is_its_first_seven() {
