@@ -38,6 +38,7 @@ An ADR records one decision, its context, and its consequences. A decision that 
 | [0029](0029-mobile-track-dropped.md) | The mobile track is dropped for this version because no host here can build a client | accepted |
 | [0030](0030-native-desktop-app.md) | The desktop application is in scope, and it is native Rust without a webview | accepted |
 | [0031](0031-mobile-clients-are-unverified.md) | The mobile clients exist as code and build configuration, and no artefact has been produced or run | accepted; configured, not executed |
+| [0032](0032-a-loopback-peer-is-the-owner-on-the-chat-route.md) | A loopback peer is the owner on the chat route | accepted |
 
 ## Format
 

@@ -12833,6 +12833,65 @@ is gone is handled and not tested, and cgroup thaw on resume is not wired becaus
 cgroup yet. A resumed job keeps the revoked egress: restoring a network is a separate decision, and the
 conservative direction is the one an operator can see.
 
+#### 7.49.195 The chat that had no key
+
+The Chat surface was the last of the five with an empty body, and it could not be filled: the window
+has no API key, `POST /v1/chat/completions` demanded one, and nothing in the desktop minted keys.
+
+**The refusal was real, not a missing form.** `authenticate` reads a bearer token, and a token is a
+row in `api_keys` with a hash, a model scope, a project, and a rate limit. A window that made one up
+would be rejected; a window that was handed one would need a key file beside the master key, with
+its own mode, its own rotation, and its own story for a lost value. [ADR 0022](../decisions/0022-first-run-setup.md)
+had already refused a key file for the first run.
+
+**The decision is the peer, not the key.** [ADR 0032](../decisions/0032-a-loopback-peer-is-the-owner-on-the-chat-route.md)
+makes a loopback peer with *no* `Authorization` header the installation's owner on the chat route and
+nowhere else. `authenticate_chat` tries a key first, so a wrong key from a local process is refused
+rather than upgraded; then, and only when the peer is loopback, it reads the owner through
+`bootstrap::current_owner`. A hub with no owner has nobody to attribute to, so the answer is the same
+`401` a missing key always earned. The audit row carries `authentication: "key"` or `"loopback"`, so a
+local request is legible in the chain as one.
+
+**What the trust buys, and what it costs.** The window can send a prompt without a key command. On a
+machine with other local accounts, any account that can reach the loopback port can spend the owner's
+tokens — the same boundary `POST /rename` already drew, and the one the desktop was asked to pay. A
+hub started for a network keeps its key requirement on every request, including one that arrives on
+loopback, because the fallback reads the owner and a served hub's owner is not a process.
+
+**The surface.** `chat-rows` is a model of `{role, text, mine}`, `chat-busy` stops a double send, and
+`chat-message` is the sentence a refusal gives. The conversation is held in the window and sent whole
+with each prompt, so a follow-up keeps its context. A refusal pops the question it could not answer,
+because an error is not a turn. The tests found a race on the way: `complete_setup` posted before the
+hub had bound, which `rename` and `chat` already avoided by waiting on `/setup`; it waits now.
+
+#### 7.49.196 The three surfaces that had nothing to show
+
+Security, Teams, and Secrets were empty panels, and the reason was the same one Chat had: every read
+they needed lives on `/admin/`, which asks for an admin key.
+
+**A prefix, not a widening.** `WINDOW_PATH_PREFIX` is `/window/`, answered by `window_view`: it accepts
+`GET` and nothing else, refuses a peer that is not loopback, refuses a name with a slash so the prefix
+cannot walk to another route, and then calls the *same* `admin_api::route` the admin page calls. The
+two cannot disagree, and the admin surface's one write — adding a provider, which needs a setup token —
+is not reachable through it. Approvals and secret requests stay on their own routes, where the
+authority is a person's.
+
+**What each surface says.** Security is the counts and the two facts that stop work: machines and how
+many are active, open jobs, the audit chain's length and head, the fleet hold with its reason, the
+provider in use, and a named row when a provider is stored and not in use (the consequence §7.49.184
+made visible, now visible in the window). Teams is one line per team with its members, invitations,
+and roles. Secrets is the providers a machine may ask with their last health, and every request
+waiting for a person, with the machine, the job, the field, and the wait.
+
+**No value crosses this surface.** The admin `secrets` answer already held no credential, and
+`surfaces::secrets` adds nothing; the test that proves it asserts the sealed value and the plaintext
+are absent from the body, and the window draws only fields the hub named.
+
+**A surface is read when it is chosen.** The click calls `page-chosen`, and the read runs on its own
+thread, so a person who never opens Secrets costs one read fewer and the answer is as fresh as the
+click. Empty is a line and not a blank panel: a fleet with no machines, no teams, or no providers is a
+fact the owner needs, and a blank surface reads as a failure to load.
+
 #### 7.49.194 The hundred milliseconds that were not enough
 
 The gate failed on code that was correct, in a test about secret files:

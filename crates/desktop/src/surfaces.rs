@@ -1,0 +1,350 @@
+//! Turns the hub's read-only answers into the lines a surface draws.
+//!
+//! The hub owns every fact here; this module only chooses what is worth a line and how to say it.
+//! Nothing is computed that the hub did not answer, so a surface cannot disagree with the admin
+//! page about the same installation.
+
+use serde_json::Value;
+
+use crate::PanelRow;
+
+/// A JSON number, or zero when the field is absent.
+fn count(value: &Value) -> u64 {
+    value.as_u64().unwrap_or(0)
+}
+
+/// A JSON string, or a dash when the field is absent or empty.
+fn text(value: Option<&Value>) -> String {
+    value
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .unwrap_or("—")
+        .to_owned()
+}
+
+/// The shape of a size and what it counts: `3 machines`, `1 machine`.
+fn plural(value: u64, one: &str, many: &str) -> String {
+    if value == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{value} {many}")
+    }
+}
+
+/// The security surface: what the fleet is, and whether the hub is serving what it was set up with.
+///
+/// Every line is a count or a name the hub answered. A count of zero is a line too: a fleet with no
+/// machines is a fact the owner needs, and an empty surface would look like a failure to load.
+#[must_use]
+pub fn security(status: &Value) -> Vec<PanelRow> {
+    let mut rows = Vec::new();
+    if !status.is_object() {
+        return rows;
+    }
+    let machines = &status["machines"];
+    rows.push(PanelRow {
+        title: "Machines".into(),
+        detail: format!(
+            "{} enrolled, {} active",
+            count(&machines["total"]),
+            count(&machines["active"])
+        )
+        .into(),
+    });
+    rows.push(PanelRow {
+        title: "Open jobs".into(),
+        detail: plural(
+            count(&status["jobs"]["open"]),
+            "queued or running",
+            "queued or running",
+        )
+        .into(),
+    });
+    let audit = &status["audit"];
+    rows.push(PanelRow {
+        title: "Audit chain".into(),
+        detail: format!(
+            "{} rows, head {}",
+            count(&audit["rows"]),
+            text(audit.get("head_hash"))
+                .chars()
+                .take(12)
+                .collect::<String>()
+        )
+        .into(),
+    });
+
+    // A hold is the one line that stops work, so it is said in the sentence that carries the reason.
+    let hold = &status["fleet_hold"];
+    rows.push(PanelRow {
+        title: "Fleet hold".into(),
+        detail: if hold.is_null() {
+            "not held".to_owned()
+        } else {
+            format!(
+                "held since {}: {}",
+                count(&hold["since"]),
+                text(hold.get("reason"))
+            )
+        }
+        .into(),
+    });
+
+    let provider = &status["provider"];
+    let running = &provider["running"];
+    rows.push(PanelRow {
+        title: "Model provider".into(),
+        detail: if running.is_null() {
+            "none in use: this hub answers no model request".to_owned()
+        } else {
+            format!(
+                "{} asking {}",
+                text(running.get("base_url")),
+                text(running.get("model"))
+            )
+        }
+        .into(),
+    });
+    // The stored provider is the one that would be used after a restart. When it differs, the
+    // surfaces say so, because otherwise the window and the store disagree in silence (ADR 0022).
+    if provider["restart_needed"] == Value::Bool(true) {
+        rows.push(PanelRow {
+            title: "Restart to use the stored provider".into(),
+            detail: format!(
+                "{} is stored and not in use; the hub reads its provider once, when it starts",
+                text(provider["stored"].get("name"))
+            )
+            .into(),
+        });
+    }
+
+    let lease = &status["hub_lease"];
+    if !lease.is_null() {
+        rows.push(PanelRow {
+            title: "Hub lease".into(),
+            detail: format!(
+                "{} holds epoch {}, {} held",
+                text(lease.get("holder")),
+                count(&lease["epoch"]),
+                plural(count(&lease["jobs_held"]), "job", "jobs")
+            )
+            .into(),
+        });
+    }
+    rows
+}
+
+/// The teams surface: one line per team, with what the hub says it holds.
+#[must_use]
+pub fn teams(answer: &Value) -> Vec<PanelRow> {
+    let Some(teams) = answer["teams"].as_array() else {
+        return Vec::new();
+    };
+    if teams.is_empty() {
+        return vec![PanelRow {
+            title: "No teams yet".into(),
+            detail: "A team is created from the hub's command line, `aerie-hub team create`."
+                .into(),
+        }];
+    }
+    teams
+        .iter()
+        .map(|team| {
+            let members = team["members"].as_array().map_or(0, Vec::len);
+            let invitations = team["invitations"].as_array().map_or(0, Vec::len);
+            let roles = team["roles"].as_array().map_or(0, Vec::len);
+            PanelRow {
+                title: text(team.get("name")).into(),
+                detail: format!(
+                    "{}, {}, {}",
+                    plural(members as u64, "member", "members"),
+                    plural(invitations as u64, "invitation", "invitations"),
+                    plural(roles as u64, "role", "roles")
+                )
+                .into(),
+            }
+        })
+        .collect()
+}
+
+/// The secrets surface: the providers a machine may ask, and the requests waiting for a person.
+///
+/// A pending request is the one thing on this surface somebody has to act on, so it is a line of
+/// its own with what was asked and where. The answer never carries a value, and this does not
+/// pretend to: the command that answers the request is on the hub's terminal.
+#[must_use]
+pub fn secrets(answer: &Value) -> Vec<PanelRow> {
+    let mut rows = Vec::new();
+    if let Some(providers) = answer["providers"].as_array() {
+        if providers.is_empty() {
+            rows.push(PanelRow {
+                title: "No secret providers".into(),
+                detail:
+                    "A machine can ask nothing until one is added with `aerie-hub secrets add`."
+                        .into(),
+            });
+        }
+        for provider in providers {
+            let health = &provider["health"];
+            let health_text = if health.is_null() {
+                "never checked".to_owned()
+            } else {
+                format!(
+                    "last check {}",
+                    text(health.get("status")).replace('_', " ")
+                )
+            };
+            rows.push(PanelRow {
+                title: format!(
+                    "{} ({}{})",
+                    text(provider.get("name")),
+                    text(provider.get("kind")),
+                    if provider["enabled"] == Value::Bool(true) {
+                        ""
+                    } else {
+                        ", disabled"
+                    }
+                )
+                .into(),
+                detail: format!(
+                    "{} · {} · {}",
+                    text(provider.get("host")),
+                    plural(
+                        count(&provider["rate_limit_per_min"]),
+                        "request a minute",
+                        "requests a minute"
+                    ),
+                    health_text
+                )
+                .into(),
+            });
+        }
+    }
+    let requests = answer["requests"].as_array().cloned().unwrap_or_default();
+    if requests.is_empty() && !rows.is_empty() {
+        rows.push(PanelRow {
+            title: "Nothing waiting".into(),
+            detail: "No machine is waiting for a secret.".into(),
+        });
+    }
+    for request in &requests {
+        rows.push(PanelRow {
+            title: format!("Waiting: {}", text(request.get("purpose"))).into(),
+            detail: format!(
+                "{} on {} for job {} · {}, {}",
+                text(request.get("field")),
+                text(request.get("machine")),
+                text(request.get("job")),
+                text(request.get("scope")),
+                plural(count(&request["waiting_secs"]), "second", "seconds")
+            )
+            .into(),
+        });
+    }
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn details(rows: &[PanelRow]) -> String {
+        rows.iter()
+            .map(|row| format!("{}: {}", row.title, row.detail))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn the_security_surface_says_what_the_fleet_is() {
+        let status = json!({
+            "machines": { "total": 2, "active": 1 },
+            "jobs": { "open": 1 },
+            "audit": { "rows": 42, "head_hash": "abcdef0123456789" },
+            "fleet_hold": null,
+            "hub_lease": { "holder": "hub-a", "epoch": 3, "jobs_held": 1 },
+            "provider": { "running": null, "stored": null, "restart_needed": false },
+        });
+        let rows = security(&status);
+        let text = details(&rows);
+        assert!(text.contains("2 enrolled, 1 active"), "{text}");
+        assert!(text.contains("1 queued or running"), "{text}");
+        assert!(text.contains("42 rows, head abcdef012345"), "{text}");
+        assert!(text.contains("Fleet hold: not held"), "{text}");
+        assert!(text.contains("hub-a holds epoch 3, 1 job held"), "{text}");
+        assert!(
+            text.contains("none in use"),
+            "a hub with no provider says so: {text}"
+        );
+    }
+
+    #[test]
+    fn a_stored_provider_that_is_not_in_use_is_named() {
+        let status = json!({
+            "machines": { "total": 0, "active": 0 },
+            "jobs": { "open": 0 },
+            "audit": { "rows": 0, "head_hash": null },
+            "fleet_hold": { "reason": "an operator stopped the fleet", "since": 1700000000 },
+            "hub_lease": null,
+            "provider": {
+                "running": { "base_url": "http://old/v1", "model": "a" },
+                "stored": { "name": "default", "base_url": "http://new/v1", "model": "b" },
+                "restart_needed": true,
+            },
+        });
+        let text = details(&security(&status));
+        assert!(
+            text.contains("held since 1700000000: an operator stopped the fleet"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Restart to use the stored provider"),
+            "{text}"
+        );
+        assert!(text.contains("default is stored and not in use"), "{text}");
+    }
+
+    #[test]
+    fn the_team_surface_counts_members_invitations_and_roles() {
+        let answer = json!({ "teams": [
+            { "name": "Lab", "members": [{}, {}], "invitations": [{}], "roles": [{}, {}, {}] },
+        ]});
+        let text = details(&teams(&answer));
+        assert!(
+            text.contains("Lab: 2 members, 1 invitation, 3 roles"),
+            "{text}"
+        );
+
+        let empty = teams(&json!({ "teams": [] }));
+        assert_eq!(empty.len(), 1);
+        assert!(empty[0].title.as_str().contains("No teams yet"));
+    }
+
+    #[test]
+    fn the_secret_surface_names_a_waiting_request_and_no_value() {
+        let answer = json!({
+            "providers": [{
+                "name": "vault", "kind": "vault", "enabled": true, "host": "127.0.0.1:8200",
+                "rate_limit_per_min": 30, "health": { "status": "ok" },
+            }],
+            "requests": [{
+                "lease": "l-1", "machine": "m-1", "job": "job-1", "reference": "secret://vault/db",
+                "scope": "fd", "field": "AERIE_SECRET_FD",
+                "purpose": "the migration needs the database password", "waiting_secs": 90,
+            }],
+        });
+        let text = details(&secrets(&answer));
+        assert!(text.contains("vault (vault)"), "{text}");
+        assert!(text.contains("127.0.0.1:8200"), "{text}");
+        assert!(
+            text.contains("Waiting: the migration needs the database password"),
+            "{text}"
+        );
+        assert!(
+            text.contains("AERIE_SECRET_FD on m-1 for job job-1 · fd, 90 seconds"),
+            "{text}"
+        );
+    }
+}

@@ -7,7 +7,22 @@
 // below 600 logical pixels the header's row of surfaces becomes a bottom bar, the padding and type
 // shrink, and a hub address field appears, because a phone cannot host the hub (ADR 0031).
 
-import { LineEdit, Button } from "std-widgets.slint";
+import { LineEdit, Button, ScrollView } from "std-widgets.slint";
+
+// One message in the conversation as the window draws it. The role is the label ("You" or
+// "Aerie") and `mine` says which side of the column it belongs to, so the surface never has to
+// parse what it was given.
+export struct ChatRow {
+    role: string,
+    text: string,
+    mine: bool,
+}
+
+// One line of a read-only surface: what it is, and what the hub says about it.
+export struct PanelRow {
+    title: string,
+    detail: string,
+}
 
 export component AppWindow inherits Window {
     title: root.app-name;
@@ -49,6 +64,28 @@ export component AppWindow inherits Window {
     // Asks the endpoint which models it serves, so the list is discovered rather than typed.
     callback discover(base-url: string, api-key: string);
 
+    // The conversation. The window holds it in memory and sends the whole thing with each prompt,
+    // so the provider sees the context that the person sees.
+    in-out property <[ChatRow]> chat-rows: [];
+    in-out property <string> chat-prompt: "";
+    // True while a reply is on its way, so the box cannot send twice.
+    in-out property <bool> chat-busy: false;
+    // A refusal from the hub, or why the reply did not arrive.
+    in-out property <string> chat-message: "";
+    callback chat-send(prompt: string);
+
+    // The read-only surfaces. The hub answers each of them over its window prefix, and the window
+    // draws what it is given: nothing here is a control, so a surface cannot act on a value it
+    // shows (ADR 0032).
+    in-out property <[PanelRow]> security-rows: [];
+    in-out property <string> security-message: "";
+    in-out property <[PanelRow]> teams-rows: [];
+    in-out property <string> teams-message: "";
+    in-out property <[PanelRow]> secrets-rows: [];
+    in-out property <string> secrets-message: "";
+    // The surface that was chosen, so the window can ask the hub for its rows.
+    callback page-chosen(page: int);
+
     // A phone in portrait is 360 to 430 logical pixels wide. 600 leaves room for a small tablet
     // to keep the desktop header, and no element below depends on a fixed width.
     property <bool> compact: self.width < 600px;
@@ -89,7 +126,10 @@ export component AppWindow inherits Window {
                         vertical-alignment: center;
                     }
                     TouchArea {
-                        clicked => { page = idx; }
+                        clicked => {
+                            page = idx;
+                            root.page-chosen(idx);
+                        }
                     }
                 }
             }
@@ -239,6 +279,181 @@ export component AppWindow inherits Window {
                     }
                 }
 
+                // The conversation. A prompt goes to the hub this window started, and the reply is
+                // drawn beside it. The whole conversation is sent each time, so a follow-up keeps
+                // its context.
+                if page == 1 : VerticalLayout {
+                    spacing: 12px;
+
+                    if root.chat-rows.length == 0 : Text {
+                        text: "Send a prompt to start the conversation.";
+                        color: #9aa4b2;
+                        font-size: 14px;
+                        wrap: word-wrap;
+                    }
+
+                    ScrollView {
+                        // The pane takes what the window has left, because the outer column packs
+                        // its children from the top and would otherwise leave the transcript small.
+                        height: max(240px, root.height - (compact ? 348px : 320px));
+
+                        VerticalLayout {
+                            // Children keep their preferred height: without this the rows split the
+                            // pane's height between them and one short message fills the window.
+                            alignment: start;
+                            spacing: 8px;
+
+                            for row[i] in root.chat-rows : Rectangle {
+                                border-radius: 8px;
+                                background: row.mine ? #2b313b : #1b1f26;
+                                VerticalLayout {
+                                    padding: 12px;
+                                    spacing: 4px;
+                                    Text {
+                                        text: row.role;
+                                        color: #9aa4b2;
+                                        font-size: 12px;
+                                    }
+                                    Text {
+                                        text: row.text;
+                                        color: #e8eaed;
+                                        font-size: 15px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        LineEdit {
+                            text <=> root.chat-prompt;
+                            min-height: root.field-height;
+                            horizontal-stretch: 1;
+                            placeholder-text: root.chat-busy ? "Waiting for Aerie…" : "Ask Aerie";
+                            accepted => { root.chat-send(root.chat-prompt); }
+                        }
+                        Button {
+                            text: root.chat-busy ? "Sending…" : "Send";
+                            enabled: !root.chat-busy && root.chat-prompt != "";
+                            clicked => { root.chat-send(root.chat-prompt); }
+                        }
+                    }
+
+                    if root.chat-message != "" : Text {
+                        text: root.chat-message;
+                        color: #e8b4b4;
+                        font-size: 14px;
+                        wrap: word-wrap;
+                    }
+                }
+
+                // The three read-only surfaces. Each is a list the hub answers, drawn as it is
+                // given: there is no control on any of them, because the authority for a change is
+                // a person at a terminal and not a window (ADR 0032).
+                if page == 2 : VerticalLayout {
+                    spacing: 8px;
+                    if root.security-rows.length == 0 && root.security-message == "" : Text {
+                        text: "Reading the hub…";
+                        color: #9aa4b2;
+                        font-size: 14px;
+                    }
+                    for row[i] in root.security-rows : Rectangle {
+                        border-radius: 8px;
+                        background: #1b1f26;
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 4px;
+                            Text {
+                                text: row.title;
+                                color: #e8eaed;
+                                font-size: 15px;
+                            }
+                            Text {
+                                text: row.detail;
+                                color: #9aa4b2;
+                                font-size: 13px;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                    if root.security-message != "" : Text {
+                        text: root.security-message;
+                        color: #e8b4b4;
+                        font-size: 14px;
+                        wrap: word-wrap;
+                    }
+                }
+
+                if page == 3 : VerticalLayout {
+                    spacing: 8px;
+                    if root.teams-rows.length == 0 && root.teams-message == "" : Text {
+                        text: "Reading the hub…";
+                        color: #9aa4b2;
+                        font-size: 14px;
+                    }
+                    for row[i] in root.teams-rows : Rectangle {
+                        border-radius: 8px;
+                        background: #1b1f26;
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 4px;
+                            Text {
+                                text: row.title;
+                                color: #e8eaed;
+                                font-size: 15px;
+                            }
+                            Text {
+                                text: row.detail;
+                                color: #9aa4b2;
+                                font-size: 13px;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                    if root.teams-message != "" : Text {
+                        text: root.teams-message;
+                        color: #e8b4b4;
+                        font-size: 14px;
+                        wrap: word-wrap;
+                    }
+                }
+
+                if page == 4 : VerticalLayout {
+                    spacing: 8px;
+                    if root.secrets-rows.length == 0 && root.secrets-message == "" : Text {
+                        text: "Reading the hub…";
+                        color: #9aa4b2;
+                        font-size: 14px;
+                    }
+                    for row[i] in root.secrets-rows : Rectangle {
+                        border-radius: 8px;
+                        background: #1b1f26;
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 4px;
+                            Text {
+                                text: row.title;
+                                color: #e8eaed;
+                                font-size: 15px;
+                            }
+                            Text {
+                                text: row.detail;
+                                color: #9aa4b2;
+                                font-size: 13px;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                    if root.secrets-message != "" : Text {
+                        text: root.secrets-message;
+                        color: #e8b4b4;
+                        font-size: 14px;
+                        wrap: word-wrap;
+                    }
+                }
+
                 if compact : VerticalLayout {
                     spacing: 4px;
                     Text {
@@ -287,7 +502,10 @@ export component AppWindow inherits Window {
                         wrap: word-wrap;
                     }
                     TouchArea {
-                        clicked => { page = idx; }
+                        clicked => {
+                            page = idx;
+                            root.page-chosen(idx);
+                        }
                     }
                 }
             }

@@ -15,6 +15,8 @@ slint::include_modules!();
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod hub;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod surfaces;
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::path::Path;
@@ -74,6 +76,8 @@ pub fn run() -> Result<(), slint::PlatformError> {
         let address = Arc::new(Mutex::new(String::new()));
         start_own_hub(&window, &data_dir, &address);
         wire_setup(&window, &data_dir, &address);
+        wire_chat(&window, &address);
+        wire_surfaces(&window, &address);
     }
     window.run()
 }
@@ -217,6 +221,173 @@ fn refresh(window: &AppWindow, address: &str, data_dir: &Path) {
         }
         Err(error) => {
             window.set_status_line(format!("the hub did not answer: {error}").into());
+        }
+    }
+}
+
+/// Connects the chat surface to the hub this window started.
+///
+/// The conversation is kept here, in memory, and the whole of it goes with each prompt so a
+/// follow-up keeps its context. The send runs on a thread of its own, because a model reply takes
+/// seconds and the window has to stay open and busy while it arrives. No key is sent: the hub
+/// answers a loopback peer as the owner (ADR 0032).
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn wire_chat(window: &AppWindow, slot: &Arc<Mutex<String>>) {
+    let history = Arc::new(Mutex::new(Vec::<hub::ChatMessage>::new()));
+    window.on_chat_send({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let history = Arc::clone(&history);
+        move |prompt| {
+            let text = prompt.trim().to_owned();
+            if text.is_empty() {
+                return;
+            }
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            if window.get_chat_busy() {
+                return;
+            }
+            history
+                .lock()
+                .expect("the conversation lock")
+                .push(hub::ChatMessage {
+                    role: "user",
+                    content: text.clone(),
+                });
+            window.set_chat_prompt(slint::SharedString::default());
+            window.set_chat_message(slint::SharedString::default());
+            window.set_chat_busy(true);
+            paint_chat(&window, &history);
+
+            let address = slot.lock().expect("the address lock").clone();
+            let weak = weak.clone();
+            let history = Arc::clone(&history);
+            std::thread::spawn(move || {
+                let messages = history.lock().expect("the conversation lock").clone();
+                let outcome = block_on(hub::chat(&address, &messages));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    {
+                        let mut history = history.lock().expect("the conversation lock");
+                        match &outcome {
+                            // The reply is part of the conversation, so the next prompt sends what
+                            // the provider just said as well as what the person did.
+                            Ok(reply) => history.push(hub::ChatMessage {
+                                role: "assistant",
+                                content: reply.clone(),
+                            }),
+                            // A refusal is not a turn: the question stays in the transcript, and
+                            // the reply is dropped so the conversation is not advanced by an error.
+                            Err(_) => {
+                                history.pop();
+                            }
+                        }
+                    }
+                    window.set_chat_busy(false);
+                    if let Err(error) = &outcome {
+                        window.set_chat_message(error.message().into());
+                        window.set_chat_prompt(text.into());
+                    }
+                    paint_chat(&window, &history);
+                });
+            });
+        }
+    });
+}
+
+/// Draws the conversation as it stands.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_chat(window: &AppWindow, history: &Arc<Mutex<Vec<hub::ChatMessage>>>) {
+    let rows: Vec<ChatRow> = history
+        .lock()
+        .expect("the conversation lock")
+        .iter()
+        .map(|message| {
+            let mine = message.role == "user";
+            ChatRow {
+                role: if mine { "You" } else { "Aerie" }.into(),
+                text: message.content.clone().into(),
+                mine,
+            }
+        })
+        .collect();
+    window.set_chat_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+}
+
+/// Connects the three read-only surfaces to the hub.
+///
+/// A surface is read when it is chosen, not when the window opens: a person who never opens Secrets
+/// costs one read fewer, and the answer is as fresh as the click. The reads run on a thread of their
+/// own for the same reason the chat does.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn wire_surfaces(window: &AppWindow, slot: &Arc<Mutex<String>>) {
+    window.on_page_chosen({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move |page| {
+            // Status and Chat have their own state and their own wiring; only the three reads are
+            // asked for here.
+            if !(2..=4).contains(&page) {
+                return;
+            }
+            let address = slot.lock().expect("the address lock").clone();
+            if address.is_empty() {
+                return;
+            }
+            let weak = weak.clone();
+            std::thread::spawn(move || {
+                let outcome = block_on(async {
+                    let rows = match page {
+                        2 => {
+                            let status = hub::window_view(&address, "status").await?;
+                            surfaces::security(&status)
+                        }
+                        3 => {
+                            let answer = hub::window_view(&address, "teams").await?;
+                            surfaces::teams(&answer)
+                        }
+                        _ => {
+                            let answer = hub::window_view(&address, "secrets").await?;
+                            surfaces::secrets(&answer)
+                        }
+                    };
+                    Ok::<_, aerie_core::AerieError>(rows)
+                });
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    match outcome {
+                        Ok(rows) => paint_surface(&window, page, &rows, ""),
+                        Err(error) => paint_surface(&window, page, &[], error.message()),
+                    }
+                });
+            });
+        }
+    });
+}
+
+/// Draws one read-only surface, or the sentence that says why it is empty.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_surface(window: &AppWindow, page: i32, rows: &[PanelRow], message: &str) {
+    let model = slint::ModelRc::new(slint::VecModel::from(rows.to_vec()));
+    let message: slint::SharedString = message.into();
+    match page {
+        2 => {
+            window.set_security_rows(model);
+            window.set_security_message(message);
+        }
+        3 => {
+            window.set_teams_rows(model);
+            window.set_teams_message(message);
+        }
+        _ => {
+            window.set_secrets_rows(model);
+            window.set_secrets_message(message);
         }
     }
 }

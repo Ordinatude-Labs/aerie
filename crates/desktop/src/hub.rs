@@ -252,6 +252,10 @@ pub async fn first_run_token(data_dir: &Path, holder: &str) -> Result<String> {
 ///
 /// Returns [`aerie_core::AerieError`] when the request cannot be made, or the hub refuses it.
 pub async fn complete_setup(address: &str, token: &str, form: &SetupForm) -> Result<()> {
+    // The server binds on its own thread, so a submit that arrives before it listens would be a
+    // connection refusal rather than an answer. Waiting on the setup route is the same wait the
+    // rename and the chat use.
+    setup_state(address).await?;
     let target = aerie_hub::http::Target::parse(address)?;
     let body = serde_json::json!({
         "name": form.name,
@@ -304,6 +308,93 @@ pub async fn rename(address: &str, name: &str) -> Result<String> {
     let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
         .map_err(|e| aerie_core::AerieError::Storage(format!("the rename answer: {e}")))?;
     Ok(parsed["name"].as_str().unwrap_or(name).to_owned())
+}
+
+/// One message in the window's conversation, in the shape the chat route takes.
+///
+/// The window holds the conversation in memory: this is a composer, and the hub keeps the record
+/// when a conversation is stored. Nothing here is written to disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatMessage {
+    /// `user` or `assistant`.
+    pub role: &'static str,
+    /// What was said.
+    pub content: String,
+}
+
+/// Sends the conversation so far and returns the reply.
+///
+/// No key is sent. The hub the window started answers a loopback peer as the installation's owner,
+/// which is what makes the window usable without a key command (ADR 0032). A hub that refuses says
+/// so in a sentence, and that sentence is what the surface draws.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the request cannot be made, or the hub refuses it.
+pub async fn chat(address: &str, messages: &[ChatMessage]) -> Result<String> {
+    // Waits for the hub without a sleep, the way the rename does.
+    setup_state(address).await?;
+    let target = aerie_hub::http::Target::parse(address)?;
+    let body = serde_json::json!({
+        "model": "aerie",
+        "messages": messages
+            .iter()
+            .map(|message| serde_json::json!({ "role": message.role, "content": message.content }))
+            .collect::<Vec<_>>(),
+    });
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|e| aerie_core::AerieError::Invalid(format!("the conversation: {e}")))?;
+    let request = aerie_hub::http::post_request(
+        &target,
+        aerie_hub::api::CHAT_PATH,
+        &[],
+        "application/json",
+        &bytes,
+    )?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the chat answer: {e}")))?;
+    // A provider that returns no content is not a reply, and an empty bubble would look like one.
+    match parsed["choices"][0]["message"]["content"].as_str() {
+        Some(reply) if !reply.is_empty() => Ok(reply.to_owned()),
+        _ => Err(aerie_core::AerieError::Storage(
+            "the hub answered with no reply".to_owned(),
+        )),
+    }
+}
+
+/// Reads one of the hub's read-only surfaces for the window.
+///
+/// The window is not an administrator and holds no key: the hub answers a loopback peer on its
+/// `/window/` prefix, which is a read and only a read (ADR 0032). The name is one of the admin
+/// reads, and the answer is that read's body unchanged, so a surface here cannot show something the
+/// admin page would not.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the request cannot be made, or the hub refuses it.
+pub async fn window_view(address: &str, surface: &str) -> Result<serde_json::Value> {
+    setup_state(address).await?;
+    let target = aerie_hub::http::Target::parse(address)?;
+    let path = format!("{}{surface}", aerie_hub::api::WINDOW_PATH_PREFIX);
+    // A surface name is one segment; anything else is not a surface the hub serves.
+    if surface.is_empty() || surface.contains('/') {
+        return Err(aerie_core::AerieError::Invalid(format!(
+            "{surface} is not a hub surface"
+        )));
+    }
+    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the {surface} answer: {e}")))
 }
 
 /// The first-run answers, as the window collected them.

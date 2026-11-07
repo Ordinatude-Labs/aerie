@@ -39,7 +39,7 @@ use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
 /// The chat path. A request to another path is not found.
-const CHAT_PATH: &str = "/v1/chat/completions";
+pub const CHAT_PATH: &str = "/v1/chat/completions";
 
 /// The embedding path.
 const EMBEDDINGS_PATH: &str = "/v1/embeddings";
@@ -137,6 +137,11 @@ const CORS_MAX_AGE: &str = "600";
 /// This matches the hint that the key row stores. The full token never reaches
 /// the audit log.
 const API_KEY_HINT_CHARS: usize = 12;
+
+/// The bucket name the rate limiter uses for a loopback caller, which holds no key row.
+///
+/// The audit row names the same value, so a local request is legible as one (ADR 0032).
+const LOOPBACK_KEY_ID: &str = "loopback";
 
 /// The listener options that the command line sets.
 #[derive(Clone, Debug, Default)]
@@ -239,6 +244,15 @@ pub trait Api: Send + Sync {
     /// Returns the caller for a token, or `None` when the token is not valid.
     fn caller_for_token(&self, token: &str) -> impl Future<Output = Result<Option<Caller>>> + Send;
 
+    /// Returns the caller a loopback peer is trusted as, or `None` when it is not trusted.
+    ///
+    /// This is the owner of a hub that has one, and it is the answer for a request with no bearer
+    /// token from the machine the hub runs on (ADR 0032). The default trusts nobody, which is what
+    /// a test state wants.
+    fn caller_for_loopback(&self) -> impl Future<Output = Result<Option<Caller>>> + Send {
+        async { Ok(None) }
+    }
+
     /// Asks one question for an authenticated user and returns the reply with
     /// the token usage that the provider reported.
     fn ask(
@@ -333,6 +347,26 @@ impl Api for Hub {
 
     fn allow_request(&self, key_id: &str) -> bool {
         self.limiter.allow(key_id)
+    }
+
+    async fn caller_for_loopback(&self) -> Result<Option<Caller>> {
+        // The owner is the account the window acts as. A hub with no owner has nobody to attribute
+        // a local request to, so the answer is `None` and the route refuses (ADR 0032).
+        let Ok(owner) = aerie_store::bootstrap::current_owner(&self.pool).await else {
+            return Ok(None);
+        };
+        Ok(Some(Caller {
+            // No key row exists, so the limiter is given a bucket of its own. It is not a key and
+            // is not stored anywhere; the user id is what makes two accounts distinct.
+            key_id: format!("{LOOPBACK_KEY_ID}:{}", owner.user_id),
+            user_id: owner.user_id.to_string(),
+            // A local window is the owner at a terminal: no model list, no machine list, and no
+            // project budget narrow it.
+            models: Vec::new(),
+            machines: Vec::new(),
+            project: None,
+            admin: false,
+        }))
     }
 
     async fn ask(&self, user_id: &str, prompt: &str) -> Result<(String, aerie_llm::TokenUsage)> {
@@ -708,6 +742,12 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAd
             return method_not_allowed("use POST to rename the installation");
         }
         return rename(state, raw, end, peer).await;
+    }
+    if let Some(name) = path.strip_prefix(WINDOW_PATH_PREFIX) {
+        if method != "GET" {
+            return method_not_allowed("the window's view is read only");
+        }
+        return window_view(state, name, peer).await;
     }
     if path.starts_with("/admin/") {
         // One write, and it is not the surface changing its mind: adding a provider needs a setup
@@ -1643,6 +1683,15 @@ async fn open_desktop(
 /// The row for a valid key is written after the work, because it holds the
 /// status that the listener returns. The row never holds the token, the body,
 /// or the prompt.
+/// The prefix of the window's own read-only view of the hub.
+///
+/// The window draws the surfaces a browser draws, so it reads the same answers the admin surface
+/// builds — but it is not an administrator: it has no key and no session. What makes it safe is
+/// that the whole prefix is a read, that it refuses any method but `GET`, and that it answers only
+/// a loopback peer (ADR 0032). A write, an approval, and a secret all stay on their own routes,
+/// where the authority is a person's.
+pub const WINDOW_PATH_PREFIX: &str = "/window/";
+
 /// The route that changes what the installation calls itself.
 ///
 /// The name is drawn in a title and a navigation bar and nothing else: it grants no permission and
@@ -1650,6 +1699,41 @@ async fn open_desktop(
 /// yet has no session to check and an unowned installation should not be rechristened from another
 /// machine. The peer must be loopback, which is where the window that runs this hub already is.
 pub const RENAME_PATH: &str = "/rename";
+
+/// Answers the window's read-only view of one surface.
+///
+/// The name is one of the admin reads — `status`, `teams`, `secrets`, `machines`, `desktops`,
+/// `jobs`, `audit`, `captures` — and the answer is the one the admin surface builds, so the two
+/// cannot disagree. Nothing here writes: the admin surface's one write is not reachable through
+/// this prefix, and a `GET` is the only method the caller accepts.
+async fn window_view<A: Api>(state: &A, name: &str, peer: SocketAddr) -> Response {
+    if !peer.ip().is_loopback() {
+        return error_response(
+            ApiErrorCode::PolicyDenied,
+            "the window reads the hub from the machine it runs on",
+        );
+    }
+    // A name is one segment. A path with a slash is not a surface, and letting it through would let
+    // the prefix reach a route it was not meant to name.
+    if name.is_empty() || name.contains('/') {
+        return error_response(ApiErrorCode::NotFound, "no such window surface");
+    }
+    let Some(pool) = state.pool() else {
+        return error_response(ApiErrorCode::NotFound, "this hub has no window surface");
+    };
+    let path = format!("/admin/{name}");
+    let running = state
+        .running_provider()
+        .map(|(base_url, model)| crate::admin_api::Running::new(base_url, model));
+    match crate::admin_api::route(pool, &path, running.as_ref()).await {
+        Ok(Some(answer)) => json_response(answer.status, &answer.body),
+        Ok(None) => error_response(ApiErrorCode::NotFound, "no such window surface"),
+        Err(error) => {
+            tracing::error!(%error, name, "a window read failed");
+            error_response(ApiErrorCode::Internal, "the read failed")
+        }
+    }
+}
 
 /// Answers a rename.
 async fn rename<A: Api>(state: &A, raw: &[u8], end: usize, peer: SocketAddr) -> Response {
@@ -2001,8 +2085,8 @@ async fn chat<A: Api>(
     if method != "POST" {
         return method_not_allowed("use POST for /v1/chat/completions");
     }
-    let (token, caller) = match authenticate(state, headers, peer, CHAT_PATH).await {
-        Ok(pair) => pair,
+    let (token, authentication, caller) = match authenticate_chat(state, headers, peer).await {
+        Ok(triple) => triple,
         Err(response) => return response,
     };
     // The project is resolved first, because both modes attribute the request to one
@@ -2054,7 +2138,8 @@ async fn chat<A: Api>(
         "api.request",
         &json!({
             "route": CHAT_PATH,
-            "api_key_id": token_hint(&token),
+            "api_key_id": token,
+            "authentication": authentication,
             "user_id": user_id,
             "project": project,
             "status": response.status,
@@ -2775,6 +2860,53 @@ async fn authenticate<A: Api>(
             ))
         }
     }
+}
+
+/// Authenticates one chat request, which a bearer key or a loopback peer may make.
+///
+/// A key is asked for first, so a wrong key from a local process is refused rather than quietly
+/// upgraded to the owner. The second answer is the owner of this installation, and only when no
+/// `Authorization` header was sent at all and the peer is loopback (ADR 0032). The returned string
+/// is what the audit row records as the key hint, and the second value says which answer it was.
+async fn authenticate_chat<A: Api>(
+    state: &A,
+    headers: &[&str],
+    peer: SocketAddr,
+) -> std::result::Result<(String, &'static str, Caller), Response> {
+    if bearer_token(headers).is_some() {
+        let (token, caller) = authenticate(state, headers, peer, CHAT_PATH).await?;
+        return Ok((token_hint(&token), "key", caller));
+    }
+    if peer.ip().is_loopback() {
+        match state.caller_for_loopback().await {
+            Ok(Some(caller)) => {
+                if !state.allow_request(&caller.key_id) {
+                    refuse(state, CHAT_PATH, peer).await;
+                    return Err(error_response(
+                        ApiErrorCode::RateLimitExceeded,
+                        "this window is over its request limit; try again in a minute",
+                    ));
+                }
+                return Ok((LOOPBACK_KEY_ID.to_owned(), "loopback", caller));
+            }
+            // A hub with no owner has nobody to attribute the request to, so the refusal is the one
+            // a missing key always earned.
+            Ok(None) => {}
+            Err(error) => {
+                tracing::error!(%error, "cannot read the owner for a loopback request");
+                refuse(state, CHAT_PATH, peer).await;
+                return Err(error_response(
+                    ApiErrorCode::Internal,
+                    "the owner could not be read",
+                ));
+            }
+        }
+    }
+    refuse(state, CHAT_PATH, peer).await;
+    Err(error_response(
+        ApiErrorCode::InvalidApiKey,
+        "the API key is missing",
+    ))
 }
 
 /// Handles one model discovery request after the CORS decision.
@@ -3712,6 +3844,8 @@ mod tests {
         forward: Option<(String, String)>,
         /// The project a bound key would report, when the test sets one.
         project: Option<String>,
+        /// True when this fake trusts a loopback peer as the owner (ADR 0032).
+        loopback: bool,
     }
 
     /// A provider endpoint on loopback that [`crate::provider::call`] can reach.
@@ -3731,6 +3865,7 @@ mod tests {
                 forward: None,
                 usage: aerie_llm::TokenUsage::default(),
                 project: None,
+                loopback: false,
             }
         }
     }
@@ -3776,6 +3911,20 @@ mod tests {
             };
             let previous = limit.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             previous < 2
+        }
+
+        async fn caller_for_loopback(&self) -> Result<Option<Caller>> {
+            if !self.loopback {
+                return Ok(None);
+            }
+            Ok(Some(Caller {
+                key_id: format!("{LOOPBACK_KEY_ID}:owner-1"),
+                user_id: "owner-1".to_owned(),
+                models: Vec::new(),
+                machines: Vec::new(),
+                project: None,
+                admin: false,
+            }))
         }
 
         async fn ask(
@@ -5534,6 +5683,7 @@ mod tests {
             forward: None,
             usage: aerie_llm::TokenUsage::default(),
             project: None,
+            loopback: false,
         });
         let options = Arc::new(canonical_options(Options::default()).await.unwrap());
         tokio::spawn(serve_listener(listener, Arc::clone(&state), None, options));
@@ -5590,7 +5740,138 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_loopback_peer_with_no_key_is_the_owner() {
+        // The window has no key and must not need one (ADR 0032). The fake answers as the owner,
+        // so the reply is the provider's, and the prompt is recorded against that account.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut fake = Fake::with_reply("the reply");
+        fake.loopback = true;
+        let state = Arc::new(fake);
+        let options = Arc::new(canonical_options(Options::default()).await.unwrap());
+        tokio::spawn(serve_listener(listener, Arc::clone(&state), None, options));
+
+        let (status, body) = send(address, &head("POST", CHAT_PATH, None, BODY.len()), BODY).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["choices"][0]["message"]["content"], "the reply");
+        let prompts = state.prompts.lock().unwrap();
+        assert_eq!(prompts[0].0, "owner-1", "the request was not the owner's");
+    }
+
+    #[tokio::test]
+    async fn a_wrong_key_from_loopback_is_refused_rather_than_upgraded() {
+        // A person who pasted a key should be told the key is wrong, not silently given the
+        // owner's authority.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut fake = Fake::with_reply("the reply");
+        fake.loopback = true;
+        let state = Arc::new(fake);
+        let options = Arc::new(canonical_options(Options::default()).await.unwrap());
+        tokio::spawn(serve_listener(listener, Arc::clone(&state), None, options));
+
+        let (status, body) = send(
+            address,
+            &head("POST", CHAT_PATH, Some(BAD_TOKEN), BODY.len()),
+            BODY,
+        )
+        .await;
+        assert_eq!(status, 401, "{body}");
+        assert!(state.prompts.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_loopback_peer_on_a_hub_with_no_owner_is_refused() {
+        // Nothing to attribute the request to, so the refusal is the one a missing key earns.
+        let fake = Fake::with_reply("the reply");
+        match authenticate_chat(&fake, &[], peer()).await {
+            Err(response) => assert_eq!(response.status, 401),
+            Ok(_) => panic!("a hub with no owner trusted a loopback peer"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_remote_peer_with_no_key_is_refused_even_when_the_owner_exists() {
+        // The trust is the peer address, not the absence of a key: the same request from another
+        // machine is refused.
+        let mut fake = Fake::with_reply("the reply");
+        fake.loopback = true;
+        let remote: SocketAddr = "192.0.2.10:40000".parse().unwrap();
+        match authenticate_chat(&fake, &[], remote).await {
+            Err(response) => {
+                assert_eq!(response.status, 401);
+                let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+                assert_eq!(body["error"]["code"], "invalidapikey");
+            }
+            Ok(_) => panic!("a remote peer was trusted without a key"),
+        }
+    }
+
+    /// A listener over a store with an owner, for the window's read-only view.
+    async fn window_listener() -> (aerie_store::Store, SocketAddr) {
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut state = Fake::with_reply("unused");
+        state.pool = Some(store.pool().clone());
+        let options = Arc::new(canonical_options(Options::default()).await.unwrap());
+        tokio::spawn(serve_listener(listener, Arc::new(state), None, options));
+        (store, address)
+    }
+
+    #[tokio::test]
+    async fn the_window_reads_a_surface_with_no_key_and_nothing_is_written() {
+        // The window is not an administrator and holds no key, but the surfaces it draws are the
+        // same reads the admin page draws (ADR 0032).
+        let (store, address) = window_listener().await;
+        let (status, body) = send(address, &head("GET", "/window/teams", None, 0), b"").await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body["teams"].is_array(), "{body}");
+
+        // The same answer as the admin route, so the two cannot disagree.
+        let admin = crate::admin_api::route(store.pool(), crate::admin_api::TEAMS, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(body, admin.body);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_window_view_refuses_a_write_and_an_unknown_surface() {
+        let (store, address) = window_listener().await;
+        let (status, body) = send(address, &head("POST", "/window/teams", None, 0), b"").await;
+        assert_eq!(status, 405, "{body}");
+
+        let (status, body) = send(address, &head("GET", "/window/nonsense", None, 0), b"").await;
+        assert_eq!(status, 404, "{body}");
+
+        // A name is one segment, so the prefix cannot be used to reach a route it does not name.
+        let (status, _) = send(address, &head("GET", "/window/../v1/models", None, 0), b"").await;
+        assert_eq!(status, 404);
+        store.close().await;
+    }
+
+    #[test]
+    fn the_window_view_is_loopback_only() {
+        // The refusal is the peer address, and it happens before the store is touched, so a remote
+        // caller cannot read the fleet through the window's prefix.
+        let remote: SocketAddr = "192.0.2.10:40000".parse().unwrap();
+        let fake = Fake::with_reply("unused");
+        let response = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(window_view(&fake, "status", remote));
+        assert_eq!(response.status, 403);
+    }
+
+    #[tokio::test]
     async fn a_request_without_a_key_is_refused() {
+        // The same refusal as before the loopback trust existed, because this fake has no owner
+        // to attribute a local request to.
         let (address, _) = start().await;
         let (status, body) = send(address, &head("POST", CHAT_PATH, None, BODY.len()), BODY).await;
         assert_eq!(status, 401);
@@ -5725,6 +6006,7 @@ mod tests {
             )),
             usage: aerie_llm::TokenUsage::default(),
             project: None,
+            loopback: false,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -5821,6 +6103,7 @@ mod tests {
             )),
             usage: aerie_llm::TokenUsage::default(),
             project: None,
+            loopback: false,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -5937,6 +6220,7 @@ mod tests {
             forward: None,
             usage,
             project: Some(project.to_owned()),
+            loopback: false,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -5997,6 +6281,7 @@ mod tests {
             )),
             usage: aerie_llm::TokenUsage::default(),
             project: Some("acme".to_owned()),
+            loopback: false,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -6118,6 +6403,7 @@ mod tests {
             forward: None,
             usage: aerie_llm::TokenUsage::default(),
             project: None,
+            loopback: false,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -6184,6 +6470,7 @@ mod tests {
             forward: None,
             usage: aerie_llm::TokenUsage::default(),
             project: None,
+            loopback: false,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -6409,6 +6696,7 @@ mod tests {
             forward: None,
             usage: aerie_llm::TokenUsage::default(),
             project: None,
+            loopback: false,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -6492,6 +6780,7 @@ mod tests {
             forward: None,
             usage: aerie_llm::TokenUsage::default(),
             project: None,
+            loopback: false,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -6541,6 +6830,7 @@ mod tests {
             forward: None,
             usage: aerie_llm::TokenUsage::default(),
             project: None,
+            loopback: false,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -6584,6 +6874,7 @@ mod tests {
             forward: None,
             usage: aerie_llm::TokenUsage::default(),
             project: None,
+            loopback: false,
         });
         tokio::spawn(serve_listener(
             listener,
@@ -6830,6 +7121,7 @@ mod tests {
             forward: None,
             usage: aerie_llm::TokenUsage::default(),
             project: None,
+            loopback: false,
         });
         let options = Options {
             ui_dir: None,
