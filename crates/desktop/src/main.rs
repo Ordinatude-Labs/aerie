@@ -6,18 +6,10 @@
 // embedded hub is not a privileged back door.
 //
 // The layout is Aerie's five surfaces — Status, Chat, Security, Teams, Secrets — drawn in Slint,
-// with no browser engine anywhere in the process.
-
-// `include_modules!` is what slint-build generates: the Rust type for the component in
-// `ui/app.slint`, named after it.
-slint::include_modules!();
+// with no browser engine anywhere in the process. The window itself lives in the library, because
+// Android and iOS show the same one (ADR 0031).
 
 fn main() -> Result<(), slint::PlatformError> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
-    AppWindow::new()?.run()
+    aerie_desktop::init_logging();
+    aerie_desktop::run()
 }
