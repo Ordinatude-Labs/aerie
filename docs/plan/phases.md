@@ -301,7 +301,14 @@ Status: done, with two rows `by design`. Last update 2026-11-06.
 
 ## Phase 12 status
 
-Status: started. Last update 2026-10-26.
+Status: done, with one row deferred by decision and one done in a single run.
+Last update 2026-11-07.
+
+The phase is closed except for the independent security review: it is an outside
+action that cannot be performed from this workspace, the owner decided on
+2026-11-02 that it happens after 1.0, and issue #17 tracks it. Fuzzing has had one
+coverage-guided run rather than a campaign, which its row says and this line does
+not hide.
 
 | Work package | State | Evidence |
 |---|---|---|
