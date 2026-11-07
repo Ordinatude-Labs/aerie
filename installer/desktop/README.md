@@ -63,6 +63,13 @@ package requires `libc6 (>= 2.39)` on Debian and `glibc >= 2.39` on RPM. The
 `installer/desktop/build.sh` script reads that number from `objdump -T` and fails
 when it meets a soname it has no package name for.
 
+The platform credential store is reached over the session bus, which is why
+`libdbus-1` and the closure it brings (`libsystemd`, `libcap`, `libgcrypt`,
+`liblz4`, `liblzma`, `libzstd`, `libgpg-error`) are in the list above and in the
+package dependencies (ADR 0033). They are present on any desktop that has a
+session bus at all; a host without one still runs, with the master key in a
+`0600` file.
+
 Two more things are needed and neither is a library:
 
 - **An X11 or Wayland display.** The window comes from `winit` and the software
@@ -161,11 +168,37 @@ python3 installer/desktop/make-icon.py dist/desktop/aerie-desktop.png
 The script draws it into `dist/desktop` on every run, so the file is a build
 output and never a blob of unknown origin.
 
+## Checksums and the signature
+
+The build writes `dist/desktop/SHA256SUMS` over every artefact it produced, so a
+consumer can check what they downloaded even without a key. When
+`AERIE_RELEASE_KEY` names a `0600` key file it also signs that file, and the
+result is `SHA256SUMS.sig` beside it:
+
+```bash
+AERIE_RELEASE_KEY=$HOME/aerie-release/aerie-release.key \
+  installer/desktop/build.sh
+
+cd dist/desktop
+aerie-install verify aerie-desktop_<version>_amd64.deb \
+  --sums SHA256SUMS --signature SHA256SUMS.sig \
+  --public-key $HOME/aerie-release/aerie-release.pub
+```
+
+`verify` checks the signature first and the hash second, and says which it did.
+A file whose hash does not match, or that is not named in the file, is refused
+rather than installed. `scripts/release.sh` runs the same steps for both trees,
+and it also writes `aerie-desktop-<version>.sbom.cdx.json` here, so the signature
+covers the bill of materials too.
+
 ## What is not done
 
-- **Nothing is signed.** The `.deb`, the `.rpm`, and the AppImage carry no
-  signature. A release needs `dpkg-sig` or `rpmsign`, and an AppImage needs a
-  detached signature or an embedded one.
+- **The packages carry no package-manager signature.** `dpkg-sig` and `rpmsign`
+  want a GPG key, and this release key is an Ed25519 file key. What is signed is
+  the checksum file, which is the same shape the Linux release uses: a consumer
+  verifies `SHA256SUMS.sig`, then the hash of the artefact. A GPG signature inside
+  a `.deb` or an `.rpm` is a separate decision.
+- **No installed-artefact test** (see below).
 - **No AppStream metadata.** `appimagetool` warns that
   `usr/share/metainfo/aerie-desktop.appdata.xml` is missing. It is a warning, not
   an error, and the file does not exist yet.

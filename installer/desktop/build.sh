@@ -14,8 +14,15 @@
 # CARGO_TARGET_DIR to choose the target directory; the default is `target`, and
 # it is never shared with another workspace.
 #
-# The results are unsigned. Nothing is installed and no system package is
-# downloaded; the one download is appimagetool, into the build directory.
+# The script writes a SHA256SUMS over the artefacts it produced, so a consumer can
+# check what they got even without a key. When AERIE_RELEASE_KEY names a `0600`
+# key file, it also signs that checksum file with `aerie-install sign`, which
+# writes SHA256SUMS.sig beside it — the same shape, and the same command, as the
+# Linux release in scripts/release.sh. Without the key the packages are built and
+# unsigned, and the script says so rather than leaving it to be guessed.
+#
+# Nothing is installed and no system package is downloaded; the one download is
+# appimagetool, into the build directory.
 #
 # Everything is written under `dist/desktop`:
 #
@@ -23,6 +30,8 @@
 #   aerie-desktop_<version>_<arch>.deb
 #   aerie-desktop-<version>-1.<dist>.x86_64.rpm
 #   aerie-desktop-<version>-x86_64.AppImage
+#   SHA256SUMS         the checksum of every artefact above
+#   SHA256SUMS.sig     the signature, when AERIE_RELEASE_KEY was set
 #   AppDir/            the AppImage tree, runnable as AppDir/AppRun
 set -eu
 
@@ -153,6 +162,43 @@ for soname in $(printf '%s\n' "$link_report" | awk '$2 == "=>" {print $1}' | sor
       add_deb_dep "libbrotli1"
       add_rpm_requires "brotli-libs"
       ;;
+    # The platform credential store is reached over the session bus, and D-Bus
+    # brings its own closure: systemd's libraries for the socket, and the
+    # compression and crypto libraries those link. They are on every desktop, and
+    # they are named here because the package must say what it needs rather than
+    # hope (ADR 0033).
+    libdbus-1.so.3)
+      add_deb_dep "libdbus-1-3"
+      add_rpm_requires "dbus-libs"
+      ;;
+    libsystemd.so.0)
+      add_deb_dep "libsystemd0"
+      add_rpm_requires "systemd-libs"
+      ;;
+    libcap.so.2)
+      add_deb_dep "libcap2"
+      add_rpm_requires "libcap"
+      ;;
+    libgcrypt.so.20)
+      add_deb_dep "libgcrypt20"
+      add_rpm_requires "libgcrypt"
+      ;;
+    liblz4.so.1)
+      add_deb_dep "liblz4-1"
+      add_rpm_requires "lz4-libs"
+      ;;
+    liblzma.so.5)
+      add_deb_dep "liblzma5"
+      add_rpm_requires "xz-libs"
+      ;;
+    libzstd.so.1)
+      add_deb_dep "libzstd1"
+      add_rpm_requires "libzstd"
+      ;;
+    libgpg-error.so.0)
+      add_deb_dep "libgpg-error0"
+      add_rpm_requires "libgpg-error"
+      ;;
     *)
       # A guess here is how a package installs and then fails to start.
       fail "$soname has no package name in this script; add it to the mapping"
@@ -254,6 +300,49 @@ if [ "$appimage" -eq 1 ]; then
   step "wrote $image"
 else
   step "skipping the AppImage (--no-appimage)"
+fi
+
+# ------------------------------------------------------- checksums and signature
+
+step "writing SHA256SUMS over the artefacts"
+# The names are base names, which is what `aerie-install verify` looks up. The
+# AppImage is named only when it was built, so the file never lists a file that
+# is not there.
+(
+  cd "$out"
+  set -- ./*.deb ./*.rpm
+  if [ "$appimage" -eq 1 ]; then
+    set -- "$@" ./*.AppImage
+  fi
+  for artefact in "$@"; do
+    if [ ! -f "$artefact" ]; then
+      fail "$artefact was named for the checksum file and is not there"
+    fi
+  done
+  # Paths are stripped so the file names what a consumer downloads.
+  sha256sum "$@" | sed 's|  \./|  |' >SHA256SUMS
+)
+step "wrote $out/SHA256SUMS"
+sed 's/^/    /' "$out/SHA256SUMS" >&2
+
+if [ -n "${AERIE_RELEASE_KEY:-}" ]; then
+  if [ ! -f "$AERIE_RELEASE_KEY" ]; then
+    fail "AERIE_RELEASE_KEY does not name a file: $AERIE_RELEASE_KEY"
+  fi
+  key_mode="$(ls -ld -- "$AERIE_RELEASE_KEY" | cut -c1-10)"
+  if [ "$key_mode" != "-rw-------" ]; then
+    fail "the release key must have mode 0600, and it has $key_mode"
+  fi
+  signer=$target/release/aerie-install
+  if [ ! -x "$signer" ]; then
+    fail "AERIE_RELEASE_KEY is set and $signer is not built; run cargo build --release -p aerie-installer"
+  fi
+  step "signing SHA256SUMS with $AERIE_RELEASE_KEY"
+  "$signer" sign --sums "$out/SHA256SUMS" --key "$AERIE_RELEASE_KEY" >&2
+  step "wrote $out/SHA256SUMS.sig"
+else
+  step "unsigned: set AERIE_RELEASE_KEY to sign SHA256SUMS (see scripts/release.sh)"
+  rm -f "$out/SHA256SUMS.sig"
 fi
 
 step "artefacts in dist/desktop:"

@@ -32,8 +32,10 @@ cargo build -p aerie-desktop
 
 Linux needs the X11 client libraries and the font stack, and nothing else: `libx11`, `libxcb`,
 `fontconfig`, and `freetype`. There is no GTK, WebKit, GL, or EGL in the dependency list, which is
-what makes the build cheap and the packaged artefacts small. The three Linux packages are built by
-`installer/desktop/build.sh`.
+what makes the build cheap and the packaged artefacts small. The session bus is used for the
+platform credential store, notifications, and the tray, so `libdbus-1` and the closure it brings are
+in the packages. The three Linux packages are built by `installer/desktop/build.sh`, which writes
+`SHA256SUMS` and signs it when `AERIE_RELEASE_KEY` is set.
 
 What the window does today, and what it does not:
 

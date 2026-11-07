@@ -58,6 +58,10 @@ sealed credentials is a refusal — never a new key — has to survive the secon
 - The desktop crate now needs the feature, and a mobile build must not carry it: the Secret Service
   backend links D-Bus, which does not exist on Android or iOS. The desktop's `keystore` feature is
   therefore a default feature, and the two mobile build commands pass `--no-default-features`.
+- The packaged binary's library closure grew: `libdbus-1` and what it links (systemd, cap, gcrypt,
+  lz4, lzma, zstd, gpg-error) are now in `ldd` and in both package dependency lists. ADR 0030's
+  claim is unchanged — no GTK, WebKit, GL, or EGL — but "X11 and the font stack" is no longer the
+  whole list, and `installer/desktop/README.md` says so.
 
 ## Alternatives considered
 

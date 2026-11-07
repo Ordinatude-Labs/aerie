@@ -12833,6 +12833,39 @@ is gone is handled and not tested, and cgroup thaw on resume is not wired becaus
 cgroup yet. A resumed job keeps the revoked egress: restoring a network is a separate decision, and the
 conservative direction is the one an operator can see.
 
+#### 7.49.199 The packages nobody could check
+
+The desktop `.deb`, `.rpm`, and AppImage were built and inspected and carried no checksum and no
+signature. The Linux tree had both since §7.49.158: `scripts/release.sh` writes `SHA256SUMS` inside
+`dist/linux` and signs it with `aerie-install sign`. The desktop tree produced artefacts a consumer
+could only trust because of where they came from.
+
+**The same shape, not a second scheme.** `installer/desktop/build.sh` now writes
+`dist/desktop/SHA256SUMS` over exactly the files it produced — the `.deb` and `.rpm`, and the
+AppImage when it was built, so the file never names something that is not there — and signs it with
+the same command and the same key file when `AERIE_RELEASE_KEY` is set to a `0600` file. Without the
+key it builds and says `unsigned` rather than leaving the absence to be guessed. `verify` checks the
+signature first and the hash second, so a replaced checksum file fails before a hash is compared.
+
+**The release script covers both trees.** It builds the desktop packages, writes one SBOM per tree,
+rewrites both checksum files *after* the SBOM so the signature covers it, and signs both. The
+desktop build signs as it goes; the release rewrites the file and signs again, because the SBOM was
+written after it.
+
+**A dependency change this exposed.** Turning on the platform credential store (ADR 0033) linked
+D-Bus, which brought `libsystemd`, `libcap`, `libgcrypt`, `liblz4`, `liblzma`, `libzstd`, and
+`libgpg-error` into the binary's `ldd` closure. The build script fails closed on a soname it has no
+package name for, and it failed on `libcap.so.2` — which is the control working. Every one is now
+mapped for both package systems, and the README says why they are there.
+
+**Proved here.** With a throwaway key: `aerie-install verify` printed "signed by the key" and the
+matching hash for `aerie-desktop_0.0.0_amd64.deb`, and refused a file the checksum file does not
+name. The build with `AERIE_RELEASE_KEY` set printed the signing step and wrote `SHA256SUMS.sig`.
+
+**What is still absent.** A GPG signature inside the packages (`dpkg-sig`, `rpmsign`) is a different
+key and a different decision; AppStream metadata is still missing, and `appimagetool` still warns
+about it; and no automated test installs a package.
+
 #### 7.49.198 The key that was only a file
 
 The desktop kept its master key in `~/.local/share/aerie/master.key` at `0600`, and that file was the

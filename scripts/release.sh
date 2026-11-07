@@ -157,20 +157,32 @@ echo "== packages =="
 # unset. `aerie-install` comes from the build step above.
 run "$root/installer/linux/build.sh"
 
+echo "== desktop packages =="
+# The desktop application is packaged from the same tree and signed with the same
+# key. Its build writes SHA256SUMS itself and signs it when AERIE_RELEASE_KEY is
+# set, which is why the key is passed through here rather than read again later.
+run env AERIE_RELEASE_KEY="$AERIE_RELEASE_KEY" "$root/installer/desktop/build.sh"
+
 echo "== sbom =="
 # The bill of materials is written from Cargo.lock, which the build used with
-# --locked, so the document describes the versions that are in the artefacts and
-# not the versions that a later resolve would pick. It goes into dist/linux, so
-# the checksum step covers it and a consumer can verify it like any other file.
+# --locked, so the documents describe the versions that are in the artefacts and
+# not the versions that a later resolve would pick. One per tree, so the checksum
+# step covers each and a consumer can verify it like any other file.
 run python3 "$root/scripts/sbom.py" --out dist/linux/aerie-$version.sbom.cdx.json
+run python3 "$root/scripts/sbom.py" --out dist/desktop/aerie-desktop-$version.sbom.cdx.json
 
 echo "== checksums =="
-# The checksum file is written inside dist/linux so that it names the artefacts
-# by base name, which is what `aerie-install verify` looks up.
+# The checksum file is written inside its tree so that it names the artefacts by
+# base name, which is what `aerie-install verify` looks up. The desktop build
+# wrote its own file over the packages; this rewrites it so the SBOM is covered
+# by the signature too.
 run sh -c 'cd dist/linux && sha256sum ./*.deb ./*.rpm ./*.tar.gz ./*.sbom.cdx.json > SHA256SUMS'
+run sh -c 'cd dist/desktop && for f in ./*.deb ./*.rpm ./*.AppImage ./*.sbom.cdx.json; do [ -f "$f" ] && printf "%s  %s\n" "$(sha256sum "$f" | cut -d" " -f1)" "${f#./}"; done > SHA256SUMS'
 
 echo "== signature =="
 run "$root/target/release/aerie-install" sign --sums dist/linux/SHA256SUMS \
+  --key "$AERIE_RELEASE_KEY"
+run "$root/target/release/aerie-install" sign --sums dist/desktop/SHA256SUMS \
   --key "$AERIE_RELEASE_KEY"
 
 if [ "$dry_run" -eq 1 ]; then
@@ -180,3 +192,5 @@ fi
 
 echo "artefacts in dist/linux:"
 ls -l dist/linux
+echo "artefacts in dist/desktop:"
+ls -l dist/desktop
