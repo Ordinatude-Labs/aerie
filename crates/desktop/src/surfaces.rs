@@ -253,9 +253,9 @@ pub fn secrets(answer: &Value) -> Vec<PanelRow> {
         if providers.is_empty() {
             rows.push(PanelRow {
                 title: "No secret providers".into(),
-                detail:
-                    "A machine can ask nothing until one is added with `aerie-hub secrets add`."
-                        .into(),
+                detail: "A machine can ask nothing until one is added with `aerie-hub secret \
+                         add --kind <kind> <name>`."
+                    .into(),
             });
         }
         for provider in providers {
@@ -466,5 +466,108 @@ mod tests {
             text.contains("AERIE_SECRET_FD on m-1 for job job-1 · fd, 90 seconds"),
             "{text}"
         );
+    }
+}
+
+/// The files surface: what this installation keeps, and where.
+///
+/// The hub says nothing about its own directory, and it does not have to: the window started it and
+/// knows the path. A person who has to find the store, the key, or a write-ahead log is looking for
+/// a file, so the names and sizes are read here rather than asked for over the API.
+///
+/// A directory that cannot be read is a line, not an empty surface: "the data directory is gone" is
+/// the one fact a person needs, and it is the reason every other surface is about to fail.
+#[must_use]
+pub fn files(data_dir: &std::path::Path) -> Vec<PanelRow> {
+    let mut rows = vec![PanelRow {
+        title: "Data directory".into(),
+        detail: data_dir.display().to_string().into(),
+    }];
+    let entries = match std::fs::read_dir(data_dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            rows.push(PanelRow {
+                title: "Unreadable".into(),
+                detail: format!("{error}").into(),
+            });
+            return rows;
+        }
+    };
+    let mut found: Vec<(String, u64)> = entries
+        .flatten()
+        .map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+            (name, size)
+        })
+        .collect();
+    found.sort_by(|left, right| left.0.cmp(&right.0));
+    for (name, size) in found {
+        rows.push(PanelRow {
+            title: name.into(),
+            detail: bytes(size).into(),
+        });
+    }
+    rows
+}
+
+/// A size as a person reads it: bytes below a kilobyte, then one decimal place.
+fn bytes(size: u64) -> String {
+    #[allow(clippy::cast_precision_loss)]
+    let size = size as f64;
+    if size < 1024.0 {
+        format!("{size:.0} bytes")
+    } else if size < 1024.0 * 1024.0 {
+        format!("{:.1} KB", size / 1024.0)
+    } else if size < 1024.0 * 1024.0 * 1024.0 {
+        format!("{:.1} MB", size / (1024.0 * 1024.0))
+    } else {
+        format!("{:.1} GB", size / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+/// What this module computes itself rather than reading from the hub: the size of a file, and the
+/// list of files a data directory holds.
+#[cfg(test)]
+mod file_tests {
+    use super::*;
+
+    #[test]
+    fn a_size_is_written_the_way_a_person_reads_it() {
+        assert_eq!(bytes(0), "0 bytes");
+        assert_eq!(bytes(1023), "1023 bytes");
+        assert_eq!(bytes(2048), "2.0 KB");
+        assert_eq!(bytes(5 * 1024 * 1024), "5.0 MB");
+    }
+
+    /// A directory that is removed when the test ends.
+    struct Scratch(std::path::PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn the_files_surface_names_the_directory_and_what_is_in_it() {
+        let dir = std::env::temp_dir().join(format!("aerie-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = Scratch(dir);
+        std::fs::write(dir.0.join("hub.db"), b"x").unwrap();
+        std::fs::write(dir.0.join("master.key"), b"yy").unwrap();
+        let rows = files(&dir.0);
+        assert_eq!(rows[0].title.to_string(), "Data directory");
+        let names: Vec<String> = rows[1..].iter().map(|row| row.title.to_string()).collect();
+        assert_eq!(names, vec!["hub.db".to_owned(), "master.key".to_owned()]);
+        assert_eq!(rows[1].detail.to_string(), "1 bytes");
+    }
+
+    #[test]
+    fn a_missing_directory_is_a_line_and_not_an_empty_surface() {
+        let rows = files(std::path::Path::new("/nonexistent/aerie/data"));
+        assert_eq!(rows[0].title.to_string(), "Data directory");
+        assert_eq!(rows[1].title.to_string(), "Unreadable");
     }
 }

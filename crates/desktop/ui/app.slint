@@ -1,4 +1,4 @@
-// Aerie's five surfaces, drawn natively.
+// Aerie's seven surfaces, drawn natively.
 //
 // No HTML, no CSS, no browser engine: this file is compiled into the binary and rendered by the
 // renderer, so a reply from the hub cannot script the client (ADR 0030).
@@ -7,7 +7,7 @@
 // below 600 logical pixels the header's row of surfaces becomes a bottom bar, the padding and type
 // shrink, and a hub address field appears, because a phone cannot host the hub (ADR 0031).
 
-import { LineEdit, Button, ScrollView } from "std-widgets.slint";
+import { LineEdit, Button, ScrollView, CheckBox } from "std-widgets.slint";
 
 // One message in the conversation as the window draws it. The role is the label ("You" or
 // "Aerie") and `mine` says which side of the column it belongs to, so the surface never has to
@@ -24,6 +24,31 @@ export struct PanelRow {
     detail: string,
 }
 
+// One line of a list, as every surface draws it: what the thing is, and what the hub says about it.
+// A component rather than a copied block, because seven surfaces and their lists are seven chances
+// to disagree about a radius or a colour.
+component RowCard inherits Rectangle {
+    in property <string> title;
+    in property <string> detail;
+    border-radius: 8px;
+    background: #1b1f26;
+    VerticalLayout {
+        padding: 12px;
+        spacing: 4px;
+        Text {
+            text: root.title;
+            color: #e8eaed;
+            font-size: 15px;
+        }
+        Text {
+            text: root.detail;
+            color: #9aa4b2;
+            font-size: 13px;
+            wrap: word-wrap;
+        }
+    }
+}
+
 export component AppWindow inherits Window {
     title: root.app-name;
     // The window size. Rust sets it before the window is shown: the desktop size, or the phone
@@ -37,6 +62,9 @@ export component AppWindow inherits Window {
     background: #15181d;
 
     in-out property <int> page: 0;
+    // The surfaces, in the order the sidebar and the phone's bottom bar draw them. One list, so a
+    // surface cannot be named in one place and missed in the other.
+    property <[string]> nav-labels: ["Chat", "Files", "Secrets", "Settings", "Status", "Security", "Teams"];
     in-out property <string> status-line: "Connecting to the hub…";
     // A phone reaches a hub on another machine, so the person types its address here.
     in-out property <string> hub-address: "";
@@ -75,6 +103,14 @@ export component AppWindow inherits Window {
     in-out property <bool> chat-busy: false;
     // A refusal from the hub, or why the reply did not arrive.
     in-out property <string> chat-message: "";
+    // How many messages are waiting behind the reply that is on its way. A message sent while one
+    // is running waits in the hub's queue instead of being refused, so the count is what the person
+    // needs to see rather than a disabled box.
+    in-out property <int> chat-queued: 0;
+    // What the conversation is estimated to cost in context tokens, and the model's window when the
+    // installation has stated one.
+    in-out property <int> chat-tokens: 0;
+    in-out property <int> chat-window: 0;
     callback chat-send(prompt: string);
 
     // The read-only surfaces. The hub answers each of them over its window prefix, and the window
@@ -86,46 +122,75 @@ export component AppWindow inherits Window {
     in-out property <string> teams-message: "";
     in-out property <[PanelRow]> secrets-rows: [];
     in-out property <string> secrets-message: "";
+    // The files this installation keeps: the data directory and what is in it. Read from the
+    // machine the hub runs on, because that is where they are.
+    in-out property <[PanelRow]> files-rows: [];
+    in-out property <string> files-message: "";
+
+    // The model provider, as the settings surface shows and edits it. The key is typed into a
+    // password field and is empty for "keep the one that is stored", so correcting an endpoint
+    // does not require having the key to hand.
+    in-out property <[PanelRow]> provider-rows: [];
+    in-out property <string> settings-name: "";
+    in-out property <string> settings-base-url: "";
+    in-out property <string> settings-models: "";
+    in-out property <string> settings-api-key: "";
+    in-out property <bool> settings-enabled: true;
+    in-out property <string> settings-message: "";
+    // Loads one provider into the fields above: the row a person clicked.
+    callback provider-chosen(name: string);
+    // Saves the fields, creating the provider when the name is a new one.
+    callback provider-save(name: string, base-url: string, models: string, api-key: string, enabled: bool);
+    // Asks the endpoint in the fields which models it serves, the way the first run does.
+    callback settings-discover(base-url: string, api-key: string);
+    // Re-reads the providers, so the surface shows what the hub holds and not what was typed.
+    callback settings-refresh();
+
     // The surface that was chosen, so the window can ask the hub for its rows.
     callback page-chosen(page: int);
 
-    // A phone in portrait is 360 to 430 logical pixels wide. 600 leaves room for a small tablet
-    // to keep the desktop header, and no element below depends on a fixed width.
-    property <bool> compact: self.width < 600px;
+    // A phone in portrait is 360 to 430 logical pixels wide. 720 is where a 232-pixel sidebar and
+    // a readable column fit side by side; below it the surfaces become a bottom bar and the
+    // content keeps the whole width.
+    property <bool> compact: self.width < 720px;
     // A finger needs 44 pixels. Every surface button is at least 48, in both layouts.
     property <length> touch-target: 48px;
     property <length> field-height: compact ? 44px : 32px;
 
-    VerticalLayout {
-        // The desktop header: the product name and the surfaces in one row.
+    HorizontalLayout {
+        // The surfaces down the left, as one list, and the chosen one filling the rest of the
+        // window. Settings is in the list rather than behind a menu: the provider and its key are
+        // what a person comes back to correct, and a surface they cannot find is a surface that
+        // made them open a terminal.
         if !compact : Rectangle {
-            height: 64px;
+            width: 232px;
             background: #1b1f26;
-            HorizontalLayout {
-                padding-left: 24px;
-                padding-right: 24px;
-                alignment: start;
-                spacing: 4px;
+            VerticalLayout {
+                padding-top: 20px;
+                padding-bottom: 16px;
+                padding-left: 10px;
+                padding-right: 10px;
+                spacing: 2px;
 
                 Text {
                     text: root.app-name;
+                    x: 12px;
                     color: #e8eaed;
-                    font-size: 22px;
-                    vertical-alignment: center;
+                    font-size: 20px;
+                    font-weight: 600;
                 }
 
-                Rectangle { horizontal-stretch: 1; }
+                Rectangle { height: 14px; }
 
-                for label[idx] in ["Status", "Chat", "Security", "Teams", "Secrets"] : Rectangle {
-                    min-width: 88px;
-                    height: touch-target;
+                for label[idx] in root.nav-labels : Rectangle {
+                    height: root.touch-target;
                     border-radius: 8px;
                     background: page == idx ? #2b313b : transparent;
                     Text {
                         text: label;
+                        x: 12px;
                         color: page == idx ? #ffffff : #9aa4b2;
-                        font-size: 16px;
-                        horizontal-alignment: center;
+                        font-size: 15px;
                         vertical-alignment: center;
                     }
                     TouchArea {
@@ -135,25 +200,39 @@ export component AppWindow inherits Window {
                         }
                     }
                 }
-            }
-        }
 
-        // A phone keeps the product name, without the row: the surfaces move to the bottom.
-        if compact : Rectangle {
-            height: 56px;
-            background: #1b1f26;
-            HorizontalLayout {
-                padding-left: 16px;
-                padding-right: 16px;
-                alignment: start;
+                Rectangle { vertical-stretch: 1; }
+
+                // Which method holds this installation's key belongs at the foot of the sidebar:
+                // it explains a refusal on every other surface, and it is not a thing to change
+                // from here (ADR 0033).
                 Text {
-                    text: root.app-name;
-                    color: #e8eaed;
-                    font-size: 18px;
-                    vertical-alignment: center;
+                    text: "key: " + root.key-method;
+                    x: 12px;
+                    color: #6f7885;
+                    font-size: 11px;
+                    wrap: word-wrap;
                 }
             }
         }
+
+        VerticalLayout {
+            // A phone keeps the product name, without the row: the surfaces move to the bottom.
+            if compact : Rectangle {
+                height: 56px;
+                background: #1b1f26;
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    alignment: start;
+                    Text {
+                        text: root.app-name;
+                        color: #e8eaed;
+                        font-size: 18px;
+                        vertical-alignment: center;
+                    }
+                }
+            }
 
         // The surface. One column, at every width.
         Rectangle {
@@ -164,7 +243,7 @@ export component AppWindow inherits Window {
                 spacing: compact ? 12px : 16px;
 
                 Text {
-                    text: page == 0 ? "Status" : page == 1 ? "Chat" : page == 2 ? "Security" : page == 3 ? "Teams" : "Secrets";
+                    text: root.nav-labels[root.page];
                     color: #e8eaed;
                     font-size: compact ? 22px : 28px;
                 }
@@ -172,7 +251,7 @@ export component AppWindow inherits Window {
                 // The first run, which is the one thing a person must be able to do without a
                 // terminal: name the installation, create the owner, and say where models come
                 // from.
-                if page == 0 && needs-setup : VerticalLayout {
+                if page == 4 && needs-setup : VerticalLayout {
                     spacing: 8px;
                     Text {
                         text: "Set up " + root.app-name;
@@ -260,32 +339,29 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                // After the first run: the name, and a way to change it.
-                if page == 0 && !needs-setup : VerticalLayout {
+                // After the first run. The name and the provider live on Settings now, so this
+                // page says where the hub is and where its data is, and nothing else: a status
+                // surface with fields on it was two surfaces for one question.
+                if page == 4 && !needs-setup : VerticalLayout {
                     spacing: 8px;
                     Text {
-                        text: "Name this hub answers to";
+                        text: "This hub is set up. The provider, its key, and the installation name are on Settings.";
                         color: #9aa4b2;
-                        font-size: 13px;
+                        font-size: 14px;
+                        wrap: word-wrap;
                     }
-                    HorizontalLayout {
-                        spacing: 12px;
-                        LineEdit {
-                            text <=> root.form-name;
-                            min-height: root.field-height;
-                            horizontal-stretch: 1;
-                        }
-                        Button {
-                            text: "Rename";
-                            clicked => { root.rename(root.form-name); }
-                        }
+                    Text {
+                        text: "A message sent while a reply is on its way waits in the queue instead of being refused; Steer sends it at the next step.";
+                        color: #9aa4b2;
+                        font-size: 14px;
+                        wrap: word-wrap;
                     }
                 }
 
                 // The conversation. A prompt goes to the hub this window started, and the reply is
                 // drawn beside it. The whole conversation is sent each time, so a follow-up keeps
                 // its context.
-                if page == 1 : VerticalLayout {
+                if page == 0 : VerticalLayout {
                     spacing: 12px;
 
                     if root.chat-rows.length == 0 : Text {
@@ -338,9 +414,30 @@ export component AppWindow inherits Window {
                             accepted => { root.chat-send(root.chat-prompt); }
                         }
                         Button {
-                            text: root.chat-busy ? "Sending…" : "Send";
-                            enabled: !root.chat-busy && root.chat-prompt != "";
+                            // A message sent while a reply is running goes to the queue, so the
+                            // button stays live: a disabled box is how a person learns that the
+                            // second thing they thought of was thrown away.
+                            text: root.chat-busy ? "Steer" : "Send";
+                            enabled: root.chat-prompt != "";
                             clicked => { root.chat-send(root.chat-prompt); }
+                        }
+                    }
+
+                    // The queue and the meter. Both are counts, because both answer "how much is
+                    // there" and neither is a control over the hub except the take-back.
+                    HorizontalLayout {
+                        spacing: 12px;
+                        if root.chat-queued > 0 : Text {
+                            text: root.chat-queued == 1 ? "1 message waiting" : "\{root.chat-queued} messages waiting";
+                            font-size: 12px;
+                            color: #9aa4b2;
+                        }
+                        if root.chat-tokens > 0 : Text {
+                            text: root.chat-window > 0
+                                ? "context \{root.chat-tokens} of \{root.chat-window}"
+                                : "context \{root.chat-tokens} tokens";
+                            font-size: 12px;
+                            color: root.chat-window > 0 && root.chat-tokens * 100 / root.chat-window >= 90 ? #e8b4b4 : #9aa4b2;
                         }
                     }
 
@@ -352,34 +449,198 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                // The three read-only surfaces. Each is a list the hub answers, drawn as it is
-                // given: there is no control on any of them, because the authority for a change is
-                // a person at a terminal and not a window (ADR 0032).
-                if page == 2 : VerticalLayout {
+                // The files this installation keeps. Read from the directory the hub runs in, so
+                // a person who has to find the store, the key, or a log knows where they are
+                // without a terminal.
+                if page == 1 : VerticalLayout {
+                    spacing: 8px;
+                    if root.files-rows.length == 0 && root.files-message == "" : Text {
+                        text: "Reading the data directory…";
+                        color: #9aa4b2;
+                        font-size: 14px;
+                    }
+                    for row[i] in root.files-rows : RowCard {
+                        title: row.title;
+                        detail: row.detail;
+                    }
+                    if root.files-message != "" : Text {
+                        text: root.files-message;
+                        color: #e8b4b4;
+                        font-size: 14px;
+                        wrap: word-wrap;
+                    }
+                }
+
+                // Settings: the provider the hub answers with, and the name and address of the
+                // installation. This is the one surface whose fields write, and the write is a
+                // loopback route the hub trusts only from this machine (ADR 0037).
+                if page == 3 : ScrollView {
+                    height: max(240px, root.height - (compact ? 268px : 168px));
+
+                    VerticalLayout {
+                        alignment: start;
+                        spacing: 10px;
+
+                        Text {
+                            text: "Model provider";
+                            color: #e8eaed;
+                            font-size: 18px;
+                        }
+                        Text {
+                            text: "Where model requests go. A save takes effect on the next message: the router reads these rows for every request, so nothing has to be restarted. A key left empty keeps the one that is stored.";
+                            color: #9aa4b2;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                        }
+
+                        if root.provider-rows.length == 0 : Text {
+                            text: "No provider yet. Fill the fields below and save, or finish the first run on Status.";
+                            color: #9aa4b2;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                        }
+                        for row[i] in root.provider-rows : Rectangle {
+                            border-radius: 8px;
+                            background: page == 3 && row.title == root.settings-name ? #2b313b : #1b1f26;
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 4px;
+                                Text {
+                                    text: row.title;
+                                    color: #e8eaed;
+                                    font-size: 15px;
+                                }
+                                Text {
+                                    text: row.detail;
+                                    color: #9aa4b2;
+                                    font-size: 13px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                            TouchArea {
+                                clicked => { root.provider-chosen(row.title); }
+                            }
+                        }
+
+                        Text { text: "Name"; color: #9aa4b2; font-size: 13px; }
+                        LineEdit {
+                            text <=> root.settings-name;
+                            min-height: root.field-height;
+                            placeholder-text: "default";
+                        }
+
+                        Text { text: "Base URL"; color: #9aa4b2; font-size: 13px; }
+                        LineEdit {
+                            text <=> root.settings-base-url;
+                            min-height: root.field-height;
+                            placeholder-text: "https://api.example.com/v1";
+                        }
+
+                        Text {
+                            text: "API key (empty keeps the stored key)";
+                            color: #9aa4b2;
+                            font-size: 13px;
+                        }
+                        LineEdit {
+                            text <=> root.settings-api-key;
+                            min-height: root.field-height;
+                            input-type: password;
+                            placeholder-text: "sk-…";
+                        }
+
+                        Text { text: "Models (comma separated)"; color: #9aa4b2; font-size: 13px; }
+                        LineEdit {
+                            text <=> root.settings-models;
+                            min-height: root.field-height;
+                            placeholder-text: "gpt-4o-mini, gpt-4o";
+                        }
+
+                        CheckBox {
+                            text: "Enabled";
+                            checked <=> root.settings-enabled;
+                        }
+
+                        HorizontalLayout {
+                            alignment: start;
+                            spacing: 12px;
+                            Button {
+                                text: "Fetch models";
+                                clicked => { root.settings-discover(root.settings-base-url, root.settings-api-key); }
+                            }
+                            Button {
+                                text: "Save provider";
+                                clicked => {
+                                    root.provider-save(
+                                        root.settings-name,
+                                        root.settings-base-url,
+                                        root.settings-models,
+                                        root.settings-api-key,
+                                        root.settings-enabled,
+                                    );
+                                }
+                            }
+                            Button {
+                                text: "Reload";
+                                clicked => { root.settings-refresh(); }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+
+                        if root.settings-message != "" : Text {
+                            text: root.settings-message;
+                            color: #9aa4b2;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                        }
+
+                        Rectangle { height: 10px; }
+
+                        Text {
+                            text: "Installation";
+                            color: #e8eaed;
+                            font-size: 18px;
+                        }
+                        Text { text: "Name this hub answers to"; color: #9aa4b2; font-size: 13px; }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            LineEdit {
+                                text <=> root.form-name;
+                                min-height: root.field-height;
+                                horizontal-stretch: 1;
+                            }
+                            Button {
+                                text: "Rename";
+                                clicked => { root.rename(root.form-name); }
+                            }
+                        }
+                        Text { text: "Hub address"; color: #9aa4b2; font-size: 13px; }
+                        LineEdit {
+                            text <=> root.hub-address;
+                            min-height: root.field-height;
+                            placeholder-text: "https://hub.example.lan:8443";
+                        }
+                        Text {
+                            text: "Master key: " + root.key-method;
+                            color: #9aa4b2;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                // The read-only surfaces. Each is a list the hub answers, drawn as it is given:
+                // there is no control on any of them, because the authority for a change is a
+                // person at a terminal and not a window (ADR 0032).
+                if page == 5 : VerticalLayout {
                     spacing: 8px;
                     if root.security-rows.length == 0 && root.security-message == "" : Text {
                         text: "Reading the hub…";
                         color: #9aa4b2;
                         font-size: 14px;
                     }
-                    for row[i] in root.security-rows : Rectangle {
-                        border-radius: 8px;
-                        background: #1b1f26;
-                        VerticalLayout {
-                            padding: 12px;
-                            spacing: 4px;
-                            Text {
-                                text: row.title;
-                                color: #e8eaed;
-                                font-size: 15px;
-                            }
-                            Text {
-                                text: row.detail;
-                                color: #9aa4b2;
-                                font-size: 13px;
-                                wrap: word-wrap;
-                            }
-                        }
+                    for row[i] in root.security-rows : RowCard {
+                        title: row.title;
+                        detail: row.detail;
                     }
                     if root.security-message != "" : Text {
                         text: root.security-message;
@@ -389,31 +650,16 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                if page == 3 : VerticalLayout {
+                if page == 6 : VerticalLayout {
                     spacing: 8px;
                     if root.teams-rows.length == 0 && root.teams-message == "" : Text {
                         text: "Reading the hub…";
                         color: #9aa4b2;
                         font-size: 14px;
                     }
-                    for row[i] in root.teams-rows : Rectangle {
-                        border-radius: 8px;
-                        background: #1b1f26;
-                        VerticalLayout {
-                            padding: 12px;
-                            spacing: 4px;
-                            Text {
-                                text: row.title;
-                                color: #e8eaed;
-                                font-size: 15px;
-                            }
-                            Text {
-                                text: row.detail;
-                                color: #9aa4b2;
-                                font-size: 13px;
-                                wrap: word-wrap;
-                            }
-                        }
+                    for row[i] in root.teams-rows : RowCard {
+                        title: row.title;
+                        detail: row.detail;
                     }
                     if root.teams-message != "" : Text {
                         text: root.teams-message;
@@ -423,51 +669,22 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                if page == 4 : VerticalLayout {
+                if page == 2 : VerticalLayout {
                     spacing: 8px;
                     if root.secrets-rows.length == 0 && root.secrets-message == "" : Text {
                         text: "Reading the hub…";
                         color: #9aa4b2;
                         font-size: 14px;
                     }
-                    for row[i] in root.secrets-rows : Rectangle {
-                        border-radius: 8px;
-                        background: #1b1f26;
-                        VerticalLayout {
-                            padding: 12px;
-                            spacing: 4px;
-                            Text {
-                                text: row.title;
-                                color: #e8eaed;
-                                font-size: 15px;
-                            }
-                            Text {
-                                text: row.detail;
-                                color: #9aa4b2;
-                                font-size: 13px;
-                                wrap: word-wrap;
-                            }
-                        }
+                    for row[i] in root.secrets-rows : RowCard {
+                        title: row.title;
+                        detail: row.detail;
                     }
                     if root.secrets-message != "" : Text {
                         text: root.secrets-message;
                         color: #e8b4b4;
                         font-size: 14px;
                         wrap: word-wrap;
-                    }
-                }
-
-                if compact : VerticalLayout {
-                    spacing: 4px;
-                    Text {
-                        text: "Hub address";
-                        color: #9aa4b2;
-                        font-size: 13px;
-                    }
-                    LineEdit {
-                        text <=> hub-address;
-                        min-height: 44px;
-                        placeholder-text: "https://hub.example.lan:8443";
                     }
                 }
 
@@ -487,27 +704,28 @@ export component AppWindow inherits Window {
             }
         }
 
-        // The phone navigation: the same five surfaces, as a bottom bar of touch targets.
-        if compact : Rectangle {
-            height: 64px;
-            background: #1b1f26;
-            HorizontalLayout {
-                for label[idx] in ["Status", "Chat", "Security", "Teams", "Secrets"] : Rectangle {
-                    horizontal-stretch: 1;
-                    height: 64px;
-                    background: page == idx ? #2b313b : #1b1f26;
-                    Text {
-                        text: label;
-                        color: page == idx ? #ffffff : #9aa4b2;
-                        font-size: 12px;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                        wrap: word-wrap;
-                    }
-                    TouchArea {
-                        clicked => {
-                            page = idx;
-                            root.page-chosen(idx);
+            // The phone navigation: the same surfaces, as a bottom bar of touch targets.
+            if compact : Rectangle {
+                height: 64px;
+                background: #1b1f26;
+                HorizontalLayout {
+                    for label[idx] in root.nav-labels : Rectangle {
+                        horizontal-stretch: 1;
+                        height: 64px;
+                        background: page == idx ? #2b313b : #1b1f26;
+                        Text {
+                            text: label;
+                            color: page == idx ? #ffffff : #9aa4b2;
+                            font-size: 11px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            wrap: word-wrap;
+                        }
+                        TouchArea {
+                            clicked => {
+                                page = idx;
+                                root.page-chosen(idx);
+                            }
                         }
                     }
                 }

@@ -113,6 +113,7 @@ This folder is the design source of record. A code change that alters behaviour 
 | [windows-installer.md](operations/windows-installer.md) | The Windows installer: what it does, how to build it in a container, and how to sign it. |
 | [linux-packages.md](operations/linux-packages.md) | The Debian package, the RPM, and the shell installer. |
 | [macos-package.md](operations/macos-package.md) | The macOS `.pkg`: written, never run, and deferred to the next version. |
+| [desktop-app.md](operations/desktop-app.md) | The window: its seven surfaces, the first run, changing the provider and the key without a restart, and the master key. |
 
 ## Decisions
 

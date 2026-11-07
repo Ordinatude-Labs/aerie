@@ -45,6 +45,7 @@ pub mod planner;
 pub mod poll;
 pub mod prompt;
 pub mod provider;
+pub mod provider_config;
 pub mod route;
 pub mod scheduler;
 pub mod secret_leases;

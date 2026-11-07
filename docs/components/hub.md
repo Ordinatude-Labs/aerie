@@ -267,6 +267,28 @@ router, and a refusal for any path that canonicalises outside the directory.
 is no wildcard, because a wildcard would let any page on the machine spend the
 operator's key.
 
+### The routes the window uses
+
+The native window is a client of this API on loopback, not a privileged back door (ADR 0030), and
+four routes exist for it:
+
+| Route | Method | Who may call it | What it does |
+|---|---|---|---|
+| `/setup` | `GET`, `POST` | Any peer; `POST` needs the token the hub printed at startup | The first run: whether the wizard is open, and completing it (ADR 0022) |
+| `/rename` | `POST` | Loopback only | Names the installation |
+| `/window/{surface}` | `GET` | Loopback only | `status`, `secrets`, `teams`, `approvals`, `persist`, `notifications` — reads, and only reads (ADR 0032) |
+| `/providers` | `GET`, `POST` | Loopback only | The installation's model providers: what is stored, and one save that seals a key, moves an endpoint, fixes a model list, or turns a provider off (ADR 0037) |
+
+`/providers` is the one write. The credential it takes is sealed with this installation's master key
+before the row is written — whichever method holds that key (ADR 0033) — and the answer carries
+`has_key` rather than a value or a length, so a page that could show a key does not exist. An empty
+`api_key` keeps the stored one, which is what lets a person correct a base URL without having the key
+to hand. A save is refused with the sentence the chat path would have given later: `https` or
+loopback, at least one model, and a key whenever the endpoint is remote.
+
+Nothing is restarted by a save. A chat request from the window names `auto`, and the router reads
+the provider rows for every such request (ADR 0036), so the next message uses what was saved.
+
 ## Capabilities per machine
 
 `aerie-hub machine capability grant <id> <name>` adds a capability to what one

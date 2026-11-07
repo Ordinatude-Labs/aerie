@@ -37,14 +37,26 @@ platform credential store, notifications, and the tray, so `libdbus-1` and the c
 in the packages. The three Linux packages are built by `installer/desktop/build.sh`, which writes
 `SHA256SUMS` and signs it when `AERIE_RELEASE_KEY` is set.
 
-What the window does today, and what it does not:
+What the window does today, and what it does not. It is a sidebar of seven surfaces, and Chat opens
+first, because that is what the product is for.
 
 | Surface | State |
 |---|---|
-| First run | Works. Name, owner, password, model base URL, API key, and the models that endpoint serves. `Fetch models` asks `GET <base>/models`. The hub mints the token the route demands and the window never shows it |
-| Rename | Works. `POST /rename`, refused for a peer that is not loopback |
-| Chat | Works. A composer and a transcript; the whole conversation goes to the hub and the reply is drawn beside the prompt. No key is needed, because a loopback peer is the owner on the chat route (ADR 0032) |
-| Security, Teams, Secrets | Works, read only. Counts, holds, the provider in use, the commands waiting for your approval, the protected files whose content changed (with a summary, never the lines), teams and their members, secret providers and the requests waiting for a person. They read `/window/`, which is loopback only and accepts no write |
+| Chat | Works. A composer and a transcript; the whole conversation goes to the hub and the reply is drawn beside the prompt. No key is needed, because a loopback peer is the owner on the chat route (ADR 0032). A message sent while a reply is running waits in the hub's queue, the button reads **Steer**, and the line under the composer counts what is waiting and what the conversation costs in context tokens |
+| Files | Works, read only. The data directory and what is in it — the database, the master key, the logs — with sizes. Read from the machine, because that is where the files are |
+| Secrets | Works, read only. The secret providers a machine may ask, their last health check, and the requests waiting for a person. Reads `/window/secrets`, which is loopback only and accepts no write |
+| Settings | Works. The model provider with its base URL, models, key, and switch; the installation's name; the hub address; and which method holds this installation's key. A save is a loopback write (ADR 0037), takes effect on the next message, and an empty key field keeps the stored key. The key is never shown: the surface says whether one is stored |
+| Status | Works. The first run, in the window, and it is also where the hub lands when it has no owner yet: name, owner, password, model base URL, API key, and the models that endpoint serves. `Fetch models` asks `GET <base>/models`. The hub mints the token the route demands and the window never shows it |
+| Security | Works, read only. Counts, holds, the provider in use, the commands waiting for your approval, and the protected files whose content changed (with a summary, never the lines) |
+| Teams | Works, read only. Teams, their members, and the invitations nobody has accepted |
+| Tray and notifications | Works on Linux. The tray carries the installation's name and quits the program; notifications say when a hub takes the lease, when the fleet is held, when a machine is waiting for a secret, and when a command is waiting for your approval; a rule with a `desktop` channel also reaches the window. A session with no tray host or no notification daemon is a normal session |
+| Bots, per-bot models, profile default | Not built. A bot is a hub row, and that table does not exist yet |
+| Login, remote hub, edge mode | Not built. Today every window hosts its own hub, so two machines have two installations |
+
+Editing the provider from the window is the answer to the mistake people actually make: a key pasted
+wrong, or rotated, or a vendor that moved its base URL. Before this the only way back was a terminal,
+which is the reason the first-run page exists at all. The write is loopback-only and the credential
+is sealed before the row is written, so a page that could show a key does not exist.
 | Tray and notifications | Works on Linux. The tray carries the installation's name and quits the program; notifications say when a hub takes the lease, when the fleet is held, when a stored provider needs a restart, when a machine is waiting for a secret, and when a command is waiting for your approval; a rule with a `desktop` channel also reaches the window. A session with no tray host or no notification daemon is a normal session |
 | Bots, per-bot models, profile default | Not built. A bot is a hub row, and that table does not exist yet |
 | Login, remote hub, edge mode | Not built. Today every window hosts its own hub, so two machines have two installations |

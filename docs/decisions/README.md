@@ -43,6 +43,7 @@ An ADR records one decision, its context, and its consequences. A decision that 
 | [0034](0034-a-desktop-notification-is-a-row-the-window-reads.md) | A desktop notification is a row the window reads | accepted; supersedes the `desktop` refusal in ADR 0017 |
 | [0035](0035-the-content-of-a-protected-file-is-read-where-the-file-is.md) | The content of a protected file is read where the file is, and never sent | accepted |
 | [0036](0036-the-router-picks-the-cheapest-capable-model.md) | The router picks the cheapest capable model, and an unpriced model is never the cheapest | accepted |
+| [0037](0037-the-window-changes-the-installations-provider.md) | The window changes the installation's provider, and the change is a loopback write | accepted |
 
 ## Format
 

@@ -44,6 +44,12 @@ pub const CHAT_PATH: &str = "/v1/chat/completions";
 /// The embedding path.
 const EMBEDDINGS_PATH: &str = "/v1/embeddings";
 
+/// The queue path: what a person said while the assistant was working.
+const QUEUE_PATH: &str = "/v1/queue";
+
+/// The prefix of one queued message.
+const QUEUE_ITEM_PREFIX: &str = "/v1/queue/";
+
 /// The model list path.
 const MODELS_PATH: &str = "/v1/models";
 
@@ -910,6 +916,9 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAd
         }
         return rename(state, raw, end, peer).await;
     }
+    if path == crate::provider_config::PATH {
+        return providers_route(state, method, raw, end, options, peer).await;
+    }
     if let Some(name) = path.strip_prefix(WINDOW_PATH_PREFIX) {
         if method != "GET" {
             return method_not_allowed("the window's view is read only");
@@ -943,6 +952,20 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAd
             return method_not_allowed("use GET for the health check");
         }
         return json_response(200, &json!({"status": "ok"}));
+    }
+    if path == QUEUE_PATH || path.starts_with(QUEUE_ITEM_PREFIX) {
+        if method == "OPTIONS" {
+            return preflight(origin);
+        }
+        // The whole target, because the conversation of a read travels in its query string and
+        // `path` has already had it removed.
+        let mut response = queue(state, method, target, &headers, raw, end, peer).await;
+        if let Some(origin) = origin {
+            response
+                .headers
+                .push(("Access-Control-Allow-Origin", origin.to_owned()));
+        }
+        return response;
     }
     if path == CHAT_PATH {
         if method == "OPTIONS" {
@@ -1926,6 +1949,50 @@ async fn rename<A: Api>(state: &A, raw: &[u8], end: usize, peer: SocketAddr) -> 
     }
 }
 
+/// Answers the installation's provider route, which is how the window changes the endpoint it uses.
+///
+/// A loopback write, like the rename: the peer must be on the machine the hub runs on. The read is
+/// open on the same terms, because a window that can change the endpoint has to be able to show
+/// what it is changing. The credential in the body is sealed by
+/// [`crate::provider_config::update`] and never appears in the answer.
+async fn providers_route<A: Api>(
+    state: &A,
+    method: &str,
+    raw: &[u8],
+    end: usize,
+    options: &Options,
+    peer: SocketAddr,
+) -> Response {
+    if !peer.ip().is_loopback() {
+        return error_response(
+            ApiErrorCode::PolicyDenied,
+            "the installation's provider is changed from the machine it runs on",
+        );
+    }
+    let Some(pool) = state.pool() else {
+        return error_response(ApiErrorCode::NotFound, "this hub has no providers");
+    };
+    if method == "GET" {
+        return match crate::provider_config::list(pool).await {
+            Ok(answer) => json_response(answer.status, &answer.body),
+            Err(error) => {
+                tracing::error!(%error, "the provider list failed");
+                error_response(ApiErrorCode::Internal, "the read failed")
+            }
+        };
+    }
+    if method != "POST" {
+        return method_not_allowed("use GET or POST for the installation's provider");
+    }
+    let Some(data_dir) = options.data_dir.as_deref() else {
+        return error_response(ApiErrorCode::NotFound, "this hub has no data directory");
+    };
+    match crate::provider_config::update(pool, data_dir, raw.get(end..).unwrap_or_default()).await {
+        Ok(answer) => json_response(answer.status, &answer.body),
+        Err(error) => error_response(ApiErrorCode::InvalidRequest, error.message()),
+    }
+}
+
 /// Answers the first-run route, which is the one route that works before an owner exists.
 ///
 /// `GET` says whether the wizard is open. `POST` completes it, and it requires the token the hub
@@ -2318,6 +2385,172 @@ async fn chat<A: Api>(
     )
     .await;
     response
+}
+
+/// Answers one queue request: list, enqueue, steer, or cancel.
+///
+/// The queue is per conversation and the conversation is named by the client, because the hub has
+/// no other name for it: the window holds a conversation in memory and the API has no session. The
+/// caller is authenticated exactly as the chat route authenticates one (ADR 0032), so a queued
+/// message is attributed to the account that will spend the tokens, and a key that may not ask for
+/// a model is refused here for the same reason it is refused there.
+async fn queue<A: Api>(
+    state: &A,
+    method: &str,
+    target: &str,
+    headers: &[&str],
+    raw: &[u8],
+    end: usize,
+    peer: SocketAddr,
+) -> Response {
+    let (_token, _authentication, caller) = match authenticate_chat(state, headers, peer).await {
+        Ok(triple) => triple,
+        Err(response) => return response,
+    };
+    let Some(pool) = state.pool() else {
+        return error_response(
+            ApiErrorCode::Internal,
+            "this hub has no store, so it cannot hold a queue",
+        );
+    };
+    // The conversation travels in the query string for a read and in the body for a write, so a
+    // message body is never in a URL, where it would be logged by every proxy on the way.
+    let query = path_query(target);
+    let path = target.split('?').next().unwrap_or(target);
+    let item = path
+        .strip_prefix(QUEUE_ITEM_PREFIX)
+        .filter(|rest| !rest.is_empty());
+    match (method, item) {
+        ("GET", None) => {
+            let Some(conversation) = query_value(query, "conversation") else {
+                return error_response(
+                    ApiErrorCode::InvalidRequest,
+                    "name the conversation: /v1/queue?conversation=...",
+                );
+            };
+            match aerie_store::message_queue::open(pool, conversation).await {
+                Ok(rows) => json_response(
+                    200,
+                    &json!({
+                        "waiting": rows.len(),
+                        "messages": rows
+                            .iter()
+                            .map(|row| json!({
+                                "id": row.id,
+                                "state": row.state.as_str(),
+                                "created_at": row.created_at,
+                                "body": row.body,
+                            }))
+                            .collect::<Vec<_>>(),
+                    }),
+                ),
+                Err(error) => error_response(ApiErrorCode::Internal, error.message()),
+            }
+        }
+        ("POST", None) => {
+            let body = &raw[end..];
+            let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+                return error_response(ApiErrorCode::InvalidRequest, "the body is not JSON");
+            };
+            let conversation = value
+                .get("conversation")
+                .and_then(|value| value.as_str())
+                .unwrap_or_default();
+            let message = value
+                .get("message")
+                .and_then(|value| value.as_str())
+                .unwrap_or_default();
+            match aerie_store::message_queue::enqueue(pool, conversation, &caller.user_id, message)
+                .await
+            {
+                Ok(id) => {
+                    let waiting = aerie_store::message_queue::waiting(pool, conversation.trim())
+                        .await
+                        .unwrap_or(0);
+                    record(
+                        state,
+                        Some(&caller.user_id),
+                        "message.queued",
+                        &json!({"conversation": conversation, "message": id}),
+                    )
+                    .await;
+                    json_response(200, &json!({"id": id, "waiting": waiting}))
+                }
+                Err(error) => error_response(ApiErrorCode::InvalidRequest, error.message()),
+            }
+        }
+        ("POST", Some(id)) => {
+            let Ok(value) = serde_json::from_slice::<serde_json::Value>(&raw[end..]) else {
+                return error_response(ApiErrorCode::InvalidRequest, "the body is not JSON");
+            };
+            let conversation = value
+                .get("conversation")
+                .and_then(|value| value.as_str())
+                .unwrap_or_default()
+                .to_owned();
+            let action = value
+                .get("action")
+                .and_then(|value| value.as_str())
+                .unwrap_or_default();
+            // `/v1/queue/next` is the claim a turn makes: it takes the first waiting message and
+            // marks it sent, so the same message is not read twice. It is a path rather than an
+            // action because it returns a message and the others return a state.
+            if id == "next" && action.is_empty() {
+                return match aerie_store::message_queue::take_next(pool, &conversation).await {
+                    Ok(Some(row)) => json_response(
+                        200,
+                        &json!({"id": row.id, "body": row.body, "user_id": row.user_id}),
+                    ),
+                    Ok(None) => json_response(200, &json!({"id": serde_json::Value::Null})),
+                    Err(error) => error_response(ApiErrorCode::Internal, error.message()),
+                };
+            }
+            let result = match action {
+                "steer" => aerie_store::message_queue::steer(pool, &conversation, id).await,
+                "cancel" => aerie_store::message_queue::cancel(pool, &conversation, id).await,
+                other => Err(AerieError::Invalid(format!(
+                    "{other:?} is not an action; use steer or cancel"
+                ))),
+            };
+            match result {
+                Ok(()) => {
+                    record(
+                        state,
+                        Some(&caller.user_id),
+                        if action == "steer" {
+                            "message.steered"
+                        } else {
+                            "message.cancelled"
+                        },
+                        &json!({"conversation": conversation, "message": id}),
+                    )
+                    .await;
+                    json_response(200, &json!({"id": id, "action": action}))
+                }
+                Err(error) if error.code() == "not_found" => {
+                    error_response(ApiErrorCode::NotFound, error.message())
+                }
+                Err(error) => error_response(ApiErrorCode::InvalidRequest, error.message()),
+            }
+        }
+        _ => method_not_allowed("use GET or POST for the queue"),
+    }
+}
+
+/// Returns the query string of a request target, without the `?`.
+fn path_query(target: &str) -> &str {
+    target.split_once('?').map_or("", |(_, query)| query)
+}
+
+/// Returns the value of one query parameter.
+///
+/// A query string is not decoded: the conversation identifiers this build issues are hexadecimal,
+/// and a decoder would be a parser with its own defects for a value that never needs one.
+fn query_value<'a>(query: &'a str, name: &str) -> Option<&'a str> {
+    query.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        (key == name && !value.is_empty()).then_some(value)
+    })
 }
 
 /// Returns the project a request is attributed to, or the refusal its budget earned.
@@ -6368,6 +6601,234 @@ mod tests {
             !request.contains(r#""stream""#),
             "a request that does not stream is not made to: {request}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_message_sent_during_a_turn_waits_in_the_queue_it_named() {
+        // The window's second message: it goes to the queue, is listed, can be steered, and can be
+        // taken back. The route is the part that has to agree with the store about ordering.
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut fake = Fake::with_reply("unused");
+        fake.pool = Some(store.pool().clone());
+        tokio::spawn(serve_listener(
+            listener,
+            std::sync::Arc::new(fake),
+            None,
+            std::sync::Arc::new(canonical_options(Options::default()).await.unwrap()),
+        ));
+
+        // The fake state answers `GOOD_TOKEN` and attributes the caller to its own account, which
+        // is what the route needs: authentication is the chat route's, and the queue does not care
+        // which account's identifier it stores.
+        let body = br#"{"conversation":"conv-1","message":"and check the logs"}"#;
+        let (status, answer) = send(
+            address,
+            &head("POST", QUEUE_PATH, Some(GOOD_TOKEN), body.len()),
+            body,
+        )
+        .await;
+        assert_eq!(status, 200, "{answer}");
+        let id = answer["id"].as_str().unwrap().to_owned();
+        assert_eq!(answer["waiting"], 1);
+
+        // The listing names what is waiting, and a second message adds to it.
+        let second = br#"{"conversation":"conv-1","message":"then stop"}"#;
+        send(
+            address,
+            &head("POST", QUEUE_PATH, Some(GOOD_TOKEN), second.len()),
+            second,
+        )
+        .await;
+        let (status, listed) = send(
+            address,
+            &head("GET", "/v1/queue?conversation=conv-1", Some(GOOD_TOKEN), 0),
+            &[],
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(listed["waiting"], 2);
+
+        // Steering one is a state change the queue reports.
+        let steer = format!(r#"{{"conversation":"conv-1","action":"steer","id":"{id}"}}"#);
+        let (status, _) = send(
+            address,
+            &head(
+                "POST",
+                &format!("{QUEUE_ITEM_PREFIX}{id}"),
+                Some(GOOD_TOKEN),
+                steer.len(),
+            ),
+            steer.as_bytes(),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let (_, listed) = send(
+            address,
+            &head("GET", "/v1/queue?conversation=conv-1", Some(GOOD_TOKEN), 0),
+            &[],
+        )
+        .await;
+        assert!(
+            listed["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|message| message["state"] == "steering"),
+            "{listed}"
+        );
+
+        // A refusal is the store's sentence, not a 500: an unknown action names the two that work.
+        let bad = format!(r#"{{"conversation":"conv-1","action":"pause","id":"{id}"}}"#);
+        let (status, refused) = send(
+            address,
+            &head(
+                "POST",
+                &format!("{QUEUE_ITEM_PREFIX}{id}"),
+                Some(GOOD_TOKEN),
+                bad.len(),
+            ),
+            bad.as_bytes(),
+        )
+        .await;
+        assert_eq!(status, 400, "{refused}");
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("steer or cancel")
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_window_reads_and_changes_the_installation_provider() {
+        // The settings surface: the window shows what is stored, replaces the key, and moves the
+        // endpoint. The write is a loopback one, so a peer that is not on this machine cannot do it.
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        // The key the route seals a credential with: the file method, because a test has no
+        // platform credential store to put one in.
+        aerie_store::secret_store::MasterKey::from_bytes([41u8; 32])
+            .write_new(&dir.path().join("master.key"))
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut fake = Fake::with_reply("unused");
+        fake.pool = Some(store.pool().clone());
+        let state = std::sync::Arc::new(fake);
+        let options = canonical_options(Options {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Options::default()
+        })
+        .await
+        .unwrap();
+        tokio::spawn(serve_listener(
+            listener,
+            std::sync::Arc::clone(&state),
+            None,
+            std::sync::Arc::new(options.clone()),
+        ));
+
+        // Nothing is stored yet, and the read says so with an empty list rather than a refusal.
+        let (status, listed) = send(
+            address,
+            &head("GET", crate::provider_config::PATH, None, 0),
+            &[],
+        )
+        .await;
+        assert_eq!(status, 200, "{listed}");
+        assert_eq!(listed["providers"].as_array().unwrap().len(), 0);
+
+        let save = serde_json::to_vec(&serde_json::json!({
+            "name": "default",
+            "base_url": "https://example.test/v1",
+            "models": ["model-a"],
+            "api_key": "sk-typed-in-the-window",
+        }))
+        .unwrap();
+        let (status, saved) = send(
+            address,
+            &head("POST", crate::provider_config::PATH, None, save.len()),
+            &save,
+        )
+        .await;
+        assert_eq!(status, 200, "{saved}");
+        assert_eq!(saved["providers"][0]["name"], "default");
+        assert_eq!(saved["providers"][0]["enabled"], true);
+        // The answer proves the key was stored without ever carrying it.
+        assert_eq!(saved["providers"][0]["has_key"], true);
+        assert!(!saved.to_string().contains("sk-typed-in-the-window"));
+
+        // A second save that names no key keeps the one that is stored, which is what lets a
+        // person correct the endpoint without hunting for the key first.
+        let moved = serde_json::to_vec(&serde_json::json!({
+            "name": "default",
+            "base_url": "https://other.test/v1",
+            "models": ["model-b"],
+        }))
+        .unwrap();
+        let (status, moved_answer) = send(
+            address,
+            &head("POST", crate::provider_config::PATH, None, moved.len()),
+            &moved,
+        )
+        .await;
+        assert_eq!(status, 200, "{moved_answer}");
+        assert_eq!(
+            moved_answer["providers"][0]["base_url"],
+            "https://other.test/v1"
+        );
+        assert_eq!(moved_answer["providers"][0]["models"][0], "model-b");
+        assert_eq!(moved_answer["providers"][0]["has_key"], true);
+
+        // A remote endpoint with no key is refused with the chat path's own sentence, and the
+        // stored row is unchanged.
+        let empty = serde_json::to_vec(&serde_json::json!({
+            "name": "second",
+            "base_url": "https://third.test/v1",
+            "models": ["model-a"],
+        }))
+        .unwrap();
+        let (status, refused) = send(
+            address,
+            &head("POST", crate::provider_config::PATH, None, empty.len()),
+            &empty,
+        )
+        .await;
+        assert_eq!(status, 400, "{refused}");
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("needs a key"),
+            "{refused}"
+        );
+        let (_, after) = send(
+            address,
+            &head("GET", crate::provider_config::PATH, None, 0),
+            &[],
+        )
+        .await;
+        assert_eq!(after["providers"].as_array().unwrap().len(), 1);
+
+        // The route is a write on this machine only: rename has the same rule. The peer is what
+        // the listener would have seen, so the rule is checked here and not over the network.
+        let request = format!(
+            "GET {} HTTP/1.1\r\nHost: hub\r\n\r\n",
+            crate::provider_config::PATH
+        );
+        let remote: SocketAddr = "203.0.113.9:4100".parse().unwrap();
+        let refused = handle(&*state, request.as_bytes(), &options, remote).await;
+        assert_eq!(refused.status, 403);
+        store.close().await;
     }
 
     #[tokio::test]

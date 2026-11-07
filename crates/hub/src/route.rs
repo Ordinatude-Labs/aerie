@@ -86,7 +86,11 @@ pub async fn choose(
     let provider = aerie_store::providers::by_id(pool, &choice.provider_id).await?;
     let sealed = aerie_store::providers::sealed_credential_of(pool, &provider.id).await?;
     let key = match sealed {
-        Some(sealed) => crate::cli::open_master(data_dir)?
+        // The method that holds this installation's key, not the file it may have: an installation
+        // created with the platform credential store has no `master.key`, and a route that looked
+        // only for one refused every message on every such machine (ADR 0033).
+        Some(sealed) => crate::secrets::sealer_for(pool, data_dir)
+            .await?
             .open(&sealed)?
             .expose()
             .to_owned(),

@@ -1,0 +1,362 @@
+//! The installation's model providers, as the window reads and changes them.
+//!
+//! The first run is a page a hub serves once ([`crate::setup`]). After it, the provider a person
+//! typed there was editable only by a command at a terminal, which is exactly the surface a person
+//! who mistyped a key does not have in front of them: the window they just used to set the hub up
+//! could not show what it stored, could not replace the key, and could not move the endpoint.
+//!
+//! So this route is the same facts, on the same machine, for a hub that already has an owner. It is
+//! a loopback write like [`crate::api::RENAME_PATH`]: the peer must be on the machine the hub runs
+//! on, which is the machine the window that started it runs on. A browser tab cannot reach it from
+//! another host, and the credential in the body is sealed with the installation's master key before
+//! the row is written, so the value exists in plaintext only for the length of the call.
+//!
+//! A save takes effect on the next message: a chat request from the window names `auto`, which the
+//! router answers from the store ([`crate::route`]) rather than from the endpoint the process took
+//! at start, so a provider saved here is the one the next message uses. Nothing has to be
+//! restarted, and the reply lists what is now stored.
+
+use aerie_core::{AerieError, Result};
+use sqlx::AnyPool;
+
+use crate::admin_api::Answer;
+
+/// The path that reads and writes the installation's model providers.
+pub const PATH: &str = "/providers";
+
+/// The kind a provider is given when the request does not name one.
+///
+/// It is what the first-run form writes, and it is the only kind a window can honestly claim: an
+/// endpoint at a URL a person typed speaks the OpenAI shape, and claiming `ollama` from a port
+/// would be a guess.
+pub const DEFAULT_KIND: &str = "openai-compatible";
+
+/// What one provider is, as the settings surface draws it.
+///
+/// There is no credential here and no length: whether one is stored is the whole of what a person
+/// can act on, and a page that could show the value would be a page worth stealing.
+pub async fn snapshot(pool: &AnyPool) -> Result<serde_json::Value> {
+    let providers = aerie_store::providers::list(pool, None).await?;
+    let mut rows = Vec::with_capacity(providers.len());
+    for provider in providers {
+        // A provider with no sealed credential is a real one: a local endpoint serves without a
+        // key, so absent and unreadable are told apart by the empty string.
+        let sealed = aerie_store::providers::sealed_credential(pool, None, &provider.name)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        rows.push(serde_json::json!({
+            "name": provider.name,
+            "kind": provider.kind.as_str(),
+            "base_url": provider.base_url,
+            "models": provider.models,
+            "enabled": provider.enabled,
+            "has_key": !sealed.is_empty(),
+        }));
+    }
+    Ok(serde_json::json!({ "providers": rows }))
+}
+
+/// Answers the read: every model provider this installation holds.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the rows cannot be read.
+pub async fn list(pool: &AnyPool) -> Result<Answer> {
+    Ok(Answer {
+        status: 200,
+        body: snapshot(pool).await?,
+    })
+}
+
+/// One edit, as the window sends it.
+///
+/// `api_key` is empty for "keep the key that is stored". That is what lets a person move the
+/// endpoint or fix the model list without having to have the key to hand, and it is why the value
+/// is not `Option`: an empty string is the window's way of saying it typed nothing.
+#[derive(serde::Deserialize)]
+struct Request {
+    name: String,
+    #[serde(default)]
+    kind: String,
+    base_url: String,
+    #[serde(default)]
+    models: Vec<String>,
+    #[serde(default)]
+    api_key: String,
+    #[serde(default = "default_enabled")]
+    enabled: bool,
+}
+
+/// A provider is enabled unless the request says otherwise.
+const fn default_enabled() -> bool {
+    true
+}
+
+/// Writes one provider: a new row, or the one already named.
+///
+/// Every refusal that does not need a write happens first, including the chat path's own rule that
+/// a remote endpoint needs a key. A person who saves a URL and then finds the hub failing is the
+/// shape of defect this ordering exists to prevent: the sentence comes back in the window instead.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the body is not one provider, when the name, address, or
+/// model list is not one the store accepts, and when the key that would be left behind is not one
+/// the chat path can use.
+pub async fn update(pool: &AnyPool, data_dir: &std::path::Path, body: &[u8]) -> Result<Answer> {
+    let Ok(request) = serde_json::from_slice::<Request>(body) else {
+        return Err(AerieError::Invalid(
+            "the body is not a provider: it needs a name and a base URL".to_owned(),
+        ));
+    };
+    let name = request.name.trim().to_owned();
+    let models: Vec<String> = request
+        .models
+        .iter()
+        .map(|model| model.trim().to_owned())
+        .filter(|model| !model.is_empty())
+        .collect();
+    aerie_store::providers::validate(&name, &request.base_url, &models)?;
+
+    let stored = aerie_store::providers::list(pool, None).await?;
+    let known = stored.iter().any(|provider| provider.name == name);
+    let typed = request.api_key.trim();
+    let sealed_before = aerie_store::providers::sealed_credential(pool, None, &name)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    // The key the edit would leave behind, so the check covers "kept" as well as "typed": a
+    // provider whose stored key is empty cannot be moved to a remote endpoint either.
+    let key_after = if typed.is_empty() {
+        if sealed_before.is_empty() {
+            String::new()
+        } else {
+            crate::secrets::sealer_for(pool, data_dir)
+                .await?
+                .open(&sealed_before)?
+                .expose()
+                .to_owned()
+        }
+    } else {
+        typed.to_owned()
+    };
+    // The same rule the first-run form runs ([`crate::setup::check`]), on the state this edit would
+    // leave: https or loopback, and a key whenever the endpoint is remote.
+    aerie_llm::Config {
+        base_url: request.base_url.trim().to_owned(),
+        api_key: aerie_llm::SecretKey::new(key_after),
+        model: models
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "unset".to_owned()),
+    }
+    .validate()?;
+
+    let sealed = if typed.is_empty() {
+        // `None` keeps the stored value: an edit that names no key must not silently drop one.
+        None
+    } else {
+        Some(
+            crate::secrets::sealer_for(pool, data_dir)
+                .await?
+                .seal(typed)?,
+        )
+    };
+    if known {
+        aerie_store::providers::update(
+            pool,
+            None,
+            &name,
+            &request.base_url,
+            sealed.as_deref(),
+            &models,
+        )
+        .await?;
+    } else {
+        let kind = read_kind(&request.kind)?;
+        aerie_store::providers::add(
+            pool,
+            None,
+            &name,
+            kind,
+            &request.base_url,
+            sealed.as_deref().unwrap_or_default(),
+            &models,
+        )
+        .await?;
+    }
+    aerie_store::providers::set_enabled(pool, None, &name, request.enabled).await?;
+    Ok(Answer {
+        status: 200,
+        body: snapshot(pool).await?,
+    })
+}
+
+/// Reads the kind a request named, or the one a window writes when it names none.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a kind the schema does not hold.
+fn read_kind(text: &str) -> Result<aerie_store::providers::Kind> {
+    let text = if text.trim().is_empty() {
+        DEFAULT_KIND
+    } else {
+        text.trim()
+    };
+    aerie_store::providers::Kind::parse(text).ok_or_else(|| {
+        AerieError::Invalid(format!(
+            "{text:?} is not a provider kind; use {}",
+            aerie_store::providers::Kind::names()
+        ))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn store() -> (aerie_store::Store, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = aerie_store::Store::open(&dir.path().join("hub.db"))
+            .await
+            .unwrap();
+        // The key a credential is sealed with. An installation makes one at start (ADR 0033); a
+        // test makes one here, because a hub that invented a key would orphan what it holds.
+        aerie_store::secret_store::MasterKey::from_bytes([41u8; 32])
+            .write_new(&dir.path().join("master.key"))
+            .unwrap();
+        (store, dir)
+    }
+
+    fn body(name: &str, base_url: &str, key: &str) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "name": name,
+            "base_url": base_url,
+            "models": ["model-a"],
+            "api_key": key,
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_saved_provider_is_what_the_read_shows_and_it_never_shows_the_key() {
+        let (store, dir) = store().await;
+        let answer = update(
+            store.pool(),
+            dir.path(),
+            &body("default", "https://example.test/v1", "sk-secret"),
+        )
+        .await
+        .unwrap();
+        let providers = &answer.body["providers"];
+        assert_eq!(providers[0]["name"], "default");
+        assert_eq!(providers[0]["has_key"], serde_json::json!(true));
+        // The page gets a boolean and never the value it stands for.
+        assert!(!answer.body.to_string().contains("sk-secret"));
+        // And the stored row is sealed, not the plaintext.
+        let sealed = aerie_store::providers::sealed_credential(store.pool(), None, "default")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!sealed.contains("sk-secret"));
+    }
+
+    #[tokio::test]
+    async fn an_edit_that_names_no_key_keeps_the_one_that_is_stored() {
+        let (store, dir) = store().await;
+        update(
+            store.pool(),
+            dir.path(),
+            &body("default", "https://example.test/v1", "sk-secret"),
+        )
+        .await
+        .unwrap();
+        update(
+            store.pool(),
+            dir.path(),
+            &serde_json::to_vec(&serde_json::json!({
+                "name": "default",
+                "base_url": "https://other.test/v1",
+                "models": ["model-b"],
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let provider = aerie_store::providers::resolve(store.pool(), None, "default")
+            .await
+            .unwrap();
+        assert_eq!(provider.base_url, "https://other.test/v1");
+        assert_eq!(provider.models, vec!["model-b".to_owned()]);
+        let sealed = aerie_store::providers::sealed_credential(store.pool(), None, "default")
+            .await
+            .unwrap()
+            .unwrap();
+        let opened = crate::secrets::sealer(dir.path())
+            .unwrap()
+            .open(&sealed)
+            .unwrap();
+        assert_eq!(opened.expose(), "sk-secret");
+    }
+
+    #[tokio::test]
+    async fn a_remote_endpoint_with_no_key_is_refused_before_anything_is_written() {
+        let (store, dir) = store().await;
+        let refused = update(
+            store.pool(),
+            dir.path(),
+            &body("default", "https://example.test/v1", ""),
+        )
+        .await;
+        assert!(refused.is_err());
+        assert!(
+            aerie_store::providers::list(store.pool(), None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_provider_can_be_disabled_and_enabled_again_without_losing_its_row() {
+        let (store, dir) = store().await;
+        update(
+            store.pool(),
+            dir.path(),
+            &serde_json::to_vec(&serde_json::json!({
+                "name": "default",
+                "base_url": "https://example.test/v1",
+                "models": ["model-a"],
+                "api_key": "sk-secret",
+                "enabled": false,
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let provider = aerie_store::providers::resolve(store.pool(), None, "default")
+            .await
+            .unwrap();
+        assert!(!provider.enabled);
+        update(
+            store.pool(),
+            dir.path(),
+            &serde_json::to_vec(&serde_json::json!({
+                "name": "default",
+                "base_url": "https://example.test/v1",
+                "models": ["model-a"],
+                "enabled": true,
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let provider = aerie_store::providers::resolve(store.pool(), None, "default")
+            .await
+            .unwrap();
+        assert!(provider.enabled);
+    }
+}

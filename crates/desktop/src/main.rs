@@ -5,9 +5,9 @@
 // 0030). The application reaches that hub through the same HTTP API a remote client uses, so the
 // embedded hub is not a privileged back door.
 //
-// The layout is Aerie's five surfaces — Status, Chat, Security, Teams, Secrets — drawn in Slint,
-// with no browser engine anywhere in the process. The window itself lives in the library, because
-// Android and iOS show the same one (ADR 0031).
+// The layout is Aerie's seven surfaces — Chat, Files, Secrets, Settings, Status, Security, Teams —
+// drawn in Slint, with no browser engine anywhere in the process. The window itself lives in the
+// library, because Android and iOS show the same one (ADR 0031).
 
 fn main() -> Result<(), slint::PlatformError> {
     aerie_desktop::init_logging();

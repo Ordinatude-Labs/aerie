@@ -547,7 +547,98 @@ pub async fn window_view(address: &str, surface: &str) -> Result<serde_json::Val
         .map_err(|e| aerie_core::AerieError::Storage(format!("the {surface} answer: {e}")))
 }
 
-/// The first-run answers, as the window collected them.
+/// Queues one message for a conversation, returning its identifier and how many now wait.
+///
+/// The window sends this instead of a second chat request while a reply is on its way: two turns
+/// racing answer a question the first is about to make irrelevant (§7.49.238).
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn enqueue(address: &str, conversation: &str, message: &str) -> Result<(String, i64)> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let body = serde_json::json!({ "conversation": conversation, "message": message });
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|e| aerie_core::AerieError::Invalid(format!("the message: {e}")))?;
+    let request =
+        aerie_hub::http::post_request(&target, "/v1/queue", &[], "application/json", &bytes)?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the queue answer: {e}")))?;
+    let id = parsed["id"]
+        .as_str()
+        .ok_or_else(|| {
+            aerie_core::AerieError::Storage("the queue answer names no message".to_owned())
+        })?
+        .to_owned();
+    Ok((id, parsed["waiting"].as_i64().unwrap_or(0)))
+}
+
+/// Returns how many messages wait for a conversation, and the first of them.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn queue_head(
+    address: &str,
+    conversation: &str,
+) -> Result<(i64, Option<(String, String)>)> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let path = format!("/v1/queue?conversation={conversation}");
+    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the queue answer: {e}")))?;
+    let waiting = parsed["waiting"].as_i64().unwrap_or(0);
+    let head = parsed["messages"]
+        .as_array()
+        .and_then(|messages| messages.first())
+        .and_then(|message| {
+            Some((
+                message["id"].as_str()?.to_owned(),
+                message["body"].as_str()?.to_owned(),
+            ))
+        });
+    Ok((waiting, head))
+}
+
+/// Claims the first waiting message of a conversation, or `None` when none waits.
+///
+/// The claim is the hub's, not the window's: it marks the message sent, so a window that restarts
+/// mid-drain cannot read the same message twice.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn queue_claim(address: &str, conversation: &str) -> Result<Option<(String, String)>> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let body = serde_json::json!({ "conversation": conversation });
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|e| aerie_core::AerieError::Invalid(format!("the claim: {e}")))?;
+    let request =
+        aerie_hub::http::post_request(&target, "/v1/queue/next", &[], "application/json", &bytes)?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the claim answer: {e}")))?;
+    match (parsed["id"].as_str(), parsed["body"].as_str()) {
+        (Some(id), Some(body)) => Ok(Some((id.to_owned(), body.to_owned()))),
+        _ => Ok(None),
+    }
+}
+
+/// The first-run answers, as the window collected them./// The first-run answers, as the window collected them./// The first-run answers, as the window collected them.
 #[derive(Clone, Debug, Default)]
 pub struct SetupForm {
     /// What the installation calls itself.
@@ -723,4 +814,124 @@ pub async fn discover_models(base_url: &str, api_key: &str) -> Result<Vec<String
         )));
     }
     Ok(models)
+}
+
+/// One model provider, as the settings surface shows it.
+///
+/// There is no credential field, because the hub does not send one: the settings surface can say
+/// whether a key is stored, and that is the whole of what a person can act on without the value
+/// being on screen.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ProviderInfo {
+    /// The name a reference and the chat path use.
+    pub name: String,
+    /// What it speaks: `openai-compatible`, `ollama`, or `neuralwatt`.
+    pub kind: String,
+    /// Where it answers.
+    pub base_url: String,
+    /// The models it may serve.
+    pub models: Vec<String>,
+    /// False when a person turned it off. A disabled provider keeps its row.
+    pub enabled: bool,
+    /// True when a credential is stored. The value itself is never read here.
+    pub has_key: bool,
+}
+
+/// Reads the installation's model providers from the hub.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the request cannot be made, or the hub refuses it.
+pub async fn providers(address: &str) -> Result<Vec<ProviderInfo>> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::get_request(&target, aerie_hub::provider_config::PATH, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the provider answer: {e}")))?;
+    Ok(providers_in(&parsed))
+}
+
+/// The providers one answer holds.
+///
+/// A field that is absent is the empty value rather than an error: the surface draws what the hub
+/// sent, and a row with no model list is a row a person can still see and correct.
+fn providers_in(body: &serde_json::Value) -> Vec<ProviderInfo> {
+    let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_owned();
+    body["providers"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .map(|row| ProviderInfo {
+                    name: text(&row["name"]),
+                    kind: text(&row["kind"]),
+                    base_url: text(&row["base_url"]),
+                    models: row["models"]
+                        .as_array()
+                        .map(|models| {
+                            models
+                                .iter()
+                                .filter_map(|model| model.as_str().map(str::to_owned))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    enabled: row["enabled"].as_bool().unwrap_or(false),
+                    has_key: row["has_key"].as_bool().unwrap_or(false),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Saves one provider, and returns what the hub now holds.
+///
+/// The key is empty for "keep the one that is stored", which is what lets a person correct the
+/// endpoint without having the key in front of them. The hub seals it before the row is written;
+/// nothing here ever reads it back.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the body cannot be built, the request cannot be made, or
+/// the hub refuses the provider.
+pub async fn save_provider(
+    address: &str,
+    name: &str,
+    base_url: &str,
+    models: &str,
+    api_key: &str,
+    enabled: bool,
+) -> Result<Vec<ProviderInfo>> {
+    let models: Vec<&str> = models
+        .split(',')
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .collect();
+    let body = serde_json::json!({
+        "name": name,
+        "base_url": base_url,
+        "models": models,
+        "api_key": api_key,
+        "enabled": enabled,
+    });
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|e| aerie_core::AerieError::Invalid(format!("the provider: {e}")))?;
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::post_request(
+        &target,
+        aerie_hub::provider_config::PATH,
+        &[],
+        "application/json",
+        &bytes,
+    )?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the provider answer: {e}")))?;
+    Ok(providers_in(&parsed))
 }

@@ -66,6 +66,12 @@ echo "== build =="
 # green run of a binary nobody rebuilt is a gate that passes code it never ran.
 cargo build --workspace --bins
 
+echo "== documented commands =="
+# A command named in a guide or drawn by the window is a promise: a wrong word is a refusal a
+# person has to debug. The binary is built by now, so it can be asked what its commands are. The
+# window's own strings are in the list because one of them named `secrets add`, which never existed.
+python3 scripts/check-doc-commands.py
+
 echo "== test =="
 # --all-features is not used: the `tpm` feature needs the TSS 2.0 libraries and
 # a TPM. It has its own job in .github/workflows/tpm.yml and runs in
