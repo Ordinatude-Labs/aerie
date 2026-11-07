@@ -27,6 +27,24 @@ use std::path::Path;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::sync::{Arc, Mutex};
 
+/// What the hub this window started has told the window about itself.
+///
+/// The address is set as soon as the hub binds; the key method only after the store is open, which
+/// is a moment later. Both are shared because both are read from whichever thread needs them
+/// (ADR 0033).
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[derive(Clone, Debug, Default)]
+struct Embedded {
+    /// The loopback address the hub answers on, or empty before it binds.
+    address: String,
+    /// Where the master key lives: `file`, `platform store`, or `none`.
+    ///
+    /// This is the hub's own slot, shared rather than copied: the hub sets it once its store is
+    /// open, which is after this struct is first filled, and a copy would freeze the first answer
+    /// (ADR 0033).
+    key_method: Arc<Mutex<&'static str>>,
+}
+
 /// The size of the desktop window.
 const DESKTOP_SIZE: (f32, f32) = (1180.0, 800.0);
 
@@ -75,9 +93,10 @@ pub fn run() -> Result<(), slint::PlatformError> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         let data_dir = hub::default_data_dir();
-        // One slot for the address of the hub this process started. It is empty until the hub
-        // binds, so the form reads it when a person submits rather than when the window opens.
-        let address = Arc::new(Mutex::new(String::new()));
+        // One slot for what the hub this process started has said about itself. The address is
+        // empty until the hub binds, so the form reads it when a person submits rather than when
+        // the window opens, and the key method follows a moment later.
+        let address = Arc::new(Mutex::new(Embedded::default()));
         start_own_hub(&window, &data_dir, &address);
         wire_setup(&window, &data_dir, &address);
         wire_chat(&window, &address);
@@ -101,7 +120,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
 /// its own, so a slow first start cannot stall the window, and every property is set from the event
 /// loop once the answer exists.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn start_own_hub(window: &AppWindow, data_dir: &Path, address: &Arc<Mutex<String>>) {
+fn start_own_hub(window: &AppWindow, data_dir: &Path, address: &Arc<Mutex<Embedded>>) {
     let weak = window.as_weak();
     let dir = data_dir.to_path_buf();
     let address = Arc::clone(address);
@@ -113,8 +132,12 @@ fn start_own_hub(window: &AppWindow, data_dir: &Path, address: &Arc<Mutex<String
             };
             match started {
                 Ok(running) => {
-                    *address.lock().expect("the address lock") = running.address.clone();
-                    refresh(&window, &running.address, &running.data_dir);
+                    {
+                        let mut embedded = address.lock().expect("the address lock");
+                        embedded.address = running.address.clone();
+                        embedded.key_method = Arc::clone(&running.key_method);
+                    }
+                    refresh(&window, &address, &running.data_dir);
                 }
                 Err(error) => {
                     window
@@ -127,7 +150,7 @@ fn start_own_hub(window: &AppWindow, data_dir: &Path, address: &Arc<Mutex<String
 
 /// Connects the first-run form and the rename control to the hub.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn wire_setup(window: &AppWindow, data_dir: &Path, slot: &Arc<Mutex<String>>) {
+fn wire_setup(window: &AppWindow, data_dir: &Path, slot: &Arc<Mutex<Embedded>>) {
     let first_run = Arc::clone(slot);
     let renamer = Arc::clone(slot);
     window.on_finish_setup({
@@ -146,8 +169,8 @@ fn wire_setup(window: &AppWindow, data_dir: &Path, slot: &Arc<Mutex<String>>) {
             let dir = dir.clone();
             let slot = Arc::clone(&first_run);
             std::thread::spawn(move || {
-                let address = slot.lock().expect("the address lock").clone();
                 let outcome = block_on(async {
+                    let address = slot.lock().expect("the address lock").address.clone();
                     let token = hub::first_run_token(&dir, "the application").await?;
                     hub::complete_setup(&address, &token, &form).await
                 });
@@ -158,7 +181,7 @@ fn wire_setup(window: &AppWindow, data_dir: &Path, slot: &Arc<Mutex<String>>) {
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(window) = weak.upgrade() {
                         window.set_setup_message(message.into());
-                        refresh(&window, &address, &dir);
+                        refresh(&window, &slot, &dir);
                     }
                 });
             });
@@ -194,14 +217,14 @@ fn wire_setup(window: &AppWindow, data_dir: &Path, slot: &Arc<Mutex<String>>) {
         let dir = data_dir.to_path_buf();
         let slot = renamer;
         move |name| {
-            let address = slot.lock().expect("the address lock").clone();
+            let address = slot.lock().expect("the address lock").address.clone();
             let outcome = block_on(hub::rename(&address, name.as_str()));
             if let Some(window) = weak.upgrade() {
                 match outcome {
                     Ok(stored) => window.set_setup_message(format!("Now called {stored}.").into()),
                     Err(error) => window.set_setup_message(error.message().into()),
                 }
-                refresh(&window, &address, &dir);
+                refresh(&window, &slot, &dir);
             }
         }
     });
@@ -212,15 +235,29 @@ fn wire_setup(window: &AppWindow, data_dir: &Path, slot: &Arc<Mutex<String>>) {
 /// The name comes from the hub and not from the field, so a refusal leaves the old name on screen
 /// and a rename that was trimmed shows what was stored.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn refresh(window: &AppWindow, address: &str, data_dir: &Path) {
+fn refresh(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, data_dir: &Path) {
+    let address = slot.lock().expect("the address lock").address.clone();
+    let address = address.as_str();
     match block_on(hub::setup_state(address)) {
         Ok(status) => {
             window.set_app_name(status.name.clone().into());
             window.set_form_name(status.name.into());
             window.set_needs_setup(status.needs_setup);
+            // The key's method is part of the line, not a separate panel: it is the one fact that
+            // explains why a data directory copied to another machine refuses (ADR 0033).
+            // Read after the hub answered, not before: the method is set once the store is open,
+            // which is a moment after the address (ADR 0033).
+            let key_method = *slot
+                .lock()
+                .expect("the address lock")
+                .key_method
+                .lock()
+                .expect("the key method slot");
+            let key = key_method;
+            window.set_key_method(key.into());
             window.set_status_line(
                 format!(
-                    "hub {address} · {} · {}",
+                    "hub {address} · {} · key: {key} · {}",
                     if status.has_owner {
                         "owner created"
                     } else {
@@ -244,7 +281,7 @@ fn refresh(window: &AppWindow, address: &str, data_dir: &Path) {
 /// seconds and the window has to stay open and busy while it arrives. No key is sent: the hub
 /// answers a loopback peer as the owner (ADR 0032).
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn wire_chat(window: &AppWindow, slot: &Arc<Mutex<String>>) {
+fn wire_chat(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
     let history = Arc::new(Mutex::new(Vec::<hub::ChatMessage>::new()));
     window.on_chat_send({
         let weak = window.as_weak();
@@ -273,7 +310,7 @@ fn wire_chat(window: &AppWindow, slot: &Arc<Mutex<String>>) {
             window.set_chat_busy(true);
             paint_chat(&window, &history);
 
-            let address = slot.lock().expect("the address lock").clone();
+            let address = slot.lock().expect("the address lock").address.clone();
             let weak = weak.clone();
             let history = Arc::clone(&history);
             std::thread::spawn(move || {
@@ -336,7 +373,7 @@ fn paint_chat(window: &AppWindow, history: &Arc<Mutex<Vec<hub::ChatMessage>>>) {
 /// costs one read fewer, and the answer is as fresh as the click. The reads run on a thread of their
 /// own for the same reason the chat does.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn wire_surfaces(window: &AppWindow, slot: &Arc<Mutex<String>>) {
+fn wire_surfaces(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
     window.on_page_chosen({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -346,7 +383,7 @@ fn wire_surfaces(window: &AppWindow, slot: &Arc<Mutex<String>>) {
             if !(2..=4).contains(&page) {
                 return;
             }
-            let address = slot.lock().expect("the address lock").clone();
+            let address = slot.lock().expect("the address lock").address.clone();
             if address.is_empty() {
                 return;
             }
@@ -393,7 +430,7 @@ fn wire_surfaces(window: &AppWindow, slot: &Arc<Mutex<String>>) {
 /// The first pass only records what it saw, so opening the window does not announce a fleet that
 /// was already held.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn wire_watch(slot: &Arc<Mutex<String>>) {
+fn wire_watch(slot: &Arc<Mutex<Embedded>>) {
     let slot = Arc::clone(slot);
     std::thread::Builder::new()
         .name("aerie-watch".to_owned())
@@ -401,7 +438,7 @@ fn wire_watch(slot: &Arc<Mutex<String>>) {
             let mut seen: Option<watch::Snapshot> = None;
             loop {
                 std::thread::sleep(WATCH_INTERVAL);
-                let address = slot.lock().expect("the address lock").clone();
+                let address = slot.lock().expect("the address lock").address.clone();
                 if address.is_empty() {
                     continue;
                 }

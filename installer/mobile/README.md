@@ -72,9 +72,13 @@ export ANDROID_NDK_ROOT="${ANDROID_HOME}/ndk/27.0.12077973"
 export JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
 
 # The cdylib for both ABIs, written where Gradle finds it.
+#
+# `--no-default-features` drops the `keystore` feature, which is on by default for the desktop and
+# links D-Bus for the platform credential store. Android has no D-Bus, and the client has no hub
+# whose master key it would unlock (ADR 0033).
 cargo ndk -t arm64-v8a -t x86_64 \
   -o android/app/src/main/jniLibs \
-  build --release -p aerie-desktop
+  build --release -p aerie-desktop --no-default-features
 
 cd android
 gradle assembleDebug
@@ -107,7 +111,9 @@ Code and configuration: `ios/`, with `crates/desktop` for the static library.
 ```sh
 rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 
-cargo build --release --target aarch64-apple-ios -p aerie-desktop
+# `--no-default-features` drops the desktop's `keystore` feature: it links D-Bus for the platform
+# credential store, which iOS does not have (ADR 0033).
+cargo build --release --target aarch64-apple-ios -p aerie-desktop --no-default-features
 
 cd ios
 xcodegen generate
@@ -116,7 +122,7 @@ xcodebuild -project Aerie.xcodeproj -scheme Aerie \
   -derivedDataPath build
 
 # The simulator, which links the simulator library instead.
-cargo build --release --target aarch64-apple-ios-sim -p aerie-desktop
+cargo build --release --target aarch64-apple-ios-sim -p aerie-desktop --no-default-features
 xcodebuild -project Aerie.xcodeproj -scheme Aerie \
   -sdk iphonesimulator -configuration Release
 ```

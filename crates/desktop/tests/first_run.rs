@@ -163,6 +163,10 @@ async fn a_lost_master_key_is_refused_rather_than_replaced() {
 }
 
 /// A fresh installation gets its key, once, and keeps it.
+///
+/// The key goes wherever this machine can hold it, which is the platform credential store when a
+/// session has one and a `0600` file when it does not (ADR 0033). The assertion is the one that
+/// matters either way: the second start finds the same key rather than making another.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_master_key_is_created_once_and_left_alone() {
     let scratch = Scratch::new("master-key");
@@ -173,11 +177,38 @@ async fn the_master_key_is_created_once_and_left_alone() {
     hub::ensure_master_key(&scratch.0, &store)
         .await
         .expect("a fresh installation gets a key");
-    let first = std::fs::read(scratch.0.join("master.key")).expect("the key");
+    let envelope = aerie_store::master_key::has_keystore_envelope(store.pool())
+        .await
+        .expect("the envelope query");
+    let first = if envelope {
+        aerie_store::keystore::unlock_keystore(store.pool())
+            .await
+            .expect("the key in the platform store")
+    } else {
+        std::fs::read(scratch.0.join("master.key"))
+            .expect("the key file")
+            .try_into()
+            .expect("32 bytes")
+    };
 
     hub::ensure_master_key(&scratch.0, &store)
         .await
         .expect("a second start is not an error");
-    let second = std::fs::read(scratch.0.join("master.key")).expect("the key");
+    let second = if envelope {
+        aerie_store::keystore::unlock_keystore(store.pool())
+            .await
+            .expect("the key in the platform store")
+    } else {
+        std::fs::read(scratch.0.join("master.key"))
+            .expect("the key file")
+            .try_into()
+            .expect("32 bytes")
+    };
     assert_eq!(first, second, "the key does not change between starts");
+    assert_eq!(
+        hub::key_method(&scratch.0, envelope),
+        if envelope { "platform store" } else { "file" },
+        "the window names the method the key actually uses"
+    );
+    store.close().await;
 }

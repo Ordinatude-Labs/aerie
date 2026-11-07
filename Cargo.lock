@@ -97,6 +97,7 @@ dependencies = [
  "aerie-store",
  "ksni",
  "notify-rust",
+ "rand 0.8.8",
  "serde",
  "serde_json",
  "slint",

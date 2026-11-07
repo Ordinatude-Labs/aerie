@@ -162,7 +162,11 @@ pub async fn complete(pool: &AnyPool, data_dir: &std::path::Path, run: &FirstRun
     let sealed = if provider.api_key.trim().is_empty() {
         String::new()
     } else {
-        crate::secrets::sealer(data_dir)?.seal(&provider.api_key)?
+        // The key may be in a file or in the platform store; the sealer is what knows which
+        // (ADR 0033).
+        crate::secrets::sealer_for(pool, data_dir)
+            .await?
+            .seal(&provider.api_key)?
     };
     aerie_store::providers::add(
         pool,

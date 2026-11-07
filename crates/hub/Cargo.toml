@@ -71,6 +71,9 @@ rustix = { version = "1", features = ["termios", "pipe"] }
 tpm = ["aerie-store/tpm"]
 # The operating system credential store. No system library is needed.
 keystore = ["aerie-store/keystore"]
+# The same store through a desktop session's Secret Service, which is what a window has. It links
+# D-Bus, so a build for a platform without one must not enable it (ADR 0033).
+keystore-secret-service = ["keystore", "aerie-store/keystore-secret-service"]
 
 [dependencies.uuid]
 workspace = true

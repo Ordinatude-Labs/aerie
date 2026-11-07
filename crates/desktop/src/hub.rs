@@ -36,50 +36,180 @@ pub struct Running {
     pub address: String,
     /// The data directory, for the surfaces that show it.
     pub data_dir: PathBuf,
+    /// Where this installation's master key lives: `file`, `platform store`, or `none`.
+    ///
+    /// It is a slot because the answer needs the store, and the store is opened on the hub's own
+    /// thread; `start` returns before that has happened, and a second handle on one SQLite file is
+    /// the lock the rest of this module avoids.
+    pub key_method: Arc<std::sync::Mutex<&'static str>>,
+}
+
+/// Where an installation keeps its master key.
+///
+/// The presence of a key is the choice: a file means the file method, a live `keystore` envelope
+/// means the platform credential store. The decision is this pure function so the matrix is tested
+/// without a keyring, a database, or a GUI (ADR 0033).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KeyPlan {
+    /// A key is already in the named place and nothing is to be done.
+    Existing,
+    /// Create a `0600` file.
+    CreateFile,
+    /// Create the key in the platform credential store and record an envelope.
+    CreateInStore,
+    /// No key anywhere and sealed credentials exist: refuse rather than invent one.
+    Refuse {
+        /// How many sealed credentials are at stake.
+        sealed: u64,
+    },
+}
+
+/// Chooses what to do about the master key.
+///
+/// `store_usable` is the probe's answer, so a machine with no keyring is the same case as a build
+/// with no backend: the file is used. The refusal is the rule row 245 protects, and it now covers
+/// both places a key can be.
+#[must_use]
+pub const fn key_plan(
+    file_exists: bool,
+    envelope_exists: bool,
+    sealed: u64,
+    store_usable: bool,
+) -> KeyPlan {
+    // A file that exists wins even when an envelope also exists: the installation was created with
+    // the file, and switching methods on an existing key would be a second decision nobody asked
+    // for.
+    if file_exists {
+        return KeyPlan::Existing;
+    }
+    if envelope_exists {
+        // The key is in the store, so there is nothing to create. Whether it can be read is the
+        // next question, and the sealer answers it rather than this function.
+        return KeyPlan::Existing;
+    }
+    if sealed > 0 {
+        return KeyPlan::Refuse { sealed };
+    }
+    if store_usable {
+        KeyPlan::CreateInStore
+    } else {
+        KeyPlan::CreateFile
+    }
 }
 
 /// Creates the key the hub seals stored credentials with, if this installation has none.
 ///
 /// The installer makes one on a server; a person who double-clicks an icon has no installer, and
 /// without the key the first run cannot store a provider key and says so. So the application makes
-/// it, at `0600`, beside the store it protects. A key that already exists is left exactly as it is:
-/// replacing it would make every stored secret unreadable.
+/// it beside the store it protects, in the platform credential store when one can hold it and at
+/// `0600` when one cannot. A key that already exists is left exactly as it is: replacing it would
+/// make every stored secret unreadable (ADR 0033).
 ///
 /// # Errors
 ///
 /// Returns [`aerie_core::AerieError`] when the key cannot be created or its permissions cannot be
-/// set.
-pub async fn ensure_master_key(data_dir: &Path, pool: &aerie_store::Store) -> Result<()> {
+/// set, and when this installation lost its key.
+pub async fn ensure_master_key(data_dir: &Path, store: &aerie_store::Store) -> Result<()> {
     let path = data_dir.join("master.key");
-    if path.exists() {
-        return Ok(());
-    }
+    let envelope = aerie_store::master_key::has_keystore_envelope(store.pool()).await?;
     // A missing key beside stored credentials is not a first run: it is a key that was lost, and
     // making a new one would leave every sealed value unreadable with nothing to say so. The
     // difference between "nothing to lose" and "everything to lose" is one query.
-    let sealed = aerie_store::providers::sealed_count(pool.pool()).await?;
-    if sealed > 0 {
-        return Err(aerie_core::AerieError::Config(format!(
-            "{} holds {sealed} sealed credential(s) but {} is missing; restore the key rather \
-             than creating a new one, because a new key cannot open them",
+    let sealed = aerie_store::providers::sealed_count(store.pool()).await?;
+    // The count is a SQL count, so it is signed; the plan only needs to know whether it is zero.
+    let sealed_count = u64::try_from(sealed).unwrap_or(0);
+    match key_plan(
+        path.exists(),
+        envelope,
+        sealed_count,
+        platform_store_usable(),
+    ) {
+        KeyPlan::Existing => Ok(()),
+        KeyPlan::Refuse { sealed } => Err(aerie_core::AerieError::Config(format!(
+            "{} holds {sealed} sealed credential(s) but {} is missing and no key is in the \
+             platform credential store; restore the key rather than creating a new one, because \
+             a new key cannot open them",
             data_dir.display(),
             path.display()
-        )));
+        ))),
+        KeyPlan::CreateFile => {
+            aerie_store::MasterKey::load_or_create(&path)
+                .map_err(|e| aerie_core::AerieError::Config(format!("the master key: {e}")))?;
+            // `load_or_create` writes with the mode the OS gives a new file. The key is the one
+            // thing here that must not be readable by another account on the machine.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                    .map_err(|e| aerie_core::AerieError::Config(format!("mode 0600: {e}")))?;
+            }
+            Ok(())
+        }
+        KeyPlan::CreateInStore => create_in_store(store, &path).await,
     }
-    aerie_store::MasterKey::load_or_create(&path)
-        .map_err(|e| aerie_core::AerieError::Config(format!("the master key: {e}")))?;
-    // `load_or_create` writes with the mode the OS gives a new file. The key is the one thing here
-    // that must not be readable by another account on the machine.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| aerie_core::AerieError::Config(format!("mode 0600: {e}")))?;
-    }
+}
+
+/// Creates a key in the platform credential store and records the envelope.
+///
+/// The file is deliberately not written as well: two copies of one secret are two things to lose,
+/// and the file would silently become the weaker link.
+#[cfg(feature = "keystore")]
+async fn create_in_store(store: &aerie_store::Store, path: &Path) -> Result<()> {
+    use rand::RngCore as _;
+    let mut bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    // The label is the key's own path, hashed: two installations on one machine must not share an
+    // entry, and two paths under the same parent share a prefix, so the hex of the path itself
+    // would collide for exactly the installations that most need separating.
+    let label = aerie_core::hash::sha256_hex(path.as_os_str().to_string_lossy().as_bytes())[..32]
+        .to_owned();
+    aerie_store::keystore::enrol_keystore(store.pool(), &label, &bytes).await?;
     Ok(())
 }
 
-/// A bound port and the listener that holds it.
+/// Says so when this build cannot use a platform store, rather than failing the first run.
+#[cfg(not(feature = "keystore"))]
+async fn create_in_store(_store: &aerie_store::Store, _path: &Path) -> Result<()> {
+    Err(aerie_core::AerieError::Config(
+        "this build has no platform credential store backend".to_owned(),
+    ))
+}
+
+/// Reports whether the platform credential store works on this machine.
+///
+/// The probe writes, reads, and deletes a random entry, so the answer is a fact about this machine
+/// and not about what was compiled in. A failure is the file method's case, not an error.
+#[must_use]
+pub fn platform_store_usable() -> bool {
+    #[cfg(feature = "keystore")]
+    {
+        match aerie_store::keystore::probe() {
+            Ok(_) => true,
+            Err(error) => {
+                tracing::debug!(%error, "the platform credential store is not usable here");
+                false
+            }
+        }
+    }
+    #[cfg(not(feature = "keystore"))]
+    {
+        false
+    }
+}
+
+/// Names the method that holds this installation's key, for the surfaces to show.
+#[must_use]
+pub fn key_method(data_dir: &Path, envelope: bool) -> &'static str {
+    if data_dir.join("master.key").is_file() {
+        "file"
+    } else if envelope {
+        "platform store"
+    } else {
+        "none"
+    }
+}
+
+/// A bound port and the listener that holds it./// A bound port and the listener that holds it.
 ///
 /// The address has to be known before the server starts, because the front end shows it and the
 /// window is drawn before the first request. Binding port zero, reading the chosen port and passing
@@ -116,6 +246,8 @@ pub fn start(data_dir: &Path) -> Result<Running> {
     let address = format!("127.0.0.1:{port}");
     let dir = data_dir.to_path_buf();
     let serve_address = address.clone();
+    let key_slot = Arc::new(std::sync::Mutex::new("none"));
+    let slot_for_thread = Arc::clone(&key_slot);
 
     std::thread::Builder::new()
         .name("aerie-hub-embedded".to_owned())
@@ -139,6 +271,17 @@ pub fn start(data_dir: &Path) -> Result<Running> {
                     tracing::error!(%error, "the embedded hub has no master key");
                     return;
                 }
+                // Read back rather than assumed: the choice between the platform store and the file
+                // was made above, and the window has to say which one it was (ADR 0033).
+                let method = match aerie_store::master_key::has_keystore_envelope(store.pool()).await
+                {
+                    Ok(envelope) => key_method(&dir, envelope),
+                    Err(error) => {
+                        tracing::warn!(%error, "the master key method could not be read");
+                        key_method(&dir, false)
+                    }
+                };
+                *slot_for_thread.lock().expect("the key method slot") = method;
                 // The provider is read once, at start, because that is when the hub builds the
                 // client it answers with: a provider added after this point is visible in `/setup`
                 // and not in use until the application is opened again.
@@ -168,6 +311,7 @@ pub fn start(data_dir: &Path) -> Result<Running> {
     Ok(Running {
         address,
         data_dir: data_dir.to_path_buf(),
+        key_method: key_slot,
     })
 }
 
@@ -488,7 +632,9 @@ pub async fn installation_provider(
     let api_key = if sealed.is_empty() {
         aerie_llm::SecretKey::new("")
     } else {
-        let opened = aerie_hub::secrets::sealer(data_dir)?.open(&sealed)?;
+        let opened = aerie_hub::secrets::sealer_for(store.pool(), data_dir)
+            .await?
+            .open(&sealed)?;
         aerie_llm::SecretKey::new(opened.expose())
     };
     Ok(Some(aerie_llm::Config {

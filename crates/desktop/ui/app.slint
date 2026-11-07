@@ -48,6 +48,9 @@ export component AppWindow inherits Window {
     in-out property <bool> needs-setup: true;
     // The line under the form: a refusal from the hub, or what happened.
     in-out property <string> setup-message: "";
+    // Where this installation's master key lives: `file` or `platform store` (ADR 0033). Two
+    // installations that behave differently should not look the same.
+    in-out property <string> key-method: "";
 
     // The first-run answers, as the person types them.
     in-out property <string> form-name: "Aerie";

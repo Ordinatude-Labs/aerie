@@ -47,9 +47,15 @@ What the window does today, and what it does not:
 | Bots, per-bot models, profile default | Not built. A bot is a hub row, and that table does not exist yet |
 | Login, remote hub, edge mode | Not built. Today every window hosts its own hub, so two machines have two installations |
 
-The desktop keeps its data in `~/.local/share/aerie`: `hub.db` and `master.key`. The key is created
-once at `0600` and never replaced — a missing key beside sealed credentials is a refusal, because a
-new key cannot open them (row 245).
+The desktop keeps its data in `~/.local/share/aerie`: `hub.db`, and the master key. The key is
+created once and never replaced — a missing key beside sealed credentials is a refusal, because a new
+key cannot open them (row 245).
+
+Where the key lives depends on the machine, and the status line says which: the platform credential
+store when the session has a Secret Service (or the Keychain, or Credential Manager) and the probe
+writes and reads a value, and otherwise `master.key` at `0600` ([ADR 0033](docs/decisions/0033-the-master-key-lives-in-the-platform-store-when-one-can-hold-it.md)).
+There is no fallback between them at unlock time: an installation whose key is in the store and whose
+store cannot be read refuses, rather than inventing a key that opens nothing.
 
 ## Read the plan
 

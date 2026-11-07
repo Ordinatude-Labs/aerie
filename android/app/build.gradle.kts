@@ -2,7 +2,8 @@
 // SDK, a JDK, or Gradle, so no APK has been built or run (ADR 0031).
 //
 // `src/main/jniLibs/<abi>/libaerie_desktop.so` is not in the repository. `cargo ndk` writes it;
-// see installer/mobile/README.md for the command.
+// see installer/mobile/README.md for the command. That command passes `--no-default-features`,
+// because the desktop's `keystore` feature links D-Bus and Android has none (ADR 0033).
 
 plugins {
     id("com.android.application")

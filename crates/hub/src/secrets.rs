@@ -40,6 +40,48 @@ pub fn sealer(data_dir: &std::path::Path) -> Result<SecretStore> {
     SecretStore::new(&master)
 }
 
+/// Opens the master key for an installation that may keep it in the platform store.
+///
+/// The file wins when it exists, because that is the method the installation was created with and
+/// a second location must never silently become the first (ADR 0033). Otherwise the database's
+/// `keystore` envelope names the method, and the key is read from the platform credential store.
+///
+/// There is no fallback: an envelope whose store cannot be read is a refusal with the reason, and
+/// inventing a key here would orphan every credential this hub holds.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Config`] when this installation has no master key, or when its key is in
+/// the platform store and this build has no backend for one.
+pub async fn sealer_for(pool: &sqlx::AnyPool, data_dir: &std::path::Path) -> Result<SecretStore> {
+    if data_dir.join("master.key").is_file() {
+        return sealer(data_dir);
+    }
+    let in_store = aerie_store::master_key::has_keystore_envelope(pool).await?;
+    if !in_store {
+        return sealer(data_dir);
+    }
+    #[cfg(feature = "keystore")]
+    {
+        let bytes = aerie_store::keystore::unlock_keystore(pool).await.map_err(|error| {
+            AerieError::Config(format!(
+                "this installation keeps its master key in the platform credential store and it \
+                 could not be read: {error}"
+            ))
+        })?;
+        SecretStore::new(&aerie_store::MasterKey::from_bytes(bytes))
+    }
+    #[cfg(not(feature = "keystore"))]
+    {
+        Err(AerieError::Config(
+            "this installation keeps its master key in the platform credential store, and this \
+             build has no backend for one; build with --features keystore-secret-service, or \
+             restore the key with `key enrol` for the file method"
+                .to_owned(),
+        ))
+    }
+}
+
 /// The largest local secret file the resolver reads.
 pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
 

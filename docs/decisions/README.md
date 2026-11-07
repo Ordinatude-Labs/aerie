@@ -39,6 +39,7 @@ An ADR records one decision, its context, and its consequences. A decision that 
 | [0030](0030-native-desktop-app.md) | The desktop application is in scope, and it is native Rust without a webview | accepted |
 | [0031](0031-mobile-clients-are-unverified.md) | The mobile clients exist as code and build configuration, and no artefact has been produced or run | accepted; configured, not executed |
 | [0032](0032-a-loopback-peer-is-the-owner-on-the-chat-route.md) | A loopback peer is the owner on the chat route | accepted |
+| [0033](0033-the-master-key-lives-in-the-platform-store-when-one-can-hold-it.md) | The master key lives in the platform store when one can hold it | accepted |
 
 ## Format
 

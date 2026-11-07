@@ -221,6 +221,24 @@ impl Availability {
     }
 }
 
+/// Reports whether this database records a key in the platform credential store.
+///
+/// This reads the database and never the platform store, and it is available whether or not this
+/// build has a backend for one. That is the point: a machine whose keyring is unavailable still
+/// knows that its key belongs there, and must refuse rather than invent a file for it (ADR 0033).
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the query fails.
+pub async fn has_keystore_envelope(pool: &sqlx::AnyPool) -> Result<bool> {
+    let found: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM key_envelopes WHERE method = 'keystore' AND revoked_at IS NULL LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await?;
+    Ok(found.is_some())
+}
+
 /// Selects the method from the environment, with a default of `file`.
 ///
 /// # Errors

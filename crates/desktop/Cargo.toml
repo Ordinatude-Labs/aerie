@@ -20,11 +20,19 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 name = "aerie-desktop"
 path = "src/main.rs"
 
+[features]
+# The platform credential store, which is where the master key goes when a session's Secret Service
+# can hold it (ADR 0033). It links D-Bus, so a mobile build passes --no-default-features: Android
+# and iOS have no such store.
+default = ["keystore"]
+keystore = ["aerie-store/keystore-secret-service", "aerie-hub/keystore-secret-service"]
+
 [dependencies]
 aerie-core.workspace = true
 aerie-hub.workspace = true
 aerie-llm.workspace = true
 aerie-store.workspace = true
+rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

@@ -12833,6 +12833,48 @@ is gone is handled and not tested, and cgroup thaw on resume is not wired becaus
 cgroup yet. A resumed job keeps the revoked egress: restoring a network is a separate decision, and the
 conservative direction is the one an operator can see.
 
+#### 7.49.198 The key that was only a file
+
+The desktop kept its master key in `~/.local/share/aerie/master.key` at `0600`, and that file was the
+only thing standing between a copy of the data directory and every credential the hub holds. The
+store had a platform-store backend since ADR 0007 and the CLI could enrol into it; the desktop never
+did.
+
+**The window is the reason to use it.** It is the one installation where a login session exists and a
+keyring daemon usually does, so [ADR 0033](../decisions/0033-the-master-key-lives-in-the-platform-store-when-one-can-hold-it.md)
+takes the decision: the method is chosen once, when the key is created, and recorded by *where the
+key is* — a file means file, a live `keystore` envelope means the platform store. A first run prefers
+the store when the probe really wrote and read a value on this machine, and writes the file when it
+did not.
+
+**The decision is a pure function.** `hub::key_plan(file, envelope, sealed, usable)` is the whole
+matrix, tested without a keyring: an existing key wins wherever it is, a sealed credential with no key
+anywhere is a refusal with the count, and only an empty installation chooses. That is also what makes
+the row-245 rule survive a second location, which was the real risk in this slice.
+
+**No fallback at unlock time.** `secrets::sealer_for(pool, dir)` opens the file when it exists and the
+platform store when an envelope names it; an envelope whose store cannot be read is a refusal with the
+reason. It is used by the two paths that write a credential — the first run and the provider route —
+so a hub started on a store-held key seals and opens correctly.
+
+**Three defects found while proving it.** The first: the desktop read the method into a copied string
+before the hub had set it, so the status line said `key: none` while the key was in the store; the
+slot is shared now, not copied, and read after the hub answers. The second: the keyring label was the
+hex of the key's path, which for two installations under `/tmp/tmp.…` is the same sixteen characters
+— the label is the SHA-256 of the path now, so two installations cannot share an entry. The third:
+`aerie-hub`'s new feature did not imply `keystore`, so the hub compiled the "no backend" arm while the
+desktop wrote to the store; the round-trip test is what caught it.
+
+**The mobile builds must not carry it.** The Secret Service backend links D-Bus, which Android and
+iOS do not have, so the desktop's `keystore` feature is a default feature and the two mobile
+commands pass `--no-default-features`. Those commands are recorded in `installer/mobile/README.md` and
+named in the two build files; neither has been run here (ADR 0031).
+
+**Proved on `:0`.** A fresh data directory holds `hub.db` and no `master.key`, one `key_envelopes`
+row of method `keystore`, and the status line reads `key: platform store`. The integration test
+round-trips a secret through the real session keyring and proves a second start does not make a second
+key.
+
 #### 7.49.197 The window that only spoke when watched
 
 The desktop window reported what it knew only while somebody was looking at it. Two of the things

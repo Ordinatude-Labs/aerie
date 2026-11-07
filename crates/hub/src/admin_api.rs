@@ -224,7 +224,9 @@ pub async fn create_provider(
     let sealed = if request.credential.is_empty() {
         String::new()
     } else {
-        crate::secrets::sealer(data_dir)?.seal(&request.credential)?
+        crate::secrets::sealer_for(pool, data_dir)
+            .await?
+            .seal(&request.credential)?
     };
     let provider = aerie_store::secrets::create(
         pool,
