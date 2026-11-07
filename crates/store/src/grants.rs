@@ -425,6 +425,32 @@ pub async fn permits(
     )))
 }
 
+/// What a grant has left of its monthly cost cap, in millionths of a dollar.
+///
+/// `None` means no cost cap, which is not the same as nothing left: a caller that reads the absence
+/// as zero would refuse a call the grant allows. The answer comes from the same rows [`permits`]
+/// reads, so a route that fits the remaining budget cannot then be refused at the charge.
+///
+/// # Errors
+///
+/// Returns whatever [`permits`] returns, because a grant that does not permit the call has no
+/// remaining budget to report.
+pub async fn remaining_micros(
+    pool: &AnyPool,
+    user_id: &str,
+    provider_name: &str,
+    model: &str,
+    purpose: Purpose,
+    day: &str,
+) -> Result<Option<i64>> {
+    let grant = permits(pool, user_id, provider_name, model, purpose, day).await?;
+    let Some(cap) = grant.caps.micros_per_month else {
+        return Ok(None);
+    };
+    let usage = usage_of(pool, &grant.id, day).await?;
+    Ok(Some((cap - usage.micros_this_month).max(0)))
+}
+
 /// One call that a grant paid for, as the ledger keeps it.
 ///
 /// The caller is the account the grant admits; the provider and the model are what the call spent;

@@ -12168,6 +12168,30 @@ them, and it is now a question somebody can ask.
 
 
 
+#### 7.49.228 The two servers the gate could not tell apart
+
+`scripts/postgres-check.sh` went green earlier and red now with nothing changed in the schema. The new failure was `password authentication failed for user "aerie"` inside `the_two_dialects_have_the_same_catalogue`, after the script's own precheck had connected successfully.
+
+**Two servers, one URL.** The default DSN was `postgres://aerie:aerie@127.0.0.1/aerie_pg_check`, with no port. On this host `/usr/bin/psql` is Debian's `pg_wrapper`, which finds the local cluster and connects to its port, 5433; `sqlx`, which the test uses, defaults to 5432 unless the URL says otherwise. So the precheck asked the server on 5433 — the one this project's role is on — and the test asked a different server on 5432, where the role has another password. Both were telling the truth about the server each of them reached.
+
+**The fix reads the port from the answer.** The precheck now asks `SELECT current_setting('port')` and the port it reports is put into the DSN the test is given, so psql and sqlx name the same server by construction rather than by two defaults agreeing. With `AERIE_PG_TEST` set the precheck asks the maintenance database on that DSN's server, because the scratch database does not exist yet. `scripts/postgres-smoke.sh` had the same shape — `psql` for readiness, the hub over `AERIE_DATABASE_URL` for the run — and got the same change.
+
+**Both paths now work without an override on this host**, and the refusal path still says what it saw: a wrong password prints the refused-login sentence and the `CREATE ROLE` line, and a missing server prints "no server at". A gate that reports "the catalogues disagree" when it could not log in is the same defect as the terminal that reported a command it never ran (§7.49.226): the wrong answer, arrived at quietly.
+
+#### 7.49.227 The cheapest model that may answer
+
+Phase 3 asks for cost-aware routing, and two of its pieces were built and never joined: `grants::permits` answers "may this account use this model, for this purpose, today", `prices` answers "what does a call cost", and nothing said which model a call would use. An operator could price every model and the hub still could not answer the question the price table exists for.
+
+**One entry point, because the first version had two and they disagreed.** `admitted` enumerates every provider row and asks `permits` for each model, keeping a refusal as a sentence: `provider/model: no grant of "cloud" names the model "big"`. The gate is the grants module, not a copy of its rules — expiry, revocation, membership, purposes, caps, and the owner's own rows are all answered there, and a second copy is a second place for "who may use this" to be wrong. The first draft instead filtered on a list of granted model names and read the caller's *own* providers, which is the one list a member's grants are not in; the integration test caught it by admitting nothing.
+
+**The headroom belongs to the candidate.** A new read, `grants::remaining_micros`, answers what a grant has left of its monthly cost cap, and `None` means no cost cap rather than nothing left. It lives on the candidate because two candidates are paid for by two grants: one budget for the whole request is either too strict for the rich grant or too loose for the spent one.
+
+**The order of the rules is the decision** (ADR 0036). A disabled provider by identifier is out; an estimate over that candidate's own headroom is out, rather than being chosen and refused at the charge; then cheapest wins. An unpriced remote model sorts after every priced one and is chosen only when nothing priced can answer, with the reason `unpriced` rather than `cheapest`, because a missing price row that reads as zero makes the least understood model the preferred one. A loopback provider is `Some(0)` — a fact, not an absence — so it wins on the same comparison rather than by a special case, and the check is lexical because a guess about DNS is not a fact about cost. Ties break by provider then model, so the same installation chooses twice the same way.
+
+**End to end, on a real store.** `provider route` prints `laptop llama 0 cheapest` when a free local model competes with a priced one; `mystery unknown unpriced only-candidate` when the priced ones are disabled; and one sentence naming both reasons when the cloud grant has 100 micros left against an estimate of 20000: `cloud/big: an estimated 20000 exceeds the 100 the grant has left; laptop/llama: no grant of "laptop" names the model "llama"`. The `routing.decided` audit row carries the purpose, provider, model, estimate, reason, token counts, and refusals, and `audit verify` passes with it in the chain.
+
+**Not built, and named so the row is honest:** the chat call still names its model, so the router answers the question but does not yet choose for the call. That is the next increment; it does not change this decision.
+
 #### 7.49.226 The terminal that reported a command it never ran
 
 The gate went red once, at the smoke step that proves an R2 command in a terminal is refused

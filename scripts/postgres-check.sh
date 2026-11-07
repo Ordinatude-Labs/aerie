@@ -11,29 +11,40 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/.." && pwd)
 
-dsn=${AERIE_PG_TEST:-postgres://aerie:aerie@127.0.0.1/aerie_pg_check}
-base=${dsn%/*}
-name=${dsn##*/}
-
 if ! command -v psql >/dev/null 2>&1; then
     echo "postgres-check: psql is not installed; skipped"
     exit 0
 fi
 
+# psql and sqlx do not agree on a default port: Debian's psql is a wrapper that connects to the local
+# cluster's port, and sqlx uses 5432 unless the URL says otherwise — so a precheck and a test written
+# from the same unported URL can reach two different servers. The port the precheck reaches is
+# therefore read *from* the precheck and put in the DSN the test uses, so both name the same one.
+probe=postgres://aerie:aerie@127.0.0.1/postgres
+if [ -n "${AERIE_PG_TEST:-}" ]; then
+    # The DSN names the scratch database, which does not exist yet, so the precheck asks the
+    # maintenance database on the same server.
+    probe=${AERIE_PG_TEST%/*}/postgres
+fi
+
 # A refused login is a setup step and a missing server is nothing to test here: say which, so
 # that "skipped" is not read as "there was no server" when there was one and the role was missing.
-if ! out=$(psql "$base/postgres" -tAc 'SELECT 1' 2>&1); then
+if ! out=$(psql "$probe" -tAc "SELECT current_setting('port')" 2>&1); then
     case "$out" in
         *"authentication failed"*|*"no password supplied"*|*"password authentication"*)
-            echo "postgres-check: $base answered and refused the login; create the role once:"
+            echo "postgres-check: $probe answered and refused the login; create the role once:"
             echo "  sudo -u postgres psql -c \"CREATE ROLE aerie LOGIN PASSWORD 'aerie' CREATEDB\""
             ;;
         *)
-            echo "postgres-check: no server at $base; skipped"
+            echo "postgres-check: no server at $probe; skipped"
             ;;
     esac
     exit 0
 fi
+port=$(printf '%s' "$out" | tr -d '[:space:]')
+dsn=${AERIE_PG_TEST:-postgres://aerie:aerie@127.0.0.1:$port/aerie_pg_check}
+base=${dsn%/*}
+name=${dsn##*/}
 
 cleanup() {
     psql "$base/postgres" -q -c "DROP DATABASE IF EXISTS $name" >/dev/null 2>&1 || true

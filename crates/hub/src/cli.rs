@@ -759,6 +759,22 @@ pub enum ProviderAction {
         #[arg(long, default_value_t = 0)]
         discount_percent: i64,
     },
+    /// Show which model would answer a call of this size, and why.
+    ///
+    /// The answer is recorded in the audit chain, because a route is a decision about money. It
+    /// chooses among the models the caller's grants open: the cheapest priced one wins, a local
+    /// provider costs nothing, and a model nobody has priced is never treated as free.
+    Route {
+        /// What the call is for: verification, cheap-subtask, summarization, or general.
+        #[arg(long, default_value = "general")]
+        purpose: String,
+        /// The input tokens to estimate with.
+        #[arg(long, default_value_t = 1_000)]
+        tokens_in: i64,
+        /// The output tokens to estimate with.
+        #[arg(long, default_value_t = 500)]
+        tokens_out: i64,
+    },
     /// Send one request to a provider, directly and without the broker.
     ///
     /// The key is read from standard input only.
@@ -4415,6 +4431,75 @@ async fn run_provider_rows(
             )
             .await?;
             println!("{name}\t{model}\tpriced");
+            Ok(())
+        }
+        ProviderAction::Route {
+            purpose,
+            tokens_in,
+            tokens_out,
+        } => {
+            let purpose = aerie_store::grants::Purpose::parse(&purpose).ok_or_else(|| {
+                AerieError::Invalid(format!(
+                    "{purpose:?} is not a purpose; use verification, cheap-subtask, \
+                     summarization, or general"
+                ))
+            })?;
+            if tokens_in < 0 || tokens_out < 0 {
+                return Err(AerieError::Invalid(
+                    "the token counts of a call cannot be negative".to_owned(),
+                ));
+            }
+            let day = utc_day(aerie_core::now_unix());
+            let admitted = aerie_store::routing::admitted(pool, actor, purpose, &day).await?;
+            let limits = aerie_store::routing::Limits {
+                input_tokens: tokens_in,
+                output_tokens: tokens_out,
+            };
+            let choice =
+                match aerie_store::routing::choose(&admitted.candidates, &limits, &admitted.disabled)
+                {
+                    Ok(choice) => choice,
+                    // A refusal that lists only what the choice excluded would hide the models the
+                    // grants refused before the choice was reached.
+                    Err(error) if admitted.refused.is_empty() => return Err(error),
+                    Err(error) => {
+                        return Err(AerieError::PolicyDenied(format!(
+                            "{}; {}",
+                            error.message(),
+                            admitted.refused.join("; ")
+                        )));
+                    }
+                };
+            append_audit(
+                pool,
+                Some(actor),
+                None,
+                "routing.decided",
+                &json!({
+                    "purpose": purpose.as_str(),
+                    "provider": choice.provider,
+                    "model": choice.model,
+                    "estimate_micros": choice.estimate_micros,
+                    "reason": choice.reason.as_str(),
+                    "input_tokens": tokens_in,
+                    "output_tokens": tokens_out,
+                    "refused": admitted.refused,
+                }),
+            )
+            .await?;
+            for line in &admitted.refused {
+                eprintln!("refused\t{line}");
+            }
+            println!(
+                "{}\t{}\t{}\t{}",
+                choice.provider,
+                choice.model,
+                match choice.estimate_micros {
+                    Some(micros) => micros.to_string(),
+                    None => "unpriced".to_owned(),
+                },
+                choice.reason.as_str()
+            );
             Ok(())
         }
         ProviderAction::Test { .. } => Err(AerieError::Invalid(

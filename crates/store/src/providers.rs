@@ -220,6 +220,25 @@ pub async fn list(pool: &AnyPool, owner: Option<&str>) -> Result<Vec<Provider>> 
     rows.iter().map(row_to_provider).collect()
 }
 
+/// Returns every provider row, in name order, whoever owns it.
+///
+/// This is what the router reads: a grant is the permission, so a provider the caller cannot see
+/// through [`list`] is still one they may be allowed to use, and enumerating only the caller's own
+/// rows would hide the models their grants open.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when a query fails or a models column is not a list.
+pub async fn all(pool: &AnyPool) -> Result<Vec<Provider>> {
+    let rows = sqlx::query(
+        "SELECT id, owner_user_id, name, kind, base_url, allowed_models_json, enabled \
+         FROM model_providers ORDER BY name, id",
+    )
+    .fetch_all(pool)
+    .await?;
+    rows.iter().map(row_to_provider).collect()
+}
+
 /// Returns one provider by name, preferring the owner's own row.
 ///
 /// # Errors

@@ -62,6 +62,7 @@ pub mod reservation;
 pub mod retrospective;
 pub mod reviewer_bindings;
 pub mod reviews;
+pub mod routing;
 pub mod schedules;
 pub mod secret_leases;
 pub mod secret_store;
