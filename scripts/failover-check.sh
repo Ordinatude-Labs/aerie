@@ -48,7 +48,18 @@ pg_base=""
 pg_prefix="aerie_failover_"
 dsn=${AERIE_PG_TEST:-postgres://aerie:aerie@127.0.0.1/postgres}
 dsn_base=${dsn%/*}
-if command -v psql >/dev/null 2>&1 && psql "$dsn_base/postgres" -tAc 'SELECT 1' >/dev/null 2>&1; then
+# The port the precheck reaches is the port the hubs are given. A URL with no port is not one
+# server to psql and another to sqlx: psql here is Debian's wrapper, which picks the cluster this
+# host installed, and sqlx uses 5432 unless the URL says otherwise. This host has a server on both
+# 5432 and 5433, so an unported URL made the check talk to one and the hub to the other, and the
+# hub's `store init` failed with a password error that read as "the gate is flaky".
+if command -v psql >/dev/null 2>&1 \
+   && pg_port=$(psql "$dsn_base/postgres" -tAc "SELECT current_setting('port')" 2>/dev/null); then
+  pg_port=$(printf '%s' "$pg_port" | tr -d '[:space:]')
+  case "$dsn_base" in
+    *@*:[0-9]*) ;;
+    *) dsn_base="$dsn_base:$pg_port" ;;
+  esac
   pg_base=$dsn_base
 fi
 cleanup() {

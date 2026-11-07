@@ -4474,6 +4474,7 @@ notification channel, and where fuzzing runs — are decided in
 | 253 | A pending persistence change was reported only through the admin channel. | The owner looks at the Security surface, so a decision that waits was invisible in the place they look. `/admin/persist` and a Security line now show it. | 7.49.224 |
 | 254 | The `aerie` role did not exist on this host, and both Postgres scripts reported that as "no server; skipped". | A refused login is a setup step and a missing server is nothing to test; the scripts said the same sentence for both, so the gate reported a skip where there was work to do. They now separate the two, and the smoke asserts what the desktop channel does instead of asserting it is refused. | 7.49.228 |
 | 255 | `aerie-hub pty` exited 0 for a command the hub refused, about one try in 150. | The client's reader returned on a failed control write and dropped an unread refusal, and a closed channel with no event was read as success. Silence is now an error, and a non-zero exit status is that status. | 7.49.226 |
+| 256 | The desktop's new test files named `aerie_store::keystore` unconditionally. | A mobile build passes `--no-default-features`, and that configuration then did not compile: the tests, not the product, made the feature mandatory. They now compile both ways, and the gate runs the store's keystore tests under the feature. | 7.49.198 |
 
 
 
