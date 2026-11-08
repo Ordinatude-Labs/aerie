@@ -181,9 +181,13 @@ component CustomizeBot inherits Rectangle {
     in property <string> message;
     in property <bool> compact;
     in property <length> field-height;
+    in-out property <string> workspace;
+    in property <string> workspace-path;
+    in property <string> workspace-message;
 
     callback close();
     callback save(color: string);
+    callback workspace-save(workspace: string);
 
     width: 100%;
     height: 100%;
@@ -272,6 +276,55 @@ component CustomizeBot inherits Rectangle {
                 text: root.message;
                 color: #e8b4b4;
                 font-size: 12px;
+                wrap: word-wrap;
+            }
+
+            // Where it works. The icon says which bot this is; the workspace is the one directory its
+            // commands may touch, so it belongs in the same panel as the rest of what this bot is.
+            Text {
+                text: "WORKSPACE";
+                color: #6f7885;
+                font-size: 11px;
+                font-weight: 600;
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                LineEdit {
+                    text <=> root.workspace;
+                    min-height: root.field-height;
+                    horizontal-stretch: 1;
+                    placeholder-text: "a name inside the workspace directory";
+                    accepted(text) => { root.workspace-save(text); }
+                }
+                Rectangle {
+                    width: 64px;
+                    height: root.field-height;
+                    border-radius: 6px;
+                    background: workspace-save-area.has-hover ? #35618f : #2b4a6e;
+                    Text {
+                        text: "Set";
+                        color: #e8eaed;
+                        font-size: 13px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    workspace-save-area := TouchArea {
+                        clicked => { root.workspace-save(root.workspace); }
+                    }
+                }
+            }
+            // The resolved directory, because a name is not where the work happens. It is the hub
+            // that joins the two, so this line cannot disagree with what a job will use.
+            Text {
+                text: root.workspace-path;
+                color: #6f7885;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+            if root.workspace-message != "" : Text {
+                text: root.workspace-message;
+                color: #9aa4b2;
+                font-size: 11px;
                 wrap: word-wrap;
             }
 
@@ -760,8 +813,14 @@ export component AppWindow inherits Window {
     in-out property <image> customize-preview;
     in-out property <[ColorChip]> bot-colors: [];
     in-out property <string> customize-message: "";
+    // Where this bot works (ADR 0045): the name it was given, and the directory that resolves to on
+    // this machine. The second is what a person needs to read; the first is what they edit.
+    in-out property <string> customize-workspace: "";
+    in-out property <string> customize-workspace-path: "";
+    in-out property <string> customize-workspace-message: "";
     callback customize-close();
     callback customize-save(color: string);
+    callback customize-workspace-save(workspace: string);
 
     // Settings is opened from the menu, and it is the whole body while it is open.
     in-out property <bool> settings-open: false;
@@ -2121,8 +2180,12 @@ export component AppWindow inherits Window {
         message: root.customize-message;
         compact: root.compact;
         field-height: root.field-height;
+        workspace <=> root.customize-workspace;
+        workspace-path: root.customize-workspace-path;
+        workspace-message: root.customize-workspace-message;
         close => { root.customize-close(); }
         save(color) => { root.customize-save(color); }
+        workspace-save(workspace) => { root.customize-workspace-save(workspace); }
     }
 
     // The wizard covers the whole window while it is open. `z` is not a thing in Slint, so it is

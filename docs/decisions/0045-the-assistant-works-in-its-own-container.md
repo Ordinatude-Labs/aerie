@@ -71,6 +71,18 @@ asking a machine. `starting` is a state on purpose: the answer comes from the ag
 container, and a row that said `awake` before anything answered would be a lie the window repeats on
 every repaint.
 
+**The workspace is a name inside one root.** A bot's workspace is stored as a name — `clients/acme` —
+resolved against the installation's own `workspaces` directory, not as an absolute path. The reason is
+that the root *is* the boundary: a bot may write to the directory it was given, so a stored path of its
+own choosing would turn "one directory" into "anywhere the hub's user can write". The name is refused
+if it is absolute, if any part is `.` or `..`, if it holds a backslash, a colon or a control character,
+and the joined path is canonicalised and compared with the canonical root before anything is created,
+so a link left in the way is a refusal rather than a door.
+
+An empty value means the default, derived from the bot's name, which is what a bot created before the
+column existed gets and what a bot created from the command line gets. The root is created when the
+bot list is read, so every path the window shows is a directory that exists rather than a plan.
+
 **The window enrols the machine it runs on.** A hub that serves only the API cannot run anything: the
 agent listener is a second port and a session protocol, and the window had never started one. So the
 embedded hub now serves both — the API on one loopback port and the agent listener on another — and

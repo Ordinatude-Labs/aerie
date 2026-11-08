@@ -51,7 +51,11 @@ async fn actor(pool: &AnyPool) -> Result<String> {
 ///
 /// Returns [`AerieError::Invalid`] when the body is not one bot, and [`AerieError::Storage`] when the
 /// rows cannot be read or written.
-pub async fn bots(pool: &AnyPool, body: Option<&[u8]>) -> Result<Answer> {
+pub async fn bots(
+    pool: &AnyPool,
+    data_dir: Option<&std::path::Path>,
+    body: Option<&[u8]>,
+) -> Result<Answer> {
     // A fresh installation has no bot and the window has nothing to list, so the installation's own
     // assistant is created before anything else happens. It is created here rather than at first run
     // because a hub nobody opens a window on does not need one, and before a save because otherwise
@@ -61,6 +65,15 @@ pub async fn bots(pool: &AnyPool, body: Option<&[u8]>) -> Result<Answer> {
         save_bot(pool, body).await?;
     }
     let bots = aerie_store::bots::list(pool).await?;
+    // The workspace root is made when the list is read, because every path this answer carries is
+    // supposed to be a directory a bot can work in: a window that showed a path which did not exist
+    // yet would be showing a plan rather than a fact. It is idempotent and it is one directory.
+    if let Some(data_dir) = data_dir {
+        let root = data_dir.join("workspaces");
+        if let Err(error) = std::fs::create_dir_all(&root) {
+            tracing::warn!(%error, path = %root.display(), "the workspace root could not be made");
+        }
+    }
     Ok(Answer {
         status: 200,
         body: serde_json::json!({
@@ -82,6 +95,18 @@ pub async fn bots(pool: &AnyPool, body: Option<&[u8]>) -> Result<Answer> {
                     // The body of this bot's icon, empty for the installation's default. The left
                     // column draws it, which is how two personas are told apart at a glance.
                     "color": bot.color,
+                    // Where it works (ADR 0045). `workspace` is what was chosen — empty for the
+                    // default — and `workspace_path` is where that is, so the window shows the
+                    // directory a job will actually run in rather than a name a person has to
+                    // resolve themselves.
+                    "workspace": bot.workspace,
+                    // A hub with no data directory has no workspace root to resolve against, so the
+                    // name is what it can say and the path is empty rather than invented.
+                    "workspace_path": data_dir.map_or_else(String::new, |dir| {
+                        aerie_store::bots::workspace_path(&dir.join("workspaces"), bot)
+                            .display()
+                            .to_string()
+                    }),
                 }))
                 .collect::<Vec<_>>(),
         }),
@@ -153,6 +178,78 @@ async fn save_bot(pool: &AnyPool, body: &[u8]) -> Result<()> {
 /// what [`aerie-hub`]'s `run` does for a job and what this will do once slice 1 of the tools plan lands.
 pub const COMPUTER: &str = "/bots/computer";
 
+/// The path that changes the directory one bot works in.
+///
+/// A bot works in one directory under the installation's workspace root (ADR 0045), and this is where
+/// it is chosen. Separate from [`BOTS`] for the same reason [`BOT_PERMISSIONS`] is: that route writes
+/// the whole bot, and a field that sent one path would clear the model, the instructions and the
+/// switch.
+pub const BOT_WORKSPACE: &str = "/bots/workspace";
+
+/// One bot's workspace, as the window sends it.
+#[derive(serde::Deserialize)]
+struct WorkspaceRequest {
+    name: String,
+    /// A name inside the workspace root, or empty for the default.
+    #[serde(default)]
+    workspace: String,
+}
+
+/// Changes the directory one bot works in, and returns the bots as they now stand.
+///
+/// The name is checked by the store and again here, against the root itself: after the join the path
+/// is canonicalised and compared with the root, so a symbolic link somebody left in the way is a
+/// refusal naming the root and not a directory outside it. The directory is created, because a bot
+/// whose workspace does not exist yet cannot run anything.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a name that leaves the root, and [`AerieError::NotFound`] when
+/// there is no such bot.
+pub async fn bot_workspace(
+    pool: &AnyPool,
+    data_dir: &std::path::Path,
+    body: &[u8],
+) -> Result<Answer> {
+    let Ok(request) = serde_json::from_slice::<WorkspaceRequest>(body) else {
+        return Err(AerieError::Invalid(
+            "the body is not a workspace change: it needs a name".to_owned(),
+        ));
+    };
+    let bot = aerie_store::bots::resolve(pool, &request.name).await?;
+    let root = data_dir.join("workspaces");
+    let root = std::fs::create_dir_all(&root)
+        .and_then(|()| std::fs::canonicalize(&root))
+        .map_err(|e| {
+            AerieError::Storage(format!("the workspace directory {}: {e}", root.display()))
+        })?;
+    // The path the bot will actually use, resolved before anything is created: the check is on the
+    // directory, not on the string, so a symbolic link to somewhere else is caught here.
+    let chosen = aerie_store::bots::workspace_path(&root, &bot_with(&bot, &request.workspace));
+    if !chosen.starts_with(&root) {
+        return Err(AerieError::PolicyDenied(format!(
+            "{} is outside this installation's workspace directory ({}); a bot works in a directory \
+             inside it and nowhere else",
+            chosen.display(),
+            root.display()
+        )));
+    }
+    std::fs::create_dir_all(&chosen)
+        .map_err(|e| AerieError::Storage(format!("create {}: {e}", chosen.display())))?;
+    // The check runs on the resolved path, and the resolved path is what is stored, so a link cannot
+    // be resolved differently on a second start.
+    let stored = chosen.strip_prefix(&root).unwrap_or(&chosen);
+    aerie_store::bots::set_workspace(pool, &bot.name, &stored.display().to_string()).await?;
+    bots(pool, Some(data_dir), None).await
+}
+
+/// Returns the bot as it would be with a different workspace, which is what the path is computed from.
+fn bot_with(bot: &aerie_store::bots::Bot, workspace: &str) -> aerie_store::bots::Bot {
+    let mut copy = bot.clone();
+    copy.workspace = workspace.trim().to_owned();
+    copy
+}
+
 /// The path that changes how one bot looks in the window.
 ///
 /// A bot is drawn with an icon whose body is its own colour, so the left column is a list a person
@@ -183,7 +280,7 @@ pub async fn appearance(pool: &AnyPool, body: &[u8]) -> Result<Answer> {
         ));
     };
     aerie_store::bots::set_color(pool, &request.name, &request.color).await?;
-    bots(pool, None).await
+    bots(pool, None, None).await
 }
 
 /// The path that lists a bot's schedules and changes one.
@@ -220,7 +317,7 @@ pub async fn bot_permissions(pool: &AnyPool, body: &[u8]) -> Result<Answer> {
         ));
     };
     aerie_store::bots::set_permissions(pool, &request.name, &request.permissions).await?;
-    bots(pool, None).await
+    bots(pool, None, None).await
 }
 
 /// One change to a bot's computer.
@@ -1256,7 +1353,7 @@ mod tests {
         // The right column's list: what is coming up, whose it is, and a switch. A schedule a person
         // cannot stop is work they started by accident.
         let (store, dir) = store().await;
-        let _ = bots(store.pool(), None).await.unwrap();
+        let _ = bots(store.pool(), None, None).await.unwrap();
         let create = serde_json::to_vec(&serde_json::json!({
             "action": "create",
             "name": "morning-watch",
@@ -1302,18 +1399,83 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_bot_can_be_given_a_colour_without_losing_the_rest_of_itself() {
-        // The left column tells personas apart by the colour of their icon, and the route that sets
-        // it is its own so a chip cannot clear the model or the instructions.
+    async fn a_bots_workspace_is_created_inside_the_installation_and_never_outside_it() {
+        // ADR 0045: the container is disposable and the directory is the work. This is the route that
+        // chooses it, so it is where "one directory" is either true or a claim.
         let (store, dir) = store().await;
-        let _ = bots(store.pool(), None).await.unwrap();
+        let _ = bots(store.pool(), Some(dir.path()), None).await.unwrap();
+
+        // The default: named after the bot, created, and inside the root.
+        let root = std::fs::canonicalize(dir.path().join("workspaces")).unwrap();
+        let answer = bots(store.pool(), Some(dir.path()), None).await.unwrap();
+        let row = &answer.body["bots"][0];
+        let path = std::path::PathBuf::from(row["workspace_path"].as_str().unwrap());
+        assert!(path.starts_with(&root), "the default is inside the root");
+        assert_eq!(path.file_name().unwrap(), "aerie");
+
+        let choose = serde_json::to_vec(&serde_json::json!({
+            "name": "Aerie",
+            "workspace": "clients/acme",
+        }))
+        .unwrap();
+        let answer = bot_workspace(store.pool(), dir.path(), &choose)
+            .await
+            .unwrap();
+        let row = &answer.body["bots"][0];
+        assert_eq!(row["workspace"], "clients/acme");
+        let chosen = std::path::PathBuf::from(row["workspace_path"].as_str().unwrap());
+        assert_eq!(chosen, root.join("clients/acme"));
+        assert!(
+            chosen.is_dir(),
+            "the directory is made, so a bot can work in it"
+        );
+
+        // A model and instructions survive a workspace change, because the route writes one field.
         let body = serde_json::to_vec(&serde_json::json!({
             "name": "Aerie",
             "model": "big",
             "instructions": "Be terse.",
         }))
         .unwrap();
-        bots(store.pool(), Some(&body)).await.unwrap();
+        bots(store.pool(), Some(dir.path()), Some(&body))
+            .await
+            .unwrap();
+        let answer = bot_workspace(store.pool(), dir.path(), &choose)
+            .await
+            .unwrap();
+        assert_eq!(answer.body["bots"][0]["model"], "big");
+        assert_eq!(answer.body["bots"][0]["instructions"], "Be terse.");
+
+        for refused in ["/etc", "..", "clients/../../etc", "../outside"] {
+            let body = serde_json::to_vec(&serde_json::json!({
+                "name": "Aerie",
+                "workspace": refused,
+            }))
+            .unwrap();
+            assert!(
+                bot_workspace(store.pool(), dir.path(), &body)
+                    .await
+                    .is_err(),
+                "{refused:?} is outside the installation"
+            );
+        }
+        store.close().await;
+        drop(dir);
+    }
+
+    #[tokio::test]
+    async fn a_bot_can_be_given_a_colour_without_losing_the_rest_of_itself() {
+        // The left column tells personas apart by the colour of their icon, and the route that sets
+        // it is its own so a chip cannot clear the model or the instructions.
+        let (store, dir) = store().await;
+        let _ = bots(store.pool(), None, None).await.unwrap();
+        let body = serde_json::to_vec(&serde_json::json!({
+            "name": "Aerie",
+            "model": "big",
+            "instructions": "Be terse.",
+        }))
+        .unwrap();
+        bots(store.pool(), None, Some(&body)).await.unwrap();
 
         let change = serde_json::to_vec(&serde_json::json!({
             "name": "Aerie",
@@ -1349,7 +1511,7 @@ mod tests {
         // with no machine says so instead of pretending. A stop leaves `stopped`, which is not the
         // same answer as `asleep` for a computer that has already run.
         let (store, dir) = store().await;
-        let _ = bots(store.pool(), None).await.unwrap();
+        let _ = bots(store.pool(), None, None).await.unwrap();
 
         let status = serde_json::to_vec(&serde_json::json!({
             "name": "Aerie",
@@ -1405,7 +1567,7 @@ mod tests {
         // The route is separate from the whole-bot save on purpose: a body with only a mode must not
         // clear the model, the instructions, or the switch.
         let (store, dir) = store().await;
-        let _ = bots(store.pool(), None).await.unwrap();
+        let _ = bots(store.pool(), None, None).await.unwrap();
         let body = serde_json::to_vec(&serde_json::json!({
             "name": "Aerie",
             "model": "big",
@@ -1413,7 +1575,7 @@ mod tests {
             "enabled": true,
         }))
         .unwrap();
-        bots(store.pool(), Some(&body)).await.unwrap();
+        bots(store.pool(), None, Some(&body)).await.unwrap();
 
         let change = serde_json::to_vec(&serde_json::json!({
             "name": "Aerie",
@@ -1441,7 +1603,7 @@ mod tests {
     #[tokio::test]
     async fn the_first_read_creates_the_installation_bot_and_a_save_adds_a_second() {
         let (store, dir) = store().await;
-        let listed = bots(store.pool(), None).await.unwrap();
+        let listed = bots(store.pool(), None, None).await.unwrap();
         assert_eq!(listed.body["bots"].as_array().unwrap().len(), 1);
         assert_eq!(listed.body["bots"][0]["name"], "Aerie");
 
@@ -1451,7 +1613,7 @@ mod tests {
             "instructions": "Be terse.",
         }))
         .unwrap();
-        let saved = bots(store.pool(), Some(&body)).await.unwrap();
+        let saved = bots(store.pool(), None, Some(&body)).await.unwrap();
         assert_eq!(saved.body["bots"].as_array().unwrap().len(), 2);
         let names: Vec<&str> = saved.body["bots"]
             .as_array()
@@ -1468,13 +1630,13 @@ mod tests {
     async fn a_saved_bot_can_be_renamed_in_place() {
         let (store, dir) = store().await;
         let body = serde_json::to_vec(&serde_json::json!({ "name": "Reviewer" })).unwrap();
-        bots(store.pool(), Some(&body)).await.unwrap();
+        bots(store.pool(), None, Some(&body)).await.unwrap();
         let renamed = serde_json::to_vec(&serde_json::json!({
             "name": "Critic",
             "rename_from": "Reviewer",
         }))
         .unwrap();
-        let saved = bots(store.pool(), Some(&renamed)).await.unwrap();
+        let saved = bots(store.pool(), None, Some(&renamed)).await.unwrap();
         let names: Vec<&str> = saved.body["bots"]
             .as_array()
             .unwrap()
@@ -1555,7 +1717,7 @@ mod tests {
         assert_eq!(entries[0]["scope"], "hub");
         // Another bot sees it, which is the whole point of the installation's vault.
         let other = serde_json::to_vec(&serde_json::json!({ "name": "Reviewer" })).unwrap();
-        bots(store.pool(), Some(&other)).await.unwrap();
+        bots(store.pool(), None, Some(&other)).await.unwrap();
         let listed = vault(store.pool(), dir.path(), "bot=Reviewer", None)
             .await
             .unwrap();

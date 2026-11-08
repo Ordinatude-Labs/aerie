@@ -954,6 +954,7 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAd
         || path == crate::workspace::BOT_PERMISSIONS
         || path == crate::workspace::COMPUTER
         || path == crate::workspace::APPEARANCE
+        || path == crate::workspace::BOT_WORKSPACE
         || path == crate::workspace::SCHEDULES
         || path == crate::workspace::VAULT
         || path == crate::workspace::TEAMS
@@ -2021,9 +2022,14 @@ async fn workspace_route<A: Api>(
     }
     let body = (method == "POST").then(|| raw.get(end..).unwrap_or_default());
     let answer = if path == crate::workspace::BOTS {
-        crate::workspace::bots(pool, body).await
+        crate::workspace::bots(pool, options.data_dir.as_deref(), body).await
     } else if path == crate::workspace::BOT_PERMISSIONS {
         crate::workspace::bot_permissions(pool, body.unwrap_or_default()).await
+    } else if path == crate::workspace::BOT_WORKSPACE {
+        let Some(data_dir) = options.data_dir.as_deref() else {
+            return error_response(ApiErrorCode::NotFound, "this hub has no data directory");
+        };
+        crate::workspace::bot_workspace(pool, data_dir, body.unwrap_or_default()).await
     } else if path == crate::workspace::APPEARANCE {
         crate::workspace::appearance(pool, body.unwrap_or_default()).await
     } else if path == crate::workspace::COMPUTER {

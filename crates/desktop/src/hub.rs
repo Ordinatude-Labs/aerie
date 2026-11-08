@@ -1265,6 +1265,12 @@ pub struct BotInfo {
     pub computer: String,
     /// The body of its icon, `#rrggbb`, or empty for the installation's default.
     pub color: String,
+    /// The directory it works in, as a name inside the installation's workspace root; empty for the
+    /// default.
+    pub workspace: String,
+    /// Where that is on this machine, as the hub resolves it. Empty when the hub has no data
+    /// directory to resolve against.
+    pub workspace_path: String,
 }
 
 impl BotInfo {
@@ -1307,6 +1313,35 @@ impl ScheduleInfo {
     pub fn active(&self) -> bool {
         self.state == "active"
     }
+}
+
+/// Sets the directory one bot works in, and returns the bots as they now stand.
+///
+/// The workspace is a name inside the installation's workspace root. The hub refuses a name that
+/// leaves it, and creates the directory when it accepts one, so an accepted answer is a directory a
+/// bot can work in rather than a plan.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses, in the hub's own words.
+pub async fn set_bot_workspace(address: &str, name: &str, workspace: &str) -> Result<Vec<BotInfo>> {
+    let body = serde_json::json!({ "name": name, "workspace": workspace });
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|e| aerie_core::AerieError::Invalid(format!("the workspace: {e}")))?;
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::post_request(
+        &target,
+        aerie_hub::workspace::BOT_WORKSPACE,
+        &[],
+        "application/json",
+        &bytes,
+    )?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    bots(address).await
 }
 
 /// Sets the body colour of one bot's icon, and returns the bots as they now stand.
@@ -1476,6 +1511,11 @@ fn bots_in(body: &serde_json::Value) -> Vec<BotInfo> {
                     permissions: row["permissions"].as_str().unwrap_or("ask").to_owned(),
                     computer: row["computer"].as_str().unwrap_or("asleep").to_owned(),
                     color: row["color"].as_str().unwrap_or_default().to_owned(),
+                    workspace: row["workspace"].as_str().unwrap_or_default().to_owned(),
+                    workspace_path: row["workspace_path"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
                 })
                 .collect()
         })

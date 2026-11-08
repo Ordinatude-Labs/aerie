@@ -22,7 +22,7 @@ pub const DEFAULT_NAME: &str = "Aerie";
 /// They used to be spelled out in four places, and a column added to the row and forgotten in one of
 /// them did not fail to compile: it panicked with `ColumnNotFound` the first time that read ran.
 const COLUMNS: &str = "id, name, model, instructions, enabled, permissions, image, computer_state, \
-     container_id, computer_started_at, color";
+     container_id, computer_started_at, color, workspace";
 
 /// One bot.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -47,6 +47,13 @@ pub struct Bot {
     pub started_at: Option<i64>,
     /// The body of this bot's icon, `#rrggbb`, or empty for the installation's default.
     pub color: String,
+    /// The directory it works in, **inside the installation's workspace root**: empty for the
+    /// default, which is named after the bot.
+    ///
+    /// It is a name and not a path because the root is the boundary: a bot may write to the
+    /// directory it was given and nowhere else, and a stored absolute path would turn "one directory"
+    /// into "anywhere the hub's user can write".
+    pub workspace: String,
     /// How it answers the privilege card: `ask` or `full` (ADR 0044, amended).
     ///
     /// It is a **preference**, not a grant: a bot in `full` still cannot do what the gate refuses, and
@@ -360,6 +367,123 @@ pub async fn set_computer(
     Ok(())
 }
 
+/// Checks a workspace is a name a bot may be given: relative, inside the root, and not a way out.
+///
+/// This is the whole of a bot's reach, so it is checked rather than trusted. `.`, `..`, an absolute
+/// path, a drive letter, a backslash and a control character are all refused, because every one of
+/// them is a way to name something outside the root (`..`), or a second spelling of the same
+/// directory that the root check would then have to know about (`.`, a backslash on a host that
+/// treats it as a separator).
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] naming the reason, in the words the window shows.
+pub fn validate_workspace(workspace: &str) -> Result<()> {
+    let workspace = workspace.trim();
+    if workspace.is_empty() {
+        return Ok(());
+    }
+    if workspace.chars().count() > 128 {
+        return Err(AerieError::Invalid(
+            "a workspace name is at most 128 characters".to_owned(),
+        ));
+    }
+    if workspace.starts_with('/') || workspace.starts_with('\\') {
+        return Err(AerieError::Invalid(
+            "a workspace is named inside the installation's workspace directory, not by an absolute \
+             path"
+                .to_owned(),
+        ));
+    }
+    if workspace.contains('\\') {
+        return Err(AerieError::Invalid(
+            "a workspace uses / between directories".to_owned(),
+        ));
+    }
+    if workspace.contains(':') {
+        return Err(AerieError::Invalid(
+            "a workspace name holds no colon".to_owned(),
+        ));
+    }
+    if workspace.chars().any(char::is_control) {
+        return Err(AerieError::Invalid(
+            "a workspace name holds a control character".to_owned(),
+        ));
+    }
+    for part in workspace.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            return Err(AerieError::Invalid(format!(
+                "{workspace:?} is not a workspace: each part has to be a name, and `.` and `..` are \
+                 the way out of the installation's directory"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Sets the directory one bot works in. Empty means the default, named after the bot.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a name that leaves the installation's workspace root, and
+/// [`AerieError::NotFound`] when no such bot exists.
+pub async fn set_workspace(pool: &AnyPool, name: &str, workspace: &str) -> Result<()> {
+    validate_workspace(workspace)?;
+    let changed =
+        sqlx::query("UPDATE bots SET workspace = $2, updated_at = $3 WHERE name = $1 OR id = $1")
+            .bind(name.trim())
+            .bind(workspace.trim())
+            .bind(now_unix())
+            .execute(pool)
+            .await?
+            .rows_affected();
+    if changed == 0 {
+        return Err(AerieError::NotFound(format!(
+            "no bot called {:?}",
+            name.trim()
+        )));
+    }
+    Ok(())
+}
+
+/// Returns the directory a bot works in, below the installation's workspace root.
+///
+/// `root` is the installation's directory; the answer is always inside it. A bot with no name of its
+/// own gets one derived from its own name, so a fresh bot has somewhere to work without anybody
+/// choosing anything, and two bots never share a directory by accident.
+#[must_use]
+pub fn workspace_path(root: &std::path::Path, bot: &Bot) -> std::path::PathBuf {
+    let stored = bot.workspace.trim();
+    if !stored.is_empty() {
+        return root.join(stored);
+    }
+    root.join(slug(&bot.name))
+}
+
+/// Turns a bot's name into a directory name: lower case, and anything that is not a letter, a digit,
+/// `-` or `_` becomes `-`.
+///
+/// Two names can collide this way, which is why the default is a starting point and not a promise:
+/// a person who wants two bots in one directory can say so, and the store does not pretend to have
+/// guessed which one they meant.
+#[must_use]
+pub fn slug(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for character in name.chars() {
+        if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
+            out.push(character.to_ascii_lowercase());
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let trimmed = out.trim_matches('-').to_owned();
+    if trimmed.is_empty() {
+        "bot".to_owned()
+    } else {
+        trimmed
+    }
+}
+
 /// Checks a colour is one the window can draw: `#rrggbb`, or empty for the default.
 ///
 /// The narrowness is the point. A colour is used as a cache key and written into an SVG, so a free
@@ -498,6 +622,81 @@ fn row_to_bot(row: &sqlx::any::AnyRow) -> Bot {
         container_id: row.get::<String, _>("container_id"),
         started_at: row.get::<Option<i64>, _>("computer_started_at"),
         color: row.get::<String, _>("color"),
+        workspace: row.get::<String, _>("workspace"),
+    }
+}
+
+#[cfg(test)]
+mod workspace_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_bot_works_in_one_directory_inside_the_installations() {
+        // ADR 0045: the container is disposable and the directory is the work. The directory is
+        // named inside the installation's root, so the root is the whole of a bot's reach — which is
+        // why every way out of it is refused here rather than trusted to a later check.
+        let store = crate::Store::open_memory().await.unwrap();
+        let bot = default_bot(store.pool()).await.unwrap();
+        let root = std::path::Path::new("/data/workspaces");
+        assert_eq!(
+            workspace_path(root, &bot),
+            root.join("aerie"),
+            "a bot with no name of its own gets one from its own name"
+        );
+
+        set_workspace(store.pool(), &bot.name, "clients/acme")
+            .await
+            .unwrap();
+        let named = resolve(store.pool(), &bot.name).await.unwrap();
+        assert_eq!(named.workspace, "clients/acme");
+        assert_eq!(workspace_path(root, &named), root.join("clients/acme"));
+        assert_eq!(
+            list(store.pool()).await.unwrap()[0].workspace,
+            "clients/acme"
+        );
+
+        for refused in [
+            "/etc",          // an absolute path
+            "..",            // the way up and out
+            "clients/../..", // the same, spelled longer
+            "./acme",        // a second spelling of a name
+            "clients//acme", // an empty part
+            "c:\\work",      // a drive and a separator from another operating system
+            "clients\\acme", // a separator the root check would have to know about
+            "a\u{7}b",       // a control character, which a terminal would act on
+        ] {
+            assert!(
+                set_workspace(store.pool(), &bot.name, refused)
+                    .await
+                    .is_err(),
+                "{refused:?} leaves the installation's directory"
+            );
+        }
+        // A refusal leaves the row as it was.
+        assert_eq!(
+            resolve(store.pool(), &bot.name).await.unwrap().workspace,
+            "clients/acme"
+        );
+
+        set_workspace(store.pool(), &bot.name, "").await.unwrap();
+        assert!(
+            resolve(store.pool(), &bot.name)
+                .await
+                .unwrap()
+                .workspace
+                .is_empty()
+        );
+        store.close().await;
+    }
+
+    #[test]
+    fn a_name_becomes_a_directory_that_a_second_bot_could_share() {
+        // The default is a starting point, not a promise: two names can slug to one directory, and
+        // saying so is better than pretending to have guessed which one a person meant.
+        assert_eq!(slug("Aerie"), "aerie");
+        assert_eq!(slug("Code Reviewer"), "code-reviewer");
+        assert_eq!(slug("  ...  "), "bot");
+        assert_eq!(slug("Ünïcode"), "n-code");
     }
 }
 

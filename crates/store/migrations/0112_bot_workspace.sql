@@ -1,0 +1,14 @@
+-- A bot's workspace: the directory it works in, mounted into its container.
+--
+-- ADR 0045 made the container disposable and the directory the work. The container has an image
+-- (`bots.image`, migration 0109) and the work needed somewhere to live: this is that somewhere.
+--
+-- The value is a **name inside the installation's workspace root**, not an arbitrary path. A bot may
+-- write to the directory it was given and nothing else, so the check that it is inside the root is the
+-- whole of its reach; a free path would make "one directory" mean "anywhere the hub's user can write".
+-- An empty value means the bot's default directory, named after the bot, which is what a bot created
+-- before this column has and what a bot created from the command line gets.
+--
+-- A directory may be named with `/` to group projects, as in `clients/acme`, which keeps one
+-- installation's work readable without a second level of configuration.
+ALTER TABLE bots ADD COLUMN workspace TEXT NOT NULL DEFAULT '';

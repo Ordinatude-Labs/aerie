@@ -1229,6 +1229,53 @@ fn wire_workspace(
         }
     });
 
+    // The workspace field in the same panel. Its own callback because it is its own route: a name
+    // that leaves the installation's workspace directory is refused there, in the hub's words, and
+    // the field keeps what was typed so it can be corrected.
+    window.on_customize_workspace_save({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move |chosen| {
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let name = {
+                let state = workspace.lock().expect("the workspace lock");
+                state
+                    .bots
+                    .get(state.selected)
+                    .map(|bot| bot.name.clone())
+                    .unwrap_or_default()
+            };
+            if name.is_empty() {
+                return;
+            }
+            match block_on(hub::set_bot_workspace(&address, &name, chosen.as_str())) {
+                Ok(bots) => {
+                    {
+                        let mut state = workspace.lock().expect("the workspace lock");
+                        let selected = state.selected.min(bots.len().saturating_sub(1));
+                        state.bots = bots;
+                        state.selected = selected;
+                    }
+                    paint_bots(&window, &workspace);
+                    open_customize(&window, &workspace);
+                    window.set_customize_workspace_message(
+                        "Saved. Its commands run in this directory and nowhere else.".into(),
+                    );
+                }
+                Err(error) => {
+                    window.set_customize_workspace_message(error.message().into());
+                }
+            }
+        }
+    });
+
     // A new bot is created with the name typed in the column and no model, which means the router
     // chooses; settings is where its model and instructions are edited.
     window.on_bot_new({
@@ -2194,10 +2241,15 @@ fn paint_computer(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
 /// default look the same because they *are* the same, in the only place it matters.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn open_customize(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
-    let (name, color) = {
+    let (name, color, named, path) = {
         let state = workspace.lock().expect("the workspace lock");
         match state.bots.get(state.selected) {
-            Some(bot) => (bot.name.clone(), icon::colour_of(&bot.color)),
+            Some(bot) => (
+                bot.name.clone(),
+                icon::colour_of(&bot.color),
+                bot.workspace.clone(),
+                bot.workspace_path.clone(),
+            ),
             None => return,
         }
     };
@@ -2205,6 +2257,11 @@ fn open_customize(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
     window.set_customize_color(color.clone().into());
     window.set_customize_preview(icon::bot(&color));
     window.set_customize_message("".into());
+    // The field starts at the name the bot was given, not at the directory: a person who leaves it
+    // alone keeps the default, and one who types replaces it.
+    window.set_customize_workspace(named.into());
+    window.set_customize_workspace_path(path.into());
+    window.set_customize_workspace_message("".into());
     window.set_customize_open(true);
 }
 
@@ -2794,6 +2851,8 @@ mod conversation_tests {
             permissions: "ask".to_owned(),
             computer: "asleep".to_owned(),
             color: String::new(),
+            workspace: String::new(),
+            workspace_path: String::new(),
         }];
         assert_eq!(conversation_name(&state), "Reviewer");
     }
