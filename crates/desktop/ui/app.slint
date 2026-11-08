@@ -224,8 +224,8 @@ component CustomizeBot inherits Rectangle {
             HorizontalLayout {
                 spacing: 14px;
                 alignment: center;
-                Image { source: root.mark; width: 64px; height: 64px; }
-                Image { source: root.mark; width: 26px; height: 26px; }
+                Image { source: root.mark; width: 64px; height: 96px; }
+                Image { source: root.mark; width: 20px; height: 30px; }
                 Rectangle { horizontal-stretch: 1; }
             }
 
@@ -972,8 +972,10 @@ export component AppWindow inherits Window {
                 // bot's colour belongs to that bot's row and to nothing else.
                 Image {
                     source: root.app-icon;
-                    width: 24px;
-                    height: 24px;
+                    // The artwork is 2:3 (it is a whole robot, not a glyph), and an image in a layout
+                    // fits by containing, so these are the shape of the drawing and not a stretch.
+                    width: 18px;
+                    height: 27px;
                 }
 
                 Text {
@@ -1652,8 +1654,8 @@ export component AppWindow inherits Window {
                             // which is the one place a bot's colour lives.
                             Image {
                                 source: bot.icon;
-                                width: 26px;
-                                height: 26px;
+                                width: 20px;
+                                height: 30px;
                                 TouchArea {
                                     clicked => { root.bot-icon-clicked(idx); }
                                 }

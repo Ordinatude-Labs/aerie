@@ -23,11 +23,13 @@ answers.
 
 **The product has one mark. It is one SVG with one token in it, and the token is a body colour.**
 
-`crates/desktop/ui/aerie.svg` is the mark. Its body — the torso, the ears, the antenna's bead — is
-filled with `var(--body)`, which is not a colour: the window replaces it with the bot's `#rrggbb`
-before it parses the document, so the same artwork is the installation's blue in the title bar and each
-bot's own colour in the column. One drawing, one file, and the launcher installs the same file with the
-token resolved (`installer/desktop/build.sh`).
+`crates/desktop/ui/aerie.svg` is the mark, traced from the owner's own drawing. Its shell is one
+colour in three tones, and each tone is a token: `var(--body)` for the head, torso and arms,
+`var(--body-shade)` for the rim that gives the shell its edge, and `var(--body-deep)` for the ear
+rings, the antenna bead and the joint bands. None of them is a colour: the window replaces all three
+with tones of the bot's `#rrggbb` before it parses the document, so the same artwork is the
+installation's blue in the title bar and each bot's own colour in the column. One drawing, one file,
+and the launcher installs the same file with the tokens resolved (`installer/desktop/build.sh`).
 
 **A colour is a preference on the bot's row, like the model and the permission mode.** Migration
 `0110` adds `bots.color`; empty means the installation's blue. `POST /bots/appearance` sets it, on its
@@ -54,9 +56,8 @@ become a silhouette. The colour is the *body* because that is what stays readabl
 - The packaging installs a **scalable** icon instead of a 256-pixel bitmap, so every launcher size is
   the real artwork. `installer/desktop/make-icon.py` is gone: it was the second drawing.
 - The tray names the installed icon, so the launcher and the tray are the same drawing.
-- The artwork that ships is the repository's own stand-in. The owner's mascot replaces the file
-  unchanged as long as its body keeps the token — until then the mechanism is real and the drawing is
-  ours.
+- The artwork is a trace, so its shapes are paths rather than interactive ones. That is why the colour
+  lives in three tokens and not in one recolourable group.
 
 ## Alternatives considered
 

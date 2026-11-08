@@ -4,10 +4,12 @@
 //! every other is a list a person has to read rather than glance at. So the mark has a **body**, the
 //! body is the bot's colour, and the icon is that colour and nothing else about the bot.
 //!
-//! The artwork is one SVG with a single token in it — `var(--body)` — which is replaced before the
-//! image is parsed. That is deliberately a substitution and not a colour filter: a filter would tint
-//! the shell and the visor too, and the point of the colour is that it is the *body*, so a bot is
-//! recognisable at twenty pixels.
+//! The artwork is one SVG with three tokens in it — `var(--body)` for the shell, `var(--body-shade)`
+//! for the rim that gives it an edge, and `var(--body-deep)` for the ear rings, the antenna bead and
+//! the joint bands — and all three are replaced before the image is parsed. That is deliberately a
+//! substitution and not a colour filter: a filter would tint the outline too, and the point of the
+//! colour is that it is the *body*, so a bot is recognisable at twenty pixels rather than a
+//! silhouette.
 //!
 //! One image per colour is cached for the life of the window. Rendering an SVG is not free and the
 //! left column repaints on every keystroke that changes a bot list; the colours are a small closed
@@ -38,8 +40,19 @@ pub const PALETTE: [(&str, &str); 8] = [
 /// The artwork, with the body token still in it.
 const MARK: &str = include_str!("../ui/aerie.svg");
 
-/// The token the artwork uses where a bot's colour goes.
+/// The token the artwork uses where a bot's colour goes: the shell.
 const BODY: &str = "var(--body)";
+
+/// The token for the rim that gives the shell its edge.
+const SHADE: &str = "var(--body-shade)";
+
+/// The token for the accents: ear rings, the antenna bead, the joint bands.
+const DEEP: &str = "var(--body-deep)";
+
+/// How much darker each tone is than the body, taken from the artwork itself: its shell is
+/// `#ffffff`, its rim `#d7bfa6` (0.84) and its accents `#b69e87` (0.71).
+const SHADE_FACTOR: f32 = 0.84;
+const DEEP_FACTOR: f32 = 0.71;
 
 thread_local! {
     /// Icons by colour, and the one this window was given as its own mark.
@@ -80,14 +93,51 @@ pub fn mark() -> slint::Image {
     bot(DEFAULT)
 }
 
-/// Parses the artwork with the body token replaced.
+/// Returns `#rrggbb` for the same colour at [`SHADE_FACTOR`], or the input unchanged when it is not
+/// a colour this module can read.
+#[must_use]
+pub fn shade(colour: &str) -> String {
+    darken(colour, SHADE_FACTOR)
+}
+
+/// Returns `#rrggbb` for the same colour at [`DEEP_FACTOR`].
+#[must_use]
+pub fn deep(colour: &str) -> String {
+    darken(colour, DEEP_FACTOR)
+}
+
+/// Multiplies every channel of a `#rrggbb` colour by `factor`.
+///
+/// A value that is not a colour is passed through rather than panicking: the store refuses one, and a
+/// window that somehow holds one should still draw the default rather than nothing.
+fn darken(colour: &str, factor: f32) -> String {
+    let hex = colour.strip_prefix('#').unwrap_or_default();
+    if hex.len() != 6 {
+        return colour.to_owned();
+    }
+    let mut out = String::from("#");
+    for pair in [&hex[0..2], &hex[2..4], &hex[4..6]] {
+        let Ok(value) = u8::from_str_radix(pair, 16) else {
+            return colour.to_owned();
+        };
+        // Rounded rather than truncated, so the shade of a mid grey is not two steps off.
+        let darker = (f32::from(value) * factor).round().clamp(0.0, 255.0) as u8;
+        out.push_str(&format!("{darker:02x}"));
+    }
+    out
+}
+
+/// Parses the artwork with both tokens replaced.
 ///
 /// `Image::load_from_svg_data` is present because the window's backend needs the SVG decoder for the
 /// UI's own assets; the `slint` facade in 1.18 does not re-export it as a feature of its own. The
 /// test below renders one, so a backend that stops bringing it in fails the build's tests rather than
 /// the window.
 fn render(colour: &str) -> Option<slint::Image> {
-    let document = MARK.replace(BODY, colour);
+    let document = MARK
+        .replace(SHADE, &shade(colour))
+        .replace(DEEP, &deep(colour))
+        .replace(BODY, colour);
     slint::Image::load_from_svg_data(document.as_bytes()).ok()
 }
 
@@ -131,16 +181,47 @@ mod tests {
     #[test]
     fn the_body_of_the_artwork_is_the_token_and_nothing_else() {
         // A file whose body is a fixed colour is a file whose colour never changes, which would look
-        // like a cache bug for an hour. Every use of the token has to be a fill, because a token in
-        // a stroke would colour the outline and lose the shape.
+        // like a cache bug for an hour. Every use of either token has to be a fill or a stroke of a
+        // shape that *is* the body, because a token anywhere else colours the outline or an eye and
+        // the robot stops looking like itself.
         let shapes = strip_comments(MARK);
-        let uses = shapes.matches(BODY).count();
-        assert!(uses > 0, "the artwork carries the body token");
-        assert_eq!(
-            shapes.matches(&format!("fill=\"{BODY}\"")).count(),
-            uses,
-            "the body token is only ever a fill"
+        assert!(
+            shapes.matches(BODY).count() > 0,
+            "the artwork carries the body token"
         );
+        assert!(
+            shapes.matches(SHADE).count() > 0,
+            "the artwork carries the shade token"
+        );
+        assert!(
+            shapes.matches(DEEP).count() > 0,
+            "the artwork carries the deep token"
+        );
+        for token in [BODY, SHADE, DEEP] {
+            let uses = shapes.matches(token).count();
+            let painted = shapes.matches(&format!("fill=\"{token}\"")).count()
+                + shapes.matches(&format!("stroke=\"{token}\"")).count();
+            assert_eq!(painted, uses, "{token} is only ever paint");
+        }
+    }
+
+    #[test]
+    fn the_two_shades_are_darker_than_the_body_and_still_a_colour() {
+        // The artwork's own three tones are 0.84 and 0.71 of the shell, which is what makes it read
+        // as round rather than as a flat sticker. The numbers here are the ones the packaged icon
+        // carries (installer/desktop/build.sh), so the launcher and the window agree.
+        assert_eq!(shade("#3b6ea5"), "#325c8b");
+        assert_eq!(deep("#3b6ea5"), "#2a4e75");
+        assert_eq!(shade("#ffffff"), "#d6d6d6", "the artwork's own shell");
+        assert_eq!(deep("#ffffff"), "#b5b5b5");
+        assert_eq!(
+            shade("#000000"),
+            "#000000",
+            "black has nowhere darker to go"
+        );
+        // A value that is not a colour is passed through rather than panicking.
+        assert_eq!(shade("blue"), "blue");
+        assert_eq!(deep("#12345"), "#12345");
     }
 
     /// Drops XML comments, so a token named in a note is not counted as a use of it.

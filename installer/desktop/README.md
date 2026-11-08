@@ -165,8 +165,14 @@ rather than a bitmap that blurs at 48 pixels. `build.sh` writes it into `dist/de
 so the file is a build output and never a blob of unknown origin. To produce it by hand:
 
 ```bash
-sed 's/var(--body)/#3b6ea5/g' crates/desktop/ui/aerie.svg >dist/desktop/aerie-desktop.svg
+sed -e 's/var(--body-shade)/#325c8b/g' \
+  -e 's/var(--body-deep)/#2a4e75/g' \
+  -e 's/var(--body)/#3b6ea5/g' \
+  crates/desktop/ui/aerie.svg >dist/desktop/aerie-desktop.svg
 ```
+
+The three values are the tones `crates/desktop/src/icon.rs` computes for the installation's blue, so
+the launcher and the window are the same drawing in the same colours.
 
 ## Checksums and the signature
 
