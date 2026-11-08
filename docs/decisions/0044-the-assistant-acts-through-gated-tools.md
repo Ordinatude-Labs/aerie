@@ -72,6 +72,33 @@ why a write, a command, or a fetch is a privilege request rather than an inferen
 for it is not the authority, and a grant is the person's. The window shows the exact action being asked
 for, in the form it will run.
 
+## Full permissions is a mode that answers the card for you
+
+A person may want an assistant that does not stop to ask — the owner's sentence: *"a full permissions
+mode where the agent doesn't ask for permission to run tools and whatnot and can just run."*
+
+It exists, and it is a **mode**, not a grant:
+
+- It is set **per bot, per session**, from the window, and it is off at every start. Nothing about it is
+  written down, so a restart asks again — the same rule as "allow for this session", for the same
+  reason.
+- It **answers the privilege request as allowed**. It does not create an `always` grant, so turning the
+  mode off leaves no standing permission behind.
+- It does **not** lift a **refusal**. The gate's three answers are allow, ask, and refuse; full
+  permissions turns *ask* into *allow* and leaves *refuse* alone. A destructive or critical action is
+  still refused, because that is a rule about what this product will do unattended rather than a
+  question for the person in front of it (ADR 0004).
+- It does **not** open the network. The bot's network policy is a separate switch and stays where it is:
+  reaching the internet is a decision about data leaving the machine, not about interrupting somebody.
+- It does **not** widen the sandbox. Allowed roots, the scratch directory, and the capability set are
+  containment, not permission, and a mode that changed them would be a different product.
+- Every call it allows is **drawn and audited as auto-allowed**, with the mode named, so a transcript
+  reads as what happened rather than as a person having answered.
+
+The window shows the mode in three places while it is on — a switch in the composer, a line in the
+footer, and the marker on each auto-allowed call — because a mode that removes the question must not
+remove the evidence.
+
 ## Consequences
 
 - The window's chat becomes an acting assistant, and the same machinery makes remote machines work: a

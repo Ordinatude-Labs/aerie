@@ -22,11 +22,24 @@ use crate::admin_api::Answer as HttpAnswer;
 /// The path the card reads and answers.
 pub const PATH: &str = "/privileges";
 
+/// The path that turns full permissions on and off.
+pub const MODE_PATH: &str = "/privileges/mode";
+
 /// The grants that last as long as this process.
 ///
 /// A `HashSet` of `(subject, tool, action hash)`, because that triple is what a decision is about. It
 /// starts empty on every start, which is the whole meaning of "for this session".
 static SESSION: Mutex<Option<HashSet<(String, String, String)>>> = Mutex::new(None);
+
+/// The bots answering every privilege request for themselves, for the life of this process.
+///
+/// **Full permissions is a mode, not a grant** (ADR 0044). A bot on this list does not raise a card:
+/// the answer is allowed, and the call is recorded as auto-allowed. Nothing is written to the store,
+/// so the mode is gone at every start, and turning it off leaves no standing permission behind.
+///
+/// It turns the gate's *ask* into *allow* and leaves *refuse* alone: a destructive action is not a
+/// question for the person in front of it, and a mode that lifted that would be a different product.
+static FULL: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 
 /// Records a session grant.
 ///
@@ -63,6 +76,71 @@ pub fn allowed_in_session(subject: &str, tool: &str, action_hash: &str) -> Resul
     }))
 }
 
+/// Puts one bot in, or out of, full permissions.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the subject is empty or the mode is not one of the two, and
+/// [`AerieError::Internal`] when the lock cannot be taken.
+pub fn set_mode(subject: &str, mode: &str) -> Result<()> {
+    let subject = subject.trim();
+    if subject.is_empty() {
+        return Err(AerieError::Invalid(
+            "full permissions names the bot it applies to".to_owned(),
+        ));
+    }
+    let full = match mode.trim() {
+        "full" | "full-permissions" => true,
+        "ask" | "normal" => false,
+        other => {
+            return Err(AerieError::Invalid(format!(
+                "{other:?} is not a mode; use ask or full"
+            )));
+        }
+    };
+    let mut guard = FULL
+        .lock()
+        .map_err(|_| AerieError::Internal("the full-permission modes were poisoned".to_owned()))?;
+    let set = guard.get_or_insert_with(HashSet::new);
+    if full {
+        set.insert(subject.to_owned());
+    } else {
+        set.remove(subject);
+    }
+    Ok(())
+}
+
+/// Says whether one bot is answering its own privilege requests.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Internal`] when the lock cannot be taken.
+pub fn is_full(subject: &str) -> Result<bool> {
+    let guard = FULL
+        .lock()
+        .map_err(|_| AerieError::Internal("the full-permission modes were poisoned".to_owned()))?;
+    Ok(guard
+        .as_ref()
+        .is_some_and(|set| set.contains(subject.trim())))
+}
+
+/// Every bot in full permissions, for the footer and the transcript's marker.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Internal`] when the lock cannot be taken.
+pub fn full_subjects() -> Result<Vec<String>> {
+    let guard = FULL
+        .lock()
+        .map_err(|_| AerieError::Internal("the full-permission modes were poisoned".to_owned()))?;
+    let mut list: Vec<String> = guard
+        .as_ref()
+        .map(|set| set.iter().cloned().collect())
+        .unwrap_or_default();
+    list.sort();
+    Ok(list)
+}
+
 /// What the window reads: the requests waiting and the grants that stand.
 ///
 /// # Errors
@@ -91,6 +169,8 @@ pub async fn snapshot(pool: &AnyPool) -> Result<serde_json::Value> {
     Ok(serde_json::json!({
         "pending": rows(waiting),
         "standing": rows(standing),
+        // The bots that answer their own requests right now. Session state, so a restart empties it.
+        "full_permissions": full_subjects()?,
     }))
 }
 
@@ -150,6 +230,32 @@ pub async fn decide(pool: &AnyPool, body: &[u8]) -> Result<HttpAnswer> {
     if answer == aerie_store::privileges::Answer::Session {
         grant_session(&row.subject, &row.tool, &row.action_hash)?;
     }
+    Ok(HttpAnswer {
+        status: 200,
+        body: snapshot(pool).await?,
+    })
+}
+
+/// One mode change from the window.
+#[derive(serde::Deserialize)]
+struct ModeChange {
+    subject: String,
+    mode: String,
+}
+
+/// Turns full permissions on or off for one bot, and returns the state the window draws next.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the body is not a mode change or the mode is not one of the
+/// two, and [`AerieError::Storage`] when the snapshot cannot be read.
+pub async fn change_mode(pool: &AnyPool, body: &[u8]) -> Result<HttpAnswer> {
+    let Ok(change) = serde_json::from_slice::<ModeChange>(body) else {
+        return Err(AerieError::Invalid(
+            "the body is not a mode change: it needs a subject and ask or full".to_owned(),
+        ));
+    };
+    set_mode(&change.subject, &change.mode)?;
     Ok(HttpAnswer {
         status: 200,
         body: snapshot(pool).await?,
@@ -225,6 +331,43 @@ mod tests {
             !allowed_in_session("Aerie", "write_file", &hash).unwrap(),
             "a grant names the tool and the action"
         );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn full_permissions_is_a_session_mode_and_not_a_grant() {
+        // ADR 0044: a mode answers the card for you. It is memory, so a restart asks again, and it
+        // leaves no standing grant behind when it is turned off.
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        set_mode("Aerie", "full").unwrap();
+        assert!(is_full("Aerie").unwrap());
+        assert!(!is_full("Reviewer").unwrap(), "a mode is per bot");
+        set_mode("Aerie", "ask").unwrap();
+        assert!(!is_full("Aerie").unwrap());
+        let listed = aerie_store::privileges::standing_grants(store.pool())
+            .await
+            .unwrap();
+        assert!(
+            listed.is_empty(),
+            "a mode must not write a grant: {listed:?}"
+        );
+        assert!(set_mode("", "full").is_err(), "a mode names the bot");
+        assert!(
+            set_mode("Aerie", "sometimes").is_err(),
+            "two modes, no more"
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_snapshot_reports_which_bots_answer_their_own_requests() {
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        set_mode("Aerie", "full").unwrap();
+        let body = snapshot(store.pool()).await.unwrap();
+        assert_eq!(body["full_permissions"][0], "Aerie");
+        set_mode("Aerie", "ask").unwrap();
+        let body = snapshot(store.pool()).await.unwrap();
+        assert!(body["full_permissions"].as_array().unwrap().is_empty());
         store.close().await;
     }
 

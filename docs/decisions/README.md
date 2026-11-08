@@ -50,6 +50,7 @@ An ADR records one decision, its context, and its consequences. A decision that 
 | [0041](0041-a-person-s-tailnet-a-team-s-tailnet-and-a-share-between-them.md) | A person's tailnet, a team's tailnet, and a share between them | accepted |
 | [0042](0042-the-installations-provider-is-a-stored-choice.md) | The installation's provider is a stored choice, and a base URL has one shape | accepted |
 | [0044](0044-the-assistant-acts-through-gated-tools.md) | The assistant acts through gated tools, and a privilege is granted once, for a session, or always | accepted |
+| [0045](0045-the-assistant-works-in-its-own-container.md) | The assistant works in its own container, and the host is a privilege | accepted |
 
 ## Format
 
