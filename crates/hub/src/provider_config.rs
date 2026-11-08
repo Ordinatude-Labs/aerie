@@ -172,6 +172,7 @@ pub async fn update(pool: &AnyPool, data_dir: &std::path::Path, body: &[u8]) -> 
             .first()
             .cloned()
             .unwrap_or_else(|| "unset".to_owned()),
+        tools: Vec::new(),
     }
     .validate()?;
 

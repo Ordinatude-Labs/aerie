@@ -55,6 +55,13 @@ export struct MemberRow {
     status: string,
 }
 
+// One schedule in the right column: what it is, when it fires, and whether it is on.
+export struct ScheduleRow {
+    name: string,
+    when: string,
+    active: bool,
+}
+
 // One machine on a person's own tailnet, as discovery lists it: what it is called, and what to
 // record if it is chosen as a team's node.
 export struct MachineRow {
@@ -649,6 +656,11 @@ export component AppWindow inherits Window {
     in-out property <string> settings-api-key: "";
     in-out property <bool> settings-enabled: true;
     in-out property <string> settings-message: "";
+    // The bot's schedules, as the right column draws them: a list that can be switched off, because a
+    // schedule a person cannot stop is work they started by accident.
+    in-out property <[ScheduleRow]> schedule-rows: [];
+    in-out property <string> schedules-message: "";
+    callback schedule-toggle(name: string, active: bool);
     in-out property <[PanelRow]> security-rows: [];
     in-out property <string> security-message: "";
     // Teams are managed here and not at a terminal: a team is who shares a secret and whose work is
@@ -1735,6 +1747,69 @@ export component AppWindow inherits Window {
                         empty: "Reading the data directory…";
                         rows: root.files-rows;
                         message: root.files-message;
+                    }
+                    // What is coming up: the bot's schedules, with a switch on each. The list is
+                    // drawn here rather than in a Panel because a panel's rows are text and this is
+                    // a control.
+                    if root.schedule-rows.length > 0 : VerticalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: "UPCOMING";
+                            color: #6f7885;
+                            font-size: 11px;
+                        }
+                        for schedule[idx] in root.schedule-rows : Rectangle {
+                            height: 40px;
+                            border-radius: 8px;
+                            background: #15181d;
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                spacing: 8px;
+                                VerticalLayout {
+                                    spacing: 2px;
+                                    alignment: center;
+                                    horizontal-stretch: 1;
+                                    Text {
+                                        text: schedule.name;
+                                        color: schedule.active ? #e8eaed : #6f7885;
+                                        font-size: 12px;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: schedule.active ? schedule.when : "Paused";
+                                        color: #6f7885;
+                                        font-size: 11px;
+                                        overflow: elide;
+                                    }
+                                }
+                                // The switch: a pill that is blue when the schedule is on, and a
+                                // dot that sits right when it is.
+                                Rectangle {
+                                    width: 34px;
+                                    height: 20px;
+                                    border-radius: 10px;
+                                    background: schedule.active ? #3b6ea5 : #2b313b;
+                                    Rectangle {
+                                        width: 16px;
+                                        height: 16px;
+                                        y: 2px;
+                                        x: schedule.active ? 16px : 2px;
+                                        border-radius: 8px;
+                                        background: schedule.active ? #ffffff : #6f7885;
+                                    }
+                                    schedule-area := TouchArea {
+                                        clicked => { root.schedule-toggle(schedule.name, schedule.active); }
+                                    }
+                                }
+                            }
+                        }
+                        if root.schedules-message != "" : Text {
+                            text: root.schedules-message;
+                            color: #6f7885;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
                     }
                     Panel {
                         title: "SECRETS";

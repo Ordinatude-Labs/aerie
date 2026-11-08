@@ -4508,6 +4508,7 @@ notification channel, and where fuzzing runs — are decided in
 | 289 | A bot could not reach the network, and there was no place to say whether it may: egress is a per-job policy and nothing set it from the product. | A bot carries `off` / `allowlist` / `on`, which becomes the job's `NetworkPolicy`, defaulting to `off`, with the value shown beside the privilege card. | 7.49.256 |
 | 290 | No tool could create a file or a workspace, so an assistant could not start the thing it was asked for. | Slice 4 adds `write_file` and `create_workspace` behind the gate, writing inside the machine's allowed roots only. | 7.49.256 |
 | 291 | The MCP client could list and call tools and nothing connected it to a model. | Slice 4 offers MCP tools through the same gate, so a call passes the policy and the audit like any other. | 7.49.256 |
+| 298 | Schedules existed and were invisible: nothing in the window showed them, nothing recorded which bot a schedule belonged to, and there was no way to pause one from the product. | Built: `schedules.bot` (migration `0108`), `GET`/`POST /schedules` (create, pause, resume, run; `once` is `max_runs = 1`), and the right column's **Upcoming** list with a switch per row, read once the hub answers. | 7.49.257 |
 | 263 | A provider's 404 reached the person as `{"detail":"Not Found"}` under their own prompt. | The window read only the OpenAI error shape and printed anything else whole, so a base URL that was missing its prefix produced a body with no sentence in it. Refusals are read by field name, bounded, and a 404 says that a provider's base URL usually ends in /v1. | 7.49.245 |
 | 264 | A peer could be paired by a tailnet address, which stops working when the machine is replaced. | `peer pair` accepted any endpoint, so a peer's identity was an address that Tailscale reassigns. It now requires https and a MagicDNS name, refuses address literals, and checks the name is inside the team's tailnet when one is recorded. | 7.49.245 |
 | 259 | Bots had no row and no surface, so the window's navigation was a set of tabs and a persona could not be named. | The product could not express "a different assistant" and nothing could be listed. `bots` is now a table with a name, a model (empty means the router chooses), instructions, and a switch, read and written from the window and from `aerie-hub bot`. | 7.49.242 |
@@ -12264,6 +12265,18 @@ The conversation is named by the client and the hub has no other name for it: th
 
 **What the evidence is.** The route has a test that queues two messages, lists them, steers one and reads the state back, and is refused with the two action names when it asks for an action that does not exist. The window's half is compile-checked and its logic is the store's tested logic: there is no automated test for a Slint property, and this build does not claim one. Driving a real window to look at a badge is not evidence that the badge is right; it is a test of the person's patience. The meter's arithmetic is `context`'s, which is tested.
 
+#### 7.49.257 What is coming up
+
+The owner asked for the right column to show scheduled work — *"a list of scheduled tasks. Similar to how Grok Bot works. Aerie bots should be able to setup scheduled or one-time run tasks"* — with the switch each row carries there: a schedule a person cannot stop is work they started by accident.
+
+**Schedules were built and invisible.** `schedules` has had an interval or a cron expression, a window, jitter, a run limit, a missed-run policy and a pause state since migration `0032`, and `aerie-hub schedule` drives it from a terminal. Nothing in the window showed it, and nothing recorded **whose** work a schedule is.
+
+**A schedule belongs to a bot.** Migration `0108` adds `schedules.bot`; an empty value is the installation's own, which is what the command line creates. `GET`/`POST /schedules` is loopback-only like the rest of the window's routes, with four actions: `create`, `pause`, `resume`, and `run`. `kind: "once"` is a schedule with `max_runs = 1`, which is the one-time task; `kind: "cron"` takes an expression and a zone; anything else is an interval. A schedule created for a bot that does not exist is refused, because it would have no transcript and no owner.
+
+**The right column draws it.** A list above the secrets, the selected bot's schedules first, each row naming what it is and when it fires, with a pill switch that pauses or resumes and a line that says which one just happened. The list is read when the hub answers, not when the window is wired — the lesson of §7.49.255 — so it is there when the window opens.
+
+**Not claimed:** a bot creating its own schedule. That is a tool (`schedule_create`) in slice 4, and it needs the tool loop from slice 3; today a schedule is created by the route, and the UI for creating one is the next increment of this section. What is built is the list, the switch, and the routes behind them.
+
 #### 7.49.256 The assistant that could only talk
 
 The owner asked for what a local coding assistant does: *"We need tool calls, os access, we also need the bot to be able to access the network, etc. All things a local coding assistant could do."* The window could not do any of it. A message went to a provider and a string came back: no file read, no command run, nothing created. What existed was elsewhere — a planner that proposes a command for `aerie-hub plan --execute` to run, an API that hands an *external* client an `aerie_run` call the client must execute, and an MCP client with `tools/list` and `call_tool` that nothing connected to a model.
@@ -12293,7 +12306,9 @@ The owner asked for what a local coding assistant does: *"We need tool calls, os
 
 **A full-permissions mode answers the card for you**, and is part of slice 2's surface rather than a fourth answer. The owner amended it: it is **saved as the bot's preference**, **changeable in the chat**, and **always shown** — *"much like this allow all permission"*. So migration `0107` adds `bots.permissions` (`ask` by default), `POST /bots/permissions` is one field of one bot (a separate route, because the whole-bot save would clear the model and instructions), and the composer draws a control that reads **Ask** or **Allow all** beside the model picker whichever way it is set. It turns the gate's *ask* into *allow* and leaves *refuse* alone, does not open the network, does not widen the sandbox, writes no grant, and marks every call it allows in the transcript and the audit ([#54](https://github.com/Ordinatude-Labs/aerie/issues/54)).
 
-**Not claimed:** slices 1 and 3–6. A tool call cannot yet be made, so a request has no author outside a test.
+**The client can offer tools and read a call back** (part of slice 3). `aerie_llm::Config` gained `tools: Vec<ToolSpec>` — name, description, JSON Schema — sent as the provider's `tools` array only when it is non-empty, so a caller that predates it sends the request it always did. `message_json` is now the one place that speaks the provider's dialect, because our `Message` is not it: an assistant's calls are `[{id, type, function:{name, arguments}}]` and its content is `null` beside them, and a tool result is a message of its own. `complete_with_tool_calls` returns an `Assistant { content, tool_calls }` and reads calls whose arguments arrive as the JSON *text* a caller validates, encoding an object back to text when a provider sends one. `complete_with_usage` still returns the text, so every existing caller is unchanged. 3 tests: the catalogue's shape, the request that has no tools, and a reply that asks for one.
+
+**Not claimed:** slices 1 and 3–6, beyond the client above. A tool call cannot yet be made, so a request has no author outside a test.
 
 #### 7.49.255 The reply that arrived and was never drawn
 
@@ -14083,4 +14098,3 @@ the installation provider.
 
 **What is still not built.** A provider that needs a key on a _remote_ plaintext endpoint. That is
 not a key problem — it is the transport rule, and the transport rule stays.
-

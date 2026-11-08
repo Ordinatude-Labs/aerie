@@ -136,6 +136,13 @@ async fn save_bot(pool: &AnyPool, body: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// The path that lists a bot's schedules and changes one.
+///
+/// The window's right column shows what is coming up, which is the same list a person would see at a
+/// terminal with `aerie-hub schedule list` — organised by bot, with a switch, because a schedule a
+/// person cannot stop is a job they started by accident.
+pub const SCHEDULES: &str = "/schedules";
+
 /// The path that changes how one bot answers a privilege request.
 ///
 /// It is separate from [`BOTS`] because that route writes the whole bot — model, instructions, and the
@@ -164,6 +171,179 @@ pub async fn bot_permissions(pool: &AnyPool, body: &[u8]) -> Result<Answer> {
     };
     aerie_store::bots::set_permissions(pool, &request.name, &request.permissions).await?;
     bots(pool, None).await
+}
+
+/// One schedule as the window draws it.
+fn schedule_json(schedule: &aerie_store::schedules::Schedule) -> serde_json::Value {
+    let when = match &schedule.spec {
+        aerie_store::schedules::Spec::Every { interval_secs } => {
+            format!("every {interval_secs}s")
+        }
+        aerie_store::schedules::Spec::Cron { text, timezone } => {
+            format!("cron {text} ({timezone})")
+        }
+    };
+    serde_json::json!({
+        "id": schedule.id,
+        "name": schedule.name,
+        "bot": schedule.bot,
+        "when": when,
+        // `active` or `paused`. The window's switch is this field.
+        "state": schedule.state,
+        "next_run_at": schedule.next_run_at,
+        "runs": schedule.runs,
+        "max_runs": schedule.max_runs,
+        "argv": schedule.argv,
+        "machine_id": schedule.machine_id,
+    })
+}
+
+/// One change to a schedule, as the window sends it.
+#[derive(serde::Deserialize)]
+struct ScheduleRequest {
+    #[serde(default)]
+    action: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    bot: String,
+    #[serde(default)]
+    argv: Vec<String>,
+    #[serde(default)]
+    cwd: String,
+    /// `every` or `once`, with `interval_secs`, or `cron` with `cron` and `timezone`.
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    interval_secs: i64,
+    #[serde(default)]
+    cron: String,
+    #[serde(default)]
+    timezone: String,
+}
+
+/// Lists the schedules, or changes one.
+///
+/// Four actions: `create`, `pause`, `resume`, and `run` (make it due now). A schedule is created for a
+/// **bot**; `kind: "once"` is a schedule with `max_runs = 1` and a next run one interval away, which is
+/// the one-time task a person asks for.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a change that is not one the store accepts,
+/// [`AerieError::NotFound`] for a schedule or bot that does not exist, and [`AerieError::PolicyDenied`]
+/// when a client tries to create a schedule that would run on a machine the hub does not know.
+pub async fn schedules(pool: &AnyPool, body: Option<&[u8]>) -> Result<Answer> {
+    if let Some(body) = body {
+        change_schedule(pool, body).await?;
+    }
+    let list = aerie_store::schedules::list(pool).await?;
+    Ok(Answer {
+        status: 200,
+        body: serde_json::json!({
+            "schedules": list.iter().map(schedule_json).collect::<Vec<_>>(),
+        }),
+    })
+}
+
+/// One change to a schedule.
+async fn change_schedule(pool: &AnyPool, body: &[u8]) -> Result<()> {
+    let Ok(request) = serde_json::from_slice::<ScheduleRequest>(body) else {
+        return Err(AerieError::Invalid(
+            "the body is not a schedule change: it needs an action".to_owned(),
+        ));
+    };
+    match request.action.as_str() {
+        "create" => {
+            let name = request.name.trim();
+            if name.is_empty() {
+                return Err(AerieError::Invalid("a schedule needs a name".to_owned()));
+            }
+            if request.argv.is_empty() {
+                return Err(AerieError::Invalid(
+                    "a schedule needs a command; there is nothing to run".to_owned(),
+                ));
+            }
+            // A bot that does not exist would be a schedule with no transcript and no owner.
+            if !request.bot.trim().is_empty() {
+                aerie_store::bots::resolve(pool, &request.bot).await?;
+            }
+            let (spec, interval) = match request.kind.trim() {
+                "cron" => (
+                    aerie_store::schedules::Spec::Cron {
+                        text: request.cron.clone(),
+                        timezone: request.timezone.clone(),
+                    },
+                    0,
+                ),
+                // `once` is one run, and `every` with no interval is a schedule that fires once an
+                // hour by default rather than one that never fires.
+                "once" => (
+                    aerie_store::schedules::Spec::Every {
+                        interval_secs: request.interval_secs.max(60),
+                    },
+                    request.interval_secs.max(60),
+                ),
+                _ => {
+                    let interval = request.interval_secs.max(60);
+                    (
+                        aerie_store::schedules::Spec::Every {
+                            interval_secs: interval,
+                        },
+                        interval,
+                    )
+                }
+            };
+            let now = aerie_core::now_unix();
+            let next_run_at = if interval > 0 {
+                now + interval
+            } else {
+                now + 60
+            };
+            let one_shot = request.kind.trim() == "once";
+            aerie_store::schedules::create(
+                pool,
+                &aerie_store::schedules::NewSchedule {
+                    name,
+                    bot: request.bot.trim(),
+                    machine_id: None,
+                    argv: &request.argv,
+                    cwd: if request.cwd.trim().is_empty() {
+                        "."
+                    } else {
+                        request.cwd.trim()
+                    },
+                    spec,
+                    window: aerie_store::schedules::Window::default(),
+                    next_run_at,
+                    container: None,
+                    max_runs: one_shot.then_some(1),
+                    missed_run: "skip",
+                },
+            )
+            .await?;
+            Ok(())
+        }
+        "pause" | "resume" => {
+            let state = if request.action == "pause" {
+                "paused"
+            } else {
+                "active"
+            };
+            // Resuming makes it due by the next tick rather than at the instant it was paused at.
+            let next_run_at = aerie_core::now_unix() + 60;
+            aerie_store::schedules::set_state(pool, request.name.trim(), state, next_run_at)
+                .await?;
+            Ok(())
+        }
+        "run" => {
+            aerie_store::schedules::run_now(pool, request.name.trim()).await?;
+            Ok(())
+        }
+        other => Err(AerieError::Invalid(format!(
+            "{other:?} is not a schedule action; use create, pause, resume, or run"
+        ))),
+    }
 }
 
 /// Answers the network route: what this installation is on, or one change.
@@ -940,6 +1120,56 @@ mod tests {
             .write_new(&dir.path().join("master.key"))
             .unwrap();
         (store, dir)
+    }
+
+    #[tokio::test]
+    async fn a_bot_can_have_a_schedule_and_the_window_can_stop_it() {
+        // The right column's list: what is coming up, whose it is, and a switch. A schedule a person
+        // cannot stop is work they started by accident.
+        let (store, dir) = store().await;
+        let _ = bots(store.pool(), None).await.unwrap();
+        let create = serde_json::to_vec(&serde_json::json!({
+            "action": "create",
+            "name": "morning-watch",
+            "bot": "Aerie",
+            "kind": "once",
+            "argv": ["echo", "good morning"],
+        }))
+        .unwrap();
+        let answer = schedules(store.pool(), Some(&create)).await.unwrap();
+        let row = &answer.body["schedules"][0];
+        assert_eq!(row["name"], "morning-watch");
+        assert_eq!(row["bot"], "Aerie");
+        assert_eq!(row["state"], "active");
+        assert_eq!(row["max_runs"], 1, "a one-time task runs once");
+
+        let pause = serde_json::to_vec(&serde_json::json!({
+            "action": "pause",
+            "name": "morning-watch",
+        }))
+        .unwrap();
+        let answer = schedules(store.pool(), Some(&pause)).await.unwrap();
+        assert_eq!(answer.body["schedules"][0]["state"], "paused");
+
+        let resume = serde_json::to_vec(&serde_json::json!({
+            "action": "resume",
+            "name": "morning-watch",
+        }))
+        .unwrap();
+        let answer = schedules(store.pool(), Some(&resume)).await.unwrap();
+        assert_eq!(answer.body["schedules"][0]["state"], "active");
+
+        // A schedule for a bot that does not exist would have no transcript and no owner.
+        let ghost = serde_json::to_vec(&serde_json::json!({
+            "action": "create",
+            "name": "ghost-watch",
+            "bot": "Ghost",
+            "argv": ["echo", "hi"],
+        }))
+        .unwrap();
+        assert!(schedules(store.pool(), Some(&ghost)).await.is_err());
+        store.close().await;
+        drop(dir);
     }
 
     #[tokio::test]

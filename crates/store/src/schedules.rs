@@ -49,6 +49,8 @@ pub struct Schedule {
     pub failures: i64,
     /// The task of the last attempt.
     pub last_task_id: Option<String>,
+    /// The bot whose work this is, or empty for the installation's own.
+    pub bot: String,
 }
 
 /// When inside the day a schedule may fire, and on which days.
@@ -95,6 +97,8 @@ pub enum Spec {
 pub struct NewSchedule<'a> {
     /// The name.
     pub name: &'a str,
+    /// The bot whose work this is, or empty for the installation's own.
+    pub bot: &'a str,
     /// The machine, or `None` for any active machine.
     pub machine_id: Option<&'a str>,
     /// The command.
@@ -188,8 +192,8 @@ pub async fn create(pool: &AnyPool, new: &NewSchedule<'_>) -> Result<Schedule> {
     sqlx::query(
         "INSERT INTO schedules (id, name, machine_id, argv_json, cwd, spec_kind, interval_secs, \
          cron, timezone, next_run_at, created_at, container, container_image, \
-         window_start, window_end, days, jitter_secs, max_runs, missed_run) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)",
+         window_start, window_end, days, jitter_secs, max_runs, missed_run, bot) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)",
     )
     .bind(&id)
     .bind(new.name)
@@ -219,6 +223,7 @@ pub async fn create(pool: &AnyPool, new: &NewSchedule<'_>) -> Result<Schedule> {
     .bind(i64::from(new.window.jitter_secs))
     .bind(new.max_runs)
     .bind(new.missed_run)
+    .bind(new.bot.trim())
     .execute(pool)
     .await
     .map_err(|e| match e {
@@ -283,6 +288,7 @@ fn row_to_schedule(row: &sqlx::any::AnyRow) -> Result<Schedule> {
     Ok(Schedule {
         id: row.try_get("id")?,
         name: row.try_get("name")?,
+        bot: row.try_get("bot")?,
         machine_id: row.try_get("machine_id")?,
         argv,
         container: (container == 1)
@@ -541,6 +547,7 @@ mod tests {
             store.pool(),
             &NewSchedule {
                 name,
+                bot: "",
                 machine_id: None,
                 argv: &argv,
                 cwd: "/tmp",
@@ -653,6 +660,7 @@ mod tests {
             store.pool(),
             &NewSchedule {
                 name: "  ",
+                bot: "",
                 machine_id: None,
                 argv: &argv,
                 cwd: "/tmp",
@@ -670,6 +678,7 @@ mod tests {
             store.pool(),
             &NewSchedule {
                 name: "zero",
+                bot: "",
                 machine_id: None,
                 argv: &argv,
                 cwd: "/tmp",
@@ -687,6 +696,7 @@ mod tests {
             store.pool(),
             &NewSchedule {
                 name: "no zone",
+                bot: "",
                 machine_id: None,
                 argv: &argv,
                 cwd: "/tmp",
@@ -715,6 +725,7 @@ mod tests {
             store.pool(),
             &NewSchedule {
                 name: "twice",
+                bot: "",
                 machine_id: None,
                 argv: &argv,
                 cwd: "/tmp",

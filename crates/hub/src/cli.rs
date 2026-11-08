@@ -5764,6 +5764,7 @@ async fn run_provider(action: ProviderAction) -> Result<()> {
                 base_url,
                 api_key: aerie_llm::SecretKey::new(key),
                 model,
+                tools: Vec::new(),
             };
             config.validate()?;
             let messages = [aerie_llm::Message::User {
@@ -5939,6 +5940,7 @@ async fn store_provider_config(
         base_url: provider.base_url.clone(),
         api_key: aerie_llm::SecretKey::new(key),
         model,
+        tools: Vec::new(),
     };
     config.validate()?;
     Ok(Some(config))
@@ -5984,6 +5986,7 @@ fn provider_config() -> Result<aerie_llm::Config> {
         base_url,
         api_key: aerie_llm::SecretKey::new(key),
         model,
+        tools: Vec::new(),
     };
     config.validate()?;
     Ok(config)
@@ -10270,6 +10273,9 @@ async fn run_schedule(pool: &sqlx::AnyPool, action: ScheduleAction) -> Result<()
                 pool,
                 &aerie_store::schedules::NewSchedule {
                     name: &name,
+                    // The command line schedules work for the installation; the window schedules it
+                    // for a bot, and that is the only difference.
+                    bot: "",
                     machine_id: machine.as_deref(),
                     argv: &argv,
                     cwd: &cwd,

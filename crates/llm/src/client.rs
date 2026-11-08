@@ -84,6 +84,11 @@ pub struct Config {
     pub api_key: SecretKey,
     /// The model identifier.
     pub model: String,
+    /// The tools the model may call, in the order they are offered.
+    ///
+    /// Empty is a request with no tools, which is what every caller that predates this field sends:
+    /// the JSON omits the key entirely, so a provider sees the same request it always did.
+    pub tools: Vec<crate::ToolSpec>,
 }
 
 impl Config {
@@ -129,6 +134,54 @@ pub struct PreparedRequest {
     pub body: String,
 }
 
+/// One message in the shape the provider reads.
+///
+/// The workspace's own [`Message`] is a Rust enum, and two of its variants do not look like the
+/// provider's JSON: an assistant's calls are `[{id, name, arguments}]` here and
+/// `[{id, type, function:{name, arguments}}]` there, and `content` may be `null` beside calls. The
+/// translation lives in this function so there is one place that speaks the provider's dialect.
+#[must_use]
+pub fn message_json(message: &Message) -> serde_json::Value {
+    match message {
+        Message::System { content } => json!({ "role": "system", "content": content }),
+        Message::User { content } => json!({ "role": "user", "content": content }),
+        Message::Assistant {
+            content,
+            tool_calls,
+        } => {
+            if tool_calls.is_empty() {
+                json!({ "role": "assistant", "content": content })
+            } else {
+                json!({
+                    "role": "assistant",
+                    // A provider that is told `""` beside calls reads it as a reply; the field is
+                    // absent when the model said nothing, which is what it sent.
+                    "content": if content.is_empty() {
+                        serde_json::Value::Null
+                    } else {
+                        serde_json::Value::String(content.clone())
+                    },
+                    "tool_calls": tool_calls
+                        .iter()
+                        .map(|call| json!({
+                            "id": call.id,
+                            "type": "function",
+                            "function": {
+                                "name": call.name,
+                                "arguments": call.arguments,
+                            }
+                        }))
+                        .collect::<Vec<_>>(),
+                })
+            }
+        }
+        Message::Tool {
+            tool_call_id,
+            content,
+        } => json!({ "role": "tool", "tool_call_id": tool_call_id, "content": content }),
+    }
+}
+
 /// Builds the URL and the JSON body for one call, without a network.
 ///
 /// # Errors
@@ -139,11 +192,33 @@ pub struct PreparedRequest {
 pub fn prepare(config: &Config, messages: &[Message]) -> Result<PreparedRequest> {
     config.validate()?;
     let endpoint = Endpoint::parse(&config.base_url)?;
-    let body = serde_json::to_string(&json!({
+    let mut request = json!({
         "model": config.model,
-        "messages": messages,
-    }))
-    .map_err(|e| AerieError::Internal(format!("cannot encode the provider request: {e}")))?;
+        "messages": messages.iter().map(message_json).collect::<Vec<_>>(),
+    });
+    if !config.tools.is_empty() {
+        // The OpenAI shape: `[{"type":"function","function":{name,description,parameters}}]`. It is
+        // written here rather than derived from `ToolSpec`, because this is the only place that speaks
+        // the provider's dialect and a second derivation is a second chance to disagree (ADR 0044).
+        request["tools"] = serde_json::Value::Array(
+            config
+                .tools
+                .iter()
+                .map(|tool| {
+                    json!({
+                        "type": "function",
+                        "function": {
+                            "name": tool.name,
+                            "description": tool.description,
+                            "parameters": tool.parameters,
+                        }
+                    })
+                })
+                .collect(),
+        );
+    }
+    let body = serde_json::to_string(&request)
+        .map_err(|e| AerieError::Internal(format!("cannot encode the provider request: {e}")))?;
     Ok(PreparedRequest {
         url: endpoint.url(),
         body,
@@ -195,12 +270,83 @@ pub async fn complete_with_usage(
     config: &Config,
     messages: &[Message],
 ) -> Result<(String, crate::TokenUsage)> {
+    let (assistant, usage) = complete_with_tool_calls(config, messages).await?;
+    Ok((assistant.content, usage))
+}
+
+/// Sends one chat request and returns the assistant's turn: its text and its tool calls.
+///
+/// This is what a tool loop needs, because a model that asks for a tool says little or nothing, and a
+/// client that returned only `content` would report an empty reply and drop the request.
+///
+/// # Errors
+///
+/// Returns the same errors as [`complete`].
+pub async fn complete_with_tool_calls(
+    config: &Config,
+    messages: &[Message],
+) -> Result<(crate::Assistant, crate::TokenUsage)> {
     let prepared = prepare(config, messages)?;
     let endpoint = Endpoint::parse(&config.base_url)?;
     let path = endpoint.request_path();
     let exchange = exchange(&endpoint, &prepared, config.api_key.expose(), &path);
     let raw = timed(exchange).await?;
-    decode_response_with_usage(&raw, config.api_key.expose())
+    let body = decode_body(&raw, config.api_key.expose())?;
+    let value: serde_json::Value = serde_json::from_slice(&body)
+        .map_err(|e| AerieError::Config(format!("the provider response is not JSON: {e}")))?;
+    let assistant = assistant_in(&value)?;
+    Ok((assistant, usage_of(&value)))
+}
+
+/// Reads the assistant message out of a reply, including the calls it asked for.
+///
+/// A provider names the call's arguments as JSON *text*, not as an object, and the text is what the
+/// caller validates; this keeps it as it arrived rather than parsing it into something a caller would
+/// have to re-serialise to hash.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Config`] when the reply has no message at all.
+pub fn assistant_in(value: &serde_json::Value) -> Result<crate::Assistant> {
+    let message = value
+        .get("choices")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|choices| choices.first())
+        .and_then(|choice| choice.get("message"))
+        .ok_or_else(|| {
+            AerieError::Config("the provider response has no choices[0].message".to_owned())
+        })?;
+    let content = message
+        .get("content")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let tool_calls = message
+        .get("tool_calls")
+        .and_then(serde_json::Value::as_array)
+        .map(|calls| {
+            calls
+                .iter()
+                .filter_map(|call| {
+                    let function = call.get("function")?;
+                    Some(crate::ToolCall {
+                        id: call.get("id")?.as_str()?.to_owned(),
+                        name: function.get("name")?.as_str()?.to_owned(),
+                        // A provider that sends an object instead of text is encoded back to text,
+                        // so a caller always has the one shape.
+                        arguments: match function.get("arguments")? {
+                            serde_json::Value::String(text) => text.clone(),
+                            other => other.to_string(),
+                        },
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(crate::Assistant {
+        content,
+        tool_calls,
+    })
 }
 
 /// Sends one embedding request and returns one vector per input.
@@ -441,17 +587,6 @@ fn split_response(raw: &[u8]) -> Result<(&[u8], &[u8])> {
     ))
 }
 
-/// Reads the status and the body of a response and returns the reply text.
-/// Returns the reply and the usage from one response.
-fn decode_response_with_usage(raw: &[u8], key: &str) -> Result<(String, crate::TokenUsage)> {
-    let body = decode_body(raw, key)?;
-    let reply = reply_content(&body)?;
-    let value: serde_json::Value = serde_json::from_slice(&body)
-        .map_err(|e| AerieError::Config(format!("the provider response is not JSON: {e}")))?;
-    let usage = usage_of(&value);
-    Ok((reply, usage))
-}
-
 /// Reads the usage object, and returns zeros when the provider sends none.
 pub fn usage_of(value: &serde_json::Value) -> crate::TokenUsage {
     let Some(usage) = value.get("usage") else {
@@ -622,23 +757,6 @@ fn provider_message(body: &[u8]) -> String {
     message.chars().take(MAX_PROVIDER_MESSAGE).collect()
 }
 
-/// Returns `choices[0].message.content`.
-fn reply_content(body: &[u8]) -> Result<String> {
-    let value: serde_json::Value = serde_json::from_slice(body)
-        .map_err(|e| AerieError::Config(format!("the provider response is not JSON: {e}")))?;
-    value
-        .get("choices")
-        .and_then(serde_json::Value::as_array)
-        .and_then(|choices| choices.first())
-        .and_then(|choice| choice.get("message"))
-        .and_then(|message| message.get("content"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            AerieError::Config("the provider response has no choices[0].message.content".to_owned())
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use tokio::net::TcpListener;
@@ -650,7 +768,16 @@ mod tests {
             base_url: base_url.to_owned(),
             api_key: SecretKey::new("sk-test-secret"),
             model: "gpt-4o-mini".to_owned(),
+            tools: Vec::new(),
         }
+    }
+
+    /// Reads one response the way the client does, for the tests that check what it refused.
+    fn reply(raw: &[u8]) -> Result<(crate::Assistant, crate::TokenUsage)> {
+        let body = decode_body(raw, "sk-test-secret")?;
+        let value: serde_json::Value = serde_json::from_slice(&body)
+            .map_err(|e| AerieError::Config(format!("the provider response is not JSON: {e}")))?;
+        Ok((assistant_in(&value)?, usage_of(&value)))
     }
 
     fn user(content: &str) -> Message {
@@ -741,6 +868,7 @@ mod tests {
                 base_url: base_url.to_owned(),
                 api_key: SecretKey::new(String::new()),
                 model: "llama3".to_owned(),
+                tools: Vec::new(),
             };
             config
                 .validate()
@@ -750,9 +878,105 @@ mod tests {
             base_url: "https://api.example.test/v1".to_owned(),
             api_key: SecretKey::new(String::new()),
             model: "a-model".to_owned(),
+            tools: Vec::new(),
         };
         let refused = remote.validate().unwrap_err();
         assert!(refused.to_string().contains("needs a key"), "{refused}");
+    }
+
+    #[test]
+    fn the_catalogue_is_sent_in_the_provider_dialect_and_a_turn_can_ask_for_a_tool() {
+        // The provider's JSON is not our enum: an assistant's calls are
+        // `[{id, type, function:{name, arguments}}]` and its content is null beside them, and a tool
+        // result is a message of its own. This is the one place that speaks that dialect.
+        let mut config = config("https://api.example.test/v1");
+        config.tools = vec![crate::ToolSpec {
+            name: "read_file".to_owned(),
+            description: "Read one text file.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": { "path": { "type": "string" } },
+                "required": ["path"],
+            }),
+        }];
+        let messages = [
+            user("what is in main.rs?"),
+            Message::Assistant {
+                content: String::new(),
+                tool_calls: vec![crate::ToolCall {
+                    id: "call-1".to_owned(),
+                    name: "read_file".to_owned(),
+                    arguments: r#"{"path":"src/main.rs"}"#.to_owned(),
+                }],
+            },
+            Message::Tool {
+                tool_call_id: "call-1".to_owned(),
+                content: "fn main() {}".to_owned(),
+            },
+        ];
+        let prepared = prepare(&config, &messages).unwrap();
+        let body: serde_json::Value = serde_json::from_str(&prepared.body).unwrap();
+        assert_eq!(body["tools"][0]["type"], "function");
+        assert_eq!(body["tools"][0]["function"]["name"], "read_file");
+        assert_eq!(
+            body["tools"][0]["function"]["parameters"]["required"][0],
+            "path"
+        );
+        let assistant = &body["messages"][1];
+        assert_eq!(assistant["tool_calls"][0]["id"], "call-1");
+        assert_eq!(assistant["tool_calls"][0]["function"]["name"], "read_file");
+        assert!(assistant["content"].is_null(), "a silent call has no text");
+        let tool = &body["messages"][2];
+        assert_eq!(tool["role"], "tool");
+        assert_eq!(tool["tool_call_id"], "call-1");
+    }
+
+    #[test]
+    fn a_request_with_no_tools_is_the_same_request_it_always_was() {
+        let prepared = prepare(&config("https://api.example.test/v1"), &[user("hi")]).unwrap();
+        let body: serde_json::Value = serde_json::from_str(&prepared.body).unwrap();
+        assert!(body.get("tools").is_none(), "{body}");
+        assert_eq!(body["messages"][0]["role"], "user");
+    }
+
+    #[test]
+    fn a_reply_that_asks_for_a_tool_is_read_as_a_call() {
+        let value = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call-2",
+                        "type": "function",
+                        "function": {
+                            "name": "run",
+                            "arguments": "{\"argv\":[\"cargo\",\"test\"]}"
+                        }
+                    }]
+                }
+            }],
+            "usage": { "prompt_tokens": 3, "completion_tokens": 4 }
+        });
+        let assistant = assistant_in(&value).unwrap();
+        assert!(assistant.content.is_empty());
+        assert_eq!(assistant.tool_calls.len(), 1);
+        assert_eq!(assistant.tool_calls[0].name, "run");
+        assert_eq!(
+            assistant.tool_calls[0].arguments, r#"{"argv":["cargo","test"]}"#,
+            "the arguments arrive as the text the caller validates"
+        );
+        // An object where the provider should have sent text is encoded back to text, so a caller
+        // always sees one shape.
+        let object = json!({
+            "choices": [{ "message": { "content": "ok", "tool_calls": [{
+                "id": "call-3",
+                "function": { "name": "run", "arguments": { "argv": ["ls"] } }
+            }]}}]
+        });
+        let assistant = assistant_in(&object).unwrap();
+        assert_eq!(assistant.content, "ok");
+        assert_eq!(assistant.tool_calls[0].arguments, r#"{"argv":["ls"]}"#);
     }
 
     #[test]
@@ -773,7 +997,7 @@ mod tests {
     fn a_non_2xx_status_carries_the_provider_message() {
         let raw = b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\n\r\n\
                     {\"error\":{\"message\":\"invalid api key\"}}";
-        let error = decode_response_with_usage(raw, "sk-test-secret").unwrap_err();
+        let error = reply(raw).unwrap_err();
         let text = error.to_string();
         assert!(text.contains("401"));
         assert!(text.contains("invalid api key"));
@@ -784,7 +1008,7 @@ mod tests {
     fn a_provider_that_echoes_the_key_does_not_leak_it() {
         let raw = b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\n\r\n\
                     {\"error\":{\"message\":\"bad key sk-test-secret\"}}";
-        let error = decode_response_with_usage(raw, "sk-test-secret").unwrap_err();
+        let error = reply(raw).unwrap_err();
         let text = error.to_string();
         assert!(!text.contains("sk-test-secret"));
         assert!(text.contains("Secret(<redacted>)"));
@@ -794,20 +1018,14 @@ mod tests {
     fn a_reply_is_read_from_the_first_choice() {
         let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 45\r\n\r\n\
                     {\"choices\":[{\"message\":{\"content\":\"hello\"}}]}";
-        assert_eq!(
-            decode_response_with_usage(raw, "sk-test-secret").unwrap().0,
-            "hello"
-        );
+        assert_eq!(reply(raw).unwrap().0.content, "hello");
     }
 
     #[test]
     fn a_chunked_reply_is_decoded() {
         let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
                     5\r\n{\"cho\r\n25\r\nices\":[{\"message\":{\"content\":\"hi\"}}]}\r\n0\r\n\r\n";
-        assert_eq!(
-            decode_response_with_usage(raw, "sk-test-secret").unwrap().0,
-            "hi"
-        );
+        assert_eq!(reply(raw).unwrap().0.content, "hi");
     }
 
     #[tokio::test]

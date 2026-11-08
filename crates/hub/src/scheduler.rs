@@ -531,6 +531,7 @@ mod tests {
             store.pool(),
             &aerie_store::schedules::NewSchedule {
                 name,
+                bot: "",
                 machine_id: None,
                 argv: &argv,
                 cwd: "/tmp",
@@ -698,6 +699,7 @@ mod tests {
             store.pool(),
             &aerie_store::schedules::NewSchedule {
                 name,
+                bot: "",
                 machine_id: None,
                 argv: &argv,
                 cwd: "/tmp",
@@ -822,6 +824,7 @@ mod tests {
             store.pool(),
             &aerie_store::schedules::NewSchedule {
                 name: "six hours late",
+                bot: "",
                 machine_id: None,
                 argv: &argv,
                 cwd: "/tmp",
@@ -862,6 +865,7 @@ mod tests {
             store.pool(),
             &aerie_store::schedules::NewSchedule {
                 name: "an hour late",
+                bot: "",
                 machine_id: None,
                 argv: &argv,
                 cwd: "/tmp",
@@ -895,6 +899,7 @@ mod tests {
             store.pool(),
             &aerie_store::schedules::NewSchedule {
                 name: "twice",
+                bot: "",
                 machine_id: None,
                 argv: &argv,
                 cwd: "/tmp",
@@ -948,6 +953,7 @@ mod tests {
             store.pool(),
             &aerie_store::schedules::NewSchedule {
                 name: "never runs",
+                bot: "",
                 machine_id: None,
                 argv: &argv,
                 cwd: "/tmp",

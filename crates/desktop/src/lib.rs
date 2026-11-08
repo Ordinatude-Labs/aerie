@@ -543,6 +543,7 @@ fn refresh(
             // secrets, the conversation) stayed empty with it.
             if !status.needs_setup {
                 load_bots(window, slot, workspace);
+                load_schedules(window, slot, workspace);
             }
             window.set_app_name(status.name.clone().into());
             window.set_form_name(status.name.into());
@@ -1155,6 +1156,45 @@ fn wire_workspace(
     // model means beyond the index, which today is nothing. It stays a callback because a later
     // per-bot default needs somewhere to land.
     window.on_chat_model_chosen(|_| {});
+
+    // A schedule's switch in the right column. Pausing is the safety: a schedule a person cannot stop
+    // is work they started by accident.
+    window.on_schedule_toggle({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move |name, active| {
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            match block_on(hub::set_schedule_state(&address, name.as_str(), !active)) {
+                Ok(list) => {
+                    let selected = {
+                        let state = workspace.lock().expect("the workspace lock");
+                        state
+                            .bots
+                            .get(state.selected)
+                            .map(|bot| bot.name.clone())
+                            .unwrap_or_default()
+                    };
+                    paint_schedules(&window, &list, &selected);
+                    window.set_schedules_message(
+                        if active {
+                            "Paused. It will not fire until it is switched on again."
+                        } else {
+                            "On. It fires at its next time."
+                        }
+                        .into(),
+                    );
+                }
+                Err(error) => window.set_schedules_message(error.message().into()),
+            }
+        }
+    });
 
     // The permissions control in the composer: always visible, one click to change, and saved as the
     // bot's preference rather than held for this session (ADR 0044, amended).
@@ -1921,6 +1961,58 @@ fn paint_bots(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
 fn paint_permissions(window: &AppWindow, full: bool) {
     window.set_permissions_full(full);
     window.set_permissions_label(if full { "Allow all" } else { "Ask" }.into());
+}
+
+/// Draws the schedules the right column lists, for the selected bot first.
+///
+/// A schedule belongs to a bot, and the column is organised by bot: the selected bot's work comes
+/// first because that is what a person is looking at (ADR 0044's assistant acts on its own schedule).
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_schedules(window: &AppWindow, schedules: &[hub::ScheduleInfo], selected_bot: &str) {
+    let mut ordered: Vec<&hub::ScheduleInfo> = schedules
+        .iter()
+        .filter(|schedule| schedule.bot == selected_bot)
+        .collect();
+    ordered.extend(
+        schedules
+            .iter()
+            .filter(|schedule| schedule.bot != selected_bot),
+    );
+    let rows: Vec<ScheduleRow> = ordered
+        .iter()
+        .map(|schedule| ScheduleRow {
+            name: schedule.name.clone().into(),
+            when: schedule.when.clone().into(),
+            active: schedule.active(),
+        })
+        .collect();
+    window.set_schedule_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+}
+
+/// Reads the schedules and paints them.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn load_schedules(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+) {
+    let address = slot.lock().expect("the address lock").address.clone();
+    if address.is_empty() {
+        return;
+    }
+    let selected = {
+        let state = workspace.lock().expect("the workspace lock");
+        state
+            .bots
+            .get(state.selected)
+            .map(|bot| bot.name.clone())
+            .unwrap_or_default()
+    };
+    match block_on(hub::schedules(&address)) {
+        Ok(list) => paint_schedules(window, &list, &selected),
+        // A hub that cannot be asked is a line on the surface, not a silent empty list.
+        Err(error) => window.set_schedules_message(error.message().into()),
+    }
 }
 
 /// Reads what belongs to the selected bot: its vault, the files it works from, and the models it may

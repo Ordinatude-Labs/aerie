@@ -130,6 +130,33 @@ impl Pricing {
     }
 }
 
+/// One tool a model may call, as it is offered to the provider.
+///
+/// `parameters` is a JSON Schema object. It is passed through rather than modelled: a schema is the
+/// provider's dialect, and a struct of our own would drop the keywords a model actually reads.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct ToolSpec {
+    /// The name the model calls.
+    pub name: String,
+    /// What it does, in the sentence the model reads when deciding.
+    pub description: String,
+    /// The JSON Schema of its arguments.
+    pub parameters: serde_json::Value,
+}
+
+/// What a model answered: its text, and the calls it asked for.
+///
+/// `content` may be empty when there are calls, which is the normal shape of a tool-using turn: the
+/// model says nothing and asks for something.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Assistant {
+    /// The text, which may be empty.
+    pub content: String,
+    /// The calls it asked for, in the order it asked.
+    #[serde(default)]
+    pub tool_calls: Vec<ToolCall>,
+}
+
 /// One tool call from a model.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]

@@ -537,6 +537,7 @@ impl Api for Hub {
             base_url: configured.base_url.clone(),
             api_key: aerie_llm::SecretKey::new(configured.api_key.expose()),
             model: configured.model.clone(),
+            tools: Vec::new(),
         };
         // A grant gate applies when the configured credential belongs to another
         // account. The hub's own configured key needs none: ADR 0013 says a
@@ -597,6 +598,7 @@ impl Api for Hub {
             base_url: configured.base_url.clone(),
             api_key: aerie_llm::SecretKey::new(configured.api_key.expose()),
             model: configured.model.clone(),
+            tools: Vec::new(),
         };
         // An embedding spends the same credential a completion does, so it asks
         // the same question. This is why `embed` takes the caller: without it the
@@ -950,6 +952,7 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAd
     }
     if path == crate::workspace::BOTS
         || path == crate::workspace::BOT_PERMISSIONS
+        || path == crate::workspace::SCHEDULES
         || path == crate::workspace::VAULT
         || path == crate::workspace::TEAMS
         || path == crate::workspace::NETWORK
@@ -2019,6 +2022,8 @@ async fn workspace_route<A: Api>(
         crate::workspace::bots(pool, body).await
     } else if path == crate::workspace::BOT_PERMISSIONS {
         crate::workspace::bot_permissions(pool, body.unwrap_or_default()).await
+    } else if path == crate::workspace::SCHEDULES {
+        crate::workspace::schedules(pool, body).await
     } else if path == crate::workspace::TEAMS {
         // Teams need no data directory: a team is rows, and nothing about it is sealed.
         crate::workspace::teams(pool, body).await
@@ -4643,6 +4648,7 @@ mod tests {
                     base_url: endpoint.base_url.clone(),
                     api_key: aerie_llm::SecretKey::new("provider-key-secret"),
                     model: "test-model".to_owned(),
+                    tools: Vec::new(),
                 },
             };
             let messages = [aerie_llm::Message::User {

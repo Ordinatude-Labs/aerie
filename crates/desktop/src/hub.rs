@@ -883,6 +883,7 @@ pub async fn installation_provider(
         base_url: provider.base_url.clone(),
         api_key,
         model,
+        tools: Vec::new(),
     }))
 }
 
@@ -1207,6 +1208,92 @@ pub struct VaultEntry {
     pub name: String,
     /// What it is for.
     pub description: String,
+}
+
+/// One schedule, as the right column draws it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ScheduleInfo {
+    /// The handle a change names it by.
+    pub name: String,
+    /// The bot whose work it is.
+    pub bot: String,
+    /// When it fires, in words.
+    pub when: String,
+    /// `active` or `paused`.
+    pub state: String,
+    /// When it is next due.
+    pub next_run_at: i64,
+}
+
+impl ScheduleInfo {
+    /// True when it will fire.
+    #[must_use]
+    pub fn active(&self) -> bool {
+        self.state == "active"
+    }
+}
+
+/// Reads the schedules.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn schedules(address: &str) -> Result<Vec<ScheduleInfo>> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::get_request(&target, aerie_hub::workspace::SCHEDULES, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the schedule list: {e}")))?;
+    Ok(parsed["schedules"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .map(|row| ScheduleInfo {
+                    name: row["name"].as_str().unwrap_or_default().to_owned(),
+                    bot: row["bot"].as_str().unwrap_or_default().to_owned(),
+                    when: row["when"].as_str().unwrap_or_default().to_owned(),
+                    state: row["state"].as_str().unwrap_or_default().to_owned(),
+                    next_run_at: row["next_run_at"].as_i64().unwrap_or(0),
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+/// Pauses or resumes one schedule, and returns the list as it now stands.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses, naming the schedule.
+pub async fn set_schedule_state(
+    address: &str,
+    name: &str,
+    active: bool,
+) -> Result<Vec<ScheduleInfo>> {
+    let body = serde_json::json!({
+        "action": if active { "resume" } else { "pause" },
+        "name": name,
+    });
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|e| aerie_core::AerieError::Invalid(format!("the schedule: {e}")))?;
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::post_request(
+        &target,
+        aerie_hub::workspace::SCHEDULES,
+        &[],
+        "application/json",
+        &bytes,
+    )?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    schedules(address).await
 }
 
 /// Reads the bots, creating the installation's own on a hub that has none.

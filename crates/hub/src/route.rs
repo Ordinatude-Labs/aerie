@@ -178,6 +178,7 @@ pub async fn choose_pinned(
         base_url: provider.base_url.clone(),
         api_key: aerie_llm::SecretKey::new(key),
         model: choice.model.clone(),
+        tools: Vec::new(),
     };
     config.validate()?;
     Ok(Routed {
