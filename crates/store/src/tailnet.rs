@@ -55,6 +55,29 @@ impl Scope {
     }
 }
 
+/// The OAuth client that may act on the organisation's tailnet.
+///
+/// The secret never leaves the store through this struct: [`credential`] returns the sealed value and
+/// the one caller that mints a key opens it with the master key.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Credential {
+    /// The client identifier, which is safe to show.
+    pub client_id: String,
+    /// The tailnet it acts on.
+    pub tailnet: String,
+    /// The MagicDNS suffix.
+    pub dns_name: String,
+}
+
+/// The label this machine was given on the network.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Device {
+    /// The label, which is ours to choose.
+    pub label: String,
+    /// Tailscale's identifier once it has joined, or empty.
+    pub device_id: String,
+}
+
 /// One tailnet.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Tailnet {
@@ -340,6 +363,190 @@ pub async fn record_key(
     Ok(id)
 }
 
+/// Reads the configured credential, or `None` when the window has not been given one.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the row cannot be read.
+pub async fn credential(pool: &AnyPool) -> Result<Option<Credential>> {
+    let row = sqlx::query(
+        "SELECT client_id, tailnet, dns_name FROM tailnet_credentials \
+         ORDER BY created_at DESC LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.as_ref().map(|row| Credential {
+        client_id: row.get::<String, _>("client_id"),
+        tailnet: row.get::<String, _>("tailnet"),
+        dns_name: row.get::<String, _>("dns_name"),
+    }))
+}
+
+/// Reads the sealed secret of the configured credential, or `None`.
+///
+/// The caller opens it; nothing here does, which is the same rule a provider's credential follows.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the row cannot be read.
+pub async fn sealed_secret(pool: &AnyPool) -> Result<Option<String>> {
+    let row: Option<String> = sqlx::query_scalar(
+        "SELECT client_secret FROM tailnet_credentials ORDER BY created_at DESC LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.filter(|secret| !secret.trim().is_empty()))
+}
+
+/// Records the credential the window was given, replacing any earlier one.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for an empty secret or a name that is not a DNS name, and
+/// [`AerieError::Storage`] when the row cannot be written.
+pub async fn set_credential(
+    pool: &AnyPool,
+    client_id: &str,
+    sealed_secret: &str,
+    tailnet: &str,
+    dns_name: &str,
+) -> Result<()> {
+    if sealed_secret.trim().is_empty() {
+        return Err(AerieError::Invalid(
+            "a Tailscale credential needs its secret".to_owned(),
+        ));
+    }
+    let dns_name = validate_dns_name(dns_name)?;
+    let now = now_unix();
+    // One row: the installation acts as one client, and a second would be a secret nobody rotates.
+    sqlx::query("DELETE FROM tailnet_credentials")
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO tailnet_credentials \
+         (id, client_id, client_secret, tailnet, dns_name, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $6)",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(client_id.trim())
+    .bind(sealed_secret.trim())
+    .bind(tailnet.trim())
+    .bind(&dns_name)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// The label a machine is given on the network, or `None` before setup has made one.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the row cannot be read.
+pub async fn device(pool: &AnyPool) -> Result<Option<Device>> {
+    let row =
+        sqlx::query("SELECT label, device_id FROM tailnet_devices ORDER BY created_at LIMIT 1")
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.as_ref().map(|row| Device {
+        label: row.get::<String, _>("label"),
+        device_id: row.get::<String, _>("device_id"),
+    }))
+}
+
+/// Records this machine's label, or returns the one it already has.
+///
+/// A label is generated once and never regenerated: it is the machine's name on the network, and a
+/// name that changed on every start would be a name no peer could remember.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the row cannot be read or written.
+pub async fn ensure_device(pool: &AnyPool, seed: &str) -> Result<Device> {
+    if let Some(device) = device(pool).await? {
+        return Ok(device);
+    }
+    let now = now_unix();
+    // Four hex characters of the seed, so two machines of one person do not collide and the label is
+    // still short enough to read out loud.
+    let salt = aerie_core::hash::sha256_hex(seed.as_bytes());
+    let suffix = &salt[..4];
+    let label = format!("aerie-{suffix}");
+    sqlx::query(
+        "INSERT INTO tailnet_devices (id, label, device_id, created_at, updated_at) \
+         VALUES ($1, $2, '', $3, $3)",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(&label)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(Device {
+        label,
+        device_id: String::new(),
+    })
+}
+
+/// Sets a team's tag, which is the name the policy fragment grants its machines.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a tag with a character Tailscale does not allow, and
+/// [`AerieError::Storage`] when the row cannot be written.
+pub async fn set_team_tag(pool: &AnyPool, team_id: &str, tag: &str) -> Result<()> {
+    let tag = tag.trim();
+    if !tag
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    {
+        return Err(AerieError::Invalid(format!(
+            "{tag:?} is not a tag; use lowercase letters, digits, and -"
+        )));
+    }
+    let affected = sqlx::query("UPDATE teams SET tailnet_tag = $2 WHERE id = $1")
+        .bind(team_id)
+        .bind(tag)
+        .execute(pool)
+        .await?
+        .rows_affected();
+    if affected == 0 {
+        return Err(AerieError::NotFound("that team".to_owned()));
+    }
+    Ok(())
+}
+
+/// The tag a team's machines carry, or empty when the team has no network separation.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the row cannot be read.
+pub async fn team_tag(pool: &AnyPool, team_id: &str) -> Result<String> {
+    let row: Option<String> = sqlx::query_scalar("SELECT tailnet_tag FROM teams WHERE id = $1")
+        .bind(team_id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(row.unwrap_or_default())
+}
+
+/// The policy fragment that lets one team's machines reach each other and nothing else.
+///
+/// This is the whole of "a network boundary per team" inside one tailnet: the tag is granted to the
+/// team's machines, and a `grants` entry allows that tag to reach only itself. It is a fragment a
+/// person pastes into the tailnet policy, or that the hub appends when it has `policy_file`; it is
+/// returned here as text so both paths produce the same bytes.
+///
+/// The hosts inside the team reach each other on every port, because that is what a team is for. The
+/// isolation is from *other* teams, and from the hub's own tag, which is granted separately.
+#[must_use]
+pub fn policy_fragment(tag: &str) -> String {
+    let tag = format!("tag:{tag}");
+    format!(
+        "// Aerie: one team. Generated, safe to regenerate.\n\
+         \"tagOwners\": {{\n  \"{tag}\": []\n}},\n\
+         \"grants\": [\n  {{\"src\": [\"{tag}\"], \"dst\": [\"{tag}\"], \"ip\": [\"*\"]}}\n]\n"
+    )
+}
+
 fn tailnet_of(row: &sqlx::any::AnyRow) -> Tailnet {
     Tailnet {
         id: row.get::<String, _>("id"),
@@ -509,5 +716,108 @@ mod tests {
                 .is_err()
         );
         store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_credential_is_stored_sealed_and_never_read_back_as_a_secret() {
+        let store = store().await;
+        set_credential(
+            store.pool(),
+            "client-1",
+            "sealed-secret",
+            "lab",
+            "lab.ts.net",
+        )
+        .await
+        .unwrap();
+        let shown = credential(store.pool()).await.unwrap().unwrap();
+        assert_eq!(shown.client_id, "client-1");
+        assert_eq!(shown.dns_name, "lab.ts.net");
+        assert_eq!(
+            sealed_secret(store.pool()).await.unwrap().as_deref(),
+            Some("sealed-secret"),
+            "the caller opens the sealed value; the store does not"
+        );
+        // A second credential replaces the first: one client acts for the installation.
+        set_credential(store.pool(), "client-2", "other", "lab2", "lab2.ts.net")
+            .await
+            .unwrap();
+        let shown = credential(store.pool()).await.unwrap().unwrap();
+        assert_eq!(shown.client_id, "client-2");
+        assert_eq!(
+            sealed_secret(store.pool()).await.unwrap().as_deref(),
+            Some("other")
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_device_label_is_made_once_and_kept() {
+        let store = store().await;
+        let first = ensure_device(store.pool(), "some-machine").await.unwrap();
+        assert!(first.label.starts_with("aerie-"), "{}", first.label);
+        assert_eq!(first.label.len(), "aerie-".len() + 4);
+        let again = ensure_device(store.pool(), "a different seed")
+            .await
+            .unwrap();
+        assert_eq!(
+            again.label, first.label,
+            "a label is the machine's name and must not change"
+        );
+        // Two installations with different seeds get different labels.
+        let other = crate::Store::open_memory().await.unwrap();
+        let elsewhere = ensure_device(other.pool(), "another-machine")
+            .await
+            .unwrap();
+        assert_ne!(elsewhere.label, first.label);
+        store.close().await;
+        other.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_team_tag_is_validated_and_read_back() {
+        let store = store().await;
+        let owner = crate::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let team = crate::teams::create(store.pool(), "Lab", "lab", &owner.user_id.to_string())
+            .await
+            .unwrap();
+        set_team_tag(store.pool(), &team, "aerie-team-lab")
+            .await
+            .unwrap();
+        assert_eq!(
+            team_tag(store.pool(), &team).await.unwrap(),
+            "aerie-team-lab"
+        );
+        assert!(
+            set_team_tag(store.pool(), &team, "Aerie Team")
+                .await
+                .is_err(),
+            "an invalid tag was accepted"
+        );
+        store.close().await;
+    }
+
+    #[test]
+    fn the_policy_fragment_isolates_one_tag_to_itself() {
+        let fragment = policy_fragment("aerie-team-lab");
+        // It names the tag twice and grants it only to itself: reaching another team needs a second
+        // grant, which this fragment does not write.
+        assert!(fragment.contains("\"tag:aerie-team-lab\""), "{fragment}");
+        assert_eq!(
+            fragment.matches("tag:aerie-team-lab").count(),
+            3,
+            "{fragment}"
+        );
+        assert!(
+            fragment.contains("\"src\": [\"tag:aerie-team-lab\"]"),
+            "{fragment}"
+        );
+        assert!(
+            fragment.contains("\"dst\": [\"tag:aerie-team-lab\"]"),
+            "{fragment}"
+        );
+        assert!(!fragment.contains("tag:aerie-team-other"), "{fragment}");
     }
 }

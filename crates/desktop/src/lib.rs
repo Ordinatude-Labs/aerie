@@ -20,6 +20,8 @@ pub mod hub;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod notify;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod qr;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod surfaces;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod watch;
@@ -182,49 +184,74 @@ fn start_own_hub(window: &AppWindow, data_dir: &Path, address: &Arc<Mutex<Embedd
     });
 }
 
-/// Connects the first-run form and the rename control to the hub.
+/// Connects the first-run wizard and the rename control to the hub.
+///
+/// The wizard is a modal and it is the only way in on a fresh hub, so it owns the whole first run: the
+/// steps are its state, and this is the step machine. Every step that can fail does so into the card's
+/// own message, because a person who is three steps in should not be sent back to the first one by a
+/// refusal.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn wire_setup(window: &AppWindow, data_dir: &Path, slot: &Arc<Mutex<Embedded>>) {
-    let first_run = Arc::clone(slot);
-    let renamer = Arc::clone(slot);
-    window.on_finish_setup({
+    // Moving between steps is the window's own business: nothing is sent to the hub until the last
+    // step, so Back never loses an answer and no step does a network call on entry.
+    window.on_setup_next({
         let weak = window.as_weak();
-        let dir = data_dir.to_path_buf();
-        move |name, owner, password, base_url, api_key, models| {
-            let form = hub::SetupForm {
-                name: name.to_string(),
-                owner: owner.to_string(),
-                password: password.to_string(),
-                base_url: base_url.to_string(),
-                api_key: api_key.to_string(),
-                models: models.to_string(),
+        move || {
+            if let Some(window) = weak.upgrade() {
+                let step = window.get_wizard_step();
+                if step < 5 {
+                    window.set_wizard_step(step + 1);
+                }
+                window.set_wizard_message(slint::SharedString::default());
+                window.set_wizard_hint(slint::SharedString::default());
+            }
+        }
+    });
+    window.on_setup_back({
+        let weak = window.as_weak();
+        move || {
+            if let Some(window) = weak.upgrade() {
+                let step = window.get_wizard_step();
+                if step > 0 {
+                    window.set_wizard_step(step - 1);
+                }
+                window.set_wizard_message(slint::SharedString::default());
+                window.set_wizard_hint(slint::SharedString::default());
+            }
+        }
+    });
+    window.on_setup_skip({
+        let weak = window.as_weak();
+        move || {
+            let Some(window) = weak.upgrade() else {
+                return;
             };
-            let weak = weak.clone();
-            let dir = dir.clone();
-            let slot = Arc::clone(&first_run);
-            std::thread::spawn(move || {
-                let outcome = block_on(async {
-                    let address = slot.lock().expect("the address lock").address.clone();
-                    let token = hub::first_run_token(&dir, "the application").await?;
-                    hub::complete_setup(&address, &token, &form).await
-                });
-                let message = match outcome {
-                    Ok(()) => "Setup finished.".to_owned(),
-                    Err(error) => error.message().to_owned(),
-                };
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(window) = weak.upgrade() {
-                        window.set_setup_message(message.into());
-                        refresh(&window, &slot, &dir);
-                    }
-                });
-            });
+            // Skipping is choosing the step's own "none": the answer is recorded, so the summary says
+            // what was skipped rather than leaving a blank that looks unfinished.
+            match window.get_wizard_step() {
+                2 => window.set_setup_provider_mode("none".into()),
+                3 => window.set_setup_network_mode("skip".into()),
+                4 => window.set_setup_team_mode("skip".into()),
+                _ => {}
+            }
+            let step = window.get_wizard_step();
+            if step < 5 {
+                window.set_wizard_step(step + 1);
+            }
+            window.set_wizard_message(slint::SharedString::default());
+            window.set_wizard_hint(slint::SharedString::default());
         }
     });
 
-    window.on_discover({
+    // Asking an endpoint for its models, from the Models step.
+    window.on_setup_discover_models({
         let weak = window.as_weak();
         move |base_url, api_key| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            window.set_wizard_busy(true);
+            window.set_wizard_hint("Asking the endpoint for its models…".into());
             let weak = weak.clone();
             std::thread::spawn(move || {
                 let answer = block_on(hub::discover_models(base_url.as_str(), api_key.as_str()));
@@ -232,14 +259,217 @@ fn wire_setup(window: &AppWindow, data_dir: &Path, slot: &Arc<Mutex<Embedded>>) 
                     let Some(window) = weak.upgrade() else {
                         return;
                     };
+                    window.set_wizard_busy(false);
                     match answer {
                         Ok(models) => {
-                            window.set_form_models(models.join(", ").into());
-                            window.set_setup_message(
-                                format!("{} models found.", models.len()).into(),
+                            window.set_setup_models(models.join(", ").into());
+                            window
+                                .set_wizard_hint(format!("Found {} models.", models.len()).into());
+                            window.set_wizard_message(slint::SharedString::default());
+                        }
+                        Err(error) => {
+                            window.set_wizard_message(error.message().into());
+                            window.set_wizard_hint(slint::SharedString::default());
+                        }
+                    }
+                });
+            });
+        }
+    });
+
+    // Checking a network answer: a credential is verified by recording it, and a join code is checked
+    // for its shape and turned into the command the person has to run.
+    window.on_setup_check_network({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move |mode, dns_name, credential, join_code| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let mode = mode.to_string();
+            if mode == "join" {
+                // Nothing is sent to the hub: the code joins a machine to a network, and the hub is
+                // not the thing that joins it. The command is what the person runs.
+                let code = join_code.to_string();
+                let command = format!("tailscale up --auth-key={}", code.trim());
+                window.set_setup_join_command(command.into());
+                window.set_wizard_message(if code.trim().starts_with("tskey-") {
+                    slint::SharedString::default()
+                } else {
+                    "a Tailscale join code starts with tskey-".into()
+                });
+                return;
+            }
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            window.set_wizard_busy(true);
+            window.set_wizard_hint("Asking Tailscale about this credential…".into());
+            let weak = weak.clone();
+            let dns = dns_name.to_string();
+            let credential = credential.to_string();
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::save_network(
+                    &address,
+                    "configure",
+                    "",
+                    &credential,
+                    &dns,
+                    "",
+                    "",
+                    "",
+                ));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    window.set_wizard_busy(false);
+                    match outcome {
+                        Ok(_) => {
+                            window.set_setup_network_hint(
+                                format!("Credential recorded for {dns}.").into(),
+                            );
+                            window.set_wizard_hint(
+                                "Recorded. Aerie mints single-use keys for the people you invite."
+                                    .into(),
+                            );
+                            window.set_wizard_message(slint::SharedString::default());
+                        }
+                        Err(error) => {
+                            window.set_wizard_message(error.message().into());
+                            window.set_wizard_hint(
+                                "You can skip this and add it later in Settings.".into(),
                             );
                         }
-                        Err(error) => window.set_setup_message(error.message().into()),
+                    }
+                });
+            });
+        }
+    });
+
+    // Finishing: the owner and the provider first, because that is what makes a hub a hub; then the
+    // optional parts, each reported on its own so one failure does not undo the rest.
+    window.on_setup_finish({
+        let weak = window.as_weak();
+        let dir = data_dir.to_path_buf();
+        let slot = Arc::clone(slot);
+        move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let form = hub::SetupForm {
+                name: window.get_setup_name().to_string(),
+                owner: window.get_setup_owner().to_string(),
+                password: window.get_setup_password().to_string(),
+                // The "no provider" answer is an empty base URL, which is the hub's own way of
+                // saying it answers no model request.
+                base_url: if window.get_setup_provider_mode() == "none" {
+                    String::new()
+                } else {
+                    window.get_setup_base_url().to_string()
+                },
+                api_key: window.get_setup_api_key().to_string(),
+                models: window.get_setup_models().to_string(),
+            };
+            let network_mode = window.get_setup_network_mode().to_string();
+            let tailnet_dns = window.get_setup_tailnet_dns().to_string();
+            let credential = window.get_setup_tailscale_credential().to_string();
+            let join_code = window.get_setup_join_code().to_string();
+            let team_mode = window.get_setup_team_mode().to_string();
+            let team_name = window.get_setup_team_name().to_string();
+            let team_invite = window.get_setup_team_invite().to_string();
+            window.set_wizard_busy(true);
+            window.set_wizard_hint("The hub is writing the owner and the settings.".into());
+            let weak = weak.clone();
+            let dir = dir.clone();
+            let slot = Arc::clone(&slot);
+            std::thread::spawn(move || {
+                let outcome = block_on(async {
+                    let address = slot.lock().expect("the address lock").address.clone();
+                    let token = hub::first_run_token(&dir, "the application").await?;
+                    hub::complete_setup(&address, &token, &form).await?;
+                    // The hub exists now, so everything after this is a change a person could also
+                    // make in Settings. Each refusal is collected rather than thrown away: a network
+                    // that could not be recorded must not undo an owner.
+                    let mut notes: Vec<String> = Vec::new();
+                    if network_mode == "credential" {
+                        if let Err(error) = hub::save_network(
+                            &address,
+                            "configure",
+                            "",
+                            &credential,
+                            &tailnet_dns,
+                            "",
+                            "",
+                            "",
+                        )
+                        .await
+                        {
+                            notes.push(format!(
+                                "the network was not configured: {}",
+                                error.message()
+                            ));
+                        }
+                    } else if network_mode == "join"
+                        && !join_code.trim().is_empty()
+                        && let Err(error) = hub::save_network(
+                            &address,
+                            "join",
+                            "",
+                            "",
+                            &tailnet_dns,
+                            "",
+                            &join_code,
+                            "",
+                        )
+                        .await
+                    {
+                        notes.push(format!(
+                            "the join code was not recorded: {}",
+                            error.message()
+                        ));
+                    }
+                    match team_mode.as_str() {
+                        "create" => {
+                            if let Err(error) =
+                                hub::save_team(&address, "create", "", "", &team_name).await
+                            {
+                                notes
+                                    .push(format!("the team was not created: {}", error.message()));
+                            }
+                        }
+                        "join" => {
+                            if let Err(error) = hub::accept_invitation(&address, &team_invite).await
+                            {
+                                notes.push(format!(
+                                    "the invite was not accepted: {}",
+                                    error.message()
+                                ));
+                            }
+                        }
+                        _ => {}
+                    }
+                    Ok::<_, aerie_core::AerieError>(notes)
+                });
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    window.set_wizard_busy(false);
+                    match outcome {
+                        Ok(notes) => {
+                            // The wizard closes only when the hub exists. What could not be done is
+                            // said on the line under it, where the person lands.
+                            window.set_setup_message(notes.join("; ").into());
+                            window.set_wizard_open(false);
+                            refresh(&window, &slot, &dir);
+                        }
+                        Err(error) => {
+                            // A refusal keeps the card open on the last step, with the sentence.
+                            window.set_wizard_message(error.message().into());
+                            window.set_wizard_hint(slint::SharedString::default());
+                        }
                     }
                 });
             });
@@ -249,7 +479,7 @@ fn wire_setup(window: &AppWindow, data_dir: &Path, slot: &Arc<Mutex<Embedded>>) 
     window.on_rename({
         let weak = window.as_weak();
         let dir = data_dir.to_path_buf();
-        let slot = renamer;
+        let slot = Arc::clone(slot);
         move |name| {
             let address = slot.lock().expect("the address lock").address.clone();
             let outcome = block_on(hub::rename(&address, name.as_str()));
@@ -277,10 +507,12 @@ fn refresh(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, data_dir: &Path) {
             window.set_app_name(status.name.clone().into());
             window.set_form_name(status.name.into());
             window.set_needs_setup(status.needs_setup);
-            // A hub with no owner has one page that can do anything, so the window opens on it
-            // rather than on a chat that can only refuse.
+            // A hub with no owner has one thing it can do, so the wizard covers the window rather
+            // than leaving a person in a shell where nothing works. It is a modal and not a page:
+            // there is no conversation, no provider, and nothing to look at behind it.
+            window.set_wizard_open(status.needs_setup);
             if status.needs_setup {
-                window.set_settings_open(true);
+                window.set_settings_open(false);
             }
             // The key's method is part of the line, not a separate panel: it is the one fact that
             // explains why a data directory copied to another machine refuses (ADR 0033).
@@ -684,6 +916,7 @@ fn wire_workspace(
                 }
                 let weak = weak.clone();
                 let teams_cache = Arc::clone(&teams_cache);
+                let network_slot = Arc::clone(&slot);
                 std::thread::spawn(move || {
                     let security = block_on(async {
                         let status = hub::window_view(&address, "status").await?;
@@ -707,6 +940,7 @@ fn wire_workspace(
                             }
                             Err(error) => window.set_security_message(error.message().into()),
                         }
+                        paint_network(&window, &network_slot);
                         match teams {
                             Ok(list) => {
                                 // The list is kept, so choosing a team is a redraw and not a
@@ -857,6 +1091,95 @@ fn wire_workspace(
     // per-bot default needs somewhere to land.
     window.on_chat_model_chosen(|_| {});
 
+    // The network, configured from the window: a credential that may mint keycodes, and the codes
+    // themselves with a QR beside them.
+    window.on_network_save({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move |client_id, secret, dns_name| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            window.set_network_busy(true);
+            let weak = weak.clone();
+            let slot = Arc::clone(&slot);
+            let (client_id, secret, dns_name) = (
+                client_id.to_string(),
+                secret.to_string(),
+                dns_name.to_string(),
+            );
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::save_network(
+                    &address,
+                    "configure",
+                    &client_id,
+                    &secret,
+                    &dns_name,
+                    "",
+                    "",
+                    "",
+                ));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    window.set_network_busy(false);
+                    match outcome {
+                        Ok(_) => {
+                            // The secret is not kept in the field: it is sealed in the hub now, and a
+                            // field that still held it would be sent again on the next save.
+                            window.set_network_secret(slint::SharedString::default());
+                            window.set_network_message("Credential recorded.".into());
+                            paint_network(&window, &slot);
+                        }
+                        Err(error) => window.set_network_message(error.message().into()),
+                    }
+                });
+            });
+        }
+    });
+    window.on_network_code({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            window.set_network_busy(true);
+            let weak = weak.clone();
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::save_network(&address, "code", "", "", "", "", "", ""));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    window.set_network_busy(false);
+                    match outcome {
+                        Ok(Some(code)) => {
+                            let command = format!("tailscale up --auth-key={}", code.key);
+                            paint_code(&window, &code.key, &command);
+                            window.set_network_message(
+                                "A join code is made once and expires; it is not stored.".into(),
+                            );
+                        }
+                        Ok(None) => window.set_network_message(
+                            "The hub made no code; check the credential.".into(),
+                        ),
+                        Err(error) => window.set_network_message(error.message().into()),
+                    }
+                });
+            });
+        }
+    });
+
     // Teams: created, added to, and left from settings. Invitations are the exception, because an
     // invitation is an email and a window has no mail configuration.
     window.on_team_create({
@@ -924,7 +1247,12 @@ fn wire_workspace(
                             // The one time the link is in the window. A redraw does not repeat it,
                             // because the hub has only its hash.
                             window.set_team_token(issued.token.into());
-                            window.set_team_network_key(issued.auth_key.into());
+                            window.set_team_network_key(issued.auth_key.clone().into());
+                            if !issued.auth_key.is_empty()
+                                && let Ok(rendered) = qr::render(&issued.auth_key, 3)
+                            {
+                                window.set_team_code_qr(rendered.image);
+                            }
                             window.set_team_network(if issued.dns_name.is_empty() {
                                 slint::SharedString::default()
                             } else {
@@ -1150,6 +1478,53 @@ fn paint_teams(window: &AppWindow, teams: &[hub::TeamInfo], selected: usize) {
     window.set_team_index(i32::try_from(index).unwrap_or(0));
     window.set_team_members(slint::ModelRc::new(slint::VecModel::from(members)));
     window.set_team_invitations(slint::ModelRc::new(slint::VecModel::from(invitations)));
+}
+
+/// Draws the network's state: what is configured, this machine's name, and how many teams have a tag.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_network(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
+    let address = slot.lock().expect("the address lock").address.clone();
+    if address.is_empty() {
+        return;
+    }
+    match block_on(hub::network(&address)) {
+        Ok((info, teams)) => {
+            window.set_network_dns(info.dns_name.clone().into());
+            window.set_network_client_id(info.client_id.into());
+            let tagged = teams.iter().filter(|team| !team.tag.is_empty()).count();
+            let state = if info.configured {
+                format!("connected: {} · {} teams tagged", info.dns_name, tagged)
+            } else {
+                "no credential: teams work on this machine only".to_owned()
+            };
+            window.set_network_status(
+                if info.device_name.is_empty() {
+                    format!("{state} · this machine: {}", info.label)
+                } else {
+                    format!("{state} · this machine: {}", info.device_name)
+                }
+                .into(),
+            );
+        }
+        Err(error) => window.set_network_status(error.message().into()),
+    }
+}
+
+/// Draws a join code and the QR of it, or says why the QR could not be drawn.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_code(window: &AppWindow, code: &str, command: &str) {
+    window.set_setup_code_text(code.into());
+    let _ = command;
+    match qr::render(code, 4) {
+        Ok(rendered) => {
+            window.set_setup_code_qr(rendered.image);
+            window.set_network_message(
+                "The QR is the code itself, for a camera to read. It is shown once.".into(),
+            );
+        }
+        // The code is still shown as text, so a QR that cannot be drawn is not a code that is lost.
+        Err(error) => window.set_network_message(error.message().into()),
+    }
 }
 
 /// Reads the bots and paints the left column, then what belongs to the selected one.

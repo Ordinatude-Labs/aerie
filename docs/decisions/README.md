@@ -45,7 +45,8 @@ An ADR records one decision, its context, and its consequences. A decision that 
 | [0036](0036-the-router-picks-the-cheapest-capable-model.md) | The router picks the cheapest capable model, and an unpriced model is never the cheapest | accepted |
 | [0037](0037-the-window-changes-the-installations-provider.md) | The window changes the installation's provider, and the change is a loopback write | accepted |
 | [0038](0038-a-model-chosen-in-the-window-travels-in-a-header.md) | A model chosen in the window travels in a header, and a bot's instructions travel as a system turn | accepted |
-| [0039](0039-a-team-lives-on-its-own-tailnet.md) | A team lives on its own tailnet, and a peer is named and never addressed | accepted |
+| [0039](0039-a-team-lives-on-its-own-tailnet.md) | A team lives on its own tailnet, and a peer is named and never addressed | accepted; the "one tailnet per team" half is superseded by 0040 |
+| [0040](0040-the-network-is-configured-in-the-window.md) | The network is configured in the window, and a team is isolated by a tag | accepted |
 
 ## Format
 

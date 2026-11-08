@@ -1,6 +1,8 @@
 # 0039: A team lives on its own tailnet, and a peer is named and never addressed
 
-Status: accepted.
+Status: accepted; the "one tailnet per team" half is superseded by
+[0040](0040-the-network-is-configured-in-the-window.md), which keeps the per-person network and the
+named-never-addressed rule and separates teams inside one tailnet by tag.
 
 Parent: [docs/README.md](../README.md).
 

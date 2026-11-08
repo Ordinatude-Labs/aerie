@@ -13,14 +13,17 @@ Parent: [docs/README.md](../README.md).
 
 ## Teams and people
 
-Each team lives on its own tailnet, and each person on one for their own devices (ADR 0039). The hub
-records which, and mints a key when somebody is invited:
+One tailnet for the organisation, and one tag per team inside it (ADR 0040). The window configures the
+credential; the command line can too, for a server:
 
 ```bash
-aerie-hub tailnet set --scope team --id <team> --dns-name <team>.ts.net --tailnet <tailnet-id>
+aerie-hub tailnet set --scope team --id <team> --dns-name <suffix>.ts.net --tailnet <tailnet-id>
 aerie-hub tailnet set --scope user --id <account> --dns-name <name>.ts.net
 aerie-hub tailnet show --scope team --id <team>
 ```
+
+A team's tag is provisioned when the team is created, and the policy fragment that isolates it is
+generated from the tag — `aerie-store`'s `tailnet::policy_fragment`, shown in the Teams panel.
 
 `AERIE_TAILSCALE_API_KEY` is the credential that may mint; `AERIE_TAILSCALE_TAILNET` names the tailnet
 when the API knows it by something other than the DNS suffix. The key an invitation carries is single

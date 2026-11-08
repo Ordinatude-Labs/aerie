@@ -945,6 +945,7 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAd
     if path == crate::workspace::BOTS
         || path == crate::workspace::VAULT
         || path == crate::workspace::TEAMS
+        || path == crate::workspace::NETWORK
     {
         return workspace_route(state, method, path, target, raw, end, options, peer).await;
     }
@@ -2012,6 +2013,12 @@ async fn workspace_route<A: Api>(
     } else if path == crate::workspace::TEAMS {
         // Teams need no data directory: a team is rows, and nothing about it is sealed.
         crate::workspace::teams(pool, body).await
+    } else if path == crate::workspace::NETWORK {
+        // The network seals a credential and opens one, so it needs the data directory.
+        let Some(data_dir) = options.data_dir.as_deref() else {
+            return error_response(ApiErrorCode::NotFound, "this hub has no data directory");
+        };
+        crate::workspace::network(pool, data_dir, body).await
     } else {
         let Some(data_dir) = options.data_dir.as_deref() else {
             return error_response(ApiErrorCode::NotFound, "this hub has no data directory");

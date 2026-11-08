@@ -61,6 +61,10 @@ slint = { version = "1.18", default-features = false, features = [
 # A session without a portal gets a sentence and a field to type a path into, not a panic.
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal", "pollster"] }
 
+# A join code is shown as a QR so a phone's camera can read it. The encoder produces a matrix and
+# nothing else: no image format, no files on disk, no system library (ADR 0040).
+qrcode = { version = "0.14", default-features = false }
+
 # A notification and a tray icon are the two ways the window reaches a person who is not looking
 # at it. Both speak the desktop's own session bus: no GTK, no libappindicator, and nothing that
 # needs a system library at build time, which is the same constraint the window itself is under

@@ -153,18 +153,44 @@ pub fn key_request(
     Ok((target, request))
 }
 
-/// Mints one key for a team's tailnet.
+/// Mints one key with a secret a caller already holds.
+///
+/// The credential lives sealed in the store when the window configured it (ADR 0040), so the caller
+/// opens it and passes the secret here rather than this module reading the environment. The
+/// environment is still consulted for the tailnet when the caller names none.
 ///
 /// # Errors
 ///
-/// Returns [`AerieError::Config`] when there is no credential, [`AerieError::Invalid`] when the
-/// request cannot be built, and [`AerieError::Storage`] when the API answers with something that is
-/// not a key. The API's own refusal is returned as it said it, because it names the account,
-/// permission, or tailnet that is wrong.
-pub async fn mint(tailnet: &str, expiry_secs: i64) -> Result<Minted> {
-    let credentials = Credentials::from_env()?;
-    let (target, request) = key_request(&credentials, tailnet, expiry_secs)?;
-    let answer = crate::http::exchange(&target, &crate::http::Limits::default(), &request).await?;
+/// Returns [`AerieError::Invalid`] when the request cannot be built, [`AerieError::PolicyDenied`] when
+/// Tailscale refuses, and [`AerieError::Storage`] when the answer is not a key.
+pub async fn mint_with(
+    secret: &str,
+    tailnet: &str,
+    dns_name: &str,
+    expiry_secs: i64,
+) -> Result<Minted> {
+    let credentials = Credentials {
+        api_key: secret.trim().to_owned(),
+        tailnet: tailnet.trim().to_owned(),
+    };
+    // The API names a tailnet by its identifier, which is the DNS suffix unless the operator says
+    // otherwise; the record keeps both, and the suffix is the fallback.
+    let named = if credentials.tailnet.is_empty() {
+        dns_name
+    } else {
+        &credentials.tailnet
+    };
+    let (target, request) = key_request(&credentials, named, expiry_secs)?;
+    exchange_for_key(&target, &request, expiry_secs).await
+}
+
+/// Sends one key request and reads the key out of the answer.
+async fn exchange_for_key(
+    target: &crate::http::Target,
+    request: &[u8],
+    expiry_secs: i64,
+) -> Result<Minted> {
+    let answer = crate::http::exchange(target, &crate::http::Limits::default(), request).await?;
     if answer.status != 200 && answer.status != 201 {
         return Err(AerieError::PolicyDenied(format!(
             "Tailscale refused the key ({}): {}",
@@ -183,6 +209,20 @@ pub async fn mint(tailnet: &str, expiry_secs: i64) -> Result<Minted> {
         id: parsed["id"].as_str().unwrap_or_default().to_owned(),
         expires_at: aerie_core::now_unix() + expiry_secs,
     })
+}
+
+/// Mints one key for a team's tailnet.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Config`] when there is no credential, [`AerieError::Invalid`] when the
+/// request cannot be built, and [`AerieError::Storage`] when the API answers with something that is
+/// not a key. The API's own refusal is returned as it said it, because it names the account,
+/// permission, or tailnet that is wrong.
+pub async fn mint(tailnet: &str, expiry_secs: i64) -> Result<Minted> {
+    let credentials = Credentials::from_env()?;
+    let (target, request) = key_request(&credentials, tailnet, expiry_secs)?;
+    exchange_for_key(&target, &request, expiry_secs).await
 }
 
 #[cfg(test)]

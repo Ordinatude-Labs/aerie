@@ -119,6 +119,430 @@ component Panel inherits Rectangle {
     }
 }
 
+// One choice on a wizard step: a title, what it means, and whether it is the chosen one.
+component SetupOption inherits Rectangle {
+    in property <string> title;
+    in property <string> detail;
+    in property <bool> selected;
+    callback chosen();
+    min-height: 56px;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: selected ? #3b4553 : transparent;
+    background: selected ? #2b313b : #1b1f26;
+    VerticalLayout {
+        padding: 12px;
+        spacing: 4px;
+        Text { text: root.title; color: #e8eaed; font-size: 14px; }
+        Text { text: root.detail; color: #9aa4b2; font-size: 12px; wrap: word-wrap; }
+    }
+    TouchArea { clicked => { root.chosen(); } }
+}
+
+// The first-run wizard. A modal over the window, because a fresh hub has nothing behind it: there is
+// no owner, no provider, and no conversation, so a dismissal would leave a person looking at a shell
+// that cannot do anything. That is why Escape is swallowed and there is no close button.
+component Wizard inherits Rectangle {
+    in property <int> step;
+    in property <bool> busy;
+    in property <string> message;
+    in property <string> hint;
+    in property <bool> compact;
+    in property <length> field-height;
+    in property <string> installation-name;
+    in property <[string]> titles;
+    in property <[string]> helpers;
+
+    // Every answer the wizard collects, owned by the window so Rust reads one place.
+    in-out property <string> name;
+    in-out property <string> owner;
+    in-out property <string> account-password;
+    in-out property <string> provider-mode;
+    in-out property <string> base-url;
+    in-out property <string> api-key;
+    in-out property <string> models;
+    in-out property <string> network-mode;
+    in-out property <string> tailnet-dns;
+    in-out property <string> tailscale-credential;
+    in-out property <string> join-code;
+    in-out property <string> join-command;
+    in-out property <string> network-hint;
+    in-out property <string> team-mode;
+    in-out property <string> team-name;
+    in-out property <string> team-invite;
+    in-out property <[PanelRow]> summary;
+
+    callback next();
+    callback back();
+    callback skip();
+    callback wants-models(base-url: string, api-key: string);
+    callback check-network(mode: string, dns-name: string, credential: string, join-code: string);
+    callback finish();
+
+    // Slint strings have `is-empty` and `character-count`, not `length` and `trim`, so "filled" is a
+    // helper of its own and a field of spaces is not an answer.
+    property <bool> name-valid: !name.is-empty && name.character-count <= 64;
+    property <bool> owner-valid: !owner.is-empty && !account-password.is-empty && account-password.character-count >= 10;
+    property <bool> models-valid: provider-mode == "none"
+        || (!base-url.is-empty
+            && (base-url.starts-with("https://") || base-url.starts-with("http://127.0.0.1")
+                || base-url.starts-with("http://localhost") || base-url.starts-with("http://[::1]"))
+            && !models.is-empty
+            && (!api-key.is-empty || base-url.starts-with("http://")));
+    property <bool> network-valid: network-mode == "skip"
+        || (network-mode == "credential" && !tailnet-dns.is-empty && !tailscale-credential.is-empty)
+        || (network-mode == "join" && !join-code.is-empty);
+    property <bool> team-valid: team-mode == "skip"
+        || (team-mode == "create" && !team-name.is-empty)
+        || (team-mode == "join" && !team-invite.is-empty);
+    property <bool> step-valid:
+        step == 0 ? name-valid :
+        step == 1 ? owner-valid :
+        step == 2 ? models-valid :
+        step == 3 ? network-valid :
+        step == 4 ? team-valid : true;
+    property <bool> skippable: step == 2 || step == 3 || step == 4;
+    property <string> next-label:
+        step == 5 ? (busy ? "Creating the installation…" : "Finish setup") : "Next";
+
+    background: #00000080;
+
+    FocusScope {
+        // Escape is swallowed: there is nothing behind this card on a fresh install, so a dismissal
+        // would be a window with no owner and no way back.
+        key-pressed(event) => {
+            if (event.text == "\u{1b}") { return EventResult.accept; }
+            return EventResult.reject;
+        }
+
+        card := Rectangle {
+            width: min(parent.width - (compact ? 24px : 64px), 640px);
+            height: min(parent.height - (compact ? 24px : 64px), 620px);
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 12px;
+            background: #15181d;
+
+            VerticalLayout {
+                // The head: the step's title and how far along it is.
+                Rectangle {
+                    height: compact ? 64px : 72px;
+                    background: #1b1f26;
+                    VerticalLayout {
+                        padding-left: compact ? 16px : 20px;
+                        padding-right: compact ? 16px : 20px;
+                        padding-top: 12px;
+                        spacing: 6px;
+                        Text {
+                            text: step < titles.length ? titles[step] : "";
+                            color: #e8eaed;
+                            font-size: compact ? 18px : 20px;
+                            font-weight: 600;
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: start;
+                            for segment[idx] in titles : Rectangle {
+                                height: 4px;
+                                horizontal-stretch: 1;
+                                border-radius: 2px;
+                                background: idx <= step ? #3b6ea5 : #2b313b;
+                            }
+                        }
+                    }
+                }
+
+                // The body: the step's own fields, in one scroll so a long step on a phone still
+                // reaches its button.
+                ScrollView {
+                    VerticalLayout {
+                        alignment: start;
+                        padding: compact ? 16px : 20px;
+                        spacing: 10px;
+
+                        Text {
+                            text: step < helpers.length ? helpers[step] : "";
+                            color: #9aa4b2;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                        }
+
+                        // 1. Welcome.
+                        if step == 0 : VerticalLayout {
+                            spacing: 6px;
+                            Text { text: "Installation name"; color: #9aa4b2; font-size: 13px; }
+                            LineEdit {
+                                text <=> root.name;
+                                min-height: root.field-height;
+                                placeholder-text: installation-name;
+                                accepted => { if (root.step-valid && !root.busy) { root.next(); } }
+                            }
+                            Text {
+                                text: "This window already holds the token the hub printed at startup. You do not need to type it.";
+                                color: #6f7885;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        // 2. Owner.
+                        if step == 1 : VerticalLayout {
+                            spacing: 6px;
+                            Text { text: "Account name"; color: #9aa4b2; font-size: 13px; }
+                            LineEdit {
+                                text <=> root.owner;
+                                min-height: field-height;
+                                placeholder-text: "owner";
+                            }
+                            Text {
+                                text: "Letters, digits, dot, dash, underscore. Unique on this hub.";
+                                color: #6f7885;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
+                            Text { text: "Password"; color: #9aa4b2; font-size: 13px; }
+                            LineEdit {
+                                text <=> root.account-password;
+                                min-height: field-height;
+                                input-type: password;
+                                placeholder-text: "at least ten characters";
+                            }
+                            Text {
+                                text: !root.account-password.is-empty && root.account-password.character-count < 10
+                                    ? "\{10 - root.account-password.character-count} more characters needed."
+                                    : "The hub hashes it and never shows it again.";
+                                color: #6f7885;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        // 3. Models.
+                        if step == 2 : VerticalLayout {
+                            spacing: 8px;
+                            SetupOption {
+                                title: "Use a model provider";
+                                detail: "An HTTPS endpoint and its key. Aerie asks it for the model list.";
+                                selected: root.provider-mode != "none";
+                                chosen => { root.provider-mode = "provider"; }
+                            }
+                            if root.provider-mode != "none" : VerticalLayout {
+                                spacing: 6px;
+                                Text { text: "Base URL"; color: #9aa4b2; font-size: 13px; }
+                                LineEdit {
+                                    text <=> root.base-url;
+                                    min-height: field-height;
+                                    placeholder-text: "https://api.openai.com/v1";
+                                }
+                                Text { text: "API key"; color: #9aa4b2; font-size: 13px; }
+                                LineEdit {
+                                    text <=> root.api-key;
+                                    min-height: field-height;
+                                    input-type: password;
+                                    placeholder-text: "sk-…";
+                                }
+                                Text { text: "Models (comma separated)"; color: #9aa4b2; font-size: 13px; }
+                                LineEdit {
+                                    text <=> root.models;
+                                    min-height: field-height;
+                                    placeholder-text: "gpt-4o-mini, gpt-4o";
+                                }
+                                Button {
+                                    text: root.busy ? "Fetching…" : "Fetch models";
+                                    enabled: !root.busy;
+                                    clicked => { root.wants-models(root.base-url, root.api-key); }
+                                }
+                            }
+                            SetupOption {
+                                title: "No model provider";
+                                detail: "Chat, files, secrets and teams still work; nothing answers.";
+                                selected: root.provider-mode == "none";
+                                chosen => { root.provider-mode = "none"; }
+                            }
+                        }
+
+                        // 4. Network.
+                        if step == 3 : VerticalLayout {
+                            spacing: 8px;
+                            SetupOption {
+                                title: "Connect this hub to a Tailscale network";
+                                detail: "Paste a credential that may mint join keys for people you invite.";
+                                selected: root.network-mode == "credential";
+                                chosen => { root.network-mode = "credential"; }
+                            }
+                            if root.network-mode == "credential" : VerticalLayout {
+                                spacing: 6px;
+                                Text { text: "Tailscale API key or OAuth client secret"; color: #9aa4b2; font-size: 13px; }
+                                LineEdit {
+                                    text <=> root.tailscale-credential;
+                                    min-height: field-height;
+                                    input-type: password;
+                                    placeholder-text: "tskey-api-…";
+                                }
+                                Text { text: "Tailnet DNS name"; color: #9aa4b2; font-size: 13px; }
+                                LineEdit {
+                                    text <=> root.tailnet-dns;
+                                    min-height: field-height;
+                                    placeholder-text: "lab-team.ts.net";
+                                }
+                                Text {
+                                    text: "Create the tailnet and the credential in the Tailscale admin console. Aerie cannot create either; it records them and mints single-use keys that expire with each invitation.";
+                                    color: #6f7885;
+                                    font-size: 11px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                            SetupOption {
+                                title: "Join a network with a join code";
+                                detail: "Someone sent you a code. Tailscale applies it on this machine; Aerie shows you the command.";
+                                selected: root.network-mode == "join";
+                                chosen => { root.network-mode = "join"; }
+                            }
+                            if root.network-mode == "join" : VerticalLayout {
+                                spacing: 6px;
+                                Text { text: "Join code"; color: #9aa4b2; font-size: 13px; }
+                                LineEdit {
+                                    text <=> root.join-code;
+                                    min-height: field-height;
+                                    input-type: password;
+                                    placeholder-text: "tskey-auth-…";
+                                }
+                                Text { text: "Tailnet DNS name (optional)"; color: #9aa4b2; font-size: 13px; }
+                                LineEdit {
+                                    text <=> root.tailnet-dns;
+                                    min-height: field-height;
+                                    placeholder-text: "lab-team.ts.net";
+                                }
+                                Button {
+                                    text: root.busy ? "Checking…" : "Show me the command";
+                                    enabled: !root.busy;
+                                    clicked => { root.check-network("join", root.tailnet-dns, "", root.join-code); }
+                                }
+                                if root.join-command != "" : VerticalLayout {
+                                    spacing: 4px;
+                                    Text {
+                                        text: "Run this on this machine, in a terminal. Aerie cannot run it for you, and nothing on the network changes until you do.";
+                                        color: #6f7885;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
+                                    LineEdit {
+                                        text: root.join-command;
+                                        read-only: true;
+                                        min-height: field-height;
+                                    }
+                                }
+                            }
+                            SetupOption {
+                                title: "Not now";
+                                detail: "This machine stays on its own. Teams work, but members cannot reach each other's machines.";
+                                selected: root.network-mode == "skip";
+                                chosen => { root.network-mode = "skip"; }
+                            }
+                            if root.network-hint != "" : Text {
+                                text: root.network-hint;
+                                color: #9aa4b2;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        // 5. Team.
+                        if step == 4 : VerticalLayout {
+                            spacing: 8px;
+                            SetupOption {
+                                title: "Create a team";
+                                detail: "A team keeps its own vault and its own network tag.";
+                                selected: root.team-mode == "create";
+                                chosen => { root.team-mode = "create"; }
+                            }
+                            if root.team-mode == "create" : LineEdit {
+                                text <=> root.team-name;
+                                min-height: field-height;
+                                placeholder-text: "Team name";
+                            }
+                            SetupOption {
+                                title: "Join a team with an invite code";
+                                detail: "Paste the code somebody sent you. You join as the account above.";
+                                selected: root.team-mode == "join";
+                                chosen => { root.team-mode = "join"; }
+                            }
+                            if root.team-mode == "join" : LineEdit {
+                                text <=> root.team-invite;
+                                min-height: field-height;
+                                placeholder-text: "the invitation code";
+                            }
+                            SetupOption {
+                                title: "Not now";
+                                detail: "You can make or join a team later in Settings.";
+                                selected: root.team-mode == "skip";
+                                chosen => { root.team-mode = "skip"; }
+                            }
+                        }
+
+                        // 6. Summary.
+                        if step == 5 : VerticalLayout {
+                            spacing: 6px;
+                            for row[idx] in root.summary : Rectangle {
+                                border-radius: 6px;
+                                background: #1b1f26;
+                                VerticalLayout {
+                                    padding: 8px;
+                                    spacing: 2px;
+                                    Text { text: row.title; color: #e8eaed; font-size: 13px; }
+                                    Text { text: row.detail; color: #9aa4b2; font-size: 11px; wrap: word-wrap; }
+                                }
+                            }
+
+                        }
+
+                        if root.message != "" : Text {
+                            text: root.message;
+                            color: #e8b4b4;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                        }
+                        if root.hint != "" : Text {
+                            text: root.hint;
+                            color: #6f7885;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                // The footer: what can be skipped, then the two buttons that move.
+                Rectangle {
+                    height: compact ? 68px : 60px;
+                    background: #1b1f26;
+                    HorizontalLayout {
+                        padding-left: compact ? 12px : 20px;
+                        padding-right: compact ? 12px : 20px;
+                        spacing: 8px;
+                        alignment: start;
+                        if root.skippable && !root.busy : Button {
+                            text: compact ? "Skip" : "Skip this step";
+                            clicked => { root.skip(); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        if root.step > 0 && !root.busy : Button {
+                            text: "Back";
+                            clicked => { root.back(); }
+                        }
+                        Button {
+                            text: root.next-label;
+                            enabled: root.step-valid && !root.busy;
+                            clicked => {
+                                if (root.step == 5) { root.finish(); } else { root.next(); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 export component AppWindow inherits Window {
     title: root.app-name;
     // The window size. Rust sets it before the window is shown: the desktop size, or the phone
@@ -145,17 +569,10 @@ export component AppWindow inherits Window {
 
     // The first-run answers, and the installation's name, as the person types them.
     in-out property <string> form-name: "Aerie";
-    in-out property <string> form-owner: "";
-    in-out property <string> form-password: "";
-    in-out property <string> form-base-url: "";
-    in-out property <string> form-api-key: "";
-    in-out property <string> form-models: "";
     // A new bot's name, typed in the left column.
     in-out property <string> form-bot-name: "";
 
-    callback finish-setup(name: string, owner: string, password: string, base-url: string, api-key: string, models: string);
     callback rename(name: string);
-    callback discover(base-url: string, api-key: string);
 
     // The bots, and which one the conversation is held with.
     in-out property <[BotRow]> bots: [];
@@ -245,6 +662,69 @@ export component AppWindow inherits Window {
     callback settings-discover(base-url: string, api-key: string);
     callback settings-refresh();
 
+    // The network, as Settings shows it: what is configured, this machine's name, and the code the
+    // hub last issued (shown once, with its QR).
+    in-out property <string> network-status: "Reading the network…";
+    in-out property <string> network-client-id: "";
+    in-out property <string> network-secret: "";
+    in-out property <string> network-dns: "";
+    in-out property <string> network-message: "";
+    in-out property <bool> network-busy: false;
+    callback network-save(client-id: string, secret: string, dns-name: string);
+    callback network-code();
+    // A team's invite code and its QR, in the Teams section.
+    in-out property <image> team-code-qr;
+
+    // The first-run wizard. It is a modal rather than a page because a fresh hub has nothing behind
+    // it: no owner, no provider, no conversation. Every answer lives on these properties so Rust reads
+    // one place when it is finished.
+    in-out property <bool> wizard-open: false;
+    in-out property <int> wizard-step: 0;
+    in-out property <bool> wizard-busy: false;
+    in-out property <string> wizard-message: "";
+    in-out property <string> wizard-hint: "";
+    in-out property <string> setup-name: "Aerie";
+    in-out property <string> setup-owner: "";
+    in-out property <string> setup-password: "";
+    in-out property <string> setup-provider-mode: "provider";
+    in-out property <string> setup-base-url: "";
+    in-out property <string> setup-api-key: "";
+    in-out property <string> setup-models: "";
+    in-out property <string> setup-network-mode: "skip";
+    in-out property <string> setup-tailnet-dns: "";
+    in-out property <string> setup-tailscale-credential: "";
+    in-out property <string> setup-join-code: "";
+    in-out property <string> setup-join-command: "";
+    in-out property <string> setup-network-hint: "";
+    in-out property <string> setup-team-mode: "skip";
+    in-out property <string> setup-team-name: "";
+    in-out property <string> setup-team-invite: "";
+    in-out property <[PanelRow]> setup-summary: [];
+    in-out property <image> setup-code-qr;
+    in-out property <string> setup-code-text: "";
+    in-out property <[string]> wizard-titles: [
+        "Set up " + root.app-name,
+        "Your account",
+        "Where models come from",
+        "Reaching other machines",
+        "A team",
+        "Ready"
+    ];
+    in-out property <[string]> wizard-helpers: [
+        "This hub has no owner yet. Six short steps; nothing here needs the internet, and the optional steps can be skipped.",
+        "This is the owner of the installation. The password is hashed by the hub and never shown again.",
+        "Chat is stored on this machine either way. Without a provider nothing answers.",
+        "Aerie can read a network Tailscale has already made and paste you the key that joins one. It cannot create a network, and it cannot join this machine to one for you.",
+        "A team is who shares a vault and whose machines can reach each other.",
+        "Check the answers. Anything you skipped can be changed in Settings afterwards."
+    ];
+    callback setup-next();
+    callback setup-back();
+    callback setup-skip();
+    callback setup-discover-models(base-url: string, api-key: string);
+    callback setup-check-network(mode: string, dns-name: string, credential: string, join-code: string);
+    callback setup-finish();
+
     // A phone in portrait is 360 to 430 logical pixels wide. 720 is where a 232-pixel bot column, a
     // readable conversation, and a 280-pixel panel column fit side by side.
     property <bool> compact: self.width < 720px;
@@ -313,93 +793,9 @@ export component AppWindow inherits Window {
                     font-size: 24px;
                 }
 
-                if root.needs-setup : VerticalLayout {
-                    spacing: 8px;
-                    Text {
-                        text: "Set up " + root.app-name;
-                        color: #e8eaed;
-                        font-size: 18px;
-                    }
-                    Text {
-                        text: "The hub has no owner yet. This creates it, names the hub, and says where model requests go.";
-                        color: #9aa4b2;
-                        font-size: 14px;
-                        wrap: word-wrap;
-                    }
-
-                    Text { text: "Name"; color: #9aa4b2; font-size: 13px; }
-                    LineEdit {
-                        text <=> root.form-name;
-                        min-height: root.field-height;
-                        placeholder-text: "Aerie";
-                    }
-
-                    Text { text: "Owner"; color: #9aa4b2; font-size: 13px; }
-                    LineEdit {
-                        text <=> root.form-owner;
-                        min-height: root.field-height;
-                        placeholder-text: "the account this hub belongs to";
-                    }
-
-                    Text { text: "Password (at least ten characters)"; color: #9aa4b2; font-size: 13px; }
-                    LineEdit {
-                        text <=> root.form-password;
-                        min-height: root.field-height;
-                        input-type: password;
-                        placeholder-text: "a long one";
-                    }
-
-                    Text {
-                        text: "Model provider. Leave the base URL empty to run a hub that answers no model requests.";
-                        color: #9aa4b2;
-                        font-size: 13px;
-                        wrap: word-wrap;
-                    }
-                    Text { text: "Base URL"; color: #9aa4b2; font-size: 13px; }
-                    LineEdit {
-                        text <=> root.form-base-url;
-                        min-height: root.field-height;
-                        placeholder-text: "https://api.openai.com/v1";
-                    }
-
-                    Text { text: "API key"; color: #9aa4b2; font-size: 13px; }
-                    LineEdit {
-                        text <=> root.form-api-key;
-                        min-height: root.field-height;
-                        input-type: password;
-                        placeholder-text: "the key for that endpoint";
-                    }
-
-                    Text { text: "Models (comma separated)"; color: #9aa4b2; font-size: 13px; }
-                    LineEdit {
-                        text <=> root.form-models;
-                        min-height: root.field-height;
-                        placeholder-text: "gpt-4o-mini, gpt-4o";
-                    }
-
-                    HorizontalLayout {
-                        alignment: start;
-                        spacing: 12px;
-                        Button {
-                            text: "Fetch models";
-                            clicked => { root.discover(root.form-base-url, root.form-api-key); }
-                        }
-                        Button {
-                            text: "Finish setup";
-                            clicked => {
-                                root.finish-setup(
-                                    root.form-name,
-                                    root.form-owner,
-                                    root.form-password,
-                                    root.form-base-url,
-                                    root.form-api-key,
-                                    root.form-models,
-                                );
-                            }
-                        }
-                        Rectangle { horizontal-stretch: 1; }
-                    }
-                }
+                // The first run lives in the wizard, which is a modal over the window: a hub with
+                // no owner has nothing to show behind it, so there is no half-finished form here to
+                // fall back to.
 
                 Rectangle { height: 8px; }
 
@@ -415,7 +811,7 @@ export component AppWindow inherits Window {
                     wrap: word-wrap;
                 }
                 if root.provider-rows.length == 0 : Text {
-                    text: "No provider yet. Fill the fields below and save, or finish the first run above.";
+                    text: "No provider yet. Fill the fields below and save.";
                     color: #9aa4b2;
                     font-size: 13px;
                     wrap: word-wrap;
@@ -523,6 +919,85 @@ export component AppWindow inherits Window {
                 }
 
                 Rectangle { height: 8px; }
+
+                // The network this installation is on. The hub records the credential and the name;
+                // the tailnet itself belongs to Tailscale, and the copy says so.
+                Text { text: "Network"; color: #e8eaed; font-size: 18px; }
+                Text {
+                    text: "Teams are kept apart inside one Tailscale network by a tag per team. Aerie cannot create the network or join this machine to it; it records the credential, mints single-use join codes, and names this machine.";
+                    color: #9aa4b2;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: root.network-status;
+                    color: #9aa4b2;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+                Text { text: "Tailscale OAuth client id (optional)"; color: #9aa4b2; font-size: 13px; }
+                LineEdit {
+                    text <=> root.network-client-id;
+                    min-height: root.field-height;
+                    placeholder-text: "the client id, so you can tell which one is installed";
+                }
+                Text { text: "OAuth client secret"; color: #9aa4b2; font-size: 13px; }
+                LineEdit {
+                    text <=> root.network-secret;
+                    min-height: root.field-height;
+                    input-type: password;
+                    placeholder-text: "tskey-client-…";
+                }
+                Text { text: "Tailnet DNS name"; color: #9aa4b2; font-size: 13px; }
+                LineEdit {
+                    text <=> root.network-dns;
+                    min-height: root.field-height;
+                    placeholder-text: "example.ts.net";
+                }
+                HorizontalLayout {
+                    spacing: 12px;
+                    alignment: start;
+                    Button {
+                        text: root.network-busy ? "Saving…" : "Save network";
+                        enabled: !root.network-busy;
+                        clicked => { root.network-save(root.network-client-id, root.network-secret, root.network-dns); }
+                    }
+                    Button {
+                        text: "Make a join code";
+                        enabled: !root.network-busy;
+                        clicked => { root.network-code(); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                if root.network-message != "" : Text {
+                    text: root.network-message;
+                    color: #9aa4b2;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+                if !root.setup-code-text.is-empty : HorizontalLayout {
+                    spacing: 12px;
+                    alignment: start;
+                    Image {
+                        source: root.setup-code-qr;
+                        width: 132px;
+                        height: 132px;
+                    }
+                    VerticalLayout {
+                        spacing: 4px;
+                        Text {
+                            text: "Scan this with a phone's camera, then paste the code into the Tailscale app. The app cannot scan a QR to join a network — it makes its own for login — so this is the code itself, not a link.";
+                            color: #6f7885;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+                        LineEdit {
+                            text: root.setup-code-text;
+                            read-only: true;
+                            min-height: root.field-height;
+                        }
+                    }
+                }
 
                 // Security and Teams live here, because they are things a person changes once and
                 // not places work happens. The rows are reads (ADR 0032).
@@ -1090,4 +1565,43 @@ export component AppWindow inherits Window {
             }
         }
     }
+    // The wizard covers the whole window while it is open. `z` is not a thing in Slint, so it is
+    // drawn last, which is the same as being on top.
+    if root.wizard-open : Wizard {
+        step: root.wizard-step;
+        busy: root.wizard-busy;
+        message: root.wizard-message;
+        hint: root.wizard-hint;
+        compact: root.compact;
+        field-height: root.field-height;
+        installation-name: root.app-name;
+        titles: root.wizard-titles;
+        helpers: root.wizard-helpers;
+        name <=> root.setup-name;
+        owner <=> root.setup-owner;
+        account-password <=> root.setup-password;
+        provider-mode <=> root.setup-provider-mode;
+        base-url <=> root.setup-base-url;
+        api-key <=> root.setup-api-key;
+        models <=> root.setup-models;
+        network-mode <=> root.setup-network-mode;
+        tailnet-dns <=> root.setup-tailnet-dns;
+        tailscale-credential <=> root.setup-tailscale-credential;
+        join-code <=> root.setup-join-code;
+        join-command <=> root.setup-join-command;
+        network-hint <=> root.setup-network-hint;
+        team-mode <=> root.setup-team-mode;
+        team-name <=> root.setup-team-name;
+        team-invite <=> root.setup-team-invite;
+        summary <=> root.setup-summary;
+        next => { root.setup-next(); }
+        back => { root.setup-back(); }
+        skip => { root.setup-skip(); }
+        wants-models(base-url, api-key) => { root.setup-discover-models(base-url, api-key); }
+        check-network(mode, dns-name, credential, join-code) => {
+            root.setup-check-network(mode, dns-name, credential, join-code);
+        }
+        finish => { root.setup-finish(); }
+    }
+
 }

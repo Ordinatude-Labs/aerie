@@ -56,15 +56,34 @@ Attachments go with the message they were attached to and not the next one. Each
 that message between `<<<FILE name>>>` markers, and the transcript shows the prompt with a line naming
 the files rather than their contents.
 
-## The first run
+## The first run: a wizard
 
-A hub with no owner opens on Status, which is the wizard: the installation's name, the owner account
-and its password, and the model provider — base URL, API key, and the models it serves. `Fetch
-models` asks `GET <base>/models`, so the list is discovered rather than typed.
+A hub with no owner opens a **modal wizard** over the window, in six steps (ADR 0040). It is a modal
+and not a page because there is nothing behind it yet: no owner, no provider, no conversation.
+
+| Step | What it asks | Skippable |
+|---|---|---|
+| 1 | The installation's name | No |
+| 2 | The owner account and its password (ten characters or more) | No |
+| 3 | Where models come from — base URL, key, models, with `Fetch models` — **or** no provider at all | **Yes** |
+| 4 | The network: a Tailscale credential, a join code, or neither | **Yes** |
+| 5 | A team: create one, join with an invite code, or neither | **Yes** |
+| 6 | A summary of every answer, including what was skipped | No |
+
+**Nothing needs the internet.** Every network step can be skipped, and a skipped step is recorded as
+"not now" rather than left blank, so Settings says what is missing and how to do it later.
+
+**No step does a remote call on entry.** A call happens only when a person presses a button that names
+it — `Fetch models`, `Show me the command`. Escape does not dismiss the wizard and there is no close
+button: a dismissal on a fresh install would be a window with no owner and no way back.
+
+Enter advances a step when it is valid; every field is validated before `Next` enables, so a person
+learns about a short password or a base URL missing its scheme before the hub refuses it. A refusal
+from the hub is shown verbatim on the step that caused it, and the wizard stays where it is.
 
 The hub prints a one-time token at startup and the window mints it from the data directory. The
 route refuses a `POST` without it, which is what narrows "whoever can open the port" to "whoever is
-at this machine" (ADR 0022). The window never shows the token.
+at this machine" (ADR 0022). The window never shows the token and no step asks for it.
 
 ## Changing the model provider, the key, or the URL
 
@@ -162,33 +181,47 @@ Why a link and not a name: typing a name at a distance is a spelling test, and a
 "no such account" is a way to enumerate the people on a hub. A token is the identity being handed
 over, which is what an invitation is.
 
-### Reaching each other: a tailnet per team
+### Reaching each other
 
 A team is partly about who can reach whom, and across machines that is a network question. The answer
-is **Tailscale**, with one tailnet per team and one per person (ADR 0039).
+is **Tailscale**: one network for the organisation, and **one tag per team** inside it, so a team's
+machines can reach each other and nothing else (ADR 0040).
 
-```bash
-aerie-hub tailnet set --scope team --id lab --dns-name lab-team.ts.net --tailnet lab-team
-aerie-hub tailnet set --scope user --id owner --dns-name ryan.ts.net
-aerie-hub tailnet list
+**Configure it in Settings.** The Network section takes an OAuth client id, its secret, and the
+tailnet's DNS name. The secret is sealed with the installation's master key and never comes back; the
+section then says which network this machine is on and what its name is.
+
+**The name is generated, the suffix is not.** At setup the hub picks a label — `aerie-3f9a` — and
+keeps it: the hostname is ours to choose, and `<label>.<suffix>` is the MagicDNS name once a suffix is
+configured. Before that the label is shown alone and the panel says the network is not configured
+rather than inventing a name.
+
+**A team is created with its tag and its policy.** Creating a team in Settings or in the wizard
+provisions `tag:aerie-team-<slug>` and generates the fragment that lets that tag reach only itself:
+
+```json
+"tagOwners": { "tag:aerie-team-lab-crew": [] },
+"grants": [ { "src": ["tag:aerie-team-lab-crew"], "dst": ["tag:aerie-team-lab-crew"], "ip": ["*"] } ]
 ```
 
-With a team's network recorded, an invitation does both jobs: **Invite with a link** returns the join
-token *and* a Tailscale auth key — single use, pre-authorised, tagged `tag:aerie-member`, expiring
-with the invitation. The window shows both, each once. The member runs
-`tailscale up --auth-key=<the key>` (or pastes it into the Tailscale app) and is on the team's
-network; their machine is then reachable by its MagicDNS name.
+Paste it into the tailnet's policy file, or grant the hub `policy_file`. The window shows the fragment
+beside the team; nothing is applied to Tailscale behind your back.
 
-Minting needs a credential for that tailnet:
+**Join codes, and the QR.** `Make a join code` in Settings, or **Invite with a link** on a team, mints a
+Tailscale auth key: single use, pre-authorised, expiring, and shown **once** as text and as a QR. A
+phone's camera can read the QR — the Tailscale app cannot scan one to join, because it makes its own
+for login — and the desktop runs the line printed beside it:
 
 ```bash
-export AERIE_TAILSCALE_API_KEY=tskey-api-…      # an API key or an OAuth client secret
-export AERIE_TAILSCALE_TAILNET=lab-team         # only when it differs from the DNS name
+tailscale up --auth-key=<the code>
 ```
 
-A hub without one **refuses** the invitation with a sentence naming the variable, rather than handing
-out a link that leaves the person unable to reach anybody. A team with no tailnet recorded is a team
-of one machine's accounts: the invitation carries the token and no key.
+**The hub never joins a machine for you.** That is the one thing it cannot do: `tailscale up` is on
+the machine, and a window that ran it would be changing the host's networking (ADR 0030).
+
+**The tailnet itself is Tailscale's.** Create it and the OAuth client in the Tailscale admin console;
+Tailscale has no API that creates a human tailnet. `AERIE_TAILSCALE_API_KEY` still works as an override
+for a server deployment.
 
 **A peer is named, never addressed.** `aerie-hub peer pair` accepts `https://name[:port]` and refuses
 an address literal — a tailnet address changes under a re-imaged machine, a MagicDNS name does not —

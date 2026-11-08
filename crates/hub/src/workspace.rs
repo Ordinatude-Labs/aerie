@@ -27,6 +27,9 @@ pub const VAULT: &str = "/vault";
 /// The path that lists and changes teams.
 pub const TEAMS: &str = "/teams";
 
+/// The path that reads and changes the network this installation is on.
+pub const NETWORK: &str = "/network";
+
 /// The account a loopback write is attributed to: the oldest enabled owner.
 ///
 /// It is the same account the command line acts as when it is not told, and the same one a loopback
@@ -119,6 +122,221 @@ async fn save_bot(pool: &AnyPool, body: &[u8]) -> Result<()> {
     }
     aerie_store::bots::set_enabled(pool, &request.name, request.enabled).await?;
     Ok(())
+}
+
+/// Answers the network route: what this installation is on, or one change.
+///
+/// The network is Tailscale's and the window configures it (ADR 0040). Three facts are this hub's: the
+/// credential it may act with, the label this machine was given, and the tag that separates each team.
+/// Everything else -- the tailnet, its DNS suffix, the machines on it -- belongs to Tailscale, and the
+/// answer says which of the two a fact came from.
+///
+/// No answer carries the credential's secret. `configured` is a boolean and `client_id` is the part
+/// that is safe to show.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a body that is not one change, and [`AerieError::Storage`] when
+/// the rows cannot be read or written.
+pub async fn network(
+    pool: &AnyPool,
+    data_dir: &std::path::Path,
+    body: Option<&[u8]>,
+) -> Result<Answer> {
+    let mut issued = None;
+    if let Some(body) = body {
+        issued = change_network(pool, data_dir, body).await?;
+    }
+    let credential = aerie_store::tailnet::credential(pool).await?;
+    let device = aerie_store::tailnet::ensure_device(
+        pool,
+        &format!("{}-{}", std::process::id(), aerie_core::now_unix()),
+    )
+    .await?;
+    let mut teams = Vec::new();
+    for team in aerie_store::teams::list(pool).await? {
+        let tag = aerie_store::tailnet::team_tag(pool, &team.id).await?;
+        teams.push(serde_json::json!({
+            "id": team.id,
+            "name": team.name,
+            "slug": team.slug,
+            "tag": tag,
+            "policy": if tag.is_empty() {
+                String::new()
+            } else {
+                aerie_store::tailnet::policy_fragment(&tag)
+            },
+        }));
+    }
+    let dns_name = credential
+        .as_ref()
+        .map(|credential| credential.dns_name.clone());
+    let mut answer = serde_json::json!({
+        // The credential, never its secret.
+        "configured": credential.is_some(),
+        "client_id": credential.as_ref().map(|credential| credential.client_id.clone()),
+        "dns_name": dns_name,
+        // The name this machine was given, which we choose; the fully-qualified name is the label
+        // and the suffix together, and the suffix is Tailscale's.
+        "label": device.label,
+        "device_name": match (&dns_name, device.label.as_str()) {
+            (Some(dns), label) if !dns.is_empty() => format!("{label}.{dns}"),
+            _ => String::new(),
+        },
+        "teams": teams,
+    });
+    if let Some((key, expires_at, dns)) = issued {
+        // The one time a key is in an answer. It is single use and expires; the row records only
+        // Tailscale's identifier for it.
+        answer["code"] = serde_json::json!({
+            "key": key,
+            "expires_at": expires_at,
+            "dns_name": dns,
+            // What a phone's camera reads. The phone app cannot scan a QR to join: it *generates* one
+            // for its own login, so the joining device needs the text itself.
+            "qr": key,
+        });
+    }
+    Ok(Answer {
+        status: 200,
+        body: answer,
+    })
+}
+
+/// One change to the network, as the window sends it.
+#[derive(serde::Deserialize)]
+struct NetworkRequest {
+    /// `configure`, `join`, `team-tag`, or `code`.
+    #[serde(default)]
+    action: String,
+    #[serde(default)]
+    client_id: String,
+    /// The OAuth client secret. Sealed before it is stored and never echoed.
+    #[serde(default)]
+    secret: String,
+    #[serde(default)]
+    dns_name: String,
+    #[serde(default)]
+    tailnet: String,
+    /// The join code a person pasted, which joins *this* machine and is applied by `tailscale up`.
+    #[serde(default)]
+    code: String,
+    /// The team a tag or a code is for, by name or slug.
+    #[serde(default)]
+    team: String,
+}
+
+async fn change_network(
+    pool: &AnyPool,
+    data_dir: &std::path::Path,
+    body: &[u8],
+) -> Result<Option<(String, i64, String)>> {
+    let Ok(request) = serde_json::from_slice::<NetworkRequest>(body) else {
+        return Err(AerieError::Invalid(
+            "the body is not a network change".to_owned(),
+        ));
+    };
+    match request.action.as_str() {
+        "configure" => {
+            let dns_name = aerie_store::tailnet::validate_dns_name(&request.dns_name)?;
+            let sealed = crate::secrets::sealer_for(pool, data_dir)
+                .await?
+                .seal(request.secret.trim())?;
+            aerie_store::tailnet::set_credential(
+                pool,
+                &request.client_id,
+                &sealed,
+                &request.tailnet,
+                &dns_name,
+            )
+            .await?;
+            // A label is made once; this call is what makes it, so the person has a name before the
+            // machine has joined.
+            aerie_store::tailnet::ensure_device(pool, &dns_name).await?;
+            Ok(None)
+        }
+        "join" => {
+            let code = request.code.trim();
+            if code.is_empty() {
+                return Err(AerieError::Invalid(
+                    "a join code is needed; ask whoever invited you, or skip this step".to_owned(),
+                ));
+            }
+            // The code joins a machine to a network and is applied by Tailscale, not by us. Its shape
+            // is checked so a pasted sentence is a refusal here rather than a command that fails.
+            if !code.starts_with("tskey-") {
+                return Err(AerieError::Invalid(
+                    "a Tailscale join code starts with tskey-".to_owned(),
+                ));
+            }
+            if !request.dns_name.trim().is_empty() {
+                let dns_name = aerie_store::tailnet::validate_dns_name(&request.dns_name)?;
+                // A person who joined somebody else's network knows its suffix; recording it is what
+                // lets the window name this machine afterwards.
+                if let Some(team) = aerie_store::teams::list(pool).await?.into_iter().next() {
+                    aerie_store::tailnet::set(
+                        pool,
+                        aerie_store::tailnet::Scope::Team,
+                        &team.id,
+                        &dns_name,
+                        &request.tailnet,
+                    )
+                    .await?;
+                }
+            }
+            aerie_store::tailnet::ensure_device(pool, code).await?;
+            Ok(None)
+        }
+        "team-tag" => {
+            let team = aerie_store::teams::resolve(pool, &request.team).await?;
+            // The tag is derived from the slug, because the policy fragment names it and a person
+            // should not have to invent an identifier that already exists.
+            let slug: String = aerie_store::teams::list(pool)
+                .await?
+                .into_iter()
+                .find(|candidate| candidate.id == team)
+                .map(|candidate| candidate.slug)
+                .unwrap_or_else(|| "team".to_owned());
+            let tag = if request.dns_name.trim().is_empty() {
+                format!("aerie-team-{slug}")
+            } else {
+                // The same field carries an explicit tag when the window wants one.
+                request.dns_name.trim().to_owned()
+            };
+            aerie_store::tailnet::set_team_tag(pool, &team, &tag).await?;
+            Ok(None)
+        }
+        "code" => {
+            let Some(credential) = aerie_store::tailnet::credential(pool).await? else {
+                return Err(AerieError::PolicyDenied(
+                    "this hub has no Tailscale credential, so it cannot make a join code; \n                     configure one on Settings, or ask whoever runs the network".to_owned(),
+                ));
+            };
+            let sealed = aerie_store::tailnet::sealed_secret(pool)
+                .await?
+                .ok_or_else(|| {
+                    AerieError::Config("the tailnet credential has no secret".to_owned())
+                })?;
+            let secret = crate::secrets::sealer_for(pool, data_dir)
+                .await?
+                .open(&sealed)?
+                .expose()
+                .to_owned();
+            // Seven days: long enough to send somebody a code, short enough that one left in a chat
+            // log has expired by the time it is found.
+            let minted = crate::tailscale::mint_with(
+                &secret,
+                &credential.tailnet,
+                &credential.dns_name,
+                7 * 24 * 3600,
+            )
+            .await?;
+            Ok(Some((minted.key, minted.expires_at, credential.dns_name)))
+        }
+        other => Err(AerieError::Invalid(format!(
+            "{other:?} is not a network action; use configure, join, team-tag, or code"
+        ))),
+    }
 }
 
 /// Answers the teams route: the teams and who is in them, or one change.
@@ -253,7 +471,11 @@ async fn change_team(pool: &AnyPool, body: &[u8]) -> Result<Issued> {
             // the name so a person types one thing. A name with nothing usable in it is refused by
             // the store with its own sentence.
             let slug = slug_of(name);
-            aerie_store::teams::create(pool, name, &slug, &actor).await?;
+            let team = aerie_store::teams::create(pool, name, &slug, &actor).await?;
+            // A team is a network boundary as well as a permission boundary (ADR 0040). The tag is
+            // what separates it inside the organisation's tailnet, and it is provisioned here rather
+            // than left for a person to remember: the policy fragment below is generated from it.
+            aerie_store::tailnet::set_team_tag(pool, &team, &format!("aerie-team-{slug}")).await?;
         }
         "add-member" => {
             let team = aerie_store::teams::resolve(pool, &request.team).await?;
@@ -929,6 +1151,126 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .is_empty()
+        );
+        store.close().await;
+        drop(dir);
+    }
+
+    #[tokio::test]
+    async fn the_network_route_configures_a_credential_seals_it_and_never_returns_it() {
+        let (store, dir) = store().await;
+        let empty = network(store.pool(), dir.path(), None).await.unwrap();
+        assert_eq!(empty.body["configured"], false);
+        // A label exists before any network does: it is ours to choose, and the suffix is not.
+        let label = empty.body["label"].as_str().unwrap().to_owned();
+        assert!(label.starts_with("aerie-"), "{label}");
+        assert_eq!(empty.body["device_name"], "", "there is no suffix yet");
+
+        let body = serde_json::to_vec(&serde_json::json!({
+            "action": "configure",
+            "client_id": "client-1",
+            "secret": "hunter2",
+            "dns_name": "Lab.TS.net",
+            "tailnet": "lab",
+        }))
+        .unwrap();
+        let answer = network(store.pool(), dir.path(), Some(&body))
+            .await
+            .unwrap();
+        assert_eq!(answer.body["configured"], true);
+        assert_eq!(answer.body["client_id"], "client-1");
+        assert_eq!(answer.body["dns_name"], "lab.ts.net");
+        assert_eq!(
+            answer.body["device_name"].as_str().unwrap(),
+            format!("{label}.lab.ts.net"),
+            "the fully-qualified name is the label and the suffix"
+        );
+        assert!(
+            !answer.body.to_string().contains("hunter2"),
+            "the secret came back in an answer"
+        );
+        // It is stored sealed, so a copy of the database is not a working credential.
+        let sealed = aerie_store::tailnet::sealed_secret(store.pool())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!sealed.contains("hunter2"));
+        assert!(!sealed.is_empty());
+        store.close().await;
+        drop(dir);
+    }
+
+    #[tokio::test]
+    async fn a_join_code_is_checked_for_shape_and_a_refusal_says_how_to_proceed() {
+        let (store, dir) = store().await;
+        let empty = serde_json::to_vec(&serde_json::json!({
+            "action": "join",
+            "code": "",
+        }))
+        .unwrap();
+        let refused = network(store.pool(), dir.path(), Some(&empty))
+            .await
+            .unwrap_err();
+        assert!(refused.message().contains("skip"), "{}", refused.message());
+
+        let sentence = serde_json::to_vec(&serde_json::json!({
+            "action": "join",
+            "code": "please let me in",
+        }))
+        .unwrap();
+        let refused = network(store.pool(), dir.path(), Some(&sentence))
+            .await
+            .unwrap_err();
+        assert!(
+            refused.message().contains("tskey-"),
+            "the refusal names what a code looks like: {}",
+            refused.message()
+        );
+
+        let real = serde_json::to_vec(&serde_json::json!({
+            "action": "join",
+            "code": "tskey-auth-k1234CNTRL-abcdef",
+            "dns_name": "lab.ts.net",
+        }))
+        .unwrap();
+        assert!(network(store.pool(), dir.path(), Some(&real)).await.is_ok());
+        store.close().await;
+        drop(dir);
+    }
+
+    #[tokio::test]
+    async fn a_team_is_created_with_its_own_tag_and_the_policy_that_isolates_it() {
+        let (store, dir) = store().await;
+        let create = serde_json::to_vec(&serde_json::json!({
+            "action": "create",
+            "name": "Lab Crew",
+        }))
+        .unwrap();
+        teams(store.pool(), Some(&create)).await.unwrap();
+        let answer = network(store.pool(), dir.path(), None).await.unwrap();
+        let team = &answer.body["teams"][0];
+        assert_eq!(team["tag"], "aerie-team-lab-crew");
+        let policy = team["policy"].as_str().unwrap();
+        assert!(policy.contains("\"tag:aerie-team-lab-crew\""), "{policy}");
+        assert!(
+            policy.contains("\"dst\": [\"tag:aerie-team-lab-crew\"]"),
+            "the fragment grants the tag only to itself: {policy}"
+        );
+        store.close().await;
+        drop(dir);
+    }
+
+    #[tokio::test]
+    async fn a_join_code_with_no_credential_says_what_is_missing() {
+        let (store, dir) = store().await;
+        let body = serde_json::to_vec(&serde_json::json!({ "action": "code" })).unwrap();
+        let refused = network(store.pool(), dir.path(), Some(&body))
+            .await
+            .unwrap_err();
+        assert!(
+            refused.message().to_lowercase().contains("credential"),
+            "{}",
+            refused.message()
         );
         store.close().await;
         drop(dir);

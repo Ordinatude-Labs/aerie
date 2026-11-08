@@ -1560,3 +1560,142 @@ mod refusal_tests {
         assert!(said.contains("Settings"), "{said}");
     }
 }
+
+/// The network this installation is on, as the window reads it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct NetworkInfo {
+    /// True once a credential has been recorded, which is what lets a code be minted.
+    pub configured: bool,
+    /// The OAuth client identifier, which is safe to show. The secret is never here.
+    pub client_id: String,
+    /// The tailnet's MagicDNS suffix, or empty before one is recorded.
+    pub dns_name: String,
+    /// The label this machine was given. Ours to choose.
+    pub label: String,
+    /// The label and the suffix, or empty when there is no suffix yet.
+    pub device_name: String,
+}
+
+/// One team's place on the network: the tag that separates it and the policy that enforces it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TeamNetwork {
+    /// The team's name.
+    pub name: String,
+    /// The tag its machines carry.
+    pub tag: String,
+    /// The policy fragment a person pastes into the tailnet, or that the hub appends.
+    pub policy: String,
+}
+
+/// Reads the network: what is configured, the name of this machine, and each team's tag.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn network(address: &str) -> Result<(NetworkInfo, Vec<TeamNetwork>)> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::get_request(&target, aerie_hub::workspace::NETWORK, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the network answer: {e}")))?;
+    let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_owned();
+    let info = NetworkInfo {
+        configured: parsed["configured"].as_bool().unwrap_or(false),
+        client_id: text(&parsed["client_id"]),
+        dns_name: text(&parsed["dns_name"]),
+        label: text(&parsed["label"]),
+        device_name: text(&parsed["device_name"]),
+    };
+    let teams = parsed["teams"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .map(|row| TeamNetwork {
+                    name: text(&row["name"]),
+                    tag: text(&row["tag"]),
+                    policy: text(&row["policy"]),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok((info, teams))
+}
+
+/// A join code, and the network it joins.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct JoinCode {
+    /// The code itself, shown once.
+    pub key: String,
+    /// When it stops working.
+    pub expires_at: i64,
+    /// The network it belongs to.
+    pub dns_name: String,
+}
+
+/// One change to the network, and the code it issued when it made one.
+///
+/// `action` is `configure`, `join`, `team-tag`, or `code`. The body fields are named for the action:
+/// `configure` takes a client id, a secret, and a suffix; `join` takes a code; `team-tag` takes a
+/// team; `code` takes nothing.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the body cannot be built, the hub refuses, or it cannot be
+/// reached.
+#[allow(clippy::too_many_arguments)]
+pub async fn save_network(
+    address: &str,
+    action: &str,
+    client_id: &str,
+    secret: &str,
+    dns_name: &str,
+    tailnet: &str,
+    code: &str,
+    team: &str,
+) -> Result<Option<JoinCode>> {
+    let body = serde_json::json!({
+        "action": action,
+        "client_id": client_id,
+        "secret": secret,
+        "dns_name": dns_name,
+        "tailnet": tailnet,
+        "code": code,
+        "team": team,
+    });
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|e| aerie_core::AerieError::Invalid(format!("the network: {e}")))?;
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::post_request(
+        &target,
+        aerie_hub::workspace::NETWORK,
+        &[],
+        "application/json",
+        &bytes,
+    )?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(refusal(
+            answer.status,
+            &answer.body,
+        )));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the network answer: {e}")))?;
+    let key = parsed["code"]["key"].as_str().unwrap_or_default();
+    if key.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(JoinCode {
+        key: key.to_owned(),
+        expires_at: parsed["code"]["expires_at"].as_i64().unwrap_or(0),
+        dns_name: parsed["code"]["dns_name"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+    }))
+}

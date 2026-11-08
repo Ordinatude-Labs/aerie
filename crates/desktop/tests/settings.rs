@@ -537,3 +537,86 @@ async fn an_invitation_can_be_revoked_from_the_window() {
     let refused = hub::accept_invitation(&running.address, &issued.token).await;
     assert!(refused.is_err(), "a revoked link was accepted");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_network_is_configured_from_the_window_and_names_this_machine() {
+    // The wizard's Network step and the Settings panel write through this: one credential, sealed,
+    // and a label that is ours to choose because the suffix belongs to Tailscale.
+    let scratch = Scratch::new("network");
+    let (base_url, _seen) = start_provider("unused").await;
+    let running = started(&scratch, &base_url, "sk-one").await;
+
+    let (before, _) = hub::network(&running.address)
+        .await
+        .expect("the read answers");
+    assert!(!before.configured, "a fresh hub has no credential");
+    assert!(before.label.starts_with("aerie-"), "{}", before.label);
+    assert!(before.device_name.is_empty(), "there is no suffix yet");
+
+    hub::save_network(
+        &running.address,
+        "configure",
+        "client-1",
+        "hunter2",
+        "Lab.TS.net",
+        "",
+        "",
+        "",
+    )
+    .await
+    .expect("the credential is recorded");
+
+    let (after, teams) = hub::network(&running.address)
+        .await
+        .expect("the read answers");
+    assert!(after.configured);
+    assert_eq!(after.client_id, "client-1");
+    assert_eq!(after.dns_name, "lab.ts.net");
+    assert_eq!(
+        after.device_name,
+        format!("{}.lab.ts.net", after.label),
+        "the name is the label and the suffix"
+    );
+    assert!(teams.is_empty(), "no team has been made yet");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_team_gets_a_tag_and_a_policy_that_isolates_it() {
+    let scratch = Scratch::new("network-team");
+    let (base_url, _seen) = start_provider("unused").await;
+    let running = started(&scratch, &base_url, "sk-one").await;
+    let teams = hub::save_team(&running.address, "create", "", "", "Lab Crew")
+        .await
+        .expect("the team is created");
+    assert_eq!(teams.len(), 1);
+
+    let (_, network) = hub::network(&running.address)
+        .await
+        .expect("the read answers");
+    let team = network
+        .iter()
+        .find(|team| team.name == "Lab Crew")
+        .expect("the team is listed on the network");
+    assert_eq!(team.tag, "aerie-team-lab-crew");
+    assert!(
+        team.policy
+            .contains("\"dst\": [\"tag:aerie-team-lab-crew\"]"),
+        "the fragment grants the tag only to itself: {}",
+        team.policy
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_code_with_no_credential_is_refused_and_says_why() {
+    let scratch = Scratch::new("network-code");
+    let (base_url, _seen) = start_provider("unused").await;
+    let running = started(&scratch, &base_url, "sk-one").await;
+    let refused = hub::save_network(&running.address, "code", "", "", "", "", "", "")
+        .await
+        .expect_err("a code was made with no credential");
+    assert!(
+        refused.message().to_lowercase().contains("credential"),
+        "{}",
+        refused.message()
+    );
+}
