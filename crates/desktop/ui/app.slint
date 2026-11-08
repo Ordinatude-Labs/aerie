@@ -366,7 +366,7 @@ component Wizard inherits Rectangle {
                             spacing: 8px;
                             SetupOption {
                                 title: "Connect this hub to a Tailscale network";
-                                detail: "Paste a credential that may mint join keys for people you invite.";
+                                detail: "Paste a credential for your own Tailscale network, so your devices can reach each other.";
                                 selected: root.network-mode == "credential";
                                 chosen => { root.network-mode = "credential"; }
                             }
@@ -386,7 +386,7 @@ component Wizard inherits Rectangle {
                                     placeholder-text: "lab-team.ts.net";
                                 }
                                 Text {
-                                    text: "Create the tailnet and the credential in the Tailscale admin console. Aerie cannot create either; it records them and mints single-use keys that expire with each invitation.";
+                                    text: "Create the tailnet and the credential in your own Tailscale admin console. Aerie cannot create either: it records them, names this machine, and can mint a single-use join code for another device of yours.";
                                     color: #6f7885;
                                     font-size: 11px;
                                     wrap: word-wrap;
@@ -452,7 +452,7 @@ component Wizard inherits Rectangle {
                             spacing: 8px;
                             SetupOption {
                                 title: "Create a team";
-                                detail: "A team keeps its own vault and its own network tag.";
+                                detail: "A team keeps its own vault and its own network.";
                                 selected: root.team-mode == "create";
                                 chosen => { root.team-mode = "create"; }
                             }
@@ -643,9 +643,18 @@ export component AppWindow inherits Window {
     in-out property <string> teams-message: "";
     // The invitation link, shown once when it is made and never again: the hub keeps only its hash.
     in-out property <string> team-token: "";
-    // The key that joins the team's network, when the team has one, and the network it belongs to.
-    in-out property <string> team-network-key: "";
-    in-out property <string> team-network: "";
+    // The team's own network (ADR 0041): one node per team, shared with each person who joins it.
+    // Nothing here joins a machine to anybody's network; a person keeps their own.
+    in-out property <string> team-node: "";
+    in-out property <string> team-node-name: "";
+    in-out property <string> form-team-node: "";
+    in-out property <string> form-team-node-name: "";
+    in-out property <string> form-team-share: "";
+    // The share link, shown once: Tailscale holds it after that.
+    in-out property <string> team-share-link: "";
+    in-out property <[PanelRow]> team-shares: [];
+    callback team-set-node(team: string, node: string, dns-name: string);
+    callback team-share(team: string, email: string);
     // A link pasted to join a team, and the account it will join as.
     in-out property <string> form-team-token: "";
     // An invitation to take back, by identifier.
@@ -672,8 +681,6 @@ export component AppWindow inherits Window {
     in-out property <bool> network-busy: false;
     callback network-save(client-id: string, secret: string, dns-name: string);
     callback network-code();
-    // A team's invite code and its QR, in the Teams section.
-    in-out property <image> team-code-qr;
 
     // The first-run wizard. It is a modal rather than a page because a fresh hub has nothing behind
     // it: no owner, no provider, no conversation. Every answer lives on these properties so Rust reads
@@ -924,7 +931,7 @@ export component AppWindow inherits Window {
                 // the tailnet itself belongs to Tailscale, and the copy says so.
                 Text { text: "Network"; color: #e8eaed; font-size: 18px; }
                 Text {
-                    text: "Teams are kept apart inside one Tailscale network by a tag per team. Aerie cannot create the network or join this machine to it; it records the credential, mints single-use join codes, and names this machine.";
+                    text: "You bring your own Tailscale network and this machine joins it, so your own devices can reach each other. A team gets a network of its own, and a member reaches it because that network's node is shared with them — never because they left their own. Nothing here needs a server of Aerie's.";
                     color: #9aa4b2;
                     font-size: 13px;
                     wrap: word-wrap;
@@ -1157,19 +1164,114 @@ export component AppWindow inherits Window {
                             read-only: true;
                             min-height: root.field-height;
                         }
-                        if root.team-network-key != "" : VerticalLayout {
+                        if root.team-node-name != "" : VerticalLayout {
                             spacing: 4px;
                             Text {
-                                text: root.team-network + " — this key joins it. Tailscale accepts it once, for one device.";
+                                text: "The team answers at " + root.team-node-name + ". Reach it from any machine on your own network once it is shared with your Tailscale account.";
                                 color: #9aa4b2;
                                 font-size: 12px;
                                 wrap: word-wrap;
                             }
-                            LineEdit {
-                                text: root.team-network-key;
-                                read-only: true;
-                                min-height: root.field-height;
+                        }
+                    }
+                    // The team's own network. A node is recorded once, by whoever set the team up,
+                    // and shared with each member's Tailscale account; a share is per person because
+                    // Tailscale shares a node with a user and not with a network.
+                    Text { text: "Team network"; color: #e8eaed; font-size: 15px; }
+                    Text {
+                        text: root.team-node-name != ""
+                            ? "This team answers at " + root.team-node-name + ". Share it with each member's Tailscale account; their machines reach it without leaving your network."
+                            : "This team has no node yet. Create a network for it in Tailscale, join one machine to it, and record that machine's node id and name here.";
+                        color: #9aa4b2;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        spacing: 12px;
+                        LineEdit {
+                            text <=> root.form-team-node;
+                            min-height: root.field-height;
+                            horizontal-stretch: 1;
+                            placeholder-text: "the node id (n…)";
+                        }
+                        LineEdit {
+                            text <=> root.form-team-node-name;
+                            min-height: root.field-height;
+                            horizontal-stretch: 1;
+                            placeholder-text: "its MagicDNS name, e.g. hub.example.ts.net";
+                        }
+                        Button {
+                            text: "Record node";
+                            enabled: root.form-team-node != "" && root.form-team-node-name != "";
+                            clicked => {
+                                root.team-set-node(
+                                    root.teams[root.team-index].name,
+                                    root.form-team-node,
+                                    root.form-team-node-name,
+                                );
+                                root.form-team-node = "";
+                                root.form-team-node-name = "";
                             }
+                        }
+                    }
+                    if root.team-node-name != "" : HorizontalLayout {
+                        spacing: 12px;
+                        LineEdit {
+                            text <=> root.form-team-share;
+                            min-height: root.field-height;
+                            horizontal-stretch: 1;
+                            placeholder-text: "a member's Tailscale account (email)";
+                            accepted => {
+                                if (root.form-team-share != "") {
+                                    root.team-share(root.teams[root.team-index].name, root.form-team-share);
+                                    root.form-team-share = "";
+                                }
+                            }
+                        }
+                        Button {
+                            text: "Share with…";
+                            enabled: root.form-team-share != "";
+                            clicked => {
+                                root.team-share(root.teams[root.team-index].name, root.form-team-share);
+                                root.form-team-share = "";
+                            }
+                        }
+                    }
+                    for share[idx] in root.team-shares : Rectangle {
+                        height: 28px;
+                        border-radius: 6px;
+                        background: #15181d;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 6px;
+                            spacing: 8px;
+                            Text {
+                                text: share.title;
+                                color: #9aa4b2;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            Text {
+                                text: share.detail;
+                                color: #6f7885;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                    if root.team-share-link != "" : VerticalLayout {
+                        spacing: 4px;
+                        Text {
+                            text: "This share link works once and is shown only now. Send it to that person; their Tailscale account accepts it and their machines then reach the team.";
+                            color: #9aa4b2;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                        LineEdit {
+                            text: root.team-share-link;
+                            read-only: true;
+                            min-height: root.field-height;
                         }
                     }
                     for invitation[idx] in root.team-invitations : Rectangle {

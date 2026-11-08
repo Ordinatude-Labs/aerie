@@ -1,6 +1,8 @@
 # 0040: The network is configured in the window, and a team is isolated by a tag
 
-Status: accepted. Supersedes the "one tailnet per team" half of ADR 0039.
+Status: accepted. Supersedes the "one tailnet per team" half of ADR 0039. The "one organisation
+tailnet isolated by a tag per team" decision is **superseded by [0041](0041-a-person-s-tailnet-a-team-s-tailnet-and-a-share-between-them.md)**;
+the wizard, the sealed credential, the generated name, the join code and its QR stand.
 
 Parent: [docs/README.md](../README.md).
 

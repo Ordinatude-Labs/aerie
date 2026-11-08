@@ -46,7 +46,8 @@ An ADR records one decision, its context, and its consequences. A decision that 
 | [0037](0037-the-window-changes-the-installations-provider.md) | The window changes the installation's provider, and the change is a loopback write | accepted |
 | [0038](0038-a-model-chosen-in-the-window-travels-in-a-header.md) | A model chosen in the window travels in a header, and a bot's instructions travel as a system turn | accepted |
 | [0039](0039-a-team-lives-on-its-own-tailnet.md) | A team lives on its own tailnet, and a peer is named and never addressed | accepted; the "one tailnet per team" half is superseded by 0040 |
-| [0040](0040-the-network-is-configured-in-the-window.md) | The network is configured in the window, and a team is isolated by a tag | accepted |
+| [0040](0040-the-network-is-configured-in-the-window.md) | The network is configured in the window, and a team is isolated by a tag | accepted; the tag half is superseded by 0041 |
+| [0041](0041-a-person-s-tailnet-a-team-s-tailnet-and-a-share-between-them.md) | A person's tailnet, a team's tailnet, and a share between them | accepted |
 
 ## Format
 

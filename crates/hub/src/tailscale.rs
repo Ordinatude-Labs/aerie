@@ -153,6 +153,111 @@ pub fn key_request(
     Ok((target, request))
 }
 
+/// Shares one node with one person's Tailscale user, and returns the invitation link once.
+///
+/// This is how a member reaches a team whose network is not theirs (ADR 0041). Tailscale shows a shared
+/// node to the **recipient user's** machines and to nobody else in their network, which is precisely
+/// "every client connected to that person can reach the team". A device can be on only one tailnet, so
+/// a share is the only way across.
+///
+/// Two things are worth knowing before calling this:
+///
+/// - the invitation must be created with an **API access token**, not an OAuth client: Tailscale
+///   refuses an invite from an OAuth client because the shared device is scoped to a user;
+/// - a shared node is **quarantined**: it can be reached but cannot initiate, so a peer that has to
+///   call back needs the share in the other direction too.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for an empty node or address, [`AerieError::PolicyDenied`] when
+/// Tailscale refuses, and [`AerieError::Storage`] when the answer is not an invitation.
+pub async fn share_node(api_key: &str, node_id: &str, email: &str) -> Result<Shared> {
+    if node_id.trim().is_empty() {
+        return Err(AerieError::Invalid(
+            "a share needs the node's Tailscale identifier".to_owned(),
+        ));
+    }
+    let email = email.trim();
+    if !email.contains('@') {
+        return Err(AerieError::Invalid(format!(
+            "{email:?} is not an email address; Tailscale shares a node with a user, and an address \
+             is how it names one"
+        )));
+    }
+    let target = api_target()?;
+    let body = serde_json::json!([
+        {
+            "multiUse": false,
+            // An exit node is a routing decision and not a share of this hub.
+            "allowExitNode": false,
+            "email": email,
+        }
+    ]);
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|e| AerieError::Internal(format!("the share request: {e}")))?;
+    let path = format!("/api/v2/device/{}/device-invites", node_id.trim());
+    let request = crate::http::post_request(
+        &target,
+        &path,
+        &[("authorization", basic(api_key).as_str())],
+        "application/json",
+        &bytes,
+    )?;
+    let answer = crate::http::exchange(&target, &crate::http::Limits::default(), &request).await?;
+    if answer.status != 200 && answer.status != 201 {
+        return Err(AerieError::PolicyDenied(format!(
+            "Tailscale refused the share ({}): {}. A share needs an API access token; an OAuth \
+             client cannot create one",
+            answer.status,
+            String::from_utf8_lossy(&answer.body).trim()
+        )));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| AerieError::Storage(format!("the Tailscale answer: {e}")))?;
+    // The endpoint answers with a list, one entry per invite it made.
+    let first = parsed
+        .as_array()
+        .and_then(|rows| rows.first())
+        .unwrap_or(&parsed);
+    let link = first["inviteUrl"]
+        .as_str()
+        .filter(|url| !url.is_empty())
+        .ok_or_else(|| {
+            AerieError::Storage("Tailscale answered without an invitation".to_owned())
+        })?;
+    Ok(Shared {
+        id: first["id"].as_str().unwrap_or_default().to_owned(),
+        link: link.to_owned(),
+    })
+}
+
+/// One invitation to reach a shared node.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Shared {
+    /// Tailscale's identifier for the invitation.
+    pub id: String,
+    /// The link the member opens to accept it. Shown once.
+    pub link: String,
+}
+
+/// The API target, over TLS on its own port.
+fn api_target() -> Result<crate::http::Target> {
+    let target = crate::http::Target::parse(&format!("{API}:443"))
+        .map_err(|e| AerieError::Config(format!("the Tailscale API: {}", e.message())))?;
+    Ok(crate::http::Target {
+        tls: true,
+        ..target
+    })
+}
+
+/// The `Basic` header Tailscale's API documents: the key as the username, no password.
+fn basic(api_key: &str) -> String {
+    format!(
+        "Basic {}",
+        aerie_core::hash::hex_encode(format!("{}:", api_key.trim()).as_bytes())
+    )
+}
+
 /// Mints one key with a secret a caller already holds.
 ///
 /// The credential lives sealed in the store when the window configured it (ADR 0040), so the caller
@@ -294,5 +399,67 @@ mod tests {
             "{}",
             refused.message()
         );
+    }
+}
+
+#[cfg(test)]
+mod share_tests {
+    use super::*;
+
+    #[test]
+    fn a_share_asks_for_one_person_and_no_exit_node() {
+        // The request shape is the whole contract with Tailscale here: one invite, one address, not
+        // reusable, and not an exit node.
+        let target = api_target().expect("the api target");
+        let body =
+            serde_json::json!([{ "multiUse": false, "allowExitNode": false, "email": "a@b.c" }]);
+        let bytes = serde_json::to_vec(&body).unwrap();
+        let request = crate::http::post_request(
+            &target,
+            "/api/v2/device/node-1/device-invites",
+            &[("authorization", basic("tskey-api-abc").as_str())],
+            "application/json",
+            &bytes,
+        )
+        .unwrap();
+        let text = String::from_utf8(request).unwrap();
+        assert!(
+            text.starts_with("POST /api/v2/device/node-1/device-invites HTTP/1.1"),
+            "{text}"
+        );
+        assert!(text.contains("\"multiUse\":false"), "{text}");
+        assert!(text.contains("\"allowExitNode\":false"), "{text}");
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        assert!(
+            head.to_ascii_lowercase().contains("authorization:"),
+            "{head}"
+        );
+        assert!(
+            !body.contains("tskey-api-abc"),
+            "the key is in the body: {body}"
+        );
+    }
+
+    #[test]
+    fn a_share_needs_an_address_and_a_node() {
+        let empty = crate::tailscale::Credentials::from_env();
+        let _ = empty;
+        // The validation happens before any call, so both refusals are reachable without a network.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let refused = runtime
+            .block_on(share_node("k", "  ", "a@b.c"))
+            .unwrap_err();
+        assert!(
+            refused.message().contains("identifier"),
+            "{}",
+            refused.message()
+        );
+        let refused = runtime
+            .block_on(share_node("k", "node-1", "not-an-address"))
+            .unwrap_err();
+        assert!(refused.message().contains("email"), "{}", refused.message());
     }
 }

@@ -487,6 +487,117 @@ pub async fn ensure_device(pool: &AnyPool, seed: &str) -> Result<Device> {
     })
 }
 
+/// Records the node a team shares with its members.
+///
+/// The team's own tailnet holds this node; a member's machine reaches it because the node has been
+/// shared with that member's Tailscale user (ADR 0041). One node per team is enough, because a shared
+/// node is reachable by FQDN from every machine the recipient uses.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for an empty node, and [`AerieError::Storage`] when the row cannot be
+/// written.
+pub async fn set_team_node(
+    pool: &AnyPool,
+    team_id: &str,
+    node_id: &str,
+    dns_name: &str,
+) -> Result<()> {
+    if node_id.trim().is_empty() {
+        return Err(AerieError::Invalid(
+            "a team node needs Tailscale's device identifier".to_owned(),
+        ));
+    }
+    let now = now_unix();
+    sqlx::query(
+        "INSERT INTO tailnet_team_nodes (id, team_id, node_id, dns_name, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $5) \
+         ON CONFLICT(team_id) DO UPDATE SET node_id = excluded.node_id, \
+         dns_name = excluded.dns_name, updated_at = excluded.updated_at",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(team_id)
+    .bind(node_id.trim())
+    .bind(dns_name.trim())
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// The node a team shares, or `None` when the team has no network of its own yet.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the row cannot be read.
+pub async fn team_node(pool: &AnyPool, team_id: &str) -> Result<Option<(String, String)>> {
+    let row = sqlx::query("SELECT node_id, dns_name FROM tailnet_team_nodes WHERE team_id = $1")
+        .bind(team_id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(row.as_ref().map(|row| {
+        (
+            row.get::<String, _>("node_id"),
+            row.get::<String, _>("dns_name"),
+        )
+    }))
+}
+
+/// Records that a team's node was shared with one member's Tailscale user.
+///
+/// The invitation link is *not* stored: it is a bearer token for a node, so it is handed to the caller
+/// once and the row keeps Tailscale's invitation identifier only.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the row cannot be written.
+pub async fn record_share(
+    pool: &AnyPool,
+    team_id: &str,
+    node_id: &str,
+    email: &str,
+    invite_id: &str,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO tailnet_shares (id, team_id, node_id, email, invite_id, created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6) \
+         ON CONFLICT(team_id, email) DO UPDATE SET node_id = excluded.node_id, \
+         invite_id = excluded.invite_id",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(team_id)
+    .bind(node_id)
+    .bind(email.trim().to_ascii_lowercase())
+    .bind(invite_id)
+    .bind(now_unix())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// The members a team's node has been shared with, and whether they accepted.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the rows cannot be read.
+pub async fn shares(pool: &AnyPool, team_id: &str) -> Result<Vec<(String, bool)>> {
+    let rows = sqlx::query(
+        "SELECT email, accepted_at FROM tailnet_shares WHERE team_id = $1 ORDER BY email",
+    )
+    .bind(team_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|row| {
+            (
+                row.get::<String, _>("email"),
+                row.get::<Option<i64>, _>("accepted_at").is_some(),
+            )
+        })
+        .collect())
+}
+
 /// Sets a team's tag, which is the name the policy fragment grants its machines.
 ///
 /// # Errors
@@ -819,5 +930,75 @@ mod tests {
             "{fragment}"
         );
         assert!(!fragment.contains("tag:aerie-team-other"), "{fragment}");
+    }
+
+    #[tokio::test]
+    async fn a_team_shares_one_node_with_each_member() {
+        let store = store().await;
+        let owner = crate::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let team = crate::teams::create(store.pool(), "Lab", "lab", &owner.user_id.to_string())
+            .await
+            .unwrap();
+        set_team_node(store.pool(), &team, "node-1", "hub.lab.ts.net")
+            .await
+            .unwrap();
+        let (node, dns) = team_node(store.pool(), &team).await.unwrap().unwrap();
+        assert_eq!(node, "node-1");
+        assert_eq!(dns, "hub.lab.ts.net");
+        // A second write replaces the node rather than adding another: a team has one.
+        set_team_node(store.pool(), &team, "node-2", "hub2.lab.ts.net")
+            .await
+            .unwrap();
+        assert_eq!(
+            team_node(store.pool(), &team).await.unwrap().unwrap().0,
+            "node-2"
+        );
+
+        record_share(
+            store.pool(),
+            &team,
+            "node-2",
+            "Alice@Example.com",
+            "invite-1",
+        )
+        .await
+        .unwrap();
+        let shared = shares(store.pool(), &team).await.unwrap();
+        assert_eq!(shared.len(), 1);
+        assert_eq!(
+            shared[0].0, "alice@example.com",
+            "the address is normalised"
+        );
+        assert!(!shared[0].1, "nothing has been accepted yet");
+        // Sharing again with the same address updates rather than duplicating: one member, one node.
+        record_share(
+            store.pool(),
+            &team,
+            "node-2",
+            "alice@example.com",
+            "invite-2",
+        )
+        .await
+        .unwrap();
+        assert_eq!(shares(store.pool(), &team).await.unwrap().len(), 1);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_team_node_needs_an_identifier() {
+        let store = store().await;
+        let owner = crate::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let team = crate::teams::create(store.pool(), "Lab", "lab", &owner.user_id.to_string())
+            .await
+            .unwrap();
+        assert!(
+            set_team_node(store.pool(), &team, "  ", "").await.is_err(),
+            "an empty node id was accepted"
+        );
+        store.close().await;
     }
 }

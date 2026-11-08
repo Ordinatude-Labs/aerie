@@ -1310,6 +1310,25 @@ pub struct TeamInfo {
     pub invitations: Vec<(String, String, i64)>,
     /// The network the team lives on, when it has one.
     pub tailnet: String,
+    /// The node members reach, when the team has recorded one.
+    pub node: String,
+    /// The name that node answers to.
+    pub node_name: String,
+    /// Who the node is shared with, and whether they accepted.
+    pub shares: Vec<(String, bool)>,
+}
+
+impl TeamInfo {
+    /// The team's place on its own network, in the shape the network route reports it.
+    #[must_use]
+    pub fn network(&self) -> TeamNetwork {
+        TeamNetwork {
+            name: self.name.clone(),
+            node: self.node.clone(),
+            dns_name: self.node_name.clone(),
+            shares: self.shares.clone(),
+        }
+    }
 }
 
 /// Reads the teams and who is in them.
@@ -1335,9 +1354,10 @@ pub async fn teams(address: &str) -> Result<Vec<TeamInfo>> {
 pub struct IssuedInvitation {
     /// The link that joins the team. Shown once.
     pub token: String,
-    /// The Tailscale auth key that joins the team's network, when it has one. Shown once.
-    pub auth_key: String,
-    /// The network's DNS suffix, for the sentence that explains the key.
+    /// The team's node on its own network, when it has one. The person who accepts reaches the team
+    /// because that node has been shared with them (ADR 0041), not because the link carries a key.
+    pub node: String,
+    /// The node's fully-qualified name, which is what they paste.
     pub dns_name: String,
 }
 
@@ -1426,7 +1446,7 @@ async fn post_team(
                 .as_str()
                 .unwrap_or_default()
                 .to_owned(),
-            auth_key: parsed["tailnet"]["auth_key"]
+            node: parsed["tailnet"]["node"]
                 .as_str()
                 .unwrap_or_default()
                 .to_owned(),
@@ -1462,6 +1482,28 @@ fn teams_in(body: &serde_json::Value) -> Vec<TeamInfo> {
                         })
                         .unwrap_or_default(),
                     tailnet: row["tailnet"].as_str().unwrap_or_default().to_owned(),
+                    node: row["network"]["node"]["id"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    node_name: row["network"]["node"]["dns_name"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    shares: row["network"]["shares"]
+                        .as_array()
+                        .map(|shares| {
+                            shares
+                                .iter()
+                                .map(|share| {
+                                    (
+                                        share["email"].as_str().unwrap_or_default().to_owned(),
+                                        share["accepted"].as_bool().unwrap_or(false),
+                                    )
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
                     invitations: row["invitations"]
                         .as_array()
                         .map(|list| {
@@ -1576,15 +1618,17 @@ pub struct NetworkInfo {
     pub device_name: String,
 }
 
-/// One team's place on the network: the tag that separates it and the policy that enforces it.
+/// One team's place on the network: the node it shares and who it has been shared with.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TeamNetwork {
     /// The team's name.
     pub name: String,
-    /// The tag its machines carry.
-    pub tag: String,
-    /// The policy fragment a person pastes into the tailnet, or that the hub appends.
-    pub policy: String,
+    /// The node members reach, when the team has recorded one.
+    pub node: String,
+    /// The name that node answers to.
+    pub dns_name: String,
+    /// The members the node has been shared with, and whether they accepted.
+    pub shares: Vec<(String, bool)>,
 }
 
 /// Reads the network: what is configured, the name of this machine, and each team's tag.
@@ -1610,19 +1654,38 @@ pub async fn network(address: &str) -> Result<(NetworkInfo, Vec<TeamNetwork>)> {
         label: text(&parsed["label"]),
         device_name: text(&parsed["device_name"]),
     };
-    let teams = parsed["teams"]
+    Ok((info, network_teams_in(&parsed)))
+}
+
+/// Reads every team's place on the network out of a network answer.
+fn network_teams_in(parsed: &serde_json::Value) -> Vec<TeamNetwork> {
+    let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_owned();
+    parsed["teams"]
         .as_array()
         .map(|rows| {
             rows.iter()
                 .map(|row| TeamNetwork {
                     name: text(&row["name"]),
-                    tag: text(&row["tag"]),
-                    policy: text(&row["policy"]),
+                    node: text(&row["node"]["id"]),
+                    dns_name: text(&row["node"]["dns_name"]),
+                    shares: row["shares"]
+                        .as_array()
+                        .map(|shares| {
+                            shares
+                                .iter()
+                                .map(|share| {
+                                    (
+                                        text(&share["email"]),
+                                        share["accepted"].as_bool().unwrap_or(false),
+                                    )
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
                 })
                 .collect()
         })
-        .unwrap_or_default();
-    Ok((info, teams))
+        .unwrap_or_default()
 }
 
 /// A join code, and the network it joins.
@@ -1636,11 +1699,12 @@ pub struct JoinCode {
     pub dns_name: String,
 }
 
-/// One change to the network, and the code it issued when it made one.
+/// One change to the network, and whatever it issued.
 ///
-/// `action` is `configure`, `join`, `team-tag`, or `code`. The body fields are named for the action:
-/// `configure` takes a client id, a secret, and a suffix; `join` takes a code; `team-tag` takes a
-/// team; `code` takes nothing.
+/// `action` is `configure`, `join`, `team-node`, `share`, or `code`. The body fields are named for the
+/// action: `configure` takes a client id, a secret, and a suffix; `join` takes a code; `team-node`
+/// takes a team, the node's identifier, and its name; `share` takes a team and the email it is shared
+/// with; `code` takes nothing.
 ///
 /// # Errors
 ///
@@ -1650,21 +1714,17 @@ pub struct JoinCode {
 pub async fn save_network(
     address: &str,
     action: &str,
-    client_id: &str,
-    secret: &str,
-    dns_name: &str,
-    tailnet: &str,
-    code: &str,
-    team: &str,
-) -> Result<Option<JoinCode>> {
+    fields: &NetworkFields,
+) -> Result<NetworkChange> {
     let body = serde_json::json!({
         "action": action,
-        "client_id": client_id,
-        "secret": secret,
-        "dns_name": dns_name,
-        "tailnet": tailnet,
-        "code": code,
-        "team": team,
+        "client_id": fields.client_id,
+        "secret": fields.secret,
+        "dns_name": fields.dns_name,
+        "tailnet": fields.tailnet,
+        "code": fields.code,
+        "team": fields.team,
+        "email": fields.email,
     });
     let bytes = serde_json::to_vec(&body)
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the network: {e}")))?;
@@ -1686,16 +1746,59 @@ pub async fn save_network(
     }
     let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
         .map_err(|e| aerie_core::AerieError::Storage(format!("the network answer: {e}")))?;
+    Ok(NetworkChange {
+        code: join_code_in(&parsed),
+        share: parsed["share"]["link"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        teams: network_teams_in(&parsed),
+    })
+}
+
+/// The values a network change names. Each action reads the ones it needs, so a field left empty is
+/// simply not part of that change.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct NetworkFields {
+    /// The OAuth client id, for `configure`.
+    pub client_id: String,
+    /// The OAuth client secret, for `configure`.
+    pub secret: String,
+    /// A DNS suffix, for `configure`, a join, or a team node.
+    pub dns_name: String,
+    /// The network a credential names, for `configure`.
+    pub tailnet: String,
+    /// A join code or a node identifier, for `join` and `team-node`.
+    pub code: String,
+    /// The team by name or slug, for `team-node` and `share`.
+    pub team: String,
+    /// The Tailscale account a node is shared with, for `share`.
+    pub email: String,
+}
+
+/// What a network change gave back: the fresh state, and any one-time value it issued.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct NetworkChange {
+    /// A join code, when the change minted one.
+    pub code: Option<JoinCode>,
+    /// The link that shares a team's node with one person, when the change made one.
+    pub share: String,
+    /// Every team and its place on the network, so the window does not have to read again.
+    pub teams: Vec<TeamNetwork>,
+}
+
+/// Reads the join code out of a network answer, if it has one.
+fn join_code_in(parsed: &serde_json::Value) -> Option<JoinCode> {
     let key = parsed["code"]["key"].as_str().unwrap_or_default();
     if key.is_empty() {
-        return Ok(None);
+        return None;
     }
-    Ok(Some(JoinCode {
+    Some(JoinCode {
         key: key.to_owned(),
         expires_at: parsed["code"]["expires_at"].as_i64().unwrap_or(0),
         dns_name: parsed["code"]["dns_name"]
             .as_str()
             .unwrap_or_default()
             .to_owned(),
-    }))
+    })
 }

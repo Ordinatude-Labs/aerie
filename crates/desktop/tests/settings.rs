@@ -501,8 +501,9 @@ async fn a_team_is_joined_with_a_link_that_works_once() {
         .expect("the invitation is made");
     let token = issued.token;
     assert!(!token.is_empty(), "the invitation returns its token once");
-    // A team with no tailnet issues no network key: there is no network to join.
-    assert!(issued.auth_key.is_empty());
+    // An invitation carries no key. A machine is on one network at a time (ADR 0041), so a team is
+    // reached by sharing its node with the person, not by moving their machine onto it.
+    assert!(issued.node.is_empty(), "a team with no node has no name");
     assert_eq!(teams[0].invitations.len(), 1);
     assert!(
         !format!("{teams:?}").contains(&token),
@@ -556,12 +557,12 @@ async fn the_network_is_configured_from_the_window_and_names_this_machine() {
     hub::save_network(
         &running.address,
         "configure",
-        "client-1",
-        "hunter2",
-        "Lab.TS.net",
-        "",
-        "",
-        "",
+        &hub::NetworkFields {
+            client_id: "client-1".to_owned(),
+            secret: "hunter2".to_owned(),
+            dns_name: "Lab.TS.net".to_owned(),
+            ..hub::NetworkFields::default()
+        },
     )
     .await
     .expect("the credential is recorded");
@@ -581,7 +582,10 @@ async fn the_network_is_configured_from_the_window_and_names_this_machine() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_team_gets_a_tag_and_a_policy_that_isolates_it() {
+async fn a_team_records_the_node_its_members_reach() {
+    // A team has a network of its own, and one node is the way in (ADR 0041). The identifier comes
+    // off the owner's own Tailscale console, so it is recorded rather than derived; a team with no
+    // node is a team on one machine, which is a real deployment.
     let scratch = Scratch::new("network-team");
     let (base_url, _seen) = start_provider("unused").await;
     let running = started(&scratch, &base_url, "sk-one").await;
@@ -589,6 +593,23 @@ async fn a_team_gets_a_tag_and_a_policy_that_isolates_it() {
         .await
         .expect("the team is created");
     assert_eq!(teams.len(), 1);
+    assert!(
+        teams[0].node.is_empty(),
+        "a new team has no node until somebody records one"
+    );
+
+    hub::save_network(
+        &running.address,
+        "team-node",
+        &hub::NetworkFields {
+            team: "Lab Crew".to_owned(),
+            code: "n123ABC".to_owned(),
+            dns_name: "hub.lab.ts.net".to_owned(),
+            ..hub::NetworkFields::default()
+        },
+    )
+    .await
+    .expect("the node is recorded");
 
     let (_, network) = hub::network(&running.address)
         .await
@@ -597,12 +618,75 @@ async fn a_team_gets_a_tag_and_a_policy_that_isolates_it() {
         .iter()
         .find(|team| team.name == "Lab Crew")
         .expect("the team is listed on the network");
-    assert_eq!(team.tag, "aerie-team-lab-crew");
+    assert_eq!(team.node, "n123ABC");
+    assert_eq!(team.dns_name, "hub.lab.ts.net");
+    assert!(team.shares.is_empty(), "nobody has been given the node yet");
+
+    // The teams route carries the same place, because the Teams panel draws from it.
+    let teams = hub::teams(&running.address)
+        .await
+        .expect("the list answers");
+    assert_eq!(teams[0].node, "n123ABC");
+    assert_eq!(teams[0].node_name, "hub.lab.ts.net");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sharing_a_team_node_needs_a_credential_and_says_so() {
+    let scratch = Scratch::new("network-share");
+    let (base_url, _seen) = start_provider("unused").await;
+    let running = started(&scratch, &base_url, "sk-one").await;
+    hub::save_team(&running.address, "create", "", "", "Lab Crew")
+        .await
+        .expect("the team is created");
+
+    // A team with no node has nothing to share, and the refusal names the missing step rather than
+    // asking Tailscale about a node that does not exist.
+    let refused = hub::save_network(
+        &running.address,
+        "share",
+        &hub::NetworkFields {
+            team: "Lab Crew".to_owned(),
+            email: "someone@example.com".to_owned(),
+            ..hub::NetworkFields::default()
+        },
+    )
+    .await
+    .expect_err("a team with no node was shared");
     assert!(
-        team.policy
-            .contains("\"dst\": [\"tag:aerie-team-lab-crew\"]"),
-        "the fragment grants the tag only to itself: {}",
-        team.policy
+        refused.message().to_lowercase().contains("node"),
+        "{}",
+        refused.message()
+    );
+
+    hub::save_network(
+        &running.address,
+        "team-node",
+        &hub::NetworkFields {
+            team: "Lab Crew".to_owned(),
+            code: "n123ABC".to_owned(),
+            dns_name: "hub.lab.ts.net".to_owned(),
+            ..hub::NetworkFields::default()
+        },
+    )
+    .await
+    .expect("the node is recorded");
+
+    // Sharing is Tailscale's call, so with no credential it is a refusal that names the credential.
+    let refused = hub::save_network(
+        &running.address,
+        "share",
+        &hub::NetworkFields {
+            team: "Lab Crew".to_owned(),
+            email: "someone@example.com".to_owned(),
+            ..hub::NetworkFields::default()
+        },
+    )
+    .await
+    .expect_err("a node was shared with no credential");
+    assert!(
+        refused.message().to_lowercase().contains("credential"),
+        "{}",
+        refused.message()
     );
 }
 
@@ -611,7 +695,7 @@ async fn a_join_code_with_no_credential_is_refused_and_says_why() {
     let scratch = Scratch::new("network-code");
     let (base_url, _seen) = start_provider("unused").await;
     let running = started(&scratch, &base_url, "sk-one").await;
-    let refused = hub::save_network(&running.address, "code", "", "", "", "", "", "")
+    let refused = hub::save_network(&running.address, "code", &hub::NetworkFields::default())
         .await
         .expect_err("a code was made with no credential");
     assert!(

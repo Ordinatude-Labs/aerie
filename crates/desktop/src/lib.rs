@@ -313,12 +313,11 @@ fn wire_setup(window: &AppWindow, data_dir: &Path, slot: &Arc<Mutex<Embedded>>) 
                 let outcome = block_on(hub::save_network(
                     &address,
                     "configure",
-                    "",
-                    &credential,
-                    &dns,
-                    "",
-                    "",
-                    "",
+                    &hub::NetworkFields {
+                        secret: credential.clone(),
+                        dns_name: dns.clone(),
+                        ..hub::NetworkFields::default()
+                    },
                 ));
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(window) = weak.upgrade() else {
@@ -331,7 +330,7 @@ fn wire_setup(window: &AppWindow, data_dir: &Path, slot: &Arc<Mutex<Embedded>>) 
                                 format!("Credential recorded for {dns}.").into(),
                             );
                             window.set_wizard_hint(
-                                "Recorded. Aerie mints single-use keys for the people you invite."
+                                "Recorded. Your own devices can reach each other through it; a team gets a network of its own."
                                     .into(),
                             );
                             window.set_wizard_message(slint::SharedString::default());
@@ -397,12 +396,11 @@ fn wire_setup(window: &AppWindow, data_dir: &Path, slot: &Arc<Mutex<Embedded>>) 
                         if let Err(error) = hub::save_network(
                             &address,
                             "configure",
-                            "",
-                            &credential,
-                            &tailnet_dns,
-                            "",
-                            "",
-                            "",
+                            &hub::NetworkFields {
+                                secret: credential.clone(),
+                                dns_name: tailnet_dns.clone(),
+                                ..hub::NetworkFields::default()
+                            },
                         )
                         .await
                         {
@@ -416,12 +414,11 @@ fn wire_setup(window: &AppWindow, data_dir: &Path, slot: &Arc<Mutex<Embedded>>) 
                         && let Err(error) = hub::save_network(
                             &address,
                             "join",
-                            "",
-                            "",
-                            &tailnet_dns,
-                            "",
-                            &join_code,
-                            "",
+                            &hub::NetworkFields {
+                                dns_name: tailnet_dns.clone(),
+                                code: join_code.clone(),
+                                ..hub::NetworkFields::default()
+                            },
                         )
                         .await
                     {
@@ -1116,12 +1113,12 @@ fn wire_workspace(
                 let outcome = block_on(hub::save_network(
                     &address,
                     "configure",
-                    &client_id,
-                    &secret,
-                    &dns_name,
-                    "",
-                    "",
-                    "",
+                    &hub::NetworkFields {
+                        client_id,
+                        secret,
+                        dns_name,
+                        ..hub::NetworkFields::default()
+                    },
                 ));
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(window) = weak.upgrade() else {
@@ -1156,23 +1153,30 @@ fn wire_workspace(
             window.set_network_busy(true);
             let weak = weak.clone();
             std::thread::spawn(move || {
-                let outcome = block_on(hub::save_network(&address, "code", "", "", "", "", "", ""));
+                let outcome = block_on(hub::save_network(
+                    &address,
+                    "code",
+                    &hub::NetworkFields::default(),
+                ));
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(window) = weak.upgrade() else {
                         return;
                     };
                     window.set_network_busy(false);
                     match outcome {
-                        Ok(Some(code)) => {
-                            let command = format!("tailscale up --auth-key={}", code.key);
-                            paint_code(&window, &code.key, &command);
-                            window.set_network_message(
-                                "A join code is made once and expires; it is not stored.".into(),
-                            );
-                        }
-                        Ok(None) => window.set_network_message(
-                            "The hub made no code; check the credential.".into(),
-                        ),
+                        Ok(changed) => match changed.code {
+                            Some(code) => {
+                                let command = format!("tailscale up --auth-key={}", code.key);
+                                paint_code(&window, &code.key, &command);
+                                window.set_network_message(
+                                    "A join code is made once and expires; it is not stored."
+                                        .into(),
+                                );
+                            }
+                            None => window.set_network_message(
+                                "The hub made no code; check the credential.".into(),
+                            ),
+                        },
                         Err(error) => window.set_network_message(error.message().into()),
                     }
                 });
@@ -1247,17 +1251,6 @@ fn wire_workspace(
                             // The one time the link is in the window. A redraw does not repeat it,
                             // because the hub has only its hash.
                             window.set_team_token(issued.token.into());
-                            window.set_team_network_key(issued.auth_key.clone().into());
-                            if !issued.auth_key.is_empty()
-                                && let Ok(rendered) = qr::render(&issued.auth_key, 3)
-                            {
-                                window.set_team_code_qr(rendered.image);
-                            }
-                            window.set_team_network(if issued.dns_name.is_empty() {
-                                slint::SharedString::default()
-                            } else {
-                                format!("Network: {}", issued.dns_name).into()
-                            });
                             window.set_teams_message("Invitation created. It works once.".into());
                         }
                         Err(error) => window.set_teams_message(error.message().into()),
@@ -1348,7 +1341,111 @@ fn wire_workspace(
         }
     });
 
+    // A team's own network: recording the node members reach, and sharing it with one person.
+    // Both go through the network route, because that is where a machine's place on a network lives;
+    // a share is per person and per team, so the team names itself in the change.
+    window.on_team_set_node({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let teams_cache = Arc::clone(&teams_cache);
+        move |team, node, dns_name| {
+            save_network_change(
+                &weak,
+                &slot,
+                &teams_cache,
+                "team-node",
+                team.as_str(),
+                node.as_str(),
+                dns_name.as_str(),
+            );
+        }
+    });
+    window.on_team_share({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let teams_cache = Arc::clone(&teams_cache);
+        move |team, email| {
+            save_network_change(
+                &weak,
+                &slot,
+                &teams_cache,
+                "share",
+                team.as_str(),
+                "",
+                email.as_str(),
+            );
+        }
+    });
+
     let _ = data_dir;
+}
+
+/// Sends one change to a team's place on the network, and paints what came back.
+///
+/// `node` is the identifier for `team-node`; `dns_name` carries the node's name there and the email a
+/// node is shared with for `share`. The share link is shown once, after the redraw that would
+/// otherwise clear it.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn save_network_change(
+    weak: &slint::Weak<AppWindow>,
+    slot: &Arc<Mutex<Embedded>>,
+    cache: &Arc<Mutex<Vec<hub::TeamInfo>>>,
+    action: &str,
+    team: &str,
+    node: &str,
+    dns_name: &str,
+) {
+    let address = slot.lock().expect("the address lock").address.clone();
+    if address.is_empty() {
+        return;
+    }
+    let weak = weak.clone();
+    let cache = Arc::clone(cache);
+    let action = action.to_owned();
+    let team = team.to_owned();
+    let node = node.to_owned();
+    let dns_name = dns_name.to_owned();
+    std::thread::spawn(move || {
+        let fields = if action == "share" {
+            hub::NetworkFields {
+                team,
+                email: dns_name,
+                ..hub::NetworkFields::default()
+            }
+        } else {
+            hub::NetworkFields {
+                team,
+                code: node,
+                dns_name,
+                ..hub::NetworkFields::default()
+            }
+        };
+        let outcome = block_on(async {
+            let changed = hub::save_network(&address, &action, &fields).await?;
+            // The teams route is what the panel draws from, and it carries the node and the shares,
+            // so a change is followed by one read rather than by patching the cached rows here.
+            let teams = hub::teams(&address).await?;
+            Ok::<_, aerie_core::AerieError>((changed, teams))
+        });
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            match outcome {
+                Ok((changed, teams)) => {
+                    *cache.lock().expect("the team cache") = teams.clone();
+                    let selected = window.get_team_index().try_into().unwrap_or(0);
+                    paint_teams(&window, &teams, selected);
+                    // After the redraw, because a redraw is what clears a one-time value.
+                    if !changed.share.is_empty() {
+                        window.set_team_share_link(changed.share.into());
+                    }
+                    window.set_teams_message(slint::SharedString::default());
+                }
+                Err(error) => window.set_teams_message(error.message().into()),
+            }
+        });
+    });
 }
 
 /// Sends one team change and paints the result, saying why when the hub refuses.
@@ -1470,17 +1567,37 @@ fn paint_teams(window: &AppWindow, teams: &[hub::TeamInfo], selected: usize) {
                 .collect()
         })
         .unwrap_or_default();
+    // The team's own network, which is one node shared with each person (ADR 0041).
+    let place = teams
+        .get(index)
+        .map(hub::TeamInfo::network)
+        .unwrap_or_default();
+    let shares: Vec<PanelRow> = place
+        .shares
+        .iter()
+        .map(|(email, accepted)| PanelRow {
+            title: email.clone().into(),
+            detail: if *accepted {
+                "accepted".into()
+            } else {
+                "waiting for them".into()
+            },
+        })
+        .collect();
+    window.set_team_node(place.node.into());
+    window.set_team_node_name(place.dns_name.into());
+    window.set_team_shares(slint::ModelRc::new(slint::VecModel::from(shares)));
     // A link belongs to the action that made it: any redraw means the person has moved on, and a
     // token left on screen is a token somebody else can read.
     window.set_team_token(slint::SharedString::default());
-    window.set_team_network_key(slint::SharedString::default());
+    window.set_team_share_link(slint::SharedString::default());
     window.set_teams(slint::ModelRc::new(slint::VecModel::from(rows)));
     window.set_team_index(i32::try_from(index).unwrap_or(0));
     window.set_team_members(slint::ModelRc::new(slint::VecModel::from(members)));
     window.set_team_invitations(slint::ModelRc::new(slint::VecModel::from(invitations)));
 }
 
-/// Draws the network's state: what is configured, this machine's name, and how many teams have a tag.
+/// Draws the network's state: what is configured, this machine's name, and how many teams have a node.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn paint_network(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
     let address = slot.lock().expect("the address lock").address.clone();
@@ -1491,9 +1608,12 @@ fn paint_network(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
         Ok((info, teams)) => {
             window.set_network_dns(info.dns_name.clone().into());
             window.set_network_client_id(info.client_id.into());
-            let tagged = teams.iter().filter(|team| !team.tag.is_empty()).count();
+            let networked = teams.iter().filter(|team| !team.node.is_empty()).count();
             let state = if info.configured {
-                format!("connected: {} · {} teams tagged", info.dns_name, tagged)
+                format!(
+                    "connected: {} · {networked} teams with a node",
+                    info.dns_name
+                )
             } else {
                 "no credential: teams work on this machine only".to_owned()
             };

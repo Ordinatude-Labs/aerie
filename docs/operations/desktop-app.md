@@ -184,44 +184,59 @@ over, which is what an invitation is.
 ### Reaching each other
 
 A team is partly about who can reach whom, and across machines that is a network question. The answer
-is **Tailscale**: one network for the organisation, and **one tag per team** inside it, so a team's
-machines can reach each other and nothing else (ADR 0040).
+is **Tailscale**, and there are two networks rather than one (ADR 0041): **yours**, which your own
+devices share, and **one per team**, which that team's machines share. Aerie hosts nothing; the only
+party in the middle is your own Tailscale account.
 
-**Configure it in Settings.** The Network section takes an OAuth client id, its secret, and the
-tailnet's DNS name. The secret is sealed with the installation's master key and never comes back; the
-section then says which network this machine is on and what its name is.
+**Reaching a team is a share, not a join.** Tailscale gives a device exactly one tailnet at a time, so
+a member's laptop cannot join the team's network without leaving your own — and leaving it would cut
+off your other clients. Instead the team names **one node** as its way in, and that node is **shared**
+with each member's Tailscale account. Once they accept, every machine on their network reaches it by
+its fully-qualified name. Five members, five shares; a share is per person because Tailscale's device
+invite names a person.
+
+**Configure your own network in Settings.** The Network section takes the credential and the tailnet's
+DNS name. The secret is sealed with the installation's master key and never comes back; the section
+then says which network this machine is on and what its name is.
 
 **The name is generated, the suffix is not.** At setup the hub picks a label — `aerie-3f9a` — and
 keeps it: the hostname is ours to choose, and `<label>.<suffix>` is the MagicDNS name once a suffix is
 configured. Before that the label is shown alone and the panel says the network is not configured
 rather than inventing a name.
 
-**A team is created with its tag and its policy.** Creating a team in Settings or in the wizard
-provisions `tag:aerie-team-<slug>` and generates the fragment that lets that tag reach only itself:
+**A team records its node.** Create a network for the team in your Tailscale console, join one machine
+to it, then paste that machine's node id (`n…`) and its MagicDNS name into **Team network** in Settings.
+The node is recorded rather than derived: the identifier belongs to Tailscale, and only the account that
+owns the network can read it. A team with no node is a team on one machine — shared vault, shared work,
+no network — and the panel says so.
 
-```json
-"tagOwners": { "tag:aerie-team-lab-crew": [] },
-"grants": [ { "src": ["tag:aerie-team-lab-crew"], "dst": ["tag:aerie-team-lab-crew"], "ip": ["*"] } ]
-```
+**Share it with a member.** `Share with…` takes a member's Tailscale account (an email) and makes the
+device invite with the sealed token. The link is shown **once**; send it to that person, they accept it
+in their own Tailscale account, and their machines reach the team from then on. Settings lists the
+shares it made and whether they were accepted. The invite API needs an API access token and refuses an
+OAuth client, which is why sharing and key-minting use different credentials.
 
-Paste it into the tailnet's policy file, or grant the hub `policy_file`. The window shows the fragment
-beside the team; nothing is applied to Tailscale behind your back.
+**A shared node is quarantined.** It is receive-only on the other side until that person's policy allows
+the traffic, and it answers by name and never by address — which is why a peer that carries a raw
+address is refused.
 
-**Join codes, and the QR.** `Make a join code` in Settings, or **Invite with a link** on a team, mints a
-Tailscale auth key: single use, pre-authorised, expiring, and shown **once** as text and as a QR. A
-phone's camera can read the QR — the Tailscale app cannot scan one to join, because it makes its own
-for login — and the desktop runs the line printed beside it:
+**Join codes, and the QR.** `Make a join code` in Settings mints a Tailscale auth key for the network
+this hub is on: single use, pre-authorised, expiring, and shown **once** as text and as a QR. A phone's camera can read the QR — the Tailscale app cannot scan one to
+join, because it makes its own for login — and the desktop runs the line printed beside it:
 
 ```bash
 tailscale up --auth-key=<the code>
 ```
 
+An **invitation** to a team carries no key (ADR 0041): it is the membership, and what it says about the
+network is where the team answers.
+
 **The hub never joins a machine for you.** That is the one thing it cannot do: `tailscale up` is on
 the machine, and a window that ran it would be changing the host's networking (ADR 0030).
 
-**The tailnet itself is Tailscale's.** Create it and the OAuth client in the Tailscale admin console;
-Tailscale has no API that creates a human tailnet. `AERIE_TAILSCALE_API_KEY` still works as an override
-for a server deployment.
+**The tailnets themselves are Tailscale's.** Create them and the credential in your own Tailscale admin
+console; Tailscale has no API that creates a human tailnet. `AERIE_TAILSCALE_API_KEY` still works as an
+override for a server deployment.
 
 **A peer is named, never addressed.** `aerie-hub peer pair` accepts `https://name[:port]` and refuses
 an address literal — a tailnet address changes under a re-imaged machine, a MagicDNS name does not —
