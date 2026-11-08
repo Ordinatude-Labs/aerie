@@ -123,9 +123,12 @@ pub async fn add(
     sealed_credential: &str,
     models: &[String],
 ) -> Result<String> {
-    validate(name, base_url, models)?;
+    // One stored shape, whichever writer this is: the CLI, the first-run page, and the window all
+    // end up here, and a URL that already ends in the path a client appends is a 404 waiting to
+    // happen (ADR 0042).
+    let base_url = clean_base_url(base_url);
+    validate(name, &base_url, models)?;
     let name = name.trim();
-    let base_url = base_url.trim();
     let existing: Option<String> = sqlx::query_scalar(
         "SELECT id FROM model_providers WHERE name = $1 AND \
          ((owner_user_id = $2) OR (owner_user_id IS NULL AND $2 IS NULL))",
@@ -339,7 +342,7 @@ pub async fn by_base_url(pool: &AnyPool, base_url: &str) -> Result<Option<Provid
         "SELECT id, owner_user_id, name, kind, base_url, allowed_models_json, enabled \
          FROM model_providers WHERE base_url = $1 AND enabled = 1 ORDER BY name, id LIMIT 1",
     )
-    .bind(base_url.trim().trim_end_matches('/'))
+    .bind(clean_base_url(base_url))
     .fetch_all(pool)
     .await?;
     match rows.first() {
@@ -672,6 +675,40 @@ mod tests {
         store.close().await;
     }
 
+    #[tokio::test]
+    async fn a_pasted_request_url_is_stored_as_a_base_whichever_writer_sent_it() {
+        // The window, the first run, and the CLI all end here, so the shape is enforced here rather
+        // than in three places that can disagree.
+        let store = Store::open_memory().await.unwrap();
+        add(
+            store.pool(),
+            None,
+            "pasted",
+            Kind::OpenAICompatible,
+            "https://api.example.com/v1/chat/completions",
+            "",
+            &models(),
+        )
+        .await
+        .unwrap();
+        let row = resolve(store.pool(), None, "pasted").await.unwrap();
+        assert_eq!(row.base_url, "https://api.example.com/v1");
+
+        update(
+            store.pool(),
+            None,
+            "pasted",
+            "https://api.example.com/v2/completions",
+            None,
+            &models(),
+        )
+        .await
+        .unwrap();
+        let row = resolve(store.pool(), None, "pasted").await.unwrap();
+        assert_eq!(row.base_url, "https://api.example.com/v2");
+        store.close().await;
+    }
+
     #[test]
     fn a_base_url_pasted_from_a_documentation_page_is_cut_back_to_the_base() {
         // The hub appends `/chat/completions` itself, so a URL that ends in it asks twice and every
@@ -756,7 +793,8 @@ pub async fn update(
     models: &[String],
 ) -> Result<()> {
     let name = name.trim();
-    validate(name, base_url, models)?;
+    let base_url = clean_base_url(base_url);
+    validate(name, &base_url, models)?;
     let models_json = serde_json::to_string(models)
         .map_err(|e| AerieError::Invalid(format!("the models are not a list: {e}")))?;
     let changed = match sealed_credential {
@@ -766,7 +804,7 @@ pub async fn update(
                  allowed_models_json = $3, updated_at = $4 \
                  WHERE name = $5 AND ((owner_user_id = $6) OR (owner_user_id IS NULL AND $6 IS NULL))",
             )
-            .bind(base_url.trim())
+            .bind(&base_url)
             .bind(sealed.trim())
             .bind(&models_json)
             .bind(now_unix())
@@ -781,7 +819,7 @@ pub async fn update(
                 "UPDATE model_providers SET base_url = $1, allowed_models_json = $2, updated_at = $3 \
                  WHERE name = $4 AND ((owner_user_id = $5) OR (owner_user_id IS NULL AND $5 IS NULL))",
             )
-            .bind(base_url.trim())
+            .bind(&base_url)
             .bind(&models_json)
             .bind(now_unix())
             .bind(name)

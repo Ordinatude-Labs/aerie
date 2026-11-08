@@ -39,6 +39,16 @@ turned off must not answer. The fallback exists for installations that predate t
 `updated_at` falls back to name order, which is arbitrary but deterministic and never a second
 disagreeing answer — there is only one function.
 
+**A stored row is repaired, and every writer normalises.** Fixing the write path is not enough for
+the installation that already holds `…/v1/chat/completions`: the row is what the router reads on every
+message, and a chat routed to it answers 404 no matter which provider the person chose. Migration `0105`
+cuts the path off the rows that are already stored, and `providers::add` and `providers::update` apply
+the same rule, so the CLI and the first run cannot write the shape the window now refuses.
+
+**A model two providers serve is answered by the chosen one.** `pin_for_model` turned a model name
+back into `(provider, model)` by taking the first enabled provider in **name order**, so a person
+picking a model from the window could have their message sent to a provider they had not chosen.
+
 **A base URL is stored in one shape: the part a client appends to.** `clean_base_url` trims, drops a
 trailing `/`, and cuts a trailing `/chat/completions` or `/completions`; both the first run and the
 window's save normalise with it before validating. One stored shape is better than a rule a person has

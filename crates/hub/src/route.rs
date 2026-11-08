@@ -80,16 +80,27 @@ pub async fn choose(
 /// stored, because "no model" is not something a person can act on.
 pub async fn pin_for_model(pool: &AnyPool, model: &str) -> Result<aerie_store::model_fit::Pin> {
     let providers = aerie_store::providers::all(pool).await?;
+    // A model two providers serve is answered by the one this installation chose, and only then by
+    // name order: the choice is the person's (ADR 0042), and a picker that quietly used the other
+    // provider sent the message to whichever row happened to sort first.
+    let chosen = aerie_store::providers::active(pool)
+        .await?
+        .map(|provider| provider.name);
+    let mut candidates: Vec<&aerie_store::providers::Provider> = providers
+        .iter()
+        .filter(|provider| provider.enabled && provider.models.iter().any(|served| served == model))
+        .collect();
+    candidates.sort_by_key(|provider| Some(&provider.name) != chosen.as_ref());
+    if let Some(provider) = candidates.first() {
+        return Ok(aerie_store::model_fit::Pin {
+            provider: provider.name.clone(),
+            model: model.to_owned(),
+        });
+    }
     let mut served: Vec<String> = Vec::new();
     for provider in &providers {
         if !provider.enabled {
             continue;
-        }
-        if provider.models.iter().any(|served| served == model) {
-            return Ok(aerie_store::model_fit::Pin {
-                provider: provider.name.clone(),
-                model: model.to_owned(),
-            });
         }
         served.extend(provider.models.iter().cloned());
     }
@@ -223,6 +234,40 @@ mod tests {
         .await
         .unwrap();
         (dir, store, user)
+    }
+
+    #[tokio::test]
+    async fn a_model_two_providers_serve_is_answered_by_the_one_that_was_chosen() {
+        // A pin is a model name, and a name is not unique across providers. `ORDER BY name` decided
+        // it, which quietly sent a picked model to a provider the person had not chosen (ADR 0042).
+        let (_dir, store, _user) = fixture().await;
+        // The installation's providers, because the installation's choice names one of those: a
+        // person's own provider is theirs, and the hub does not choose between them.
+        for name in ["aaa-other", "zzz-chosen"] {
+            aerie_store::providers::add(
+                store.pool(),
+                None,
+                name,
+                aerie_store::providers::Kind::OpenAICompatible,
+                "https://api.example/v1",
+                "sealed",
+                &["shared".to_owned()],
+            )
+            .await
+            .unwrap();
+        }
+        let first = pin_for_model(store.pool(), "shared").await.unwrap();
+        assert_eq!(first.provider, "aaa-other", "name order is the fallback");
+
+        aerie_store::settings::set_provider(store.pool(), "zzz-chosen")
+            .await
+            .unwrap();
+        let chosen = pin_for_model(store.pool(), "shared").await.unwrap();
+        assert_eq!(
+            chosen.provider, "zzz-chosen",
+            "the installation's choice answers a model two providers serve"
+        );
+        store.close().await;
     }
 
     #[tokio::test]

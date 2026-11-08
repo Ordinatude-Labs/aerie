@@ -4490,6 +4490,8 @@ notification channel, and where fuzzing runs — are decided in
 | 277 | The provider an installation answers with was chosen by **name order**, so a provider a person had just configured was silently ignored in favour of whichever name sorted first. | The choice is stored under the `provider` settings key and resolved in one function, `providers::active`, used by the embedded hub, the CLI, the admin page, and the window; a disabled provider clears the choice. ADR 0042. | 7.49.251 |
 | 278 | A base URL pasted from a provider's documentation (`…/v1/chat/completions`) was stored as typed, and the hub appends that path itself — so every request was a 404 that read like the endpoint was down. | `clean_base_url` cuts a trailing `/chat/completions` or `/completions` before validation and storage, on both the first run and the window's save. | 7.49.251 |
 | 279 | The Settings form was filled only when a row was clicked, so a window opening afresh showed an empty form beside a saved list and never said which provider was in use. | `GET /providers` reports `active`, the row reads "in use", and the form is filled from it on load. | 7.49.251 |
+| 280 | A provider row whose `base_url` already ended in `/chat/completions` was already stored, so fixing the write path left the 404 in place: the hub appended the path to it and every message answered `404 Not Found`. | Migration `0105` cuts the suffix off stored rows, and `providers::add`/`update` normalise for every writer. | 7.49.252 |
+| 281 | `pin_for_model` turned a model name into a provider by **name order** among enabled providers, so a model two providers serve was answered by the one that was not chosen. | The installation's chosen provider answers first; name order is the fallback when there is no choice. | 7.49.252 |
 | 263 | A provider's 404 reached the person as `{"detail":"Not Found"}` under their own prompt. | The window read only the OpenAI error shape and printed anything else whole, so a base URL that was missing its prefix produced a body with no sentence in it. Refusals are read by field name, bounded, and a 404 says that a provider's base URL usually ends in /v1. | 7.49.245 |
 | 264 | A peer could be paired by a tailnet address, which stops working when the machine is replaced. | `peer pair` accepted any endpoint, so a peer's identity was an address that Tailscale reassigns. It now requires https and a MagicDNS name, refuses address literals, and checks the name is inside the team's tailnet when one is recorded. | 7.49.245 |
 | 259 | Bots had no row and no surface, so the window's navigation was a set of tabs and a persona could not be named. | The product could not express "a different assistant" and nothing could be listed. `bots` is now a table with a name, a model (empty means the router chooses), instructions, and a switch, read and written from the window and from `aerie-hub bot`. | 7.49.242 |
@@ -12245,6 +12247,31 @@ The conversation is named by the client and the hub has no other name for it: th
 **The meter.** `context` (§7.49.236) could already estimate a conversation and say whether to compact; nothing displayed it. `paint_context` sets `chat-tokens` from `context::tokens` after every turn, and the line turns red at ninety percent of `chat-window` — the threshold at which the store's answer becomes `must`, so the colour and the rule agree. **The window is not stated anywhere yet**, so it defaults to zero and the line shows a count without a percentage. Drawing a percentage against a denominator this build invented would be a number that looks like a measurement and is not one; the honest surface until a model's window is recorded is the count, and the percentage appears by itself once something sets it.
 
 **What the evidence is.** The route has a test that queues two messages, lists them, steers one and reads the state back, and is refused with the two action names when it asks for an action that does not exist. The window's half is compile-checked and its logic is the store's tested logic: there is no automated test for a Slint property, and this build does not claim one. Driving a real window to look at a badge is not evidence that the badge is right; it is a test of the person's patience. The meter's arithmetic is `context`'s, which is tested.
+
+#### 7.49.252 The 404 that survived the fix
+
+§7.49.251 fixed which provider answers and how a URL is stored, and a message still answered
+`the endpoint answered 404: Not Found`. The person had restarted; the row had not changed.
+
+**A repaired write path does not repair a stored row.** The installation held a provider whose
+`base_url` was already `https://api.neuralwatt.com/v1/chat/completions`. The hub appends
+`/chat/completions` itself, so the request went to `…/v1/chat/completions/chat/completions`, which the
+provider answers with exactly `404 {"detail":"Not Found"}` — checked with `curl`, both paths. Saving
+through the window would have stored the right shape, but nobody was saving; the row was read on every
+message, by the router and by a pin. Migration `0105` cuts the suffix off the rows that are already
+there, and `providers::add` / `providers::update` normalise as well, so the CLI and the first run
+cannot write what the window now refuses.
+
+**And the pin gave the choice away.** A model name is not unique across providers, and `pin_for_model`
+turned one into `(provider, model)` by taking the first **enabled** provider in **name order**. A model
+both providers serve was therefore answered by whichever sorted first — the choice from §7.49.251
+applied to `auto` and not to a model picked from the window. The chosen provider is now preferred, and
+name order is what happens when there is no choice.
+
+**Checked on a copy of the real installation.** Opening it with the store's own code, which runs the
+migration: `AFTER default -> https://api.neuralwatt.com/v1`, `AFTER neuralwatt -> …/v1`,
+`ACTIVE Some(("neuralwatt", "https://api.neuralwatt.com/v1"))`. Both rows now address the same working
+endpoint, so a pin to a model only the older row serves also answers.
 
 #### 7.49.251 The settings that were there all along
 

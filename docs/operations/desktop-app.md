@@ -113,7 +113,8 @@ name order.
 
 **A base URL is stored as a base.** Paste `https://api.example.com/v1/chat/completions` and it is cut
 back to `https://api.example.com/v1`, because the hub appends the path itself: a stored URL that
-already ends in it asks twice and every message is a 404 that reads like the provider is down.
+already ends in it asks twice and every message is a 404 that reads like the provider is down
+(migration `0105` repairs rows that were stored before this rule).
 
 **Nothing is restarted.** A chat request from the window names `auto`, and the router reads the
 provider rows for every request, so the next message uses what was saved. The queue and the
