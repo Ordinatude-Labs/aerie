@@ -156,23 +156,25 @@ neither needs root.
 
 ## The icon
 
-The icon is the window's own mark, from `crates/desktop/ui/aerie.svg`: one SVG whose body is a token
-the window replaces per bot, installed here with the installation's blue filled in. One drawing, so
-the launcher and the window cannot disagree.
+The icon is the window's own mark, from `crates/desktop/ui/aerie.svg`: one SVG whose shell is three
+tones of a colour the window replaces per bot. One drawing, so the launcher and the window cannot
+disagree.
 
-It is installed to `hicolor/scalable/apps`, so every size a launcher asks for is the real artwork
-rather than a bitmap that blurs at 48 pixels. `build.sh` writes it into `dist/desktop` on every run,
-so the file is a build output and never a blob of unknown origin. To produce it by hand:
+The mark is 2:3 — a whole robot, not a glyph — and a launcher wants a square. `build.sh` wraps it in a
+tile on the panel colour with `installer/desktop/wrap-icon.py`, which also resolves the three tokens to
+the installation's blue. The result is installed to `hicolor/scalable/apps`, so every size a launcher
+asks for is the real artwork rather than a bitmap that blurs at 48 pixels. Both files are written into
+`dist/desktop` on every run, so they are build outputs and never blobs of unknown origin. To produce the
+icon by hand:
 
 ```bash
-sed -e 's/var(--body-shade)/#325c8b/g' \
-  -e 's/var(--body-deep)/#2a4e75/g' \
-  -e 's/var(--body)/#3b6ea5/g' \
-  crates/desktop/ui/aerie.svg >dist/desktop/aerie-desktop.svg
+python3 installer/desktop/wrap-icon.py \
+  crates/desktop/ui/aerie.svg dist/desktop/aerie-desktop.svg
 ```
 
-The three values are the tones `crates/desktop/src/icon.rs` computes for the installation's blue, so
-the launcher and the window are the same drawing in the same colours.
+The three tones it resolves are the ones `crates/desktop/src/icon.rs` computes — that file has a test
+asserting the exact values, so the two cannot drift apart silently. The script is Python standard
+library only, like the rest of the installer: no librsvg, no cairosvg, no system library.
 
 ## Checksums and the signature
 

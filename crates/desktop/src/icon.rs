@@ -206,6 +206,32 @@ mod tests {
     }
 
     #[test]
+    fn the_packaged_icon_uses_the_same_two_factors_as_the_window() {
+        // The launcher's icon is resolved by a Python script at package time and the window's by this
+        // module. They are two languages and one number: if they drift, the app icon and every bot
+        // icon are different colours in the same product, and nothing would say so.
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../installer/desktop/wrap-icon.py");
+        let source = std::fs::read_to_string(&script).expect("the packaging script is in the tree");
+        for (name, expected) in [("SHADE", SHADE_FACTOR), ("DEEP", DEEP_FACTOR)] {
+            let line = source
+                .lines()
+                .find(|line| line.trim_start().starts_with(&format!("{name} = ")))
+                .unwrap_or_else(|| panic!("wrap-icon.py has no {name}"));
+            let value: f32 = line
+                .trim_start()
+                .trim_start_matches(&format!("{name} = "))
+                .trim()
+                .parse()
+                .unwrap_or_else(|_| panic!("{name} in wrap-icon.py is not a number: {line}"));
+            assert!(
+                (value - expected).abs() < f32::EPSILON,
+                "{name} is {value} in wrap-icon.py and {expected} here"
+            );
+        }
+    }
+
+    #[test]
     fn the_two_shades_are_darker_than_the_body_and_still_a_colour() {
         // The artwork's own three tones are 0.84 and 0.71 of the shell, which is what makes it read
         // as round rather than as a flat sticker. The numbers here are the ones the packaged icon

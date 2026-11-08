@@ -55,6 +55,9 @@ become a silhouette. The colour is the *body* because that is what stays readabl
   column repaints on every change; the colours in use are a small closed set.
 - The packaging installs a **scalable** icon instead of a 256-pixel bitmap, so every launcher size is
   the real artwork. `installer/desktop/make-icon.py` is gone: it was the second drawing.
+- The mark is 2:3 and a launcher wants a square, so the square is a **wrapper**: a tile on the panel
+  colour with the mark centred in it, produced at package time from the same file. The artwork is
+  never cropped, stretched or padded on white, and there is still one drawing.
 - The tray names the installed icon, so the launcher and the tray are the same drawing.
 - The artwork is a trace, so its shapes are paths rather than interactive ones. That is why the colour
   lives in three tokens and not in one recolourable group.
