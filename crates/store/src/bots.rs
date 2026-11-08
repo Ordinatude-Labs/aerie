@@ -30,6 +30,14 @@ pub struct Bot {
     pub instructions: String,
     /// False once it is turned off. A disabled bot keeps its row and its conversations.
     pub enabled: bool,
+    /// The container image this bot's computer runs, or empty for the agent's default.
+    pub image: String,
+    /// `asleep`, `starting`, `awake`, or `stopped` (ADR 0045).
+    pub computer: String,
+    /// The container's identifier while it is awake, so a stop can remove the right one.
+    pub container_id: String,
+    /// When the computer woke, in Unix seconds.
+    pub started_at: Option<i64>,
     /// How it answers the privilege card: `ask` or `full` (ADR 0044, amended).
     ///
     /// It is a **preference**, not a grant: a bot in `full` still cannot do what the gate refuses, and
@@ -108,7 +116,8 @@ pub async fn add(pool: &AnyPool, name: &str, model: &str, instructions: &str) ->
 /// Returns [`AerieError::Storage`] when the rows cannot be read.
 pub async fn list(pool: &AnyPool) -> Result<Vec<Bot>> {
     let rows = sqlx::query(
-        "SELECT id, name, model, instructions, enabled, permissions FROM bots ORDER BY name, id",
+        "SELECT id, name, model, instructions, enabled, permissions, image, computer_state, \
+         container_id, computer_started_at FROM bots ORDER BY name, id",
     )
     .fetch_all(pool)
     .await?;
@@ -123,8 +132,8 @@ pub async fn list(pool: &AnyPool) -> Result<Vec<Bot>> {
 pub async fn resolve(pool: &AnyPool, name_or_id: &str) -> Result<Bot> {
     let name_or_id = name_or_id.trim();
     let row = sqlx::query(
-        "SELECT id, name, model, instructions, enabled, permissions FROM bots \
-         WHERE name = $1 OR id = $1",
+        "SELECT id, name, model, instructions, enabled, permissions, image, computer_state, \
+         container_id, computer_started_at FROM bots WHERE name = $1 OR id = $1",
     )
     .bind(name_or_id)
     .fetch_optional(pool)
@@ -243,6 +252,124 @@ pub async fn set_permissions(pool: &AnyPool, name: &str, mode: &str) -> Result<(
     Ok(())
 }
 
+impl Bot {
+    /// True when a tool call can exec into its computer.
+    #[must_use]
+    pub fn is_awake(&self) -> bool {
+        self.computer == AWAKE
+    }
+}
+
+/// The computer is running, and a tool call can exec into it.
+pub const AWAKE: &str = "awake";
+
+/// The computer is not running.
+pub const ASLEEP: &str = "asleep";
+
+/// A start has been asked for and has not answered yet.
+pub const STARTING: &str = "starting";
+
+/// It was stopped rather than never started.
+pub const STOPPED: &str = "stopped";
+
+/// Reads a computer state, or `None` when the text is not one.
+#[must_use]
+pub fn parse_computer(text: &str) -> Option<&'static str> {
+    match text.trim() {
+        "asleep" => Some(ASLEEP),
+        "starting" => Some(STARTING),
+        "awake" => Some(AWAKE),
+        "stopped" => Some(STOPPED),
+        _ => None,
+    }
+}
+
+/// Stores the image one bot's computer runs.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when no such bot exists.
+pub async fn set_image(pool: &AnyPool, name: &str, image: &str) -> Result<()> {
+    let changed =
+        sqlx::query("UPDATE bots SET image = $2, updated_at = $3 WHERE name = $1 OR id = $1")
+            .bind(name.trim())
+            .bind(image.trim())
+            .bind(now_unix())
+            .execute(pool)
+            .await?
+            .rows_affected();
+    if changed == 0 {
+        return Err(AerieError::NotFound(format!(
+            "no bot called {:?}",
+            name.trim()
+        )));
+    }
+    Ok(())
+}
+
+/// Stores the state of one bot's computer.
+///
+/// `container_id` and `started_at` are written with `awake` and cleared with sleeps: a stale
+/// identifier would make a stop remove a container that no longer exists, and a stale start time would
+/// say a computer had been awake since a run that ended.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a state that is not one of the four, and
+/// [`AerieError::NotFound`] when no such bot exists.
+pub async fn set_computer(
+    pool: &AnyPool,
+    name: &str,
+    state: &str,
+    container_id: &str,
+) -> Result<()> {
+    let Some(state) = parse_computer(state) else {
+        return Err(AerieError::Invalid(format!(
+            "{state:?} is not a computer state; use asleep, starting, awake, or stopped"
+        )));
+    };
+    let now = now_unix();
+    let started = (state == AWAKE).then_some(now);
+    let changed = sqlx::query(
+        "UPDATE bots SET computer_state = $2, container_id = $3, computer_started_at = $4, \
+         updated_at = $5 WHERE name = $1 OR id = $1",
+    )
+    .bind(name.trim())
+    .bind(state)
+    .bind(if state == AWAKE {
+        container_id.trim()
+    } else {
+        ""
+    })
+    .bind(started)
+    .bind(now)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if changed == 0 {
+        return Err(AerieError::NotFound(format!(
+            "no bot called {:?}",
+            name.trim()
+        )));
+    }
+    Ok(())
+}
+
+/// Every bot whose computer is awake, for a sweep that stops idle ones.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the rows cannot be read.
+pub async fn awake_computers(pool: &AnyPool) -> Result<Vec<Bot>> {
+    let rows = sqlx::query(
+        "SELECT id, name, model, instructions, enabled, permissions, image, computer_state, \
+         container_id, computer_started_at FROM bots WHERE computer_state = 'awake' ORDER BY name",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.iter().map(row_to_bot).collect())
+}
+
 /// Every bot whose preference answers its own requests, for the footer and the composer.
 ///
 /// # Errors
@@ -291,8 +418,8 @@ pub async fn set_enabled(pool: &AnyPool, name: &str, enabled: bool) -> Result<()
 /// Returns [`AerieError::Storage`] when the row cannot be read or written.
 pub async fn default_bot(pool: &AnyPool) -> Result<Bot> {
     let existing = sqlx::query(
-        "SELECT id, name, model, instructions, enabled, permissions FROM bots \
-         ORDER BY created_at, id LIMIT 1",
+        "SELECT id, name, model, instructions, enabled, permissions, image, computer_state, \
+         container_id, computer_started_at FROM bots ORDER BY created_at, id LIMIT 1",
     )
     .fetch_optional(pool)
     .await?;
@@ -313,6 +440,78 @@ fn row_to_bot(row: &sqlx::any::AnyRow) -> Bot {
         instructions: row.get::<String, _>("instructions"),
         enabled: row.get::<i64, _>("enabled") != 0,
         permissions: row.get::<String, _>("permissions"),
+        image: row.get::<String, _>("image"),
+        computer: row.get::<String, _>("computer_state"),
+        container_id: row.get::<String, _>("container_id"),
+        started_at: row.get::<Option<i64>, _>("computer_started_at"),
+    }
+}
+
+#[cfg(test)]
+mod computer_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_computer_is_asleep_until_it_is_spooled_up_and_stops_cleanly() {
+        // ADR 0045: the window shows which state the bot's computer is in, because "asleep" is the
+        // answer to half of "why did nothing happen".
+        let store = crate::Store::open_memory().await.unwrap();
+        let bot = default_bot(store.pool()).await.unwrap();
+        assert_eq!(bot.computer, ASLEEP);
+        assert!(!bot.is_awake());
+        assert!(
+            bot.image.is_empty(),
+            "the agent's default image until one is chosen"
+        );
+
+        set_image(store.pool(), &bot.name, "ghcr.io/example/dev:1")
+            .await
+            .unwrap();
+        set_computer(store.pool(), &bot.name, STARTING, "")
+            .await
+            .unwrap();
+        set_computer(store.pool(), &bot.name, AWAKE, "ctr-1")
+            .await
+            .unwrap();
+        let awake = resolve(store.pool(), &bot.name).await.unwrap();
+        assert!(awake.is_awake());
+        assert_eq!(awake.container_id, "ctr-1");
+        assert_eq!(awake.image, "ghcr.io/example/dev:1");
+
+        // The window reads the whole list, so every column the row needs has to be in that SELECT.
+        let listed = list(store.pool()).await.unwrap();
+        assert_eq!(listed[0].computer, AWAKE);
+        assert!(
+            awake.started_at.is_some(),
+            "an awake computer has a start time"
+        );
+        assert_eq!(awake_computers(store.pool()).await.unwrap().len(), 1);
+
+        // Stopping clears the identifier and the start time: a stale one would make the next stop
+        // remove a container that is already gone, and would say it had been awake since a run that
+        // ended.
+        set_computer(store.pool(), &bot.name, STOPPED, "")
+            .await
+            .unwrap();
+        let stopped = resolve(store.pool(), &bot.name).await.unwrap();
+        assert!(!stopped.is_awake());
+        assert_eq!(stopped.container_id, "");
+        assert!(stopped.started_at.is_none());
+        assert!(awake_computers(store.pool()).await.unwrap().is_empty());
+
+        assert!(
+            set_computer(store.pool(), &bot.name, "dreaming", "")
+                .await
+                .is_err(),
+            "four states, no more"
+        );
+        assert!(
+            set_computer(store.pool(), "ghost", AWAKE, "ctr-2")
+                .await
+                .is_err(),
+            "a computer names a bot that exists"
+        );
+        store.close().await;
     }
 }
 

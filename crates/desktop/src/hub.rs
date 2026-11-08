@@ -1189,6 +1189,8 @@ pub struct BotInfo {
     pub enabled: bool,
     /// `ask` or `full`: how it answers a privilege request (ADR 0044).
     pub permissions: String,
+    /// `asleep`, `starting`, `awake`, or `stopped`: its container's lifecycle (ADR 0045).
+    pub computer: String,
 }
 
 impl BotInfo {
@@ -1231,6 +1233,49 @@ impl ScheduleInfo {
     pub fn active(&self) -> bool {
         self.state == "active"
     }
+}
+
+/// One bot's computer, as the right column draws it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ComputerInfo {
+    /// `asleep`, `starting`, `awake`, or `stopped`.
+    pub state: String,
+    /// The image it wakes with, or empty for the agent's default.
+    pub image: String,
+}
+
+/// Asks the hub to start or stop one bot's computer, and reports what it now says.
+///
+/// The refusal is passed on rather than swallowed: a hub with no enrolled machine cannot run a
+/// container, and the window has to say so instead of showing a computer that never wakes.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses, naming the reason.
+pub async fn computer(address: &str, name: &str, action: &str) -> Result<ComputerInfo> {
+    let body = serde_json::json!({ "name": name, "action": action });
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|e| aerie_core::AerieError::Invalid(format!("the computer: {e}")))?;
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::post_request(
+        &target,
+        aerie_hub::workspace::COMPUTER,
+        &[],
+        "application/json",
+        &bytes,
+    )?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the computer: {e}")))?;
+    let computer = &parsed["computer"];
+    Ok(ComputerInfo {
+        state: computer["state"].as_str().unwrap_or("asleep").to_owned(),
+        image: computer["image"].as_str().unwrap_or_default().to_owned(),
+    })
 }
 
 /// Reads the schedules.
@@ -1327,6 +1372,7 @@ fn bots_in(body: &serde_json::Value) -> Vec<BotInfo> {
                     instructions: row["instructions"].as_str().unwrap_or_default().to_owned(),
                     enabled: row["enabled"].as_bool().unwrap_or(false),
                     permissions: row["permissions"].as_str().unwrap_or("ask").to_owned(),
+                    computer: row["computer"].as_str().unwrap_or("asleep").to_owned(),
                 })
                 .collect()
         })

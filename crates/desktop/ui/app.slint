@@ -661,6 +661,13 @@ export component AppWindow inherits Window {
     in-out property <[ScheduleRow]> schedule-rows: [];
     in-out property <string> schedules-message: "";
     callback schedule-toggle(name: string, active: bool);
+    // The selected bot's computer: a container that is asleep until it is spooled up. The state is
+    // shown rather than implied, because "asleep" is the answer to "why did nothing happen".
+    in-out property <string> computer-state: "asleep";
+    in-out property <bool> computer-starting: false;
+    in-out property <string> computer-message: "";
+    callback computer-start();
+    callback computer-stop();
     in-out property <[PanelRow]> security-rows: [];
     in-out property <string> security-message: "";
     // Teams are managed here and not at a terminal: a team is who shares a secret and whose work is
@@ -1748,6 +1755,74 @@ export component AppWindow inherits Window {
                         rows: root.files-rows;
                         message: root.files-message;
                     }
+                    // The bot's computer: the container its work happens in (ADR 0045). Asleep is
+                    // the resting state, so the button to wake it is the only action here.
+                    Rectangle {
+                        height: 64px;
+                        border-radius: 8px;
+                        background: #15181d;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 8px;
+                            VerticalLayout {
+                                spacing: 2px;
+                                alignment: center;
+                                horizontal-stretch: 1;
+                                Text {
+                                    text: "COMPUTER";
+                                    color: #6f7885;
+                                    font-size: 11px;
+                                }
+                                Text {
+                                    text: (root.computer-state == "awake" ? "Awake"
+                                        : (root.computer-state == "starting" ? "Starting…"
+                                        : (root.computer-state == "stopped" ? "Stopped" : "Asleep")));
+                                    color: root.computer-state == "awake" ? #8fc7a0 : #9aa4b2;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                            // One button, because there is one thing to do: wake a computer that is
+                            // not running, stop one that is. The label says which.
+                            if root.computer-starting : Text {
+                                text: "…";
+                                color: #6f7885;
+                                font-size: 12px;
+                            }
+                            if !root.computer-starting : Rectangle {
+                                width: 70px;
+                                height: 26px;
+                                border-radius: 6px;
+                                background: computer-start-area.has-hover ? #35618f : #2b4a6e;
+                                Text {
+                                    text: (root.computer-state == "awake" || root.computer-state == "starting") ? "Stop" : "Start";
+                                    color: #e8eaed;
+                                    font-size: 12px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                computer-start-area := TouchArea {
+                                    clicked => {
+                                        if (root.computer-state == "awake" || root.computer-state == "starting") {
+                                            root.computer-stop();
+                                        } else {
+                                            root.computer-start();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Why the computer is not awake. Kept out of the panel above so a refusal, which
+                    // is a sentence rather than a state, cannot clip the state it explains.
+                    if root.computer-message != "" : Text {
+                        text: root.computer-message;
+                        color: #e8b4b4;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+
                     // What is coming up: the bot's schedules, with a switch on each. The list is
                     // drawn here rather than in a Panel because a panel's rows are text and this is
                     // a control.

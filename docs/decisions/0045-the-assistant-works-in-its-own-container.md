@@ -59,6 +59,24 @@ the work. Removing a bot's container loses no file, and a run that needs a tool 
 refusal naming the image rather than a silent failure — installing packages in the image is the
 operator's decision, not the model's.
 
+**A bot's computer has a lifecycle, and the window shows it.** The container is not something that
+exists only while a tool call is inside it: a bot *has* a computer, it is **asleep** until somebody
+spools it up, **awake** while a call can exec into it, and asleep again when it is stopped. The four
+states are `asleep` (never started, or stopped and forgotten), `starting` (asked for, not answered),
+`awake`, and `stopped` (it ran and was stopped — the same next action as asleep, said honestly for a
+computer that has already run).
+
+The state is on the bot's row, beside the image, so the right column can say which it is without
+asking a machine. `starting` is a state on purpose: the answer comes from the agent that runs the
+container, and a row that said `awake` before anything answered would be a lie the window repeats on
+every repaint.
+
+**A start needs a machine.** The container runs on an enrolled agent, not in the hub's own process, so
+a hub with no enrolled machine refuses a start with that sentence and leaves the bot asleep. Spooling
+one up, stopping it, and asking what it is doing are three actions on one route
+(`/bots/computer`), separate from the route that writes the whole bot — a control that sent only a
+state would otherwise clear the model and the instructions.
+
 ## Consequences
 
 - A long job — a hundred commands, a build, a test loop — runs uninterrupted, which was the point of
@@ -70,6 +88,9 @@ operator's decision, not the model's.
   its workspace directory sit on the bot's row, not in a global setting.
 - The workspace directory is host data mounted into a container. Its allowed-root check happens before
   the mount, as it does for any job, so a bot cannot be pointed at `/`.
+- A bot shown as `starting` with no agent to answer it stays there until it is stopped by hand. That
+  is visible and undoable, which is the property that matters; the alternative was a spinner that
+  could not be cancelled.
 - `--network none` is the default and the reason a fresh bot cannot reach the internet; the policy is
   the only way to change that, and it is per bot.
 

@@ -76,6 +76,9 @@ pub async fn bots(pool: &AnyPool, body: Option<&[u8]>) -> Result<Answer> {
                     // model picker, always, because a mode that removes the question must not
                     // remove the evidence (ADR 0044).
                     "permissions": bot.permissions,
+                    // The state of the container it works in (ADR 0045). The right column shows it,
+                    // because "asleep" is the answer to "why did nothing happen".
+                    "computer": bot.computer,
                 }))
                 .collect::<Vec<_>>(),
         }),
@@ -136,6 +139,17 @@ async fn save_bot(pool: &AnyPool, body: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// The path that spools a bot's computer up, stops it, or says what it is doing.
+///
+/// A bot works in its own container (ADR 0045), and the container has a **lifecycle**: asleep until
+/// somebody spools it up, awake while a tool call can exec into it, asleep again when it is stopped.
+/// The workspace directory is what survives; the container is disposable.
+///
+/// This route records and reports the state. **Starting a container is the agent's work**, on a
+/// machine: a hub with no enrolled machine refuses with that sentence rather than pretending, which is
+/// what [`aerie-hub`]'s `run` does for a job and what this will do once slice 1 of the tools plan lands.
+pub const COMPUTER: &str = "/bots/computer";
+
 /// The path that lists a bot's schedules and changes one.
 ///
 /// The window's right column shows what is coming up, which is the same list a person would see at a
@@ -171,6 +185,85 @@ pub async fn bot_permissions(pool: &AnyPool, body: &[u8]) -> Result<Answer> {
     };
     aerie_store::bots::set_permissions(pool, &request.name, &request.permissions).await?;
     bots(pool, None).await
+}
+
+/// One change to a bot's computer.
+#[derive(serde::Deserialize)]
+struct ComputerRequest {
+    name: String,
+    /// `start`, `stop`, or `status`.
+    #[serde(default)]
+    action: String,
+    /// The image to wake it with, when the bot has none yet.
+    #[serde(default)]
+    image: String,
+}
+
+/// Spools one bot's computer up, stops it, or reports what it is doing.
+///
+/// The refusal is honest: a start needs a machine, and a hub with none says so. The state a stop
+/// leaves is `stopped` rather than `asleep`, so the window can say "stopped" about a computer that
+/// ran and "asleep" about one that never has.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for an action that is not one of the three,
+/// [`AerieError::NotFound`] when no such bot exists, and [`AerieError::PolicyDenied`] when a start is
+/// asked for on a hub with no enrolled machine.
+pub async fn computer(pool: &AnyPool, body: &[u8]) -> Result<Answer> {
+    let Ok(request) = serde_json::from_slice::<ComputerRequest>(body) else {
+        return Err(AerieError::Invalid(
+            "the body is not a computer change: it needs a name and an action".to_owned(),
+        ));
+    };
+    let bot = aerie_store::bots::resolve(pool, &request.name).await?;
+    match request.action.as_str() {
+        "status" => {}
+        "start" => {
+            // A bot with no image of its own uses the agent's default, which is the agent's choice.
+            if !request.image.trim().is_empty() {
+                aerie_store::bots::set_image(pool, &bot.name, &request.image).await?;
+            }
+            // A machine that is not pending is one a container can run on.
+            let machines: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM machines WHERE status <> 'pending'")
+                    .fetch_one(pool)
+                    .await?;
+            if machines == 0 {
+                return Err(AerieError::PolicyDenied(format!(
+                    "this bot's computer is a container on a machine, and this hub has none enrolled; \
+                     start an agent on this machine first ({} stays {})",
+                    bot.name, bot.computer
+                )));
+            }
+            // Recorded as `starting`: the answer comes from the machine, and a state that said
+            // `awake` before anything answered would be a lie the window repeats.
+            aerie_store::bots::set_computer(pool, &bot.name, aerie_store::bots::STARTING, "")
+                .await?;
+        }
+        "stop" => {
+            aerie_store::bots::set_computer(pool, &bot.name, aerie_store::bots::STOPPED, "")
+                .await?;
+        }
+        other => {
+            return Err(AerieError::Invalid(format!(
+                "{other:?} is not a computer action; use start, stop, or status"
+            )));
+        }
+    }
+    let bot = aerie_store::bots::resolve(pool, &bot.name).await?;
+    Ok(Answer {
+        status: 200,
+        body: serde_json::json!({
+            "computer": {
+                "bot": bot.name,
+                "state": bot.computer,
+                "image": bot.image,
+                "container_id": bot.container_id,
+                "started_at": bot.started_at,
+            },
+        }),
+    })
 }
 
 /// One schedule as the window draws it.
@@ -1168,6 +1261,63 @@ mod tests {
         }))
         .unwrap();
         assert!(schedules(store.pool(), Some(&ghost)).await.is_err());
+        store.close().await;
+        drop(dir);
+    }
+
+    #[tokio::test]
+    async fn a_bots_computer_is_asleep_until_a_machine_can_run_it() {
+        // The right column's computer: a bot has one, it is asleep until it is spooled up, and a hub
+        // with no machine says so instead of pretending. A stop leaves `stopped`, which is not the
+        // same answer as `asleep` for a computer that has already run.
+        let (store, dir) = store().await;
+        let _ = bots(store.pool(), None).await.unwrap();
+
+        let status = serde_json::to_vec(&serde_json::json!({
+            "name": "Aerie",
+            "action": "status",
+        }))
+        .unwrap();
+        let answer = computer(store.pool(), &status).await.unwrap();
+        assert_eq!(answer.body["computer"]["state"], "asleep");
+
+        let start = serde_json::to_vec(&serde_json::json!({
+            "name": "Aerie",
+            "action": "start",
+        }))
+        .unwrap();
+        let refused = computer(store.pool(), &start).await.unwrap_err();
+        let message = refused.message();
+        assert!(
+            message.contains("machine"),
+            "the refusal names the machine: {message}"
+        );
+        assert!(
+            message.contains("asleep"),
+            "and leaves the bot alone: {message}"
+        );
+
+        let stop = serde_json::to_vec(&serde_json::json!({
+            "name": "Aerie",
+            "action": "stop",
+        }))
+        .unwrap();
+        let answer = computer(store.pool(), &stop).await.unwrap();
+        assert_eq!(answer.body["computer"]["state"], "stopped");
+
+        let nonsense = serde_json::to_vec(&serde_json::json!({
+            "name": "Aerie",
+            "action": "levitate",
+        }))
+        .unwrap();
+        assert!(computer(store.pool(), &nonsense).await.is_err());
+
+        let ghost = serde_json::to_vec(&serde_json::json!({
+            "name": "Ghost",
+            "action": "status",
+        }))
+        .unwrap();
+        assert!(computer(store.pool(), &ghost).await.is_err());
         store.close().await;
         drop(dir);
     }

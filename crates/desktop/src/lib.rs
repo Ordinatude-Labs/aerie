@@ -1157,6 +1157,85 @@ fn wire_workspace(
     // per-bot default needs somewhere to land.
     window.on_chat_model_chosen(|_| {});
 
+    // The right column's Start button: spool the selected bot's computer up (ADR 0045).
+    //
+    // The press shows `starting` rather than `awake`, because nothing has answered yet and a state
+    // that lied would be repeated by the panel. A hub with no machine refuses, and that sentence is
+    // what the panel says.
+    window.on_computer_start({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move || {
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let name = {
+                let state = workspace.lock().expect("the workspace lock");
+                state
+                    .bots
+                    .get(state.selected)
+                    .map(|bot| bot.name.clone())
+                    .unwrap_or_default()
+            };
+            if name.is_empty() {
+                return;
+            }
+            window.set_computer_starting(true);
+            window.set_computer_message("Starting the bot's computer…".into());
+            match block_on(hub::computer(&address, &name, "start")) {
+                // The list is the state: reading it back is what draws the answer, rather than a
+                // prediction of what the hub recorded.
+                Ok(_) => load_bots(&window, &slot, &workspace),
+                Err(error) => {
+                    window.set_computer_starting(false);
+                    window.set_computer_message(error.message().into());
+                }
+            }
+        }
+    });
+
+    // The same button stops it. A start that has not answered yet can still be stopped, because
+    // the state a start leaves is `starting` and a person who cannot undo it is stuck with a panel
+    // that says "starting" forever.
+    window.on_computer_stop({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move || {
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let name = {
+                let state = workspace.lock().expect("the workspace lock");
+                state
+                    .bots
+                    .get(state.selected)
+                    .map(|bot| bot.name.clone())
+                    .unwrap_or_default()
+            };
+            if name.is_empty() {
+                return;
+            }
+            window.set_computer_starting(true);
+            match block_on(hub::computer(&address, &name, "stop")) {
+                Ok(_) => load_bots(&window, &slot, &workspace),
+                Err(error) => {
+                    window.set_computer_starting(false);
+                    window.set_computer_message(error.message().into());
+                }
+            }
+        }
+    });
+
     // A schedule's switch in the right column. Pausing is the safety: a schedule a person cannot stop
     // is work they started by accident.
     window.on_schedule_toggle({
@@ -1904,11 +1983,30 @@ fn load_bots(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mu
                 state.selected = selected;
             }
             paint_bots(window, workspace);
+            paint_computer(window, workspace);
             refresh_selected(window, slot, workspace);
         }
         // A hub with no owner has no bots to list, and the window is on the first-run form anyway.
         Err(error) => window.set_chat_message(error.message().into()),
     }
+}
+
+/// Draws the selected bot's computer: what state its container is in, and why it is not awake.
+///
+/// The state comes from the bot list the window already read, so it costs no extra call. The message
+/// is cleared on every paint, because a refusal is about one press and outliving it would make the
+/// panel look broken after the reason had gone.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_computer(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
+    let state = workspace.lock().expect("the workspace lock");
+    let computer = state
+        .bots
+        .get(state.selected)
+        .map(|bot| bot.computer.clone())
+        .unwrap_or_else(|| "asleep".to_owned());
+    window.set_computer_state(computer.into());
+    window.set_computer_starting(false);
+    window.set_computer_message("".into());
 }
 
 /// Draws the bot column and the phone's picker from one list.
@@ -2474,6 +2572,7 @@ mod conversation_tests {
             instructions: String::new(),
             enabled: true,
             permissions: "ask".to_owned(),
+            computer: "asleep".to_owned(),
         }];
         assert_eq!(conversation_name(&state), "Reviewer");
     }
