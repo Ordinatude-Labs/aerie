@@ -58,6 +58,7 @@ pub mod smtp;
 pub mod tailscale;
 pub mod tasks;
 pub mod tls;
+pub mod tools;
 pub mod transport;
 pub mod vault;
 pub mod whatif;

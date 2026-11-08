@@ -104,6 +104,14 @@ is on and **Ask** when it is not, and the marker on each call it allowed — bec
 the question must not remove the evidence. The control is there whether or not the mode is on: a person
 who cannot see it cannot tell what the assistant will do.
 
+**The loop has its own bounds.** A model that can call tools forever can spend a budget forever, and
+the person watching has no way to stop a loop they cannot see. So the loop itself carries the caps —
+forty turns, eight calls run together, four kibibytes of a result fed back — rather than trusting a
+caller to be careful. A refusal is a **tool result** and not an end: one sentence in the `Tool`
+message, so the model can adapt instead of retrying blindly, and every call writes one audit row that
+carries the tool, the hash of the action, its risk class, the decision, and the length of the result —
+never the result itself, because a tool's output can be a file's contents.
+
 ## Consequences
 
 - The window's chat becomes an acting assistant, and the same machinery makes remote machines work: a
