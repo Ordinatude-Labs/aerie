@@ -132,8 +132,8 @@ pub fn run() -> Result<(), slint::PlatformError> {
         let providers = Arc::new(Mutex::new(Vec::<hub::ProviderInfo>::new()));
         let workspace = Arc::new(Mutex::new(Workspace::default()));
         window.set_picker_available(attach::picker_usable());
-        start_own_hub(&window, &data_dir, &address);
-        wire_setup(&window, &data_dir, &address);
+        start_own_hub(&window, &data_dir, &address, &workspace);
+        wire_setup(&window, &data_dir, &address, &workspace);
         wire_chat(&window, &address, &workspace);
         wire_workspace(&window, &data_dir, &address, &workspace, &providers);
         wire_settings(&window, &address, &providers);
@@ -156,10 +156,16 @@ pub fn run() -> Result<(), slint::PlatformError> {
 /// its own, so a slow first start cannot stall the window, and every property is set from the event
 /// loop once the answer exists.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn start_own_hub(window: &AppWindow, data_dir: &Path, address: &Arc<Mutex<Embedded>>) {
+fn start_own_hub(
+    window: &AppWindow,
+    data_dir: &Path,
+    address: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+) {
     let weak = window.as_weak();
     let dir = data_dir.to_path_buf();
     let address = Arc::clone(address);
+    let workspace = Arc::clone(workspace);
     std::thread::spawn(move || {
         let started = hub::start(&dir);
         let _ = slint::invoke_from_event_loop(move || {
@@ -173,7 +179,7 @@ fn start_own_hub(window: &AppWindow, data_dir: &Path, address: &Arc<Mutex<Embedd
                         embedded.address = running.address.clone();
                         embedded.key_method = Arc::clone(&running.key_method);
                     }
-                    refresh(&window, &address, &running.data_dir);
+                    refresh(&window, &address, &running.data_dir, &workspace);
                 }
                 Err(error) => {
                     window
@@ -191,7 +197,12 @@ fn start_own_hub(window: &AppWindow, data_dir: &Path, address: &Arc<Mutex<Embedd
 /// own message, because a person who is three steps in should not be sent back to the first one by a
 /// refusal.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn wire_setup(window: &AppWindow, data_dir: &Path, slot: &Arc<Mutex<Embedded>>) {
+fn wire_setup(
+    window: &AppWindow,
+    data_dir: &Path,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+) {
     // Moving between steps is the window's own business: nothing is sent to the hub until the last
     // step, so Back never loses an answer and no step does a network call on entry.
     window.on_setup_next({
@@ -368,6 +379,7 @@ fn wire_setup(window: &AppWindow, data_dir: &Path, slot: &Arc<Mutex<Embedded>>) 
         let weak = window.as_weak();
         let dir = data_dir.to_path_buf();
         let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
         move || {
             let Some(window) = weak.upgrade() else {
                 return;
@@ -398,6 +410,9 @@ fn wire_setup(window: &AppWindow, data_dir: &Path, slot: &Arc<Mutex<Embedded>>) 
             let weak = weak.clone();
             let dir = dir.clone();
             let slot = Arc::clone(&slot);
+            // The first pass with the workspace happens on the event loop after the hub is set up,
+            // so the worker gets a clone and the handler keeps the handle it was given.
+            let workspace_after = Arc::clone(&workspace);
             std::thread::spawn(move || {
                 let outcome = block_on(async {
                     let address = slot.lock().expect("the address lock").address.clone();
@@ -475,7 +490,7 @@ fn wire_setup(window: &AppWindow, data_dir: &Path, slot: &Arc<Mutex<Embedded>>) 
                             // said on the line under it, where the person lands.
                             window.set_setup_message(notes.join("; ").into());
                             window.set_wizard_open(false);
-                            refresh(&window, &slot, &dir);
+                            refresh(&window, &slot, &dir, &workspace_after);
                         }
                         Err(error) => {
                             // A refusal keeps the card open on the last step, with the sentence.
@@ -492,6 +507,7 @@ fn wire_setup(window: &AppWindow, data_dir: &Path, slot: &Arc<Mutex<Embedded>>) 
         let weak = window.as_weak();
         let dir = data_dir.to_path_buf();
         let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
         move |name| {
             let address = slot.lock().expect("the address lock").address.clone();
             let outcome = block_on(hub::rename(&address, name.as_str()));
@@ -500,7 +516,7 @@ fn wire_setup(window: &AppWindow, data_dir: &Path, slot: &Arc<Mutex<Embedded>>) 
                     Ok(stored) => window.set_setup_message(format!("Now called {stored}.").into()),
                     Err(error) => window.set_setup_message(error.message().into()),
                 }
-                refresh(&window, &slot, &dir);
+                refresh(&window, &slot, &dir, &workspace);
             }
         }
     });
@@ -511,11 +527,23 @@ fn wire_setup(window: &AppWindow, data_dir: &Path, slot: &Arc<Mutex<Embedded>>) 
 /// The name comes from the hub and not from the field, so a refusal leaves the old name on screen
 /// and a rename that was trimmed shows what was stored.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn refresh(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, data_dir: &Path) {
+fn refresh(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    data_dir: &Path,
+    workspace: &Arc<Mutex<Workspace>>,
+) {
     let address = slot.lock().expect("the address lock").address.clone();
     let address = address.as_str();
     match block_on(hub::setup_state(address)) {
         Ok(status) => {
+            // The first pass over the hub's data belongs here, where the hub has answered. It used
+            // to run while the window was being wired, before the embedded hub had bound, so the bot
+            // column stayed empty for the life of the window — and every read keyed off a bot (files,
+            // secrets, the conversation) stayed empty with it.
+            if !status.needs_setup {
+                load_bots(window, slot, workspace);
+            }
             window.set_app_name(status.name.clone().into());
             window.set_form_name(status.name.into());
             window.set_needs_setup(status.needs_setup);
@@ -582,11 +610,7 @@ fn wire_chat(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mu
             // message in a queue of its own and nothing would ever drain.
             let bot_name = {
                 let state = workspace.lock().expect("the workspace lock");
-                state
-                    .bots
-                    .get(state.selected)
-                    .map(|bot| bot.name.clone())
-                    .unwrap_or_else(|| "Aerie".to_owned())
+                conversation_name(&state)
             };
             let conversation = Arc::new(format!(
                 "window-{:x}-{}",
@@ -858,15 +882,32 @@ fn drain_queue(
     });
 }
 
+/// The conversation the window is in: the selected bot's name, or the installation's when the list
+/// has not arrived yet.
+///
+/// It is one function because it was two, and they disagreed: a message was filed under `Aerie` by
+/// the send path and looked for under the empty string by the drawing path, so a reply arrived,
+/// was stored, and was never shown (§7.49.255).
+///
+/// The send path and the drawing path both ask this, because a key that is computed twice is a key
+/// that can disagree — and it did: a message went under `Aerie` and the reply was looked for under
+/// the empty string, so the answer arrived, was stored, and was never drawn.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn conversation_name(state: &Workspace) -> String {
+    state
+        .bots
+        .get(state.selected)
+        .map(|bot| bot.name.clone())
+        .unwrap_or_else(|| "Aerie".to_owned())
+}
+
 /// Draws the conversation the selected bot is having.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn paint_chat(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
     let state = workspace.lock().expect("the workspace lock");
-    let name = state
-        .bots
-        .get(state.selected)
-        .map(|bot| bot.name.clone())
-        .unwrap_or_default();
+    // The same answer the send path uses, and it has to be: a reply filed under one key and drawn
+    // from another is a reply that arrives and is never shown, which is what an empty bot list did.
+    let name = conversation_name(&state);
     let rows: Vec<ChatRow> = state
         .histories
         .get(&name)
@@ -2260,5 +2301,28 @@ pub extern "C" fn aerie_ios_main() {
     init_logging();
     if let Err(error) = run() {
         eprintln!("aerie: the window ended with an error: {error}");
+    }
+}
+
+#[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
+mod conversation_tests {
+    use super::*;
+
+    #[test]
+    fn a_conversation_has_one_name_before_and_after_the_bots_arrive() {
+        // Before the bot list is read there is no selected bot, and the send path and the drawing
+        // path have to agree on where that conversation lives. They did not: the reply was filed
+        // under one name and looked for under another, so it was never drawn.
+        let mut state = Workspace::default();
+        assert_eq!(conversation_name(&state), "Aerie");
+
+        state.bots = vec![hub::BotInfo {
+            id: "bot-1".to_owned(),
+            name: "Reviewer".to_owned(),
+            model: String::new(),
+            instructions: String::new(),
+            enabled: true,
+        }];
+        assert_eq!(conversation_name(&state), "Reviewer");
     }
 }
