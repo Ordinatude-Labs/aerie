@@ -4499,6 +4499,7 @@ notification channel, and where fuzzing runs — are decided in
 | 286 | The window's chat had no tools at all: a message produced a string and nothing else, and the model was never told a tool existed (`aerie_llm::Config` has no `tools`). | ADR 0044 and §7.49.256 plan the tool loop; the llm client, the catalogue, the gate and the loop are slice 3. | 7.49.256 |
 | 287 | Tool execution had no machine of its own: a job needs an enrolled agent, and the desktop never enrolled the machine it runs on, so "run this" had no target. | Slice 1 enrols this machine at first run and shows its status in the footer. | 7.49.256 |
 | 288 | A permission the person granted could only be given or refused for a single use, from the CLI; there was no once/session/always, no card, and no store for a standing grant. | Slice 2 adds scoped grants (`once` single-use, `session` in memory, `always` a row) bound to a hash of the exact action; slice 5 draws the card. | 7.49.256 |
+| 292 | A permission the person granted could only be given or refused for a single use, from the CLI, and nothing recorded a standing decision keyed on the exact action. | Built (slice 2, issue #49): migration `0106`, `privileges::{request,decide,standing,spend,standing_grants,revoke}`, session grants in hub memory, and `GET`/`POST /privileges` for the card. | 7.49.256 |
 | 289 | A bot could not reach the network, and there was no place to say whether it may: egress is a per-job policy and nothing set it from the product. | A bot carries `off` / `allowlist` / `on`, which becomes the job's `NetworkPolicy`, defaulting to `off`, with the value shown beside the privilege card. | 7.49.256 |
 | 290 | No tool could create a file or a workspace, so an assistant could not start the thing it was asked for. | Slice 4 adds `write_file` and `create_workspace` behind the gate, writing inside the machine's allowed roots only. | 7.49.256 |
 | 291 | The MCP client could list and call tools and nothing connected it to a model. | Slice 4 offers MCP tools through the same gate, so a call passes the policy and the audit like any other. | 7.49.256 |
@@ -12281,7 +12282,9 @@ The owner asked for what a local coding assistant does: *"We need tool calls, os
 
 **Every call is audited without content.** The tool, a hash of the arguments, the risk class, the decision, and the length of the result — never the file, the output, or a secret.
 
-**Not claimed:** any of it yet. This section records the plan and the first slice's shape; the rows beside it say what is built.
+**Slice 2 is built**, tracked as [#49](https://github.com/Ordinatude-Labs/aerie/issues/49). Migration `0106` adds `privileges` — `(subject, tool, action_hash, action_json, scope, granted_by, created_at, decided_at, consumed_at, expires_at)` — with `scope` in `pending`, `once`, `session`, `always`, `refused`. `crates/store/src/privileges.rs` has `request` (twice for one action is one card), `decide` (a second answer changes nothing), `standing` (an unspent, unexpired row for that exact action), `spend` (a `once` grant is spent by the call it allowed), `standing_grants` and `revoke`. `crates/hub/src/privileges.rs` holds the **session** grants in memory for the life of the process — writing them down would make the word a lie — and `GET`/`POST /privileges` is what the card reads and answers, loopback only. 6 store tests, 3 hub tests, and a route test: the four answers, a refusal that is never a grant, a second identity that does not inherit one, and a hash that ignores key order.
+
+**Not claimed:** slices 1 and 3–6. A tool call cannot yet be made, so a request has no author outside a test.
 
 #### 7.49.255 The reply that arrived and was never drawn
 

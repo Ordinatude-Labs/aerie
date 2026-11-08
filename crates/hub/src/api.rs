@@ -945,6 +945,9 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAd
     if path == crate::provider_config::MODELS_PATH {
         return provider_models_route(state, method, raw, end, options, peer).await;
     }
+    if path == crate::privileges::PATH {
+        return privileges_route(state, method, raw, end, peer).await;
+    }
     if path == crate::workspace::BOTS
         || path == crate::workspace::VAULT
         || path == crate::workspace::TEAMS
@@ -2074,6 +2077,44 @@ async fn providers_route<A: Api>(
         return error_response(ApiErrorCode::NotFound, "this hub has no data directory");
     };
     match crate::provider_config::update(pool, data_dir, raw.get(end..).unwrap_or_default()).await {
+        Ok(answer) => json_response(answer.status, &answer.body),
+        Err(error) => error_response(ApiErrorCode::InvalidRequest, error.message()),
+    }
+}
+
+/// Answers the privilege card: what is waiting, what stands, and the four answers.
+///
+/// Loopback only, because the person answering is at the machine the hub runs on, and a card is the
+/// one place a grant is given (ADR 0044). Nothing here executes anything.
+async fn privileges_route<A: Api>(
+    state: &A,
+    method: &str,
+    raw: &[u8],
+    end: usize,
+    peer: SocketAddr,
+) -> Response {
+    if !peer.ip().is_loopback() {
+        return error_response(
+            ApiErrorCode::PolicyDenied,
+            "a privilege is answered at the machine the hub runs on",
+        );
+    }
+    let Some(pool) = state.pool() else {
+        return error_response(ApiErrorCode::NotFound, "this hub has no privileges");
+    };
+    if method == "GET" {
+        return match crate::privileges::snapshot(pool).await {
+            Ok(body) => json_response(200, &body),
+            Err(error) => {
+                tracing::error!(%error, "the privilege list failed");
+                error_response(ApiErrorCode::Internal, "the read failed")
+            }
+        };
+    }
+    if method != "POST" {
+        return method_not_allowed("use GET or POST for the privilege card");
+    }
+    match crate::privileges::decide(pool, raw.get(end..).unwrap_or_default()).await {
         Ok(answer) => json_response(answer.status, &answer.body),
         Err(error) => error_response(ApiErrorCode::InvalidRequest, error.message()),
     }
@@ -6650,6 +6691,57 @@ mod tests {
         assert_eq!(status, 500);
         let message = body["error"]["message"].as_str().unwrap_or_default();
         assert!(message.contains("no model provider"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn the_privilege_card_is_read_and_answered_on_loopback_only() {
+        // The card is the one place a grant is given (ADR 0044). It reads what is waiting, answers
+        // with one of four words, and never runs anything itself.
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut fake = Fake::with_reply("unused");
+        fake.pool = Some(store.pool().clone());
+        let state = std::sync::Arc::new(fake);
+        let options = canonical_options(Options::default()).await.unwrap();
+        tokio::spawn(serve_listener(
+            listener,
+            std::sync::Arc::clone(&state),
+            None,
+            std::sync::Arc::new(options.clone()),
+        ));
+
+        let (status, listed) =
+            send(address, &head("GET", crate::privileges::PATH, None, 0), &[]).await;
+        assert_eq!(status, 200, "{listed}");
+        assert!(listed["pending"].as_array().unwrap().is_empty());
+
+        // A request that is waiting, written the way the tool loop writes one.
+        let action = serde_json::json!({ "argv": ["cargo", "test"] });
+        let id = aerie_store::privileges::request(store.pool(), "Aerie", "run", &action)
+            .await
+            .unwrap();
+        let (status, waiting) =
+            send(address, &head("GET", crate::privileges::PATH, None, 0), &[]).await;
+        assert_eq!(status, 200);
+        assert_eq!(waiting["pending"].as_array().unwrap().len(), 1);
+        assert_eq!(waiting["pending"][0]["action"]["argv"][1], "test");
+
+        let body =
+            serde_json::to_vec(&serde_json::json!({ "id": id, "answer": "allow-always" })).unwrap();
+        let (status, answered) = send(
+            address,
+            &head("POST", crate::privileges::PATH, None, body.len()),
+            &body,
+        )
+        .await;
+        assert_eq!(status, 200, "{answered}");
+        assert!(answered["pending"].as_array().unwrap().is_empty());
+        assert_eq!(answered["standing"][0]["scope"], "always");
+        store.close().await;
     }
 
     #[tokio::test]

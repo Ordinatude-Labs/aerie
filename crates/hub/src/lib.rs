@@ -43,6 +43,7 @@ pub mod notify_rules;
 pub mod onepassword;
 pub mod planner;
 pub mod poll;
+pub mod privileges;
 pub mod prompt;
 pub mod provider;
 pub mod provider_config;
