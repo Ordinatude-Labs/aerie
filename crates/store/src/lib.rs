@@ -75,6 +75,7 @@ pub mod secret_store;
 pub mod secrets;
 pub mod settings;
 pub mod setup_tokens;
+pub mod tailnet;
 pub mod tasks;
 pub mod teams;
 pub mod term;

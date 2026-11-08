@@ -496,11 +496,13 @@ async fn a_team_is_joined_with_a_link_that_works_once() {
         .await
         .expect("the team is created");
 
-    let (teams, token) = hub::invite_to_team(&running.address, "Lab", "")
+    let (teams, issued) = hub::invite_to_team(&running.address, "Lab", "")
         .await
         .expect("the invitation is made");
-    let token = token.expect("the invitation returns its token once");
-    assert!(!token.is_empty());
+    let token = issued.token;
+    assert!(!token.is_empty(), "the invitation returns its token once");
+    // A team with no tailnet issues no network key: there is no network to join.
+    assert!(issued.auth_key.is_empty());
     assert_eq!(teams[0].invitations.len(), 1);
     assert!(
         !format!("{teams:?}").contains(&token),
@@ -524,7 +526,7 @@ async fn an_invitation_can_be_revoked_from_the_window() {
     hub::save_team(&running.address, "create", "", "", "Lab")
         .await
         .expect("the team is created");
-    let (teams, token) = hub::invite_to_team(&running.address, "Lab", "")
+    let (teams, issued) = hub::invite_to_team(&running.address, "Lab", "")
         .await
         .expect("the invitation is made");
     let id = teams[0].invitations[0].0.clone();
@@ -532,6 +534,6 @@ async fn an_invitation_can_be_revoked_from_the_window() {
         .await
         .expect("the invitation is revoked");
     assert!(teams[0].invitations.is_empty());
-    let refused = hub::accept_invitation(&running.address, &token.unwrap_or_default()).await;
+    let refused = hub::accept_invitation(&running.address, &issued.token).await;
     assert!(refused.is_err(), "a revoked link was accepted");
 }

@@ -537,7 +537,10 @@ pub async fn chat_with(
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
-        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+        return Err(aerie_core::AerieError::Invalid(refusal(
+            answer.status,
+            &answer.body,
+        )));
     }
     let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
         .map_err(|e| aerie_core::AerieError::Storage(format!("the chat answer: {e}")))?;
@@ -776,19 +779,67 @@ impl SetupForm {
     }
 }
 
-/// Reads the `error` field of a refusal, or the whole body when it has none.
+/// Reads the sentence out of a refusal, whichever shape it came in.
+///
+/// The hub answers in the OpenAI error shape, and a **provider** it passes a request through to
+/// answers in whatever shape it likes: FastAPI says `{"detail": "Not Found"}`, nginx answers HTML.
+/// Printing the body raw is how a person saw `{"detail":"Not Found"}` under their own message and
+/// had nothing to act on, so the fields that carry a sentence are read by name and anything else is
+/// said as the body it is, bounded.
 fn reason(body: &[u8]) -> String {
-    serde_json::from_slice::<serde_json::Value>(body)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("error")
-                .and_then(|error| error.get("message"))
-                .and_then(|message| message.as_str())
-                .map(str::to_owned)
-        })
-        .or_else(|| std::str::from_utf8(body).ok().map(str::to_owned))
-        .unwrap_or_else(|| "the hub refused the request".to_owned())
+    let parsed = serde_json::from_slice::<serde_json::Value>(body).ok();
+    if let Some(value) = &parsed {
+        for path in [
+            &["error", "message"][..],
+            &["detail"][..],
+            &["message"][..],
+            &["error"][..],
+        ] {
+            let mut cursor = value;
+            for step in path {
+                cursor = &cursor[*step];
+            }
+            if let Some(text) = cursor.as_str().filter(|text| !text.trim().is_empty()) {
+                return text.trim().to_owned();
+            }
+        }
+    }
+    let body = std::str::from_utf8(body).unwrap_or_default().trim();
+    if body.is_empty() {
+        return "the request was refused with no reason".to_owned();
+    }
+    // A body that is not a sentence is still worth showing, bounded: an HTML error page is longer
+    // than a line and the useful part is at the start.
+    let cut = body
+        .char_indices()
+        .nth(240)
+        .map_or(body.len(), |(at, _)| at);
+    if cut < body.len() {
+        format!("{}…", &body[..cut])
+    } else {
+        body.to_owned()
+    }
+}
+
+/// The sentence a refusal deserves, including what to check when the failure is a 404.
+///
+/// A 404 from a model endpoint is almost always a base URL that is missing its prefix: the hub posts
+/// to `<base>/chat/completions`, so a provider that serves `/v1/chat/completions` answers "not found"
+/// to a base URL without the `/v1`. Saying that where the person sees the error is worth more than
+/// the status code.
+fn refusal(status: u16, body: &[u8]) -> String {
+    let reason = reason(body);
+    if status == 404 {
+        return format!(
+            "the endpoint answered 404: {reason}. A provider's base URL usually ends in /v1"
+        );
+    }
+    if status == 401 || status == 403 {
+        return format!(
+            "the endpoint refused the credential ({status}): {reason}. Check the API key on Settings"
+        );
+    }
+    format!("the request failed ({status}): {reason}")
 }
 
 /// Reads the provider this installation was set up with, ready to serve.
@@ -885,8 +936,13 @@ pub async fn discover_models(base_url: &str, api_key: &str) -> Result<Vec<String
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
+        let hint = if answer.status == 404 {
+            ". A provider's base URL usually ends in /v1"
+        } else {
+            ""
+        };
         return Err(aerie_core::AerieError::Invalid(format!(
-            "{} answered {} for {models_path}",
+            "{} answered {} for {models_path}{hint}",
             target.host, answer.status
         )));
     }
@@ -1252,6 +1308,8 @@ pub struct TeamInfo {
     pub members: Vec<(String, String)>,
     /// The invitations that still work: an identifier, the role, and when it stops working.
     pub invitations: Vec<(String, String, i64)>,
+    /// The network the team lives on, when it has one.
+    pub tailnet: String,
 }
 
 /// Reads the teams and who is in them.
@@ -1272,6 +1330,17 @@ pub async fn teams(address: &str) -> Result<Vec<TeamInfo>> {
     Ok(teams_in(&parsed))
 }
 
+/// One invitation as the hub issued it: the token, and the network key when the team has a tailnet.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct IssuedInvitation {
+    /// The link that joins the team. Shown once.
+    pub token: String,
+    /// The Tailscale auth key that joins the team's network, when it has one. Shown once.
+    pub auth_key: String,
+    /// The network's DNS suffix, for the sentence that explains the key.
+    pub dns_name: String,
+}
+
 /// Authored values for the invitation and revocation actions, which name other fields.
 ///
 /// They are separate functions rather than a struct with six optional strings, because each action
@@ -1285,7 +1354,7 @@ pub async fn invite_to_team(
     address: &str,
     team: &str,
     role: &str,
-) -> Result<(Vec<TeamInfo>, Option<String>)> {
+) -> Result<(Vec<TeamInfo>, IssuedInvitation)> {
     post_team(
         address,
         &serde_json::json!({ "action": "invite", "team": team, "role": role }),
@@ -1301,7 +1370,7 @@ pub async fn invite_to_team(
 pub async fn accept_invitation(
     address: &str,
     token: &str,
-) -> Result<(Vec<TeamInfo>, Option<String>)> {
+) -> Result<(Vec<TeamInfo>, IssuedInvitation)> {
     post_team(
         address,
         &serde_json::json!({ "action": "accept", "token": token }),
@@ -1317,7 +1386,7 @@ pub async fn accept_invitation(
 pub async fn revoke_invitation(
     address: &str,
     invitation: &str,
-) -> Result<(Vec<TeamInfo>, Option<String>)> {
+) -> Result<(Vec<TeamInfo>, IssuedInvitation)> {
     post_team(
         address,
         &serde_json::json!({ "action": "revoke", "invitation": invitation }),
@@ -1325,11 +1394,11 @@ pub async fn revoke_invitation(
     .await
 }
 
-/// Sends one body to the teams route and reads the answer.
+/// Sends one body to the teams route and reads the answer, with what an invitation issued.
 async fn post_team(
     address: &str,
     body: &serde_json::Value,
-) -> Result<(Vec<TeamInfo>, Option<String>)> {
+) -> Result<(Vec<TeamInfo>, IssuedInvitation)> {
     let bytes = serde_json::to_vec(body)
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the team: {e}")))?;
     let target = aerie_hub::http::Target::parse(address)?;
@@ -1348,8 +1417,25 @@ async fn post_team(
     let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
         .map_err(|e| aerie_core::AerieError::Storage(format!("the team answer: {e}")))?;
     // A token comes back exactly once, from the change that made it, and is never in a listing.
-    let token = parsed["invitation"]["token"].as_str().map(str::to_owned);
-    Ok((teams_in(&parsed), token))
+    // A tailnet key comes with it when the team lives on a network, and is one-time for the same
+    // reason: Tailscale holds the only copy after this.
+    Ok((
+        teams_in(&parsed),
+        IssuedInvitation {
+            token: parsed["invitation"]["token"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            auth_key: parsed["tailnet"]["auth_key"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            dns_name: parsed["tailnet"]["dns_name"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+        },
+    ))
 }
 
 /// The teams one answer holds.
@@ -1375,6 +1461,7 @@ fn teams_in(body: &serde_json::Value) -> Vec<TeamInfo> {
                                 .collect()
                         })
                         .unwrap_or_default(),
+                    tailnet: row["tailnet"].as_str().unwrap_or_default().to_owned(),
                     invitations: row["invitations"]
                         .as_array()
                         .map(|list| {
@@ -1434,4 +1521,42 @@ pub async fn save_team(
     let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
         .map_err(|e| aerie_core::AerieError::Storage(format!("the team answer: {e}")))?;
     Ok(teams_in(&parsed))
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+
+    #[test]
+    fn a_providers_own_error_shape_is_read_by_name() {
+        // This is what a FastAPI model server answers for a path it does not serve, and printing it
+        // raw is what left a person with nothing to act on.
+        assert_eq!(reason(br#"{"detail": "Not Found"}"#), "Not Found");
+        assert_eq!(reason(br#"{"message":"slow down"}"#), "slow down");
+        assert_eq!(reason(br#"{"error": {"message": "bad key"}}"#), "bad key");
+        assert_eq!(reason(br#"{"error": "plain"}"#), "plain");
+    }
+
+    #[test]
+    fn a_body_that_is_not_a_sentence_is_shown_bounded() {
+        let html = format!("<html>{}</html>", "x".repeat(1000));
+        let shown = reason(html.as_bytes());
+        assert!(shown.len() < 260, "a body was shown whole: {}", shown.len());
+        assert!(shown.ends_with('…'));
+    }
+
+    #[test]
+    fn a_404_says_what_a_base_url_usually_looks_like() {
+        let said = refusal(404, br#"{"detail": "Not Found"}"#);
+        assert!(said.contains("404"), "{said}");
+        assert!(said.contains("Not Found"), "{said}");
+        assert!(said.contains("/v1"), "{said}");
+    }
+
+    #[test]
+    fn a_refused_credential_points_at_the_key() {
+        let said = refusal(401, br#"{"error": {"message": "invalid api key"}}"#);
+        assert!(said.contains("401"), "{said}");
+        assert!(said.contains("Settings"), "{said}");
+    }
 }

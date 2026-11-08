@@ -161,10 +161,15 @@ pub async fn teams(pool: &AnyPool, body: Option<&[u8]>) -> Result<Answer> {
                 "status": member.status,
             }));
         }
+        let network =
+            aerie_store::tailnet::get(pool, aerie_store::tailnet::Scope::Team, &team.team.id)
+                .await?;
         teams.push(serde_json::json!({
             "id": team.team.id,
             "name": team.team.name,
             "slug": team.team.slug,
+            // Which network the team lives on, or nothing for a team of one machine's accounts.
+            "tailnet": network.map(|tailnet| tailnet.dns_name),
             "members": members,
             // The invitations that still work, so a person can take one back. A token is never in
             // this list: only its hash is stored, and it was shown once when it was made.
@@ -183,7 +188,7 @@ pub async fn teams(pool: &AnyPool, body: Option<&[u8]>) -> Result<Answer> {
         }));
     }
     let mut answer = serde_json::json!({ "teams": teams });
-    if let Some((id, token, expires_at)) = issued {
+    if let Some((id, token, expires_at, network)) = issued {
         // The one time the value is in a response. It is a link, not a stored secret: the row holds
         // its hash, so a page that loses it asks for another rather than reading this one back.
         answer["invitation"] = serde_json::json!({
@@ -191,6 +196,9 @@ pub async fn teams(pool: &AnyPool, body: Option<&[u8]>) -> Result<Answer> {
             "token": token,
             "expires_at": expires_at,
         });
+        if let Some(network) = network {
+            answer["tailnet"] = network;
+        }
     }
     Ok(Answer {
         status: 200,
@@ -226,8 +234,9 @@ struct TeamRequest {
     invitation: String,
 }
 
-/// A change, and the token it issued when it created an invitation.
-type Issued = Option<(String, String, i64)>;
+/// A change, and what it issued when it created an invitation: the identifier, the token, when it
+/// stops working, and the tailnet key when the team lives on a network.
+type Issued = Option<(String, String, i64, Option<serde_json::Value>)>;
 
 async fn change_team(pool: &AnyPool, body: &[u8]) -> Result<Issued> {
     let Ok(request) = serde_json::from_slice::<TeamRequest>(body) else {
@@ -298,7 +307,31 @@ async fn change_team(pool: &AnyPool, body: &[u8]) -> Result<Issued> {
                 lifetime,
             )
             .await?;
-            issued = Some((id, token, aerie_core::now_unix() + lifetime));
+            // A team that lives on a tailnet is joined on one too, so the invitation carries a key
+            // for that network. A team with no tailnet is a team of one machine's accounts and needs
+            // no key; a team *with* one whose hub cannot mint is a refusal, not a link that leaves
+            // the person unable to reach anybody.
+            let mut network = None;
+            if let Some(tailnet) =
+                aerie_store::tailnet::get(pool, aerie_store::tailnet::Scope::Team, &team).await?
+            {
+                let minted = crate::tailscale::mint(&tailnet.tailnet, lifetime).await?;
+                aerie_store::tailnet::record_key(
+                    pool,
+                    &tailnet.id,
+                    &id,
+                    &minted.id,
+                    crate::tailscale::MEMBER_TAG,
+                    minted.expires_at,
+                )
+                .await?;
+                network = Some(serde_json::json!({
+                    "dns_name": tailnet.dns_name,
+                    // The key is handed over once, like the token, and never stored.
+                    "auth_key": minted.key,
+                }));
+            }
+            issued = Some((id, token, aerie_core::now_unix() + lifetime, network));
         }
         "accept" => {
             // The account is the one signed in here: a person pastes the link into their own window

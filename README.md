@@ -52,6 +52,7 @@ outstanding invitations counted. A provider save is a loopback write (ADR 0037),
 | Status (footer) | Works. The hub's address, whether it has an owner, where the key lives, and where the data directory is. The first-run wizard is on the settings page, and a hub with no owner opens there |
 | Tray and notifications | Works on Linux. The tray carries the installation's name and quits the program; notifications say when a hub takes the lease, when the fleet is held, when a machine is waiting for a secret, and when a command is waiting for your approval |
 | Login, remote hub, edge mode | Not built. Today every window hosts its own hub, so two machines have two installations |
+| Teams across machines | Works. One tailnet per team and one per person (ADR 0039): `aerie-hub tailnet set`, and an invitation mints a single-use, pre-authorised `tag:aerie-member` key for the team's network beside the join token. A peer is paired by MagicDNS name; an address literal is refused |
 | Reading a secret back in a chat | Not built. A value is opened only by the injector, because a value in a reply is a value in a transcript, a log, and a model's context |
 
 Editing the provider from the window is the answer to the mistake people actually make: a key pasted

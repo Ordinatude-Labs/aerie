@@ -544,6 +544,12 @@ pub enum Command {
         #[command(subcommand)]
         action: SecretAction,
     },
+    /// Tailnet commands: the network a team, or a person, is reachable on.
+    Tailnet {
+        /// The tailnet action.
+        #[command(subcommand)]
+        action: TailnetAction,
+    },
     /// Bot commands: the personas a conversation is held with.
     Bot {
         /// The bot action.
@@ -1132,6 +1138,46 @@ pub enum ResidencyAction {
     Clear {
         /// The provider name.
         name: String,
+    },
+}
+
+/// Tailnet actions.
+#[derive(Clone, Debug, Subcommand)]
+pub enum TailnetAction {
+    /// Record the tailnet one team or person is on.
+    Set {
+        /// Whose network it is: team or user.
+        #[arg(long)]
+        scope: String,
+        /// The team or user it belongs to, by name or identifier.
+        #[arg(long = "id")]
+        scope_id: String,
+        /// The MagicDNS suffix, such as example.ts.net.
+        #[arg(long = "dns-name")]
+        dns_name: String,
+        /// The identifier the Tailscale API names, when it differs from the DNS name.
+        #[arg(long, default_value = "")]
+        tailnet: String,
+    },
+    /// Show one tailnet.
+    Show {
+        /// The scope: team or user.
+        #[arg(long)]
+        scope: String,
+        /// The team or user, by name or identifier.
+        #[arg(long = "id")]
+        scope_id: String,
+    },
+    /// List the tailnets.
+    List,
+    /// Remove a record. The network itself is Tailscale's and is untouched.
+    Remove {
+        /// The scope: team or user.
+        #[arg(long)]
+        scope: String,
+        /// The team or user, by name or identifier.
+        #[arg(long = "id")]
+        scope_id: String,
     },
 }
 
@@ -3703,6 +3749,7 @@ impl Cli {
                 run_secret(&data_dir, store.pool(), action, &actor.id.to_string()).await
             }
             Command::Bot { action } => run_bot(store.pool(), action).await,
+            Command::Tailnet { action } => run_tailnet(store.pool(), action).await,
             Command::Vault { action } => {
                 let actor = acting_account(store.pool(), acting_as.as_deref()).await?;
                 run_vault(&data_dir, store.pool(), action, &actor.id.to_string()).await
@@ -4197,6 +4244,81 @@ async fn setup_token(pool: &sqlx::AnyPool, name: &str, kind: &str, actor: &str) 
 /// A provider is a record plus a backend. Adding one reads the credential from
 /// standard input and seals it, the same way a trigger credential is stored;
 /// resolving one prints the size and never the value.
+async fn run_tailnet(pool: &sqlx::AnyPool, action: TailnetAction) -> Result<()> {
+    use aerie_store::tailnet::{self, Scope};
+    let read_scope = |text: &str| -> Result<Scope> {
+        Scope::parse(text).ok_or_else(|| {
+            AerieError::Invalid(format!(
+                "{text:?} is not a tailnet scope; use {}",
+                Scope::names()
+            ))
+        })
+    };
+    // A team is named by a person; the record names it by identifier, as everything else does.
+    async fn owner(pool: &sqlx::AnyPool, scope: Scope, id: &str) -> Result<String> {
+        match scope {
+            Scope::Team => aerie_store::teams::resolve(pool, id).await,
+            Scope::User => match aerie_store::users::get(pool, id).await? {
+                Some(user) => Ok(user.id),
+                None => Err(AerieError::NotFound(format!("no account called {id:?}"))),
+            },
+        }
+    }
+    match action {
+        TailnetAction::Set {
+            scope,
+            scope_id,
+            dns_name,
+            tailnet: name,
+        } => {
+            let scope = read_scope(&scope)?;
+            let owner = owner(pool, scope, &scope_id).await?;
+            tailnet::set(pool, scope, &owner, &dns_name, &name).await?;
+            println!("{} tailnet for {scope_id} is {dns_name}", scope.as_str());
+        }
+        TailnetAction::Show { scope, scope_id } => {
+            let scope = read_scope(&scope)?;
+            let owner = owner(pool, scope, &scope_id).await?;
+            match tailnet::get(pool, scope, &owner).await? {
+                Some(found) => println!(
+                    "{}\t{}\t{}\t{}",
+                    found.scope.as_str(),
+                    scope_id,
+                    found.dns_name,
+                    if found.tailnet.is_empty() {
+                        found.dns_name.as_str()
+                    } else {
+                        found.tailnet.as_str()
+                    }
+                ),
+                None => {
+                    return Err(AerieError::NotFound(format!(
+                        "no {} tailnet recorded for {scope_id}",
+                        scope.as_str()
+                    )));
+                }
+            }
+        }
+        TailnetAction::List => {
+            for found in tailnet::list(pool).await? {
+                println!(
+                    "{}\t{}\t{}",
+                    found.scope.as_str(),
+                    found.scope_id,
+                    found.dns_name
+                );
+            }
+        }
+        TailnetAction::Remove { scope, scope_id } => {
+            let scope = read_scope(&scope)?;
+            let owner = owner(pool, scope, &scope_id).await?;
+            tailnet::remove(pool, scope, &owner).await?;
+            println!("removed the {} tailnet for {scope_id}", scope.as_str());
+        }
+    }
+    Ok(())
+}
+
 async fn run_bot(pool: &sqlx::AnyPool, action: BotAction) -> Result<()> {
     use aerie_store::bots;
     match action {
@@ -4498,6 +4620,27 @@ async fn run_peer(
             deadline,
         } => {
             let team_id = aerie_store::teams::resolve(pool, &team).await?;
+            // A peer is named and never addressed (ADR 0039): an address on a tailnet changes under
+            // a machine, so a peer paired by one silently stops answering after a re-image.
+            let endpoint = aerie_store::tailnet::require_magic_dns(&endpoint)?;
+            // When the team has a tailnet, the name must be inside it: a peer outside the team's
+            // network is a peer that cannot be reached, and saying so now is better than a timeout.
+            if let Some(tailnet) =
+                aerie_store::tailnet::get(pool, aerie_store::tailnet::Scope::Team, &team_id).await?
+            {
+                let host = endpoint
+                    .trim_start_matches("https://")
+                    .split(':')
+                    .next()
+                    .unwrap_or_default();
+                if !aerie_store::tailnet::within(host, &tailnet.dns_name) {
+                    return Err(AerieError::Invalid(format!(
+                        "{host:?} is not inside this team's network, {}; a peer of the team is \
+                         named in that suffix",
+                        tailnet.dns_name
+                    )));
+                }
+            }
             let peer = aerie_store::federation::pair_with_deadline(
                 pool,
                 &team_id,

@@ -917,13 +917,19 @@ fn wire_workspace(
                         return;
                     };
                     match outcome {
-                        Ok((teams, token)) => {
+                        Ok((teams, issued)) => {
                             *cache.lock().expect("the team cache") = teams.clone();
                             let selected = window.get_team_index().try_into().unwrap_or(0);
                             paint_teams(&window, &teams, selected);
-                            // The one time the text is in the window. A redraw does not repeat it,
+                            // The one time the link is in the window. A redraw does not repeat it,
                             // because the hub has only its hash.
-                            window.set_team_token(token.unwrap_or_default().into());
+                            window.set_team_token(issued.token.into());
+                            window.set_team_network_key(issued.auth_key.into());
+                            window.set_team_network(if issued.dns_name.is_empty() {
+                                slint::SharedString::default()
+                            } else {
+                                format!("Network: {}", issued.dns_name).into()
+                            });
                             window.set_teams_message("Invitation created. It works once.".into());
                         }
                         Err(error) => window.set_teams_message(error.message().into()),
@@ -1078,20 +1084,21 @@ fn paint_teams(window: &AppWindow, teams: &[hub::TeamInfo], selected: usize) {
                     .iter()
                     .filter(|(_, status)| status != "left")
                     .count();
-                format!(
-                    "{} · {} · {}",
-                    team.slug,
-                    if active == 1 {
-                        "1 member".to_owned()
-                    } else {
-                        format!("{active} members")
-                    },
-                    if team.invitations.len() == 1 {
-                        "1 invitation".to_owned()
-                    } else {
-                        format!("{} invitations", team.invitations.len())
-                    }
-                )
+                let mut parts = vec![team.slug.clone()];
+                if !team.tailnet.is_empty() {
+                    parts.push(format!("on {}", team.tailnet));
+                }
+                parts.push(if active == 1 {
+                    "1 member".to_owned()
+                } else {
+                    format!("{active} members")
+                });
+                parts.push(if team.invitations.len() == 1 {
+                    "1 invitation".to_owned()
+                } else {
+                    format!("{} invitations", team.invitations.len())
+                });
+                parts.join(" · ")
             }
             .into(),
         })
@@ -1138,6 +1145,7 @@ fn paint_teams(window: &AppWindow, teams: &[hub::TeamInfo], selected: usize) {
     // A link belongs to the action that made it: any redraw means the person has moved on, and a
     // token left on screen is a token somebody else can read.
     window.set_team_token(slint::SharedString::default());
+    window.set_team_network_key(slint::SharedString::default());
     window.set_teams(slint::ModelRc::new(slint::VecModel::from(rows)));
     window.set_team_index(i32::try_from(index).unwrap_or(0));
     window.set_team_members(slint::ModelRc::new(slint::VecModel::from(members)));

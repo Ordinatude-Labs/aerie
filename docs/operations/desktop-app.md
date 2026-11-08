@@ -162,19 +162,37 @@ Why a link and not a name: typing a name at a distance is a spelling test, and a
 "no such account" is a way to enumerate the people on a hub. A token is the identity being handed
 over, which is what an invitation is.
 
-### Reaching each other
+### Reaching each other: a tailnet per team
 
-A team is partly about who can reach whom, and across machines that is a network question. The
-intended answer is **Tailscale**, and the pieces around it already exist: `aerie-hub peer pair` binds
-another installation to a team by an **Ed25519 public key and an endpoint**, the installer has a
-`--mode tailscale` that raises a tailnet and publishes the hub with `tailscale serve`, and the doctor
-checks MagicDNS and refuses an active Funnel mapping. A machine on the tailnet is named by MagicDNS,
-which is what the peer endpoint should be.
+A team is partly about who can reach whom, and across machines that is a network question. The answer
+is **Tailscale**, with one tailnet per team and one per person (ADR 0039).
 
-What is **not** built is the step this page depends on: a team has no record of which tailnet it
-lives on, the hub does not join one for you when a team is formed, and nothing hands a new member a
-tailnet auth key. That is a decision about who owns the network — one tailnet per team, one per
-installation, or a shared org tailnet — and it is recorded in the plan rather than guessed at here.
+```bash
+aerie-hub tailnet set --scope team --id lab --dns-name lab-team.ts.net --tailnet lab-team
+aerie-hub tailnet set --scope user --id owner --dns-name ryan.ts.net
+aerie-hub tailnet list
+```
+
+With a team's network recorded, an invitation does both jobs: **Invite with a link** returns the join
+token *and* a Tailscale auth key — single use, pre-authorised, tagged `tag:aerie-member`, expiring
+with the invitation. The window shows both, each once. The member runs
+`tailscale up --auth-key=<the key>` (or pastes it into the Tailscale app) and is on the team's
+network; their machine is then reachable by its MagicDNS name.
+
+Minting needs a credential for that tailnet:
+
+```bash
+export AERIE_TAILSCALE_API_KEY=tskey-api-…      # an API key or an OAuth client secret
+export AERIE_TAILSCALE_TAILNET=lab-team         # only when it differs from the DNS name
+```
+
+A hub without one **refuses** the invitation with a sentence naming the variable, rather than handing
+out a link that leaves the person unable to reach anybody. A team with no tailnet recorded is a team
+of one machine's accounts: the invitation carries the token and no key.
+
+**A peer is named, never addressed.** `aerie-hub peer pair` accepts `https://name[:port]` and refuses
+an address literal — a tailnet address changes under a re-imaged machine, a MagicDNS name does not —
+and when the team has a tailnet the name must be inside its suffix.
 
 ### What is not built: an account as a key
 

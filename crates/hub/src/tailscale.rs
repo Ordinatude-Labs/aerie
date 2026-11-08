@@ -1,0 +1,258 @@
+//! Minting a Tailscale auth key, so a person who accepts an invitation can join the team's network.
+//!
+//! A team lives on one tailnet (ADR 0039). Joining the team and joining the network are the same act
+//! from the member's side, so the key is minted **at invite time**: the invitation carries a
+//! single-use, pre-authorised key for the team's tailnet, and the window that shows the link shows the
+//! key beside it.
+//!
+//! Three rules make this safe to have in a hub:
+//!
+//! - The key is **single use** and **pre-authorised**: it joins one device, and the device does not
+//!   wait for somebody to approve it in the Tailscale admin console.
+//! - It is **short-lived**: the expiry is the invitation's, so a link left in a chat log is a key
+//!   that has already expired when its invitation has.
+//! - **Only a hash-like record is kept.** [`aerie_store::tailnet::record_key`] stores Tailscale's
+//!   identifier for the key, its tag, and its expiry. The key itself is handed to the caller once and
+//!   never written, logged, or audited; Tailscale holds the authority to revoke it.
+//!
+//! The credential that may mint keys is an API key or an OAuth client secret for the tailnet, and it
+//! is read from the environment because it belongs to the tailnet's owner and not to this store:
+//! `AERIE_TAILSCALE_API_KEY`, and `AERIE_TAILSCALE_TAILNET` when the API names a tailnet that differs
+//! from the DNS suffix. A hub without one refuses an invitation to a team whose network it cannot
+//! join, with a sentence naming the variable — it does not quietly hand out a link that leaves the
+//! person unable to reach anybody.
+
+use aerie_core::{AerieError, Result};
+
+/// The variable that holds the Tailscale credential.
+pub const API_KEY_ENV: &str = "AERIE_TAILSCALE_API_KEY";
+
+/// The variable that names the tailnet when it differs from the DNS suffix.
+pub const TAILNET_ENV: &str = "AERIE_TAILSCALE_TAILNET";
+
+/// The tag a member's device is given, which is what a tailnet policy grants access by.
+pub const MEMBER_TAG: &str = "tag:aerie-member";
+
+/// Where the Tailscale API is.
+const API: &str = "api.tailscale.com";
+
+/// What a minted key is.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Minted {
+    /// The key, which is shown once and never stored.
+    pub key: String,
+    /// Tailscale's identifier for it, which is what a record holds.
+    pub id: String,
+    /// When it stops working.
+    pub expires_at: i64,
+}
+
+/// The credential that may mint keys.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Credentials {
+    /// The API key or OAuth client secret.
+    pub api_key: String,
+    /// The tailnet the API names, or empty for the key's own.
+    pub tailnet: String,
+}
+
+impl Credentials {
+    /// Reads the credential from the environment, or says what is missing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AerieError::Config`] when no credential is set, naming the variable, because a hub
+    /// that refused without saying which variable is a hub an operator debugs by reading the source.
+    pub fn from_env() -> Result<Self> {
+        let api_key = std::env::var(API_KEY_ENV).unwrap_or_default();
+        if api_key.trim().is_empty() {
+            return Err(AerieError::Config(format!(
+                "this hub has no Tailscale credential, so it cannot mint a key for a team's \
+                 network; set {API_KEY_ENV} to an API key or an OAuth client secret for that \
+                 tailnet"
+            )));
+        }
+        Ok(Self {
+            api_key: api_key.trim().to_owned(),
+            tailnet: std::env::var(TAILNET_ENV)
+                .unwrap_or_default()
+                .trim()
+                .to_owned(),
+        })
+    }
+}
+
+/// Builds the request that mints one key. Pure, so the shape is tested without a network.
+///
+/// The body asks for a single-use, pre-authorised, non-ephemeral key with [`MEMBER_TAG`], expiring
+/// with the invitation. `ephemeral: false` is deliberate: a member's laptop is a device that keeps
+/// its identity and its name, which is what makes a MagicDNS endpoint stable (ADR 0039).
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the tailnet or the lifetime is not one the API takes.
+pub fn key_request(
+    credentials: &Credentials,
+    tailnet: &str,
+    expiry_secs: i64,
+) -> Result<(crate::http::Target, Vec<u8>)> {
+    let named = if tailnet.trim().is_empty() {
+        credentials.tailnet.trim()
+    } else {
+        tailnet.trim()
+    };
+    if named.is_empty() {
+        return Err(AerieError::Invalid(
+            "the tailnet is not named; give the tailnet identifier or its DNS name".to_owned(),
+        ));
+    }
+    if !(60..=90 * 24 * 3600).contains(&expiry_secs) {
+        return Err(AerieError::Invalid(
+            "a key expires within ninety days".to_owned(),
+        ));
+    }
+    // A `Target` names a port and a `Target::parse` needs one, so the API's is stated rather than
+    // guessed: 443, over TLS.
+    let target = crate::http::Target::parse(&format!("{API}:443"))
+        .map_err(|e| AerieError::Config(format!("the Tailscale API: {}", e.message())))?;
+    let target = crate::http::Target {
+        tls: true,
+        ..target
+    };
+    let body = serde_json::json!({
+        "capabilities": {
+            "devices": {
+                "create": {
+                    "reusable": false,
+                    "ephemeral": false,
+                    "preauthorized": true,
+                    "tags": [MEMBER_TAG],
+                }
+            }
+        },
+        // Seconds, which is what the API takes, and the same number the invitation lives for.
+        "expirySeconds": expiry_secs,
+    });
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|e| AerieError::Internal(format!("the key request: {e}")))?;
+    // The path carries the tailnet, and the credential travels in Basic auth as the API documents.
+    let path = format!("/api/v2/tailnet/{named}/keys");
+    let mut request = Vec::new();
+    let authorization = format!(
+        "Basic {}",
+        aerie_core::hash::hex_encode(format!("{}:", credentials.api_key.trim()).as_bytes())
+    );
+    // `post_request` builds the head; the authorization is a header like any other.
+    request.extend_from_slice(&crate::http::post_request(
+        &target,
+        &path,
+        &[("authorization", authorization.as_str())],
+        "application/json",
+        &bytes,
+    )?);
+    Ok((target, request))
+}
+
+/// Mints one key for a team's tailnet.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Config`] when there is no credential, [`AerieError::Invalid`] when the
+/// request cannot be built, and [`AerieError::Storage`] when the API answers with something that is
+/// not a key. The API's own refusal is returned as it said it, because it names the account,
+/// permission, or tailnet that is wrong.
+pub async fn mint(tailnet: &str, expiry_secs: i64) -> Result<Minted> {
+    let credentials = Credentials::from_env()?;
+    let (target, request) = key_request(&credentials, tailnet, expiry_secs)?;
+    let answer = crate::http::exchange(&target, &crate::http::Limits::default(), &request).await?;
+    if answer.status != 200 && answer.status != 201 {
+        return Err(AerieError::PolicyDenied(format!(
+            "Tailscale refused the key ({}): {}",
+            answer.status,
+            String::from_utf8_lossy(&answer.body).trim()
+        )));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| AerieError::Storage(format!("the Tailscale answer: {e}")))?;
+    let key = parsed["key"]
+        .as_str()
+        .filter(|key| !key.is_empty())
+        .ok_or_else(|| AerieError::Storage("Tailscale answered without a key".to_owned()))?;
+    Ok(Minted {
+        key: key.to_owned(),
+        id: parsed["id"].as_str().unwrap_or_default().to_owned(),
+        expires_at: aerie_core::now_unix() + expiry_secs,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn credentials() -> Credentials {
+        Credentials {
+            api_key: "tskey-api-test".to_owned(),
+            tailnet: "example.com".to_owned(),
+        }
+    }
+
+    #[test]
+    fn the_request_asks_for_one_preauthorised_device_with_the_member_tag() {
+        let (_, request) = key_request(&credentials(), "lab.ts.net", 604_800).unwrap();
+        let text = String::from_utf8(request).unwrap();
+        assert!(
+            text.starts_with("POST /api/v2/tailnet/lab.ts.net/keys HTTP/1.1"),
+            "{text}"
+        );
+        assert!(text.contains("\"reusable\":false"), "{text}");
+        assert!(text.contains("\"preauthorized\":true"), "{text}");
+        assert!(text.contains("\"ephemeral\":false"), "{text}");
+        assert!(text.contains(MEMBER_TAG), "{text}");
+        assert!(text.contains("\"expirySeconds\":604800"), "{text}");
+        // The credential is in the head and never in the body.
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        assert!(
+            head.to_ascii_lowercase().contains("authorization:"),
+            "{head}"
+        );
+        assert!(!body.contains("tskey-api-test"), "{body}");
+    }
+
+    #[test]
+    fn the_credential_is_not_written_into_the_path_or_the_body() {
+        let (_, request) = key_request(&credentials(), "", 3600).unwrap();
+        let text = String::from_utf8(request).unwrap();
+        let path = text.lines().next().unwrap();
+        assert!(!path.contains("tskey"), "{path}");
+        assert!(
+            text.starts_with("POST /api/v2/tailnet/example.com/keys"),
+            "the credential's own tailnet is used when none is named: {text}"
+        );
+    }
+
+    #[test]
+    fn a_request_with_no_tailnet_or_a_silly_lifetime_is_refused() {
+        let none = Credentials {
+            api_key: "k".to_owned(),
+            tailnet: String::new(),
+        };
+        assert!(key_request(&none, "", 3600).is_err());
+        assert!(key_request(&credentials(), "lab.ts.net", 30).is_err());
+        assert!(key_request(&credentials(), "lab.ts.net", 91 * 24 * 3600).is_err());
+    }
+
+    #[test]
+    fn a_hub_without_a_credential_says_which_variable_to_set() {
+        // The environment is read as it is: a hub that has one is a hub whose tests would pass for
+        // the wrong reason, so this asserts the refusal only when the variable is absent.
+        if std::env::var(API_KEY_ENV).is_ok_and(|value| !value.trim().is_empty()) {
+            return;
+        }
+        let refused = Credentials::from_env().unwrap_err();
+        assert!(
+            refused.message().contains(API_KEY_ENV),
+            "{}",
+            refused.message()
+        );
+    }
+}

@@ -226,6 +226,9 @@ export component AppWindow inherits Window {
     in-out property <string> teams-message: "";
     // The invitation link, shown once when it is made and never again: the hub keeps only its hash.
     in-out property <string> team-token: "";
+    // The key that joins the team's network, when the team has one, and the network it belongs to.
+    in-out property <string> team-network-key: "";
+    in-out property <string> team-network: "";
     // A link pasted to join a team, and the account it will join as.
     in-out property <string> form-team-token: "";
     // An invitation to take back, by identifier.
@@ -678,6 +681,20 @@ export component AppWindow inherits Window {
                             text: root.team-token;
                             read-only: true;
                             min-height: root.field-height;
+                        }
+                        if root.team-network-key != "" : VerticalLayout {
+                            spacing: 4px;
+                            Text {
+                                text: root.team-network + " — this key joins it. Tailscale accepts it once, for one device.";
+                                color: #9aa4b2;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+                            LineEdit {
+                                text: root.team-network-key;
+                                read-only: true;
+                                min-height: root.field-height;
+                            }
                         }
                     }
                     for invitation[idx] in root.team-invitations : Rectangle {
