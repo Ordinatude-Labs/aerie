@@ -5916,8 +5916,9 @@ async fn store_provider_config(
     store: &Store,
     data_dir: &std::path::Path,
 ) -> Result<Option<aerie_llm::Config>> {
-    let providers = aerie_store::providers::list(store.pool(), None).await?;
-    let Some(provider) = providers.into_iter().find(|provider| provider.enabled) else {
+    // The provider this installation chose, which is the same one the window shows and a request
+    // without a pin goes to (`providers::active`). Name order was a second, disagreeing answer.
+    let Some(provider) = aerie_store::providers::active(store.pool()).await? else {
         return Ok(None);
     };
     let sealed =

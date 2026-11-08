@@ -2039,7 +2039,9 @@ fn paint_providers(
             title: provider.name.clone().into(),
             detail: format!(
                 "{} · {} · {} · {}",
-                if provider.enabled {
+                if provider.active {
+                    "in use"
+                } else if provider.enabled {
                     "enabled"
                 } else {
                     "disabled"
@@ -2059,8 +2061,35 @@ fn paint_providers(
             .into(),
         })
         .collect();
-    *cache.lock().expect("the provider cache") = providers;
+    *cache.lock().expect("the provider cache") = providers.clone();
     window.set_provider_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+    // A window that opened afresh fills the form with the provider this installation answers with,
+    // because an empty form beside a saved list reads as settings that were lost. The key is never
+    // read back, so that field stays empty and the sentence says why.
+    if let Some(active) = providers.iter().find(|provider| provider.active) {
+        fill_provider_form(window, active);
+    }
+}
+
+/// Puts one provider in the Settings form, and says what is known about its key.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn fill_provider_form(window: &AppWindow, provider: &hub::ProviderInfo) {
+    window.set_settings_name(provider.name.clone().into());
+    window.set_settings_base_url(provider.base_url.clone().into());
+    window.set_settings_models(provider.models.join(", ").into());
+    window.set_settings_enabled(provider.enabled);
+    // The key is never read back, so a field that kept the old value would be a value the surface
+    // does not have. Empty is "keep the stored one", which is the only honest thing this surface can
+    // say about a credential it cannot see.
+    window.set_settings_api_key("".into());
+    window.set_settings_message(
+        if provider.has_key {
+            "In use. A key is stored: leave the field empty to keep it, or type a new one."
+        } else {
+            "In use, with no key stored for it."
+        }
+        .into(),
+    );
 }
 
 /// Connects the settings surface: the provider that answers, and the name of the installation.
@@ -2090,22 +2119,7 @@ fn wire_settings(
             let Some(provider) = found else {
                 return;
             };
-            window.set_settings_name(provider.name.into());
-            window.set_settings_base_url(provider.base_url.into());
-            window.set_settings_models(provider.models.join(", ").into());
-            window.set_settings_enabled(provider.enabled);
-            // The key is never read back, so a field that kept the old value would be a value the
-            // surface does not have. Empty is "keep the stored one", which is the only honest
-            // thing this surface can say about a credential it cannot see.
-            window.set_settings_api_key("".into());
-            window.set_settings_message(
-                if provider.has_key {
-                    "A key is stored. Leave the field empty to keep it, or type a new one."
-                } else {
-                    "No key is stored for this provider."
-                }
-                .into(),
-            );
+            fill_provider_form(&window, &provider);
         }
     });
 

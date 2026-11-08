@@ -36,6 +36,9 @@ pub const DEFAULT_KIND: &str = "openai-compatible";
 /// There is no credential here and no length: whether one is stored is the whole of what a person
 /// can act on, and a page that could show the value would be a page worth stealing.
 pub async fn snapshot(pool: &AnyPool) -> Result<serde_json::Value> {
+    let active = aerie_store::providers::active(pool)
+        .await?
+        .map(|provider| provider.name);
     let providers = aerie_store::providers::list(pool, None).await?;
     let mut rows = Vec::with_capacity(providers.len());
     for provider in providers {
@@ -53,9 +56,15 @@ pub async fn snapshot(pool: &AnyPool) -> Result<serde_json::Value> {
             "models": provider.models,
             "enabled": provider.enabled,
             "has_key": !sealed.is_empty(),
+            // The one this installation answers with, so a window opening afresh can show what is
+            // configured rather than an empty form that looks like nothing was saved.
+            "active": active.as_deref() == Some(provider.name.as_str()),
         }));
     }
-    Ok(serde_json::json!({ "providers": rows }))
+    Ok(serde_json::json!({
+        "providers": rows,
+        "active": active,
+    }))
 }
 
 /// Answers the read: every model provider this installation holds.
@@ -118,7 +127,10 @@ pub async fn update(pool: &AnyPool, data_dir: &std::path::Path, body: &[u8]) -> 
         .map(|model| model.trim().to_owned())
         .filter(|model| !model.is_empty())
         .collect();
-    aerie_store::providers::validate(&name, &request.base_url, &models)?;
+    // One stored shape: the base is what the client appends to, not the URL its documentation shows
+    // for one request.
+    let base_url = aerie_store::providers::clean_base_url(&request.base_url);
+    aerie_store::providers::validate(&name, &base_url, &models)?;
 
     let stored = aerie_store::providers::list(pool, None).await?;
     let known = stored.iter().any(|provider| provider.name == name);
@@ -146,7 +158,7 @@ pub async fn update(pool: &AnyPool, data_dir: &std::path::Path, body: &[u8]) -> 
     // The same rule the first-run form runs ([`crate::setup::check`]), on the state this edit would
     // leave: https or loopback, and a key whenever the endpoint is remote.
     aerie_llm::Config {
-        base_url: request.base_url.trim().to_owned(),
+        base_url: base_url.clone(),
         api_key: aerie_llm::SecretKey::new(key_after),
         model: models
             .first()
@@ -166,15 +178,8 @@ pub async fn update(pool: &AnyPool, data_dir: &std::path::Path, body: &[u8]) -> 
         )
     };
     if known {
-        aerie_store::providers::update(
-            pool,
-            None,
-            &name,
-            &request.base_url,
-            sealed.as_deref(),
-            &models,
-        )
-        .await?;
+        aerie_store::providers::update(pool, None, &name, &base_url, sealed.as_deref(), &models)
+            .await?;
     } else {
         let kind = read_kind(&request.kind)?;
         aerie_store::providers::add(
@@ -182,13 +187,16 @@ pub async fn update(pool: &AnyPool, data_dir: &std::path::Path, body: &[u8]) -> 
             None,
             &name,
             kind,
-            &request.base_url,
+            &base_url,
             sealed.as_deref().unwrap_or_default(),
             &models,
         )
         .await?;
     }
     aerie_store::providers::set_enabled(pool, None, &name, request.enabled).await?;
+    // Saving a provider is choosing it: the one a person just configured is the one that answers.
+    // A provider saved disabled is not a choice, so it clears the choice rather than shadowing it.
+    aerie_store::settings::set_provider(pool, if request.enabled { &name } else { "" }).await?;
     Ok(Answer {
         status: 200,
         body: snapshot(pool).await?,

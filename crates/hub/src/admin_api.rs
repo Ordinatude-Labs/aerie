@@ -568,8 +568,9 @@ async fn status(pool: &AnyPool, running: Option<&Running>) -> Result<Answer> {
     // takes its endpoint once, so the hub keeps answering with the old one — or with none — until
     // it is restarted. Naming the stored provider beside the running one turns that from a mystery
     // into a sentence on the page.
-    let stored = aerie_store::providers::list(pool, None).await?;
-    let stored = stored.into_iter().find(|provider| provider.enabled);
+    // The one the installation chose, not the one whose name sorts first: the page compares what is
+    // stored with what is running, so it has to ask the same question the hub asks.
+    let stored = aerie_store::providers::active(pool).await?;
     let restart_needed = match (&stored, running) {
         (None, _) => false,
         (Some(_), None) => true,

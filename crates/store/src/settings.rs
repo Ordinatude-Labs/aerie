@@ -11,6 +11,9 @@ use sqlx::{AnyPool, Row as _};
 /// The key the installation's name is stored under.
 pub const APP_NAME_KEY: &str = "app_name";
 
+/// The key the provider this installation answers with is stored under.
+pub const PROVIDER_KEY: &str = "provider";
+
 /// The name a hub calls itself before anybody changes it.
 pub const DEFAULT_APP_NAME: &str = "Aerie";
 
@@ -200,6 +203,28 @@ async fn stored(pool: &AnyPool, key: &str) -> Result<Option<String>> {
         .fetch_optional(pool)
         .await?;
     Ok(row.and_then(|row| row.try_get::<String, _>("value").ok()))
+}
+
+/// Stores which provider this installation answers with.
+///
+/// An empty name clears the choice, and a hub with no choice falls back to the most recently
+/// updated enabled provider (`providers::active`). That is a **degradation with a rule**, not a
+/// silent ordering: a provider saved disabled must not keep answering.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError::Storage`] when the write fails.
+pub async fn set_provider(pool: &AnyPool, name: &str) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, $3) \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+    )
+    .bind(PROVIDER_KEY)
+    .bind(name.trim())
+    .bind(aerie_core::now_unix())
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 #[cfg(test)]

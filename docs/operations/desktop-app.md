@@ -90,8 +90,9 @@ at this machine" (ADR 0022). The window never shows the token and no step asks f
 This is the thing people come back for: a key pasted wrong, a key rotated, or a vendor that moved its
 base URL. Settings is the surface for it.
 
-1. Open **Settings** with ☰. The list shows every provider this installation stores: whether it is enabled,
-   its base URL, its models, and whether a key is stored.
+1. Open **Settings** with ☰. The list shows every provider this installation stores: whether it is in
+   use or only enabled, its base URL, its models, and whether a key is stored. The one **in use** is
+   already in the fields.
 2. Click one, or type a new name in the fields.
 3. Change the base URL, the model list, or the key. **The key field is empty when a provider is
    selected, and empty means "keep the stored key"** — the hub never sends a key back, so the window
@@ -102,6 +103,17 @@ base URL. Settings is the surface for it.
 The save is a loopback write (`POST /providers`, ADR 0037). It is refused unless the caller is on the
 machine the hub runs on, which is the machine this window is on. The key is sealed with the
 installation's master key before the row is written and is never returned.
+
+**Saving a provider is choosing it.** The installation answers with the provider you saved — recorded
+under the `provider` settings key and resolved by `aerie_store::providers::active` — so a second
+provider no longer sits beside the first and loses to whichever name sorts earlier. Turning a provider
+off clears the choice rather than leaving it shadowing the others. An installation that has never
+recorded a choice (one set up before ADR 0042) uses the most recently edited enabled provider, then
+name order.
+
+**A base URL is stored as a base.** Paste `https://api.example.com/v1/chat/completions` and it is cut
+back to `https://api.example.com/v1`, because the hub appends the path itself: a stored URL that
+already ends in it asks twice and every message is a 404 that reads like the provider is down.
 
 **Nothing is restarted.** A chat request from the window names `auto`, and the router reads the
 provider rows for every request, so the next message uses what was saved. The queue and the

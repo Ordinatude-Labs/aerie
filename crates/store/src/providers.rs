@@ -199,6 +199,67 @@ pub fn validate(name: &str, base_url: &str, models: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// The provider this installation answers with.
+///
+/// **A choice, not an ordering.** The provider a person configured is the one they expect to be
+/// used, and `ORDER BY name` is not that: an installation with two rows used whichever name sorted
+/// first, so a newer provider could be saved and silently ignored. The choice is stored under the
+/// `provider` settings key; a row that no longer exists or is disabled is not honoured, and an
+/// installation that has never chosen falls back to the most recently updated provider — the last
+/// one somebody edited — and only then to name order.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when a query fails or a models column is not a list.
+pub async fn active(pool: &AnyPool) -> Result<Option<Provider>> {
+    let chosen = sqlx::query("SELECT value FROM settings WHERE key = 'provider'")
+        .fetch_optional(pool)
+        .await?
+        .map(|row| row.get::<String, _>("value"))
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    if let Some(name) = chosen
+        && let Some(provider) = list(pool, None)
+            .await?
+            .into_iter()
+            .find(|provider| provider.name == name && provider.enabled)
+    {
+        return Ok(Some(provider));
+    }
+    let recent = sqlx::query(
+        "SELECT id, owner_user_id, name, kind, base_url, allowed_models_json, enabled \
+         FROM model_providers WHERE owner_user_id IS NULL AND enabled = 1 \
+         ORDER BY updated_at DESC, name LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await?;
+    if let Some(row) = recent {
+        return Ok(Some(row_to_provider(&row)?));
+    }
+    Ok(list(pool, None)
+        .await?
+        .into_iter()
+        .find(|provider| provider.enabled))
+}
+
+/// The base URL as an OpenAI-compatible client needs it: the part before the path it appends.
+///
+/// A person pastes what the provider's own documentation shows, and for an OpenAI-compatible
+/// service that is often `…/v1/chat/completions`. The hub appends `/chat/completions` itself, so a
+/// URL that already ends in it asks for it twice and every message is a 404 that looks like the
+/// endpoint is down. One stored shape is better than a rule a person has to know.
+#[must_use]
+pub fn clean_base_url(base_url: &str) -> String {
+    let mut url = base_url.trim().trim_end_matches('/').to_owned();
+    for suffix in ["/chat/completions", "/completions"] {
+        if let Some(stripped) = url.strip_suffix(suffix) {
+            url = stripped.trim_end_matches('/').to_owned();
+            break;
+        }
+    }
+    url
+}
+
 /// Returns the providers one owner can see, in name order.
 ///
 /// The installation's providers are visible to every owner, because they are what
@@ -566,6 +627,71 @@ mod tests {
         assert_eq!(seen.len(), 1);
         assert!(seen[0].owner_user_id.is_none());
         store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_active_provider_is_the_one_that_was_chosen() {
+        // `ORDER BY name` used to decide this, so a second provider could be saved and then ignored:
+        // the installation answered with whichever name sorted first.
+        let store = Store::open_memory().await.unwrap();
+        for name in ["aaa-first", "zzz-chosen"] {
+            // A second apart, because the fallback is "most recently updated" and two rows written
+            // in the same second have no order to be in. A tie falls back to name, which is
+            // deterministic and is what this asserts.
+            tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+            add(
+                store.pool(),
+                None,
+                name,
+                Kind::OpenAICompatible,
+                "https://api.example/v1",
+                "",
+                &models(),
+            )
+            .await
+            .unwrap();
+        }
+        let chosen = super::active(store.pool()).await.unwrap().unwrap();
+        assert_eq!(
+            chosen.name, "zzz-chosen",
+            "with no choice recorded, the most recently written provider is the one in use"
+        );
+
+        crate::settings::set_provider(store.pool(), "aaa-first")
+            .await
+            .unwrap();
+        let chosen = super::active(store.pool()).await.unwrap().unwrap();
+        assert_eq!(chosen.name, "aaa-first", "the recorded choice wins");
+
+        // A choice that is disabled is not a choice: a provider somebody turned off must not answer.
+        set_enabled(store.pool(), None, "aaa-first", false)
+            .await
+            .unwrap();
+        let chosen = super::active(store.pool()).await.unwrap().unwrap();
+        assert_eq!(chosen.name, "zzz-chosen");
+        store.close().await;
+    }
+
+    #[test]
+    fn a_base_url_pasted_from_a_documentation_page_is_cut_back_to_the_base() {
+        // The hub appends `/chat/completions` itself, so a URL that ends in it asks twice and every
+        // message is a 404 that reads like the endpoint is down.
+        assert_eq!(
+            clean_base_url("https://api.example.com/v1/chat/completions"),
+            "https://api.example.com/v1"
+        );
+        assert_eq!(
+            clean_base_url(" https://api.example.com/v1/ "),
+            "https://api.example.com/v1"
+        );
+        assert_eq!(
+            clean_base_url("https://api.example.com/v1"),
+            "https://api.example.com/v1"
+        );
+        assert_eq!(
+            clean_base_url("https://api.example.com/v1/completions"),
+            "https://api.example.com/v1"
+        );
     }
 
     #[tokio::test]

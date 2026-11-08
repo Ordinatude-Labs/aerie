@@ -856,8 +856,9 @@ pub async fn installation_provider(
     store: &aerie_store::Store,
     data_dir: &Path,
 ) -> Result<Option<aerie_llm::Config>> {
-    let providers = aerie_store::providers::list(store.pool(), None).await?;
-    let Some(provider) = providers.into_iter().find(|p| p.enabled) else {
+    // The provider this installation **chose**, not the one whose name sorts first: a second
+    // provider used to be saved and then ignored at the next start.
+    let Some(provider) = aerie_store::providers::active(store.pool()).await? else {
         return Ok(None);
     };
     let Some(model) = provider.models.first().cloned() else {
@@ -984,6 +985,8 @@ pub struct ProviderInfo {
     pub enabled: bool,
     /// True when a credential is stored. The value itself is never read here.
     pub has_key: bool,
+    /// True for the one this installation answers with, so a window opening afresh can show it.
+    pub active: bool,
 }
 
 /// Reads the installation's model providers from the hub.
@@ -1029,6 +1032,7 @@ fn providers_in(body: &serde_json::Value) -> Vec<ProviderInfo> {
                         .unwrap_or_default(),
                     enabled: row["enabled"].as_bool().unwrap_or(false),
                     has_key: row["has_key"].as_bool().unwrap_or(false),
+                    active: row["active"].as_bool().unwrap_or(false),
                 })
                 .collect()
         })

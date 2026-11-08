@@ -6896,6 +6896,28 @@ mod tests {
         );
         assert_eq!(moved_answer["providers"][0]["models"][0], "model-b");
         assert_eq!(moved_answer["providers"][0]["has_key"], true);
+        // Saving a provider is choosing it: the answer says which one this installation answers
+        // with, so a window opening afresh can show it instead of an empty form.
+        assert_eq!(moved_answer["active"], "default");
+        assert_eq!(moved_answer["providers"][0]["active"], true);
+
+        // A pasted endpoint that already ends in the path the client appends is cut back to the
+        // base, because a stored URL that asks for `/chat/completions/chat/completions` is a 404
+        // that reads like the provider is down.
+        let pasted = serde_json::to_vec(&serde_json::json!({
+            "name": "default",
+            "base_url": "https://other.test/v1/chat/completions",
+            "models": ["model-b"],
+        }))
+        .unwrap();
+        let (status, cut) = send(
+            address,
+            &head("POST", crate::provider_config::PATH, None, pasted.len()),
+            &pasted,
+        )
+        .await;
+        assert_eq!(status, 200, "{cut}");
+        assert_eq!(cut["providers"][0]["base_url"], "https://other.test/v1");
 
         // A remote endpoint with no key is refused with the chat path's own sentence, and the
         // stored row is unchanged.

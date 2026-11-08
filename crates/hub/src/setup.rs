@@ -133,7 +133,13 @@ pub async fn complete(pool: &AnyPool, data_dir: &std::path::Path, run: &FirstRun
     let parsed = match &run.provider {
         Some(provider) => {
             let kind = parse_kind(&provider.kind)?;
-            aerie_store::providers::validate(&provider.name, &provider.base_url, &provider.models)?;
+            // The base is stored in one shape: what a client appends to, not the URL a provider's
+            // documentation shows for a single request.
+            aerie_store::providers::validate(
+                &provider.name,
+                &aerie_store::providers::clean_base_url(&provider.base_url),
+                &provider.models,
+            )?;
             Some(kind)
         }
         None => None,
@@ -173,11 +179,14 @@ pub async fn complete(pool: &AnyPool, data_dir: &std::path::Path, run: &FirstRun
         None,
         &provider.name,
         kind,
-        &provider.base_url,
+        &aerie_store::providers::clean_base_url(&provider.base_url),
         &sealed,
         &provider.models,
     )
     .await?;
+    // The provider a first run names is the choice this installation made, so it is the one that
+    // answers from now on rather than whichever name sorts first.
+    aerie_store::settings::set_provider(pool, &provider.name).await?;
     Ok(())
 }
 
@@ -204,12 +213,16 @@ pub fn check(run: &FirstRun) -> Result<()> {
     }
     if let Some(provider) = &run.provider {
         parse_kind(&provider.kind)?;
-        aerie_store::providers::validate(&provider.name, &provider.base_url, &provider.models)?;
+        aerie_store::providers::validate(
+            &provider.name,
+            &aerie_store::providers::clean_base_url(&provider.base_url),
+            &provider.models,
+        )?;
         // A loopback provider may have no key and a remote one may not. This is the chat path's
         // own rule, run here so the person setting the hub up learns it now rather than from a
         // hub that starts with no provider an hour later.
         aerie_llm::Config {
-            base_url: provider.base_url.clone(),
+            base_url: aerie_store::providers::clean_base_url(&provider.base_url),
             api_key: aerie_llm::SecretKey::new(provider.api_key.clone()),
             model: provider
                 .models
