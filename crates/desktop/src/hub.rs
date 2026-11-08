@@ -1250,8 +1250,8 @@ pub struct TeamInfo {
     pub slug: String,
     /// Who is in it: a username and its status.
     pub members: Vec<(String, String)>,
-    /// How many invitations are outstanding.
-    pub invitations: usize,
+    /// The invitations that still work: an identifier, the role, and when it stops working.
+    pub invitations: Vec<(String, String, i64)>,
 }
 
 /// Reads the teams and who is in them.
@@ -1270,6 +1270,86 @@ pub async fn teams(address: &str) -> Result<Vec<TeamInfo>> {
     let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
         .map_err(|e| aerie_core::AerieError::Storage(format!("the team answer: {e}")))?;
     Ok(teams_in(&parsed))
+}
+
+/// Authored values for the invitation and revocation actions, which name other fields.
+///
+/// They are separate functions rather than a struct with six optional strings, because each action
+/// means a different thing by its arguments and a caller that passes the wrong one gets a refusal
+/// naming the argument rather than a silently empty field.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn invite_to_team(
+    address: &str,
+    team: &str,
+    role: &str,
+) -> Result<(Vec<TeamInfo>, Option<String>)> {
+    post_team(
+        address,
+        &serde_json::json!({ "action": "invite", "team": team, "role": role }),
+    )
+    .await
+}
+
+/// Accepts an invitation as the account signed in here.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the token is not usable or the hub cannot be reached.
+pub async fn accept_invitation(
+    address: &str,
+    token: &str,
+) -> Result<(Vec<TeamInfo>, Option<String>)> {
+    post_team(
+        address,
+        &serde_json::json!({ "action": "accept", "token": token }),
+    )
+    .await
+}
+
+/// Takes an invitation back before it is used.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn revoke_invitation(
+    address: &str,
+    invitation: &str,
+) -> Result<(Vec<TeamInfo>, Option<String>)> {
+    post_team(
+        address,
+        &serde_json::json!({ "action": "revoke", "invitation": invitation }),
+    )
+    .await
+}
+
+/// Sends one body to the teams route and reads the answer.
+async fn post_team(
+    address: &str,
+    body: &serde_json::Value,
+) -> Result<(Vec<TeamInfo>, Option<String>)> {
+    let bytes = serde_json::to_vec(body)
+        .map_err(|e| aerie_core::AerieError::Invalid(format!("the team: {e}")))?;
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::post_request(
+        &target,
+        aerie_hub::workspace::TEAMS,
+        &[],
+        "application/json",
+        &bytes,
+    )?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the team answer: {e}")))?;
+    // A token comes back exactly once, from the change that made it, and is never in a listing.
+    let token = parsed["invitation"]["token"].as_str().map(str::to_owned);
+    Ok((teams_in(&parsed), token))
 }
 
 /// The teams one answer holds.
@@ -1296,9 +1376,19 @@ fn teams_in(body: &serde_json::Value) -> Vec<TeamInfo> {
                         })
                         .unwrap_or_default(),
                     invitations: row["invitations"]
-                        .as_u64()
-                        .and_then(|count| usize::try_from(count).ok())
-                        .unwrap_or(0),
+                        .as_array()
+                        .map(|list| {
+                            list.iter()
+                                .map(|invitation| {
+                                    (
+                                        invitation["id"].as_str().unwrap_or_default().to_owned(),
+                                        invitation["role"].as_str().unwrap_or_default().to_owned(),
+                                        invitation["expires_at"].as_i64().unwrap_or(0),
+                                    )
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
                 })
                 .collect()
         })

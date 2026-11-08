@@ -129,6 +129,63 @@ The first read creates the installation's own assistant, `Aerie`, so a fresh ins
 something to talk to. Each bot keeps its own conversation in the window: switching to look at another
 persona does not send the first one's turns to the second.
 
+## Accounts, and how an account is named
+
+An account is a **GUID with a label on it**, and the label is what the window shows.
+
+| What | Where it comes from |
+|---|---|
+| The identity | `users.id`, a UUIDv4, made when the account is created. Every membership, grant, and audit row names this, never a name |
+| The label | `users.username`, chosen once and unique across the installation: letters, digits, `.`, `-`, `_` |
+| The password | Hashed at creation; the hub never stores or prints it |
+
+Accounts are created at the hub's terminal — `aerie-hub store init --owner <name> --password-stdin`
+for the owner, and `aerie-hub user add <name> --password-stdin` for anybody else. There is no
+self-service sign-up and no login page, because every window at present hosts its own hub
+(ADR 0030); a username is therefore a local label and not a claim about who somebody is.
+
+**Joining a team does not use the name.** Two people who have never seen each other's account name
+still join one team:
+
+1. A member selects the team in **Settings** and presses **Invite with a link**. The hub prints a
+   token — 32 random bytes, shown **once**, stored only as its SHA-256 — and the window displays it.
+2. The link is sent to the person however they like: chat, mail, a carrier pigeon.
+3. They paste it into **Join a team** in their own window and press **Join**. They join as the account
+   that window is signed in as; there is no "join as somebody else".
+
+The token lives a week by default (the store allows an hour to a fortnight), works **once**, and can
+be taken back with `×` on the pending invitation before anybody uses it. A page that lists
+invitations never carries a token: it holds a hash, and the value was shown in the window that made
+it.
+
+Why a link and not a name: typing a name at a distance is a spelling test, and a form that answers
+"no such account" is a way to enumerate the people on a hub. A token is the identity being handed
+over, which is what an invitation is.
+
+### Reaching each other
+
+A team is partly about who can reach whom, and across machines that is a network question. The
+intended answer is **Tailscale**, and the pieces around it already exist: `aerie-hub peer pair` binds
+another installation to a team by an **Ed25519 public key and an endpoint**, the installer has a
+`--mode tailscale` that raises a tailnet and publishes the hub with `tailscale serve`, and the doctor
+checks MagicDNS and refuses an active Funnel mapping. A machine on the tailnet is named by MagicDNS,
+which is what the peer endpoint should be.
+
+What is **not** built is the step this page depends on: a team has no record of which tailnet it
+lives on, the hub does not join one for you when a team is formed, and nothing hands a new member a
+tailnet auth key. That is a decision about who owns the network — one tailnet per team, one per
+installation, or a shared org tailnet — and it is recorded in the plan rather than guessed at here.
+
+### What is not built: an account as a key
+
+The identity above is a GUID the hub assigns, not a public key the person holds. That is enough for
+one installation and it is not enough for two, which is why a peer — another *installation* — is
+already paired by an Ed25519 public key (`aerie-hub peer pair`), and why the team above has a
+`peers` list. Giving a **person** a key pair, so a team could be joined by presenting a public key
+rather than holding a bearer token, is a decision with its own ADR: it changes what a login is, where
+a private key lives (the window, a TPM, a passkey), and how a lost key is replaced. It is recorded in
+the plan and not built.
+
 ## Teams
 
 Teams are managed in **Settings**, because a team is who shares a vault and whose work is reviewed by

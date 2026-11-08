@@ -224,7 +224,16 @@ export component AppWindow inherits Window {
     in-out property <string> form-team-name: "";
     in-out property <string> form-team-member: "";
     in-out property <string> teams-message: "";
+    // The invitation link, shown once when it is made and never again: the hub keeps only its hash.
+    in-out property <string> team-token: "";
+    // A link pasted to join a team, and the account it will join as.
+    in-out property <string> form-team-token: "";
+    // An invitation to take back, by identifier.
+    in-out property <[PanelRow]> team-invitations: [];
     callback team-create(name: string);
+    callback team-invite(team: string);
+    callback team-accept(token: string);
+    callback team-revoke(invitation: string);
     callback team-chosen(index: int);
     callback team-add-member(team: string, username: string);
     callback team-remove-member(team: string, username: string);
@@ -646,11 +655,97 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
-                    Text {
-                        text: "An invitation is an email, and sending one is still `aerie-hub team invite` at the hub's terminal.";
-                        color: #6f7885;
-                        font-size: 11px;
-                        wrap: word-wrap;
+                    // Joining is a link and not a name: a person pastes the token into their own
+                    // window and becomes the member, so no page has to reveal whether an account
+                    // exists and no one has to spell a username correctly at a distance.
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Rectangle { horizontal-stretch: 1; }
+                        Button {
+                            text: "Invite with a link";
+                            clicked => { root.team-invite(root.teams[root.team-index].name); }
+                        }
+                    }
+                    if root.team-token != "" : VerticalLayout {
+                        spacing: 4px;
+                        Text {
+                            text: "This link works once and is shown only now. Send it to the person joining.";
+                            color: #9aa4b2;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                        LineEdit {
+                            text: root.team-token;
+                            read-only: true;
+                            min-height: root.field-height;
+                        }
+                    }
+                    for invitation[idx] in root.team-invitations : Rectangle {
+                        height: 28px;
+                        border-radius: 6px;
+                        background: #15181d;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 6px;
+                            spacing: 8px;
+                            Text {
+                                text: invitation.title;
+                                color: #9aa4b2;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            Rectangle {
+                                width: 24px;
+                                height: 24px;
+                                border-radius: 4px;
+                                Text {
+                                    text: "×";
+                                    color: #9aa4b2;
+                                    font-size: 14px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                TouchArea {
+                                    clicked => { root.team-revoke(invitation.detail); }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Text {
+                    text: "Join a team";
+                    color: #e8eaed;
+                    font-size: 15px;
+                }
+                Text {
+                    text: "Paste the link somebody sent you. You join as the account this window is signed in as.";
+                    color: #9aa4b2;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 12px;
+                    LineEdit {
+                        text <=> root.form-team-token;
+                        min-height: root.field-height;
+                        horizontal-stretch: 1;
+                        placeholder-text: "the invitation token";
+                        accepted => {
+                            if (root.form-team-token != "") {
+                                root.team-accept(root.form-team-token);
+                                root.form-team-token = "";
+                            }
+                        }
+                    }
+                    Button {
+                        text: "Join";
+                        enabled: root.form-team-token != "";
+                        clicked => {
+                            root.team-accept(root.form-team-token);
+                            root.form-team-token = "";
+                        }
                     }
                 }
 

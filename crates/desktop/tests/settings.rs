@@ -484,3 +484,54 @@ async fn a_team_change_that_cannot_work_says_why_and_leaves_the_list_alone() {
     assert_eq!(teams.len(), 1);
     assert_eq!(teams[0].members.len(), 1);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_team_is_joined_with_a_link_that_works_once() {
+    // How an account joins without anybody typing a name: the inviter makes a link, the person
+    // pastes it, and the hub compares a hash rather than revealing whether an account exists.
+    let scratch = Scratch::new("invite");
+    let (base_url, _seen) = start_provider("unused").await;
+    let running = started(&scratch, &base_url, "sk-one").await;
+    hub::save_team(&running.address, "create", "", "", "Lab")
+        .await
+        .expect("the team is created");
+
+    let (teams, token) = hub::invite_to_team(&running.address, "Lab", "")
+        .await
+        .expect("the invitation is made");
+    let token = token.expect("the invitation returns its token once");
+    assert!(!token.is_empty());
+    assert_eq!(teams[0].invitations.len(), 1);
+    assert!(
+        !format!("{teams:?}").contains(&token),
+        "a listing carried the token"
+    );
+
+    // The account this window is signed in as is already a member, so accepting is a no-op for the
+    // membership and proves the token itself: one use, then nothing.
+    hub::accept_invitation(&running.address, &token)
+        .await
+        .expect("the link is accepted");
+    let again = hub::accept_invitation(&running.address, &token).await;
+    assert!(again.is_err(), "a link was accepted twice");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_invitation_can_be_revoked_from_the_window() {
+    let scratch = Scratch::new("revoke");
+    let (base_url, _seen) = start_provider("unused").await;
+    let running = started(&scratch, &base_url, "sk-one").await;
+    hub::save_team(&running.address, "create", "", "", "Lab")
+        .await
+        .expect("the team is created");
+    let (teams, token) = hub::invite_to_team(&running.address, "Lab", "")
+        .await
+        .expect("the invitation is made");
+    let id = teams[0].invitations[0].0.clone();
+    let (teams, _) = hub::revoke_invitation(&running.address, &id)
+        .await
+        .expect("the invitation is revoked");
+    assert!(teams[0].invitations.is_empty());
+    let refused = hub::accept_invitation(&running.address, &token.unwrap_or_default()).await;
+    assert!(refused.is_err(), "a revoked link was accepted");
+}

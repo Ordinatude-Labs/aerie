@@ -137,8 +137,9 @@ async fn save_bot(pool: &AnyPool, body: &[u8]) -> Result<()> {
 /// team or an account that does not exist, and [`AerieError::Storage`] when the rows cannot be read
 /// or written.
 pub async fn teams(pool: &AnyPool, body: Option<&[u8]>) -> Result<Answer> {
+    let mut issued = None;
     if let Some(body) = body {
-        change_team(pool, body).await?;
+        issued = change_team(pool, body).await?;
     }
     let overview = aerie_store::teams::overview(pool).await?;
     let mut teams = Vec::with_capacity(overview.len());
@@ -165,13 +166,35 @@ pub async fn teams(pool: &AnyPool, body: Option<&[u8]>) -> Result<Answer> {
             "name": team.team.name,
             "slug": team.team.slug,
             "members": members,
-            "invitations": team.invitations.len(),
+            // The invitations that still work, so a person can take one back. A token is never in
+            // this list: only its hash is stored, and it was shown once when it was made.
+            "invitations": team
+                .invitations
+                .iter()
+                .filter(|invitation| !invitation.accepted && !invitation.revoked)
+                .map(|invitation| serde_json::json!({
+                    "id": invitation.id,
+                    "role": invitation.role,
+                    "email": invitation.email,
+                    "expires_at": invitation.expires_at,
+                }))
+                .collect::<Vec<_>>(),
             "roles": team.roles.iter().map(|role| role.name.clone()).collect::<Vec<_>>(),
         }));
     }
+    let mut answer = serde_json::json!({ "teams": teams });
+    if let Some((id, token, expires_at)) = issued {
+        // The one time the value is in a response. It is a link, not a stored secret: the row holds
+        // its hash, so a page that loses it asks for another rather than reading this one back.
+        answer["invitation"] = serde_json::json!({
+            "id": id,
+            "token": token,
+            "expires_at": expires_at,
+        });
+    }
     Ok(Answer {
         status: 200,
-        body: serde_json::json!({ "teams": teams }),
+        body: answer,
     })
 }
 
@@ -190,15 +213,30 @@ struct TeamRequest {
     /// The team's name, for `create`.
     #[serde(default)]
     name: String,
+    /// The role an invitation grants.
+    #[serde(default)]
+    role: String,
+    /// How long an invitation lives, in seconds.
+    #[serde(default)]
+    lifetime_secs: i64,
+    /// The invitation token, for `accept`, and the invitation, for `revoke`.
+    #[serde(default)]
+    token: String,
+    #[serde(default)]
+    invitation: String,
 }
 
-async fn change_team(pool: &AnyPool, body: &[u8]) -> Result<()> {
+/// A change, and the token it issued when it created an invitation.
+type Issued = Option<(String, String, i64)>;
+
+async fn change_team(pool: &AnyPool, body: &[u8]) -> Result<Issued> {
     let Ok(request) = serde_json::from_slice::<TeamRequest>(body) else {
         return Err(AerieError::Invalid(
             "the body is not a team change".to_owned(),
         ));
     };
     let actor = actor(pool).await?;
+    let mut issued: Issued = None;
     match request.action.as_str() {
         "create" => {
             let name = request.name.trim();
@@ -230,13 +268,54 @@ async fn change_team(pool: &AnyPool, body: &[u8]) -> Result<()> {
             // who is in the team filters it out.
             aerie_store::teams::set_member_status(pool, &team, &user.id, "left").await?;
         }
+        "invite" => {
+            let team = aerie_store::teams::resolve(pool, &request.team).await?;
+            // A week is long enough to send somebody a link and short enough that one left in a
+            // chat log is worth nothing by the time it is found. The store bounds it to a fortnight.
+            let lifetime = if request.lifetime_secs == 0 {
+                7 * 24 * 3600
+            } else {
+                request.lifetime_secs
+            };
+            // A contributor is the seeded role a new member gets: it can create work and run jobs and
+            // cannot manage the team. Naming another role is allowed and is checked by the store.
+            let role = if request.role.trim().is_empty() {
+                "contributor"
+            } else {
+                request.role.trim()
+            };
+            // An invitation is a **link**, not a name: an empty email means anybody holding the
+            // token may accept it, which is what joining a team looks like. Naming an account is
+            // the other mode, and it is a comparison the store makes at acceptance.
+            let (id, token) = aerie_store::teams::invite(
+                pool,
+                &team,
+                role,
+                "team",
+                &team,
+                request.username.trim(),
+                &actor,
+                lifetime,
+            )
+            .await?;
+            issued = Some((id, token, aerie_core::now_unix() + lifetime));
+        }
+        "accept" => {
+            // The account is the one signed in here: a person pastes the link into their own window
+            // and becomes the member. There is no "join as somebody else".
+            aerie_store::teams::accept(pool, &request.token, &actor).await?;
+        }
+        "revoke" => {
+            aerie_store::teams::revoke(pool, &request.invitation, &actor).await?;
+        }
         other => {
             return Err(AerieError::Invalid(format!(
-                "{other:?} is not a team action; use create, add-member, or remove-member"
+                "{other:?} is not a team action; use create, add-member, remove-member, invite, \
+                 accept, or revoke"
             )));
         }
     }
-    Ok(())
+    Ok(issued)
 }
 
 /// The slug a team's name implies: lowercase, digits, and single dashes.
@@ -717,9 +796,106 @@ mod tests {
         assert!(
             refused
                 .message()
-                .contains("create, add-member, or remove-member"),
+                .contains("create, add-member, remove-member, invite, accept, or revoke"),
             "{}",
             refused.message()
+        );
+        store.close().await;
+        drop(dir);
+    }
+
+    #[tokio::test]
+    async fn a_team_is_joined_with_a_link_and_not_by_typing_a_name() {
+        // The token is the identity: it is shown once, only its hash is stored, and it brings the
+        // account that accepts it into the team. Naming an account to join is the other mode and is
+        // not the one the window uses.
+        let (store, dir) = store().await;
+        let create = serde_json::to_vec(&serde_json::json!({
+            "action": "create",
+            "name": "Lab",
+        }))
+        .unwrap();
+        teams(store.pool(), Some(&create)).await.unwrap();
+
+        let invite = serde_json::to_vec(&serde_json::json!({
+            "action": "invite",
+            "team": "Lab",
+        }))
+        .unwrap();
+        let answer = teams(store.pool(), Some(&invite)).await.unwrap();
+        let token = answer.body["invitation"]["token"]
+            .as_str()
+            .expect("the invitation returns its token once")
+            .to_owned();
+        assert!(!token.is_empty());
+        let pending = answer.body["teams"][0]["invitations"].as_array().unwrap();
+        assert_eq!(pending.len(), 1, "the invitation is listed as pending");
+        assert!(
+            !answer.body["teams"][0]["invitations"]
+                .to_string()
+                .contains(&token),
+            "a listing must not carry the token"
+        );
+        // A second read does not repeat it: the row holds a hash.
+        let listed = teams(store.pool(), None).await.unwrap();
+        assert!(listed.body.get("invitation").is_none());
+        assert!(!listed.body.to_string().contains(&token));
+
+        // A second account accepts it and becomes a member.
+        let second = aerie_store::users::create(
+            store.pool(),
+            "second",
+            "a long password 2",
+            aerie_store::users::Role::Member,
+        )
+        .await
+        .unwrap();
+        aerie_store::teams::accept(store.pool(), &token, &second.id)
+            .await
+            .unwrap();
+        let after = teams(store.pool(), None).await.unwrap();
+        let members = after.body["teams"][0]["members"].as_array().unwrap();
+        assert_eq!(members.len(), 2);
+        assert!(members.iter().any(|member| member["name"] == "second"));
+        assert!(
+            after.body["teams"][0]["invitations"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "an accepted invitation is not pending"
+        );
+        store.close().await;
+        drop(dir);
+    }
+
+    #[tokio::test]
+    async fn an_invitation_can_be_taken_back_before_it_is_used() {
+        let (store, dir) = store().await;
+        let create = serde_json::to_vec(&serde_json::json!({
+            "action": "create",
+            "name": "Lab",
+        }))
+        .unwrap();
+        teams(store.pool(), Some(&create)).await.unwrap();
+        let invite = serde_json::to_vec(&serde_json::json!({
+            "action": "invite",
+            "team": "Lab",
+            "lifetime_secs": 3600,
+        }))
+        .unwrap();
+        let answer = teams(store.pool(), Some(&invite)).await.unwrap();
+        let id = answer.body["invitation"]["id"].as_str().unwrap().to_owned();
+        let revoke = serde_json::to_vec(&serde_json::json!({
+            "action": "revoke",
+            "invitation": id,
+        }))
+        .unwrap();
+        let after = teams(store.pool(), Some(&revoke)).await.unwrap();
+        assert!(
+            after.body["teams"][0]["invitations"]
+                .as_array()
+                .unwrap()
+                .is_empty()
         );
         store.close().await;
         drop(dir);

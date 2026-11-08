@@ -12229,6 +12229,18 @@ The conversation is named by the client and the hub has no other name for it: th
 
 **What the evidence is.** The route has a test that queues two messages, lists them, steers one and reads the state back, and is refused with the two action names when it asks for an action that does not exist. The window's half is compile-checked and its logic is the store's tested logic: there is no automated test for a Slint property, and this build does not claim one. Driving a real window to look at a badge is not evidence that the badge is right; it is a test of the person's patience. The meter's arithmetic is `context`'s, which is tested.
 
+#### 7.49.244 An account is a GUID, and a team is joined with a link
+
+The Teams editor added a member by typing an **account name**, which asked the wrong question twice: a name at a distance is a spelling test, and a form that answers "no such account" enumerates the people on a hub. The identity was never the name.
+
+**The identity is `users.id`, a UUIDv4.** Every membership, grant, and audit row names it; `users.username` is a label a person reads, chosen once at `store init` or `user add`, and it is local because every window currently hosts its own hub (ADR 0030). So joining a team does not need to name anybody: it hands over a token.
+
+**Joining is a link.** `POST /teams {action: "invite"}` mints 32 random bytes, stores the SHA-256, and returns the value **once** — a week by default, bounded to a fortnight by the store — and `POST /teams {action: "accept", token}` brings the accepting account into the team. The window shows the token in the one place it can be read, takes invitations back with `×`, and offers a **Join a team** field. A listing never carries a token, because the row holds a hash; an invitation that names an account is the other mode and is the store's comparison at acceptance, not a lookup the window performs.
+
+**A public key per person is the next step and not this one.** A *peer* — another installation — is already identified by an Ed25519 public key (`peer pair`), so the key-based identity a person would carry is the shape the federation layer already uses. Giving an **account** a key pair changes what a login is, where the private key lives (the window, a TPM, a passkey), and how a lost key is replaced; it needs an ADR of its own.
+
+**Reaching each other is a tailnet, and it is not built.** A team that spans machines needs a network: `peer pair` binds a peer to a team by public key and endpoint, the installer's `--mode tailscale` raises a tailnet and publishes the hub through `tailscale serve`, and the doctor checks MagicDNS and refuses a Funnel mapping. What is missing is the record and the step: which tailnet a team lives on, who owns it — one per team, one per installation, or a shared org tailnet — and how a new member is handed an auth key. Recorded, not guessed.
+
 #### 7.49.243 The control that told a person to leave
 
 The Teams panel said what the product could not do: "A team is created from the hub's command line,

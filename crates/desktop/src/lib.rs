@@ -898,6 +898,105 @@ fn wire_workspace(
             );
         }
     });
+    window.on_team_invite({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let teams_cache = Arc::clone(&teams_cache);
+        move |team| {
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let weak = weak.clone();
+            let cache = Arc::clone(&teams_cache);
+            let team = team.to_string();
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::invite_to_team(&address, &team, ""));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    match outcome {
+                        Ok((teams, token)) => {
+                            *cache.lock().expect("the team cache") = teams.clone();
+                            let selected = window.get_team_index().try_into().unwrap_or(0);
+                            paint_teams(&window, &teams, selected);
+                            // The one time the text is in the window. A redraw does not repeat it,
+                            // because the hub has only its hash.
+                            window.set_team_token(token.unwrap_or_default().into());
+                            window.set_teams_message("Invitation created. It works once.".into());
+                        }
+                        Err(error) => window.set_teams_message(error.message().into()),
+                    }
+                });
+            });
+        }
+    });
+    window.on_team_accept({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let teams_cache = Arc::clone(&teams_cache);
+        move |token| {
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let weak = weak.clone();
+            let cache = Arc::clone(&teams_cache);
+            let token = token.to_string();
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::accept_invitation(&address, &token));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    match outcome {
+                        Ok((teams, _)) => {
+                            *cache.lock().expect("the team cache") = teams.clone();
+                            let selected = window.get_team_index().try_into().unwrap_or(0);
+                            paint_teams(&window, &teams, selected);
+                            window.set_teams_message("Joined.".into());
+                        }
+                        // The store answers one sentence for expired, used, and revoked, because a
+                        // caller holding a bad token is told nothing it can use.
+                        Err(error) => window.set_teams_message(error.message().into()),
+                    }
+                });
+            });
+        }
+    });
+    window.on_team_revoke({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let teams_cache = Arc::clone(&teams_cache);
+        move |invitation| {
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let weak = weak.clone();
+            let cache = Arc::clone(&teams_cache);
+            let invitation = invitation.to_string();
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::revoke_invitation(&address, &invitation));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    match outcome {
+                        Ok((teams, _)) => {
+                            *cache.lock().expect("the team cache") = teams.clone();
+                            let selected = window.get_team_index().try_into().unwrap_or(0);
+                            paint_teams(&window, &teams, selected);
+                            window.set_teams_message("Invitation revoked.".into());
+                        }
+                        Err(error) => window.set_teams_message(error.message().into()),
+                    }
+                });
+            });
+        }
+    });
+
     window.on_team_remove_member({
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
@@ -987,10 +1086,10 @@ fn paint_teams(window: &AppWindow, teams: &[hub::TeamInfo], selected: usize) {
                     } else {
                         format!("{active} members")
                     },
-                    if team.invitations == 1 {
+                    if team.invitations.len() == 1 {
                         "1 invitation".to_owned()
                     } else {
-                        format!("{} invitations", team.invitations)
+                        format!("{} invitations", team.invitations.len())
                     }
                 )
             }
@@ -1010,9 +1109,39 @@ fn paint_teams(window: &AppWindow, teams: &[hub::TeamInfo], selected: usize) {
                 .collect()
         })
         .unwrap_or_default();
+    let invitations: Vec<PanelRow> = teams
+        .get(index)
+        .map(|team| {
+            team.invitations
+                .iter()
+                .map(|(id, role, expires_at)| {
+                    // How long it still works, in the largest unit that is still useful: a person
+                    // deciding whether to send a link cares whether it is days or minutes.
+                    let left = (*expires_at - aerie_core::now_unix()).max(0);
+                    let when = if left >= 172_800 {
+                        format!("{} days", left / 86_400)
+                    } else if left >= 3_600 {
+                        format!("{} hours", left / 3_600)
+                    } else {
+                        format!("{} minutes", (left / 60).max(1))
+                    };
+                    PanelRow {
+                        title: format!("{role}, {when} left").into(),
+                        // The identifier the revoke sends is carried out of sight: it is not a
+                        // thing a person reads, and the row's action needs it.
+                        detail: id.clone().into(),
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    // A link belongs to the action that made it: any redraw means the person has moved on, and a
+    // token left on screen is a token somebody else can read.
+    window.set_team_token(slint::SharedString::default());
     window.set_teams(slint::ModelRc::new(slint::VecModel::from(rows)));
     window.set_team_index(i32::try_from(index).unwrap_or(0));
     window.set_team_members(slint::ModelRc::new(slint::VecModel::from(members)));
+    window.set_team_invitations(slint::ModelRc::new(slint::VecModel::from(invitations)));
 }
 
 /// Reads the bots and paints the left column, then what belongs to the selected one.
