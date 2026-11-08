@@ -14,6 +14,8 @@
 slint::include_modules!();
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod agent;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod attach;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod hub;
@@ -49,6 +51,11 @@ struct Embedded {
     /// open, which is after this struct is first filled, and a copy would freeze the first answer
     /// (ADR 0033).
     key_method: Arc<Mutex<&'static str>>,
+    /// The loopback address the **agent** listener answers on, or empty before it binds.
+    ///
+    /// Shared for the same reason: the port is bound on the hub's thread, and the supervisor reads it
+    /// from the event loop.
+    agent_address: Arc<Mutex<String>>,
 }
 
 /// What the window holds between clicks: the bots it lists, the one the conversation is held with,
@@ -149,8 +156,94 @@ pub fn run() -> Result<(), slint::PlatformError> {
             tracing::debug!("this session has no tray icon");
         }
         wire_watch(&address);
+        // An agent against this hub, so a tool call has a machine to run on. It starts here and runs
+        // for the life of the window: it enrols once and then keeps a session open, and the footer
+        // says which of those it is doing.
+        //
+        // The timer is what makes the footer follow a process that is not this one: the agent is a
+        // child, its state changes without the window doing anything, and a line that only moved
+        // when a person clicked something would be a line that lied.
+        let local = start_local_agent(&window, &data_dir, &address);
+        let outcome = window.run();
+        // The agent is a child of this process, so the window closing is what ends it. A session left
+        // behind would keep dialling a hub that is going away.
+        local.stop();
+        outcome
     }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     window.run()
+}
+
+/// The agent supervisor and the timer that reads it, kept together because the window owns neither.
+///
+/// A Slint timer stops when it is dropped, and a supervisor that is dropped is a handle that cannot
+/// stop its child, so one value holds both and `run` keeps it until the window closes.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+struct LocalAgent {
+    _timer: std::rc::Rc<slint::Timer>,
+    supervisor: std::rc::Rc<std::cell::RefCell<Option<agent::Supervisor>>>,
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+impl LocalAgent {
+    /// Stops the agent this window started.
+    fn stop(&self) {
+        if let Some(supervisor) = self.supervisor.borrow().as_ref() {
+            supervisor.stop();
+        }
+    }
+}
+
+/// Starts the local agent and keeps the footer's machine line in step with it.
+///
+/// Nothing here waits: the agent port is bound on the hub's thread a moment after `start` returns, so
+/// the first ticks look for it and do nothing until it is there. That is the same rule the rest of the
+/// window follows — a read made before the hub answers is a read that finds nothing.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn start_local_agent(
+    window: &AppWindow,
+    data_dir: &Path,
+    slot: &Arc<Mutex<Embedded>>,
+) -> LocalAgent {
+    let timer = std::rc::Rc::new(slint::Timer::default());
+    let supervisor: std::rc::Rc<std::cell::RefCell<Option<agent::Supervisor>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(None));
+    {
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let held = std::rc::Rc::clone(&supervisor);
+        let data_dir = data_dir.to_path_buf();
+        timer.start(
+            slint::TimerMode::Repeated,
+            std::time::Duration::from_millis(500),
+            move || {
+                let Some(window) = weak.upgrade() else {
+                    return;
+                };
+                let mut started = held.borrow_mut();
+                if started.is_none() {
+                    let address = slot
+                        .lock()
+                        .expect("the address lock")
+                        .agent_address
+                        .lock()
+                        .expect("the agent address slot")
+                        .clone();
+                    if address.is_empty() {
+                        return;
+                    }
+                    *started = Some(agent::start(&data_dir, &address));
+                }
+                if let Some(supervisor) = started.as_ref() {
+                    window.set_machine_line(supervisor.message().into());
+                }
+            },
+        );
+    }
+    LocalAgent {
+        _timer: timer,
+        supervisor,
+    }
 }
 
 /// Starts the hub this desktop owns, then paints what it reports.
@@ -182,6 +275,7 @@ fn start_own_hub(
                         let mut embedded = address.lock().expect("the address lock");
                         embedded.address = running.address.clone();
                         embedded.key_method = Arc::clone(&running.key_method);
+                        embedded.agent_address = Arc::clone(&running.agent_address);
                     }
                     refresh(&window, &address, &running.data_dir, &workspace);
                 }

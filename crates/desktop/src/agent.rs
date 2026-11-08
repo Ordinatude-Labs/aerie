@@ -1,0 +1,485 @@
+//! The machine this window runs on, enrolled with the hub the window starts.
+//!
+//! A tool call has to run somewhere, and the place it runs is an agent (ADR 0045). The window starts
+//! its own hub on loopback, so the machine that hub can use is the one the window is on — but only if
+//! something enrols it and keeps a session open. That is this module: it writes the agent's config,
+//! enrols the machine with a one-time token the hub issues, and keeps `aerie-agent connect` running
+//! for as long as the window is.
+//!
+//! Three rules shape it:
+//!
+//!   * **The agent is a separate process.** The sandbox, the allowed roots, the capability set and the
+//!     audit chain are the agent's, and a second executor inside the hub would duplicate all of them.
+//!   * **A missing binary is a sentence, not a crash.** The window opens and works without a
+//!     machine; it just cannot run a command, and the footer says so.
+//!   * **Restart, but do not hammer.** An agent that exits is restarted after a delay, and the delay
+//!     grows to a minute, so a machine with a broken runtime is not a spin loop.
+//!
+//! The agent's own files live under the installation's data directory — `<data>/agent` holds the
+//! identity, and `<data>/agent.json` holds the config — so one installation is one machine and
+//! uninstalling it removes both.
+
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use aerie_core::{AerieError, Result};
+
+/// How long the supervisor waits before restarting an agent that exited.
+const RESTART_SECS: u64 = 5;
+
+/// The delay doubles on each consecutive failure up to this, so a machine that cannot run the agent
+/// at all is retried once a minute instead of twice a second.
+const RESTART_MAX_SECS: u64 = 60;
+
+/// The handle a window holds so it can stop the supervisor on quit.
+#[derive(Clone)]
+pub struct Supervisor {
+    stop: Arc<AtomicBool>,
+    message: Arc<std::sync::Mutex<String>>,
+}
+
+impl Supervisor {
+    /// Stops the supervisor and the agent it started.
+    ///
+    /// Called when the window closes. The agent is asked to exit and then killed if it has not, so a
+    /// session is not left behind on a hub that is going away.
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+
+    /// The last thing the supervisor has to say, or an empty string.
+    ///
+    /// The footer draws it: "enrolled as this-host" while it works, and the reason when it does not.
+    #[must_use]
+    pub fn message(&self) -> String {
+        self.message.lock().expect("the agent message").clone()
+    }
+}
+
+/// The config the local agent runs with.
+///
+/// Written rather than left to the agent's defaults because a default agent has no data directory and
+/// no allowed root, so it would enrol and then refuse every job for having nowhere to work.
+#[derive(serde::Serialize)]
+struct AgentFile<'a> {
+    data_dir: PathBuf,
+    hub_url: &'a str,
+    allowed_roots: Vec<String>,
+}
+
+/// The agent's config path, which is also how the window knows whether this machine is set up.
+#[must_use]
+pub fn config_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("agent.json")
+}
+
+/// The agent's own data directory: its identity, its log, and nothing the hub reads.
+#[must_use]
+pub fn agent_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("agent")
+}
+
+/// Where the jobs' files live: the root the agent may read and write under.
+#[must_use]
+pub fn workspaces_root(data_dir: &Path) -> PathBuf {
+    data_dir.join("workspaces")
+}
+
+/// Returns the `aerie-agent` that sits beside this binary.
+///
+/// A packaged installation puts both in the same directory, and a development build puts both in
+/// `target/debug`, so "beside me" is the one rule that is true in both.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Config`] naming the path when no such file is there.
+pub fn binary() -> Result<PathBuf> {
+    let name = if cfg!(windows) {
+        "aerie-agent.exe"
+    } else {
+        "aerie-agent"
+    };
+    let me = std::env::current_exe()
+        .map_err(|e| AerieError::Config(format!("this window's own path: {e}")))?;
+    // Beside the window, and one directory up from it: a release build and a packaged installation
+    // put both binaries in the same directory, and `cargo test` puts the test binary one level
+    // deeper, in `target/debug/deps`. Looking in both is what makes the same rule true of a test and
+    // of the window.
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = me.parent() {
+        candidates.push(dir.join(name));
+        if let Some(up) = dir.parent() {
+            candidates.push(up.join(name));
+        }
+    }
+    if let Some(found) = candidates.into_iter().find(|path| path.is_file()) {
+        return Ok(found);
+    }
+    Err(AerieError::Config(format!(
+        "there is no {name} beside this window ({}), so this machine cannot run a command",
+        me.display()
+    )))
+}
+
+/// Writes the agent's config for this hub, and returns where it wrote it.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the directories or the file cannot be written.
+pub fn write_config(data_dir: &Path, hub_url: &str) -> Result<PathBuf> {
+    std::fs::create_dir_all(agent_dir(data_dir)).map_err(|e| {
+        AerieError::Storage(format!("create {}: {e}", agent_dir(data_dir).display()))
+    })?;
+    std::fs::create_dir_all(workspaces_root(data_dir)).map_err(|e| {
+        AerieError::Storage(format!(
+            "create {}: {e}",
+            workspaces_root(data_dir).display()
+        ))
+    })?;
+    let file = AgentFile {
+        data_dir: agent_dir(data_dir),
+        hub_url,
+        allowed_roots: vec![workspaces_root(data_dir).display().to_string()],
+    };
+    let text = serde_json::to_string_pretty(&file)
+        .map_err(|e| AerieError::Storage(format!("the agent config: {e}")))?;
+    let path = config_path(data_dir);
+    std::fs::write(&path, text)
+        .map_err(|e| AerieError::Storage(format!("write {}: {e}", path.display())))?;
+    Ok(path)
+}
+
+/// The URL a local agent enrols and connects on.
+///
+/// `/agent` is the listener's only path: the API and the agent protocol have never shared one, so the
+/// scheme is the agent's and the address is the port the embedded hub bound for it.
+#[must_use]
+pub fn hub_url(agent_address: &str) -> String {
+    format!("ws://{agent_address}/agent")
+}
+
+/// Starts supervising the local agent, and returns the handle that stops it.
+///
+/// The work happens on its own thread: enrolling runs a process, and a window that waited for it would
+/// open with a frozen frame. The first thing the thread does is write the config, so the file exists
+/// before anything reads it.
+pub fn start(data_dir: &Path, agent_address: &str) -> Supervisor {
+    let stop = Arc::new(AtomicBool::new(false));
+    let message = Arc::new(std::sync::Mutex::new(String::new()));
+    let supervisor = Supervisor {
+        stop: Arc::clone(&stop),
+        message: Arc::clone(&message),
+    };
+    let dir = data_dir.to_path_buf();
+    let address = agent_address.to_owned();
+    std::thread::Builder::new()
+        .name("aerie-agent-supervisor".to_owned())
+        .spawn(move || supervise(&dir, &address, &stop, &message))
+        .ok();
+    supervisor
+}
+
+/// The supervisor's loop: enrol once, then keep a session open.
+fn supervise(
+    data_dir: &Path,
+    agent_address: &str,
+    stop: &AtomicBool,
+    message: &Arc<std::sync::Mutex<String>>,
+) {
+    let say = |text: String| {
+        *message.lock().expect("the agent message") = text;
+    };
+    let binary = match binary() {
+        Ok(binary) => binary,
+        Err(error) => {
+            say(error.message().to_owned());
+            return;
+        }
+    };
+    let url = hub_url(agent_address);
+    let config = match write_config(data_dir, &url) {
+        Ok(config) => config,
+        Err(error) => {
+            say(error.message().to_owned());
+            return;
+        }
+    };
+    let mut delay = RESTART_SECS;
+    while !stop.load(Ordering::SeqCst) {
+        if !enrolled(data_dir) {
+            say("enrolling this machine…".to_owned());
+            match enrol(&binary, &config, data_dir, &url) {
+                Ok(()) => say("this machine is enrolled".to_owned()),
+                Err(error) => {
+                    // A refused enrolment is not retried slowly: the token is single-use and the
+                    // reason it failed is what a person needs to read.
+                    say(error.message().to_owned());
+                    if stopped(stop, delay) {
+                        return;
+                    }
+                    delay = (delay * 2).min(RESTART_MAX_SECS);
+                    continue;
+                }
+            }
+        }
+        say("this machine is connected".to_owned());
+        match connect(&binary, &config, data_dir, stop) {
+            Ok(()) => {
+                delay = RESTART_SECS;
+                say("the agent exited".to_owned());
+            }
+            Err(error) => say(error.message().to_owned()),
+        }
+        if stopped(stop, delay) {
+            return;
+        }
+        delay = (delay * 2).min(RESTART_MAX_SECS);
+    }
+}
+
+/// True once the agent has written its identity.
+fn enrolled(data_dir: &Path) -> bool {
+    agent_dir(data_dir).join("identity.json").is_file()
+        || agent_dir(data_dir).join("machine.json").is_file()
+}
+
+/// Sleeps in short steps so a quit is not held up by the backoff.
+fn stopped(stop: &AtomicBool, secs: u64) -> bool {
+    for _ in 0..(secs * 4) {
+        if stop.load(Ordering::SeqCst) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    stop.load(Ordering::SeqCst)
+}
+
+/// Runs `aerie-agent enrol`, handing the one-time token on standard input.
+///
+/// The token goes in on stdin rather than in the argument list, so it is not in the process table for
+/// anything on the machine to read. It is single use, so a failure here is reported and not retried
+/// with the same value.
+fn enrol(binary: &Path, config: &Path, data_dir: &Path, url: &str) -> Result<()> {
+    let token = issue_token(data_dir)?;
+    let mut child = Command::new(binary)
+        .arg("--config")
+        .arg(config)
+        .arg("enrol")
+        .arg("--hub")
+        .arg(url)
+        .arg("--token-stdin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| AerieError::Config(format!("run {}: {e}", binary.display())))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // A broken pipe means the agent exited before reading, and its stderr says why; that is the
+        // answer, so the write error itself is not reported.
+        let _ = stdin.write_all(token.as_bytes());
+        let _ = stdin.write_all(b"\n");
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| AerieError::Config(format!("wait for the agent: {e}")))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    Err(AerieError::PolicyDenied(format!(
+        "this machine could not be enrolled: {}",
+        last_line(&stderr)
+    )))
+}
+
+/// The last line of the agent's own error, which is the sentence that names the problem.
+fn last_line(text: &str) -> String {
+    text.lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .map(|line| {
+            // The agent logs JSON, so the message is the `fields.message` value. Read the plain text
+            // out of it when it is there rather than showing a person a log line.
+            serde_json::from_str::<serde_json::Value>(line)
+                .ok()
+                .and_then(|value| {
+                    value["fields"]["message"]
+                        .as_str()
+                        .map(std::borrow::ToOwned::to_owned)
+                })
+                .unwrap_or_else(|| line.trim().to_owned())
+        })
+        .unwrap_or_else(|| "the agent gave no reason".to_owned())
+}
+
+/// Asks the hub's store for one enrolment token, for the local agent.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when the installation has no owner yet, and
+/// [`AerieError::Storage`] when the store cannot be opened or the token cannot be written.
+pub fn issue_token(data_dir: &Path) -> Result<String> {
+    block_on_token(data_dir)
+}
+
+/// Asks the hub's store for one enrolment token.
+///
+/// The store is opened here and closed again, which is how the first-run token is done: the window is
+/// the process that started the hub, so it may mint what only that process could have. SQLite takes a
+/// second short-lived handle without fighting the hub's pool, and the token is one row.
+fn block_on_token(data_dir: &Path) -> Result<String> {
+    let dir = data_dir.to_path_buf();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| AerieError::Config(format!("a runtime for the token: {e}")))?;
+    runtime.block_on(async move {
+        let store = aerie_store::Store::open(&dir.join("hub.db")).await?;
+        let owner = aerie_store::bootstrap::current_owner(store.pool()).await;
+        let issued = match owner {
+            Ok(owner) => {
+                aerie_store::enrolment::issue_token(store.pool(), &owner.user_id, 600).await
+            }
+            Err(error) => Err(error),
+        };
+        store.close().await;
+        issued.map(|issued| issued.token)
+    })
+}
+
+/// Runs `aerie-agent connect` until it exits or the window closes.
+fn connect(binary: &Path, config: &Path, data_dir: &Path, stop: &AtomicBool) -> Result<()> {
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(agent_dir(data_dir).join("agent.log"))
+        .ok();
+    let mut command = Command::new(binary);
+    command
+        .arg("--config")
+        .arg(config)
+        .arg("connect")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|e| AerieError::Config(format!("run {}: {e}", binary.display())))?;
+    // The agent's own log is the file because a window has no console: a session that fails at three
+    // in the morning has to have said something somewhere, and this is the somewhere.
+    if let Some(stderr) = child.stderr.take() {
+        let log = log;
+        std::thread::spawn(move || copy_to(stderr, log));
+    }
+    wait_or_stop(&mut child, stop);
+    Ok(())
+}
+
+/// Copies the agent's stderr into its log until the pipe closes.
+fn copy_to(mut from: impl std::io::Read, mut to: Option<std::fs::File>) {
+    let mut buffer = [0u8; 4096];
+    loop {
+        match from.read(&mut buffer) {
+            Ok(0) | Err(_) => return,
+            Ok(read) => {
+                if let Some(file) = to.as_mut() {
+                    let _ = file.write_all(&buffer[..read]);
+                }
+            }
+        }
+    }
+}
+
+/// Waits for the agent, and ends it when the window closes.
+///
+/// The poll is what makes a quit prompt: a person closing the window should not wait for the agent's
+/// own shutdown, and an agent that ignores the request is killed rather than left running against a
+/// hub that is about to stop.
+fn wait_or_stop(child: &mut Child, stop: &AtomicBool) {
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        }
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(250)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_agent_url_is_the_listener_the_hub_bound() {
+        // The API and the agent protocol have never shared a listener, so the local agent must be
+        // pointed at the agent port and the `/agent` path and not at the window's own address.
+        assert_eq!(hub_url("127.0.0.1:41234"), "ws://127.0.0.1:41234/agent");
+        // Which is a URL the agent accepts: it refuses a plaintext hub that is not loopback, so an
+        // address built here from anything else would enrol and then fail every connection. The
+        // agent is a binary-only crate, so the rule is restated rather than imported.
+        let url = hub_url("127.0.0.1:41234");
+        assert!(
+            url.starts_with("ws://127.0.0.1") || url.starts_with("wss://"),
+            "{url} is a hub URL an agent would accept"
+        );
+    }
+
+    #[test]
+    fn the_config_gives_the_agent_a_data_directory_and_one_root() {
+        // An agent with no data directory enrols and then refuses every job for having nowhere to
+        // work, and its allowed roots are the only paths a job may touch.
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_config(dir.path(), "ws://127.0.0.1:9/agent").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["hub_url"], "ws://127.0.0.1:9/agent");
+        assert_eq!(
+            parsed["data_dir"].as_str().unwrap(),
+            agent_dir(dir.path()).display().to_string()
+        );
+        let roots = parsed["allowed_roots"].as_array().unwrap();
+        assert_eq!(roots.len(), 1, "one root, and it is the workspace root");
+        assert_eq!(
+            roots[0].as_str().unwrap(),
+            workspaces_root(dir.path()).display().to_string()
+        );
+        // Written once and read by the agent, so it has to be a file that parses as its config.
+        assert!(path.is_file());
+        assert!(workspaces_root(dir.path()).is_dir());
+    }
+
+    #[test]
+    fn the_agent_beside_the_window_is_what_a_missing_one_says() {
+        // A packaged installation and a development build both put the two binaries together, so
+        // "beside me" is the rule. When it is not there the sentence names the path rather than
+        // failing a spawn at the moment a job is asked for.
+        match binary() {
+            Ok(path) => assert!(path.ends_with(if cfg!(windows) {
+                "aerie-agent.exe"
+            } else {
+                "aerie-agent"
+            })),
+            Err(error) => assert!(error.message().contains("aerie-agent")),
+        }
+    }
+
+    #[test]
+    fn an_agents_json_log_is_reduced_to_the_sentence_it_carries() {
+        // The agent logs JSON, and a footer that showed a person a log line would be a footer nobody
+        // reads. The message field is the sentence; no message field is the line itself.
+        let log = "{\"level\":\"INFO\",\"fields\":{\"message\":\"machine enrolled\"}}\n";
+        assert_eq!(last_line(log), "machine enrolled");
+        assert_eq!(
+            last_line("the runtime is missing\n"),
+            "the runtime is missing"
+        );
+        assert_eq!(last_line(""), "the agent gave no reason");
+    }
+}

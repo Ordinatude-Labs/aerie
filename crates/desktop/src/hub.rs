@@ -42,6 +42,13 @@ pub struct Running {
     /// thread; `start` returns before that has happened, and a second handle on one SQLite file is
     /// the lock the rest of this module avoids.
     pub key_method: Arc<std::sync::Mutex<&'static str>>,
+    /// The loopback address the **agent** listener answers on, which is the one a machine enrols
+    /// against. It is a second port: the agent protocol is a WebSocket session and the API is
+    /// request and response, and the two have never shared a listener.
+    ///
+    /// It is a slot for the same reason the key method is: the port is bound on the hub's thread, and
+    /// the window needs the answer before an agent can be pointed at it.
+    pub agent_address: Arc<std::sync::Mutex<String>>,
 }
 
 /// Where an installation keeps its master key.
@@ -243,11 +250,19 @@ pub fn start(data_dir: &Path) -> Result<Running> {
     // would be better and needs a server entry point that accepts a listener; that is recorded as a
     // follow-up rather than hidden here.
     drop(listener);
+    let (agent_port, agent_listener) = reserve_port()?;
+    // This one is *kept*. The agent listener already has an entry point that accepts a bound
+    // listener (`transport::serve_until_with`), so there is no window in which the port is free for
+    // somebody else and no reason to release it.
+    let agent_address = format!("127.0.0.1:{agent_port}");
     let address = format!("127.0.0.1:{port}");
     let dir = data_dir.to_path_buf();
     let serve_address = address.clone();
     let key_slot = Arc::new(std::sync::Mutex::new("none"));
     let slot_for_thread = Arc::clone(&key_slot);
+    let agent_slot = Arc::new(std::sync::Mutex::new(String::new()));
+    let agent_slot_for_thread = Arc::clone(&agent_slot);
+    let agent_for_thread = agent_address.clone();
 
     std::thread::Builder::new()
         .name("aerie-hub-embedded".to_owned())
@@ -299,11 +314,67 @@ pub fn start(data_dir: &Path) -> Result<Running> {
                     data_dir: Some(dir.clone()),
                     pass_through: true,
                 };
+                // The agent listener runs beside the API one, on its own port, because a machine has
+                // to be able to enrol and connect to this hub for any tool call to have somewhere to
+                // run (ADR 0045). A window that served only the API looked complete and could not
+                // run a command.
+                //
+                // No approval key is issued: an embedded hub has no operator at a terminal to hand
+                // one out, so a job that needs an approval is refused with that reason. The
+                // refuse is the honest answer and it is the one the approval work expects.
+                let hub_address = agent_for_thread.clone();
+                let agent_context = std::sync::Arc::new(aerie_hub::transport::HubContext {
+                    store: (*store).clone(),
+                    registry: aerie_hub::session::SessionRegistry::new(),
+                    approval_public_key: String::new(),
+                    approval_key_id: String::new(),
+                    heartbeat_interval_secs: 15,
+                    spill_root: dir.join("job-output"),
+                    data_dir: dir.clone(),
+                    allowed_subnets: Vec::new(),
+                    draining: std::sync::atomic::AtomicBool::new(false),
+                });
+                *agent_slot_for_thread
+                    .lock()
+                    .expect("the agent address slot") = hub_address.clone();
+                let (_drain_tx, drain_rx) =
+                    tokio::sync::watch::channel(aerie_hub::hub_lease::Drain::Serve);
+                let agent = tokio::spawn(async move {
+                    // The listener was bound synchronously, before there was a runtime to bind it in.
+                    // Handing it over needs it in non-blocking mode: the async listener drives it
+                    // through the reactor, and a blocking socket in that reactor is a refusal, not a
+                    // warning.
+                    if let Err(error) = agent_listener.set_nonblocking(true) {
+                        tracing::error!(%error, "the embedded agent listener is not non-blocking");
+                        return;
+                    }
+                    let agent_listener = match tokio::net::TcpListener::from_std(agent_listener) {
+                        Ok(listener) => listener,
+                        Err(error) => {
+                            tracing::error!(%error, "the embedded agent listener did not start");
+                            return;
+                        }
+                    };
+                    if let Err(error) = aerie_hub::transport::serve_until_with(
+                        agent_listener,
+                        agent_context,
+                        None,
+                        drain_rx,
+                        // Nothing to wait for: the window is closing, and a job it dispatched ends
+                        // with its own exit code rather than with this process anyway.
+                        aerie_hub::transport::DrainBudget::default(),
+                    )
+                    .await
+                    {
+                        tracing::error!(%error, "the embedded agent listener stopped");
+                    }
+                });
                 if let Err(error) =
                     aerie_hub::api::serve(&store, &serve_address, config, None, options).await
                 {
                     tracing::error!(%error, "the embedded hub stopped");
                 }
+                agent.abort();
             });
         })
         .map_err(|e| aerie_core::AerieError::Config(format!("start the embedded hub: {e}")))?;
@@ -312,6 +383,7 @@ pub fn start(data_dir: &Path) -> Result<Running> {
         address,
         data_dir: data_dir.to_path_buf(),
         key_method: key_slot,
+        agent_address: agent_slot,
     })
 }
 

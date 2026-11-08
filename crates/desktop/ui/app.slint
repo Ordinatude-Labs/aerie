@@ -720,6 +720,9 @@ export component AppWindow inherits Window {
     // The footer line: where the hub is, whether it has an owner, where the key lives, and where the
     // data directory is.
     in-out property <string> status-line: "Connecting to the hub…";
+    // The machine this window runs on, as the agent supervising it reports: enrolling, connected, or
+    // the reason it is neither. Empty until the agent port is bound.
+    in-out property <string> machine-line: "";
     // A phone reaches a hub on another machine, so the person types its address here.
     in-out property <string> hub-address: "";
     // True until an owner exists, which is when the first-run form is the way in.
@@ -2090,6 +2093,16 @@ export component AppWindow inherits Window {
                 padding-right: 12px;
                 Text {
                     text: root.status-line;
+                    color: #6f7885;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+                // The machine, beside the hub. A person who sees "this machine is connected" knows a
+                // command has somewhere to run; one who sees a reason knows why it does not.
+                if root.machine-line != "" : Text {
+                    text: "machine: " + root.machine-line;
                     color: #6f7885;
                     font-size: 11px;
                     vertical-alignment: center;

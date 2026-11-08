@@ -71,6 +71,20 @@ asking a machine. `starting` is a state on purpose: the answer comes from the ag
 container, and a row that said `awake` before anything answered would be a lie the window repeats on
 every repaint.
 
+**The window enrols the machine it runs on.** A hub that serves only the API cannot run anything: the
+agent listener is a second port and a session protocol, and the window had never started one. So the
+embedded hub now serves both — the API on one loopback port and the agent listener on another — and
+the window writes an agent config, enrols this machine with a one-time token, and keeps
+`aerie-agent connect` running for the life of the window. The agent is a separate process on purpose:
+the sandbox, the allowed roots and the audit chain are its, and a second executor inside the hub would
+be the same controls written twice and drifting apart.
+
+The agent's files live under the installation's data directory (`<data>/agent` for its identity,
+`<data>/agent.json` for its config, `<data>/workspaces` for the root it may write under), so one
+installation is one machine and removing the directory removes both. A window with no `aerie-agent`
+beside it says so in one sentence and still opens: the product is usable with nothing to run commands
+on, it simply cannot run them.
+
 **A start needs a machine.** The container runs on an enrolled agent, not in the hub's own process, so
 a hub with no enrolled machine refuses a start with that sentence and leaves the bot asleep. Spooling
 one up, stopping it, and asking what it is doing are three actions on one route

@@ -91,3 +91,8 @@ slint = { version = "1.18", default-features = false, features = [
 
 [build-dependencies]
 slint-build = "1.18"
+
+[dev-dependencies]
+# A test that writes the agent's config needs a directory it may leave behind. Same crate the other
+# crates use, for the same reason.
+tempfile = "3"
