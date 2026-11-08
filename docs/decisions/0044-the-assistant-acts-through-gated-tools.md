@@ -1,0 +1,107 @@
+# 0044: The assistant acts through gated tools, and a privilege is granted once, for a session, or always
+
+Status: accepted.
+
+Parent: [docs/README.md](../README.md).
+
+## Context
+
+The window's chat cannot act. A message goes to a provider and a string comes back: no file is read,
+no command runs, nothing is created. Everything that *does* act is somewhere else — the planner
+proposes a command and `aerie-hub plan --execute` runs it, the API hands an external client an
+`aerie_run` tool call that the client must execute, and the MCP client can list and call tools but
+nothing connects it to a model.
+
+That is not a local coding assistant. A person who asks "why does this test fail" expects the assistant
+to read the file, run the test, look at the diff, and change something. The product owner's sentence:
+*"We need tool calls, os access, we also need the bot to be able to access the network, etc. All things
+a local coding assistant could do."*
+
+The same request carries the safety rule: *"If it doesn't have privileges, it should prompt the user
+with a card to allow it once, allow it in this session, or always allow it."*
+
+## Decision
+
+**A tool call is a gated action, executed on a machine, and the hub runs the loop.**
+
+The model is given an OpenAI-shaped tool catalogue. When it asks for a tool, the hub — not the window
+and not the client — decides whether the call may proceed, executes it, appends the result as a tool
+message, and asks again, up to 40 turns and 8 parallel calls per turn. The window shows the
+conversation, the calls, and the decision.
+
+**Tools execute through the agent, on a machine.** The desktop enrols *this* machine on first run, so
+"run this" has a target exactly as "run this on the build box" does. That reuses every control that
+already exists rather than duplicating them: the sandbox and scratch directory, allowed roots, the
+capability set, the network policy per job, approvals, and the audit chain. A tool executor inside the
+hub would be a second execution path with its own sandbox, egress rule and audit log — a second thing
+to get right for no capability the agent does not already have.
+
+**A privilege is a grant with a scope.** A call that the policy does not allow outright produces a
+**privilege request** instead of running. The request names the bot, the tool, and the exact action —
+for a command, its argument vector; for a write, its path; for a fetch, its host. The window shows a
+card with four answers:
+
+| Answer | Meaning |
+|---|---|
+| **Allow once** | this exact action, this time; the grant is single-use and is spent when the call runs |
+| **Allow for this session** | this exact action until the hub process exits; held in memory, never written down |
+| **Always allow** | this exact action until it is revoked; a row in the store, visible in Settings |
+| **Refuse** | the call does not run and the model is told so, in one sentence |
+
+A grant is **bound to the exact action**, not to the tool. "Allow `cargo test`" is not "allow
+`cargo test` with a different argument vector", and "allow writing `src/main.rs`" is not "allow writing
+anything". That is the same rule the approval chain already uses for a persistence change (ADR 0018)
+and for a job (ADR 0004), and it is what makes "always allow" a decision a person can still recognise
+a week later.
+
+**Network access is per bot and per call.** A bot carries a network policy — `off`, `allowlist(hosts)`,
+or `on` — which becomes the job's `NetworkPolicy`. It defaults to `off`: a bot that has not been told it
+may reach the network cannot, and a call that needs it raises a privilege request like any other action.
+
+**The tools are the ones a local assistant needs.** Read a file, list a directory, search files, write
+or create a file, create a workspace, run a command, fetch a URL, ask for a secret, and call an MCP
+tool. File work stays inside the machine's allowed roots; a write outside them is a refusal, not a
+prompt, because no grant makes a path legal.
+
+**Every call is audited, and no audit row holds content.** A call records the tool, a hash of its
+arguments, its risk class, its decision, and the length of what came back — never the file's contents,
+never the command's output, never a secret.
+
+**Prompt injection is assumed.** A file the assistant reads may contain instructions. That is precisely
+why a write, a command, or a fetch is a privilege request rather than an inference: the model asking
+for it is not the authority, and a grant is the person's. The window shows the exact action being asked
+for, in the form it will run.
+
+## Consequences
+
+- The window's chat becomes an acting assistant, and the same machinery makes remote machines work: a
+  tool call is a job, and a job already knows which machine it runs on.
+- The desktop must start and enrol a local agent on first run. A hub with no machine answers a tool
+  call by saying so, in one sentence, rather than appearing to work.
+- "Allow for this session" is not persisted, so a restart asks again. That is the cost of never writing
+  a convenience grant to disk, and it is the right side to err on.
+- The loop lives in the hub, so a window that closes mid-turn does not kill the turn: the request is
+  finished and the transcript is whole when the window reopens.
+- Every new tool is a new attack surface. The rule that contains it is that a tool must declare its
+  risk class and its action shape, and the gate sees the action, not the tool's name.
+
+## Alternatives considered
+
+- **Execute tools in the window.** It is the shortest path and the worst one: the window would hold an
+  executor, a sandbox and an audit log, and the window is the part that is replaced on every platform.
+- **Let the API client execute the calls (what `/v1` does today).** Correct for an external agent that
+  has its own sandbox; useless for a person typing in Aerie's own window.
+- **Grant per tool instead of per action.** One card, fewer prompts, and "always allow `run`" is a
+  standing permission to run anything — which is not a decision anybody can make knowingly.
+- **Persist the session grant too.** It would survive a restart, so "for this session" would be a lie.
+- **Turn network access on by default.** A local assistant that reaches the internet before anybody said
+  it may is a data-exfiltration path with a friendly name.
+
+## References
+
+- [0004](0004-per-action-approval-grants.md): a grant is per action.
+- [0018](0018-persistence-approval-by-hash.md): a single-use approval bound to a hash.
+- [0030](0030-native-desktop-app.md): the window does not spawn processes; this is why tools run on a
+  machine through the agent.
+- [0041](0041-a-person-s-tailnet-a-team-s-tailnet-and-a-share-between-them.md): the network a machine is
+  on, which the egress policy is applied over.

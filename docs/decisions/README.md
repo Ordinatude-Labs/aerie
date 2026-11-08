@@ -49,6 +49,7 @@ An ADR records one decision, its context, and its consequences. A decision that 
 | [0040](0040-the-network-is-configured-in-the-window.md) | The network is configured in the window, and a team is isolated by a tag | accepted; the tag half is superseded by 0041 |
 | [0041](0041-a-person-s-tailnet-a-team-s-tailnet-and-a-share-between-them.md) | A person's tailnet, a team's tailnet, and a share between them | accepted |
 | [0042](0042-the-installations-provider-is-a-stored-choice.md) | The installation's provider is a stored choice, and a base URL has one shape | accepted |
+| [0044](0044-the-assistant-acts-through-gated-tools.md) | The assistant acts through gated tools, and a privilege is granted once, for a session, or always | accepted |
 
 ## Format
 

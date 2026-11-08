@@ -4496,6 +4496,12 @@ notification channel, and where fuzzing runs — are decided in
 | 283 | The Settings panel said "No provider yet" about a hub holding two: the provider list was painted only by **Reload** and by a save, never when Settings opened. | Opening Settings reads the providers with the security, network and teams reads. | 7.49.253 |
 | 284 | The pass-through wrote its own header name into the header value, so the provider received `Authorization: Authorization: Bearer <key>` and refused every chat with "Missing or invalid Authorization header". | `forward` builds the value only, and the test asserts a whole header line instead of a substring of one. | 7.49.254 |
 | 285 | The first read of the bots ran before the embedded hub had bound, was never retried, and left every bot-keyed column empty — and the send path filed a reply under `Aerie` while `paint_chat` looked under the empty string, so an answer arrived and was never drawn. | `refresh` (which runs once the hub answers) loads the bots and the selected bot's files, secrets and models; the conversation key is one function, `conversation_name`, with a test for the empty-list case. | 7.49.255 |
+| 286 | The window's chat had no tools at all: a message produced a string and nothing else, and the model was never told a tool existed (`aerie_llm::Config` has no `tools`). | ADR 0044 and §7.49.256 plan the tool loop; the llm client, the catalogue, the gate and the loop are slice 3. | 7.49.256 |
+| 287 | Tool execution had no machine of its own: a job needs an enrolled agent, and the desktop never enrolled the machine it runs on, so "run this" had no target. | Slice 1 enrols this machine at first run and shows its status in the footer. | 7.49.256 |
+| 288 | A permission the person granted could only be given or refused for a single use, from the CLI; there was no once/session/always, no card, and no store for a standing grant. | Slice 2 adds scoped grants (`once` single-use, `session` in memory, `always` a row) bound to a hash of the exact action; slice 5 draws the card. | 7.49.256 |
+| 289 | A bot could not reach the network, and there was no place to say whether it may: egress is a per-job policy and nothing set it from the product. | A bot carries `off` / `allowlist` / `on`, which becomes the job's `NetworkPolicy`, defaulting to `off`, with the value shown beside the privilege card. | 7.49.256 |
+| 290 | No tool could create a file or a workspace, so an assistant could not start the thing it was asked for. | Slice 4 adds `write_file` and `create_workspace` behind the gate, writing inside the machine's allowed roots only. | 7.49.256 |
+| 291 | The MCP client could list and call tools and nothing connected it to a model. | Slice 4 offers MCP tools through the same gate, so a call passes the policy and the audit like any other. | 7.49.256 |
 | 263 | A provider's 404 reached the person as `{"detail":"Not Found"}` under their own prompt. | The window read only the OpenAI error shape and printed anything else whole, so a base URL that was missing its prefix produced a body with no sentence in it. Refusals are read by field name, bounded, and a 404 says that a provider's base URL usually ends in /v1. | 7.49.245 |
 | 264 | A peer could be paired by a tailnet address, which stops working when the machine is replaced. | `peer pair` accepted any endpoint, so a peer's identity was an address that Tailscale reassigns. It now requires https and a MagicDNS name, refuses address literals, and checks the name is inside the team's tailnet when one is recorded. | 7.49.245 |
 | 259 | Bots had no row and no surface, so the window's navigation was a set of tabs and a persona could not be named. | The product could not express "a different assistant" and nothing could be listed. `bots` is now a table with a name, a model (empty means the router chooses), instructions, and a switch, read and written from the window and from `aerie-hub bot`. | 7.49.242 |
@@ -12251,6 +12257,31 @@ The conversation is named by the client and the hub has no other name for it: th
 **The meter.** `context` (§7.49.236) could already estimate a conversation and say whether to compact; nothing displayed it. `paint_context` sets `chat-tokens` from `context::tokens` after every turn, and the line turns red at ninety percent of `chat-window` — the threshold at which the store's answer becomes `must`, so the colour and the rule agree. **The window is not stated anywhere yet**, so it defaults to zero and the line shows a count without a percentage. Drawing a percentage against a denominator this build invented would be a number that looks like a measurement and is not one; the honest surface until a model's window is recorded is the count, and the percentage appears by itself once something sets it.
 
 **What the evidence is.** The route has a test that queues two messages, lists them, steers one and reads the state back, and is refused with the two action names when it asks for an action that does not exist. The window's half is compile-checked and its logic is the store's tested logic: there is no automated test for a Slint property, and this build does not claim one. Driving a real window to look at a badge is not evidence that the badge is right; it is a test of the person's patience. The meter's arithmetic is `context`'s, which is tested.
+
+#### 7.49.256 The assistant that could only talk
+
+The owner asked for what a local coding assistant does: *"We need tool calls, os access, we also need the bot to be able to access the network, etc. All things a local coding assistant could do."* The window could not do any of it. A message went to a provider and a string came back: no file read, no command run, nothing created. What existed was elsewhere — a planner that proposes a command for `aerie-hub plan --execute` to run, an API that hands an *external* client an `aerie_run` call the client must execute, and an MCP client with `tools/list` and `call_tool` that nothing connected to a model.
+
+**The plan, in six slices.** ADR 0044 is the decision; this is the work.
+
+| Slice | What it delivers | Where |
+|---|---|---|
+| 1 | **This machine is a machine**: enrolment at first run, its status in the footer, a job dispatched to it and its output read back | `crates/desktop`, `aerie-agent` |
+| 2 | **A privilege is a scoped grant**: `once` (single use), `session` (the hub's lifetime, in memory), `always` (a row), bound to a hash of the exact action | migration, `crates/store/src/privileges.rs`, `crates/hub/src/privileges.rs` |
+| 3 | **The tool loop**: the catalogue goes to the provider, `tool_calls` come back, each call is gated, executed as a job, and its result becomes a tool message; 40 turns and 8 parallel calls per turn | `crates/llm` (send `tools`, parse calls), `crates/hub/src/tools.rs` |
+| 4 | **The tools**: `read_file`, `list_dir`, `search_files`, `write_file`, `create_workspace`, `run`, `fetch`, `request_secret`, and MCP tools | `crates/hub/src/tools.rs`, `crates/agent` |
+| 5 | **The card**: a pending privilege request is a row the window draws, with **Allow once**, **Allow for this session**, **Always allow**, and **Refuse**; a bot's network policy (`off`, `allowlist`, `on`) sits beside it | `crates/desktop/ui/app.slint`, `crates/desktop/src/lib.rs` |
+| 6 | **The rules**: risk classes per tool (R0 read is automatic, R1 write/exec/network prompts, R2/R3 refused), the audit row per call, and the docs | `crates/policy`, `docs/` |
+
+**A privilege is bound to the action, not the tool.** "Allow `cargo test`" is not "allow `cargo test` with any argument vector"; "allow writing `src/main.rs`" is not "allow writing anything". The grant hashes the action — the argument vector, the path, the host — exactly as the approval chain hashes a persistence change (ADR 0018). That is what makes **Always allow** a decision a person can still recognise later.
+
+**Nothing is executed by the window.** Tools run through the agent on an enrolled machine, so the sandbox, the allowed roots, the capability set, the egress policy, the approvals and the audit chain are the ones that already exist. A second executor in the hub would be a second thing to secure for no capability the agent lacks.
+
+**The network is a policy, not a flag.** A bot carries `off` (the default), `allowlist(hosts)`, or `on`, and it becomes the job's `NetworkPolicy`. A `fetch` that the policy does not allow raises a privilege request like any other action.
+
+**Every call is audited without content.** The tool, a hash of the arguments, the risk class, the decision, and the length of the result — never the file, the output, or a secret.
+
+**Not claimed:** any of it yet. This section records the plan and the first slice's shape; the rows beside it say what is built.
 
 #### 7.49.255 The reply that arrived and was never drawn
 
