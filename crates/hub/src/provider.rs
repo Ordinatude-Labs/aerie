@@ -282,6 +282,120 @@ async fn audit(
     }
 }
 
+/// Turns a base URL into the target and path that ask it for its models.
+///
+/// Pure, so the shape is tested without a network. A base URL names a scheme and often no port; a
+/// `Target` names a port and no scheme, so the scheme's default is used and the two agree.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError::Invalid`] for an address that is not `https://` or `http://`.
+pub fn models_target(base_url: &str) -> Result<(crate::http::Target, String)> {
+    let base = base_url.trim().trim_end_matches('/');
+    let (tls, rest) = if let Some(rest) = base.strip_prefix("https://") {
+        (true, rest)
+    } else if let Some(rest) = base.strip_prefix("http://") {
+        (false, rest)
+    } else {
+        return Err(aerie_core::AerieError::Invalid(
+            "the base URL starts with https:// or http://".to_owned(),
+        ));
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(at) => (&rest[..at], &rest[at..]),
+        None => (rest, ""),
+    };
+    let port = if tls { 443 } else { 80 };
+    let authority = if authority.contains(':') {
+        authority.to_owned()
+    } else {
+        format!("{authority}:{port}")
+    };
+    let mut target = crate::http::Target::parse(&authority)?;
+    target.tls = tls;
+    Ok((target, format!("{}/models", path.trim_end_matches('/'))))
+}
+
+/// Asks an endpoint which models it serves.
+///
+/// This is the same route an OpenAI client uses, so a key that cannot list models here is a key that
+/// will not answer a chat request either. An empty key sends no `Authorization` header at all: a
+/// local endpoint serves without one, and `Bearer ` with nothing after it is not a credential.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError::Invalid`] when the endpoint refuses, naming the status and the
+/// path, and [`aerie_core::AerieError::Storage`] when the answer is not a model list.
+pub async fn models_at(base_url: &str, api_key: &str) -> Result<Vec<String>> {
+    let (target, models_path) = models_target(base_url)?;
+    let key = api_key.trim();
+    let authorization = format!("Bearer {key}");
+    let headers: Vec<(&str, &str)> = if key.is_empty() {
+        Vec::new()
+    } else {
+        vec![("authorization", authorization.as_str())]
+    };
+    let request = crate::http::get_request(&target, &models_path, &headers)?;
+    let answer = crate::http::exchange(&target, &crate::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        let hint = match answer.status {
+            401 | 403 => ". The provider refused the key; check it, or save the right one",
+            404 => ". A provider's base URL usually ends in /v1",
+            _ => "",
+        };
+        return Err(aerie_core::AerieError::Invalid(format!(
+            "{} answered {} for {models_path}{hint}",
+            target.host, answer.status
+        )));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the model list: {e}")))?;
+    let models: Vec<String> = parsed["data"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| row["id"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    if models.is_empty() {
+        return Err(aerie_core::AerieError::Storage(
+            "the endpoint answered with no models".to_owned(),
+        ));
+    }
+    Ok(models)
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+
+    #[test]
+    fn a_base_url_becomes_a_target_and_a_models_path() {
+        // A URL names a scheme and often no port; the `Target` names a port and no scheme, so the
+        // scheme's default is what the two agree on.
+        let (target, path) = models_target("https://api.example.com/v1").unwrap();
+        assert_eq!(path, "/v1/models");
+        assert!(target.tls);
+        assert_eq!(target.port, 443);
+        assert_eq!(target.host, "api.example.com");
+
+        let (target, path) = models_target("http://127.0.0.1:11434/v1/").unwrap();
+        assert_eq!(path, "/v1/models");
+        assert!(!target.tls);
+        assert_eq!(target.port, 11434);
+
+        // No path at all is the root, which some endpoints serve.
+        let (_, path) = models_target("https://api.example.com").unwrap();
+        assert_eq!(path, "/models");
+
+        assert!(
+            models_target("api.example.com/v1").is_err(),
+            "a scheme is required"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

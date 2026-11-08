@@ -686,7 +686,9 @@ export component AppWindow inherits Window {
     callback team-remove-member(team: string, username: string);
     callback provider-chosen(name: string);
     callback provider-save(name: string, base-url: string, models: string, api-key: string, enabled: bool);
-    callback settings-discover(base-url: string, api-key: string);
+    // The name travels with it, because an empty key field means "use the key that is stored for
+    // this provider" and the hub is the only thing that can open it.
+    callback settings-discover(name: string, base-url: string, api-key: string);
     callback settings-refresh();
 
     // The network, as Settings shows it: what is configured, this machine's name, and the code the
@@ -887,7 +889,7 @@ export component AppWindow inherits Window {
                     spacing: 12px;
                     Button {
                         text: "Fetch models";
-                        clicked => { root.settings-discover(root.settings-base-url, root.settings-api-key); }
+                        clicked => { root.settings-discover(root.settings-name, root.settings-base-url, root.settings-api-key); }
                     }
                     Button {
                         text: "Save provider";

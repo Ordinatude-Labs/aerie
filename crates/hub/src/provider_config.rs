@@ -24,6 +24,14 @@ use crate::admin_api::Answer;
 /// The path that reads and writes the installation's model providers.
 pub const PATH: &str = "/providers";
 
+/// The path that asks an endpoint which models it serves.
+///
+/// It lives on the hub rather than in the window because the window **cannot** hold the key: a
+/// credential is sealed with the installation's master key and never read back, so `Fetch models` in
+/// Settings sent an empty `Bearer` and answered 401 on a provider whose key was stored and working.
+/// The hub can open what it stored; the window can only pass what somebody typed.
+pub const MODELS_PATH: &str = "/providers/models";
+
 /// The kind a provider is given when the request does not name one.
 ///
 /// It is what the first-run form writes, and it is the only kind a window can honestly claim: an
@@ -273,6 +281,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn discovery_with_no_address_is_refused_and_never_calls_out() {
+        let (store, dir) = store().await;
+        let body = serde_json::to_vec(&serde_json::json!({ "base_url": "  " })).unwrap();
+        let refused = models(store.pool(), dir.path(), &body)
+            .await
+            .expect_err("a discovery with no address went out");
+        assert!(
+            refused.message().contains("base URL"),
+            "{}",
+            refused.message()
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
     async fn an_edit_that_names_no_key_keeps_the_one_that_is_stored() {
         let (store, dir) = store().await;
         update(
@@ -367,4 +390,65 @@ mod tests {
             .unwrap();
         assert!(provider.enabled);
     }
+}
+
+/// What a discovery request names: the provider whose key may be used, and what is in the fields.
+#[derive(serde::Deserialize)]
+struct ModelsRequest {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    base_url: String,
+    #[serde(default)]
+    api_key: String,
+}
+
+/// Asks an endpoint which models it serves, with the key that is stored when none was typed.
+///
+/// The rules are the chat path's: the base URL is normalised to the part a client appends to, the
+/// key is the one typed when there is one and otherwise the provider's **sealed** credential opened
+/// with the master key, and a refusal names the status and the path rather than only the fact.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the body is not a request, when there is no base URL, or
+/// when the endpoint refuses; [`AerieError::Storage`] when the answer is not a model list.
+pub async fn models(pool: &AnyPool, data_dir: &std::path::Path, body: &[u8]) -> Result<Answer> {
+    let Ok(request) = serde_json::from_slice::<ModelsRequest>(body) else {
+        return Err(AerieError::Invalid(
+            "the body is not a discovery: it needs a base URL".to_owned(),
+        ));
+    };
+    let base_url = aerie_store::providers::clean_base_url(&request.base_url);
+    if base_url.is_empty() {
+        return Err(AerieError::Invalid(
+            "a base URL is needed to find its models".to_owned(),
+        ));
+    }
+    let typed = request.api_key.trim();
+    let api_key = if !typed.is_empty() {
+        typed.to_owned()
+    } else {
+        // The stored credential, which is what makes this button work on a provider somebody has
+        // already saved. An empty one is a real case: a local endpoint serves without a key.
+        let sealed = aerie_store::providers::sealed_credential(pool, None, request.name.trim())
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        if sealed.is_empty() {
+            String::new()
+        } else {
+            crate::secrets::sealer_for(pool, data_dir)
+                .await?
+                .open(&sealed)?
+                .expose()
+                .to_owned()
+        }
+    };
+    let models = crate::provider::models_at(&base_url, &api_key).await?;
+    Ok(Answer {
+        status: 200,
+        body: serde_json::json!({ "models": models }),
+    })
 }

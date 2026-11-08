@@ -4492,6 +4492,9 @@ notification channel, and where fuzzing runs — are decided in
 | 279 | The Settings form was filled only when a row was clicked, so a window opening afresh showed an empty form beside a saved list and never said which provider was in use. | `GET /providers` reports `active`, the row reads "in use", and the form is filled from it on load. | 7.49.251 |
 | 280 | A provider row whose `base_url` already ended in `/chat/completions` was already stored, so fixing the write path left the 404 in place: the hub appended the path to it and every message answered `404 Not Found`. | Migration `0105` cuts the suffix off stored rows, and `providers::add`/`update` normalise for every writer. | 7.49.252 |
 | 281 | `pin_for_model` turned a model name into a provider by **name order** among enabled providers, so a model two providers serve was answered by the one that was not chosen. | The installation's chosen provider answers first; name order is the fallback when there is no choice. | 7.49.252 |
+| 282 | `Fetch models` sent `Authorization: Bearer ` with an empty key, because the window cannot read a sealed credential, and the endpoint answers 401 to that even though it serves the list without a header. | Discovery moved to `POST /providers/models` on the hub, which opens the **stored** key for a named provider and sends no header when there is none. | 7.49.253 |
+| 283 | The Settings panel said "No provider yet" about a hub holding two: the provider list was painted only by **Reload** and by a save, never when Settings opened. | Opening Settings reads the providers with the security, network and teams reads. | 7.49.253 |
+| 284 | The pass-through wrote its own header name into the header value, so the provider received `Authorization: Authorization: Bearer <key>` and refused every chat with "Missing or invalid Authorization header". | `forward` builds the value only, and the test asserts a whole header line instead of a substring of one. | 7.49.254 |
 | 263 | A provider's 404 reached the person as `{"detail":"Not Found"}` under their own prompt. | The window read only the OpenAI error shape and printed anything else whole, so a base URL that was missing its prefix produced a body with no sentence in it. Refusals are read by field name, bounded, and a 404 says that a provider's base URL usually ends in /v1. | 7.49.245 |
 | 264 | A peer could be paired by a tailnet address, which stops working when the machine is replaced. | `peer pair` accepted any endpoint, so a peer's identity was an address that Tailscale reassigns. It now requires https and a MagicDNS name, refuses address literals, and checks the name is inside the team's tailnet when one is recorded. | 7.49.245 |
 | 259 | Bots had no row and no surface, so the window's navigation was a set of tabs and a persona could not be named. | The product could not express "a different assistant" and nothing could be listed. `bots` is now a table with a name, a model (empty means the router chooses), instructions, and a switch, read and written from the window and from `aerie-hub bot`. | 7.49.242 |
@@ -12247,6 +12250,45 @@ The conversation is named by the client and the hub has no other name for it: th
 **The meter.** `context` (§7.49.236) could already estimate a conversation and say whether to compact; nothing displayed it. `paint_context` sets `chat-tokens` from `context::tokens` after every turn, and the line turns red at ninety percent of `chat-window` — the threshold at which the store's answer becomes `must`, so the colour and the rule agree. **The window is not stated anywhere yet**, so it defaults to zero and the line shows a count without a percentage. Drawing a percentage against a denominator this build invented would be a number that looks like a measurement and is not one; the honest surface until a model's window is recorded is the count, and the percentage appears by itself once something sets it.
 
 **What the evidence is.** The route has a test that queues two messages, lists them, steers one and reads the state back, and is refused with the two action names when it asks for an action that does not exist. The window's half is compile-checked and its logic is the store's tested logic: there is no automated test for a Slint property, and this build does not claim one. Driving a real window to look at a badge is not evidence that the badge is right; it is a test of the person's patience. The meter's arithmetic is `context`'s, which is tested.
+
+#### 7.49.254 The header that said its own name
+
+With a provider chosen and a key that worked, a chat answered `401 the endpoint refused the credential: Missing or invalid Authorization header. Use 'Bearer <api_key>'`. The provider was not lying. The pass-through sent:
+
+```
+Authorization: Authorization: Bearer <key>
+```
+
+`forward` built `"Authorization: Bearer {key}"` and then handed it to `poll::post_raw`, which writes `name: value` from its own arguments — so the header name was written twice and the provider read a scheme called `Authorization:`. The value is now `"Bearer {key}"` and the sender names the header, which is what every other caller of that function does.
+
+**Why the tests did not catch it.** The pass-through test asserted `request.contains("Authorization: Bearer the-hub-provider-key")` against the bytes the provider received — and the doubled line *contains* that string. A substring is not a line. The test now asserts a whole trimmed line equals it, and that the request never contains `Authorization: Authorization`.
+
+**Why it looked like a key problem.** `Fetch models` takes the routed path, which builds its own request and worked; the chat took the pass-through path, which did not. Two code paths, one key, one of them malformed — and the message the provider gives talks about the credential, because that is what a malformed header is to it.
+
+#### 7.49.253 Fetch models sent an empty Bearer
+
+Settings has a **Fetch models** button, and on a provider whose key was stored and working it answered
+`api.neuralwatt.com answered 401 for /v1/models`. Two things were true at once.
+
+**The window sent an empty `Authorization: Bearer `.** It cannot do better: the credential is sealed
+with the installation's master key and never read back, so the field is empty by design, and the code
+always wrote the header — `format!("Bearer {}", "")`. The endpoint answers 401 to that and 200 to *no
+header at all*, which is why a provider whose key was fine looked like a key that was wrong. Discovery
+now goes through the hub (`POST /providers/models`), which opens the **stored** credential when the
+body names a provider and no new key, and sends no `Authorization` header when there is no key at all.
+The window keeps only the piece it can do: pass what is in the fields.
+
+**And the panel said "No provider yet" about a hub holding two.** The provider list was painted only
+from **Reload**, and from a save: opening Settings refreshed security, the network, and the teams, but
+not the providers. Opening Settings now reads them too, so the list, the "in use" row, and the form are
+there the moment the page is opened.
+
+The route is loopback-only, like the provider write beside it, because the credential it can reach is
+the installation's.
+
+**Checked against a copy of the real installation** with the embedded hub: discovery with the stored
+key returns 25 models, and the same call with no provider and no key returns 24 — the endpoint serves
+`/v1/models` without a credential, which is exactly why the empty `Bearer ` was the whole fault.
 
 #### 7.49.252 The 404 that survived the fix
 

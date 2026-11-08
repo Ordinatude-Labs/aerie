@@ -135,7 +135,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
         start_own_hub(&window, &data_dir, &address);
         wire_setup(&window, &data_dir, &address);
         wire_chat(&window, &address, &workspace);
-        wire_workspace(&window, &data_dir, &address, &workspace);
+        wire_workspace(&window, &data_dir, &address, &workspace, &providers);
         wire_settings(&window, &address, &providers);
         // The name is the one the hub stores, so the tray and the title cannot disagree.
         //
@@ -246,15 +246,22 @@ fn wire_setup(window: &AppWindow, data_dir: &Path, slot: &Arc<Mutex<Embedded>>) 
     // Asking an endpoint for its models, from the Models step.
     window.on_setup_discover_models({
         let weak = window.as_weak();
+        let slot = Arc::clone(slot);
         move |base_url, api_key| {
             let Some(window) = weak.upgrade() else {
                 return;
             };
             window.set_wizard_busy(true);
             window.set_wizard_hint("Asking the endpoint for its models…".into());
+            let address = slot.lock().expect("the address lock").address.clone();
             let weak = weak.clone();
             std::thread::spawn(move || {
-                let answer = block_on(hub::discover_models(base_url.as_str(), api_key.as_str()));
+                let answer = block_on(hub::discover_models(
+                    &address,
+                    "",
+                    base_url.as_str(),
+                    api_key.as_str(),
+                ));
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(window) = weak.upgrade() else {
                         return;
@@ -893,6 +900,7 @@ fn wire_workspace(
     data_dir: &Path,
     slot: &Arc<Mutex<Embedded>>,
     workspace: &Arc<Mutex<Workspace>>,
+    providers: &Arc<Mutex<Vec<hub::ProviderInfo>>>,
 ) {
     // The teams, held so a click on one does not have to ask the hub again for a list the page
     // already drew.
@@ -906,6 +914,7 @@ fn wire_workspace(
         let weak = window.as_weak();
         let slot = Arc::clone(slot);
         let teams_cache = Arc::clone(&teams_cache);
+        let providers_cache = Arc::clone(providers);
         move || {
             let Some(window) = weak.upgrade() else {
                 return;
@@ -921,8 +930,14 @@ fn wire_workspace(
                 }
                 let weak = weak.clone();
                 let teams_cache = Arc::clone(&teams_cache);
+                let providers_cache = Arc::clone(&providers_cache);
                 let network_slot = Arc::clone(&slot);
                 std::thread::spawn(move || {
+                    // The provider list is read here as well as on Reload: opening Settings is the
+                    // moment a person expects to see what is configured, and a list that only
+                    // appeared after pressing a button said "No provider yet" about a hub that had
+                    // two.
+                    let listed = block_on(hub::providers(&address));
                     let security = block_on(async {
                         let status = hub::window_view(&address, "status").await?;
                         let approvals = hub::window_view(&address, "approvals").await?;
@@ -944,6 +959,10 @@ fn wire_workspace(
                                 window.set_security_message(slint::SharedString::default());
                             }
                             Err(error) => window.set_security_message(error.message().into()),
+                        }
+                        match listed {
+                            Ok(list) => paint_providers(&window, &providers_cache, list),
+                            Err(error) => window.set_settings_message(error.message().into()),
                         }
                         paint_network(&window, &network_slot);
                         match teams {
@@ -2166,10 +2185,17 @@ fn wire_settings(
 
     window.on_settings_discover({
         let weak = window.as_weak();
-        move |base_url, api_key| {
+        let slot = Arc::clone(slot);
+        move |name, base_url, api_key| {
+            let address = slot.lock().expect("the address lock").address.clone();
             let weak = weak.clone();
             std::thread::spawn(move || {
-                let answer = block_on(hub::discover_models(base_url.as_str(), api_key.as_str()));
+                let answer = block_on(hub::discover_models(
+                    &address,
+                    name.as_str(),
+                    base_url.as_str(),
+                    api_key.as_str(),
+                ));
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(window) = weak.upgrade() else {
                         return;

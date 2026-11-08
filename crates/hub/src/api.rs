@@ -942,6 +942,9 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAd
     if path == crate::provider_config::PATH {
         return providers_route(state, method, raw, end, options, peer).await;
     }
+    if path == crate::provider_config::MODELS_PATH {
+        return provider_models_route(state, method, raw, end, options, peer).await;
+    }
     if path == crate::workspace::BOTS
         || path == crate::workspace::VAULT
         || path == crate::workspace::TEAMS
@@ -2071,6 +2074,39 @@ async fn providers_route<A: Api>(
         return error_response(ApiErrorCode::NotFound, "this hub has no data directory");
     };
     match crate::provider_config::update(pool, data_dir, raw.get(end..).unwrap_or_default()).await {
+        Ok(answer) => json_response(answer.status, &answer.body),
+        Err(error) => error_response(ApiErrorCode::InvalidRequest, error.message()),
+    }
+}
+
+/// Asks an endpoint which models it serves, using the stored key when the body names no new one.
+///
+/// It is a loopback route for the same reason the provider write is: the credential it can reach is
+/// the installation's, and no other host is the window that runs on this machine.
+async fn provider_models_route<A: Api>(
+    state: &A,
+    method: &str,
+    raw: &[u8],
+    end: usize,
+    options: &Options,
+    peer: SocketAddr,
+) -> Response {
+    if !peer.ip().is_loopback() {
+        return error_response(
+            ApiErrorCode::PolicyDenied,
+            "the installation's provider is read from the machine it runs on",
+        );
+    }
+    if method != "POST" {
+        return method_not_allowed("use POST to ask an endpoint which models it serves");
+    }
+    let Some(pool) = state.pool() else {
+        return error_response(ApiErrorCode::NotFound, "this hub has no providers");
+    };
+    let Some(data_dir) = options.data_dir.as_deref() else {
+        return error_response(ApiErrorCode::NotFound, "this hub has no data directory");
+    };
+    match crate::provider_config::models(pool, data_dir, raw.get(end..).unwrap_or_default()).await {
         Ok(answer) => json_response(answer.status, &answer.body),
         Err(error) => error_response(ApiErrorCode::InvalidRequest, error.message()),
     }
@@ -3850,7 +3886,10 @@ async fn forward(destination: &Destination, body: &[u8]) -> Response {
         "{}/chat/completions",
         destination.base_url.trim_end_matches('/')
     );
-    let authorization = format!("Authorization: Bearer {}", destination.key);
+    // The **value** of the header, because the sender writes `name: value`. This used to carry the
+    // name too, so the wire said `Authorization: Authorization: Bearer …` and every pass-through
+    // request was refused by the provider with "Missing or invalid Authorization header".
+    let authorization = format!("Bearer {}", destination.key);
     let chosen = destination
         .model
         .as_deref()
@@ -6687,9 +6726,17 @@ mod tests {
         );
 
         let request = seen.lock().unwrap().clone();
+        // The whole line, because a substring assertion cannot tell `Authorization: Bearer k` from
+        // `Authorization: Authorization: Bearer k` — which is what the provider was sent.
         assert!(
-            request.contains("Authorization: Bearer the-hub-provider-key"),
-            "the provider sees the hub's key: {request}"
+            request
+                .lines()
+                .any(|line| line.trim_end() == "Authorization: Bearer the-hub-provider-key"),
+            "the provider sees one Authorization header with the hub's key: {request}"
+        );
+        assert!(
+            !request.contains("Authorization: Authorization"),
+            "the header name must not be in the value: {request}"
         );
         assert!(
             !request.contains(GOOD_TOKEN),

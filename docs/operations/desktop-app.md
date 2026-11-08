@@ -97,7 +97,9 @@ base URL. Settings is the surface for it.
 3. Change the base URL, the model list, or the key. **The key field is empty when a provider is
    selected, and empty means "keep the stored key"** — the hub never sends a key back, so the window
    has none to fill in.
-4. **Fetch models** asks the endpoint in the fields which models it serves.
+4. **Fetch models** asks the endpoint in the fields which models it serves — through the hub, which
+   uses the **stored** key when the key field is empty, so it works without re-typing a credential the
+   window cannot read back.
 5. **Save provider**.
 
 The save is a loopback write (`POST /providers`, ADR 0037). It is refused unless the caller is on the

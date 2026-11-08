@@ -897,73 +897,51 @@ pub async fn installation_provider(
 ///
 /// Returns [`aerie_core::AerieError`] when the base URL is not a URL, the request fails, or the
 /// answer is not a model list.
-pub async fn discover_models(base_url: &str, api_key: &str) -> Result<Vec<String>> {
-    let base = base_url.trim();
-    if base.is_empty() {
-        return Err(aerie_core::AerieError::Invalid(
-            "a base URL is needed to find its models".to_owned(),
-        ));
-    }
-    let (tls, rest) = if let Some(rest) = base.strip_prefix("https://") {
-        (true, rest)
-    } else if let Some(rest) = base.strip_prefix("http://") {
-        (false, rest)
-    } else {
-        return Err(aerie_core::AerieError::Invalid(
-            "the base URL starts with https:// or http://".to_owned(),
-        ));
-    };
-    let (authority, path) = match rest.find('/') {
-        Some(at) => (&rest[..at], &rest[at..]),
-        None => (rest, ""),
-    };
-    // A URL names a scheme and often no port; a `Target` names a port and no scheme. The default
-    // for the scheme is what a browser would use, so the two agree.
-    let port = if tls { 443 } else { 80 };
-    let authority = if authority.contains(':') {
-        authority.to_owned()
-    } else {
-        format!("{authority}:{port}")
-    };
-    let mut target = aerie_hub::http::Target::parse(&authority)?;
-    target.tls = tls;
-    let models_path = format!("{}/models", path.trim_end_matches('/'));
-    let authorization = format!("Bearer {}", api_key.trim());
-    let request = aerie_hub::http::get_request(
+/// Asks the hub which models an endpoint serves, using the stored key when none is typed.
+///
+/// The window cannot ask the endpoint itself: a credential is sealed and never read back, so the
+/// button used to send an empty `Bearer` and answer 401 for a provider whose key was stored and
+/// working. The hub can open what it stored, and this route is the one that does.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses, naming the status and the path.
+pub async fn discover_models(
+    address: &str,
+    name: &str,
+    base_url: &str,
+    api_key: &str,
+) -> Result<Vec<String>> {
+    let body = serde_json::json!({
+        "name": name,
+        "base_url": base_url,
+        "api_key": api_key,
+    });
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|e| aerie_core::AerieError::Invalid(format!("the discovery: {e}")))?;
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::post_request(
         &target,
-        &models_path,
-        &[("authorization", authorization.as_str())],
+        aerie_hub::provider_config::MODELS_PATH,
+        &[],
+        "application/json",
+        &bytes,
     )?;
     let answer =
         aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
     if answer.status != 200 {
-        let hint = if answer.status == 404 {
-            ". A provider's base URL usually ends in /v1"
-        } else {
-            ""
-        };
-        return Err(aerie_core::AerieError::Invalid(format!(
-            "{} answered {} for {models_path}{hint}",
-            target.host, answer.status
-        )));
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
     }
     let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
-        .map_err(|e| aerie_core::AerieError::Invalid(format!("the model list: {e}")))?;
-    let models: Vec<String> = parsed["data"]
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the model list: {e}")))?;
+    Ok(parsed["models"]
         .as_array()
         .map(|rows| {
             rows.iter()
-                .filter_map(|row| row["id"].as_str().map(str::to_owned))
+                .filter_map(|model| model.as_str().map(str::to_owned))
                 .collect()
         })
-        .unwrap_or_default();
-    if models.is_empty() {
-        return Err(aerie_core::AerieError::Invalid(format!(
-            "{} named no models",
-            target.host
-        )));
-    }
-    Ok(models)
+        .unwrap_or_default())
 }
 
 /// One model provider, as the settings surface shows it.
