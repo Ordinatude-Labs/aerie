@@ -1576,7 +1576,13 @@ fn paint_teams(window: &AppWindow, teams: &[hub::TeamInfo], selected: usize) {
         .shares
         .iter()
         .map(|(email, accepted)| PanelRow {
-            title: email.clone().into(),
+            // A share with no address is a link: Tailscale emailed nobody, and the link was shown
+            // once for the person to send themselves.
+            title: if email.is_empty() {
+                "a link you sent".into()
+            } else {
+                email.clone().into()
+            },
             detail: if *accepted {
                 "accepted".into()
             } else {

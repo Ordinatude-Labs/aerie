@@ -1180,7 +1180,7 @@ export component AppWindow inherits Window {
                     Text { text: "Team network"; color: #e8eaed; font-size: 15px; }
                     Text {
                         text: root.team-node-name != ""
-                            ? "This team answers at " + root.team-node-name + ". Share it with each member's Tailscale account; their machines reach it without leaving your network."
+                            ? "This team answers at " + root.team-node-name + ". Share it with each member's Tailscale account, and their machines reach it without leaving their own network — or leave the address empty to get a link you send yourself."
                             : "This team has no node yet. Create a network for it in Tailscale, join one machine to it, and record that machine's node id and name here.";
                         color: #9aa4b2;
                         font-size: 12px;
@@ -1220,7 +1220,7 @@ export component AppWindow inherits Window {
                             text <=> root.form-team-share;
                             min-height: root.field-height;
                             horizontal-stretch: 1;
-                            placeholder-text: "a member's Tailscale account (email)";
+                            placeholder-text: "their Tailscale account (email), or empty for a link";
                             accepted => {
                                 if (root.form-team-share != "") {
                                     root.team-share(root.teams[root.team-index].name, root.form-team-share);
@@ -1229,8 +1229,7 @@ export component AppWindow inherits Window {
                             }
                         }
                         Button {
-                            text: "Share with…";
-                            enabled: root.form-team-share != "";
+                            text: "Share";
                             clicked => {
                                 root.team-share(root.teams[root.team-index].name, root.form-team-share);
                                 root.form-team-share = "";

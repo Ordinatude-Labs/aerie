@@ -558,16 +558,25 @@ pub async fn record_share(
     email: &str,
     invite_id: &str,
 ) -> Result<()> {
+    let email = email.trim().to_ascii_lowercase();
+    // One row per address: sharing again with the same person replaces the invitation rather than
+    // accumulating links, and the replaced one is the caller's to revoke at Tailscale. An empty
+    // address is a link, and links are several, so they are only ever inserted.
+    if !email.is_empty() {
+        sqlx::query("DELETE FROM tailnet_shares WHERE team_id = $1 AND email = $2")
+            .bind(team_id)
+            .bind(&email)
+            .execute(pool)
+            .await?;
+    }
     sqlx::query(
         "INSERT INTO tailnet_shares (id, team_id, node_id, email, invite_id, created_at) \
-         VALUES ($1, $2, $3, $4, $5, $6) \
-         ON CONFLICT(team_id, email) DO UPDATE SET node_id = excluded.node_id, \
-         invite_id = excluded.invite_id",
+         VALUES ($1, $2, $3, $4, $5, $6)",
     )
     .bind(uuid::Uuid::new_v4().to_string())
     .bind(team_id)
     .bind(node_id)
-    .bind(email.trim().to_ascii_lowercase())
+    .bind(&email)
     .bind(invite_id)
     .bind(now_unix())
     .execute(pool)
@@ -983,6 +992,35 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(shares(store.pool(), &team).await.unwrap().len(), 1);
+
+        // A share with no address is a link: Tailscale emails nobody, and one team may hand out
+        // several, so those rows are added rather than replacing one another.
+        record_share(store.pool(), &team, "node-2", "", "invite-3")
+            .await
+            .unwrap();
+        record_share(store.pool(), &team, "node-2", "  ", "invite-4")
+            .await
+            .unwrap();
+        let shared = shares(store.pool(), &team).await.unwrap();
+        assert_eq!(shared.len(), 3, "two links and one address: {shared:?}");
+        assert_eq!(
+            shared.iter().filter(|(email, _)| email.is_empty()).count(),
+            2
+        );
+        // An address is still one row, however many times it is shared.
+        record_share(store.pool(), &team, "node-2", "", "invite-5")
+            .await
+            .unwrap();
+        record_share(
+            store.pool(),
+            &team,
+            "node-2",
+            "alice@example.com",
+            "invite-6",
+        )
+        .await
+        .unwrap();
+        assert_eq!(shares(store.pool(), &team).await.unwrap().len(), 4);
         store.close().await;
     }
 

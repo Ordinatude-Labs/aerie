@@ -210,18 +210,27 @@ The node is recorded rather than derived: the identifier belongs to Tailscale, a
 owns the network can read it. A team with no node is a team on one machine — shared vault, shared work,
 no network — and the panel says so.
 
-**Share it with a member.** `Share with…` takes a member's Tailscale account (an email) and makes the
-device invite with the sealed token. The link is shown **once**; send it to that person, they accept it
-in their own Tailscale account, and their machines reach the team from then on. Settings lists the
-shares it made and whether they were accepted. The invite API needs an API access token and refuses an
-OAuth client, which is why sharing and key-minting use different credentials.
+**Share it with a member.** `Share` makes the device invite with the sealed credential. Put a member's
+Tailscale account (an email) in the field and Tailscale emails them; leave it **empty** and you get a
+link instead and nobody is emailed — which is the better default here, because you already have a way to
+send somebody a link and there is no address to mistype. Either way the link is shown **once**: send it
+to that person, they accept it in their own Tailscale account, and their machines reach the team from
+then on. Settings lists the shares and whether they were accepted; a share with no address reads
+"a link you sent". Sharing needs a credential that may create device invites for a device its own
+tailnet owns.
+
+**Tried against a real tailnet.** The whole path — credential, team node, join code, share — was run
+against a personal tailnet, which is how the hex-encoded `Basic` header, the refused tag, and the
+missing default tailnet were found (§7.49.248). Nothing of that test is left behind: the key and the
+invite were deleted, and the tailnet holds only its owner's own credential.
 
 **A shared node is quarantined.** It is receive-only on the other side until that person's policy allows
 the traffic, and it answers by name and never by address — which is why a peer that carries a raw
 address is refused.
 
 **Join codes, and the QR.** `Make a join code` in Settings mints a Tailscale auth key for the network
-this hub is on: single use, pre-authorised, expiring, and shown **once** as text and as a QR. A phone's camera can read the QR — the Tailscale app cannot scan one to
+this hub is on: single use, pre-authorised, untagged (a tag the tailnet has not declared is refused),
+expiring after seven days, and shown **once** as text and as a QR. A phone's camera can read the QR — the Tailscale app cannot scan one to
 join, because it makes its own for login — and the desktop runs the line printed beside it:
 
 ```bash

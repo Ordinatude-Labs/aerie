@@ -30,9 +30,6 @@ pub const API_KEY_ENV: &str = "AERIE_TAILSCALE_API_KEY";
 /// The variable that names the tailnet when it differs from the DNS suffix.
 pub const TAILNET_ENV: &str = "AERIE_TAILSCALE_TAILNET";
 
-/// The tag a member's device is given, which is what a tailnet policy grants access by.
-pub const MEMBER_TAG: &str = "tag:aerie-member";
-
 /// Where the Tailscale API is.
 const API: &str = "api.tailscale.com";
 
@@ -84,9 +81,15 @@ impl Credentials {
 
 /// Builds the request that mints one key. Pure, so the shape is tested without a network.
 ///
-/// The body asks for a single-use, pre-authorised, non-ephemeral key with [`MEMBER_TAG`], expiring
-/// with the invitation. `ephemeral: false` is deliberate: a member's laptop is a device that keeps
-/// its identity and its name, which is what makes a MagicDNS endpoint stable (ADR 0039).
+/// The body asks for a single-use, pre-authorised, non-ephemeral key expiring with the invitation.
+/// `ephemeral: false` is deliberate: a member's laptop is a device that keeps its identity and its
+/// name, which is what makes a MagicDNS endpoint stable (ADR 0039).
+///
+/// **No tag is asked for.** A tag has to be declared in the tailnet's `tagOwners` before Tailscale
+/// will attach it, so a request that names one is refused outright on a personal tailnet that has
+/// never heard of it — which was every join code, before this was tried against a real one. Since
+/// ADR 0041 a team's isolation is a network boundary rather than a policy over tags, so a personal
+/// install needs none.
 ///
 /// # Errors
 ///
@@ -101,11 +104,10 @@ pub fn key_request(
     } else {
         tailnet.trim()
     };
-    if named.is_empty() {
-        return Err(AerieError::Invalid(
-            "the tailnet is not named; give the tailnet identifier or its DNS name".to_owned(),
-        ));
-    }
+    // `-` is the API's own name for "the tailnet this credential belongs to", which is the only
+    // tailnet a personal install has. Refusing an unnamed tailnet made every join code need a second
+    // field a person does not know the value of.
+    let named = if named.is_empty() { "-" } else { named };
     if !(60..=90 * 24 * 3600).contains(&expiry_secs) {
         return Err(AerieError::Invalid(
             "a key expires within ninety days".to_owned(),
@@ -126,7 +128,6 @@ pub fn key_request(
                     "reusable": false,
                     "ephemeral": false,
                     "preauthorized": true,
-                    "tags": [MEMBER_TAG],
                 }
             }
         },
@@ -138,15 +139,14 @@ pub fn key_request(
     // The path carries the tailnet, and the credential travels in Basic auth as the API documents.
     let path = format!("/api/v2/tailnet/{named}/keys");
     let mut request = Vec::new();
-    let authorization = format!(
-        "Basic {}",
-        aerie_core::hash::hex_encode(format!("{}:", credentials.api_key.trim()).as_bytes())
-    );
     // `post_request` builds the head; the authorization is a header like any other.
     request.extend_from_slice(&crate::http::post_request(
         &target,
         &path,
-        &[("authorization", authorization.as_str())],
+        &[(
+            "authorization",
+            authorization(&credentials.api_key).as_str(),
+        )],
         "application/json",
         &bytes,
     )?);
@@ -162,52 +162,27 @@ pub fn key_request(
 ///
 /// Two things are worth knowing before calling this:
 ///
-/// - the invitation must be created with an **API access token**, not an OAuth client: Tailscale
-///   refuses an invite from an OAuth client because the shared device is scoped to a user;
+/// - the invitation must be created with a credential that may create device invites, for a device
+///   the credential's own tailnet owns;
 /// - a shared node is **quarantined**: it can be reached but cannot initiate, so a peer that has to
 ///   call back needs the share in the other direction too.
 ///
+/// An empty address makes a **link** and nobody is emailed: Tailscale answers with an `inviteUrl`
+/// and sends nothing, which is what a person who will send the link themselves wants, and what a
+/// self-hosted install should prefer to Tailscale sending mail on its behalf.
+///
 /// # Errors
 ///
-/// Returns [`AerieError::Invalid`] for an empty node or address, [`AerieError::PolicyDenied`] when
-/// Tailscale refuses, and [`AerieError::Storage`] when the answer is not an invitation.
+/// Returns [`AerieError::Invalid`] for an empty node or a malformed address,
+/// [`AerieError::PolicyDenied`] when Tailscale refuses, and [`AerieError::Storage`] when the answer is
+/// not an invitation.
 pub async fn share_node(api_key: &str, node_id: &str, email: &str) -> Result<Shared> {
-    if node_id.trim().is_empty() {
-        return Err(AerieError::Invalid(
-            "a share needs the node's Tailscale identifier".to_owned(),
-        ));
-    }
-    let email = email.trim();
-    if !email.contains('@') {
-        return Err(AerieError::Invalid(format!(
-            "{email:?} is not an email address; Tailscale shares a node with a user, and an address \
-             is how it names one"
-        )));
-    }
-    let target = api_target()?;
-    let body = serde_json::json!([
-        {
-            "multiUse": false,
-            // An exit node is a routing decision and not a share of this hub.
-            "allowExitNode": false,
-            "email": email,
-        }
-    ]);
-    let bytes = serde_json::to_vec(&body)
-        .map_err(|e| AerieError::Internal(format!("the share request: {e}")))?;
-    let path = format!("/api/v2/device/{}/device-invites", node_id.trim());
-    let request = crate::http::post_request(
-        &target,
-        &path,
-        &[("authorization", basic(api_key).as_str())],
-        "application/json",
-        &bytes,
-    )?;
+    let (target, request) = invite_request(api_key, node_id, email)?;
     let answer = crate::http::exchange(&target, &crate::http::Limits::default(), &request).await?;
     if answer.status != 200 && answer.status != 201 {
         return Err(AerieError::PolicyDenied(format!(
-            "Tailscale refused the share ({}): {}. A share needs an API access token; an OAuth \
-             client cannot create one",
+            "Tailscale refused the share ({}): {}. Sharing needs a credential that may create device \
+             invites, for a device the credential's own tailnet owns",
             answer.status,
             String::from_utf8_lossy(&answer.body).trim()
         )));
@@ -231,6 +206,58 @@ pub async fn share_node(api_key: &str, node_id: &str, email: &str) -> Result<Sha
     })
 }
 
+/// Builds the request that shares one node. Pure, so the shape is tested without a network.
+///
+/// The body is a **list** of invites — that is the endpoint's shape, not a choice — with one entry:
+/// single use, no exit node, and an address only when there is one. Tailscale emails an invite that
+/// names an address and only returns one that does not.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for an empty node or a malformed address, and
+/// [`AerieError::Internal`] when the body cannot be built.
+pub fn invite_request(
+    api_key: &str,
+    node_id: &str,
+    email: &str,
+) -> Result<(crate::http::Target, Vec<u8>)> {
+    if node_id.trim().is_empty() {
+        return Err(AerieError::Invalid(
+            "a share needs the node's Tailscale identifier".to_owned(),
+        ));
+    }
+    let email = email.trim();
+    if !email.is_empty() && !email.contains('@') {
+        return Err(AerieError::Invalid(format!(
+            "{email:?} is not an email address; Tailscale shares a node with a user, and an address \
+             is how it names one. Leave it empty to make a link instead"
+        )));
+    }
+    let target = api_target()?;
+    let mut invite = serde_json::json!({
+        "multiUse": false,
+        // An exit node is a routing decision and not a share of this hub.
+        "allowExitNode": false,
+    });
+    // The key is left out rather than sent empty: Tailscale's own contract is that an invite *with*
+    // an address is emailed and one without is only returned.
+    if !email.is_empty() {
+        invite["email"] = serde_json::Value::String(email.to_owned());
+    }
+    let body = serde_json::Value::Array(vec![invite]);
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|e| AerieError::Internal(format!("the share request: {e}")))?;
+    let path = format!("/api/v2/device/{}/device-invites", node_id.trim());
+    let request = crate::http::post_request(
+        &target,
+        &path,
+        &[("authorization", authorization(api_key).as_str())],
+        "application/json",
+        &bytes,
+    )?;
+    Ok((target, request))
+}
+
 /// One invitation to reach a shared node.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Shared {
@@ -250,12 +277,26 @@ fn api_target() -> Result<crate::http::Target> {
     })
 }
 
-/// The `Basic` header Tailscale's API documents: the key as the username, no password.
-fn basic(api_key: &str) -> String {
-    format!(
-        "Basic {}",
-        aerie_core::hash::hex_encode(format!("{}:", api_key.trim()).as_bytes())
-    )
+/// The `Authorization` header Tailscale's API takes for this credential.
+///
+/// An **API key** (`tskey-api-…`) is `Basic`, with the key as the username and no password — that is
+/// the form every request example in the API reference uses. Any other credential is an **OAuth
+/// client token**, which the API takes as `Bearer`.
+///
+/// This was **hex-encoded** rather than base64-encoded before it was tried against a real tailnet,
+/// which is why every mint and every share answered `401 API token invalid`: hex is not a `Basic`
+/// credential and nothing local could tell the difference.
+fn authorization(api_key: &str) -> String {
+    let key = api_key.trim();
+    if key.starts_with("tskey-api-") {
+        let encoded = {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD.encode(format!("{key}:"))
+        };
+        format!("Basic {encoded}")
+    } else {
+        format!("Bearer {key}")
+    }
 }
 
 /// Mints one key with a secret a caller already holds.
@@ -342,7 +383,7 @@ mod tests {
     }
 
     #[test]
-    fn the_request_asks_for_one_preauthorised_device_with_the_member_tag() {
+    fn the_request_asks_for_one_preauthorised_device_and_no_tag() {
         let (_, request) = key_request(&credentials(), "lab.ts.net", 604_800).unwrap();
         let text = String::from_utf8(request).unwrap();
         assert!(
@@ -352,7 +393,10 @@ mod tests {
         assert!(text.contains("\"reusable\":false"), "{text}");
         assert!(text.contains("\"preauthorized\":true"), "{text}");
         assert!(text.contains("\"ephemeral\":false"), "{text}");
-        assert!(text.contains(MEMBER_TAG), "{text}");
+        assert!(
+            !text.contains("tags"),
+            "a tag has to be declared in tagOwners before Tailscale accepts it: {text}"
+        );
         assert!(text.contains("\"expirySeconds\":604800"), "{text}");
         // The credential is in the head and never in the body.
         let (head, body) = text.split_once("\r\n\r\n").unwrap();
@@ -376,12 +420,19 @@ mod tests {
     }
 
     #[test]
-    fn a_request_with_no_tailnet_or_a_silly_lifetime_is_refused() {
+    fn a_request_with_no_tailnet_asks_for_the_credentials_own() {
+        // `-` is the API's name for "the tailnet this credential belongs to". A personal install has
+        // exactly one network, and asking somebody to type its identifier was a field with no answer.
         let none = Credentials {
             api_key: "k".to_owned(),
             tailnet: String::new(),
         };
-        assert!(key_request(&none, "", 3600).is_err());
+        let (_, request) = key_request(&none, "", 3600).unwrap();
+        let text = String::from_utf8(request).unwrap();
+        assert!(
+            text.starts_with("POST /api/v2/tailnet/-/keys"),
+            "the credential's own tailnet is the default: {text}"
+        );
         assert!(key_request(&credentials(), "lab.ts.net", 30).is_err());
         assert!(key_request(&credentials(), "lab.ts.net", 91 * 24 * 3600).is_err());
     }
@@ -408,20 +459,9 @@ mod share_tests {
 
     #[test]
     fn a_share_asks_for_one_person_and_no_exit_node() {
-        // The request shape is the whole contract with Tailscale here: one invite, one address, not
-        // reusable, and not an exit node.
-        let target = api_target().expect("the api target");
-        let body =
-            serde_json::json!([{ "multiUse": false, "allowExitNode": false, "email": "a@b.c" }]);
-        let bytes = serde_json::to_vec(&body).unwrap();
-        let request = crate::http::post_request(
-            &target,
-            "/api/v2/device/node-1/device-invites",
-            &[("authorization", basic("tskey-api-abc").as_str())],
-            "application/json",
-            &bytes,
-        )
-        .unwrap();
+        // The request shape is the whole contract with Tailscale here: a list of one invite, an
+        // address, not reusable, and not an exit node.
+        let (_, request) = invite_request("tskey-api-abc", "node-1", "a@b.c").unwrap();
         let text = String::from_utf8(request).unwrap();
         assert!(
             text.starts_with("POST /api/v2/device/node-1/device-invites HTTP/1.1"),
@@ -429,6 +469,7 @@ mod share_tests {
         );
         assert!(text.contains("\"multiUse\":false"), "{text}");
         assert!(text.contains("\"allowExitNode\":false"), "{text}");
+        assert!(text.contains("\"email\":\"a@b.c\""), "{text}");
         let (head, body) = text.split_once("\r\n\r\n").unwrap();
         assert!(
             head.to_ascii_lowercase().contains("authorization:"),
@@ -441,25 +482,42 @@ mod share_tests {
     }
 
     #[test]
-    fn a_share_needs_an_address_and_a_node() {
-        let empty = crate::tailscale::Credentials::from_env();
-        let _ = empty;
+    fn a_share_with_no_address_asks_for_a_link_and_emails_nobody() {
+        // Tailscale emails an invite that names an address and only *returns* one that does not. A
+        // self-hosted install wants the second: the person sends the link themselves.
+        let (_, request) = invite_request("tskey-api-abc", "node-1", "   ").unwrap();
+        let text = String::from_utf8(request).unwrap();
+        let (_, body) = text.split_once("\r\n\r\n").unwrap();
+        assert!(
+            !body.contains("email"),
+            "an empty address must be left out, not sent empty: {body}"
+        );
+        assert!(body.starts_with("[{"), "the endpoint takes a list: {body}");
+    }
+
+    #[test]
+    fn the_header_is_base64_basic_for_an_api_key_and_bearer_for_a_client_token() {
+        // Tailscale's examples use `curl -u "tskey-api-…:"`, which is Basic with a base64 body; an
+        // OAuth client token is a bearer. A hex-encoded Basic header is not a credential at all, and
+        // nothing local said so until it met the real API.
+        assert_eq!(authorization("tskey-api-abc"), "Basic dHNrZXktYXBpLWFiYzo=");
+        assert_eq!(
+            authorization(" tskey-api-abc \n"),
+            "Basic dHNrZXktYXBpLWFiYzo="
+        );
+        assert_eq!(authorization("tskey-client-abc"), "Bearer tskey-client-abc");
+    }
+
+    #[test]
+    fn a_share_needs_a_node_and_a_sane_address() {
         // The validation happens before any call, so both refusals are reachable without a network.
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let refused = runtime
-            .block_on(share_node("k", "  ", "a@b.c"))
-            .unwrap_err();
+        let refused = invite_request("k", "  ", "a@b.c").unwrap_err();
         assert!(
             refused.message().contains("identifier"),
             "{}",
             refused.message()
         );
-        let refused = runtime
-            .block_on(share_node("k", "node-1", "not-an-address"))
-            .unwrap_err();
+        let refused = invite_request("k", "node-1", "not-an-address").unwrap_err();
         assert!(refused.message().contains("email"), "{}", refused.message());
     }
 }

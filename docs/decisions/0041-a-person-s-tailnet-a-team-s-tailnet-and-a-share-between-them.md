@@ -58,12 +58,42 @@ person's own account there — the same posture as the open-source, self-hosted 
 **A team with no node is still a team.** It is a team of one machine's accounts: shared vault, shared
 work, no network. The panel says so instead of showing an empty field that looks broken.
 
+## What a live tailnet changed
+
+This record was written from the API reference and then tried against a real tailnet — a personal one,
+with six devices on it. Four things changed, and the first is the reason the test was worth running:
+
+- **The credential was sent hex-encoded, not base64.** A `Basic` header is `base64("<key>:")`, and the
+  code used the project's hex encoder, so every mint and every share answered `401 API token invalid`.
+  Nothing local could have caught it: the request shape was right and the header was the wrong kind of
+  encoding. `authorization` is now `Basic` over base64 for an API key (`tskey-api-…`) and `Bearer` for
+  any other credential, and the header itself is a test.
+- **A tag cannot be asked for.** The key request named `tag:aerie-member`, and Tailscale refused it
+  with `requested tags [tag:aerie-member] are invalid or not permitted` — a tag has to be declared in
+  the tailnet's `tagOwners` first, and a personal tailnet has never heard of ours. Every join code on a
+  fresh install was a refusal. No tag is requested now; since this record isolation is a network
+  boundary rather than a policy over tags, so a personal install needs none.
+- **`-` is the tailnet.** The API's name for "the tailnet this credential belongs to" is `-`, so a
+  hub no longer demands a tailnet identifier a person does not know: an unnamed tailnet is the
+  credential's own.
+- **A share may be a link with no address.** `email` is optional in the API, and an invite without one
+  is returned and *not* emailed — *"anyone with this link can accept the invite"*. That is better for a
+  self-hosted install than Tailscale sending mail on the person's behalf, and it makes the share one
+  more one-time link like the team invitation. A share with an address still emails, and a team's
+  shares are now unique per address with any number of links beside them (`0104`).
+
+Verified against the tailnet: the credential is accepted; a five-minute key mints; a link-only invite
+is created, listed as unaccepted, and deleted; the same path through the hub's own routes mints a code
+from the **sealed** credential and records the share. Not verified: an OAuth client token — the
+credential used was an API key — and an emailed invite, which would have sent mail from somebody's
+account.
+
 ## Consequences
 
-- The device-invite API needs an **API access token**. It refuses an OAuth client, which is the
-  credential ADR 0040 minted auth keys with. So a hub that can share a node is a hub holding a
-  longer-lived credential than a key-minting one. That is the cost of the point-to-point shape, and the
-  store treats the token as a secret at rest.
+- Sharing needs a credential that **may create device invites** for a device its own tailnet owns.
+  Whether an OAuth client is one is untested here; the API key that was tried is. A hub that can share
+  a node therefore holds a credential at least as powerful as the one that mints keys, and the store
+  treats it as a secret at rest.
 - A share is a **one-time link** with a Tailscale-imposed expiry (30 days at most). The window shows it
   once, beside the row that records the account it went to, and the hub keeps no copy.
 - The shared node is **quarantined** on the receiving side: receive-only until that person's own policy
