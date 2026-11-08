@@ -1,0 +1,11 @@
+-- How a bot answers the privilege card, saved as a preference.
+--
+-- ADR 0044 said the mode was per session and never written down. The owner changed that: it is a
+-- preference a person saves, and a control in the composer that is always visible while it is on
+-- ("much like this allow all permission"). What it still is **not** is a grant: the card's four
+-- answers, a refusal, and the sandbox are all unchanged.
+--
+-- `ask` is the default and the safe answer for an installation that never says otherwise. The value
+-- is validated in code rather than by a CHECK constraint: SQLite cannot add one to an existing table,
+-- and a rule written in two dialects is a rule that can disagree with itself.
+ALTER TABLE bots ADD COLUMN permissions TEXT NOT NULL DEFAULT 'ask';

@@ -30,6 +30,11 @@ pub struct Bot {
     pub instructions: String,
     /// False once it is turned off. A disabled bot keeps its row and its conversations.
     pub enabled: bool,
+    /// How it answers the privilege card: `ask` or `full` (ADR 0044, amended).
+    ///
+    /// It is a **preference**, not a grant: a bot in `full` still cannot do what the gate refuses, and
+    /// turning it off leaves no permission behind.
+    pub permissions: String,
 }
 
 /// Checks the parts of a bot that do not need the database.
@@ -102,10 +107,11 @@ pub async fn add(pool: &AnyPool, name: &str, model: &str, instructions: &str) ->
 ///
 /// Returns [`AerieError::Storage`] when the rows cannot be read.
 pub async fn list(pool: &AnyPool) -> Result<Vec<Bot>> {
-    let rows =
-        sqlx::query("SELECT id, name, model, instructions, enabled FROM bots ORDER BY name, id")
-            .fetch_all(pool)
-            .await?;
+    let rows = sqlx::query(
+        "SELECT id, name, model, instructions, enabled, permissions FROM bots ORDER BY name, id",
+    )
+    .fetch_all(pool)
+    .await?;
     Ok(rows.iter().map(row_to_bot).collect())
 }
 
@@ -117,7 +123,8 @@ pub async fn list(pool: &AnyPool) -> Result<Vec<Bot>> {
 pub async fn resolve(pool: &AnyPool, name_or_id: &str) -> Result<Bot> {
     let name_or_id = name_or_id.trim();
     let row = sqlx::query(
-        "SELECT id, name, model, instructions, enabled FROM bots WHERE name = $1 OR id = $1",
+        "SELECT id, name, model, instructions, enabled, permissions FROM bots \
+         WHERE name = $1 OR id = $1",
     )
     .bind(name_or_id)
     .fetch_optional(pool)
@@ -183,6 +190,77 @@ pub async fn rename(pool: &AnyPool, from: &str, to: &str) -> Result<()> {
 /// # Errors
 ///
 /// Returns [`AerieError::NotFound`] when no such bot exists.
+impl Bot {
+    /// True when this bot answers its own privilege requests.
+    #[must_use]
+    pub fn is_full(&self) -> bool {
+        self.permissions == FULL
+    }
+}
+
+/// The preference that answers every privilege request for this bot.
+pub const FULL: &str = "full";
+
+/// The preference that asks.
+pub const ASK: &str = "ask";
+
+/// Reads a permissions preference, or `None` when the text is not one.
+#[must_use]
+pub fn parse_permissions(text: &str) -> Option<&'static str> {
+    match text.trim() {
+        "ask" | "normal" => Some(ASK),
+        "full" | "full-permissions" | "allow-all" => Some(FULL),
+        _ => None,
+    }
+}
+
+/// Stores how one bot answers its privilege requests.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a mode that is not one of the two, and [`AerieError::NotFound`]
+/// when no such bot exists.
+pub async fn set_permissions(pool: &AnyPool, name: &str, mode: &str) -> Result<()> {
+    let Some(mode) = parse_permissions(mode) else {
+        return Err(AerieError::Invalid(format!(
+            "{mode:?} is not a permissions preference; use ask or full"
+        )));
+    };
+    let changed =
+        sqlx::query("UPDATE bots SET permissions = $2, updated_at = $3 WHERE name = $1 OR id = $1")
+            .bind(name.trim())
+            .bind(mode)
+            .bind(now_unix())
+            .execute(pool)
+            .await?
+            .rows_affected();
+    if changed == 0 {
+        return Err(AerieError::NotFound(format!(
+            "no bot called {:?}",
+            name.trim()
+        )));
+    }
+    Ok(())
+}
+
+/// Every bot whose preference answers its own requests, for the footer and the composer.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the rows cannot be read.
+pub async fn full_permissions(pool: &AnyPool) -> Result<Vec<String>> {
+    let rows: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM bots WHERE permissions = 'full' ORDER BY name")
+            .fetch_all(pool)
+            .await?;
+    Ok(rows)
+}
+
+/// Turns one bot on or off. A disabled bot keeps its row and its conversations.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when no such bot exists.
 pub async fn set_enabled(pool: &AnyPool, name: &str, enabled: bool) -> Result<()> {
     let changed =
         sqlx::query("UPDATE bots SET enabled = $2, updated_at = $3 WHERE name = $1 OR id = $1")
@@ -213,7 +291,8 @@ pub async fn set_enabled(pool: &AnyPool, name: &str, enabled: bool) -> Result<()
 /// Returns [`AerieError::Storage`] when the row cannot be read or written.
 pub async fn default_bot(pool: &AnyPool) -> Result<Bot> {
     let existing = sqlx::query(
-        "SELECT id, name, model, instructions, enabled FROM bots ORDER BY created_at, id LIMIT 1",
+        "SELECT id, name, model, instructions, enabled, permissions FROM bots \
+         ORDER BY created_at, id LIMIT 1",
     )
     .fetch_optional(pool)
     .await?;
@@ -233,6 +312,57 @@ fn row_to_bot(row: &sqlx::any::AnyRow) -> Bot {
         model: row.get::<String, _>("model"),
         instructions: row.get::<String, _>("instructions"),
         enabled: row.get::<i64, _>("enabled") != 0,
+        permissions: row.get::<String, _>("permissions"),
+    }
+}
+
+#[cfg(test)]
+mod permissions_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_bot_asks_until_somebody_says_otherwise_and_the_answer_is_kept() {
+        // ADR 0044 as amended by the owner: the mode is a saved preference, changeable in the chat
+        // and always shown — and it is not a grant.
+        let store = crate::Store::open_memory().await.unwrap();
+        let bot = default_bot(store.pool()).await.unwrap();
+        assert_eq!(bot.permissions, ASK, "a new bot asks");
+        assert!(!bot.is_full());
+
+        set_permissions(store.pool(), &bot.name, "full")
+            .await
+            .unwrap();
+        let stored = resolve(store.pool(), &bot.name).await.unwrap();
+        assert!(stored.is_full());
+        assert_eq!(
+            full_permissions(store.pool()).await.unwrap(),
+            vec![stored.name.clone()]
+        );
+
+        set_permissions(store.pool(), &bot.name, "allow-all")
+            .await
+            .unwrap();
+        assert!(resolve(store.pool(), &bot.name).await.unwrap().is_full());
+
+        set_permissions(store.pool(), &bot.name, "ask")
+            .await
+            .unwrap();
+        assert!(!resolve(store.pool(), &bot.name).await.unwrap().is_full());
+        assert!(full_permissions(store.pool()).await.unwrap().is_empty());
+
+        assert!(
+            set_permissions(store.pool(), &bot.name, "sometimes")
+                .await
+                .is_err(),
+            "two modes, no more"
+        );
+        assert!(
+            set_permissions(store.pool(), "ghost", "full")
+                .await
+                .is_err(),
+            "a mode names a bot that exists"
+        );
+        store.close().await;
     }
 }
 

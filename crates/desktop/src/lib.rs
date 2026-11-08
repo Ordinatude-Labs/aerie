@@ -1156,6 +1156,50 @@ fn wire_workspace(
     // per-bot default needs somewhere to land.
     window.on_chat_model_chosen(|_| {});
 
+    // The permissions control in the composer: always visible, one click to change, and saved as the
+    // bot's preference rather than held for this session (ADR 0044, amended).
+    window.on_permissions_toggle({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move || {
+            let address = slot.lock().expect("the address lock").address.clone();
+            let (name, next) = {
+                let state = workspace.lock().expect("the workspace lock");
+                let Some(bot) = state.bots.get(state.selected) else {
+                    return;
+                };
+                let next = if bot.is_full() { "ask" } else { "full" };
+                (bot.name.clone(), next)
+            };
+            let outcome = block_on(hub::save_privilege_mode(&address, &name, next));
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            match outcome {
+                Ok(mode) => {
+                    {
+                        let mut state = workspace.lock().expect("the workspace lock");
+                        let selected = state.selected;
+                        if let Some(bot) = state.bots.get_mut(selected) {
+                            bot.permissions = mode.clone();
+                        }
+                    }
+                    paint_bots(&window, &workspace);
+                    window.set_chat_message(
+                        if mode == "full" {
+                            "Full permissions: this bot answers its own requests. Saved as its preference."
+                        } else {
+                            "Ask: this bot asks before it acts. Saved as its preference."
+                        }
+                        .into(),
+                    );
+                }
+                Err(error) => window.set_chat_message(error.message().into()),
+            }
+        }
+    });
+
     // The network, configured from the window: a credential that may mint keycodes, and the codes
     // themselves with a QR beside them.
     window.on_network_save({
@@ -1857,11 +1901,26 @@ fn paint_bots(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
         .get(state.selected)
         .map(|bot| bot.model.clone())
         .unwrap_or_default();
+    let full = state
+        .bots
+        .get(state.selected)
+        .is_some_and(hub::BotInfo::is_full);
     drop(state);
     window.set_bots(slint::ModelRc::new(slint::VecModel::from(rows)));
     window.set_bot_names(slint::ModelRc::new(slint::VecModel::from(names)));
     window.set_bot_index(index);
     window.set_bot_model(model.into());
+    paint_permissions(window, full);
+}
+
+/// Paints the permissions control: always visible, and saying which mode is in force.
+///
+/// A person has to be able to see that the assistant is answering its own requests, at the moment they
+/// are typing, or the mode is a thing that happened to them (ADR 0044).
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_permissions(window: &AppWindow, full: bool) {
+    window.set_permissions_full(full);
+    window.set_permissions_label(if full { "Allow all" } else { "Ask" }.into());
 }
 
 /// Reads what belongs to the selected bot: its vault, the files it works from, and the models it may
@@ -2322,6 +2381,7 @@ mod conversation_tests {
             model: String::new(),
             instructions: String::new(),
             enabled: true,
+            permissions: "ask".to_owned(),
         }];
         assert_eq!(conversation_name(&state), "Reviewer");
     }

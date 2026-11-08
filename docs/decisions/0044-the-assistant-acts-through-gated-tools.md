@@ -79,9 +79,13 @@ mode where the agent doesn't ask for permission to run tools and whatnot and can
 
 It exists, and it is a **mode**, not a grant:
 
-- It is set **per bot, per session**, from the window, and it is off at every start. Nothing about it is
-  written down, so a restart asks again — the same rule as "allow for this session", for the same
-  reason.
+- It is set **per bot**, from a control in the composer that is **always visible** while a person is
+  typing, and the answer is **saved as the bot's preference** — the owner asked for exactly that:
+  *"should be allowed to be saved as the preference, but it should be available as a changeable option
+  in the chat by the user and always shown."* This paragraph replaces an earlier rule that the mode was
+  per session and never written down; a mode nobody can see is worse than one they can change.
+- Changing it is one click, and the chat line says which way it went. It is audited like any other
+  preference change.
 - It **answers the privilege request as allowed**. It does not create an `always` grant, so turning the
   mode off leaves no standing permission behind.
 - It does **not** lift a **refusal**. The gate's three answers are allow, ask, and refuse; full
@@ -95,9 +99,10 @@ It exists, and it is a **mode**, not a grant:
 - Every call it allows is **drawn and audited as auto-allowed**, with the mode named, so a transcript
   reads as what happened rather than as a person having answered.
 
-The window shows the mode in three places while it is on — a switch in the composer, a line in the
-footer, and the marker on each auto-allowed call — because a mode that removes the question must not
-remove the evidence.
+The window shows the mode in two places — the control in the composer, which reads **Allow all** when it
+is on and **Ask** when it is not, and the marker on each call it allowed — because a mode that removes
+the question must not remove the evidence. The control is there whether or not the mode is on: a person
+who cannot see it cannot tell what the assistant will do.
 
 ## Consequences
 

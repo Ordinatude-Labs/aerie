@@ -627,6 +627,11 @@ export component AppWindow inherits Window {
     callback chat-attach();
     callback chat-detach(index: int);
     callback chat-model-chosen(index: int);
+    // How this bot answers a privilege request, always visible beside the model picker because a
+    // mode that removes the question must not remove the evidence (ADR 0044).
+    in-out property <string> permissions-label: "Ask";
+    in-out property <bool> permissions-full: false;
+    callback permissions-toggle();
     callback chat-attach-path(path: string);
 
     // The right column, which belongs to the selected bot: the files it works from, and the secrets it
@@ -1627,6 +1632,27 @@ export component AppWindow inherits Window {
                                 width: 220px;
                                 enabled: root.chat-models.length > 1;
                                 selected(value) => { root.chat-model-chosen(root.chat-model); }
+                            }
+
+                            // The permissions control: a link that says what it is doing, in the
+                            // place a person types. Blue while it is on, grey while it asks.
+                            Rectangle {
+                                height: 28px;
+                                border-radius: 6px;
+                                background: permissions-area.has-hover ? #2b313b : transparent;
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 8px;
+                                    Text {
+                                        text: root.permissions-label;
+                                        color: root.permissions-full ? #6ea8fe : #9aa4b2;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                permissions-area := TouchArea {
+                                    clicked => { root.permissions-toggle(); }
+                                }
                             }
 
                             Rectangle { horizontal-stretch: 1; }

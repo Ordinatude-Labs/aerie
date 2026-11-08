@@ -72,6 +72,10 @@ pub async fn bots(pool: &AnyPool, body: Option<&[u8]>) -> Result<Answer> {
                     "model": bot.model,
                     "instructions": bot.instructions,
                     "enabled": bot.enabled,
+                    // How this bot answers a privilege request. The composer shows it beside the
+                    // model picker, always, because a mode that removes the question must not
+                    // remove the evidence (ADR 0044).
+                    "permissions": bot.permissions,
                 }))
                 .collect::<Vec<_>>(),
         }),
@@ -88,6 +92,11 @@ struct BotRequest {
     instructions: String,
     #[serde(default = "default_enabled")]
     enabled: bool,
+    /// `ask` or `full`. Empty keeps whatever the row has, so a client that does not know the field
+    /// cannot silently turn full permissions on — or off. The composer uses [`BOT_PERMISSIONS`]
+    /// instead, because this route writes the whole bot and a mode-only body would clear the rest.
+    #[serde(default)]
+    permissions: String,
     /// True to rename the row the name used to have, when the window edits a name in place.
     #[serde(default)]
     rename_from: String,
@@ -121,7 +130,40 @@ async fn save_bot(pool: &AnyPool, body: &[u8]) -> Result<()> {
         Err(error) => return Err(error),
     }
     aerie_store::bots::set_enabled(pool, &request.name, request.enabled).await?;
+    if !request.permissions.trim().is_empty() {
+        aerie_store::bots::set_permissions(pool, &request.name, &request.permissions).await?;
+    }
     Ok(())
+}
+
+/// The path that changes how one bot answers a privilege request.
+///
+/// It is separate from [`BOTS`] because that route writes the whole bot — model, instructions, and the
+/// switch — and a composer control that sent only a mode would clear the other three. One route, one
+/// field, no ambiguity about what an absent one means.
+pub const BOT_PERMISSIONS: &str = "/bots/permissions";
+
+/// One bot's permissions preference, as the composer sends it.
+#[derive(serde::Deserialize)]
+struct PermissionsRequest {
+    name: String,
+    permissions: String,
+}
+
+/// Changes how one bot answers the privilege card, and returns the bots as they now stand.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a mode that is not `ask` or `full`, and
+/// [`AerieError::NotFound`] when there is no such bot.
+pub async fn bot_permissions(pool: &AnyPool, body: &[u8]) -> Result<Answer> {
+    let Ok(request) = serde_json::from_slice::<PermissionsRequest>(body) else {
+        return Err(AerieError::Invalid(
+            "the body is not a permissions change: it needs a name and ask or full".to_owned(),
+        ));
+    };
+    aerie_store::bots::set_permissions(pool, &request.name, &request.permissions).await?;
+    bots(pool, None).await
 }
 
 /// Answers the network route: what this installation is on, or one change.
@@ -898,6 +940,44 @@ mod tests {
             .write_new(&dir.path().join("master.key"))
             .unwrap();
         (store, dir)
+    }
+
+    #[tokio::test]
+    async fn the_composer_changes_one_bots_permissions_without_touching_the_rest_of_it() {
+        // The route is separate from the whole-bot save on purpose: a body with only a mode must not
+        // clear the model, the instructions, or the switch.
+        let (store, dir) = store().await;
+        let _ = bots(store.pool(), None).await.unwrap();
+        let body = serde_json::to_vec(&serde_json::json!({
+            "name": "Aerie",
+            "model": "big",
+            "instructions": "Be terse.",
+            "enabled": true,
+        }))
+        .unwrap();
+        bots(store.pool(), Some(&body)).await.unwrap();
+
+        let change = serde_json::to_vec(&serde_json::json!({
+            "name": "Aerie",
+            "permissions": "full",
+        }))
+        .unwrap();
+        let answer = bot_permissions(store.pool(), &change).await.unwrap();
+        let row = &answer.body["bots"][0];
+        assert_eq!(row["permissions"], "full");
+        assert_eq!(row["model"], "big", "the mode change kept the model");
+        assert_eq!(row["instructions"], "Be terse.");
+        assert_eq!(row["enabled"], true);
+
+        let back = serde_json::to_vec(&serde_json::json!({
+            "name": "Aerie",
+            "permissions": "ask",
+        }))
+        .unwrap();
+        let answer = bot_permissions(store.pool(), &back).await.unwrap();
+        assert_eq!(answer.body["bots"][0]["permissions"], "ask");
+        store.close().await;
+        drop(dir);
     }
 
     #[tokio::test]

@@ -949,6 +949,7 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAd
         return privileges_route(state, method, raw, end, peer).await;
     }
     if path == crate::workspace::BOTS
+        || path == crate::workspace::BOT_PERMISSIONS
         || path == crate::workspace::VAULT
         || path == crate::workspace::TEAMS
         || path == crate::workspace::NETWORK
@@ -2016,6 +2017,8 @@ async fn workspace_route<A: Api>(
     let body = (method == "POST").then(|| raw.get(end..).unwrap_or_default());
     let answer = if path == crate::workspace::BOTS {
         crate::workspace::bots(pool, body).await
+    } else if path == crate::workspace::BOT_PERMISSIONS {
+        crate::workspace::bot_permissions(pool, body.unwrap_or_default()).await
     } else if path == crate::workspace::TEAMS {
         // Teams need no data directory: a team is rows, and nothing about it is sealed.
         crate::workspace::teams(pool, body).await

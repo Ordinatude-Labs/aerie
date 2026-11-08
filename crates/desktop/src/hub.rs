@@ -967,6 +967,44 @@ pub struct ProviderInfo {
     pub active: bool,
 }
 
+/// Saves how one bot answers a privilege request, and returns the mode the hub stored.
+///
+/// The preference is the bot's, not the session's: the window shows it beside the model picker and a
+/// person can change it at any time (ADR 0044, amended).
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses, naming the mode it does not know.
+pub async fn save_privilege_mode(address: &str, name: &str, mode: &str) -> Result<String> {
+    let body = serde_json::json!({ "name": name, "permissions": mode });
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|e| aerie_core::AerieError::Invalid(format!("the bot: {e}")))?;
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::post_request(
+        &target,
+        aerie_hub::workspace::BOT_PERMISSIONS,
+        &[],
+        "application/json",
+        &bytes,
+    )?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the bot answer: {e}")))?;
+    let stored = parsed["bots"]
+        .as_array()
+        .and_then(|rows| {
+            rows.iter()
+                .find(|row| row["name"] == name)
+                .map(|row| row["permissions"].as_str().unwrap_or("ask").to_owned())
+        })
+        .unwrap_or_else(|| mode.to_owned());
+    Ok(stored)
+}
+
 /// Reads the installation's model providers from the hub.
 ///
 /// # Errors
@@ -1148,6 +1186,16 @@ pub struct BotInfo {
     pub instructions: String,
     /// False when it is turned off.
     pub enabled: bool,
+    /// `ask` or `full`: how it answers a privilege request (ADR 0044).
+    pub permissions: String,
+}
+
+impl BotInfo {
+    /// True when this bot answers its own privilege requests.
+    #[must_use]
+    pub fn is_full(&self) -> bool {
+        self.permissions == "full"
+    }
 }
 
 /// One secret in a vault, without its value.
@@ -1191,6 +1239,7 @@ fn bots_in(body: &serde_json::Value) -> Vec<BotInfo> {
                     model: row["model"].as_str().unwrap_or_default().to_owned(),
                     instructions: row["instructions"].as_str().unwrap_or_default().to_owned(),
                     enabled: row["enabled"].as_bool().unwrap_or(false),
+                    permissions: row["permissions"].as_str().unwrap_or("ask").to_owned(),
                 })
                 .collect()
         })
