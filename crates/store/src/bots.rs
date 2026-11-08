@@ -17,6 +17,13 @@ use sqlx::{AnyPool, Row as _};
 /// The name the installation's own assistant is created with.
 pub const DEFAULT_NAME: &str = "Aerie";
 
+/// The columns a [`Bot`] is built from, named once because every read has to select all of them.
+///
+/// They used to be spelled out in four places, and a column added to the row and forgotten in one of
+/// them did not fail to compile: it panicked with `ColumnNotFound` the first time that read ran.
+const COLUMNS: &str = "id, name, model, instructions, enabled, permissions, image, computer_state, \
+     container_id, computer_started_at, color";
+
 /// One bot.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Bot {
@@ -38,6 +45,8 @@ pub struct Bot {
     pub container_id: String,
     /// When the computer woke, in Unix seconds.
     pub started_at: Option<i64>,
+    /// The body of this bot's icon, `#rrggbb`, or empty for the installation's default.
+    pub color: String,
     /// How it answers the privilege card: `ask` or `full` (ADR 0044, amended).
     ///
     /// It is a **preference**, not a grant: a bot in `full` still cannot do what the gate refuses, and
@@ -115,12 +124,9 @@ pub async fn add(pool: &AnyPool, name: &str, model: &str, instructions: &str) ->
 ///
 /// Returns [`AerieError::Storage`] when the rows cannot be read.
 pub async fn list(pool: &AnyPool) -> Result<Vec<Bot>> {
-    let rows = sqlx::query(
-        "SELECT id, name, model, instructions, enabled, permissions, image, computer_state, \
-         container_id, computer_started_at FROM bots ORDER BY name, id",
-    )
-    .fetch_all(pool)
-    .await?;
+    let rows = sqlx::query(&format!("SELECT {COLUMNS} FROM bots ORDER BY name, id"))
+        .fetch_all(pool)
+        .await?;
     Ok(rows.iter().map(row_to_bot).collect())
 }
 
@@ -131,10 +137,9 @@ pub async fn list(pool: &AnyPool) -> Result<Vec<Bot>> {
 /// Returns [`AerieError::NotFound`] when no such bot exists.
 pub async fn resolve(pool: &AnyPool, name_or_id: &str) -> Result<Bot> {
     let name_or_id = name_or_id.trim();
-    let row = sqlx::query(
-        "SELECT id, name, model, instructions, enabled, permissions, image, computer_state, \
-         container_id, computer_started_at FROM bots WHERE name = $1 OR id = $1",
-    )
+    let row = sqlx::query(&format!(
+        "SELECT {COLUMNS} FROM bots WHERE name = $1 OR id = $1"
+    ))
     .bind(name_or_id)
     .fetch_optional(pool)
     .await?
@@ -355,16 +360,65 @@ pub async fn set_computer(
     Ok(())
 }
 
+/// Checks a colour is one the window can draw: `#rrggbb`, or empty for the default.
+///
+/// The narrowness is the point. A colour is used as a cache key and written into an SVG, so a free
+/// string would be a string a person could put a `"` or a `<` in and a document that does not parse.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] naming the shape a colour has to have.
+pub fn validate_color(color: &str) -> Result<()> {
+    let color = color.trim();
+    if color.is_empty() {
+        return Ok(());
+    }
+    let hex = color.strip_prefix('#').unwrap_or_default();
+    if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(AerieError::Invalid(format!(
+            "{color:?} is not a colour; use #rrggbb, or nothing for the default"
+        )));
+    }
+    Ok(())
+}
+
+/// Sets the body colour of one bot's icon. An empty colour means the installation's default.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a colour that is not `#rrggbb`, and [`AerieError::NotFound`]
+/// when no such bot exists.
+pub async fn set_color(pool: &AnyPool, name: &str, color: &str) -> Result<()> {
+    validate_color(color)?;
+    // Stored lower case: the window caches icons by this string, so `#3B6EA5` and `#3b6ea5` have to
+    // be one colour and not two.
+    let color = color.trim().to_lowercase();
+    let changed =
+        sqlx::query("UPDATE bots SET color = $2, updated_at = $3 WHERE name = $1 OR id = $1")
+            .bind(name.trim())
+            .bind(&color)
+            .bind(now_unix())
+            .execute(pool)
+            .await?
+            .rows_affected();
+    if changed == 0 {
+        return Err(AerieError::NotFound(format!(
+            "no bot called {:?}",
+            name.trim()
+        )));
+    }
+    Ok(())
+}
+
 /// Every bot whose computer is awake, for a sweep that stops idle ones.
 ///
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the rows cannot be read.
 pub async fn awake_computers(pool: &AnyPool) -> Result<Vec<Bot>> {
-    let rows = sqlx::query(
-        "SELECT id, name, model, instructions, enabled, permissions, image, computer_state, \
-         container_id, computer_started_at FROM bots WHERE computer_state = 'awake' ORDER BY name",
-    )
+    let rows = sqlx::query(&format!(
+        "SELECT {COLUMNS} FROM bots WHERE computer_state = 'awake' ORDER BY name"
+    ))
     .fetch_all(pool)
     .await?;
     Ok(rows.iter().map(row_to_bot).collect())
@@ -417,10 +471,9 @@ pub async fn set_enabled(pool: &AnyPool, name: &str, enabled: bool) -> Result<()
 ///
 /// Returns [`AerieError::Storage`] when the row cannot be read or written.
 pub async fn default_bot(pool: &AnyPool) -> Result<Bot> {
-    let existing = sqlx::query(
-        "SELECT id, name, model, instructions, enabled, permissions, image, computer_state, \
-         container_id, computer_started_at FROM bots ORDER BY created_at, id LIMIT 1",
-    )
+    let existing = sqlx::query(&format!(
+        "SELECT {COLUMNS} FROM bots ORDER BY created_at, id LIMIT 1"
+    ))
     .fetch_optional(pool)
     .await?;
     if let Some(row) = existing {
@@ -444,6 +497,46 @@ fn row_to_bot(row: &sqlx::any::AnyRow) -> Bot {
         computer: row.get::<String, _>("computer_state"),
         container_id: row.get::<String, _>("container_id"),
         started_at: row.get::<Option<i64>, _>("computer_started_at"),
+        color: row.get::<String, _>("color"),
+    }
+}
+
+#[cfg(test)]
+mod appearance_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_bot_has_the_default_colour_until_it_is_given_one() {
+        // The left column draws one icon per bot, and the colour is what tells them apart. It is
+        // stored lower case because the window caches icons by that string, and it is refused when
+        // it is not `#rrggbb` because it is written into a document.
+        let store = crate::Store::open_memory().await.unwrap();
+        let bot = default_bot(store.pool()).await.unwrap();
+        assert!(bot.color.is_empty(), "empty is the installation's blue");
+
+        set_color(store.pool(), &bot.name, "#3B6EA5").await.unwrap();
+        let coloured = resolve(store.pool(), &bot.name).await.unwrap();
+        assert_eq!(coloured.color, "#3b6ea5");
+
+        // The whole list carries it too, which is the read the window uses.
+        assert_eq!(list(store.pool()).await.unwrap()[0].color, "#3b6ea5");
+
+        for refused in ["blue", "#fff", "#gggggg", "#1234567", "#", "12ab34"] {
+            assert!(
+                set_color(store.pool(), &bot.name, refused).await.is_err(),
+                "{refused:?} is not a colour"
+            );
+        }
+
+        set_color(store.pool(), &bot.name, "").await.unwrap();
+        assert!(
+            resolve(store.pool(), &bot.name)
+                .await
+                .unwrap()
+                .color
+                .is_empty()
+        );
+        store.close().await;
     }
 }
 

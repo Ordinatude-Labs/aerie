@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96">
+  <!-- The Aerie mark: a friendly robot whose body is the colour of the bot it stands for.
+       `var(--body)` is the one token the window replaces before it renders (crates/desktop/src/
+       icon.rs); everything else is fixed, so a bot's colour changes the body and nothing else.
+       This is the shape the product draws for itself: the owner's own artwork replaces this file
+       unchanged as long as its body keeps that token. -->
+  <g stroke="#16181c" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round">
+    <!-- Antenna: a stem and a bead in the body colour, the first thing that says which bot this is. -->
+    <path d="M48 20 C48 12 48 10 48 8" fill="none" stroke="#16181c" stroke-width="3"/>
+    <circle cx="48" cy="6.5" r="4" fill="var(--body)"/>
+
+    <!-- Ears: the same colour as the body, so the colour reads at 20 pixels as well as at 200. -->
+    <rect x="8" y="36" width="9" height="20" rx="4.5" fill="var(--body)"/>
+    <rect x="79" y="36" width="9" height="20" rx="4.5" fill="var(--body)"/>
+
+    <!-- Head: light shell, dark visor, two eyes. -->
+    <rect x="17" y="19" width="62" height="47" rx="17" fill="#e9e7e2"/>
+    <rect x="27" y="31" width="42" height="22" rx="11" fill="#16181c" stroke="none"/>
+    <circle cx="39" cy="42" r="5" fill="#ffffff" stroke="none"/>
+    <circle cx="57" cy="42" r="5" fill="#ffffff" stroke="none"/>
+
+    <!-- Neck. -->
+    <rect x="43" y="64" width="10" height="8" fill="#c9c6c0"/>
+
+    <!-- Body: the bot's colour. -->
+    <path d="M31 71 h34 a9 9 0 0 1 9 9 v8 a5 5 0 0 1 -5 5 h-42 a5 5 0 0 1 -5 -5 v-8 a9 9 0 0 1 9 -9 z"
+          fill="var(--body)"/>
+    <rect x="40" y="79" width="16" height="6" rx="3" fill="#e9e7e2" stroke="none"/>
+  </g>
+</svg>

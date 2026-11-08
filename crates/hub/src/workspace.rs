@@ -79,6 +79,9 @@ pub async fn bots(pool: &AnyPool, body: Option<&[u8]>) -> Result<Answer> {
                     // The state of the container it works in (ADR 0045). The right column shows it,
                     // because "asleep" is the answer to "why did nothing happen".
                     "computer": bot.computer,
+                    // The body of this bot's icon, empty for the installation's default. The left
+                    // column draws it, which is how two personas are told apart at a glance.
+                    "color": bot.color,
                 }))
                 .collect::<Vec<_>>(),
         }),
@@ -149,6 +152,39 @@ async fn save_bot(pool: &AnyPool, body: &[u8]) -> Result<()> {
 /// machine: a hub with no enrolled machine refuses with that sentence rather than pretending, which is
 /// what [`aerie-hub`]'s `run` does for a job and what this will do once slice 1 of the tools plan lands.
 pub const COMPUTER: &str = "/bots/computer";
+
+/// The path that changes how one bot looks in the window.
+///
+/// A bot is drawn with an icon whose body is its own colour, so the left column is a list a person
+/// can glance at rather than read. It is separate from [`BOTS`] for the same reason
+/// [`BOT_PERMISSIONS`] is: that route writes the whole bot, and an appearance change that sent only a
+/// colour would clear the model and the instructions.
+pub const APPEARANCE: &str = "/bots/appearance";
+
+/// One bot's appearance, as the window sends it.
+#[derive(serde::Deserialize)]
+struct AppearanceRequest {
+    name: String,
+    /// `#rrggbb`, or empty for the installation's default.
+    #[serde(default)]
+    color: String,
+}
+
+/// Changes the body colour of one bot's icon, and returns the bots as they now stand.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a colour that is not `#rrggbb`, and [`AerieError::NotFound`]
+/// when there is no such bot.
+pub async fn appearance(pool: &AnyPool, body: &[u8]) -> Result<Answer> {
+    let Ok(request) = serde_json::from_slice::<AppearanceRequest>(body) else {
+        return Err(AerieError::Invalid(
+            "the body is not an appearance change: it needs a name".to_owned(),
+        ));
+    };
+    aerie_store::bots::set_color(pool, &request.name, &request.color).await?;
+    bots(pool, None).await
+}
 
 /// The path that lists a bot's schedules and changes one.
 ///
@@ -1261,6 +1297,48 @@ mod tests {
         }))
         .unwrap();
         assert!(schedules(store.pool(), Some(&ghost)).await.is_err());
+        store.close().await;
+        drop(dir);
+    }
+
+    #[tokio::test]
+    async fn a_bot_can_be_given_a_colour_without_losing_the_rest_of_itself() {
+        // The left column tells personas apart by the colour of their icon, and the route that sets
+        // it is its own so a chip cannot clear the model or the instructions.
+        let (store, dir) = store().await;
+        let _ = bots(store.pool(), None).await.unwrap();
+        let body = serde_json::to_vec(&serde_json::json!({
+            "name": "Aerie",
+            "model": "big",
+            "instructions": "Be terse.",
+        }))
+        .unwrap();
+        bots(store.pool(), Some(&body)).await.unwrap();
+
+        let change = serde_json::to_vec(&serde_json::json!({
+            "name": "Aerie",
+            "color": "#8A5CF6",
+        }))
+        .unwrap();
+        let answer = appearance(store.pool(), &change).await.unwrap();
+        let row = &answer.body["bots"][0];
+        assert_eq!(row["color"], "#8a5cf6", "stored lower case, drawn as sent");
+        assert_eq!(row["model"], "big", "the colour change kept the model");
+        assert_eq!(row["instructions"], "Be terse.");
+
+        let nonsense = serde_json::to_vec(&serde_json::json!({
+            "name": "Aerie",
+            "color": "blue",
+        }))
+        .unwrap();
+        assert!(appearance(store.pool(), &nonsense).await.is_err());
+
+        let ghost = serde_json::to_vec(&serde_json::json!({
+            "name": "Ghost",
+            "color": "#123456",
+        }))
+        .unwrap();
+        assert!(appearance(store.pool(), &ghost).await.is_err());
         store.close().await;
         drop(dir);
     }

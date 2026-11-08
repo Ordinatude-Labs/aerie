@@ -953,6 +953,7 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAd
     if path == crate::workspace::BOTS
         || path == crate::workspace::BOT_PERMISSIONS
         || path == crate::workspace::COMPUTER
+        || path == crate::workspace::APPEARANCE
         || path == crate::workspace::SCHEDULES
         || path == crate::workspace::VAULT
         || path == crate::workspace::TEAMS
@@ -2023,6 +2024,8 @@ async fn workspace_route<A: Api>(
         crate::workspace::bots(pool, body).await
     } else if path == crate::workspace::BOT_PERMISSIONS {
         crate::workspace::bot_permissions(pool, body.unwrap_or_default()).await
+    } else if path == crate::workspace::APPEARANCE {
+        crate::workspace::appearance(pool, body.unwrap_or_default()).await
     } else if path == crate::workspace::COMPUTER {
         crate::workspace::computer(pool, body.unwrap_or_default()).await
     } else if path == crate::workspace::SCHEDULES {

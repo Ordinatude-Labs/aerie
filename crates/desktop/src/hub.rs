@@ -1191,6 +1191,8 @@ pub struct BotInfo {
     pub permissions: String,
     /// `asleep`, `starting`, `awake`, or `stopped`: its container's lifecycle (ADR 0045).
     pub computer: String,
+    /// The body of its icon, `#rrggbb`, or empty for the installation's default.
+    pub color: String,
 }
 
 impl BotInfo {
@@ -1233,6 +1235,34 @@ impl ScheduleInfo {
     pub fn active(&self) -> bool {
         self.state == "active"
     }
+}
+
+/// Sets the body colour of one bot's icon, and returns the bots as they now stand.
+///
+/// The colour is a preference the hub validates: `#rrggbb`, or empty for the installation's default.
+/// It changes what the window draws and nothing about what the bot may do.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses, naming the colour.
+pub async fn set_bot_appearance(address: &str, name: &str, color: &str) -> Result<Vec<BotInfo>> {
+    let body = serde_json::json!({ "name": name, "color": color });
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|e| aerie_core::AerieError::Invalid(format!("the colour: {e}")))?;
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::post_request(
+        &target,
+        aerie_hub::workspace::APPEARANCE,
+        &[],
+        "application/json",
+        &bytes,
+    )?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    bots(address).await
 }
 
 /// One bot's computer, as the right column draws it.
@@ -1373,6 +1403,7 @@ fn bots_in(body: &serde_json::Value) -> Vec<BotInfo> {
                     enabled: row["enabled"].as_bool().unwrap_or(false),
                     permissions: row["permissions"].as_str().unwrap_or("ask").to_owned(),
                     computer: row["computer"].as_str().unwrap_or("asleep").to_owned(),
+                    color: row["color"].as_str().unwrap_or_default().to_owned(),
                 })
                 .collect()
         })

@@ -1,0 +1,15 @@
+-- A bot's own colour: the body of the icon that stands for it.
+--
+-- The window's left column is a list of personas, and a persona drawn as the same grey glyph as
+-- every other is a list a person has to read rather than glance at. A bot therefore has a colour,
+-- which is the **body** of its icon — so two bots in one installation are told apart at a glance and
+-- a person can say "the blue one" and be understood.
+--
+-- The value is `#rrggbb` and nothing else. Empty means the installation's default, which is the
+-- Aerie blue: a row that predates this column, and a bot created by the command line, both get the
+-- default without anything having to be written to them.
+--
+-- The colour is a preference like the model and the permission mode — it changes what the window
+-- draws and nothing about what a bot may do. It is validated in code because a CHECK constraint
+-- cannot be added to an existing SQLite table.
+ALTER TABLE bots ADD COLUMN color TEXT NOT NULL DEFAULT '';

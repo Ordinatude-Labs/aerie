@@ -18,6 +18,8 @@ pub mod attach;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod hub;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod icon;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod notify;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod qr;
@@ -132,6 +134,8 @@ pub fn run() -> Result<(), slint::PlatformError> {
         let providers = Arc::new(Mutex::new(Vec::<hub::ProviderInfo>::new()));
         let workspace = Arc::new(Mutex::new(Workspace::default()));
         window.set_picker_available(attach::picker_usable());
+        // The mark and the chips are the window's own: no hub, no store, nothing to wait for.
+        paint_marks(&window);
         start_own_hub(&window, &data_dir, &address, &workspace);
         wire_setup(&window, &data_dir, &address, &workspace);
         wire_chat(&window, &address, &workspace);
@@ -1048,6 +1052,86 @@ fn wire_workspace(
             paint_chat(&window, &workspace);
             paint_context(&window, &workspace);
             refresh_selected(&window, &slot, &workspace);
+        }
+    });
+
+    // The bot's icon opens the panel that changes it. Selecting the bot is part of it: the panel is
+    // about the row that was clicked, and opening it on a different bot would be a panel about
+    // something else.
+    window.on_bot_icon_clicked({
+        let weak = window.as_weak();
+        let workspace = Arc::clone(workspace);
+        move |index| {
+            let Ok(index) = usize::try_from(index) else {
+                return;
+            };
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            {
+                let mut state = workspace.lock().expect("the workspace lock");
+                if index >= state.bots.len() {
+                    return;
+                }
+                state.selected = index;
+            }
+            window.set_bot_index(i32::try_from(index).unwrap_or(0));
+            paint_bots(&window, &workspace);
+            paint_chat(&window, &workspace);
+            open_customize(&window, &workspace);
+        }
+    });
+
+    window.on_customize_close({
+        let weak = window.as_weak();
+        move || {
+            if let Some(window) = weak.upgrade() {
+                window.set_customize_open(false);
+                window.set_customize_message("".into());
+            }
+        }
+    });
+
+    // A chip is the whole interaction: click a colour and the bot has it. There is no Save, because a
+    // colour is its own confirmation — the icon in the column changes as the panel closes.
+    window.on_customize_save({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move |color| {
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let name = {
+                let state = workspace.lock().expect("the workspace lock");
+                state
+                    .bots
+                    .get(state.selected)
+                    .map(|bot| bot.name.clone())
+                    .unwrap_or_default()
+            };
+            if name.is_empty() {
+                return;
+            }
+            match block_on(hub::set_bot_appearance(&address, &name, color.as_str())) {
+                Ok(bots) => {
+                    {
+                        let mut state = workspace.lock().expect("the workspace lock");
+                        let selected = state.selected.min(bots.len().saturating_sub(1));
+                        state.bots = bots;
+                        state.selected = selected;
+                    }
+                    paint_bots(&window, &workspace);
+                    // The panel stays open on the new colour, so two chips can be compared without
+                    // reopening it each time.
+                    open_customize(&window, &workspace);
+                }
+                Err(error) => window.set_customize_message(error.message().into()),
+            }
         }
     });
 
@@ -2009,6 +2093,46 @@ fn paint_computer(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
     window.set_computer_message("".into());
 }
 
+/// Opens the customize panel on the selected bot, with the mark in the colour it has now.
+///
+/// A bot with no colour of its own is drawn in the installation's blue, and the panel says so by
+/// highlighting the chip whose value is that blue — a bot with no preference and a bot that chose the
+/// default look the same because they *are* the same, in the only place it matters.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn open_customize(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
+    let (name, color) = {
+        let state = workspace.lock().expect("the workspace lock");
+        match state.bots.get(state.selected) {
+            Some(bot) => (bot.name.clone(), icon::colour_of(&bot.color)),
+            None => return,
+        }
+    };
+    window.set_customize_name(name.into());
+    window.set_customize_color(color.clone().into());
+    window.set_customize_preview(icon::bot(&color));
+    window.set_customize_message("".into());
+    window.set_customize_open(true);
+}
+
+/// Draws the colours a bot's icon can be given, and the installation's own mark.
+///
+/// The chips are built once: the palette is a constant, and an icon per colour is parsed once and
+/// cached by [`crate::icon`]. What changes per bot is which chip is highlighted, which is the model
+/// the window already holds.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_marks(window: &AppWindow) {
+    let chips: Vec<ColorChip> = icon::PALETTE
+        .iter()
+        .map(|(name, hex)| ColorChip {
+            name: (*name).into(),
+            color: (*hex).into(),
+            icon: icon::bot(hex),
+        })
+        .collect();
+    window.set_bot_colors(slint::ModelRc::new(slint::VecModel::from(chips)));
+    window.set_app_icon(icon::mark());
+}
+
 /// Draws the bot column and the phone's picker from one list.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn paint_bots(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
@@ -2026,6 +2150,8 @@ fn paint_bots(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
                 bot.model.clone()
             }
             .into(),
+            icon: icon::bot(&bot.color),
+            color: icon::colour_of(&bot.color).into(),
         })
         .collect();
     let names: Vec<slint::SharedString> = state
@@ -2573,6 +2699,7 @@ mod conversation_tests {
             enabled: true,
             permissions: "ask".to_owned(),
             computer: "asleep".to_owned(),
+            color: String::new(),
         }];
         assert_eq!(conversation_name(&state), "Reviewer");
     }

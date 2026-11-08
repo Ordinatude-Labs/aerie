@@ -217,17 +217,21 @@ step "staging into dist/desktop/stage"
 rm -rf "$stage"
 install -d "$stage/usr/bin" \
   "$stage/usr/share/applications" \
-  "$stage/usr/share/icons/hicolor/256x256/apps" \
+  "$stage/usr/share/icons/hicolor/scalable/apps" \
   "$stage/usr/share/doc/aerie-desktop"
 install -m 0755 "$binary" "$stage/usr/bin/aerie-desktop"
 install -m 0644 installer/desktop/aerie-desktop.desktop \
   "$stage/usr/share/applications/aerie-desktop.desktop"
 install -m 0644 LICENSE "$stage/usr/share/doc/aerie-desktop/LICENSE"
 
-icon=$out/aerie-desktop.png
-python3 installer/desktop/make-icon.py "$icon"
-install -m 0644 "$icon" "$stage/usr/share/icons/hicolor/256x256/apps/aerie-desktop.png"
-step "icon: $icon, drawn by installer/desktop/make-icon.py"
+# The icon is the window's own mark, not a second drawing of it: one SVG whose body is a token the
+# window replaces per bot, and here is replaced once with the installation's blue and installed to
+# the icon theme. A scalable icon means every launcher size is the real artwork rather than a bitmap
+# that gets blurry at 48 pixels.
+icon=$out/aerie-desktop.svg
+sed 's/var(--body)/#3b6ea5/g' crates/desktop/ui/aerie.svg >"$icon"
+install -m 0644 "$icon" "$stage/usr/share/icons/hicolor/scalable/apps/aerie-desktop.svg"
+step "icon: $icon, from crates/desktop/ui/aerie.svg"
 
 # ------------------------------------------------------------- the .deb
 
@@ -283,7 +287,7 @@ if [ "$appimage" -eq 1 ]; then
   install -m 0755 installer/desktop/AppRun "$appdir/AppRun"
   install -m 0644 installer/desktop/aerie-desktop.desktop "$appdir/aerie-desktop.desktop"
   install -m 0644 installer/desktop/aerie-desktop.desktop "$appdir/usr/share/applications/aerie-desktop.desktop"
-  install -m 0644 "$icon" "$appdir/aerie-desktop.png"
+  install -m 0644 "$icon" "$appdir/aerie-desktop.svg"
 
   tool=$out/appimagetool-x86_64.AppImage
   url=https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage

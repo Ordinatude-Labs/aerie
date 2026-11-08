@@ -18,7 +18,7 @@ All three hold the same four files, built from one staged tree in
 |---|---|
 | `/usr/bin/aerie-desktop` | The binary, from `cargo build --release -p aerie-desktop`. |
 | `/usr/share/applications/aerie-desktop.desktop` | The menu entry. It runs `aerie-desktop` and names the icon. |
-| `/usr/share/icons/hicolor/256x256/apps/aerie-desktop.png` | The icon, 256×256 RGBA. |
+| `/usr/share/icons/hicolor/scalable/apps/aerie-desktop.svg` | The icon, scalable, from the window's own mark. |
 | `/usr/share/doc/aerie-desktop/LICENSE` | The Apache-2.0 text. |
 
 | Artefact | Name | Package system |
@@ -156,17 +156,17 @@ neither needs root.
 
 ## The icon
 
-The tree holds no icon, so it is drawn. `installer/desktop/make-icon.py` draws a
-256×256 RGBA PNG from geometry in the file: the panel colour of
-`crates/desktop/ui/app.slint` and a capital A made of two strokes and a crossbar.
-It uses the Python standard library only. To draw it by hand:
+The icon is the window's own mark, from `crates/desktop/ui/aerie.svg`: one SVG whose body is a token
+the window replaces per bot, installed here with the installation's blue filled in. One drawing, so
+the launcher and the window cannot disagree.
+
+It is installed to `hicolor/scalable/apps`, so every size a launcher asks for is the real artwork
+rather than a bitmap that blurs at 48 pixels. `build.sh` writes it into `dist/desktop` on every run,
+so the file is a build output and never a blob of unknown origin. To produce it by hand:
 
 ```bash
-python3 installer/desktop/make-icon.py dist/desktop/aerie-desktop.png
+sed 's/var(--body)/#3b6ea5/g' crates/desktop/ui/aerie.svg >dist/desktop/aerie-desktop.svg
 ```
-
-The script draws it into `dist/desktop` on every run, so the file is a build
-output and never a blob of unknown origin.
 
 ## Checksums and the signature
 

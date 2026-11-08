@@ -55,9 +55,10 @@ pub fn start(name: &str) -> bool {
         }
 
         fn icon_name(&self) -> String {
-            // A name from the icon theme. A theme that does not have it draws a placeholder, which
-            // is better than shipping a bitmap for every size.
-            "utilities-terminal".to_owned()
+            // The name the package installs the window's own mark under, so the tray and the launcher
+            // are the same drawing. A session that has not installed the package has no such icon and
+            // draws a placeholder, which is not an error.
+            "aerie-desktop".to_owned()
         }
 
         fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
