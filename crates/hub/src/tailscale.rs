@@ -258,6 +258,104 @@ pub fn invite_request(
     Ok((target, request))
 }
 
+/// One machine on the credential's own tailnet, as the API lists it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Machine {
+    /// Tailscale's device identifier, which a share names.
+    pub id: String,
+    /// The `n…` node identifier, which some operations name instead. Either is accepted by the
+    /// device-invite endpoint; this one is the readable one.
+    pub node_id: String,
+    /// The hostname the machine gave itself.
+    pub hostname: String,
+    /// The fully-qualified MagicDNS name, which is what a peer is paired by.
+    pub fqdn: String,
+    /// The platform it runs, for a person choosing between their own machines.
+    pub os: String,
+}
+
+/// Lists the machines on the credential's own tailnet.
+///
+/// This is what turns "type the tailnet's DNS suffix and a node identifier" into something a person can
+/// see: the API returns every device's `name` (its FQDN), so the suffix is **derived** rather than
+/// asked for (no endpoint returns it), and a team's node is **picked** from a list rather than copied
+/// out of another program.
+///
+/// # Errors
+///
+/// Returns [`AerieError::PolicyDenied`] when Tailscale refuses the credential and
+/// [`AerieError::Storage`] when the answer is not a device list.
+pub async fn devices(api_key: &str) -> Result<Vec<Machine>> {
+    let (target, request) = devices_request(api_key)?;
+    let answer = crate::http::exchange(&target, &crate::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(AerieError::PolicyDenied(format!(
+            "Tailscale refused the credential ({}): {}",
+            answer.status,
+            String::from_utf8_lossy(&answer.body).trim()
+        )));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| AerieError::Storage(format!("the Tailscale answer: {e}")))?;
+    Ok(machines_in(&parsed))
+}
+
+/// Builds the request that lists the tailnet's machines. Pure, so the shape is tested without a
+/// network.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when an empty credential is given.
+pub fn devices_request(api_key: &str) -> Result<(crate::http::Target, Vec<u8>)> {
+    if api_key.trim().is_empty() {
+        return Err(AerieError::Invalid(
+            "listing the tailnet's machines needs a credential".to_owned(),
+        ));
+    }
+    let target = api_target()?;
+    // `-` is the credential's own tailnet, and `fields=all` is what makes `name` (the FQDN) present.
+    let request = crate::http::get_request(
+        &target,
+        "/api/v2/tailnet/-/devices?fields=all",
+        &[("authorization", authorization(api_key).as_str())],
+    )?;
+    Ok((target, request))
+}
+
+/// Reads the machine list out of an answer.
+fn machines_in(parsed: &serde_json::Value) -> Vec<Machine> {
+    let text =
+        |value: &serde_json::Value, key: &str| value[key].as_str().unwrap_or_default().to_owned();
+    parsed["devices"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .map(|row| Machine {
+                    id: text(row, "id"),
+                    node_id: text(row, "nodeId"),
+                    hostname: text(row, "hostname"),
+                    fqdn: text(row, "name"),
+                    os: text(row, "os"),
+                })
+                .filter(|machine| !machine.fqdn.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The tailnet's DNS suffix, read off a machine's fully-qualified name.
+///
+/// No endpoint returns the suffix on its own; every device's `name` ends with it.
+#[must_use]
+pub fn suffix_of(fqdn: &str) -> Option<&str> {
+    let (_, suffix) = fqdn.split_once('.')?;
+    if suffix.is_empty() {
+        None
+    } else {
+        Some(suffix)
+    }
+}
+
 /// One invitation to reach a shared node.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Shared {
@@ -450,6 +548,60 @@ mod tests {
             "{}",
             refused.message()
         );
+    }
+}
+
+#[cfg(test)]
+mod device_tests {
+    use super::*;
+
+    #[test]
+    fn listing_the_machines_asks_the_credentials_own_tailnet() {
+        // `-` is the credential's own tailnet, and `fields=all` is what makes each device's `name`
+        // (its FQDN) present — the suffix is read off those names because no endpoint returns it.
+        let (_, request) = devices_request("tskey-api-abc").unwrap();
+        let text = String::from_utf8(request).unwrap();
+        assert!(
+            text.starts_with("GET /api/v2/tailnet/-/devices?fields=all HTTP/1.1"),
+            "{text}"
+        );
+        assert!(
+            devices_request("  ").is_err(),
+            "an empty credential is not a credential"
+        );
+        let (head, _) = text.split_once("\r\n\r\n").unwrap();
+        assert!(
+            head.to_ascii_lowercase().contains("authorization:"),
+            "{head}"
+        );
+        assert!(
+            !head.contains("tskey-api-abc "),
+            "the key is in the path: {head}"
+        );
+    }
+
+    #[test]
+    fn a_machine_list_is_read_and_the_suffix_comes_off_a_name() {
+        let parsed = serde_json::json!({
+            "devices": [
+                {
+                    "id": "2367636913895434",
+                    "nodeId": "nRkNVooJVK11CNTRL",
+                    "hostname": "BEAST",
+                    "name": "beast.lab.ts.net",
+                    "os": "windows"
+                },
+                { "id": "1", "hostname": "no-name" }
+            ]
+        });
+        let machines = machines_in(&parsed);
+        assert_eq!(machines.len(), 1, "a device with no name is not a machine");
+        assert_eq!(machines[0].hostname, "BEAST");
+        assert_eq!(machines[0].fqdn, "beast.lab.ts.net");
+        assert_eq!(machines[0].node_id, "nRkNVooJVK11CNTRL");
+        assert_eq!(suffix_of(&machines[0].fqdn), Some("lab.ts.net"));
+        assert_eq!(suffix_of("beast"), None);
+        assert_eq!(suffix_of("beast."), None);
     }
 }
 

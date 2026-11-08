@@ -325,9 +325,17 @@ fn wire_setup(window: &AppWindow, data_dir: &Path, slot: &Arc<Mutex<Embedded>>) 
                     };
                     window.set_wizard_busy(false);
                     match outcome {
-                        Ok(_) => {
+                        Ok(changed) => {
+                            // The suffix is derived when the field was left empty, so the sentence
+                            // names what the hub recorded rather than what was typed.
+                            let recorded = if changed.dns_name.is_empty() {
+                                dns.clone()
+                            } else {
+                                changed.dns_name.clone()
+                            };
+                            window.set_setup_tailnet_dns(recorded.clone().into());
                             window.set_setup_network_hint(
-                                format!("Credential recorded for {dns}.").into(),
+                                format!("Credential recorded for {recorded}.").into(),
                             );
                             window.set_wizard_hint(
                                 "Recorded. Your own devices can reach each other through it; a team gets a network of its own."
@@ -1134,6 +1142,89 @@ fn wire_workspace(
                             paint_network(&window, &slot);
                         }
                         Err(error) => window.set_network_message(error.message().into()),
+                    }
+                });
+            });
+        }
+    });
+    // Discovery: the machines on the person's own tailnet, and the suffix their names end with. A
+    // remote call, so it is a button that says what it does and not something a panel does on entry.
+    window.on_network_discover({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move || {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            window.set_network_busy(true);
+            window.set_network_message("Asking Tailscale for this network's machines…".into());
+            let weak = weak.clone();
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::save_network(
+                    &address,
+                    "discover",
+                    &hub::NetworkFields::default(),
+                ));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    window.set_network_busy(false);
+                    match outcome {
+                        Ok(changed) => {
+                            let rows: Vec<MachineRow> = changed
+                                .machines
+                                .iter()
+                                .map(|machine| MachineRow {
+                                    name: if machine.hostname.is_empty() {
+                                        machine.fqdn.clone().into()
+                                    } else {
+                                        machine.hostname.clone().into()
+                                    },
+                                    detail: format!("{} · {}", machine.os, machine.fqdn).into(),
+                                    node: machine.node_id.clone().into(),
+                                    fqdn: machine.fqdn.clone().into(),
+                                })
+                                .collect();
+                            let count = rows.len();
+                            window.set_machines(slint::ModelRc::new(slint::VecModel::from(rows)));
+                            // The suffix is derived from the names, so an empty field can be filled
+                            // in rather than typed; a field somebody filled in is left alone.
+                            if window.get_network_dns().is_empty() && !changed.suffix.is_empty() {
+                                window.set_network_dns(changed.suffix.clone().into());
+                            }
+                            window.set_machines_message(
+                                if count == 0 {
+                                    "This network has no machines on it yet. Join one and look again."
+                                        .to_owned()
+                                } else if count == 1 {
+                                    "1 machine. Choose it in a team to make that team reachable."
+                                        .to_owned()
+                                } else {
+                                    format!(
+                                        "{count} machines. Choose one in a team to make that team \
+                                         reachable."
+                                    )
+                                }
+                                .into(),
+                            );
+                            window.set_network_message(
+                                if changed.suffix.is_empty() {
+                                    "The machines were listed.".to_owned()
+                                } else {
+                                    format!("Machines found on {}.", changed.suffix)
+                                }
+                                .into(),
+                            );
+                        }
+                        Err(error) => {
+                            window.set_network_message(error.message().into());
+                            window.set_machines_message(slint::SharedString::default());
+                        }
                     }
                 });
             });

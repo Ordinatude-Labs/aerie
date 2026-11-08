@@ -29,9 +29,16 @@ aerie-hub tailnet set --scope user --id <account> --dns-name <name>.ts.net
 aerie-hub tailnet show --scope team --id <team>
 ```
 
-A team's node is recorded once, in the Teams panel, by whoever set the team up: the node identifier and
-its MagicDNS name come off their own Tailscale console, because a hub that guessed either would be a hub
-naming a machine it cannot see. `tailnet_team_nodes` holds one row per team.
+A team's node is recorded once, in the Teams panel, by whoever set the team up. **Find my machines** in
+Settings lists the machines on the credential's own tailnet, and `Use` beside one of them records it —
+identifier and MagicDNS name together. Where the credential cannot list the machine (a different
+network, an unreachable API) the two fields are still there to type. `tailnet_team_nodes` holds one row
+per team.
+
+**The suffix is read off a machine.** No endpoint returns the tailnet's DNS name on its own; every
+device's `name` is fully-qualified, so discovery derives the suffix from those names. `configure` does
+the same when the field is left empty, which is also the only place a credential is checked — a suffix
+you type is accepted unchecked, so press **Find my machines** if a key might be wrong.
 
 A **share** is Tailscale's device invite: `POST /api/v2/device/{id}/device-invites`. With a recipient
 **email** Tailscale emails them the invite; with **no email** the invite is only returned and nobody is

@@ -55,6 +55,15 @@ export struct MemberRow {
     status: string,
 }
 
+// One machine on a person's own tailnet, as discovery lists it: what it is called, and what to
+// record if it is chosen as a team's node.
+export struct MachineRow {
+    name: string,
+    detail: string,
+    node: string,
+    fqdn: string,
+}
+
 // One line of a read-only list: what the thing is, and what the hub says about it.
 export struct PanelRow {
     title: string,
@@ -379,14 +388,18 @@ component Wizard inherits Rectangle {
                                     input-type: password;
                                     placeholder-text: "tskey-api-…";
                                 }
-                                Text { text: "Tailnet DNS name"; color: #9aa4b2; font-size: 13px; }
+                                Text {
+                                    text: "Tailnet DNS name (optional — found for you)";
+                                    color: #9aa4b2;
+                                    font-size: 13px;
+                                }
                                 LineEdit {
                                     text <=> root.tailnet-dns;
                                     min-height: field-height;
-                                    placeholder-text: "lab-team.ts.net";
+                                    placeholder-text: "leave empty and Aerie reads it off your machines";
                                 }
                                 Text {
-                                    text: "Create the tailnet and the credential in your own Tailscale admin console. Aerie cannot create either: it records them, names this machine, and can mint a single-use join code for another device of yours.";
+                                    text: "Create the tailnet and the credential in your own Tailscale admin console. Aerie cannot create either: it records them, reads your network's name off your own machines, names this machine, and can mint a single-use join code for another device of yours.";
                                     color: #6f7885;
                                     font-size: 11px;
                                     wrap: word-wrap;
@@ -653,6 +666,11 @@ export component AppWindow inherits Window {
     // The share link, shown once: Tailscale holds it after that.
     in-out property <string> team-share-link: "";
     in-out property <[PanelRow]> team-shares: [];
+    // The machines on the person's own tailnet, as discovery found them. A team's node is picked
+    // from this list rather than copied out of Tailscale by hand.
+    in-out property <[MachineRow]> machines: [];
+    in-out property <string> machines-message: "";
+    callback network-discover();
     callback team-set-node(team: string, node: string, dns-name: string);
     callback team-share(team: string, email: string);
     // A link pasted to join a team, and the account it will join as.
@@ -974,6 +992,11 @@ export component AppWindow inherits Window {
                         enabled: !root.network-busy;
                         clicked => { root.network-code(); }
                     }
+                    Button {
+                        text: root.network-busy ? "Looking…" : "Find my machines";
+                        enabled: !root.network-busy;
+                        clicked => { root.network-discover(); }
+                    }
                     Rectangle { horizontal-stretch: 1; }
                 }
                 if root.network-message != "" : Text {
@@ -1186,13 +1209,60 @@ export component AppWindow inherits Window {
                         font-size: 12px;
                         wrap: word-wrap;
                     }
+                    if root.machines.length > 0 : VerticalLayout {
+                        spacing: 4px;
+                        Text {
+                            text: "Your machines — choose the one this team answers from:";
+                            color: #9aa4b2;
+                            font-size: 12px;
+                        }
+                        for machine[idx] in root.machines : Rectangle {
+                            height: 30px;
+                            border-radius: 6px;
+                            background: #15181d;
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 6px;
+                                spacing: 8px;
+                                Text {
+                                    text: machine.name;
+                                    color: #e8eaed;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                                Text {
+                                    text: machine.detail;
+                                    color: #6f7885;
+                                    font-size: 11px;
+                                    vertical-alignment: center;
+                                }
+                                Button {
+                                    text: "Use";
+                                    clicked => {
+                                        root.team-set-node(
+                                            root.teams[root.team-index].name,
+                                            machine.node,
+                                            machine.fqdn,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if root.machines-message != "" : Text {
+                        text: root.machines-message;
+                        color: #9aa4b2;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
                     HorizontalLayout {
                         spacing: 12px;
                         LineEdit {
                             text <=> root.form-team-node;
                             min-height: root.field-height;
                             horizontal-stretch: 1;
-                            placeholder-text: "the node id (n…)";
+                            placeholder-text: "a node id (n…), or the numeric device id";
                         }
                         LineEdit {
                             text <=> root.form-team-node-name;

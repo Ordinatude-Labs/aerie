@@ -199,16 +199,17 @@ invite names a person.
 DNS name. The secret is sealed with the installation's master key and never comes back; the section
 then says which network this machine is on and what its name is.
 
-**The name is generated, the suffix is not.** At setup the hub picks a label — `aerie-3f9a` — and
+**The name is generated, and so is the suffix.** At setup the hub picks a label — `aerie-3f9a` — and
 keeps it: the hostname is ours to choose, and `<label>.<suffix>` is the MagicDNS name once a suffix is
-configured. Before that the label is shown alone and the panel says the network is not configured
+configured. The suffix is **read off your own machines** when you leave the field empty, because no
+Tailscale endpoint returns it on its own. Before that the label is shown alone and the panel says the network is not configured
 rather than inventing a name.
 
-**A team records its node.** Create a network for the team in your Tailscale console, join one machine
-to it, then paste that machine's node id (`n…`) and its MagicDNS name into **Team network** in Settings.
-The node is recorded rather than derived: the identifier belongs to Tailscale, and only the account that
-owns the network can read it. A team with no node is a team on one machine — shared vault, shared work,
-no network — and the panel says so.
+**A team records its node, by picking it.** Press **Find my machines** in Settings → Network: the hub
+asks Tailscale for the machines on your own network and lists them in **Team network**, each with its
+platform and its fully-qualified name. `Use` beside one records it as this team's node, identifier and
+name together. The manual fields stay for a machine the credential cannot see. A team with no node is a
+team on one machine — shared vault, shared work, no network — and the panel says so.
 
 **Share it with a member.** `Share` makes the device invite with the sealed credential. Put a member's
 Tailscale account (an email) in the field and Tailscale emails them; leave it **empty** and you get a

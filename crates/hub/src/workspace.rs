@@ -186,6 +186,28 @@ pub async fn network(
         },
         "teams": teams,
     });
+    if let Some(machines) = changed.machines {
+        // The suffix comes off the machines rather than a field: no endpoint returns it by itself,
+        // and every name ends with it. An empty list is a tailnet with no devices on it yet.
+        let suffix = machines
+            .iter()
+            .find_map(|machine| crate::tailscale::suffix_of(&machine.fqdn))
+            .map(str::to_owned)
+            .unwrap_or_default();
+        answer["machines"] = serde_json::json!(
+            machines
+                .iter()
+                .map(|machine| serde_json::json!({
+                    "id": machine.id,
+                    "node_id": machine.node_id,
+                    "hostname": machine.hostname,
+                    "fqdn": machine.fqdn,
+                    "os": machine.os,
+                }))
+                .collect::<Vec<_>>()
+        );
+        answer["suffix"] = serde_json::json!(suffix);
+    }
     if let Some(link) = changed.share {
         // A share link is a one-time value too: Tailscale hands it over once and the node is shared
         // when the person on the other end accepts it.
@@ -266,6 +288,8 @@ struct Changed {
     key: Option<(String, i64, String)>,
     /// The link that shares a team's node with one person.
     share: Option<String>,
+    /// The machines on the credential's own tailnet, when the change was a discovery.
+    machines: Option<Vec<crate::tailscale::Machine>>,
 }
 
 async fn change_network(
@@ -280,7 +304,31 @@ async fn change_network(
     };
     match request.action.as_str() {
         "configure" => {
-            let dns_name = aerie_store::tailnet::validate_dns_name(&request.dns_name)?;
+            // The suffix is **derived** when it is not given, because no endpoint returns it and the
+            // person setting this up has never had to know it (ADR 0041). Deriving it means one live
+            // call, which is also the check a credential never had: a wrong key used to be stored
+            // silently and fail later, as a join code that would not mint.
+            let given = request.dns_name.trim();
+            let dns_name = if given.is_empty() {
+                crate::tailscale::devices(request.secret.trim())
+                    .await?
+                    .iter()
+                    .find_map(|machine| crate::tailscale::suffix_of(&machine.fqdn))
+                    .map(str::to_owned)
+                    .ok_or_else(|| {
+                        AerieError::Invalid(
+                            "this credential's network has no machines on it yet, so its MagicDNS \
+                             name cannot be read; type the suffix instead"
+                                .to_owned(),
+                        )
+                    })?
+            } else {
+                // A suffix that was typed is not checked: this route is also the one an operator
+                // uses on a machine that cannot reach Tailscale, and a test must never need the
+                // internet. `discover` is the button that checks.
+                given.to_owned()
+            };
+            let dns_name = aerie_store::tailnet::validate_dns_name(&dns_name)?;
             let sealed = crate::secrets::sealer_for(pool, data_dir)
                 .await?
                 .seal(request.secret.trim())?;
@@ -373,6 +421,29 @@ async fn change_network(
                 ..Changed::default()
             })
         }
+        "discover" => {
+            // Turns the two fields a person had to copy out of Tailscale into a list they choose
+            // from: the machines on their own network, and the suffix their names end with.
+            let sealed = aerie_store::tailnet::sealed_secret(pool)
+                .await?
+                .ok_or_else(|| {
+                    AerieError::PolicyDenied(
+                        "this hub has no Tailscale credential, so it cannot list your machines; \
+                         save one on Settings first"
+                            .to_owned(),
+                    )
+                })?;
+            let api_key = crate::secrets::sealer_for(pool, data_dir)
+                .await?
+                .open(&sealed)?
+                .expose()
+                .to_owned();
+            let machines = crate::tailscale::devices(&api_key).await?;
+            Ok(Changed {
+                machines: Some(machines),
+                ..Changed::default()
+            })
+        }
         "code" => {
             let Some(credential) = aerie_store::tailnet::credential(pool).await? else {
                 return Err(AerieError::PolicyDenied(
@@ -404,7 +475,7 @@ async fn change_network(
             })
         }
         other => Err(AerieError::Invalid(format!(
-            "{other:?} is not a network action; use configure, join, team-node, share, or code"
+            "{other:?} is not a network action; use configure, join, team-node, share, discover, or code"
         ))),
     }
 }
@@ -1294,6 +1365,24 @@ mod tests {
         }))
         .unwrap();
         assert!(network(store.pool(), dir.path(), Some(&real)).await.is_ok());
+        store.close().await;
+        drop(dir);
+    }
+
+    #[tokio::test]
+    async fn discovering_machines_needs_a_credential_and_says_so() {
+        // Discovery is a live call to Tailscale, so with no credential it is a refusal that names the
+        // missing step rather than an empty list that looks like a network with no machines on it.
+        let (store, dir) = store().await;
+        let body = serde_json::to_vec(&serde_json::json!({ "action": "discover" })).unwrap();
+        let refused = network(store.pool(), dir.path(), Some(&body))
+            .await
+            .expect_err("machines were listed with no credential");
+        assert!(
+            refused.message().to_lowercase().contains("credential"),
+            "{}",
+            refused.message()
+        );
         store.close().await;
         drop(dir);
     }

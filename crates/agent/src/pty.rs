@@ -550,10 +550,16 @@ pub async fn open(
         .id()
         .ok_or_else(|| AerieError::Internal("the terminal process has no identifier".to_owned()))?;
 
+    // A terminal is a deliberate child that leads its own session, which is exactly what a daemon
+    // left by a job looks like. Registering it is what keeps a job finishing at the same moment from
+    // taking somebody's terminal for a daemon and killing it (§7.49.250).
+    crate::daemon::adopt(pid);
+
     let started = Instant::now();
     if !wait_for_session(pid).await {
         let _ = kill_group(pid);
         let _ = child.wait().await;
+        crate::daemon::release(pid);
         audit_close(store, machine_id, &spec.terminal_id, started).await;
         return Err(AerieError::Config(
             "the terminal did not start in its own session, so it does not open".to_owned(),
@@ -660,6 +666,7 @@ impl PtyTerminal {
         // identifier, because `setsid` made the leader a session leader.
         let _ = kill_group(self.pid);
         let status = self.child.wait().await;
+        crate::daemon::release(self.pid);
         audit_close(&store, &machine_id, &self.terminal_id, self.started).await;
         match failure {
             Some(message) => {

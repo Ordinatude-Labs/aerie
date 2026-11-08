@@ -82,6 +82,13 @@ with six devices on it. Four things changed, and the first is the reason the tes
   more one-time link like the team invitation. A share with an address still emails, and a team's
   shares are now unique per address with any number of links beside them (`0104`).
 
+- **The suffix and the node are read, not typed.** `GET /api/v2/tailnet/-/devices` returns every
+  machine's `name` (its FQDN) and its identifiers, so `configure` derives the DNS suffix from the names
+  when the field is left empty, and the Teams panel lists the person's own machines to pick a team's
+  node from. No endpoint returns the suffix on its own; reading it off a device is the only way. A
+  typed suffix is still accepted unchecked, because an operator on a machine that cannot reach Tailscale
+  is a real case — `Find my machines` is the button that checks.
+
 Verified against the tailnet: the credential is accepted; a five-minute key mints; a link-only invite
 is created, listed as unaccepted, and deleted; the same path through the hub's own routes mints a code
 from the **sealed** credential and records the share. Not verified: an OAuth client token — the
@@ -102,9 +109,10 @@ account.
 - **No tag per team, no policy fragment.** Isolation is now a network boundary. `tailnet::policy_fragment`
   and `teams.tailnet_tag` remain in the store as legacy rows for teams created under ADR 0040; nothing
   writes them, and nothing in the window reads them.
-- Recording a team's node is a **manual step** by whoever set the team up: `node_id` and its MagicDNS
-  name come off their own Tailscale console. A hub that guessed either would be a hub that names a
-  machine it cannot see.
+- Recording a team's node is a **choice**, not a transcription: the person picks one of their own
+  machines from the list discovery returns, and the identifier and the name come with it. Where the
+  credential cannot list (another network, an unreachable API) the two fields are still there to type.
+  A hub with no credential names no machine, because it can see none.
 - The person's own network is the one thing every client shares. Two of their machines that are both
   on it reach each other directly, which is what makes a second PC or a phone a usable Aerie client
   with no further configuration.

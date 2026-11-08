@@ -1688,6 +1688,26 @@ fn network_teams_in(parsed: &serde_json::Value) -> Vec<TeamNetwork> {
         .unwrap_or_default()
 }
 
+/// Reads the machine list out of a network answer.
+fn machines_in(parsed: &serde_json::Value) -> Vec<Machine> {
+    let text =
+        |value: &serde_json::Value, key: &str| value[key].as_str().unwrap_or_default().to_owned();
+    parsed["machines"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .map(|row| Machine {
+                    id: text(row, "id"),
+                    node_id: text(row, "node_id"),
+                    hostname: text(row, "hostname"),
+                    fqdn: text(row, "fqdn"),
+                    os: text(row, "os"),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// A join code, and the network it joins.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct JoinCode {
@@ -1701,10 +1721,10 @@ pub struct JoinCode {
 
 /// One change to the network, and whatever it issued.
 ///
-/// `action` is `configure`, `join`, `team-node`, `share`, or `code`. The body fields are named for the
-/// action: `configure` takes a client id, a secret, and a suffix; `join` takes a code; `team-node`
-/// takes a team, the node's identifier, and its name; `share` takes a team and the email it is shared
-/// with; `code` takes nothing.
+/// `action` is `configure`, `join`, `team-node`, `share`, `discover`, or `code`. The body fields are
+/// named for the action: `configure` takes the credential and a suffix; `join` takes a code;
+/// `team-node` takes a team, the node's identifier, and its name; `share` takes a team and the email it
+/// is shared with; `discover` and `code` take nothing but the stored credential.
 ///
 /// # Errors
 ///
@@ -1753,6 +1773,9 @@ pub async fn save_network(
             .unwrap_or_default()
             .to_owned(),
         teams: network_teams_in(&parsed),
+        machines: machines_in(&parsed),
+        suffix: parsed["suffix"].as_str().unwrap_or_default().to_owned(),
+        dns_name: parsed["dns_name"].as_str().unwrap_or_default().to_owned(),
     })
 }
 
@@ -1776,6 +1799,21 @@ pub struct NetworkFields {
     pub email: String,
 }
 
+/// One machine on the person's own tailnet, as the discovery lists it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Machine {
+    /// Tailscale's device identifier, which a share names.
+    pub id: String,
+    /// The `n…` node identifier.
+    pub node_id: String,
+    /// The hostname the machine gave itself.
+    pub hostname: String,
+    /// Its fully-qualified MagicDNS name, which is what a peer is paired by.
+    pub fqdn: String,
+    /// The platform it runs.
+    pub os: String,
+}
+
 /// What a network change gave back: the fresh state, and any one-time value it issued.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct NetworkChange {
@@ -1785,6 +1823,12 @@ pub struct NetworkChange {
     pub share: String,
     /// Every team and its place on the network, so the window does not have to read again.
     pub teams: Vec<TeamNetwork>,
+    /// The machines on the person's own tailnet, when the change was a discovery.
+    pub machines: Vec<Machine>,
+    /// The DNS suffix their names end with, derived from the machines.
+    pub suffix: String,
+    /// The suffix the hub has recorded, which is derived when it was not given.
+    pub dns_name: String,
 }
 
 /// Reads the join code out of a network answer, if it has one.

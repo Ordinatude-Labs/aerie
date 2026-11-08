@@ -36,7 +36,10 @@
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 
-/// The job leaders this process has spawned and not yet reaped.
+/// The children this process started on purpose and has not yet reaped: every job leader, and every
+/// terminal, because a terminal calls `setsid` and so leads its own group — which is what a daemon
+/// looks like. Without the second kind, a job finishing while a terminal was open took the terminal
+/// for a daemon and killed it.
 static JOB_CHILDREN: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
 
 /// Declares this process the subreaper of its descendants.
@@ -95,7 +98,7 @@ pub const fn spawning() {}
 #[cfg(not(unix))]
 pub const fn spawned() {}
 
-/// Records a job leader, so it is never mistaken for a daemon.
+/// Records a deliberate child, so it is never mistaken for a daemon.
 #[cfg(unix)]
 pub fn adopt(pid: u32) {
     let mut children = match JOB_CHILDREN.lock() {
@@ -105,7 +108,7 @@ pub fn adopt(pid: u32) {
     children.insert(pid);
 }
 
-/// Forgets a job leader, once it has been reaped.
+/// Forgets a deliberate child, once it has been reaped.
 #[cfg(unix)]
 pub fn release(pid: u32) {
     let mut children = match JOB_CHILDREN.lock() {
