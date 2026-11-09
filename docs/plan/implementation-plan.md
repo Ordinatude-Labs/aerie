@@ -4524,6 +4524,7 @@ notification channel, and where fuzzing runs — are decided in
 | 310 | A standing grant could not be taken back from the product: `privileges::revoke` existed with no route, and nothing listed what was in force. | `POST /privileges/revoke`, and a **Standing grants** list in Settings with **Revoke** on every row, saying whether it lasts until the hub stops or until it is revoked. No confirmation, because a revocation is the safe direction. | 7.49.266 |
 | 311 | A container was pinned to `--network none` at launch: a bot could be given a policy and the container ignored it, so the assistant could never install a dependency. | Built: the container takes the job's policy — `none` gives `--network none`, the machine's own egress gives no flag at all, and `Hub`/`Allowlist` are refused in the container rather than widened. The wide choice is `jobs.network_egress` (migration `0114`) because `network_policy` is checked against three words and SQLite cannot widen a CHECK. `aerie-hub run --network` exposes it. Proved by `scripts/container-network.sh`, which runs a real container and reads `/proc/net/dev` inside it, and is in the gate. | 7.49.267 |
 | 312 | `job.daemons_killed` named the job that happened to finish last, not the job that leaked the daemon: the sweep takes every daemon no live job accounts for, so the attribution was a guess written into the audit chain. It made the suite fail intermittently when two tests ran at once (issue [#57](https://github.com/Ordinatude-Labs/aerie/issues/57)). | The row now carries the count and no job. The kill is unchanged — a daemon is forbidden by the invariant whether or not the job that made it has finished — and only the claim about whose it was is gone. | 7.49.267 |
+| 313 | Every piece of the tool path was proved on its own and nothing had ever run a tool from a message, so "the assistant acts" was a claim about seams rather than an observation. | `crates/desktop/tests/the_assistant_acts.rs`: a fake model on loopback asks for `read_file`, a real enrolled agent reads a file out of the bot's workspace, and the answer is built out of the result. It asserts that the first request could not have contained the word, that the second carries it as a tool message, and that the audit has a `tool.call` row with no contents in it. | 7.49.268 |
 | 263 | A provider's 404 reached the person as `{"detail":"Not Found"}` under their own prompt. | The window read only the OpenAI error shape and printed anything else whole, so a base URL that was missing its prefix produced a body with no sentence in it. Refusals are read by field name, bounded, and a 404 says that a provider's base URL usually ends in /v1. | 7.49.245 |
 | 264 | A peer could be paired by a tailnet address, which stops working when the machine is replaced. | `peer pair` accepted any endpoint, so a peer's identity was an address that Tailscale reassigns. It now requires https and a MagicDNS name, refuses address literals, and checks the name is inside the team's tailnet when one is recorded. | 7.49.245 |
 | 259 | Bots had no row and no surface, so the window's navigation was a set of tabs and a persona could not be named. | The product could not express "a different assistant" and nothing could be listed. `bots` is now a table with a name, a model (empty means the router chooses), instructions, and a switch, read and written from the window and from `aerie-hub bot`. | 7.49.242 |
@@ -12279,6 +12280,42 @@ The conversation is named by the client and the hub has no other name for it: th
 **The meter.** `context` (§7.49.236) could already estimate a conversation and say whether to compact; nothing displayed it. `paint_context` sets `chat-tokens` from `context::tokens` after every turn, and the line turns red at ninety percent of `chat-window` — the threshold at which the store's answer becomes `must`, so the colour and the rule agree. **The window is not stated anywhere yet**, so it defaults to zero and the line shows a count without a percentage. Drawing a percentage against a denominator this build invented would be a number that looks like a measurement and is not one; the honest surface until a model's window is recorded is the count, and the percentage appears by itself once something sets it.
 
 **What the evidence is.** The route has a test that queues two messages, lists them, steers one and reads the state back, and is refused with the two action names when it asks for an action that does not exist. The window's half is compile-checked and its logic is the store's tested logic: there is no automated test for a Slint property, and this build does not claim one. Driving a real window to look at a badge is not evidence that the badge is right; it is a test of the person's patience. The meter's arithmetic is `context`'s, which is tested.
+
+#### 7.49.268 The assistant acts
+
+Everything up to this point was a seam: the loop, the catalogue, the executor, the gate, the machine, the
+workspace. This is the one that shows the whole — **a model asked for a tool, and a file on this machine
+was read**.
+
+`crates/desktop/tests/the_assistant_acts.rs` starts an embedded hub with a provider that is a **fake
+model** on loopback, enrols a **real `aerie-agent`**, puts one file in the bot's workspace, and asks a
+question through the window's own client. The fake model asks for `read_file` on the first request and
+answers on the second, and its answer is built **out of the tool result** — so the reply can only exist
+if a real tool read the file.
+
+Four things are asserted, and each one would be a lie if a different piece were faked:
+
+- the reply is the word from the file, not a canned string;
+- the **first** request to the model does not contain that word, and the first *does* contain
+  `read_file` — so the tool was offered and the file was not already in the conversation;
+- the **second** request carries the word and a `"role":"tool"` message — the result went back to the
+  model, which is the whole shape of a tool-using turn;
+- one `tool.call` row is in the audit chain, naming the tool and **not** the file's contents.
+
+**The model is fake and nothing else is.** A real model would make this test need a key, a network and a
+bill, and it would prove less: what is under test is the hub, the executor, the socket, the identity and
+the file, not a provider's judgement.
+
+**Found by writing it, and then by running it under the gate.** `agent::issue_token` and a store read
+both build a runtime, and a test already inside one cannot — both are called on a thread of their own,
+which is what the supervisor does in production anyway. And the fake model read **one segment** of the
+request: under the gate's parallel load the body arrived in two, so the reply was written with unread
+bytes still in the socket, and closing it sent a reset. The hub reported that as a 403. The fake now
+reads until `Content-Length` is satisfied, which is what a provider does and what a fake has to do to be
+worth anything.
+
+**This is the answer to "does the assistant act".** It reads a file out of its own workspace on this
+machine, through the sandbox's own channel, and answers with what it found.
 
 #### 7.49.267 The network a container actually has
 
