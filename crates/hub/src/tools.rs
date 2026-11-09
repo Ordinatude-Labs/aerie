@@ -1344,17 +1344,26 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
 
 impl Executor for Admin {
     async fn run(&self, call: &ToolCall) -> Outcome {
-        // The class comes from the tool's **name**, not from its arguments: `read_file` and `run` are
-        // two names with very different consequences, and the argv classifier has nothing to say about
-        // a name. An outcome the gate has already classified keeps the gate's class, which is the
-        // classifier's answer for the action itself; the name's class must not overwrite it.
+        // The class comes from the tool's **name** for a tool the classifier cannot read: `read_file`
+        // and `run` are two names with very different consequences. An outcome the gate has already
+        // classified keeps the gate's class, which is the classifier's answer for the action itself.
         let why = aerie_policy::tools::risk_of(&call.name);
         let outcome = self.dispatch(call).await;
-        if outcome.risk.is_empty() {
-            outcome.with_risk(why.class.as_str())
-        } else {
-            outcome
+        if !outcome.risk.is_empty() {
+            return outcome;
         }
+        // A covering tool's row says what the **action** was, not only what the tool is called: a
+        // `run` of an argv the classifier calls R3 must not be recorded as the name's R1. The queue,
+        // not this row, is what refuses an action that needs an approval — the class is only the
+        // record — and `with_risk` refuses to lower one, so the name's class stays the floor.
+        let risk = match call.name.as_str() {
+            "run" | "list_files" => serde_json::from_str::<serde_json::Value>(&call.arguments)
+                .map_or(why.class, |arguments| action_risk(call, &arguments)),
+            _ => why.class,
+        };
+        outcome
+            .with_risk(why.class.as_str())
+            .with_risk(risk.as_str())
     }
 }
 
@@ -2116,6 +2125,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_run_of_an_argv_that_needs_an_approval_records_its_class_and_does_not_run() {
+        // `run` has no gate — the container is the boundary — but the machine's queue still refuses an
+        // argv that needs a per-action approval, because the job carries none. The row must say what
+        // the argv was: R3 from the classifier, not the tool name's R1. Only the recorded class is new
+        // here; the refusal was there before, and the command never ran.
+        let dir = tempfile::tempdir().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let listener = serve_fake_admin(dir.path(), std::sync::Arc::clone(&seen));
+        let admin = admin(dir.path());
+        let outcome = Executor::run(
+            &admin,
+            &ToolCall {
+                id: "c1".to_owned(),
+                name: "run".to_owned(),
+                arguments: serde_json::json!({"argv": ["sudo", "id"]}).to_string(),
+            },
+        )
+        .await;
+        listener.abort();
+
+        assert_eq!(outcome.decision, Decision::Refused, "{}", outcome.content);
+        assert!(
+            outcome.content.starts_with("refused: "),
+            "a refusal is a sentence: {}",
+            outcome.content
+        );
+        assert!(
+            outcome.content.contains("approval"),
+            "the machine's reason is passed on: {}",
+            outcome.content
+        );
+        assert_eq!(
+            outcome.risk, "R3",
+            "the row says what the argv was, not the tool name's R1"
+        );
+        let requests: Vec<String> = seen.lock().unwrap().clone();
+        let run = requests
+            .iter()
+            .find(|request| request.contains("\"request\":\"run\""))
+            .expect("the run was asked for");
+        assert!(
+            !run.contains("\"approval\""),
+            "the tool carries no approval, which is why the queue refuses it: {run}"
+        );
+        assert!(
+            run.contains("\"container\":\"example/dev:1\""),
+            "the refusal is a container job, not a host one: {run}"
+        );
+    }
+
+    #[tokio::test]
     async fn a_read_that_the_machine_refuses_is_a_sentence_not_a_failure() {
         // A refusal from the machine is something the model can act on, so it is a tool result.
         let dir = tempfile::tempdir().unwrap();
@@ -2450,6 +2510,11 @@ mod tests {
                     seen.lock().unwrap().push(line.clone());
                     let answer = if line.contains("job_status") {
                         r#"{"response":"status","status":"exited","exit_code":0,"stdout":"hi","stderr":"","output_gap":false}"#
+                    } else if line.contains("\"argv\":[\"sudo\"") {
+                        // What the machine's queue answers for an argv that needs a per-action
+                        // approval and carries none (`admin::queue`), so a test can see the tool
+                        // handle the refusal it will really meet.
+                        r#"{"response":"rejected","code":"policydenied","message":"critical needs a per-action approval for this exact command"}"#
                     } else if line.contains("file_read") || line.contains("file_write") {
                         r#"{"response":"file","path":"missing.txt","data_hex":"","error":"no such file"}"#
                     } else {

@@ -89,6 +89,12 @@ what happened, not a copy of what was read.
 A failure to write the row is logged loudly and does not stop the turn: the call has already happened, so
 stopping would leave the model with no result and the person with no explanation.
 
+The class the row carries is the **action's**, wherever the action could be read: the gate's classifier
+for a gated tool, and the same classifier for `run` and `list_files`, whose work inside the container has
+no gate. A `run` of a `sudo` argv is filed as R3 and not as the tool's R1 — the queue refuses it because
+it carries no approval, and the record has to say what was asked for, not what the tool is called. The
+class is never lower than the tool name's own.
+
 ## Full permissions
 
 A bot can be set to answer its own requests — the **Allow all** control beside the model picker, saved as
