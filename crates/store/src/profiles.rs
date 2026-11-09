@@ -279,21 +279,42 @@ pub async fn promote(pool: &AnyPool) -> Result<Profile> {
     write(pool, &profile).await
 }
 
-/// Refuses to collapse a squad back to one bot while there is no board to reassign from.
+/// Collapses a squad back to one bot, once its open tasks are out of other bots' hands.
 ///
-/// §7.15 allows a collapse only after a squad's open tasks are reassigned. With no board, "reassigned"
-/// cannot be checked and a collapse would strand whatever the bots were holding, so this build
-/// refuses and says why. The board slice replaces this body with a reassignment; it does not remove
-/// the rule.
+/// §7.15 allows a collapse "only after a squad's open tasks are reassigned". There is a board now, so
+/// the rule is checked rather than assumed: every task on the squad's boards that is neither `done`
+/// nor `cancelled` must already belong to the planner. A task another bot holds — or one nobody has
+/// claimed — is named in the refusal, because "three tasks" is not something a person can go and fix.
+///
+/// A successful collapse turns the squads surface off and deletes nothing: the bots, the board, and
+/// their history stay where they are, which is the same promise every other toggle keeps.
 ///
 /// # Errors
 ///
-/// Always returns [`AerieError::PolicyDenied`], with the reason.
-pub fn collapse() -> Result<Profile> {
-    Err(AerieError::PolicyDenied(
-        "a squad cannot be collapsed to one bot yet: its open tasks have to be reassigned first,          and this build has no task board to reassign from. Nothing was changed."
-            .to_owned(),
-    ))
+/// Returns [`AerieError::PolicyDenied`] while an open task is not the planner's, naming the tasks;
+/// [`AerieError::NotFound`] when the planner is not a bot; and [`AerieError::Storage`] when the
+/// profile cannot be written.
+pub async fn collapse(pool: &AnyPool, squad: &str, planner: &str) -> Result<Profile> {
+    let planner = crate::bots::resolve(pool, planner).await?;
+    let open = crate::board::open_tasks_not_owned_by(pool, squad, &planner.name).await?;
+    if !open.is_empty() {
+        let titles = open
+            .iter()
+            .map(|task| format!("{:?}", task.title))
+            .collect::<Vec<_>>();
+        return Err(AerieError::PolicyDenied(format!(
+            "a squad cannot be collapsed to one bot while {} open task{} not owned by {}: {}. \
+             Reassign or close them first. Nothing was changed.",
+            titles.len(),
+            if titles.len() == 1 { " is" } else { "s are" },
+            planner.name,
+            titles.join(", ")
+        )));
+    }
+    let mut profile = current(pool).await?;
+    profile.name = CUSTOM.to_owned();
+    profile.squads = false;
+    write(pool, &profile).await
 }
 
 /// What applying a profile did, in the words a person is owed.
@@ -667,12 +688,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn collapsing_refuses_because_there_is_no_board_to_reassign_from() {
-        let refused = collapse().unwrap_err();
+    async fn collapsing_refuses_while_an_open_task_is_not_the_planners() {
+        let store = crate::Store::open_memory().await.unwrap();
+        let squad = crate::squads::add(store.pool(), "owner", "alpha")
+            .await
+            .unwrap();
+        let board = crate::board::create_board(store.pool(), &squad, "board")
+            .await
+            .unwrap();
+        bots::add(store.pool(), "Planner", "", "").await.unwrap();
+        bots::add(store.pool(), "Worker", "", "").await.unwrap();
+        let task = crate::board::add_task(store.pool(), &board, "Sort the logs", "", "normal")
+            .await
+            .unwrap();
+        crate::board::claim(store.pool(), &task, "Worker")
+            .await
+            .unwrap();
+        let refused = collapse(store.pool(), &squad, "Planner").await.unwrap_err();
         let said = refused.message();
-        assert!(said.contains("reassigned"), "{said}");
-        assert!(said.contains("task board"), "{said}");
+        assert!(
+            said.contains("Sort the logs"),
+            "the sentence names the task: {said}"
+        );
+        assert!(said.contains("Reassign or close them"), "{said}");
         assert!(said.contains("Nothing was changed"), "{said}");
+        // Reassigning it to the planner is what the rule asks for.
+        crate::board::assign(store.pool(), &task, "Planner", "Worker", "squad is closing")
+            .await
+            .unwrap();
+        let collapsed = collapse(store.pool(), &squad, "Planner").await.unwrap();
+        assert!(!collapsed.squads, "squads are off");
+        assert_eq!(
+            bots::list(store.pool()).await.unwrap().len(),
+            2,
+            "no bot was deleted"
+        );
     }
 
     #[tokio::test]
