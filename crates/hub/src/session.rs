@@ -249,6 +249,22 @@ impl SessionRegistry {
         Ok(self.len()? == 0)
     }
 
+    /// Returns true when a live session holds this machine's slot.
+    ///
+    /// This is the fact a machine row cannot record, and [`crate::dispatch`] is the one place that
+    /// pairs it with the row. A caller with a machine in hand asks here rather than guessing that
+    /// an `active` row means an agent is listening.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`aerie_core::AerieError::Internal`] when the lock is poisoned.
+    pub fn is_connected(&self, machine: &str) -> aerie_core::Result<bool> {
+        let inner = self.inner.lock().map_err(|_| {
+            aerie_core::AerieError::Internal("the session registry lock is poisoned".to_owned())
+        })?;
+        Ok(inner.slots.contains_key(machine))
+    }
+
     /// Returns the identifiers of the machines with a live session.
     ///
     /// A row in `machines` is what the hub has enrolled; a slot here is what it can talk to now.

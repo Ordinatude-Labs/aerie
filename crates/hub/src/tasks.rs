@@ -46,18 +46,35 @@ struct Payload {
 
 /// Hands one pending task to one machine, and returns the job identifier.
 ///
-/// The machine comes from the payload, or is the first active machine when the
-/// payload names none. The job goes through the same gate as a job from the
-/// command line, so a task cannot reach a machine that the operator has
-/// quarantined or held.
+/// The machine is the one the payload names, or the first machine that can take work. A machine can
+/// take work when its row says `active` **and** an agent holds its session
+/// ([`crate::dispatch`]); a row that says `active` with nothing connected is not a target, because
+/// the job would wait in a queue no agent reads until its own timeout.
+///
+/// A dispatch waits up to [`crate::dispatch::RECONNECT_GRACE`] for a session that is coming back:
+/// the supervisor restarts a stopped agent within seconds, and a schedule that failed every time a
+/// machine reconnected would be flakier than the machine. The wait is bounded and an inactive row is
+/// refused at once — a session cannot make a quarantined machine a target.
 ///
 /// # Errors
 ///
-/// Returns [`AerieError::PolicyDenied`] when the task is not pending or the
-/// machine may not take work, [`AerieError::Busy`] when there is no active
-/// machine or the fleet is on hold, and [`AerieError::Invalid`] when the
-/// payload is not usable. Every refusal names the task and the reason.
+/// Returns [`AerieError::PolicyDenied`] when the task is not pending or the machine may not take
+/// work, [`AerieError::Busy`] when no machine is connected or the fleet is on hold, and
+/// [`AerieError::Invalid`] when the payload is not usable. Every refusal names the task and the
+/// reason.
 pub async fn dispatch(context: &Arc<HubContext>, task_id: &str) -> Result<String> {
+    dispatch_within(context, task_id, crate::dispatch::RECONNECT_GRACE).await
+}
+
+/// [`dispatch`], with the time it may spend waiting for a session to return.
+///
+/// The tests use [`std::time::Duration::ZERO`] so a machine that is gone does not make every test
+/// case wait; the production entry point is [`dispatch`].
+async fn dispatch_within(
+    context: &Arc<HubContext>,
+    task_id: &str,
+    grace: std::time::Duration,
+) -> Result<String> {
     let pool = context.store.pool();
     let task = aerie_store::tasks::get(pool, task_id).await?;
     if task.state != "pending" {
@@ -72,27 +89,56 @@ pub async fn dispatch(context: &Arc<HubContext>, task_id: &str) -> Result<String
         return Err(AerieError::Invalid(format!("task {task_id} names no argv")));
     }
     let machine = match payload.machine {
-        Some(machine) => MachineId::parse(&machine)
-            .map_err(|error| {
-                AerieError::Invalid(format!(
-                    "task {task_id} payload: {}: {}",
-                    machine,
-                    error.message()
-                ))
-            })?
-            .to_string(),
-        None => first_active(pool).await?.ok_or_else(|| {
-            AerieError::Busy(format!("task {task_id} has no active machine to run on"))
-        })?,
+        Some(machine) => {
+            let machine = MachineId::parse(&machine)
+                .map_err(|error| {
+                    AerieError::Invalid(format!(
+                        "task {task_id} payload: {}: {}",
+                        machine,
+                        error.message()
+                    ))
+                })?
+                .to_string();
+            // The row's decision first: a quarantined machine is refused without waiting, because a
+            // session cannot change it. Then the fact the row cannot record.
+            if let Some(error) = unavailable(pool, task_id, &machine).await? {
+                return Err(error);
+            }
+            if !crate::dispatch::wait_for_session(&context.registry, &machine, grace).await? {
+                return Err(AerieError::PolicyDenied(format!(
+                    "task {task_id} cannot go to machine {machine}: {}",
+                    crate::dispatch::no_session(&machine)
+                )));
+            }
+            machine
+        }
+        None => {
+            let Some(machine) =
+                crate::dispatch::first(pool, Some(&context.registry), grace).await?
+            else {
+                return Err(AerieError::Busy(format!(
+                    "task {task_id} has no machine that can take work: {}",
+                    crate::dispatch::NO_TARGET
+                )));
+            };
+            machine.id
+        }
     };
     // Check before the claim, so a refusal leaves the task pending.
     if let Some(error) = unavailable(pool, task_id, &machine).await? {
         return Err(error);
     }
+    if !context.registry.is_connected(&machine)? {
+        return Err(AerieError::PolicyDenied(format!(
+            "task {task_id} cannot go to machine {machine}: {}",
+            crate::dispatch::no_session(&machine)
+        )));
+    }
     aerie_store::tasks::claim(pool, task_id, &machine).await?;
     let cwd = payload.cwd.as_deref().unwrap_or(".");
     let job_id = match queue_job(
         pool,
+        &context.registry,
         task_id,
         &machine,
         &payload.argv,
@@ -270,16 +316,11 @@ async fn set_result(pool: &AnyPool, task_id: &str, result: &str) -> Result<()> {
     Ok(())
 }
 
-/// Returns the identifier of the first active machine, when one exists.
-async fn first_active(pool: &AnyPool) -> Result<Option<String>> {
-    Ok(jobs::list_machines(pool)
-        .await?
-        .into_iter()
-        .find(|row| row.status == "active")
-        .map(|row| row.id))
-}
-
-/// Returns the reason that a machine may take no work, when there is one.
+/// Returns the reason that a machine's row says it may take no work, when there is one.
+///
+/// This answers the row's decision only. Whether an agent is connected is a different question and
+/// [`crate::dispatch`] answers it; a caller that needs both asks both, so the refusal can say which
+/// one refused.
 async fn unavailable(pool: &AnyPool, task_id: &str, machine: &str) -> Result<Option<AerieError>> {
     if let Some(hold) = aerie_store::fleet::hold(pool).await? {
         return Ok(Some(AerieError::Busy(format!(
@@ -310,6 +351,7 @@ async fn unavailable(pool: &AnyPool, task_id: &str, machine: &str) -> Result<Opt
 /// repeated here because the admin queue is private to its module.
 async fn queue_job(
     pool: &AnyPool,
+    registry: &crate::session::SessionRegistry,
     task_id: &str,
     machine: &str,
     argv: &[String],
@@ -318,6 +360,14 @@ async fn queue_job(
 ) -> Result<String> {
     if let Some(error) = unavailable(pool, task_id, machine).await? {
         return Err(error);
+    }
+    // Checked again after the claim: a session can end while the gate asks its questions, and a job
+    // queued to a socket that has just closed waits for a timeout instead of saying why.
+    if !registry.is_connected(machine)? {
+        return Err(AerieError::PolicyDenied(format!(
+            "task {task_id} cannot go to machine {machine}: {}",
+            crate::dispatch::no_session(machine)
+        )));
     }
     let bundle = PolicyBundle::from_json(crate::cli::DEFAULT_POLICY_BUNDLE)?;
     let capabilities = CapabilitySet::baseline();
@@ -425,7 +475,19 @@ mod tests {
         (context, store)
     }
 
-    async fn active_machine(store: &Store) {
+    /// An enrolled machine with an agent connected to it: the row says `active` and a session holds
+    /// the slot, which is what [`crate::dispatch`] calls a target.
+    async fn active_machine(context: &HubContext, store: &Store) {
+        aerie_store::test_support::insert_machine(store.pool(), MACHINE).await;
+        context
+            .registry
+            .attach_with_close(&MachineId::parse(MACHINE).unwrap())
+            .unwrap();
+    }
+
+    /// A machine whose row says `active` and whose agent is not connected: the case that used to be
+    /// handed work.
+    async fn active_machine_that_is_disconnected(store: &Store) {
         aerie_store::test_support::insert_machine(store.pool(), MACHINE).await;
     }
 
@@ -470,7 +532,7 @@ mod tests {
 
         assert!(error.message().contains(&id), "{}", error.message());
         assert!(
-            error.message().contains("no active machine"),
+            error.message().contains("no machine that can take work"),
             "{}",
             error.message()
         );
@@ -479,9 +541,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_task_for_a_disconnected_active_machine_is_refused_and_stays_pending() {
+        // The defect: the row said `active`, so the task was queued to a machine whose agent had
+        // stopped, and the job waited out its timeout in a queue nobody read.
+        let (context, store) = context().await;
+        active_machine_that_is_disconnected(&store).await;
+        let id = task(&store, read_argv()).await;
+
+        let error = dispatch_within(&context, &id, std::time::Duration::ZERO)
+            .await
+            .unwrap_err();
+
+        assert!(error.message().contains(&id), "{}", error.message());
+        assert!(
+            error.message().contains("no agent is connected"),
+            "{}",
+            error.message()
+        );
+        let stored = aerie_store::tasks::get(store.pool(), &id).await.unwrap();
+        assert_eq!(stored.state, "pending");
+        assert_eq!(stored.machine, None);
+        assert_eq!(aerie_store::test_support::job_count(store.pool()).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_task_with_no_named_machine_skips_a_disconnected_row() {
+        // One active row with no session is not a target even when it is the only row: the unnamed
+        // dispatch must not fall back to it.
+        let (context, store) = context().await;
+        active_machine_that_is_disconnected(&store).await;
+        let id = task(&store, json!({ "argv": ["uname", "-a"] })).await;
+
+        let error = dispatch_within(&context, &id, std::time::Duration::ZERO)
+            .await
+            .unwrap_err();
+
+        assert!(
+            error.message().contains("no machine that can take work"),
+            "{}",
+            error.message()
+        );
+        assert_eq!(aerie_store::test_support::job_count(store.pool()).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_returning_session_is_waited_for() {
+        // The reconnect that the supervisor performs within seconds is a legitimate dispatch, so
+        // the dispatcher waits a bounded time instead of refusing at the first empty registry.
+        let (context, store) = context().await;
+        active_machine_that_is_disconnected(&store).await;
+        let id = task(&store, read_argv()).await;
+        let registry = context.registry.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            registry
+                .attach_with_close(&MachineId::parse(MACHINE).unwrap())
+                .unwrap();
+        });
+
+        let job_id = dispatch_within(&context, &id, std::time::Duration::from_secs(2))
+            .await
+            .unwrap();
+
+        assert!(!job_id.is_empty());
+        let stored = aerie_store::tasks::get(store.pool(), &id).await.unwrap();
+        assert_eq!(stored.state, "running");
+    }
+
+    #[tokio::test]
     async fn a_task_for_a_quarantined_machine_is_refused_and_stays_pending() {
         let (context, store) = context().await;
-        active_machine(&store).await;
+        active_machine(&context, &store).await;
         aerie_store::jobs::set_machine_status(store.pool(), MACHINE, "quarantined")
             .await
             .unwrap();
@@ -505,7 +635,7 @@ mod tests {
         // stranded it with no job, and a schedule that retried every second
         // added one stranded task per second.
         let (context, store) = context().await;
-        active_machine(&store).await;
+        active_machine(&context, &store).await;
         let id = task(
             &store,
             serde_json::json!({
@@ -528,7 +658,7 @@ mod tests {
     #[tokio::test]
     async fn a_claimed_task_gets_a_job_id() {
         let (context, store) = context().await;
-        active_machine(&store).await;
+        active_machine(&context, &store).await;
         let id = task(&store, read_argv()).await;
 
         let job_id = dispatch(&context, &id).await.unwrap();
@@ -546,7 +676,7 @@ mod tests {
         // Without this the job carried `.`, which the agent resolved against its
         // own working directory and then refused as outside the roots.
         let (context, store) = context().await;
-        active_machine(&store).await;
+        active_machine(&context, &store).await;
         let id = task(
             &store,
             json!({ "argv": ["uname", "-a"], "cwd": "/srv/project" }),
@@ -565,7 +695,7 @@ mod tests {
     #[tokio::test]
     async fn collect_finishes_a_task_as_done_on_exit_zero() {
         let (context, store) = context().await;
-        active_machine(&store).await;
+        active_machine(&context, &store).await;
         let id = task(&store, read_argv()).await;
         let job_id = dispatch(&context, &id).await.unwrap();
         aerie_store::jobs::finish_job(
@@ -590,7 +720,7 @@ mod tests {
     #[tokio::test]
     async fn collect_finishes_a_task_as_failed_on_exit_one() {
         let (context, store) = context().await;
-        active_machine(&store).await;
+        active_machine(&context, &store).await;
         let id = task(&store, read_argv()).await;
         let job_id = dispatch(&context, &id).await.unwrap();
         aerie_store::jobs::finish_job(
@@ -617,7 +747,7 @@ mod tests {
         // A job whose only message is on standard error read as "failed" with
         // no output at all, which is the shape a missing program takes.
         let (context, store) = context().await;
-        active_machine(&store).await;
+        active_machine(&context, &store).await;
         let id = task(&store, read_argv()).await;
         let job_id = dispatch(&context, &id).await.unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -660,7 +790,7 @@ mod tests {
         // A cancel has no exit code, so a collector that read only the code
         // recorded a cancelled task as failed and lost the difference.
         let (context, store) = context().await;
-        active_machine(&store).await;
+        active_machine(&context, &store).await;
         let id = task(&store, read_argv()).await;
         let job_id = dispatch(&context, &id).await.unwrap();
         aerie_store::jobs::finish_job(
@@ -686,7 +816,7 @@ mod tests {
     #[tokio::test]
     async fn a_dispatch_on_a_non_pending_task_is_refused() {
         let (context, store) = context().await;
-        active_machine(&store).await;
+        active_machine(&context, &store).await;
         let id = task(&store, read_argv()).await;
         aerie_store::tasks::claim(store.pool(), &id, MACHINE)
             .await
@@ -703,7 +833,7 @@ mod tests {
     #[tokio::test]
     async fn dispatch_children_refuses_while_the_parent_is_not_done() {
         let (context, store) = context().await;
-        active_machine(&store).await;
+        active_machine(&context, &store).await;
         let parent = task(&store, read_argv()).await;
         let child = child_task(&store, &parent, read_argv()).await;
         aerie_store::tasks::claim(store.pool(), &parent, MACHINE)
@@ -723,7 +853,7 @@ mod tests {
     #[tokio::test]
     async fn dispatch_children_leaves_the_children_of_a_failed_parent_pending() {
         let (context, store) = context().await;
-        active_machine(&store).await;
+        active_machine(&context, &store).await;
         let parent = task(&store, read_argv()).await;
         let child = child_task(&store, &parent, read_argv()).await;
         aerie_store::tasks::claim(store.pool(), &parent, MACHINE)

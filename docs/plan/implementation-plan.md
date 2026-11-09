@@ -4545,6 +4545,7 @@ notification channel, and where fuzzing runs — are decided in
 
 | 322 | Start on a bot's computer wrote `starting` and asked nobody: the admin protocol had no container request, no container was ever run, nothing wrote `awake`, and the window showed "starting" forever. | The lifecycle is a request and an answer: `container_start`/`container_stop`/`container_check` in the admin protocol and `container.start`/`container.stop`/`container.check` to the agent, answered with the container id or a sentence. The agent reuses `container::launch`, so the workspace, the image allowlist and the network policy are exactly a job's. `awake` is written only with a running container; a refusal writes `stopped` and the panel shows the machine's words. A stop writes `stopped` after the machine confirms; a hub start reconciles stale `awake` rows to `stopped` and unanswered `starting` rows to `asleep`. Proved by four hub tests over a fake admin socket and `scripts/container-lifecycle.sh` (a real container started, inspected and stopped). Issue [#58](https://github.com/Ordinatude-Labs/aerie/issues/58). | 7.49.275 |
 | 324 | The footer reported the **supervisor's** sentence, so it said a machine was "connected" whenever the agent process was up — including when the hub had no session and a tool call had nowhere to run. There was also no test that the agent is restarted after it dies or that a stop leaves it stopped. | The footer reads the hub's machine row: `GET /window/machine` answers the row for this host with `name`, `status`, a derived `state` (`active` / `pending` / `absent`, or `quarantined`/`revoked`), and `last_seen`. The state counts the live session, so `SessionRegistry` became a clonable handle shared by the agent and API listeners and `api::Options` carries it; a row that says `active` with nothing connected reads `absent`. `agent::State` makes the supervisor an enum and it is drawn only as the reason beside a non-active machine, and the state is set before the backoff so "restarting" is true for the whole wait. Proved by a hub unit test (absent, active with a session, absent again, null) and four tests in `crates/desktop/tests/local_machine.rs` through a real embedded hub and agent, including a restart after `kill -9` and a stop that stays stopped. The Slint binding is compile-checked; the sentence is a pure function with its own tests. | 7.49.277 |
+| 326 | A machine row said `active` and nothing was connected to it, so a task, a schedule, a webhook, or a bot's computer start could be sent to a machine whose agent had stopped: the work waited in a queue nobody read until the job timed out. | One definition, `crate::dispatch``::targets`: a target is a row that says `active` **and** a session that holds the slot. The task dispatcher, the admin job queue, the bot-computer start and stop, the reconcile, and the assistant's tool turn all use it. An API listener with no registry says it cannot see sessions instead of guessing, and a trigger with no machine named sends an empty machine so the process that owns the sessions chooses. A task waits up to five seconds for a session that is reconnecting and then refuses in a sentence; a person's Start does not wait. Proved by tests in `dispatch`, `tasks`, `admin`, and `workspace`, including the active-with-no-session case that failed before the change. | 7.49.279 |
 
 
 
@@ -12292,6 +12293,47 @@ The conversation is named by the client and the hub has no other name for it: th
 **The meter.** `context` (§7.49.236) could already estimate a conversation and say whether to compact; nothing displayed it. `paint_context` sets `chat-tokens` from `context::tokens` after every turn, and the line turns red at ninety percent of `chat-window` — the threshold at which the store's answer becomes `must`, so the colour and the rule agree. **The window is not stated anywhere yet**, so it defaults to zero and the line shows a count without a percentage. Drawing a percentage against a denominator this build invented would be a number that looks like a measurement and is not one; the honest surface until a model's window is recorded is the count, and the percentage appears by itself once something sets it.
 
 **What the evidence is.** The route has a test that queues two messages, lists them, steers one and reads the state back, and is refused with the two action names when it asks for an action that does not exist. The window's half is compile-checked and its logic is the store's tested logic: there is no automated test for a Slint property, and this build does not claim one. Driving a real window to look at a badge is not evidence that the badge is right; it is a test of the person's patience. The meter's arithmetic is `context`'s, which is tested.
+
+#### 7.49.279 A machine that can take work
+
+The machine line learned the difference between a row and a session in §7.49.277, and the rest of the hub
+did not. `active_machine` and `active_machines` in `workspace.rs`, the task dispatcher, the admin job
+queue, and the trigger sources all chose a machine by `machines.status = 'active'` alone. A row is a
+decision — enrolled, quarantined, revoked — and a session is the fact that an agent is connected now. A
+supervisor normally restores a stopped agent within seconds, which is why nobody had seen the
+consequence; with the agent deliberately stopped, a job was queued to a socket with nothing behind it and
+waited out its own timeout, and a bot's computer start was asked for on a machine that could not answer.
+
+**One definition.** `crate::dispatch::targets` is the only place that answers the question: a machine can
+take work when its row says `active` **and** a live session holds its slot. `active_machine`,
+`active_machines`, the task dispatcher's first-machine choice, the admin queue, the bot's computer start
+and stop, the reconcile, and the assistant's tool turn all call it. A quarantined row with a session is
+still not a target: the decision outranks the connection, and the order is stated in the function rather
+than left to each caller.
+
+**A hub that cannot see sessions says so.** `api::Options` already carried the registry for the footer; a
+standalone API listener does not have one. `dispatch::targets` returns a `Config` error naming that cause
+instead of reading `active` as though it meant connected, and a trigger that names no machine sends an
+empty machine to the admin channel, so the process that owns the registry makes the choice. The admin
+queue gained that empty-machine form for the same reason: a CLI, a webhook in an API-only listener, and a
+schedule all have one place to ask and no second guess to keep in step.
+
+**Wait, then refuse.** Refusing at the first empty registry would break a real workflow: the supervisor
+reconnects a stopped agent, and a schedule or webhook that failed every time one reconnected would be
+flakier than the machine. A task and a named job therefore wait up to `RECONNECT_GRACE` (five seconds,
+the supervisor's normal window) and then refuse with the fact that was missing — `machine <id> is enrolled
+and active, but no agent is connected to it; start the agent on <id> and try again`, or `no machine is
+connected to this hub; start an agent on a machine first`. A person's Start does not wait: the window can
+ask again, and the refusal is the actionable answer instead of five seconds of silence. The predicate in
+both cases is the same function.
+
+**What was proved.** `dispatch` tests show an `active` row with no session is not a target (the case that
+failed before the change: run against the old status-only filter, the test reports the `MachineRow` as a
+target), a session makes it one, a quarantined row with a session is still not one, and a hub with no
+registry says so. `tasks` adds the active-but-disconnected refusal, the unnamed dispatch skipping the
+disconnected row, and a returning session that is waited for. `workspace` proves a Start on the only,
+active, disconnected machine is refused in the sentence and writes nothing. `admin` proves a job for such
+a machine writes no job row. All 631 hub tests pass.
 
 #### 7.49.277 What the footer is actually saying
 

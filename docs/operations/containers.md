@@ -5,6 +5,17 @@ asks; the agent decides. That order matters: the agent owns the runtime and the
 image allowlist, so a hub that has been talked into asking for a strange image
 still gets a refusal.
 
+## A target is a connected machine
+
+The hub does not send work to a machine because its row says `active`. A row is a
+decision — enrolled, quarantined, revoked — and a session is the fact that an agent
+is listening now; a machine is a dispatch target only when both hold. A supervisor
+restarts a stopped agent within seconds, so a task, a schedule, or a webhook waits
+up to five seconds for that session before refusing, while a person's Start on a
+bot's computer does not wait and is refused at once. Either refusal names the
+cause: an active row with nothing connected says no agent is connected and what to
+start, rather than queueing a job nobody reads until its timeout.
+
 ## Turning it on
 
 Containers are off until the agent names an image. In the agent config:
@@ -172,7 +183,7 @@ with the container's identifier and the start time **only when the machine
 answered with a running container**. A refusal — no runtime, an image outside the
 allowlist, an `allowlist` network policy, a workspace outside the agent's roots —
 is written as `stopped`, with no container identifier, and the machine's sentence
-is shown in the panel. A hub with no active machine refuses before it writes
+is shown in the panel. A hub with no connected machine refuses before it writes
 anything, and the bot stays as it was.
 
 **Stopping.** The route asks the machine to remove the container by the identifier

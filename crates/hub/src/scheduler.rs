@@ -506,6 +506,18 @@ mod tests {
     use super::*;
     use aerie_store::Store;
 
+    /// The machine the schedule's job runs on. A real identifier, because a session is keyed by one.
+    const MACHINE: &str = "00000000-0000-0000-0000-000000000001";
+
+    /// An enrolled machine with a connected agent, which is what the dispatcher needs.
+    async fn machine(context: &HubContext, store: &Store) {
+        aerie_store::test_support::insert_machine(store.pool(), MACHINE).await;
+        context
+            .registry
+            .attach_with_close(&aerie_core::MachineId::parse(MACHINE).unwrap())
+            .unwrap();
+    }
+
     async fn context() -> (Arc<HubContext>, Store) {
         let store = Store::open_memory().await.unwrap();
         aerie_store::bootstrap_owner(store.pool(), "owner", "correct horse battery", "Main")
@@ -669,7 +681,7 @@ mod tests {
     #[tokio::test]
     async fn a_due_schedule_creates_a_task_and_moves_its_window() {
         let (context, store) = context().await;
-        aerie_store::test_support::insert_machine(store.pool(), "m-1").await;
+        machine(&context, &store).await;
         let created = schedule(&store, "every minute").await;
 
         let fired = tick(&context).await.unwrap();
@@ -750,7 +762,7 @@ mod tests {
     #[tokio::test]
     async fn three_failures_in_a_row_pause_the_schedule() {
         let (context, store) = context().await;
-        aerie_store::test_support::insert_machine(store.pool(), "m-1").await;
+        machine(&context, &store).await;
         let created = schedule_after(&store, "broken", "failed").await;
 
         // Each tick sees a failed task; the same task is not counted twice, so the
@@ -770,7 +782,7 @@ mod tests {
             )
             .await
             .unwrap();
-            aerie_store::tasks::claim(store.pool(), &task, "m-1")
+            aerie_store::tasks::claim(store.pool(), &task, MACHINE)
                 .await
                 .unwrap();
             aerie_store::tasks::finish(store.pool(), &task, "failed", None)
@@ -798,7 +810,7 @@ mod tests {
     #[tokio::test]
     async fn a_success_clears_the_failure_count() {
         let (context, store) = context().await;
-        aerie_store::test_support::insert_machine(store.pool(), "m-1").await;
+        machine(&context, &store).await;
         let created = schedule_after(&store, "recovering", "done").await;
         sqlx::query("UPDATE schedules SET failures = 2 WHERE id = $1")
             .bind(&created.id)
@@ -818,7 +830,7 @@ mod tests {
     #[tokio::test]
     async fn a_missed_window_is_skipped_when_the_policy_says_so() {
         let (context, store) = context().await;
-        aerie_store::test_support::insert_machine(store.pool(), "m-1").await;
+        machine(&context, &store).await;
         let argv = vec!["date".to_owned()];
         let created = aerie_store::schedules::create(
             store.pool(),
@@ -859,7 +871,7 @@ mod tests {
     async fn a_late_window_fires_when_the_policy_is_run_once() {
         // The default: the hub was down, so the run happens as soon as it is back.
         let (context, store) = context().await;
-        aerie_store::test_support::insert_machine(store.pool(), "m-1").await;
+        machine(&context, &store).await;
         let argv = vec!["date".to_owned()];
         let created = aerie_store::schedules::create(
             store.pool(),
@@ -893,7 +905,7 @@ mod tests {
     #[tokio::test]
     async fn a_schedule_pauses_itself_at_its_run_limit() {
         let (context, store) = context().await;
-        aerie_store::test_support::insert_machine(store.pool(), "m-1").await;
+        machine(&context, &store).await;
         let argv = vec!["date".to_owned()];
         let created = aerie_store::schedules::create(
             store.pool(),
@@ -981,7 +993,7 @@ mod tests {
     #[tokio::test]
     async fn a_second_tick_in_the_same_window_does_nothing() {
         let (context, store) = context().await;
-        aerie_store::test_support::insert_machine(store.pool(), "m-1").await;
+        machine(&context, &store).await;
         schedule(&store, "once").await;
         assert_eq!(tick(&context).await.unwrap().len(), 1);
         assert!(
@@ -994,7 +1006,7 @@ mod tests {
     #[tokio::test]
     async fn a_window_is_skipped_while_the_previous_run_is_not_finished() {
         let (context, store) = context().await;
-        aerie_store::test_support::insert_machine(store.pool(), "m-1").await;
+        machine(&context, &store).await;
         let created = schedule(&store, "overlapping").await;
         let first = tick(&context).await.unwrap();
         assert_eq!(first.len(), 1);
@@ -1041,7 +1053,7 @@ mod tests {
     #[tokio::test]
     async fn a_paused_schedule_never_fires() {
         let (context, store) = context().await;
-        aerie_store::test_support::insert_machine(store.pool(), "m-1").await;
+        machine(&context, &store).await;
         schedule(&store, "paused").await;
         aerie_store::schedules::set_state(store.pool(), "paused", "paused", 0)
             .await
