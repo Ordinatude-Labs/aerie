@@ -13,9 +13,12 @@
 //! where it lives; the ciphertext is opened only by the injector, which hands it to a program on a
 //! pipe.
 
+use std::path::Path;
+
 use aerie_core::{AerieError, Result};
 use sqlx::AnyPool;
 
+use crate::admin::{Request, Response};
 use crate::admin_api::Answer;
 
 /// The path that lists and saves bots.
@@ -379,21 +382,26 @@ struct ComputerRequest {
 
 /// Spools one bot's computer up, stops it, or reports what it is doing.
 ///
-/// The refusal is honest: a start needs a machine, and a hub with none says so. The state a stop
-/// leaves is `stopped` rather than `asleep`, so the window can say "stopped" about a computer that
-/// ran and "asleep" about one that never has.
+/// The route records and reports the state; the **machine** runs the container. A start therefore
+/// writes `starting`, asks the machine through the admin channel, and writes `awake` with the
+/// container's identifier only when the machine answered with one — or `stopped` with the refusal it
+/// gave. Nothing here starts a container in this process, and nothing here says `awake` on a guess.
+///
+/// The state a stop leaves is `stopped` rather than `asleep`, so the window can say "stopped" about a
+/// computer that ran and "asleep" about one that never has.
 ///
 /// # Errors
 ///
-/// Returns [`AerieError::Invalid`] for an action that is not one of the three,
-/// [`AerieError::NotFound`] when no such bot exists, and [`AerieError::PolicyDenied`] when a start is
-/// asked for on a hub with no enrolled machine.
-pub async fn computer(pool: &AnyPool, body: &[u8]) -> Result<Answer> {
+/// Returns [`AerieError::Invalid`] for an action that is not one of the three, and
+/// [`AerieError::NotFound`] when no such bot exists. A machine's refusal is not an error: it is the
+/// answer, and the row records it.
+pub async fn computer(pool: &AnyPool, data_dir: Option<&Path>, body: &[u8]) -> Result<Answer> {
     let Ok(request) = serde_json::from_slice::<ComputerRequest>(body) else {
         return Err(AerieError::Invalid(
             "the body is not a computer change: it needs a name and an action".to_owned(),
         ));
     };
+    let mut message = String::new();
     let bot = aerie_store::bots::resolve(pool, &request.name).await?;
     match request.action.as_str() {
         "status" => {}
@@ -402,27 +410,53 @@ pub async fn computer(pool: &AnyPool, body: &[u8]) -> Result<Answer> {
             if !request.image.trim().is_empty() {
                 aerie_store::bots::set_image(pool, &bot.name, &request.image).await?;
             }
-            // A machine that is not pending is one a container can run on.
-            let machines: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM machines WHERE status <> 'pending'")
-                    .fetch_one(pool)
-                    .await?;
-            if machines == 0 {
+            // A machine that is active is one a container can run on. This is a fact about the hub,
+            // so it is checked before the row says a start was asked for.
+            let Some(machine) = active_machine(pool).await? else {
                 return Err(AerieError::PolicyDenied(format!(
-                    "this bot's computer is a container on a machine, and this hub has none enrolled; \
-                     start an agent on this machine first ({} stays {})",
+                    "this bot's computer is a container on a machine, and this hub has no active \
+                     machine to run it; start an agent on this machine first ({} stays {})",
                     bot.name, bot.computer
                 )));
-            }
+            };
             // Recorded as `starting`: the answer comes from the machine, and a state that said
             // `awake` before anything answered would be a lie the window repeats.
             aerie_store::bots::set_computer(pool, &bot.name, aerie_store::bots::STARTING, "")
                 .await?;
+            let bot = aerie_store::bots::resolve(pool, &bot.name).await?;
+            match start_on(data_dir, &bot, &machine).await {
+                Ok(container_id) => {
+                    aerie_store::bots::set_computer(
+                        pool,
+                        &bot.name,
+                        aerie_store::bots::AWAKE,
+                        &container_id,
+                    )
+                    .await?;
+                }
+                Err(refusal) => {
+                    message = refusal;
+                    aerie_store::bots::set_computer(
+                        pool,
+                        &bot.name,
+                        aerie_store::bots::STOPPED,
+                        "",
+                    )
+                    .await?;
+                }
+            }
         }
-        "stop" => {
-            aerie_store::bots::set_computer(pool, &bot.name, aerie_store::bots::STOPPED, "")
-                .await?;
-        }
+        "stop" => match stop_on(pool, data_dir, &bot).await {
+            Ok(()) => {
+                aerie_store::bots::set_computer(pool, &bot.name, aerie_store::bots::STOPPED, "")
+                    .await?;
+            }
+            Err(refusal) => {
+                // The row is left as it was: the machine did not confirm the stop, and claiming
+                // `stopped` would be the same lie as claiming `awake`.
+                message = refusal;
+            }
+        },
         other => {
             return Err(AerieError::Invalid(format!(
                 "{other:?} is not a computer action; use start, stop, or status"
@@ -440,8 +474,267 @@ pub async fn computer(pool: &AnyPool, body: &[u8]) -> Result<Answer> {
                 "container_id": bot.container_id,
                 "started_at": bot.started_at,
             },
+            // Empty on success, and the machine's own sentence when it refused.
+            "message": message,
         }),
     })
+}
+
+/// The first machine that can take work.
+async fn active_machine(pool: &AnyPool) -> Result<Option<aerie_store::jobs::MachineRow>> {
+    Ok(active_machines(pool).await?.into_iter().next())
+}
+
+/// Every machine that says it can take work.
+async fn active_machines(pool: &AnyPool) -> Result<Vec<aerie_store::jobs::MachineRow>> {
+    let machines = aerie_store::jobs::list_machines(pool).await?;
+    Ok(machines
+        .into_iter()
+        .filter(|row| row.status == "active")
+        .collect())
+}
+
+/// Asks the machine to spool one bot's computer up, and returns the container's identifier.
+///
+/// A hub with no data directory has no admin channel, so it cannot answer for a machine; the refusal
+/// says that rather than writing a state that was never asked for.
+async fn start_on(
+    data_dir: Option<&Path>,
+    bot: &aerie_store::bots::Bot,
+    machine: &aerie_store::jobs::MachineRow,
+) -> std::result::Result<String, String> {
+    let Some(data_dir) = data_dir else {
+        return Err(
+            "this hub has no data directory, so it has no admin channel to ask a machine on"
+                .to_owned(),
+        );
+    };
+    let workspace = aerie_store::bots::workspace_path(&data_dir.join("workspaces"), bot);
+    if let Err(error) = tokio::fs::create_dir_all(&workspace).await {
+        return Err(format!(
+            "the bot's workspace {} could not be made: {error}",
+            workspace.display()
+        ));
+    }
+    // The policy is the bot's, in the agent's words. The machine is what refuses `allowlist` and
+    // `hub`, because a container cannot express them; the refusal is passed on as itself.
+    let answer = crate::admin::call(
+        data_dir,
+        &Request::ContainerStart {
+            machine: machine.id.clone(),
+            bot: bot.name.clone(),
+            image: bot.image.clone(),
+            network: aerie_store::bots::network_policy(bot).to_owned(),
+            workspace: workspace.display().to_string(),
+        },
+    )
+    .await
+    .map_err(|error| error.message().to_owned())?;
+    match answer {
+        Response::Container {
+            container_id,
+            running,
+        } if running && !container_id.trim().is_empty() => Ok(container_id),
+        Response::Container { .. } => Err(
+            "the machine answered the start without a running container, so nothing is awake"
+                .to_owned(),
+        ),
+        Response::Rejected { message, .. } => Err(message),
+        other => Err(format!(
+            "the machine answered something a start does not: {other:?}"
+        )),
+    }
+}
+
+/// Asks the machine to stop one bot's computer and to confirm that it did.
+async fn stop_on(
+    pool: &AnyPool,
+    data_dir: Option<&Path>,
+    bot: &aerie_store::bots::Bot,
+) -> std::result::Result<(), String> {
+    // A computer that was never awake has no container to stop, and stopping is the safe direction:
+    // the row says stopped whether or not a machine is there to confirm nothing.
+    if bot.computer != aerie_store::bots::AWAKE || bot.container_id.trim().is_empty() {
+        return Ok(());
+    }
+    let Some(data_dir) = data_dir else {
+        return Err(
+            "this hub has no data directory, so it cannot ask the machine to stop the container"
+                .to_owned(),
+        );
+    };
+    let Some(machine) = active_machine(pool)
+        .await
+        .map_err(|e| e.message().to_owned())?
+    else {
+        return Err(format!(
+            "no machine is enrolled to stop {}; the container may still be running",
+            bot.container_id
+        ));
+    };
+    let answer = crate::admin::call(
+        data_dir,
+        &Request::ContainerStop {
+            machine: machine.id.clone(),
+            container: bot.container_id.clone(),
+        },
+    )
+    .await
+    .map_err(|error| error.message().to_owned())?;
+    match answer {
+        Response::Container { running: false, .. } => Ok(()),
+        Response::Container { running: true, .. } => Err(format!(
+            "the machine says {} is still running",
+            bot.container_id
+        )),
+        Response::Rejected { message, .. } => Err(message),
+        other => Err(format!(
+            "the machine answered something a stop does not: {other:?}"
+        )),
+    }
+}
+
+/// What one reconciliation found.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Reconciliation {
+    /// How many rows changed.
+    pub changed: usize,
+    /// True when the machines answered the question, so waiting again would learn nothing new.
+    pub answered: bool,
+}
+
+/// Reconciles the computer rows with the containers that actually exist.
+///
+/// A row is a claim about a machine, and a machine reboots. A start that was asked for by a hub that
+/// stopped before the answer leaves `starting` forever; an `awake` row whose container is gone leaves
+/// the window claiming a computer nobody is running. This is run when the hub starts, after a machine
+/// has connected, and it writes only what a machine confirmed.
+///
+/// A row does not say which machine ran its container, so every active machine is asked. The row is
+/// stopped only when at least one answered and none said it was running; a machine that cannot answer
+/// (no session, no runtime) leaves the row alone rather than turning a missing answer into a stop.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the rows cannot be read or written.
+pub async fn reconcile(pool: &AnyPool, data_dir: &Path) -> Result<Reconciliation> {
+    let mut changed = 0;
+    // An unanswered start is not a computer that is coming: the hub that asked is gone. `asleep`
+    // rather than `stopped` says exactly that it never ran.
+    for bot in aerie_store::bots::starting_computers(pool).await? {
+        if aerie_store::bots::sleep_unanswered_start(pool, &bot.name).await? {
+            tracing::warn!(bot = %bot.name, "an unanswered computer start was recorded as asleep");
+            changed += 1;
+        }
+    }
+    let awake = aerie_store::bots::awake_computers(pool).await?;
+    let machines = active_machines(pool).await?;
+    if awake.is_empty() {
+        return Ok(Reconciliation {
+            changed,
+            answered: true,
+        });
+    }
+    if machines.is_empty() {
+        return Ok(Reconciliation {
+            changed,
+            answered: false,
+        });
+    }
+    let mut answered = false;
+    for bot in awake {
+        if bot.container_id.trim().is_empty() {
+            // An `awake` row with no identifier contradicts itself, and no machine can be asked
+            // about a container that was never named.
+            if aerie_store::bots::stop_missing_computer(pool, &bot.name, "").await? {
+                changed += 1;
+            }
+            answered = true;
+            continue;
+        }
+        let mut running = false;
+        let mut any = false;
+        let mut unknown = false;
+        for machine in &machines {
+            let answer = crate::admin::call(
+                data_dir,
+                &Request::ContainerCheck {
+                    machine: machine.id.clone(),
+                    container: bot.container_id.clone(),
+                },
+            )
+            .await;
+            match answer {
+                Ok(Response::Container { running: true, .. }) => {
+                    running = true;
+                    any = true;
+                    break;
+                }
+                Ok(Response::Container { running: false, .. }) => any = true,
+                Ok(Response::Rejected { code, message }) => {
+                    // A machine with no open session cannot answer for its containers, and a
+                    // refusal is not a "no": both leave the row as it is.
+                    tracing::warn!(bot = %bot.name, machine = %machine.id, code, %message, "the container check was refused");
+                    unknown = true;
+                }
+                Ok(other) => {
+                    tracing::warn!(bot = %bot.name, machine = %machine.id, answer = ?other, "unexpected container check answer");
+                    unknown = true;
+                }
+                Err(error) => {
+                    tracing::warn!(bot = %bot.name, machine = %machine.id, %error, "the container check could not be made");
+                    unknown = true;
+                }
+            }
+        }
+        if running {
+            answered = true;
+            continue;
+        }
+        if any && !unknown {
+            // The update is conditioned on the identifier that was checked, so a computer started
+            // meanwhile is not stopped by this answer.
+            if aerie_store::bots::stop_missing_computer(pool, &bot.name, &bot.container_id).await? {
+                tracing::warn!(
+                    bot = %bot.name,
+                    container = %bot.container_id,
+                    "an awake computer whose container is gone was recorded as stopped"
+                );
+                changed += 1;
+            }
+            answered = true;
+        }
+    }
+    Ok(Reconciliation { changed, answered })
+}
+
+/// Reconciles once a machine has answered, and gives up quietly after the wait.
+///
+/// The hub starts before its agent does, so a reconcile at the instant of startup would have no one to
+/// ask. A machine row can also say `active` before its session is back, which is why the wait is for
+/// an answer and not for a row. It is bounded: with no machine there is nothing to learn, and the
+/// rows are left alone rather than guessed at.
+pub async fn reconcile_when_ready(pool: &AnyPool, data_dir: &Path) {
+    for _ in 0..300 {
+        match reconcile(pool, data_dir).await {
+            Ok(outcome) if outcome.answered => {
+                if outcome.changed > 0 {
+                    tracing::warn!(
+                        changed = outcome.changed,
+                        "computer rows were reconciled with the machines"
+                    );
+                }
+                return;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(%error, "the computers could not be reconciled");
+                return;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    tracing::info!("no machine answered, so no computer state was reconciled");
 }
 
 /// One schedule as the window draws it.
@@ -1627,7 +1920,9 @@ mod tests {
             "action": "status",
         }))
         .unwrap();
-        let answer = computer(store.pool(), &status).await.unwrap();
+        let answer = computer(store.pool(), Some(dir.path()), &status)
+            .await
+            .unwrap();
         assert_eq!(answer.body["computer"]["state"], "asleep");
 
         let start = serde_json::to_vec(&serde_json::json!({
@@ -1635,7 +1930,9 @@ mod tests {
             "action": "start",
         }))
         .unwrap();
-        let refused = computer(store.pool(), &start).await.unwrap_err();
+        let refused = computer(store.pool(), Some(dir.path()), &start)
+            .await
+            .unwrap_err();
         let message = refused.message();
         assert!(
             message.contains("machine"),
@@ -1651,7 +1948,9 @@ mod tests {
             "action": "stop",
         }))
         .unwrap();
-        let answer = computer(store.pool(), &stop).await.unwrap();
+        let answer = computer(store.pool(), Some(dir.path()), &stop)
+            .await
+            .unwrap();
         assert_eq!(answer.body["computer"]["state"], "stopped");
 
         let nonsense = serde_json::to_vec(&serde_json::json!({
@@ -1659,14 +1958,305 @@ mod tests {
             "action": "levitate",
         }))
         .unwrap();
-        assert!(computer(store.pool(), &nonsense).await.is_err());
+        assert!(
+            computer(store.pool(), Some(dir.path()), &nonsense)
+                .await
+                .is_err()
+        );
 
         let ghost = serde_json::to_vec(&serde_json::json!({
             "name": "Ghost",
             "action": "status",
         }))
         .unwrap();
-        assert!(computer(store.pool(), &ghost).await.is_err());
+        assert!(
+            computer(store.pool(), Some(dir.path()), &ghost)
+                .await
+                .is_err()
+        );
+        store.close().await;
+        drop(dir);
+    }
+
+    /// A Unix socket that answers admin requests from a queue, so the lifecycle is proved without an
+    /// agent: each request line is recorded and the next scripted answer is written back.
+    fn fake_admin(
+        dir: &Path,
+        seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        answers: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
+    ) -> tokio::task::JoinHandle<()> {
+        let path = crate::admin::socket_path(dir);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        tokio::spawn(async move {
+            let listener = tokio::net::UnixListener::from_std(listener).unwrap();
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let seen = std::sync::Arc::clone(&seen);
+                let answers = std::sync::Arc::clone(&answers);
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+                    let (read, mut write) = stream.into_split();
+                    let mut lines = tokio::io::BufReader::new(read).lines();
+                    let Ok(Some(line)) = lines.next_line().await else {
+                        return;
+                    };
+                    seen.lock().unwrap().push(line);
+                    let answer = answers.lock().unwrap().pop_front().unwrap_or_else(|| {
+                        r#"{"response":"rejected","code":"refused","message":"no answer scripted"}"#
+                            .to_owned()
+                    });
+                    let _ = write.write_all(answer.as_bytes()).await;
+                    let _ = write.write_all(b"\n").await;
+                });
+            }
+        })
+    }
+
+    fn answers(
+        rows: &[&str],
+    ) -> std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>> {
+        std::sync::Arc::new(std::sync::Mutex::new(
+            rows.iter().map(|row| (*row).to_owned()).collect(),
+        ))
+    }
+
+    fn seen() -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()))
+    }
+
+    #[tokio::test]
+    async fn a_start_writes_awake_only_when_the_machine_answered() {
+        // The defect: Start wrote `starting` and nothing else, so the window said "starting" forever.
+        // Now the answer is what sets the state — a refusal leaves `stopped` with the machine's own
+        // sentence, and a container identifier is written only with a container that exists.
+        let (store, dir) = store().await;
+        let _ = bots(store.pool(), None, None).await.unwrap();
+        aerie_store::jobs::ensure_local_machine(store.pool(), "m-1")
+            .await
+            .unwrap();
+        let seen = seen();
+        let answers = answers(&[
+            r#"{"response":"rejected","code":"refused","message":"this agent runs no containers"}"#,
+            r#"{"response":"container","container_id":"ctr-9","running":true}"#,
+        ]);
+        let server = fake_admin(dir.path(), std::sync::Arc::clone(&seen), answers);
+
+        let start = serde_json::to_vec(&serde_json::json!({
+            "name": "Aerie",
+            "action": "start",
+        }))
+        .unwrap();
+        let answer = computer(store.pool(), Some(dir.path()), &start)
+            .await
+            .unwrap();
+        assert_eq!(answer.body["computer"]["state"], "stopped");
+        assert_eq!(answer.body["computer"]["container_id"], "");
+        assert_eq!(
+            answer.body["message"], "this agent runs no containers",
+            "the machine's refusal is passed on rather than replaced"
+        );
+        let bot = aerie_store::bots::resolve(store.pool(), "Aerie")
+            .await
+            .unwrap();
+        assert_eq!(bot.computer, aerie_store::bots::STOPPED);
+        assert_eq!(bot.container_id, "", "a refused start owns no container");
+
+        let answer = computer(store.pool(), Some(dir.path()), &start)
+            .await
+            .unwrap();
+        assert_eq!(answer.body["computer"]["state"], "awake");
+        assert_eq!(answer.body["computer"]["container_id"], "ctr-9");
+        assert_eq!(answer.body["message"], "");
+        let bot = aerie_store::bots::resolve(store.pool(), "Aerie")
+            .await
+            .unwrap();
+        assert_eq!(bot.computer, aerie_store::bots::AWAKE);
+        assert_eq!(bot.container_id, "ctr-9");
+        assert!(
+            bot.started_at.unwrap_or(0) > 0,
+            "an awake computer has a start time"
+        );
+
+        let lines = seen.lock().unwrap().clone();
+        assert_eq!(lines.len(), 2);
+        assert!(
+            lines[0].contains(r#""request":"container_start""#),
+            "{}",
+            lines[0]
+        );
+        assert!(lines[0].contains("Aerie"), "{}", lines[0]);
+        // The workspace is the mount, and it is the directory the bot was given.
+        let workspace = aerie_store::bots::workspace_path(&dir.path().join("workspaces"), &bot);
+        assert!(
+            lines[0].contains(&workspace.display().to_string()),
+            "{}",
+            lines[0]
+        );
+        // `off` is the default policy, and a container with it has no interface.
+        assert!(lines[0].contains(r#""network":"none""#), "{}", lines[0]);
+        server.abort();
+        store.close().await;
+        drop(dir);
+    }
+
+    #[tokio::test]
+    async fn the_bots_network_policy_reaches_the_container_request() {
+        // A bot in `off` must not get an egress-capable container by pressing Start, and a bot in
+        // `on` must actually ask for one: the policy is carried, not defaulted at the machine.
+        let (store, dir) = store().await;
+        let _ = bots(store.pool(), None, None).await.unwrap();
+        aerie_store::jobs::ensure_local_machine(store.pool(), "m-1")
+            .await
+            .unwrap();
+        aerie_store::bots::set_network(store.pool(), "Aerie", "on", "")
+            .await
+            .unwrap();
+        let seen = seen();
+        let answers = answers(&[
+            r#"{"response":"container","container_id":"ctr-2","running":true}"#,
+            r#"{"response":"rejected","code":"refused","message":"a container cannot be limited to a host list"}"#,
+        ]);
+        let server = fake_admin(dir.path(), std::sync::Arc::clone(&seen), answers);
+        let start = serde_json::to_vec(&serde_json::json!({
+            "name": "Aerie",
+            "action": "start",
+        }))
+        .unwrap();
+        let answer = computer(store.pool(), Some(dir.path()), &start)
+            .await
+            .unwrap();
+        assert_eq!(answer.body["computer"]["state"], "awake");
+        let lines = seen.lock().unwrap().clone();
+        assert!(lines[0].contains(r#""network":"egress""#), "{}", lines[0]);
+
+        // The allowlist is carried too. A container cannot express it, so the machine's refusal is
+        // what the row records — never a container with the full network in disguise.
+        aerie_store::bots::set_network(store.pool(), "Aerie", "allowlist", "example.com")
+            .await
+            .unwrap();
+        let answer = computer(store.pool(), Some(dir.path()), &start)
+            .await
+            .unwrap();
+        assert_eq!(answer.body["computer"]["state"], "stopped");
+        assert!(
+            answer.body["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("host list")
+        );
+        let lines = seen.lock().unwrap().clone();
+        assert!(
+            lines[1].contains(r#""network":"allowlist""#),
+            "{}",
+            lines[1]
+        );
+        server.abort();
+        store.close().await;
+        drop(dir);
+    }
+
+    #[tokio::test]
+    async fn a_stop_clears_the_container_identifier_after_the_machine_confirms() {
+        let (store, dir) = store().await;
+        let _ = bots(store.pool(), None, None).await.unwrap();
+        aerie_store::jobs::ensure_local_machine(store.pool(), "m-1")
+            .await
+            .unwrap();
+        aerie_store::bots::set_computer(store.pool(), "Aerie", aerie_store::bots::AWAKE, "ctr-7")
+            .await
+            .unwrap();
+        let seen = seen();
+        let answers = answers(&[r#"{"response":"container","container_id":"","running":false}"#]);
+        let server = fake_admin(dir.path(), std::sync::Arc::clone(&seen), answers);
+        let stop = serde_json::to_vec(&serde_json::json!({
+            "name": "Aerie",
+            "action": "stop",
+        }))
+        .unwrap();
+        let answer = computer(store.pool(), Some(dir.path()), &stop)
+            .await
+            .unwrap();
+        assert_eq!(answer.body["computer"]["state"], "stopped");
+        let bot = aerie_store::bots::resolve(store.pool(), "Aerie")
+            .await
+            .unwrap();
+        assert_eq!(bot.container_id, "", "a stopped row keeps no identifier");
+        assert!(bot.started_at.is_none(), "and no start time");
+        let lines = seen.lock().unwrap().clone();
+        assert!(
+            lines[0].contains(r#""request":"container_stop""#),
+            "{}",
+            lines[0]
+        );
+        assert!(lines[0].contains("ctr-7"), "{}", lines[0]);
+        server.abort();
+        store.close().await;
+        drop(dir);
+    }
+
+    #[tokio::test]
+    async fn a_reconcile_turns_a_stale_awake_computer_into_stopped() {
+        // The machine rebooted: the row says awake and the container is gone. The window must not
+        // keep claiming a computer nobody is running, and a container that is still there must stay
+        // awake.
+        let (store, dir) = store().await;
+        let _ = bots(store.pool(), None, None).await.unwrap();
+        aerie_store::jobs::ensure_local_machine(store.pool(), "m-1")
+            .await
+            .unwrap();
+        aerie_store::bots::set_computer(store.pool(), "Aerie", aerie_store::bots::AWAKE, "ctr-1")
+            .await
+            .unwrap();
+        let seen = seen();
+        let answers = answers(&[
+            r#"{"response":"container","container_id":"ctr-1","running":false}"#,
+            r#"{"response":"container","container_id":"ctr-2","running":true}"#,
+        ]);
+        let server = fake_admin(dir.path(), std::sync::Arc::clone(&seen), answers);
+        let outcome = reconcile(store.pool(), dir.path()).await.unwrap();
+        assert_eq!(outcome.changed, 1);
+        assert!(outcome.answered);
+        let bot = aerie_store::bots::resolve(store.pool(), "Aerie")
+            .await
+            .unwrap();
+        assert_eq!(bot.computer, aerie_store::bots::STOPPED);
+        assert_eq!(bot.container_id, "");
+        let lines = seen.lock().unwrap().clone();
+        assert!(
+            lines[0].contains(r#""request":"container_check""#),
+            "{}",
+            lines[0]
+        );
+        assert!(lines[0].contains("ctr-1"), "{}", lines[0]);
+
+        // A container the machine says is running keeps its row.
+        aerie_store::bots::set_computer(store.pool(), "Aerie", aerie_store::bots::AWAKE, "ctr-2")
+            .await
+            .unwrap();
+        let outcome = reconcile(store.pool(), dir.path()).await.unwrap();
+        assert_eq!(outcome.changed, 0);
+        assert!(outcome.answered);
+        let bot = aerie_store::bots::resolve(store.pool(), "Aerie")
+            .await
+            .unwrap();
+        assert_eq!(bot.computer, aerie_store::bots::AWAKE);
+        assert_eq!(bot.container_id, "ctr-2");
+
+        // A start that never answered is not a computer that is coming: it is asleep.
+        aerie_store::bots::set_computer(store.pool(), "Aerie", aerie_store::bots::STARTING, "")
+            .await
+            .unwrap();
+        let outcome = reconcile(store.pool(), dir.path()).await.unwrap();
+        assert_eq!(outcome.changed, 1);
+        assert!(outcome.answered);
+        let bot = aerie_store::bots::resolve(store.pool(), "Aerie")
+            .await
+            .unwrap();
+        assert_eq!(bot.computer, aerie_store::bots::ASLEEP);
+        server.abort();
         store.close().await;
         drop(dir);
     }

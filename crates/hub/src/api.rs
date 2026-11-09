@@ -2044,7 +2044,8 @@ async fn workspace_route<A: Api>(
     } else if path == crate::workspace::APPEARANCE {
         crate::workspace::appearance(pool, body.unwrap_or_default()).await
     } else if path == crate::workspace::COMPUTER {
-        crate::workspace::computer(pool, body.unwrap_or_default()).await
+        crate::workspace::computer(pool, options.data_dir.as_deref(), body.unwrap_or_default())
+            .await
     } else if path == crate::workspace::SCHEDULES {
         crate::workspace::schedules(pool, body).await
     } else if path == crate::workspace::TEAMS {

@@ -96,6 +96,18 @@ pub enum Payload {
     /// The result of a file read or write.
     #[serde(rename = "file.result")]
     FileResult(FileResult),
+    /// Spool a bot's computer up: run its container and keep it running.
+    #[serde(rename = "container.start")]
+    ContainerStart(ContainerStart),
+    /// Stop a bot's computer by the identifier the start answered with.
+    #[serde(rename = "container.stop")]
+    ContainerStop(ContainerStop),
+    /// Ask whether a container is still running.
+    #[serde(rename = "container.check")]
+    ContainerCheck(ContainerCheck),
+    /// The answer to a container start, stop, or check.
+    #[serde(rename = "container.result")]
+    ContainerResult(ContainerResult),
     /// Read a file.
     #[serde(rename = "fs.read")]
     FsRead(FsRead),
@@ -650,6 +662,66 @@ pub struct FileResult {
     pub path: String,
     /// The contents in hex. Empty when `error` is set.
     pub data_hex: String,
+    /// The refusal text. Absent on success.
+    pub error: Option<String>,
+}
+
+/// Spool a bot's computer up on a machine.
+///
+/// The container is the bot's own (ADR 0045), and it stays running until a stop: this is not a job,
+/// so it has no timeout and no exit to wait for. The machine decides whether it may run one — it owns
+/// the runtime and the image allowlist — and answers with the container's identifier.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContainerStart {
+    /// The request identifier. The result repeats it.
+    pub request: RequestId,
+    /// The bot whose computer this is, used to name the identifier file on the machine.
+    pub bot: String,
+    /// The image to run, or `None` for the image the agent is configured with.
+    pub image: Option<String>,
+    /// The bot's workspace on the machine. It is the only host path the container sees.
+    pub workspace: String,
+    /// What the container may reach: `none`, or `full` for the machine's own egress.
+    ///
+    /// `hub` and `allowlist` are refused by the agent rather than widened, because a container cannot
+    /// express either.
+    pub network: NetworkPolicy,
+}
+
+/// Stop a running computer by the identifier its start answered with.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContainerStop {
+    /// The request identifier. The result repeats it.
+    pub request: RequestId,
+    /// The container identifier, as the start reported it.
+    pub container: String,
+}
+
+/// Ask whether the container of a bot's computer is still running.
+///
+/// This is the reconciliation question: a row that says `awake` while the machine that ran it has
+/// rebooted is a window claiming a computer that is gone.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContainerCheck {
+    /// The request identifier. The result repeats it.
+    pub request: RequestId,
+    /// The container identifier, as the start reported it.
+    pub container: String,
+}
+
+/// The answer to a container start, stop, or check.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContainerResult {
+    /// The request identifier of the start, stop, or check.
+    pub request: RequestId,
+    /// The container identifier. Empty when there is none.
+    pub container_id: String,
+    /// True when the container is running.
+    pub running: bool,
     /// The refusal text. Absent on success.
     pub error: Option<String>,
 }

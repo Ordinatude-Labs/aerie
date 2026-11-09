@@ -302,6 +302,259 @@ pub async fn remove(binary: &str, cidfile: &Path) {
     let _ = std::fs::remove_file(cidfile);
 }
 
+/// How long a start waits for the runtime to write the container's identifier.
+const START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// How often a start looks for the identifier file.
+const START_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// How long a stop or a check may take before the machine says it did not answer.
+const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The command a bot's computer runs so its container stays up.
+///
+/// The container has no work of its own: tool calls dispatch their own jobs into it, and what stays
+/// alive is the box. So the command is a loop, and it uses `sh` rather than `sleep infinity` because
+/// the latter is a GNU extension that a busybox image reads as a duration of zero and exits, taking
+/// the computer with it.
+#[must_use]
+pub fn computer_command() -> Vec<String> {
+    vec![
+        "sh".to_owned(),
+        "-c".to_owned(),
+        "while :; do sleep 3600; done".to_owned(),
+    ]
+}
+
+/// The identifier file of one bot's computer, so a start can replace a stale file.
+///
+/// The name carries part of the bot's hash as well as its slug: a slug is lossy by design (two names
+/// can become one directory), and two computers that shared an identifier file could answer a start
+/// with each other's container.
+#[must_use]
+pub fn computer_cidfile(data_dir: &Path, bot: &str) -> PathBuf {
+    let digest = aerie_core::hash::sha256_hex(bot.as_bytes());
+    cidfile(
+        data_dir,
+        &format!("computer-{}-{}", aerie_store::bots::slug(bot), &digest[..8]),
+    )
+}
+
+/// Spools one bot's computer up, and answers with the container's identifier.
+///
+/// The launch is [`launch`], the same function a container job uses: the computer is a `run` with
+/// the bot's workspace as its one mount, the bot's network policy, and the machine's own image
+/// allowlist. The difference is that the command is [`computer_command`] rather than a job's, and
+/// that the client is left running rather than waited for — the container lives until a stop.
+///
+/// # Errors
+///
+/// Returns the same refusals [`launch`] does, plus [`AerieError::Storage`] when the identifier file
+/// cannot be read and [`AerieError::Internal`] when the runtime exited without writing one.
+pub async fn start_computer(
+    config: &AgentConfig,
+    bot: &str,
+    image: Option<&str>,
+    workspace: &str,
+    network: aerie_policy::NetworkPolicy,
+) -> Result<String> {
+    if workspace.trim().is_empty() {
+        return Err(AerieError::Invalid(
+            "a computer needs its bot's workspace as the directory it can write".to_owned(),
+        ));
+    }
+    let file = computer_cidfile(
+        config.data_dir.as_deref().unwrap_or_else(|| Path::new(".")),
+        bot,
+    );
+    let name = file
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "computer".to_owned());
+    let argv = launch(
+        config,
+        image,
+        workspace,
+        &computer_command(),
+        &name,
+        network,
+    )?;
+    if let Some(parent) = file.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| AerieError::Storage(format!("container directory: {e}")))?;
+    }
+    // The runtime refuses a start when the identifier file already exists, and a computer that was
+    // stopped left one behind. Removing it is what makes a second start possible.
+    let _ = std::fs::remove_file(&file);
+    let log = file.with_extension("log");
+    let output = std::fs::File::create(&log)
+        .map_err(|e| AerieError::Storage(format!("the computer's log: {e}")))?;
+    let errors = output
+        .try_clone()
+        .map_err(|e| AerieError::Storage(format!("the computer's log: {e}")))?;
+    let mut child = tokio::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .stdin(std::process::Stdio::null())
+        .stdout(output)
+        .stderr(errors)
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| AerieError::Internal(format!("the computer did not start: {e}")))?;
+    let deadline = std::time::Instant::now() + START_TIMEOUT;
+    loop {
+        if let Ok(identifier) = std::fs::read_to_string(&file)
+            && !identifier.trim().is_empty()
+        {
+            let identifier = identifier.trim().to_owned();
+            // The client stays in the foreground, so one task waits for it. The container is what
+            // has to outlive the answer, not this process.
+            tokio::spawn(async move {
+                let _ = child.wait().await;
+            });
+            return Ok(identifier);
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            let reason = tail(&log);
+            let _ = std::fs::remove_file(&file);
+            return Err(AerieError::Internal(format!(
+                "the computer did not start: the runtime exited with {} {reason}",
+                status
+                    .code()
+                    .map_or_else(|| "a signal".to_owned(), |code| code.to_string())
+            )));
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            stop_leaked(config, &file).await;
+            return Err(AerieError::Internal(format!(
+                "the computer did not start: the runtime wrote no identifier in {}s {}",
+                START_TIMEOUT.as_secs(),
+                tail(&log)
+            )));
+        }
+        tokio::time::sleep(START_POLL).await;
+    }
+}
+
+/// Removes a container that started after a failed start gave up on it.
+async fn stop_leaked(config: &AgentConfig, file: &Path) {
+    let Ok(identifier) = std::fs::read_to_string(file) else {
+        return;
+    };
+    let identifier = identifier.trim().to_owned();
+    if !identifier.is_empty()
+        && let Ok((runtime, _)) = runtime(config)
+    {
+        let argv = stop_argv(runtime, &identifier);
+        let _ = tokio::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await;
+    }
+    let _ = std::fs::remove_file(file);
+}
+
+/// The last line of a log, so a refusal carries what the runtime said rather than a guess.
+fn tail(path: &Path) -> String {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return String::new();
+    };
+    let last = text
+        .lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty())
+        .unwrap_or_default();
+    if last.is_empty() {
+        String::new()
+    } else {
+        format!("({last})")
+    }
+}
+
+/// Stops one bot's computer and removes its container.
+///
+/// A container that the machine no longer has is not a failure: the state the caller asked for is
+/// "not running", and that is what it already is. Everything else the runtime says is passed on.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Config`] when the agent runs no containers, and [`AerieError::Internal`]
+/// when the runtime refused to remove the container.
+pub async fn stop_computer(config: &AgentConfig, identifier: &str) -> Result<()> {
+    if identifier.trim().is_empty() {
+        return Err(AerieError::Invalid(
+            "a stop needs the container identifier the start answered with".to_owned(),
+        ));
+    }
+    let (runtime, _) = runtime(config)?;
+    let argv = stop_argv(runtime, identifier.trim());
+    let output = tokio::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .stdin(std::process::Stdio::null())
+        .output();
+    let output = tokio::time::timeout(STOP_TIMEOUT, output)
+        .await
+        .map_err(|_| {
+            AerieError::Busy(format!(
+                "the machine did not remove the container in {}s",
+                STOP_TIMEOUT.as_secs()
+            ))
+        })?
+        .map_err(|e| AerieError::Internal(format!("the container was not removed: {e}")))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let reason = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    if reason.to_ascii_lowercase().contains("no such container")
+        || reason.to_ascii_lowercase().contains("no container with")
+    {
+        return Ok(());
+    }
+    Err(AerieError::Internal(format!(
+        "the container was not removed: {reason}"
+    )))
+}
+
+/// Answers whether a container is still running on this machine.
+///
+/// A container that does not exist is not running. A runtime that cannot answer is an error rather
+/// than a "no", because a reconciliation that treated a broken machine as an empty one would stop
+/// every computer on it.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Config`] when the agent runs no containers, and [`AerieError::Internal`]
+/// when the runtime could not be asked.
+pub async fn computer_running(config: &AgentConfig, identifier: &str) -> Result<bool> {
+    if identifier.trim().is_empty() {
+        return Ok(false);
+    }
+    let (runtime, _) = runtime(config)?;
+    let argv = inspect_argv(runtime, identifier.trim());
+    let output = tokio::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .stdin(std::process::Stdio::null())
+        .output();
+    let output = tokio::time::timeout(STOP_TIMEOUT, output)
+        .await
+        .map_err(|_| {
+            AerieError::Busy(format!(
+                "the machine did not answer the container check in {}s",
+                STOP_TIMEOUT.as_secs()
+            ))
+        })?
+        .map_err(|e| AerieError::Internal(format!("the container check failed: {e}")))?;
+    if !output.status.success() {
+        // `inspect` exits non-zero for a container that is not there, which is the answer.
+        return Ok(false);
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim() == "true")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -427,6 +680,19 @@ mod tests {
         assert!(line.ends_with("alpine:3.20 echo hello"), "{line}");
         // One mount, and it is the working directory.
         assert_eq!(line.matches("--volume").count(), 1, "{line}");
+    }
+
+    #[test]
+    fn two_bots_whose_names_slug_alike_keep_separate_computers() {
+        // The slug is lossy on purpose (it names the workspace directory), so the identifier file
+        // carries part of the hash: a second start must not read the first bot's container id.
+        let dir = tempfile::tempdir().unwrap();
+        let first = computer_cidfile(dir.path(), "Ops Bot");
+        let second = computer_cidfile(dir.path(), "ops-bot");
+        assert_ne!(first, second, "{first:?} and {second:?} collide");
+        assert!(first.to_string_lossy().contains("ops-bot"));
+        // The same bot always names the same file, so a restart can replace a stale one.
+        assert_eq!(first, computer_cidfile(dir.path(), "Ops Bot"));
     }
 
     #[test]
@@ -799,6 +1065,20 @@ pub fn desktop_start_command(
     Ok(start)
 }
 
+/// Builds the runtime argv that removes one container by its identifier.
+///
+/// `rm --force` is one call for both a running container and one that has already exited, so a stop
+/// cannot be half done: the container is gone afterwards, or the runtime said why not.
+#[must_use]
+pub fn stop_argv(runtime: &str, id: &str) -> Vec<String> {
+    vec![
+        runtime.to_owned(),
+        "rm".to_owned(),
+        "--force".to_owned(),
+        id.to_owned(),
+    ]
+}
+
 /// Builds the runtime argv that removes the container of a stopped desktop.
 ///
 /// The identifier comes from the `--cidfile` of the start, so the caller reads
@@ -807,10 +1087,21 @@ pub fn desktop_start_command(
 /// of this function.
 #[must_use]
 pub fn desktop_stop_argv(runtime: &str, id: &str) -> Vec<String> {
+    stop_argv(runtime, id)
+}
+
+/// Builds the runtime argv that reports whether a container is running.
+///
+/// `inspect` is the one verb both podman and docker have; the format string asks for the single fact
+/// the lifecycle needs. A container that does not exist makes the runtime exit non-zero, which the
+/// caller reads as "not running" rather than as a failure of the question.
+#[must_use]
+pub fn inspect_argv(runtime: &str, id: &str) -> Vec<String> {
     vec![
         runtime.to_owned(),
-        "rm".to_owned(),
-        "-f".to_owned(),
+        "inspect".to_owned(),
+        "--format".to_owned(),
+        "{{.State.Running}}".to_owned(),
         id.to_owned(),
     ]
 }
@@ -930,11 +1221,25 @@ mod desktop_tests {
     fn a_stop_command_removes_the_container_by_identifier() {
         assert_eq!(
             desktop_stop_argv("podman", "0f1e2d3c"),
-            vec!["podman", "rm", "-f", "0f1e2d3c"]
+            vec!["podman", "rm", "--force", "0f1e2d3c"]
         );
         assert_eq!(
             desktop_stop_argv("docker", "abc"),
-            vec!["docker", "rm", "-f", "abc"]
+            vec!["docker", "rm", "--force", "abc"]
+        );
+    }
+
+    #[test]
+    fn a_running_check_asks_the_runtime_for_the_one_fact_it_needs() {
+        assert_eq!(
+            inspect_argv("podman", "0f1e2d3c"),
+            vec![
+                "podman",
+                "inspect",
+                "--format",
+                "{{.State.Running}}",
+                "0f1e2d3c"
+            ]
         );
     }
 }

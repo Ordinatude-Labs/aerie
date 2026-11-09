@@ -71,6 +71,17 @@ asking a machine. `starting` is a state on purpose: the answer comes from the ag
 container, and a row that said `awake` before anything answered would be a lie the window repeats on
 every repaint.
 
+**Amended 2026-11-08.** The lifecycle is now real rather than recorded: `POST /bots/computer`
+asks the machine, and the states are written from its answer — `awake` with the container id only
+when the machine answered with a running container, `stopped` (with the id cleared) when it refused
+or after a confirmed stop, and the panel shows the machine's sentence. A refusal therefore leaves
+`stopped`, not `asleep`, which is one place this note narrows the paragraph above: `stopped` also
+says "a start was refused", because the person asked and the machine said no. Reconciliation was
+added with the same slice: when the hub starts it waits for an agent, asks each `awake` row whether
+its container is still running, and moves a row whose container is gone to `stopped`; a row left in
+`starting` by a hub that stopped before the answer becomes `asleep`. The container's command is a
+`sh` loop, since the computer is the box and tool calls bring their own work.
+
 **The workspace is a name inside one root.** A bot's workspace is stored as a name — `clients/acme` —
 resolved against the installation's own `workspaces` directory, not as an absolute path. The reason is
 that the root *is* the boundary: a bot may write to the directory it was given, so a stored path of its

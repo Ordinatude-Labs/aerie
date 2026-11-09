@@ -1684,6 +1684,8 @@ pub struct ComputerInfo {
     pub state: String,
     /// The image it wakes with, or empty for the agent's default.
     pub image: String,
+    /// The machine's own sentence when it refused the start, or empty.
+    pub message: String,
 }
 
 /// Asks the hub to start or stop one bot's computer, and reports what it now says.
@@ -1717,6 +1719,7 @@ pub async fn computer(address: &str, name: &str, action: &str) -> Result<Compute
     Ok(ComputerInfo {
         state: computer["state"].as_str().unwrap_or("asleep").to_owned(),
         image: computer["image"].as_str().unwrap_or_default().to_owned(),
+        message: parsed["message"].as_str().unwrap_or_default().to_owned(),
     })
 }
 

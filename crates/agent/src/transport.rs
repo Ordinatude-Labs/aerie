@@ -18,10 +18,10 @@ use aerie_policy::{CapabilitySet, NetworkPolicy};
 use aerie_protocol::Envelope;
 use aerie_protocol::enrolment::EnrolmentReceipt;
 use aerie_protocol::messages::{
-    CertIssued, CertRenew, DesktopClipboard, DesktopClosed, DesktopFrame, DesktopInput,
-    DesktopOpen, DesktopOpened, FileRead, FileResult, FileWrite, Heartbeat, Hello, JobExit,
-    JobOutput, JobStart, JobStarted, Payload, PtyClose, PtyError, PtyInput, PtyOpen, PtyResize,
-    Rejected, Welcome,
+    CertIssued, CertRenew, ContainerCheck, ContainerResult, ContainerStart, ContainerStop,
+    DesktopClipboard, DesktopClosed, DesktopFrame, DesktopInput, DesktopOpen, DesktopOpened,
+    FileRead, FileResult, FileWrite, Heartbeat, Hello, JobExit, JobOutput, JobStart, JobStarted,
+    Payload, PtyClose, PtyError, PtyInput, PtyOpen, PtyResize, Rejected, Welcome,
 };
 use futures_util::{FutureExt as _, SinkExt, StreamExt};
 use rustls::{ClientConfig, RootCertStore};
@@ -1278,6 +1278,117 @@ async fn answer_write(
         path,
         data_hex: String::new(),
         error: None,
+    })
+}
+
+/// Answers a request to spool a bot's computer up.
+///
+/// The machine decides: it owns the runtime and the image allowlist, and [`crate::container::launch`]
+/// is the same function a container job goes through, so the network policy, the mount, and the
+/// limits cannot drift from a job's. A refusal is a sentence and no container.
+async fn answer_container_start(
+    config: &AgentConfig,
+    store: &aerie_store::Store,
+    machine_id: &str,
+    start: ContainerStart,
+) -> Payload {
+    let ContainerStart {
+        request,
+        bot,
+        image,
+        workspace,
+        network,
+    } = start;
+    if let Err(error) = crate::guard::check_path(&workspace, &config.allowed_roots) {
+        return refused_container(request, &error.to_string());
+    }
+    let started =
+        crate::container::start_computer(config, &bot, image.as_deref(), &workspace, network).await;
+    match started {
+        Ok(identifier) => {
+            audit_computer(store, machine_id, "computer.start", &bot, &identifier).await;
+            Payload::ContainerResult(ContainerResult {
+                request,
+                container_id: identifier,
+                running: true,
+                error: None,
+            })
+        }
+        Err(error) => {
+            tracing::warn!(bot = %bot, %error, "the computer did not start");
+            refused_container(request, error.message())
+        }
+    }
+}
+
+/// Answers a request to stop one bot's computer.
+async fn answer_container_stop(
+    config: &AgentConfig,
+    store: &aerie_store::Store,
+    machine_id: &str,
+    stop: ContainerStop,
+) -> Payload {
+    let ContainerStop { request, container } = stop;
+    match crate::container::stop_computer(config, &container).await {
+        Ok(()) => {
+            audit_computer(store, machine_id, "computer.stop", "", &container).await;
+            Payload::ContainerResult(ContainerResult {
+                request,
+                container_id: String::new(),
+                running: false,
+                error: None,
+            })
+        }
+        Err(error) => {
+            tracing::warn!(container = %container, %error, "the computer did not stop");
+            refused_container(request, error.message())
+        }
+    }
+}
+
+/// Answers whether the container of a bot's computer is still running.
+async fn answer_container_check(config: &AgentConfig, check: ContainerCheck) -> Payload {
+    let ContainerCheck { request, container } = check;
+    match crate::container::computer_running(config, &container).await {
+        Ok(running) => Payload::ContainerResult(ContainerResult {
+            request,
+            container_id: container,
+            running,
+            error: None,
+        }),
+        Err(error) => refused_container(request, error.message()),
+    }
+}
+
+/// Records a lifecycle change on the audit chain. A failure is a warning: the answer is what the
+/// caller is waiting for, and the row is a record rather than a condition of the start.
+async fn audit_computer(
+    store: &aerie_store::Store,
+    machine_id: &str,
+    action: &str,
+    bot: &str,
+    container: &str,
+) {
+    if let Err(error) = aerie_store::append_audit(
+        store.pool(),
+        None,
+        Some(machine_id),
+        action,
+        &serde_json::json!({"bot": bot, "container": container}),
+    )
+    .await
+    {
+        tracing::warn!(%error, action, "the computer change was not audited");
+    }
+}
+
+/// A refusal for a container request, in the shape the caller reads.
+fn refused_container(request: RequestId, error: &str) -> Payload {
+    Payload::ContainerResult(ContainerResult {
+        request,
+        container_id: String::new(),
+        running: false,
+        error: Some(error.to_owned()),
     })
 }
 
@@ -2546,6 +2657,43 @@ pub async fn session(
                                 tracing::info!(path = %write.path, "file write requested");
                                 let answer =
                                     answer_write(config, store, &machine_id, write).await;
+                                let reply = Envelope {
+                                    protocol: aerie_protocol::PROTOCOL_VERSION,
+                                    request_id,
+                                    message: answer,
+                                };
+                                let _ = outgoing
+                                    .send(String::from_utf8_lossy(&reply.to_bytes()?).into_owned());
+                            }
+                            Payload::ContainerStart(start) => {
+                                let machine_id = identity.machine_id.to_string();
+                                tracing::info!(bot = %start.bot, "computer start requested");
+                                let answer =
+                                    answer_container_start(config, store, &machine_id, start)
+                                        .await;
+                                let reply = Envelope {
+                                    protocol: aerie_protocol::PROTOCOL_VERSION,
+                                    request_id,
+                                    message: answer,
+                                };
+                                let _ = outgoing
+                                    .send(String::from_utf8_lossy(&reply.to_bytes()?).into_owned());
+                            }
+                            Payload::ContainerStop(stop) => {
+                                let machine_id = identity.machine_id.to_string();
+                                tracing::info!(container = %stop.container, "computer stop requested");
+                                let answer =
+                                    answer_container_stop(config, store, &machine_id, stop).await;
+                                let reply = Envelope {
+                                    protocol: aerie_protocol::PROTOCOL_VERSION,
+                                    request_id,
+                                    message: answer,
+                                };
+                                let _ = outgoing
+                                    .send(String::from_utf8_lossy(&reply.to_bytes()?).into_owned());
+                            }
+                            Payload::ContainerCheck(check) => {
+                                let answer = answer_container_check(config, check).await;
                                 let reply = Envelope {
                                     protocol: aerie_protocol::PROTOCOL_VERSION,
                                     request_id,

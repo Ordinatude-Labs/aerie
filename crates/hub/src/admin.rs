@@ -200,6 +200,40 @@ pub enum Request {
         /// The new contents in hex.
         data_hex: String,
     },
+    /// Spool a bot's computer up: run its container and keep it running.
+    ///
+    /// The machine decides whether it may run one, exactly as it does for a job. The answer carries
+    /// the container's identifier, which is the only handle a stop has.
+    ContainerStart {
+        /// The machine identifier.
+        machine: String,
+        /// The bot whose computer this is.
+        bot: String,
+        /// The image, or empty for the machine's own default.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        image: String,
+        /// What the container may reach, in the agent's words: `none` or `egress`.
+        network: String,
+        /// The bot's workspace on the machine, which is the container's only mount.
+        workspace: String,
+    },
+    /// Stop one bot's computer by the identifier its start answered with.
+    ContainerStop {
+        /// The machine identifier.
+        machine: String,
+        /// The container identifier.
+        container: String,
+    },
+    /// Ask whether a container is still running.
+    ///
+    /// This is what reconciliation asks when the hub starts: a row that says `awake` while the
+    /// machine that ran the container has rebooted is a window claiming a computer that is gone.
+    ContainerCheck {
+        /// The machine identifier.
+        machine: String,
+        /// The container identifier.
+        container: String,
+    },
 }
 
 /// One response to the command line.
@@ -268,6 +302,13 @@ pub enum Response {
         /// The refusal text. Absent on success.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+    },
+    /// The state of a bot's computer.
+    Container {
+        /// The container identifier. Empty when there is none.
+        container_id: String,
+        /// True when the container is running.
+        running: bool,
     },
     /// The terminal is closed.
     Closed {
@@ -1203,7 +1244,117 @@ async fn answer(context: &Arc<HubContext>, request: Request) -> Response {
             path,
             data_hex,
         } => file_write(context, &machine, &path, &data_hex).await,
+        Request::ContainerStart {
+            machine,
+            bot,
+            image,
+            network,
+            workspace,
+        } => match container_start(context, &machine, &bot, &image, &network, &workspace).await {
+            Ok(response) => response,
+            Err(error) => from_error(&error),
+        },
+        Request::ContainerStop { machine, container } => {
+            match container_stop(context, &machine, &container).await {
+                Ok(response) => response,
+                Err(error) => from_error(&error),
+            }
+        }
+        Request::ContainerCheck { machine, container } => {
+            match container_check(context, &machine, &container).await {
+                Ok(response) => response,
+                Err(error) => from_error(&error),
+            }
+        }
     }
+}
+
+/// Turns the agent's word for a network policy into the one the agent enforces.
+///
+/// `hub` and `allowlist` are carried rather than refused here: the container is what cannot express
+/// them, so the refusal belongs to the machine and reaches the person in the machine's words.
+#[cfg(unix)]
+fn container_network(network: &str) -> Result<aerie_policy::NetworkPolicy> {
+    use aerie_policy::NetworkPolicy;
+    match network.trim() {
+        "" | "none" | "off" => Ok(NetworkPolicy::None),
+        "egress" | "on" | "full" => Ok(NetworkPolicy::Full),
+        "hub" => Ok(NetworkPolicy::Hub),
+        "allowlist" => Ok(NetworkPolicy::Allowlist),
+        other => Err(AerieError::Invalid(format!(
+            "{other:?} is not a network policy; use none or egress"
+        ))),
+    }
+}
+
+/// Turns one container answer into the admin channel's answer.
+#[cfg(unix)]
+fn container_answer(answer: aerie_protocol::messages::ContainerResult) -> Response {
+    match answer.error {
+        Some(message) => refused("refused", &message),
+        None => Response::Container {
+            container_id: answer.container_id,
+            running: answer.running,
+        },
+    }
+}
+
+/// Asks one machine to spool a bot's computer up.
+#[cfg(unix)]
+async fn container_start(
+    context: &Arc<HubContext>,
+    machine: &str,
+    bot: &str,
+    image: &str,
+    network: &str,
+    workspace: &str,
+) -> Result<Response> {
+    let machine_id = active_machine(context, machine).await?.to_string();
+    let network = container_network(network)?;
+    let request = RequestId::new();
+    let payload = Payload::ContainerStart(aerie_protocol::messages::ContainerStart {
+        request,
+        bot: bot.to_owned(),
+        image: (!image.trim().is_empty()).then(|| image.to_owned()),
+        workspace: workspace.to_owned(),
+        network,
+    });
+    let answer = crate::transport::container_request(&machine_id, payload, request).await?;
+    Ok(container_answer(answer))
+}
+
+/// Asks one machine to stop a bot's computer.
+#[cfg(unix)]
+async fn container_stop(
+    context: &Arc<HubContext>,
+    machine: &str,
+    container: &str,
+) -> Result<Response> {
+    let machine_id = active_machine(context, machine).await?.to_string();
+    let request = RequestId::new();
+    let payload = Payload::ContainerStop(aerie_protocol::messages::ContainerStop {
+        request,
+        container: container.to_owned(),
+    });
+    let answer = crate::transport::container_request(&machine_id, payload, request).await?;
+    Ok(container_answer(answer))
+}
+
+/// Asks one machine whether a container is still running.
+#[cfg(unix)]
+async fn container_check(
+    context: &Arc<HubContext>,
+    machine: &str,
+    container: &str,
+) -> Result<Response> {
+    let machine_id = active_machine(context, machine).await?.to_string();
+    let request = RequestId::new();
+    let payload = Payload::ContainerCheck(aerie_protocol::messages::ContainerCheck {
+        request,
+        container: container.to_owned(),
+    });
+    let answer = crate::transport::container_request(&machine_id, payload, request).await?;
+    Ok(container_answer(answer))
 }
 
 /// Answers one file read from a machine.
@@ -2092,6 +2243,45 @@ mod tests {
     fn request_round_trips(request: Request) {
         let text = serde_json::to_string(&request).unwrap();
         assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), request);
+    }
+
+    #[test]
+    fn a_container_request_carries_the_workspace_and_the_network() {
+        // The request is the only way the machine learns what to mount and what the container may
+        // reach, so a field that serialisation dropped would be a computer with the wrong reach.
+        request_round_trips(Request::ContainerStart {
+            machine: "m-1".to_owned(),
+            bot: "Aerie".to_owned(),
+            image: "alpine:3.20".to_owned(),
+            network: "none".to_owned(),
+            workspace: "/srv/aerie/workspaces/clients/acme".to_owned(),
+        });
+        request_round_trips(Request::ContainerStop {
+            machine: "m-1".to_owned(),
+            container: "ctr-1".to_owned(),
+        });
+        request_round_trips(Request::ContainerCheck {
+            machine: "m-1".to_owned(),
+            container: "ctr-1".to_owned(),
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_window_word_for_a_policy_becomes_the_agents_word() {
+        // `off` is what a person chose; `none` is what the machine is told. `on` is the machine's own
+        // egress, and the two a container cannot express are carried rather than widened, so the
+        // machine's refusal is the one the row records.
+        use aerie_policy::NetworkPolicy;
+        assert_eq!(container_network("off").unwrap(), NetworkPolicy::None);
+        assert_eq!(container_network("none").unwrap(), NetworkPolicy::None);
+        assert_eq!(container_network("on").unwrap(), NetworkPolicy::Full);
+        assert_eq!(container_network("egress").unwrap(), NetworkPolicy::Full);
+        assert_eq!(
+            container_network("allowlist").unwrap(),
+            NetworkPolicy::Allowlist
+        );
+        assert!(container_network("whatever").is_err());
     }
 
     #[test]

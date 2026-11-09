@@ -29,10 +29,10 @@ use aerie_core::{AerieError, MachineId, RequestId, Result};
 use aerie_policy::{Capability, CapabilitySet};
 use aerie_protocol::enrolment::EnrolmentReceipt;
 use aerie_protocol::messages::{
-    CertIssued, CertRenew, ContainerJob, DesktopClipboard, DesktopClosed, DesktopFrame,
-    DesktopInput, DesktopOpen, DesktopOpened, FileResult, Heartbeat, JobCancel, JobStart, Payload,
-    PtyClose, PtyError, PtyInput, PtyOpen, PtyOpened, PtyOutput, PtyResize, RejectReason, Rejected,
-    Welcome,
+    CertIssued, CertRenew, ContainerJob, ContainerResult, DesktopClipboard, DesktopClosed,
+    DesktopFrame, DesktopInput, DesktopOpen, DesktopOpened, FileResult, Heartbeat, JobCancel,
+    JobStart, Payload, PtyClose, PtyError, PtyInput, PtyOpen, PtyOpened, PtyOutput, PtyResize,
+    RejectReason, Rejected, Welcome,
 };
 use aerie_protocol::{Envelope, PROTOCOL_VERSION};
 use aerie_store::Store;
@@ -79,19 +79,30 @@ const DRAIN_POLL: Duration = Duration::from_millis(100);
 static FILE_CHANNELS: OnceLock<Mutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<String>>>> =
     OnceLock::new();
 
-/// The pending file results, by request identifier.
-/// One waiting file request: the machine it went to and its answer channel.
-type PendingFileResults =
-    Mutex<HashMap<RequestId, (String, tokio::sync::oneshot::Sender<FileResult>)>>;
+/// One waiting request: the machine it went to and its answer channel.
+type PendingAnswers<T> = Mutex<HashMap<RequestId, (String, tokio::sync::oneshot::Sender<T>)>>;
 
-static FILE_RESULTS: OnceLock<PendingFileResults> = OnceLock::new();
+static FILE_RESULTS: OnceLock<PendingAnswers<FileResult>> = OnceLock::new();
 
 fn file_channels() -> &'static Mutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<String>>> {
     FILE_CHANNELS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn file_results() -> &'static PendingFileResults {
+fn file_results() -> &'static PendingAnswers<FileResult> {
     FILE_RESULTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// How long the hub waits for a container answer from an agent.
+///
+/// A start runs the runtime and waits for it to write the container's identifier, so this is longer
+/// than the file timeout: a slow image pull is a start that is working, not a machine that is gone.
+const CONTAINER_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The pending container answers, by request identifier.
+static CONTAINER_RESULTS: OnceLock<PendingAnswers<ContainerResult>> = OnceLock::new();
+
+fn container_results() -> &'static PendingAnswers<ContainerResult> {
+    CONTAINER_RESULTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// One event from a live terminal.
@@ -715,33 +726,78 @@ pub async fn file_request(
     payload: Payload,
     request: RequestId,
 ) -> Result<FileResult> {
-    let (sender, receiver) = tokio::sync::oneshot::channel();
-    file_results()
-        .lock()
-        .map_err(|_| AerieError::Internal("the file result map lock".to_owned()))?
-        .insert(request, (machine.to_owned(), sender));
+    request_answer(
+        machine,
+        payload,
+        request,
+        file_results(),
+        FILE_TIMEOUT,
+        "file request",
+    )
+    .await
+}
 
+/// Sends one container start, stop, or check to a live machine and waits for the result.
+///
+/// The answer is accepted only from the machine the request went to, so one host cannot answer for
+/// another host's computer.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when the machine has no open session, [`AerieError::Busy`] when
+/// the agent does not answer within [`CONTAINER_TIMEOUT`], and a protocol error when the frame cannot
+/// be sent.
+pub async fn container_request(
+    machine: &str,
+    payload: Payload,
+    request: RequestId,
+) -> Result<ContainerResult> {
+    request_answer(
+        machine,
+        payload,
+        request,
+        container_results(),
+        CONTAINER_TIMEOUT,
+        "container request",
+    )
+    .await
+}
+
+/// Sends one request and waits for the answer another task delivers.
+async fn request_answer<T: Send + 'static>(
+    machine: &str,
+    payload: Payload,
+    request: RequestId,
+    pending: &'static PendingAnswers<T>,
+    timeout: Duration,
+    what: &str,
+) -> Result<T> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    pending
+        .lock()
+        .map_err(|_| AerieError::Internal("the pending answer map lock".to_owned()))?
+        .insert(request, (machine.to_owned(), sender));
     let outcome = send_to_machine(machine, payload, request).await;
     let answer = match outcome {
-        Ok(()) => tokio::time::timeout(FILE_TIMEOUT, receiver).await,
+        Ok(()) => tokio::time::timeout(timeout, receiver).await,
         Err(error) => {
-            if let Ok(mut pending) = file_results().lock() {
+            if let Ok(mut pending) = pending.lock() {
                 pending.remove(&request);
             }
             return Err(error);
         }
     };
-    if let Ok(mut pending) = file_results().lock() {
+    if let Ok(mut pending) = pending.lock() {
         pending.remove(&request);
     }
     match answer {
         Ok(Ok(result)) => Ok(result),
-        Ok(Err(_)) => Err(AerieError::Protocol(
-            "the file result channel closed".to_owned(),
-        )),
+        Ok(Err(_)) => Err(AerieError::Protocol(format!(
+            "the {what} answer channel closed"
+        ))),
         Err(_) => Err(AerieError::Busy(format!(
-            "the machine {machine} did not answer the file request in {} seconds",
-            FILE_TIMEOUT.as_secs()
+            "the machine {machine} did not answer the {what} in {} seconds",
+            timeout.as_secs()
         ))),
     }
 }
@@ -769,29 +825,54 @@ async fn send_to_machine(machine: &str, payload: Payload, request: RequestId) ->
         .map_err(|_| AerieError::Protocol(format!("the session of the machine {machine} closed")))
 }
 
-/// Hands one file result to the task that waits for it.
-fn on_file_result(result: &FileResult, machine_id: &str) {
-    let sender = file_results().lock().ok().and_then(|mut pending| {
-        let owner = pending.get(&result.request).map(|(owner, _)| owner.clone());
+/// Hands one answer to the task that waits for it.
+///
+/// A request that this session was not given is either late or from a machine answering for another
+/// machine's work, and either way it is not delivered.
+fn deliver<T>(
+    pending: &PendingAnswers<T>,
+    request: RequestId,
+    result: T,
+    machine_id: &str,
+    what: &str,
+) {
+    let sender = pending.lock().ok().and_then(|mut pending| {
+        let owner = pending.get(&request).map(|(owner, _)| owner.clone());
         match owner {
-            Some(owner) if owner == machine_id => pending.remove(&result.request),
+            Some(owner) if owner == machine_id => pending.remove(&request),
             _ => None,
         }
     });
     match sender {
         Some((_, sender)) => {
-            let _ = sender.send(result.clone());
+            let _ = sender.send(result);
         }
         None => {
-            // A result for a request this session was not given is either late
-            // or from a machine that is answering for another machine's file.
             tracing::warn!(
-                request_id = %result.request,
+                request_id = %request,
                 machine_id = %machine_id,
-                "unexpected file result; dropped"
+                "unexpected {what} result; dropped"
             );
         }
     }
+}
+
+/// Hands one file result to the task that waits for it.
+fn on_file_result(result: FileResult, machine_id: &str) {
+    let request = result.request;
+    deliver(file_results(), request, result, machine_id, "file");
+}
+
+/// Hands one container result to the task that waits for it.
+fn on_container_result(result: ContainerResult, machine_id: &str) {
+    let request = result.request;
+    deliver(
+        container_results(),
+        request,
+        result,
+        machine_id,
+        "container",
+    );
 }
 
 /// The state that a connection needs.
@@ -1401,7 +1482,10 @@ where
                                 on_exit(context, handle, &exit).await?;
                             }
                             Payload::FileResult(result) => {
-                                on_file_result(&result, &handle.machine_id);
+                                on_file_result(result, &handle.machine_id);
+                            }
+                            Payload::ContainerResult(result) => {
+                                on_container_result(result, &handle.machine_id);
                             }
                             Payload::PtyOpened(opened) => {
                                 on_pty_opened(&opened, &handle.machine_id);
