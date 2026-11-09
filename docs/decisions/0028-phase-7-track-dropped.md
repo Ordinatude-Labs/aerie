@@ -1,6 +1,9 @@
 # 0028: The Phase 7 optional track is dropped for this version
 
-Status: accepted. This record closes a track and carries no code.
+Status: accepted, and **superseded in part** by [ADR 0047](0047-phase-7-is-resumed.md) on
+2026-11-09: the owner resumed the track. The refusals in this record — no squad page for a solo
+user, no second way to write a bot row, no change to the container or the gate, no mobile track —
+still stand, and the text below is unchanged. This record closes a track and carries no code.
 
 Parent: [docs/README.md](../README.md).
 

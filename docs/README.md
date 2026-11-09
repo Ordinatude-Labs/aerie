@@ -79,15 +79,15 @@ This folder is the design source of record. A code change that alters behaviour 
 | Document | Purpose |
 |---|---|
 | [scheduling-and-triggers.md](features/scheduling-and-triggers.md) | Schedules and event triggers. |
-| [agent-messaging.md](features/agent-messaging.md) | Agent-to-agent messages and human relay. |
-| [squads.md](features/squads.md) | Role bots in a shared workspace. Not built; Phase 7 is dropped. |
+| [agent-messaging.md](features/agent-messaging.md) | Agent-to-agent messages and human relay. The mailbox is built (direct and human only); squads, roles and broadcast are not, because there are no squads yet. |
+| [squads.md](features/squads.md) | Role bots in a shared workspace. Resumed by [ADR 0047](decisions/0047-phase-7-is-resumed.md); the profile is the first slice. |
 | [signed-transfers.md](features/signed-transfers.md) | Signed file transfer between machines. |
 | [updates.md](features/updates.md) | Signed releases, canary, rollback. |
 | [desktop-containers.md](features/desktop-containers.md) | Headless Linux desktop and user takeover. |
 | [resource-broker.md](features/resource-broker.md) | Cross-machine resource discovery and grants. |
 | [mobile.md](features/mobile.md) | Why the mobile track is dropped, and what a phone user gets instead. |
 | [assistant-actions.md](features/assistant-actions.md) | Email, calendar, scheduling, reservations. |
-| [memory.md](features/memory.md) | Long-term memory with citations. Not built; Phase 7 is dropped. |
+| [memory.md](features/memory.md) | Long-term memory with citations. Built as far as the store, the tools and the switch: no embeddings, no window list, no expiry sweep yet. |
 | [notifications.md](features/notifications.md) | Escalation and human handoff. |
 | [governance.md](features/governance.md) | Versioned policy, replay, audit export. |
 | [workspace-hygiene.md](features/workspace-hygiene.md) | Disk and context pressure, cleanup, compaction. |
@@ -110,6 +110,7 @@ This folder is the design source of record. A code change that alters behaviour 
 | [schedules.md](operations/schedules.md) | Interval schedules: what fires, what the approval gate still stops, and what is not built. |
 | [tools.md](operations/tools.md) | What the assistant can do, what each tool will not do, the four answers to a privilege card, and what a grant binds to. |
 | [memory.md](operations/memory.md) | Long-term memory: the five kinds, the five scopes, the source on every entry, redaction before storage, and the per-conversation switch that keeps memory out of a provider. |
+| [messaging.md](operations/messaging.md) | The mailbox: the envelope a message carries, idempotency on its identifier, the body limit and secret scan, who may write `origin`, and what a message cannot do. |
 | [projects.md](operations/projects.md) | A project: the repository it names, its daily budget, the `402` when the budget is spent, and the attribution both API modes make. |
 | [connecting-a-client.md](operations/connecting-a-client.md) | The base URL, the key, the model, and the three places where the OpenAI-compatible surface is narrower than OpenAI's. |
 | [windows-installer.md](operations/windows-installer.md) | The Windows installer: what it does, how to build it in a container, and how to sign it. |

@@ -52,6 +52,7 @@ An ADR records one decision, its context, and its consequences. A decision that 
 | [0044](0044-the-assistant-acts-through-gated-tools.md) | The assistant acts through gated tools, and a privilege is granted once, for a session, or always | accepted |
 | [0045](0045-the-assistant-works-in-its-own-container.md) | The assistant works in its own container, and the host is a privilege | accepted |
 | [0046](0046-one-mark-and-a-colour-per-bot.md) | One mark, and a colour per bot | accepted |
+| [0047](0047-phase-7-is-resumed.md) | The Phase 7 track is resumed | accepted |
 
 ## Format
 
