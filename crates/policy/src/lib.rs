@@ -14,6 +14,7 @@
 //! - [`paths`]: protected paths, persistence paths, and root containment.
 //! - [`action`]: the canonical action descriptor and its hash.
 //! - [`grant`]: the signed, single-use approval grant.
+//! - [`tools`]: the risk class of each tool the assistant may call.
 //! - [`bundle`]: a versioned policy bundle with a content hash.
 
 #![cfg_attr(
@@ -32,6 +33,7 @@ pub mod hmac;
 pub mod mode;
 pub mod paths;
 pub mod risk;
+pub mod tools;
 
 pub use action::{ActionDescriptor, NetworkPolicy};
 pub use bundle::PolicyBundle;

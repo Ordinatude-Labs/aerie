@@ -1,0 +1,144 @@
+//! The risk class of each tool the assistant may call.
+//!
+//! A tool is not a command, so the argv classifier cannot answer for it: `read_file` and `run` are two
+//! names with very different consequences, and a class has to be attached to the **name**. This is that
+//! table, in one place, because a class that lived in the catalogue, the executor and the audit
+//! separately would be three answers to one question.
+//!
+//! The rule behind the table is ADR 0044's: an action a **model** proposes is never self-authorising.
+//!
+//!   * **R0** — reading inside the bot's own container or workspace. Nothing outside it is touched.
+//!   * **R1** — writing inside the workspace, or running a command in the container. The container is
+//!     the boundary (ADR 0045), so these are the ordinary work and need no card.
+//!   * **R2** — anything that leaves that boundary: a command on the host, a scheduled task that will
+//!     run with nobody watching. These are asked about, whatever the bot's preference says about
+//!     asking in general.
+//!
+//! A tool this table does not know is **R2**, not R0: an unknown name is a name nobody has thought
+//! about, and the safe direction for a thing nobody has thought about is to ask.
+
+use crate::risk::RiskClass;
+
+/// Returns the risk class of one tool.
+///
+/// # Examples
+///
+/// ```
+/// use aerie_policy::tools::{risk_of, Why};
+/// let why = risk_of("run_host");
+/// assert_eq!(why.class, aerie_policy::RiskClass::R2);
+/// assert!(why.reason.contains("this machine"));
+/// ```
+#[must_use]
+pub fn risk_of(tool: &str) -> Why {
+    match tool {
+        // Inside the bot's own workspace, which is the one directory it was given.
+        "read_file" | "list_files" => Why {
+            class: RiskClass::R0,
+            reason: "reads inside the bot's workspace",
+        },
+        // Inside the workspace, or inside the container: both are the bot's own box.
+        "write_file" => Why {
+            class: RiskClass::R1,
+            reason: "writes inside the bot's workspace",
+        },
+        "run" => Why {
+            class: RiskClass::R1,
+            reason: "runs in the bot's own container",
+        },
+        // Outside the box, and work that runs with nobody watching.
+        "run_host" => Why {
+            class: RiskClass::R2,
+            reason: "runs on this machine, outside the bot's container",
+        },
+        "schedule_create" => Why {
+            class: RiskClass::R2,
+            reason: "creates work that runs later with nobody watching",
+        },
+        // Reading the schedule list is a read of the bot's own rows.
+        "schedule_list" => Why {
+            class: RiskClass::R0,
+            reason: "reads the bot's own scheduled tasks",
+        },
+        _ => Why {
+            class: RiskClass::R2,
+            reason: "is not a tool this policy knows, and a name nobody has classified is asked about",
+        },
+    }
+}
+
+/// A risk class and the sentence that explains it.
+///
+/// The sentence is not decoration: a refusal that names **which argument** made an action R2 is the
+/// difference between a person who can fix the request and one who gives up. It is what the card and
+/// the audit row carry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Why {
+    /// The class.
+    pub class: RiskClass,
+    /// Why, in words a person reads.
+    pub reason: &'static str,
+}
+
+impl Why {
+    /// Returns true when this class is asked about whatever the bot's preference says.
+    ///
+    /// A bot in full permissions answers its own *requests*; it does not answer for R2. The owner's mode
+    /// is about the container's ordinary work, and widening it to cover the host would make the mode
+    /// mean "no gate at all", which is not what it says.
+    #[must_use]
+    pub fn needs_a_person(self) -> bool {
+        self.class >= RiskClass::R2
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_tool_the_catalogue_offers_has_a_class_and_a_sentence() {
+        // The names the hub offers. A test rather than a comment, because a tool added to the catalogue
+        // and left out of this table would be R2 by default — safe, and wrong in a way nobody notices
+        // until a card appears for a file read.
+        for (tool, class) in [
+            ("read_file", RiskClass::R0),
+            ("list_files", RiskClass::R0),
+            ("schedule_list", RiskClass::R0),
+            ("write_file", RiskClass::R1),
+            ("run", RiskClass::R1),
+            ("run_host", RiskClass::R2),
+            ("schedule_create", RiskClass::R2),
+        ] {
+            let why = risk_of(tool);
+            assert_eq!(why.class, class, "{tool}");
+            assert!(!why.reason.is_empty(), "{tool} says why");
+        }
+    }
+
+    #[test]
+    fn a_name_nobody_classified_is_asked_about_rather_than_assumed_safe() {
+        let unknown = risk_of("delete_everything");
+        assert_eq!(unknown.class, RiskClass::R2);
+        assert!(unknown.reason.contains("nobody has classified"));
+        assert!(unknown.needs_a_person());
+    }
+
+    #[test]
+    fn only_the_two_that_leave_the_box_need_a_person() {
+        // This is the line ADR 0045 draws: the container is the boundary, so what happens inside it is
+        // ordinary work and what leaves it is a privilege.
+        for tool in [
+            "read_file",
+            "list_files",
+            "write_file",
+            "run",
+            "schedule_list",
+        ] {
+            assert!(!risk_of(tool).needs_a_person(), "{tool} is inside the box");
+        }
+        for tool in ["run_host", "schedule_create"] {
+            assert!(risk_of(tool).needs_a_person(), "{tool} leaves it");
+        }
+    }
+}

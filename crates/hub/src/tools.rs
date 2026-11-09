@@ -98,9 +98,19 @@ impl Outcome {
     }
 
     /// Returns the outcome with a named risk class.
+    ///
+    /// A class that is already set is never lowered: the gate sets R2 for a host call before the
+    /// executor sees it, and a tool's own R1 must not overwrite that.
     #[must_use]
     pub fn with_risk(mut self, risk: impl Into<String>) -> Self {
-        self.risk = risk.into();
+        let asked = risk.into();
+        let higher = match (self.risk.as_str(), asked.as_str()) {
+            ("R3", _) | (_, "R3") => "R3",
+            ("R2", _) | (_, "R2") => "R2",
+            ("R1", _) | (_, "R1") => "R1",
+            _ => "R0",
+        };
+        self.risk = higher.to_owned();
         self
     }
 }
@@ -171,6 +181,53 @@ pub fn catalogue() -> Vec<ToolSpec> {
                     }
                 },
                 "required": ["argv"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: "schedule_create".to_owned(),
+            description: "Create a scheduled task at the person's request: a command that runs on its \
+                          own, in this bot's workspace, every so often or once. It needs the person's \
+                          permission, because work that runs while nobody is watching is not \
+                          something to start by accident."
+                .to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "What to call it, as one word or a short phrase."
+                    },
+                    "argv": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "The command and its arguments, as separate strings."
+                    },
+                    "every_secs": {
+                        "type": "integer",
+                        "description": "Run every this many seconds. 60 is the smallest interval."
+                    },
+                    "once": {
+                        "type": "boolean",
+                        "description": "Run once instead of every interval. Needs `after_secs`."
+                    },
+                    "after_secs": {
+                        "type": "integer",
+                        "description": "How long to wait before the first (or only) run."
+                    }
+                },
+                "required": ["name", "argv"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: "schedule_list".to_owned(),
+            description: "List the scheduled tasks this bot has in its workspace, with when each \
+                          fires and whether it is on."
+                .to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {},
                 "additionalProperties": false
             }),
         },
@@ -309,6 +366,191 @@ impl Admin {
         match argv_of(arguments) {
             Ok(words) => self.run_words(words).await,
             Err(refusal) => refusal,
+        }
+    }
+
+    /// Lists one directory of the bot's workspace, through the container.
+    ///
+    /// It runs the box's own `ls`, rather than asking the agent for a listing: the agent protocol has a
+    /// read, a write and a result, and no listing request, and inventing a fourth message for one tool is
+    /// a bigger change than the tool is worth. The cost is stated rather than hidden — an image without
+    /// `ls` answers "not found", and the model is told that instead of being handed an empty list that
+    /// looks like an empty directory.
+    async fn list(&self, arguments: &serde_json::Value) -> Outcome {
+        let path = arguments["path"].as_str().unwrap_or_default();
+        // The path is checked here and again by the container's working directory: `..` cannot be
+        // spelled, and the directory listed is always inside the workspace.
+        let directory = match self.resolve(if path.trim().is_empty() { "." } else { path }) {
+            Ok(directory) => directory,
+            Err(reason) => return Outcome::refused(reason),
+        };
+        let relative = directory
+            .strip_prefix(&self.workspace)
+            .unwrap_or(&directory)
+            .display()
+            .to_string();
+        let target = if relative.is_empty() {
+            ".".to_owned()
+        } else {
+            relative
+        };
+        let outcome = self
+            .run_words(vec![
+                "ls".to_owned(),
+                "-1A".to_owned(),
+                "--".to_owned(),
+                target,
+            ])
+            .await;
+        if outcome.decision == Decision::Allowed && outcome.content.contains("exit 0") {
+            // The listing without the exit line: the model asked what is there, not how it ended.
+            return Outcome {
+                content: cap(outcome
+                    .content
+                    .lines()
+                    .filter(|line| !line.starts_with("exit "))
+                    .collect::<Vec<_>>()
+                    .join("\n")),
+                decision: Decision::Allowed,
+                risk: String::new(),
+            };
+        }
+        // A failure is the box's own answer. An image without `ls` says so rather than handing back an
+        // empty list that looks like an empty directory.
+        if outcome.content.contains("exit 127") {
+            return Outcome {
+                content: format!(
+                    "the bot's image has no `ls`, so the listing could not be made: {}",
+                    outcome.content
+                ),
+                decision: outcome.decision,
+                risk: outcome.risk,
+            };
+        }
+        outcome
+    }
+
+    /// Creates a scheduled task at the person's request, through the gate.
+    ///
+    /// A schedule is work that runs later with nobody watching, which is the one kind of action a model
+    /// must never start on its own — so it is asked about exactly as a host command is: a standing
+    /// grant, a session grant, the bot's own preference, and otherwise a card.
+    async fn schedule_create(&self, arguments: &serde_json::Value) -> Outcome {
+        let Some(gate) = self.gate.as_ref() else {
+            return Outcome::refused(
+                "this hub has no store to record a permission in, so a schedule cannot be created",
+            );
+        };
+        let Some(name) = arguments["name"].as_str().map(str::trim) else {
+            return Outcome::refused("schedule_create needs `name`");
+        };
+        let name = slug_or(name);
+        let words = match argv_of(arguments) {
+            Ok(words) => words,
+            Err(refusal) => return refusal,
+        };
+        let once = arguments["once"].as_bool().unwrap_or(false);
+        let every = arguments["every_secs"].as_i64().unwrap_or(3600).max(60);
+        let after = arguments["after_secs"].as_i64().unwrap_or(every).max(60);
+        let action = serde_json::json!({
+            "tool": "schedule_create",
+            "name": name,
+            "argv": words,
+            "every_secs": if once { 0 } else { every },
+        });
+        match gate
+            .decide(
+                &ToolCall {
+                    id: String::new(),
+                    name: "schedule_create".to_owned(),
+                    arguments: action.to_string(),
+                },
+                &action,
+            )
+            .await
+        {
+            Outcome {
+                decision: Decision::Allowed,
+                ..
+            } => {}
+            refused => return refused,
+        }
+        let now = aerie_core::now_unix();
+        let spec = aerie_store::schedules::Spec::Every {
+            interval_secs: every,
+        };
+        match aerie_store::schedules::create(
+            &gate.pool,
+            &aerie_store::schedules::NewSchedule {
+                name: &name,
+                bot: &gate.subject,
+                machine_id: None,
+                argv: &words,
+                cwd: &self.workspace.display().to_string(),
+                spec,
+                window: aerie_store::schedules::Window::default(),
+                next_run_at: now + after,
+                // In the bot's container: a scheduled task is the bot working, and the container is
+                // where its work happens (ADR 0045).
+                container: (!self.image.is_empty()).then_some(self.image.as_str()),
+                max_runs: once.then_some(1),
+                missed_run: "skip",
+            },
+        )
+        .await
+        {
+            Ok(_) => Outcome::ran(format!(
+                "created {name}: `{}` {} in {}",
+                words.join(" "),
+                if once {
+                    format!("once, in {}s", after)
+                } else {
+                    format!("every {}s", every)
+                },
+                self.workspace.display()
+            )),
+            Err(error) => Outcome::refused(error.message().to_owned()),
+        }
+    }
+
+    /// Lists this bot's scheduled tasks.
+    async fn schedule_list(&self) -> Outcome {
+        let Some(gate) = self.gate.as_ref() else {
+            return Outcome::refused("this hub has no store to read schedules from");
+        };
+        match aerie_store::schedules::list(&gate.pool).await {
+            Ok(rows) => {
+                let mine: Vec<String> = rows
+                    .iter()
+                    .filter(|row| row.bot == gate.subject)
+                    .map(|row| {
+                        format!(
+                            "{}: `{}` — {} — {}",
+                            row.name,
+                            row.argv.join(" "),
+                            match &row.spec {
+                                aerie_store::schedules::Spec::Every { interval_secs } => {
+                                    format!("every {interval_secs}s")
+                                }
+                                aerie_store::schedules::Spec::Cron { text, timezone } => {
+                                    format!("cron {text} ({timezone})")
+                                }
+                            },
+                            if row.state == "active" {
+                                "on"
+                            } else {
+                                &row.state
+                            }
+                        )
+                    })
+                    .collect();
+                if mine.is_empty() {
+                    Outcome::ran("no scheduled tasks")
+                } else {
+                    Outcome::ran(mine.join("\n"))
+                }
+            }
+            Err(error) => Outcome::refused(error.message().to_owned()),
         }
     }
 
@@ -598,6 +840,17 @@ impl Gate {
     }
 }
 
+/// Turns a model's name for a schedule into one a route can carry: lower case, and anything that is not
+/// a letter, a digit, `-` or `_` becomes `-`.
+fn slug_or(name: &str) -> String {
+    let slug = aerie_store::bots::slug(name);
+    if slug.is_empty() {
+        "task".to_owned()
+    } else {
+        slug
+    }
+}
+
 /// Reads an argv out of a call's arguments, or refuses with the sentence the model reads.
 fn argv_of(arguments: &serde_json::Value) -> std::result::Result<Vec<String>, Outcome> {
     let Some(argv) = arguments["argv"].as_array() else {
@@ -713,6 +966,18 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
 
 impl Executor for Admin {
     async fn run(&self, call: &ToolCall) -> Outcome {
+        // The class comes from the tool's **name**, not from its arguments: `read_file` and `run` are
+        // two names with very different consequences, and the argv classifier has nothing to say about
+        // a name. An outcome that already carries one (the gate sets R2) keeps it — it cannot be lower.
+        let why = aerie_policy::tools::risk_of(&call.name);
+        let outcome = self.dispatch(call).await;
+        outcome.with_risk(why.class.as_str())
+    }
+}
+
+impl Admin {
+    /// Runs one call by name, after the class has been attached.
+    async fn dispatch(&self, call: &ToolCall) -> Outcome {
         let arguments: serde_json::Value = match serde_json::from_str(&call.arguments) {
             Ok(value) => value,
             Err(error) => {
@@ -727,13 +992,12 @@ impl Executor for Admin {
             "read_file" => self.read(&arguments).await,
             "write_file" => self.write(&arguments).await,
             "run_host" => self.run_on_host(&arguments).await,
+            "schedule_create" => self.schedule_create(&arguments).await,
+            "schedule_list" => self.schedule_list().await,
             // Listing is a second request shape on the wire, and pretending otherwise by running
             // `ls` would give the model an answer it cannot rely on. Refused in a sentence until the
             // protocol has it.
-            "list_files" => Outcome::refused(
-                "list_files is not implemented yet: this build can read, write and run, and the \
-                 file listing needs a request the agent protocol does not have",
-            ),
+            "list_files" => self.list(&arguments).await,
             other => Outcome::refused(format!(
                 "{other:?} is not a tool this build offers; the catalogue is {}",
                 catalogue()
@@ -1165,6 +1429,125 @@ mod tests {
         assert_eq!(ids[MAX_PARALLEL], format!("c{MAX_PARALLEL}"));
     }
 
+    #[tokio::test]
+    async fn a_schedule_is_created_at_a_persons_request_and_never_on_the_models_own() {
+        // A schedule is work that runs later with nobody watching, so it is asked about exactly as a
+        // host command is: nothing has been granted, so the call parks on a card, and the answer is
+        // what decides whether the row exists.
+        let dir = tempfile::tempdir().unwrap();
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let bot = aerie_store::bots::default_bot(store.pool()).await.unwrap();
+        let listener = serve_fake_admin(
+            dir.path(),
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        );
+        let mut admin = admin(dir.path());
+        admin.gate = Some(Gate {
+            subject: bot.name.clone(),
+            pool: store.pool().clone(),
+            patience: std::time::Duration::from_secs(20),
+        });
+        let call = ToolCall {
+            id: "c1".to_owned(),
+            name: "schedule_create".to_owned(),
+            arguments: serde_json::json!({
+                "name": "Nightly Check",
+                "argv": ["cargo", "test"],
+                "every_secs": 3600
+            })
+            .to_string(),
+        };
+
+        // Nothing granted: it parks, and nothing is written while it waits.
+        let executor = admin.clone_for_test();
+        let waiting = tokio::spawn(async move { Executor::run(&executor, &call).await });
+        let id = wait_for_request(store.pool()).await;
+        assert!(
+            aerie_store::schedules::list(store.pool())
+                .await
+                .unwrap()
+                .is_empty(),
+            "a schedule that is waiting for an answer does not exist yet"
+        );
+        aerie_store::privileges::decide(
+            store.pool(),
+            &id,
+            aerie_store::privileges::Answer::Always,
+            "owner",
+        )
+        .await
+        .unwrap();
+        let allowed = waiting.await.unwrap();
+        listener.abort();
+        assert_eq!(allowed.decision, Decision::Allowed, "{:?}", allowed.content);
+
+        let rows = aerie_store::schedules::list(store.pool()).await.unwrap();
+        assert_eq!(rows.len(), 1, "one schedule");
+        let row = &rows[0];
+        assert_eq!(
+            row.name, "nightly-check",
+            "the name is a slug a route can carry"
+        );
+        assert_eq!(row.bot, bot.name);
+        assert_eq!(row.argv, vec!["cargo".to_owned(), "test".to_owned()]);
+        assert_eq!(row.state, "active");
+
+        // And the bot can read back what it made.
+        let listed = Executor::run(
+            &admin,
+            &ToolCall {
+                id: "c2".to_owned(),
+                name: "schedule_list".to_owned(),
+                arguments: "{}".to_owned(),
+            },
+        )
+        .await;
+        assert_eq!(listed.decision, Decision::Allowed);
+        assert!(
+            listed.content.contains("nightly-check"),
+            "{}",
+            listed.content
+        );
+        assert!(listed.content.contains("cargo test"), "{}", listed.content);
+
+        // A refusal creates nothing.
+        let refused_call = ToolCall {
+            id: "c3".to_owned(),
+            name: "schedule_create".to_owned(),
+            arguments: serde_json::json!({
+                "name": "Hourly",
+                "argv": ["rm", "-rf", "/tmp/x"],
+                "every_secs": 3600
+            })
+            .to_string(),
+        };
+        let executor = admin.clone_for_test();
+        let waiting = tokio::spawn(async move { Executor::run(&executor, &refused_call).await });
+        let id = wait_for_request(store.pool()).await;
+        aerie_store::privileges::decide(
+            store.pool(),
+            &id,
+            aerie_store::privileges::Answer::Refused,
+            "owner",
+        )
+        .await
+        .unwrap();
+        let refused = waiting.await.unwrap();
+        assert_eq!(refused.decision, Decision::Refused);
+        assert_eq!(
+            aerie_store::schedules::list(store.pool())
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "the refusal left the one schedule and added none"
+        );
+        store.close().await;
+    }
+
     #[test]
     fn every_offered_tool_names_itself_and_what_it_touches() {
         // The description is the model's whole instruction for choosing, so a tool with no schema or
@@ -1173,14 +1556,22 @@ mod tests {
         let tools = catalogue();
         assert_eq!(
             tools.len(),
-            5,
-            "four in the container, and one on this machine"
+            7,
+            "four in the container, one on this machine, and two that schedule work"
         );
         let mut names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
         names.sort_unstable();
         assert_eq!(
             names,
-            vec!["list_files", "read_file", "run", "run_host", "write_file"]
+            vec![
+                "list_files",
+                "read_file",
+                "run",
+                "run_host",
+                "schedule_create",
+                "schedule_list",
+                "write_file"
+            ]
         );
         for tool in &tools {
             assert!(!tool.description.is_empty(), "{} is described", tool.name);
@@ -1199,8 +1590,11 @@ mod tests {
                 tool.description
             );
             assert_eq!(tool.parameters["type"], "object", "{}", tool.name);
+            // A tool with nothing to require says so by having no `required` key at all, which is
+            // different from a schema that forgot one.
+            let takes_nothing = matches!(tool.name.as_str(), "list_files" | "schedule_list");
             assert!(
-                tool.parameters.get("required").is_some() || tool.name == "list_files",
+                tool.parameters.get("required").is_some() || takes_nothing,
                 "{} names its required arguments",
                 tool.name
             );

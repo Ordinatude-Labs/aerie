@@ -1,0 +1,102 @@
+# Tools
+
+What the assistant can do, what it will not do, and what a person is asked about.
+
+The decision is [ADR 0044](../decisions/0044-the-assistant-acts-through-gated-tools.md); where the work
+happens is [ADR 0045](../decisions/0045-the-assistant-works-in-its-own-container.md).
+
+## The rule
+
+**An action a model proposes is never self-authorising.** The model can ask for anything; the hub decides
+what runs. Three statements, and everything below follows from them:
+
+1. **The container is the boundary.** A bot works in its own container, on one directory of this machine.
+   What happens inside that box is ordinary work and raises no card — a hundred commands do not ask a
+   hundred times.
+2. **Leaving the box is a privilege.** A command on this machine, or work that will run later with nobody
+   watching, is asked about: a card with the exact action on it, answered once, for the session, always,
+   or refused.
+3. **A refusal is an answer to the model.** It is one sentence in a `Tool` message, so the model can adapt
+   instead of retrying the same thing. It is never an end of the conversation.
+
+## The tools
+
+| Tool | Where it acts | Risk | Asked about |
+| --- | --- | --- | --- |
+| `read_file` | A file in the bot's workspace | R0 | no |
+| `list_files` | A directory in the bot's workspace | R0 | no |
+| `schedule_list` | The bot's own scheduled tasks | R0 | no |
+| `write_file` | A file in the bot's workspace | R1 | no |
+| `run` | A command in the bot's container | R1 | no |
+| `run_host` | A command on this machine | R2 | **yes** |
+| `schedule_create` | A task that will run later | R2 | **yes** |
+
+The table is `aerie_policy::tools::risk_of`, in code, and a test asserts that every name the catalogue
+offers has a class and a sentence. A name the table does not know is **R2**: an unclassified tool is one
+nobody has thought about, and the safe direction for that is to ask.
+
+### What each one will not do
+
+- **`read_file`, `write_file`, `list_files`** resolve the path inside the bot's workspace first. An
+  absolute path, a `..`, a drive letter or a backslash is refused by name; then the joined path is
+  canonicalised and compared with the canonical workspace, so a symbolic link somebody left in the way is
+  a refusal rather than a door.
+- **`run`** gets the bot's container, with no capabilities, no new privileges, the configured memory, CPU
+  and PID limits, and the network its policy names — `off` unless a person turned it on. The image is the
+  bot's, and the agent refuses one that is not on its allowlist.
+- **`run_host`** runs the job with no container, so it is asked about first. There is no way for the model
+  to answer its own card.
+- **`schedule_create`** writes a schedule for **this bot**, in **its own workspace**, with **its own
+  image**. It cannot schedule work for another bot or another machine, and the schedule appears in the
+  window's Upcoming list as soon as it exists.
+- Nothing here writes a secret, reads one, or can be pointed at one.
+
+## The card
+
+The four answers, and exactly what each one does:
+
+| Answer | What it grants | Where it lives |
+| --- | --- | --- |
+| **Allow once** | This exact action, this time. A single-use grant is **spent** before the call runs, so two calls that race cannot both use it. | The store, as a `once` row |
+| **This session** | This exact action until the hub stops. Gone on restart, and the card comes back. | Memory, in the hub process |
+| **Always** | This exact action until somebody revokes it. | The store, as an `always` row |
+| **Refuse** | Nothing. The model is told in one sentence. | The store, as a `refused` row |
+
+A grant is bound to the **hash of the exact action**, not to a tool and not to a pattern: "allow
+`git status`" is not "allow `git`". The hash is `aerie_store::privileges::action_hash` over the canonical
+JSON of the action, and the same hash is in the audit row.
+
+**Settings lists every grant that stands**, with the promise it makes and the way out of it. A session
+grant says "until this hub stops", because that is a different promise from "always".
+
+**No default and no timeout.** A card that expired into "allow" would be a permission nobody gave; a card
+nobody answers is refused, with a sentence saying so, after five minutes.
+
+## The audit
+
+One row per call: the tool, the hash of the action, the risk class, the decision, and **the length of the
+result**. Never the result itself — a tool's output can be a file's contents, and the chain is a record of
+what happened, not a copy of what was read.
+
+A failure to write the row is logged loudly and does not stop the turn: the call has already happened, so
+stopping would leave the model with no result and the person with no explanation.
+
+## Full permissions
+
+A bot can be set to answer its own requests — the **Allow all** control beside the model picker, saved as
+the bot's preference and always shown. It is a preference and not a grant:
+
+- it answers the *card*, never a **refusal**: what the policy refuses stays refused;
+- it never writes a standing grant, so turning it off leaves nothing behind;
+- it does not open the network, the sandbox, or the container;
+- every call it allows is recorded as allowed.
+
+## What is not built
+
+- **`list_files` runs the box's own `ls`.** The agent protocol has a read, a write and a result, and no
+  listing request; inventing a fourth message for one tool is a bigger change than the tool is worth. The
+  cost is stated rather than hidden: an image without `ls` answers "not found", and the model is told
+  that instead of being handed an empty list that looks like an empty directory.
+- **A network allowlist for a container.** A container has no interface or the machine's own; "these three
+  hosts" is a rule a namespace inside the container would have to make. Asking for it is refused, in a
+  sentence naming the two that work.

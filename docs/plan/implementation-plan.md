@@ -4525,6 +4525,9 @@ notification channel, and where fuzzing runs — are decided in
 | 311 | A container was pinned to `--network none` at launch: a bot could be given a policy and the container ignored it, so the assistant could never install a dependency. | Built: the container takes the job's policy — `none` gives `--network none`, the machine's own egress gives no flag at all, and `Hub`/`Allowlist` are refused in the container rather than widened. The wide choice is `jobs.network_egress` (migration `0114`) because `network_policy` is checked against three words and SQLite cannot widen a CHECK. `aerie-hub run --network` exposes it. Proved by `scripts/container-network.sh`, which runs a real container and reads `/proc/net/dev` inside it, and is in the gate. | 7.49.267 |
 | 312 | `job.daemons_killed` named the job that happened to finish last, not the job that leaked the daemon: the sweep takes every daemon no live job accounts for, so the attribution was a guess written into the audit chain. It made the suite fail intermittently when two tests ran at once (issue [#57](https://github.com/Ordinatude-Labs/aerie/issues/57)). | The row now carries the count and no job. The kill is unchanged — a daemon is forbidden by the invariant whether or not the job that made it has finished — and only the claim about whose it was is gone. | 7.49.267 |
 | 313 | Every piece of the tool path was proved on its own and nothing had ever run a tool from a message, so "the assistant acts" was a claim about seams rather than an observation. | `crates/desktop/tests/the_assistant_acts.rs`: a fake model on loopback asks for `read_file`, a real enrolled agent reads a file out of the bot's workspace, and the answer is built out of the result. It asserts that the first request could not have contained the word, that the second carries it as a tool message, and that the audit has a `tool.call` row with no contents in it. | 7.49.268 |
+| 314 | The risk class of a tool existed only in prose: the argv classifier answered for commands, and a tool is a name, so nothing said that `read_file` and `run_host` are different kinds of thing. | `aerie_policy::tools::risk_of` — R0/R1 inside the box, R2 for `run_host` and `schedule_create`, and R2 for any name it does not know — with `needs_a_person`, the class attached to every outcome by the executor, `with_risk` never lowering one, and three tests. | 7.49.269 |
+| 315 | A schedule could only be created from the window, and the owner corrected it: the bot should create one at a person's request. | `schedule_create` and `schedule_list` tools. Creating one goes through the gate — a card, an `always` grant, or a refusal — because work that runs with nobody watching is not started by accident; the schedule belongs to the bot, runs in its own workspace with its own image, and appears in the window's Upcoming list. A test proves a waiting card writes no row, an `always` writes one, and a refusal adds none. | 7.49.269 |
+| 316 | `list_files` was offered and refused in a sentence, because the agent protocol has no listing request. | It runs the box's own `ls` through the container. An image without `ls` answers "exit 127" and that is passed on as itself, not as an empty directory. | 7.49.269 |
 | 263 | A provider's 404 reached the person as `{"detail":"Not Found"}` under their own prompt. | The window read only the OpenAI error shape and printed anything else whole, so a base URL that was missing its prefix produced a body with no sentence in it. Refusals are read by field name, bounded, and a 404 says that a provider's base URL usually ends in /v1. | 7.49.245 |
 | 264 | A peer could be paired by a tailnet address, which stops working when the machine is replaced. | `peer pair` accepted any endpoint, so a peer's identity was an address that Tailscale reassigns. It now requires https and a MagicDNS name, refuses address literals, and checks the name is inside the team's tailnet when one is recorded. | 7.49.245 |
 | 259 | Bots had no row and no surface, so the window's navigation was a set of tabs and a persona could not be named. | The product could not express "a different assistant" and nothing could be listed. `bots` is now a table with a name, a model (empty means the router chooses), instructions, and a switch, read and written from the window and from `aerie-hub bot`. | 7.49.242 |
@@ -12280,6 +12283,40 @@ The conversation is named by the client and the hub has no other name for it: th
 **The meter.** `context` (§7.49.236) could already estimate a conversation and say whether to compact; nothing displayed it. `paint_context` sets `chat-tokens` from `context::tokens` after every turn, and the line turns red at ninety percent of `chat-window` — the threshold at which the store's answer becomes `must`, so the colour and the rule agree. **The window is not stated anywhere yet**, so it defaults to zero and the line shows a count without a percentage. Drawing a percentage against a denominator this build invented would be a number that looks like a measurement and is not one; the honest surface until a model's window is recorded is the count, and the percentage appears by itself once something sets it.
 
 **What the evidence is.** The route has a test that queues two messages, lists them, steers one and reads the state back, and is refused with the two action names when it asks for an action that does not exist. The window's half is compile-checked and its logic is the store's tested logic: there is no automated test for a Slint property, and this build does not claim one. Driving a real window to look at a badge is not evidence that the badge is right; it is a test of the person's patience. The meter's arithmetic is `context`'s, which is tested.
+
+#### 7.49.269 The rules, and a bot that schedules its own work
+
+ADR 0044 has been the decision since the first slice; this is it written down where a person can read it,
+with the parts that are code made code.
+
+**A class per tool name.** The argv classifier answers for commands; a tool is a *name*, and `read_file`
+and `run` are two names with very different consequences. `aerie_policy::tools::risk_of` is the table:
+R0 for reading inside the box, R1 for writing inside it or running in the container, R2 for the two that
+leave the box — `run_host` and `schedule_create` — and **R2 for any name it does not know**, because an
+unclassified tool is one nobody has thought about. A test asserts every name the catalogue offers has a
+class and a sentence, and `needs_a_person` is the line ADR 0045 draws. The executor attaches the class to
+every outcome and the audit carries it; `with_risk` never lowers a class the gate already set.
+
+**Schedules are created by the bot, at a person's request.** The owner's correction: *"The user shouldn't
+create the schedule, the bot should at the user's request."* So `schedule_create` is a tool, not a form —
+and because a schedule is work that runs later with nobody watching, it goes through the **gate** exactly
+as a host command does: a standing grant, a session grant, the bot's preference, and otherwise a card. It
+writes a schedule for **this bot**, in **its own workspace**, with **its own image**, and the window's
+Upcoming list shows it as soon as it exists. `schedule_list` reads them back, and is R0 because it reads
+the bot's own rows.
+
+**`list_files` stopped being a refusal.** It runs the box's own `ls`, because the agent protocol has a
+read, a write and a result and no listing request, and a fourth message for one tool is a bigger change
+than the tool is worth. An image without `ls` answers "exit 127", and that is passed on as "the bot's
+image has no ls" rather than as an empty directory.
+
+**The evidence.** A schedule created through the tool writes no row while the card is waiting, writes one
+after `always`, is listed by `schedule_list`, and a refused card adds nothing. Three tests on the risk
+table, including that an unknown name is R2.
+
+**`docs/operations/tools.md`** is the whole of it in one place: the table, what each tool will not do, the
+four answers and what each one actually grants, how a grant binds to the hash of the exact action, and
+what is deliberately not built.
 
 #### 7.49.268 The assistant acts
 
