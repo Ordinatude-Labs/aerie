@@ -12350,7 +12350,7 @@ absent and no agent process is left.
 
 **Not claimed:** an automated test of the Slint binding. The line is set with
 `window.set_machine_line`, and a Slint property has no headless assertion here; the sentence is
-`machine::line`, which is a pure function with five unit tests, and the binding is compile-checked.
+`machine::line`, which is a pure function with six unit tests, and the binding is compile-checked.
 This build does not claim that driving a real window and reading a label is evidence the sentence is
 right.
 
