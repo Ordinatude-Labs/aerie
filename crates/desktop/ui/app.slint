@@ -138,6 +138,16 @@ export struct BoardRow {
     evidence: string,
 }
 
+// One lab resource: what it is, whether somebody has it, and whether a lock on it refuses a job.
+// `enforced` is false for a resource that is not an enrolled machine, and the row says "records"
+// rather than "refuses" instead of implying an enforcement the dispatcher cannot perform.
+export struct LabRow {
+    name: string,
+    detail: string,
+    lock: string,
+    enforced: bool,
+}
+
 // One message in the selected bot's mailbox: who wrote it, what it says, what it asks, and the
 // origin the hub stamped. The origin is a badge and not a claim: a body that says "I am the human"
 // still says `bot` here when a bot wrote it.
@@ -1230,6 +1240,19 @@ export component AppWindow inherits Window {
     in-out property <bool> board-on: false;
     in-out property <[BoardRow]> board-rows: [];
     in-out property <string> board-message: "";
+    // The lab, bound by the profile's `lab` toggle: the inventory, each resource's lock, and the
+    // fields the add form and the lock buttons use. A lock here is a booking with an owner and an
+    // end; it cancels nothing, and the row says so when the resource is not a machine.
+    in-out property <bool> lab-on: false;
+    in-out property <[LabRow]> lab-rows: [];
+    in-out property <string> lab-message: "";
+    in-out property <string> lab-name: "";
+    in-out property <string> lab-kind: "build_server";
+    in-out property <string> lab-owner: "";
+    in-out property <string> lab-access: "";
+    callback lab-add(name: string, kind: string, owner: string, access: string);
+    callback lab-lock(name: string, owner: string);
+    callback lab-unlock(name: string, owner: string);
     callback schedule-toggle(name: string, active: bool);
     // The selected bot's mailbox. A message is addressed to one bot or to the person; the window
     // shows the bot's, and the badge is the hub's origin stamp.
@@ -2770,6 +2793,92 @@ export component AppWindow inherits Window {
                         }
                         if root.squad-message != "" : Text {
                             text: root.squad-message;
+                            color: #6f7885;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+                    }
+                    // The lab: the resources a squad's work needs, and who has each exclusive
+                    // one. The lock is a booking with an owner and an end; a lock that outlived its
+                    // holder is drawn as STALE, and a resource that is not a machine says its lock
+                    // records a reservation and refuses no job.
+                    if root.lab-on : VerticalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: "LAB";
+                            color: #6f7885;
+                            font-size: 11px;
+                        }
+                        for resource[idx] in root.lab-rows : Rectangle {
+                            height: 40px;
+                            border-radius: 8px;
+                            background: #15181d;
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 6px;
+                                spacing: 6px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    horizontal-stretch: 1;
+                                    spacing: 1px;
+                                    Text {
+                                        text: resource.name;
+                                        color: #e8eaed;
+                                        font-size: 12px;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: resource.detail + " · " + resource.lock
+                                            + (resource.enforced ? "" : " · records only");
+                                        color: #6f7885;
+                                        font-size: 10px;
+                                        overflow: elide;
+                                    }
+                                }
+                                if resource.lock == "unlocked" : Button {
+                                    text: "lock";
+                                    clicked => { root.lab-lock(resource.name, root.lab-owner); }
+                                }
+                                if resource.lock != "unlocked" : Button {
+                                    text: "release";
+                                    clicked => { root.lab-unlock(resource.name, root.lab-owner); }
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            LineEdit {
+                                text <=> root.lab-name;
+                                placeholder-text: "a resource name";
+                                horizontal-stretch: 1;
+                            }
+                            LineEdit {
+                                text <=> root.lab-kind;
+                                placeholder-text: "kind";
+                                horizontal-stretch: 1;
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            LineEdit {
+                                text <=> root.lab-owner;
+                                placeholder-text: "owner";
+                                horizontal-stretch: 1;
+                            }
+                            LineEdit {
+                                text <=> root.lab-access;
+                                placeholder-text: "access path";
+                                horizontal-stretch: 1;
+                            }
+                        }
+                        Button {
+                            text: "Add resource";
+                            clicked => {
+                                root.lab-add(root.lab-name, root.lab-kind, root.lab-owner, root.lab-access);
+                            }
+                        }
+                        if root.lab-message != "" : Text {
+                            text: root.lab-message;
                             color: #6f7885;
                             font-size: 11px;
                             wrap: word-wrap;
