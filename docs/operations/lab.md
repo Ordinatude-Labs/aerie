@@ -1,0 +1,169 @@
+# The lab
+
+Status: **partly built** (§7.49.288). The inventory, the labels, the owner, the access path, the
+recorded snapshot baseline, the config hash, the status, and an exclusive lock with a TTL and an owner
+are built. **Snapshot and restore are not built, and neither is deleting a VM.** No hypervisor is
+called from this build, and the section that says so is not a footnote.
+
+The lab is the fifth slice of the resumed Phase 7 track
+([ADR 0047](../decisions/0047-phase-7-is-resumed.md)): the machines, appliances, and directories a
+squad's work needs, and who is using each one.
+
+Parent: [docs/README.md](../README.md).
+
+## Each bullet, and whether it is built
+
+| §7.15 bullet | Built? | Where |
+|---|---|---|
+| Inventory lab resources: build servers, test VMs, appliances, network units, shared directories | **built** | `lab_resources` (migration `0121`); `aerie-hub lab add`, `lab list`; `GET /lab` |
+| Each resource has labels, an owner, an access path, a snapshot baseline, a config hash, and a status | **built** | the same row; labels are normalised and sorted, the baseline is **recorded** and not restorable, the config hash is a value a person typed |
+| Exclusive resources use a lock with a TTL and an owner. No bot runs on a locked resource | **built, with one limit named below** | the lock is a lease row (`leases`, migration `0037`) named `lab:<id>`; the dispatcher and the job queue refuse work for a locked resource that is a machine |
+| Snapshot and restore are `R3`. Deleting a VM, a snapshot, or another user's files is denied by default | **not built; nothing can do it** | there is no VM, snapshot, or delete tool in this build, so nothing is allowed to try. `snapshot_baseline` records a starting point |
+| Access to lab networks goes through the agent on a gateway machine, with the same policy and approvals. Do not store lab credentials in chat or workspace files | **the credential half is built; the gateway half is the existing agent boundary** | a resource holds the **name** of a vault entry (`secret_ref`) and the store refuses anything that looks like a value; lab work runs through the ordinary agent, gate, and approvals |
+| Test evidence is stored as an artifact with provenance: machine, time, command, and operator | **built** | `lab_evidence` references a `verified_artefacts` row; `aerie-hub` has no separate artefact store for it |
+
+**The one limit, stated plainly.** A lock refuses work only where the dispatcher can look, and the
+dispatcher's rule is that a target is a **connected machine**. So a resource that is a machine —
+`build_server`, `test_vm`, `appliance` — carries the identifier of its enrolled machine, and a live
+lock on it refuses every task and job queued for that machine. A `network_unit` or a
+`shared_directory` is **not** a machine, cannot carry one, and a lock on it is a visible reservation
+that refuses no job. The lock's answer says `enforced: false` in that case, and `lab lock` prints the
+same sentence. A reservation that refuses nothing is still worth recording; a reservation that only
+looked as if it refused would not be.
+
+## The data
+
+Migration `0121` adds two tables.
+
+| Table | What it holds |
+|---|---|
+| `lab_resources` | one row per resource: kind, name, labels, owner, access path, recorded snapshot baseline, config hash, status, the machine it is, and the name of a vault entry |
+| `lab_evidence` | one row per piece of test evidence: the resource, machine, command, operator, time, and the **path of the verified artefact** that holds the output |
+
+**The lock is not a table here.** "A lock with a TTL and an owner" is the row `leases` already holds:
+`name`, `holder`, `expires_at`, with one statement that takes a lease that has expired or is the
+caller's own. A `lab_locks` table would be a second way to hold work back, and the second one is the
+one a caller forgets. A resource's lock is the lease named `lab:<resource id>`; `crates/store/src/lab.rs`
+names it once, so the lock cannot be taken under one spelling and released under another.
+
+**The fleet hold is a different thing, and stays one.** A fleet hold is an operator's stop: no end,
+no owner, and an emergency stop cancels the jobs already running. A lab lock is a booking: it ends by
+itself, it names the person who made it, and it **cancels nothing** — a job that is already running is
+not stopped by somebody else's later reservation. The two are asked in the same gate, so there is one
+answer to "why was this refused" and not two rules that could disagree.
+
+**A lock that outlived its holder is stale, not silently free.** `lab status` and `GET /lab` draw it
+as `stale`, with the holder and the time it ended. It refuses no work, and anybody may release it: a
+stale row that could not be cleared would be a reminder nobody can put down. Before it ends, only its
+holder releases it, and the refusal says so by name.
+
+**Status is readiness, not use.** The status is `ready`, `maintenance`, or `retired`. There is no
+`busy`: who is using a resource and until when is the lock, and a second place to say "in use" is a
+second answer that drifts. A resource that is `maintenance` or `retired` is not booked.
+
+## The snapshot honesty
+
+§7.15 says "Snapshot and restore are `R3`". This build has no hypervisor, no VM API, and no snapshot
+store, so:
+
+- `snapshot_baseline` is a **recorded value** — a commit id, an image digest, a config hash a person
+  typed. It is there so two people compare the same starting point. **Nothing in Aerie restores it.**
+- no tool in this build **deletes a VM, a snapshot, or another user's files**. The default is not
+  "denied by policy"; it is "there is no such tool to call".
+- R3 is where a snapshot or restore tool would sit when one exists: a tool that can destroy a
+  machine's state is exactly the class that needs a card, an approval, and a hash the person saw.
+  When such a tool exists it belongs beside the installer tools and behind the same gate, and this
+  page will say what it does.
+
+A refusal that names the missing capability is worth more than a feature that pretends. `aerie-hub
+lab status` prints the baseline with the words "(recorded; nothing restores it)" beside it for that
+reason.
+
+## The rules
+
+| Rule | Where | What a refusal says |
+|---|---|---|
+| A name is unique and is the handle | `lab::add` | `the lab already has a resource named <name>; its identifier is <id>` |
+| A kind is one of the five | `lab::parse_kind` | `<kind> is not a lab resource kind; the kinds are …` |
+| A status is `ready`, `maintenance`, or `retired` | `lab::parse_status` | `<status> is not a lab resource status; the statuses are …` |
+| Only a machine is a machine | `lab::add` | `a shared_directory is not a machine, so it carries no machine; …` |
+| A machine is enrolled before it is named | `lab::add` | `machine <id>: … this hub has no machine by that name; enrol it first` |
+| A lock has an owner and an end | `lab::lock` | `a lock needs a positive lifetime in seconds; a lock with no end is a fleet hold` |
+| A live lock has one holder | `lab::lock` | `resource <name> is held by <owner> until <time>; …` |
+| Only the holder releases a live lock | `lab::unlock` | `resource <name> is held by <owner> until <time>; only <owner> releases it before then` |
+| No credentials in a resource row | `lab::looks_like_secret`, `lab::validate_secret_ref` | `the access path looks like a credential (it embeds a password in a URL); store the value in the vault and name it with --secret` |
+| A config hash is a hash | `lab::validate_config_hash` | `a config hash is sha256:<hex>, sha1:<hex>, git:<commit>, or a bare hex hash …` |
+| Evidence references a verified artefact | `lab::record_evidence` | `artefact <path>: test evidence references a file this hub verified, and it has no record of that one` |
+| Evidence names its provenance | `lab::record_evidence` | `a lab resource needs evidence machine` (and command, operator) |
+
+## Credentials
+
+§7.15: "Do not store lab credentials in chat or workspace files." The product already has a secret
+broker: a value lives in `vault_entries` (migration `0100`), and a bot asks for it by name and purpose.
+
+A resource holds **`secret_ref`, the name of a vault entry**, never a value. Two things keep that true:
+
+- the grammar of a reference is letters, digits, `-`, `_`, `.`, `/`, and `:` — no `=`, no space, no
+  `+` — so an encoded value, a URL with a password, and a `name=value` pair are refused before
+  anything else is asked;
+- `looks_like_secret` refuses a PEM block, a credential prefix (`ghp_`, `sk-`, `AKIA` …), a
+  `name=value` pair, a password embedded in a URL, and a long opaque token. It is applied to the
+  access path, the labels, the baseline, the owner, the evidence command, and the reference itself.
+
+This is a **shape** test: a secret is not recognised by its meaning, only by the forms a person
+types. It is the reason a row cannot quietly carry one, not a proof that it never could. The value
+goes in the vault; the row says which entry.
+
+## Access through the gateway
+
+§7.15 wants lab networks reached through the agent on a gateway machine, with the same policy and
+approvals. That is the **existing** boundary, not a new one: a lab machine is an enrolled machine with
+an agent, and a command on it is a job that passes the gate, the risk classes, the approvals, and the
+container rule. Nothing in this slice adds a path around them, and a resource row does not grant one:
+it records where a machine is, not what may be done on it.
+
+What this slice adds to that sentence is the inventory and the reservation, so the person who would
+otherwise "just use the build server" can see that somebody else has it.
+
+## The surfaces
+
+- `aerie-hub lab add <name> --kind <kind> --owner <person> --access <path> [--label …] [--snapshot …]
+  [--config-hash …] [--status …] [--machine <id>] [--secret <entry>]` prints the identifier.
+- `aerie-hub lab list [--json]` prints one line per resource: name, kind, status, lock state, lock
+  holder, machine.
+- `aerie-hub lab lock <name> --owner <person> [--ttl-secs N]` takes the lock; one hour by default, at
+  most a week. It prints the holder and the end, and says so when the resource is not a machine.
+- `aerie-hub lab unlock <name> --owner <person>` releases it.
+- `aerie-hub lab status [<name>] [--json]` prints a resource with its baseline, hash, machine, secret
+  **name**, and lock — including `STALE: <owner> took it and it ended at <time>`.
+- `GET /lab[?resource=<name>]` answers the inventory, each resource's lock, and the evidence of the
+  named resource. `POST /lab` takes `add`, `lock`, `unlock`, or `evidence`.
+- The window gains a LAB panel beside the board, drawing the same rows: name, kind, status, the lock,
+  and the two buttons a person uses. The panel is a Slint binding and has **no automated test**; what
+  is proved is the `GET` it is painted from and the `POST` its buttons send, through the window's own
+  client in `crates/desktop/tests/lab.rs`.
+
+**The profile's `lab` toggle bounds all of it.** With it off a read answers no resources and the
+sentence "The usage profile hides the lab; Settings → How you work turns it back on. Nothing was
+deleted.", and a write is refused in the same words. The toggle hides and deletes nothing: the rows
+stay, and turning it back on brings them back.
+
+## The evidence
+
+Store (`crates/store/src/lab.rs`): `an_inventory_row_carries_the_six_things_the_plan_names`,
+`a_name_the_lab_already_has_is_refused_and_the_row_is_named`,
+`a_resource_cannot_carry_a_value_that_looks_like_a_secret`,
+`a_config_hash_is_a_hash_and_a_password_is_not_one`, `a_shared_directory_cannot_claim_a_machine`,
+`a_resource_that_names_no_enrolled_machine_is_refused`,
+`a_lock_has_an_owner_and_an_end_and_refuses_a_second_holder`,
+`a_lock_that_outlived_its_holder_is_stale_and_does_not_refuse_work`,
+`a_live_lock_is_released_only_by_its_holder_and_a_stale_one_by_anyone`,
+`the_refusal_names_the_resource_the_holder_and_the_end`,
+`a_lock_on_a_resource_that_is_not_a_machine_says_it_refuses_nothing`,
+`a_machine_resource_without_an_enrolled_machine_is_not_booked`, `a_retired_resource_is_not_booked`,
+`evidence_records_machine_time_command_and_operator`,
+`evidence_for_an_unverified_artefact_is_refused`,
+`evidence_whose_command_looks_like_a_credential_is_refused`.
+
+Hub: `a_task_for_a_machine_that_is_a_locked_lab_resource_is_refused_and_stays_pending`,
+`a_stale_lock_does_not_refuse_a_task`. Window client: see above.

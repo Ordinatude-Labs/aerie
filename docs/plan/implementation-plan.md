@@ -4542,6 +4542,7 @@ notification channel, and where fuzzing runs — are decided in
 | 330 | A routine had no object of its own: the schedule engine could fire a job but nothing could fire the assistant with instructions, bound its spend, record what a run cost, or stop a routine that kept failing. | `routines` and `routine_runs` (migration `0119`), with the timing owned by the existing engine through `schedules.routine_id`; the scheduler calls `routine::fire` instead of creating a task. Read-only by default: five read tools offered and every other name refused; a declared write runs the ordinary catalogue through the same `Gate` a turn uses. `tools::Asker` now returns the provider's usage, so the cap is priced by `prices::cost_micros` and an unpriced model refuses the run instead of running uncapped. Every run has the key `<routine id>:<planned time>` and a record of start, end, tokens, cost, actions, and result. Missing windows are skipped by the engine's `skip` policy. Two consecutive failures pause the schedule row and write `routine.paused_after_failures` plus the local `notification` row, the existing path. Output goes to the bot's workspace (temp file then rename) and one `inform` message to `human`. `aerie-hub routine add/list/pause/resume/run-now/runs`; `GET`/`POST /routines` for the panel, with the `routines` toggle returning no rows and the sentence saying the profile hides them. Evidence: store `a_routine_is_a_prompt_a_scope_a_schedule_and_a_cap`, `a_routine_without_a_prompt_or_a_cap_is_refused_and_named`, `two_routines_with_one_name_are_refused_by_name`, `one_window_starts_one_run_whatever_the_tick_count`, `a_run_records_its_tokens_its_cost_and_its_result`, `two_failures_in_a_row_are_counted_and_a_success_clears_them`, `pause_and_resume_move_the_engine_row_and_run_now_makes_it_due`, `removing_a_routine_removes_its_runs_and_its_timing_row`; hub `a_read_only_routine_is_offered_only_read_tools`, `a_read_only_executor_refuses_a_write_before_the_machine_is_asked`, `a_cap_stops_the_call_that_would_pass_it_and_says_the_numbers`, `a_routine_with_no_machine_fails_its_run_and_records_why`, `the_same_window_is_not_fired_twice`, `two_failures_in_a_row_pause_the_routine_and_alert_the_person`, `the_window_route_is_governed_by_the_profile_toggle_and_serves_the_three_actions`, `an_undeclared_write_is_named_in_the_instructions_and_a_declared_one_is_quoted`, `a_long_result_is_cut_on_a_character_boundary`, scheduler `a_routine_timing_row_fires_the_assistant_and_not_a_task`. The Slint binding is compile-checked only; no automated test is claimed for it, and no test drives a real provider to check the token total end to end. | 7.49.284 |
 | 331 | The SQLite bundled into every hub binary still carried RUSTSEC-2026-0459 (CVE-2026-119375, SQLite before 3.54.0) on sqlx 0.8, and issue #66 wanted the 0.9 upgrade to remove the ignore rather than keep arguing it down. | `Cargo.toml` moves sqlx 0.8 to 0.9.0 with the same features; 0.9 requires `SqlSafeStr`, so the 54 statements the store assembles from compile-time constants (column lists and internal table names, every value bound) are wrapped in `sqlx::AssertSqlSafe` with no SQL text or parameter changed; `Migrator` gains its new `table_name`/`create_schemas` defaults in the upgrade test; `libsqlite3-sys` moves 0.30.1 to 0.37.0 (SQLite 3.46.0 to 3.51.3). **The advisory is not closed:** sqlx-sqlite 0.9.0 requires `libsqlite3-sys >=0.30.1, <0.38.0`, and 0.37 and 0.38 bundle SQLite before 3.54.0; the patched 0.39.0 is only reachable from sqlx `main` (#4502) and no 0.9.1 exists, so `.cargo/audit.toml` keeps the RUSTSEC-2026-0459 ignore and `cargo audit` is green because of it. Evidence: store `migrations_run_once`, `a_file_store_reopens_without_error`, `an_existing_owner_survives_the_account_migration`, `the_two_dialects_have_the_same_catalogue`, `both_dialects_ship_the_same_migrations`, `every_connection_gets_the_pragmas`, `foreign_keys_are_on`, `two_threads_can_open_one_fresh_database`; `scripts/sqlite-to-postgres.py --check`; the full workspace suite. §7.49.285. **And it did not close the advisory:** sqlx-sqlite 0.9.0 requires `libsqlite3-sys >=0.30.1, <0.38.0`, so the newest reachable crate is 0.37.0 with SQLite 3.51.3 — before the patched 3.54.0 that needs 0.39. Linking the system SQLite is not a way out on this machine either (3.45.1, older than the bundled copy). The ignore in `.cargo/audit.toml` therefore stays, with its rationale corrected to say so, and it also lost the `rsa` entry the upgrade made dead: sqlx 0.9 drops `rsa` entirely. | 7.49.285 |
 | 332 | A squad was a row and bots were rows, and nothing joined them: the board worked on "the installation's first squad", its tools acted on that squad, and the route accepted `?squad=` that no control ever set, so §7.15's "a squad is a named set of bots" and "exactly one supervisor" were prose. | Membership is `bots.squad_id` (migration `0120`) — a column, because §7.15 gives a bot one role in *its* squad, and a table would let one bot hold two roles in two squads — and `squads.supervisor_bot_id`, whose single value is the rule. `crates/store/src/membership.rs`: `join` (moving is an update and spends no cap), `set_role`, `set_supervisor` (a second is refused, naming the first), `remove` (the last member removes the empty squad and its empty board, and is refused while the board holds tasks, naming the count), `members`, `squad_of`, `is_member`. `board::claim` and `board::assign` refuse an owner outside the board's squad in a sentence naming it; no role is read. The migration makes the default squad for bots that existed and assigns them to the installation's first squad; a bot with no squad is the solo case and keeps working. `profiles::apply` joins the bots a squad profile names and makes the coordinator the supervisor when the squad has none, never moving a bot a person placed. `GET`/`POST /squad` (loopback, bounded by the `squads` toggle) reads and changes members, the window gains a SQUAD panel, the bot column draws the selected squad, and `?squad=` reaches the board. Evidence: store `a_bot_joins_a_squad_and_the_squad_lists_it`, `a_second_supervisor_is_refused_and_the_first_is_named`, `a_role_belongs_to_a_member_and_is_a_label`, `moving_a_bot_between_squads_makes_no_fourth_squad`, `a_bot_that_leaves_a_squad_stops_supervising_it`, `removing_the_last_member_removes_the_empty_squad_and_says_so`, `removing_the_last_member_refuses_while_the_board_holds_tasks`, `removing_one_of_several_says_how_many_remain_and_clears_the_supervisor`, `a_bot_that_existed_before_membership_lands_in_the_default_squad`, `a_bot_from_another_squad_cannot_claim_or_be_assigned_this_boards_work`, `a_squad_profile_puts_its_bots_in_the_squad_and_names_one_supervisor`, `solo_joins_no_squad_and_a_bot_in_a_squad_is_not_moved_by_a_template`, `the_first_squad_is_the_first_one_made_even_in_the_same_second`; hub `the_read_names_the_members_their_roles_and_the_supervisor`, `an_action_joins_changes_the_role_and_sets_the_supervisor`, `removing_the_last_member_says_the_squad_went_with_it`, `the_profile_toggle_hides_squads_and_refuses_a_write`, `an_unknown_action_and_an_unknown_squad_are_refused_by_name`, `a_bot_outside_the_squad_cannot_claim_or_be_assigned_its_work`; desktop `the_squad_route_reads_and_changes_the_members_the_window_draws`, `the_board_is_the_selected_squads_and_not_the_first_one`, `a_solo_installation_says_the_profile_hides_squads`, `the_column_draws_the_selected_squads_bots_and_solo_draws_them_all`. The Slint binding is compile-checked only; no automated test is claimed for it. | 7.49.286 |
+| 334 | §7.15's lab had no inventory and no lock: which build server was free was a person's memory, a resource had nowhere to record its labels, owner, access path, baseline, hash, or status, and "no bot runs on a locked resource" had no lock and no queue to refuse. | `lab_resources` and `lab_evidence` (migration `0121`); `crates/store/src/lab.rs` with one `COLUMNS` const and validation in code. **The lock is a lease**, not a table: `lab:<id>` in `leases` (migration `0037`), so there is one way to hold work back; it carries an owner and an end, and an ended lock is `LockState::Stale` — visible, not honoured, released by anybody. It cancels nothing, unlike a fleet hold, and both are asked in `tasks::unavailable`. The binding is `machine_id` (machine kinds only, checked against `machines`), so `refusal_for_machine` refuses a task and the admin queue refuses a job, leaving the task `pending`; a resource that is not a machine says `enforced: false` instead of implying an enforcement. Credentials are a vault entry **name** (`validate_secret_ref` grammar plus `looks_like_secret` on every free-text field), never a value. Evidence references a `verified_artefacts` row for machine, time, command, and operator, and is refused when the artefact is unverified. **Not built, and stated:** there is no hypervisor, `snapshot_baseline` is recorded and not restorable, no tool deletes a VM or a snapshot, and R3 is where such a tool would sit. Surface: `GET`/`POST /lab` bounded by the profile's `lab` toggle, `aerie-hub lab add\|list\|lock\|unlock\|status`, a LAB panel, and `docs/operations/lab.md` per bullet. Evidence: store `an_inventory_row_carries_the_six_things_the_plan_names`, `a_name_the_lab_already_has_is_refused_and_the_row_is_named`, `a_resource_cannot_carry_a_value_that_looks_like_a_secret`, `a_config_hash_is_a_hash_and_a_password_is_not_one`, `a_shared_directory_cannot_claim_a_machine`, `a_resource_that_names_no_enrolled_machine_is_refused`, `a_lock_has_an_owner_and_an_end_and_refuses_a_second_holder`, `a_lock_that_outlived_its_holder_is_stale_and_does_not_refuse_work`, `a_live_lock_is_released_only_by_its_holder_and_a_stale_one_by_anyone`, `the_refusal_names_the_resource_the_holder_and_the_end`, `a_lock_on_a_resource_that_is_not_a_machine_says_it_refuses_nothing`, `a_machine_resource_without_an_enrolled_machine_is_not_booked`, `a_retired_resource_is_not_booked`, `evidence_records_machine_time_command_and_operator`, `evidence_for_an_unverified_artefact_is_refused`, `evidence_whose_command_looks_like_a_credential_is_refused`; hub `a_task_for_a_machine_that_is_a_locked_lab_resource_is_refused_and_stays_pending` and `a_stale_lock_does_not_refuse_a_task`; desktop `the_lab_route_reads_the_inventory_and_the_lock_the_window_draws`, `a_solo_profile_hides_the_lab_and_refuses_a_write_in_the_same_words`, `a_resource_that_is_not_a_machine_says_its_lock_refuses_no_job`. The Slint binding is compile-checked only. | 7.49.288 |
 
 | 263 | A provider's 404 reached the person as `{"detail":"Not Found"}` under their own prompt. | The window read only the OpenAI error shape and printed anything else whole, so a base URL that was missing its prefix produced a body with no sentence in it. Refusals are read by field name, bounded, and a 404 says that a provider's base URL usually ends in /v1. | 7.49.245 |
 | 264 | A peer could be paired by a tailnet address, which stops working when the machine is replaced. | `peer pair` accepted any endpoint, so a peer's identity was an address that Tailscale reassigns. It now requires https and a MagicDNS name, refuses address literals, and checks the name is inside the team's tailnet when one is recorded. | 7.49.245 |
@@ -12272,6 +12273,88 @@ The conversation is named by the client and the hub has no other name for it: th
 
 **What the evidence is.** The route has a test that queues two messages, lists them, steers one and reads the state back, and is refused with the two action names when it asks for an action that does not exist. The window's half is compile-checked and its logic is the store's tested logic: there is no automated test for a Slint property, and this build does not claim one. Driving a real window to look at a badge is not evidence that the badge is right; it is a test of the person's patience. The meter's arithmetic is `context`'s, which is tested.
 
+
+#### 7.49.288 A resource nobody else is using
+
+The lab was the one part of §7.15 with no row anywhere: a person knew which build server was free by
+asking, and "no bot runs on a locked resource" was a sentence with no lock behind it. This slice is
+the inventory, the reservation, and the refusal at the queue — and, where §7.15 asks for something
+this product cannot do, a sentence saying so instead of a button that would fail.
+
+**The lock is a lease, and the fleet hold stays the fleet hold.** "A lock with a TTL and an owner" is
+exactly the row `leases` (migration `0037`) already holds: `name`, `holder`, `expires_at`, and one
+upsert that takes a lease that has expired or is the caller's own. A `lab_locks` table would have been
+a second way to hold work back, and the second one is the one a caller forgets. A resource's lock is
+the lease `lab::lease_name` names, `lab:<resource id>`. It is not the fleet hold, and the difference is
+real: a hold is an operator's stop with no end and no owner, and an emergency stop cancels the jobs
+already running; a lab lock is a booking that ends by itself, names the person, and **cancels
+nothing** — somebody's later reservation does not stop work already in flight. The two meet in one
+place, `tasks::unavailable`, so "why was this refused" has one answer.
+
+**A lock that outlived its holder is stale, not silently free.** `LockState` has a `Stale` arm that
+carries the holder and the time the lock ended. `lab status` and `GET /lab` draw it, it refuses no
+work, and anybody may release it — a stale row nobody can clear would be a reminder a person cannot
+put down. Before it ends, only its holder releases it, and the refusal names them.
+
+**The binding is the machine, because that is what the dispatcher chooses.** "No bot runs on a locked
+resource" can only mean something where the queue looks, and `crate::dispatch` says a target is a
+connected machine. So `lab_resources.machine_id` holds the enrolled machine a resource *is*, checked
+at `add` to the kinds that are machines and to a row that exists; `lab::refusal_for_machine` is then
+asked inside the same gate as the fleet hold (`tasks::unavailable`, and the admin queue), and a task
+is left `pending` and no job is written. A `network_unit` or a `shared_directory` cannot carry a
+machine, so a lock on one is a visible reservation that refuses no job, and the answer says
+`enforced: false` rather than implying an enforcement that does not exist. A machine kind with no
+enrolled machine is refused a lock, because a lock that refuses nothing is a feature that pretends.
+
+**Credentials are a reference by construction.** §7.15: "Do not store lab credentials in chat or
+workspace files." The product already has a secret broker (`vault_entries`, migration `0100`), so a
+resource holds `secret_ref`, the **name** of an entry. `lab::validate_secret_ref` accepts only the
+grammar of a name — letters, digits, `-`, `_`, `.`, `/`, `:` — which has no `=`, no space, and no `+`,
+so an encoded value, a `name=value` pair, and a URL with a password are refused before anything else
+is asked; `lab::looks_like_secret` then refuses a PEM block, a credential prefix, a URL password, and
+a long opaque token, and it is applied to the access path, the labels, the baseline, the owner, the
+evidence command, and the reference itself. It is a **shape** test, not a proof: the guide says so.
+
+**Evidence is an artefact with provenance, and the artefact is not copied.** A file whose SHA-256 and
+signature this hub checked is already a `verified_artefacts` row (migration `0013`, written by
+`aerie-hub artefact verify`). `lab_evidence` stores the machine, the time, the command, the operator,
+and the **path** of that row; an evidence row whose artefact this hub has not verified is refused,
+because a hash the hub did not compute proves nothing. A command that looks like a credential is
+refused rather than written into a record the window draws.
+
+**What is not built, and says so.** There is no hypervisor here. `snapshot_baseline` is a value a
+person typed — a commit id, an image digest, a hash — and nothing restores it; no tool deletes a VM, a
+snapshot, or another user's files, so the default is not "denied by policy" but "there is no such
+tool". §7.15 puts snapshot and restore at R3, and that is where a tool that does either belongs when
+one exists: behind the same card, approval, and hash the installer tools use. `docs/operations/lab.md`
+states this per bullet.
+
+**The surface.** `GET`/`POST /lab` on the loopback prefix answers the inventory, each lock (held,
+stale, or unlocked), and the evidence of a named resource; a write is `add`, `lock`, `unlock`, or
+`evidence`. The CLI is `aerie-hub lab add|list|lock|unlock|status`. The window gains a LAB panel
+beside the board. The profile's `lab` toggle hides the surface and refuses a write in the same
+sentence, deleting nothing.
+
+**What the evidence is.** Store: `an_inventory_row_carries_the_six_things_the_plan_names`,
+`a_name_the_lab_already_has_is_refused_and_the_row_is_named`,
+`a_resource_cannot_carry_a_value_that_looks_like_a_secret`,
+`a_config_hash_is_a_hash_and_a_password_is_not_one`, `a_shared_directory_cannot_claim_a_machine`,
+`a_resource_that_names_no_enrolled_machine_is_refused`,
+`a_lock_has_an_owner_and_an_end_and_refuses_a_second_holder`,
+`a_lock_that_outlived_its_holder_is_stale_and_does_not_refuse_work`,
+`a_live_lock_is_released_only_by_its_holder_and_a_stale_one_by_anyone`,
+`the_refusal_names_the_resource_the_holder_and_the_end`,
+`a_lock_on_a_resource_that_is_not_a_machine_says_it_refuses_nothing`,
+`a_machine_resource_without_an_enrolled_machine_is_not_booked`, `a_retired_resource_is_not_booked`,
+`evidence_records_machine_time_command_and_operator`,
+`evidence_for_an_unverified_artefact_is_refused`,
+`evidence_whose_command_looks_like_a_credential_is_refused`; hub
+`a_task_for_a_machine_that_is_a_locked_lab_resource_is_refused_and_stays_pending` and
+`a_stale_lock_does_not_refuse_a_task`; window client
+`the_lab_route_reads_the_inventory_and_the_lock_the_window_draws`,
+`a_solo_profile_hides_the_lab_and_refuses_a_write_in_the_same_words`,
+`a_resource_that_is_not_a_machine_says_its_lock_refuses_no_job`. The Slint binding is compile-checked
+only; no automated test is claimed for it.
 
 #### 7.49.286 Who is in a squad
 
