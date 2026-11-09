@@ -2207,6 +2207,90 @@ fn names_in(value: &serde_json::Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// One task on the squad's board, as the hub answers it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct BoardTaskInfo {
+    /// The identifier, which a write names.
+    pub id: String,
+    /// What the task is.
+    pub title: String,
+    /// The board state's canonical spelling.
+    pub state: String,
+    /// `low`, `normal`, `high`, or `urgent`.
+    pub priority: String,
+    /// The owner's name, or empty while nobody has it.
+    pub owner: String,
+    /// The evidence the task produced, or empty.
+    pub evidence: String,
+    /// The named blocker, or empty.
+    pub blocker: String,
+}
+
+/// The board a squad works from.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct BoardInfo {
+    /// Whether the profile lets the window draw it.
+    pub on: bool,
+    /// What the hub says about the surface — a hidden board's sentence, or an empty one's.
+    pub message: String,
+    /// The tasks, oldest first. The window groups them by state.
+    pub tasks: Vec<BoardTaskInfo>,
+}
+
+/// Reads the selected squad's board.
+///
+/// The squad is named as a query value; an empty one asks for the installation's first squad, which
+/// is what the window draws when it has no squad picker yet.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn board(address: &str, squad: &str) -> Result<BoardInfo> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let path = if squad.is_empty() {
+        aerie_hub::board::PATH.to_owned()
+    } else {
+        format!(
+            "{}?squad={}",
+            aerie_hub::board::PATH,
+            squad.replace(' ', "%20")
+        )
+    };
+    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the board: {e}")))?;
+    Ok(board_in(&parsed))
+}
+
+/// One board out of the hub's answer.
+fn board_in(value: &serde_json::Value) -> BoardInfo {
+    BoardInfo {
+        on: value["on"].as_bool().unwrap_or(false),
+        message: value["message"].as_str().unwrap_or_default().to_owned(),
+        tasks: value["tasks"]
+            .as_array()
+            .map(|rows| {
+                rows.iter()
+                    .map(|row| BoardTaskInfo {
+                        id: row["id"].as_str().unwrap_or_default().to_owned(),
+                        title: row["title"].as_str().unwrap_or_default().to_owned(),
+                        state: row["state"].as_str().unwrap_or_default().to_owned(),
+                        priority: row["priority"].as_str().unwrap_or_default().to_owned(),
+                        owner: row["owner"].as_str().unwrap_or_default().to_owned(),
+                        evidence: row["evidence"].as_str().unwrap_or_default().to_owned(),
+                        blocker: row["blocker"].as_str().unwrap_or_default().to_owned(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+    }
+}
+
 /// Saves one bot, and returns the list as it now stands.
 ///
 /// # Errors

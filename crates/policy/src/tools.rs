@@ -90,6 +90,25 @@ pub fn risk_of(tool: &str) -> Why {
             class: RiskClass::R0,
             reason: "reads the messages addressed to this bot",
         },
+        // The board is Aerie's own state, not the machine's: a claim, an update, and an assignment
+        // are writes inside the box the same way a workspace write is, so they are R1. None of them
+        // leaves the machine, touches the host, or runs anything with nobody watching.
+        "board_list" => Why {
+            class: RiskClass::R0,
+            reason: "reads the squad's task board",
+        },
+        "board_claim" => Why {
+            class: RiskClass::R1,
+            reason: "claims a task on the squad's board",
+        },
+        "board_update" => Why {
+            class: RiskClass::R1,
+            reason: "changes a board task's state, evidence, or blocker",
+        },
+        "board_assign" => Why {
+            class: RiskClass::R1,
+            reason: "moves a board task to another owner",
+        },
         _ => Why {
             class: RiskClass::R2,
             reason: "is not a tool this policy knows, and a name nobody has classified is asked about",
@@ -137,7 +156,11 @@ mod tests {
             ("schedule_list", RiskClass::R0),
             ("recall", RiskClass::R0),
             ("read_messages", RiskClass::R0),
+            ("board_list", RiskClass::R0),
             ("write_file", RiskClass::R1),
+            ("board_claim", RiskClass::R1),
+            ("board_update", RiskClass::R1),
+            ("board_assign", RiskClass::R1),
             ("run", RiskClass::R1),
             ("remember", RiskClass::R1),
             ("forget", RiskClass::R1),
@@ -174,6 +197,10 @@ mod tests {
             "forget",
             "read_messages",
             "send_message",
+            "board_list",
+            "board_claim",
+            "board_update",
+            "board_assign",
         ] {
             assert!(!risk_of(tool).needs_a_person(), "{tool} is inside the box");
         }

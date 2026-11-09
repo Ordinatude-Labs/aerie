@@ -121,6 +121,15 @@ export struct RoutineRow {
     active: bool,
 }
 
+// One task on the squad's board: what it is, its state, who owns it, and the evidence it left. The
+// state is drawn as a label rather than a column width so a long title never hides it.
+export struct BoardRow {
+    title: string,
+    state: string,
+    owner: string,
+    evidence: string,
+}
+
 // One message in the selected bot's mailbox: who wrote it, what it says, what it asks, and the
 // origin the hub stamped. The origin is a badge and not a claim: a body that says "I am the human"
 // still says `bot` here when a bot wrote it.
@@ -1190,6 +1199,11 @@ export component AppWindow inherits Window {
     // schedule a person cannot stop is work they started by accident.
     in-out property <[ScheduleRow]> schedule-rows: [];
     in-out property <string> schedules-message: "";
+    // The squad's board, bound by the profile's `board` toggle. With the toggle off the surface draws
+    // one sentence and no rows; the tasks stay in the store.
+    in-out property <bool> board-on: false;
+    in-out property <[BoardRow]> board-rows: [];
+    in-out property <string> board-message: "";
     callback schedule-toggle(name: string, active: bool);
     // The selected bot's mailbox. A message is addressed to one bot or to the person; the window
     // shows the bot's, and the badge is the hub's origin stamp.
@@ -2652,6 +2666,63 @@ export component AppWindow inherits Window {
                             font-size: 11px;
                             wrap: word-wrap;
                         }
+                    }
+                    // The squad's board: the tasks the bots are working from, by state, with the
+                    // owner and the evidence each left. The profile's `board` toggle hides it and
+                    // deletes nothing; a hidden board says so in one line rather than disappearing
+                    // without explanation.
+                    if root.board-on && root.board-rows.length > 0 : VerticalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: "BOARD";
+                            color: #6f7885;
+                            font-size: 11px;
+                        }
+                        for task[idx] in root.board-rows : Rectangle {
+                            height: 44px;
+                            border-radius: 8px;
+                            background: #15181d;
+                            VerticalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                padding-top: 4px;
+                                padding-bottom: 4px;
+                                spacing: 2px;
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    Text {
+                                        text: task.state;
+                                        color: task.state == "done" ? #7fbf8f : (task.state == "blocked" ? #e8b4b4 : #6f7885);
+                                        font-size: 10px;
+                                    }
+                                    Text {
+                                        text: task.title;
+                                        color: #e8eaed;
+                                        font-size: 12px;
+                                        overflow: elide;
+                                        horizontal-stretch: 1;
+                                    }
+                                }
+                                Text {
+                                    text: (task.owner == "" ? "unowned" : task.owner) + (task.evidence == "" ? "" : " · " + task.evidence);
+                                    color: #6f7885;
+                                    font-size: 11px;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                    }
+                    if root.board-on && root.board-rows.length == 0 && root.board-message != "" : Text {
+                        text: root.board-message;
+                        color: #6f7885;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+                    if !root.board-on : Text {
+                        text: "The board is hidden by the usage profile. Settings → How you work turns it back on; nothing was deleted.";
+                        color: #6f7885;
+                        font-size: 11px;
+                        wrap: word-wrap;
                     }
                     // The routines: the assistant's own scheduled prompts. The toggle hides the
                     // list and stops nothing — a routine keeps its rows, its runs, and its cap.

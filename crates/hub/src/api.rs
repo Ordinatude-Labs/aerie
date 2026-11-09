@@ -1022,6 +1022,7 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAd
         || path == crate::workspace::NETWORK
         || path == crate::profile::PATH
         || path == crate::routine::PATH
+        || path == crate::board::PATH
     {
         return workspace_route(state, method, path, target, raw, end, options, peer).await;
     }
@@ -2114,6 +2115,8 @@ async fn workspace_route<A: Api>(
         crate::workspace::schedules(pool, body).await
     } else if path == crate::profile::PATH {
         crate::profile::answer(pool, body).await
+    } else if path == crate::board::PATH {
+        crate::board::answer(pool, target, body).await
     } else if path == crate::routine::PATH {
         crate::routine::answer(pool, body).await
     } else if path == crate::workspace::MESSAGES {
