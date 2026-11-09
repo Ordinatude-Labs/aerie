@@ -174,6 +174,17 @@ else
   echo "the binaries are not built; skipping the smoke run"
 fi
 
+echo "== container network =="
+# Issue #56: a container's network is its job's policy. The unit tests prove the argv; this runs a
+# real container and looks at the interfaces inside it, because an argv that is right and a runtime
+# that ignores it is the failure worth catching. It skips, with the reason, when there is no runtime
+# or no image on this host — the gate never fetches one.
+if [ -x target/debug/aerie-hub ] && [ -x target/debug/aerie-agent ]; then
+  bash scripts/container-network.sh
+else
+  echo "the binaries are not built; skipping the container network proof"
+fi
+
 echo "== postgres smoke =="
 # The whole smoke run against a server. It skips, with the reason, when there is
 # no PostgreSQL to run it against.

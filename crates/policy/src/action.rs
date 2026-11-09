@@ -21,6 +21,14 @@ pub enum NetworkPolicy {
     Hub,
     /// The hosts and ports in the approved allowlist.
     Allowlist,
+    /// The machine's own egress: no namespace rules, nothing narrowed.
+    ///
+    /// It exists because a **container** has no in-between. A job in a container either has no
+    /// interface or the runtime's own network, and "hub only" and "these three hosts" are rules a
+    /// namespace inside the container would have to make — rules an arbitrary image cannot be given.
+    /// So the container's choice is off or on, and `on` is this: the interface it would have had
+    /// anyway, with the container's other limits untouched.
+    Full,
 }
 
 /// One action that a user can approve or refuse.

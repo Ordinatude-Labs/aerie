@@ -1746,10 +1746,19 @@ where
         "R3" => aerie_policy::RiskClass::R3,
         _ => aerie_policy::RiskClass::R0,
     };
-    let network = match job.network_policy.as_str() {
-        "hub" => aerie_policy::NetworkPolicy::Hub,
-        "allowlist" => aerie_policy::NetworkPolicy::Allowlist,
-        _ => aerie_policy::NetworkPolicy::None,
+    // A container has no in-between: no interface, or the runtime's own. The flag on the row is that
+    // second choice, because the policy column's three words are rules a container cannot be given.
+    let container_job = job.container.is_some();
+    let egress =
+        container_job && aerie_store::jobs::network_egress(context.store.pool(), &job.id).await?;
+    let network = if egress {
+        aerie_policy::NetworkPolicy::Full
+    } else {
+        match job.network_policy.as_str() {
+            "hub" => aerie_policy::NetworkPolicy::Hub,
+            "allowlist" => aerie_policy::NetworkPolicy::Allowlist,
+            _ => aerie_policy::NetworkPolicy::None,
+        }
     };
     // An approved job carries the grant that the agent verifies. The grant
     // repeats the facts of the row that was spent for this job, so a job that

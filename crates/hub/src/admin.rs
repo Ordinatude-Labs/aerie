@@ -1704,13 +1704,16 @@ async fn queue(
         risk_class: risk.as_str(),
         // The caller's policy or none: an unknown word is refused rather than quietly downgraded to
         // nothing, because a person who asked for `on` and got `off` would debug the wrong thing.
+        // The machine's own egress is a **flag** and not a fourth word: `jobs.network_policy` is
+        // checked against three (migration 0004) and SQLite cannot widen a CHECK constraint, and the
+        // word would only ever mean "a container with an interface" anyway.
         network_policy: match network.trim() {
-            "" | "none" | "off" => "none",
-            "hub" | "on" => "hub",
+            "" | "none" | "off" | "egress" | "on" => "none",
+            "hub" => "hub",
             "allowlist" => "allowlist",
             other => {
                 return Err(AerieError::Invalid(format!(
-                    "{other:?} is not a network policy; use none, hub, or allowlist"
+                    "{other:?} is not a network policy; use none, egress, or allowlist"
                 )));
             }
         },
@@ -1727,6 +1730,11 @@ async fn queue(
             }
         }
         None => aerie_store::jobs::create_job(pool, &new_job, &job_id).await?,
+    }
+    // The container's one wide choice, beside the policy rather than inside it: a container has no
+    // interface or the runtime's own, and "hub only" and "these hosts" are rules it cannot be given.
+    if matches!(network.trim(), "egress" | "on") {
+        aerie_store::jobs::set_network_egress(pool, &job_id).await?;
     }
     aerie_store::append_audit(
         pool,

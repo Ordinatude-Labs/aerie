@@ -156,6 +156,7 @@ pub fn launch(
     cwd: &str,
     argv: &[String],
     job_id: &str,
+    network: aerie_policy::NetworkPolicy,
 ) -> Result<Vec<String>> {
     if argv.is_empty() {
         return Err(AerieError::Invalid(
@@ -183,15 +184,35 @@ pub fn launch(
              would be able to read and write; choose a directory outside it"
         )));
     }
+    // The network is the job's policy and not a constant. A container has no in-between: it either
+    // has no interface or the runtime's own, because "hub only" and "these three hosts" are rules a
+    // namespace inside the container would have to make and an arbitrary image cannot be given. So
+    // `Full` drops the flag and lets the runtime do what it does by default, and the two narrowed
+    // policies are **refused** rather than quietly widened: a bot that asked for three hosts and got
+    // the whole network would be the one failure mode this must never have.
+    // An empty slice is "let the runtime choose", and it is a slice rather than a flag with a blank
+    // value because an empty argument reaches the runtime as the image name.
+    let network_args: &[&str] = match network {
+        aerie_policy::NetworkPolicy::None => &["--network", "none"],
+        aerie_policy::NetworkPolicy::Full => &[],
+        other => {
+            return Err(AerieError::PolicyDenied(format!(
+                "a container cannot be limited to {other:?}: it either has no network or the \
+                 machine's own, so set the bot's policy to off or on"
+            )));
+        }
+    };
     let containers = &config.containers;
     let mut args: Vec<String> = Vec::with_capacity(24 + argv.len());
+    for part in ["run", "--rm", "--interactive"] {
+        args.push(part.to_owned());
+    }
+    // A private namespace with no interface and no route out, unless the job asked for the machine's
+    // own egress — which is no flag at all, because the runtime's default is the egress.
+    for part in network_args {
+        args.push((*part).to_owned());
+    }
     for part in [
-        "run",
-        "--rm",
-        "--interactive",
-        // A private namespace with no interface and no route out.
-        "--network",
-        "none",
         "--cap-drop",
         "ALL",
         "--security-opt",
@@ -381,7 +402,15 @@ mod tests {
         // A path that exists, so the runtime check is the only thing that runs.
         let config = config();
         let argv = argv();
-        let launch = launch(&config, None, "/etc", &argv, "job-1").unwrap();
+        let launch = launch(
+            &config,
+            None,
+            "/etc",
+            &argv,
+            "job-1",
+            aerie_policy::NetworkPolicy::None,
+        )
+        .unwrap();
         let line = launch.join(" ");
         assert!(
             line.starts_with("podman run --rm --interactive --network none"),
@@ -407,14 +436,92 @@ mod tests {
             return;
         }
         let config = config();
-        let launch = launch(&config, Some("debian:12"), "/etc", &argv(), "job-1").unwrap();
+        let launch = launch(
+            &config,
+            Some("debian:12"),
+            "/etc",
+            &argv(),
+            "job-1",
+            aerie_policy::NetworkPolicy::None,
+        )
+        .unwrap();
         assert!(launch.iter().any(|part| part == "debian:12"), "{launch:?}");
+    }
+
+    #[test]
+    fn the_network_is_the_jobs_policy_and_the_two_the_container_cannot_express_are_refused() {
+        // ADR 0045 and issue #56: the container is the boundary, and the boundary has one useful
+        // direction. A container has no in-between — no interface, or the runtime's own — so a policy
+        // that asks for "hub only" or a host allowlist is refused rather than quietly widened.
+        let mut config = config();
+        // A working directory outside the agent's own data directory, so the refusal under test is
+        // the network's and not the mount's.
+        let root = tempfile::tempdir().unwrap();
+        config.data_dir = Some(root.path().join("agent"));
+        let cwd = root.path().join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let cwd = cwd.to_string_lossy().to_string();
+        let words = argv();
+
+        let none = launch(
+            &config,
+            None,
+            &cwd,
+            &words,
+            "job-1",
+            aerie_policy::NetworkPolicy::None,
+        )
+        .unwrap();
+        let line = none.join(" ");
+        assert!(line.contains("--network none"), "{line}");
+
+        let full = launch(
+            &config,
+            None,
+            &cwd,
+            &words,
+            "job-1",
+            aerie_policy::NetworkPolicy::Full,
+        )
+        .unwrap();
+        let line = full.join(" ");
+        assert!(
+            !line.contains("--network") && !line.contains(" none "),
+            "on means the runtime's own network, and no flag: {line}"
+        );
+        // Everything else the container guarantees is unchanged by the network: the point of `on` is
+        // the interface, not a weaker sandbox.
+        for kept in ["--cap-drop ALL", "no-new-privileges", "--pids-limit"] {
+            assert!(line.contains(kept), "{kept} survives `on`: {line}");
+        }
+
+        for refused in [
+            aerie_policy::NetworkPolicy::Hub,
+            aerie_policy::NetworkPolicy::Allowlist,
+        ] {
+            let error = launch(&config, None, &cwd, &words, "job-1", refused).unwrap_err();
+            let message = error.to_string();
+            assert!(
+                message.contains("off or on"),
+                "the refusal says what to choose instead: {message}"
+            );
+        }
     }
 
     #[test]
     fn an_empty_command_is_refused() {
         let config = config();
-        assert!(launch(&config, None, "/etc", &[], "job-1").is_err());
+        assert!(
+            launch(
+                &config,
+                None,
+                "/etc",
+                &[],
+                "job-1",
+                aerie_policy::NetworkPolicy::None
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -435,6 +542,7 @@ mod tests {
             &root.path().to_string_lossy(),
             &argv,
             "job-1",
+            aerie_policy::NetworkPolicy::None,
         )
         .unwrap_err();
         assert!(
@@ -466,7 +574,15 @@ mod tests {
         let config = AgentConfig::default();
         assert!(!config.containers.enabled());
         let argv = argv();
-        let error = launch(&config, None, "/etc", &argv, "job-1").unwrap_err();
+        let error = launch(
+            &config,
+            None,
+            "/etc",
+            &argv,
+            "job-1",
+            aerie_policy::NetworkPolicy::None,
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("runs no containers"), "{error}");
     }
 }

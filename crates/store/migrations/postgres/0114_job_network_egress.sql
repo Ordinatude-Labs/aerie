@@ -1,0 +1,13 @@
+-- A container job's network, which the policy column cannot say.
+--
+-- `jobs.network_policy` is checked against `none`, `hub`, and `allowlist` (migration `0004`), and
+-- SQLite cannot widen a CHECK constraint, so a fourth word would mean rebuilding a table that a dozen
+-- migrations have added columns to. The word is not the point anyway: `hub` and `allowlist` are rules a
+-- **host** job's namespace makes, and a container cannot be given either — it has no interface, or the
+-- runtime's own.
+--
+-- So the container's one wide choice is a flag beside the policy rather than a value in it. When it is
+-- set the job runs with the runtime's default network; when it is not, the policy is `none` and the
+-- container has `--network none`. The two are set together by the route that queues the job, so the
+-- flag and the policy cannot disagree.
+ALTER TABLE jobs ADD COLUMN network_egress BIGINT NOT NULL DEFAULT 0;

@@ -206,7 +206,10 @@ pub fn wrap_policy(
 ) -> Result<Vec<String>> {
     match mode {
         EgressMode::Off => {
-            if policy == NetworkPolicy::None {
+            // Nothing is narrowed and nothing is added: the job runs with whatever the agent's own
+            // process has. `Full` is the operator's own egress by definition, so a job that asked for
+            // it gets exactly what the agent has and no more.
+            if matches!(policy, NetworkPolicy::None | NetworkPolicy::Full) {
                 return Ok(argv.to_vec());
             }
             Err(AerieError::PolicyDenied(format!(

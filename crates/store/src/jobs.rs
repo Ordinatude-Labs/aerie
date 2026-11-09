@@ -594,6 +594,36 @@ pub async fn touch_machine(pool: &AnyPool, machine_id: &aerie_core::MachineId) -
     Ok(())
 }
 
+/// Marks one job as a container that runs with the machine's own network.
+///
+/// It is a column of its own because `network_policy` is checked against three words that a container
+/// cannot use, and SQLite cannot widen a CHECK constraint. The flag and the policy are set together by
+/// the route that queues the job, so they cannot disagree.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the update fails.
+pub async fn set_network_egress(pool: &AnyPool, job_id: &str) -> Result<()> {
+    sqlx::query("UPDATE jobs SET network_egress = 1 WHERE id = $1")
+        .bind(job_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Says whether one job runs with the machine's own network.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the row cannot be read.
+pub async fn network_egress(pool: &AnyPool, job_id: &str) -> Result<bool> {
+    let flagged: Option<i64> = sqlx::query_scalar("SELECT network_egress FROM jobs WHERE id = $1")
+        .bind(job_id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(flagged.unwrap_or(0) != 0)
+}
+
 /// Lists the machines, newest first.
 ///
 /// # Errors

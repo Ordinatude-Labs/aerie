@@ -587,7 +587,8 @@ pub async fn run(
             } else {
                 Some(*requested)
             };
-            let launch = crate::container::launch(config, requested, cwd, argv, &job_id)?;
+            let launch =
+                crate::container::launch(config, requested, cwd, argv, &job_id, *network_policy)?;
             let (binary, _) = crate::container::runtime(config)?;
             tracing::info!(
                 job_id = %job_id,
@@ -1001,11 +1002,14 @@ pub async fn run(
     // The subreaper put it back in this process's hands, so it is found here, and
     // it is reported the same way a survivor is.
     //
-    // The sweep is the agent's and not the job's: it takes every daemon that no
-    // live job accounts for, so when two jobs end together the one that ends last
-    // names them. That is deliberate — a daemon is forbidden by the invariant
-    // whether or not the job that made it has finished — and the row says how many
-    // it took, not which job made them all.
+    // The sweep is the agent's and not the job's: it takes every daemon that no live job accounts
+    // for, so when two jobs end together **which** job made them is not knowable from here. The row
+    // therefore says how many it took and **not** which job made them, because a row naming the job
+    // that happened to finish last is a guess written into an audit chain — and it was one: the same
+    // suite failed intermittently when two tests ran at once, and in production a job would have been
+    // credited with a daemon another job leaked. A daemon is forbidden by the invariant whether or
+    // not the job that made it has finished, which is why the kill is right and the attribution was
+    // not.
     #[cfg(unix)]
     {
         let daemons = crate::daemon::kill(&crate::daemon::daemons());
@@ -1019,7 +1023,7 @@ pub async fn run(
                 store,
                 machine_id,
                 "job.daemons_killed",
-                &json!({"job_id": job_id, "daemons": daemons.len()}),
+                &json!({"daemons": daemons.len()}),
             )
             .await
             {

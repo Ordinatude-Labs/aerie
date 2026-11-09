@@ -462,7 +462,9 @@ pub async fn set_network(pool: &AnyPool, name: &str, network: &str, hosts: &str)
 pub fn network_policy(bot: &Bot) -> &'static str {
     match bot.network.trim() {
         "allowlist" => "allowlist",
-        "on" => "hub",
+        // `on` is the machine's own egress, which is `egress` on the wire. It is not `hub`: "the hub
+        // and nothing else" is a rule a container cannot be given.
+        "on" => "egress",
         _ => "none",
     }
 }
@@ -764,7 +766,8 @@ mod network_tests {
             .unwrap();
         assert_eq!(
             network_policy(&resolve(store.pool(), &bot.name).await.unwrap()),
-            "hub"
+            "egress",
+            "`on` is the machine's own egress, which a container can have; `hub` is a rule it cannot"
         );
 
         // Every refusal names the reason.

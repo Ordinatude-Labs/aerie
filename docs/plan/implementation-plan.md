@@ -4522,6 +4522,8 @@ notification channel, and where fuzzing runs — are decided in
 | 308 | The card existed and nothing could raise it: every tool ran in the bot's container, which needs no permission, so the four answers had nothing to answer. | Built: `run_host` in the catalogue and `tools::Gate` — standing grant (a `once` grant spent before it is relied on), session grant, the bot's own preference, then a card the loop waits on, bounded at five minutes and refused in a sentence when nobody answers. Tested with a real request, an `always` answer that runs the command, and a refusal that does not. | 7.49.266 |
 | 309 | A bot could not be given a network policy: the container was `--network none` and nothing in the product could say otherwise, so a bot could not install a dependency. | `bots.network` and `bots.network_hosts` (migration `0113`) with `off` as the default, an allowlist with no hosts refused, `POST /bots/network`, three chips and a host field in **Customize**, and the policy handed to every job the bot dispatches. The hosts are kept across a mode change. Issue [#56](https://github.com/Ordinatude-Labs/aerie/issues/56) is the container half. | 7.49.266 |
 | 310 | A standing grant could not be taken back from the product: `privileges::revoke` existed with no route, and nothing listed what was in force. | `POST /privileges/revoke`, and a **Standing grants** list in Settings with **Revoke** on every row, saying whether it lasts until the hub stops or until it is revoked. No confirmation, because a revocation is the safe direction. | 7.49.266 |
+| 311 | A container was pinned to `--network none` at launch: a bot could be given a policy and the container ignored it, so the assistant could never install a dependency. | Built: the container takes the job's policy — `none` gives `--network none`, the machine's own egress gives no flag at all, and `Hub`/`Allowlist` are refused in the container rather than widened. The wide choice is `jobs.network_egress` (migration `0114`) because `network_policy` is checked against three words and SQLite cannot widen a CHECK. `aerie-hub run --network` exposes it. Proved by `scripts/container-network.sh`, which runs a real container and reads `/proc/net/dev` inside it, and is in the gate. | 7.49.267 |
+| 312 | `job.daemons_killed` named the job that happened to finish last, not the job that leaked the daemon: the sweep takes every daemon no live job accounts for, so the attribution was a guess written into the audit chain. It made the suite fail intermittently when two tests ran at once (issue [#57](https://github.com/Ordinatude-Labs/aerie/issues/57)). | The row now carries the count and no job. The kill is unchanged — a daemon is forbidden by the invariant whether or not the job that made it has finished — and only the claim about whose it was is gone. | 7.49.267 |
 | 263 | A provider's 404 reached the person as `{"detail":"Not Found"}` under their own prompt. | The window read only the OpenAI error shape and printed anything else whole, so a base URL that was missing its prefix produced a body with no sentence in it. Refusals are read by field name, bounded, and a 404 says that a provider's base URL usually ends in /v1. | 7.49.245 |
 | 264 | A peer could be paired by a tailnet address, which stops working when the machine is replaced. | `peer pair` accepted any endpoint, so a peer's identity was an address that Tailscale reassigns. It now requires https and a MagicDNS name, refuses address literals, and checks the name is inside the team's tailnet when one is recorded. | 7.49.245 |
 | 259 | Bots had no row and no surface, so the window's navigation was a set of tabs and a persona could not be named. | The product could not express "a different assistant" and nothing could be listed. `bots` is now a table with a name, a model (empty means the router chooses), instructions, and a switch, read and written from the window and from `aerie-hub bot`. | 7.49.242 |
@@ -12277,6 +12279,36 @@ The conversation is named by the client and the hub has no other name for it: th
 **The meter.** `context` (§7.49.236) could already estimate a conversation and say whether to compact; nothing displayed it. `paint_context` sets `chat-tokens` from `context::tokens` after every turn, and the line turns red at ninety percent of `chat-window` — the threshold at which the store's answer becomes `must`, so the colour and the rule agree. **The window is not stated anywhere yet**, so it defaults to zero and the line shows a count without a percentage. Drawing a percentage against a denominator this build invented would be a number that looks like a measurement and is not one; the honest surface until a model's window is recorded is the count, and the percentage appears by itself once something sets it.
 
 **What the evidence is.** The route has a test that queues two messages, lists them, steers one and reads the state back, and is refused with the two action names when it asks for an action that does not exist. The window's half is compile-checked and its logic is the store's tested logic: there is no automated test for a Slint property, and this build does not claim one. Driving a real window to look at a badge is not evidence that the badge is right; it is a test of the person's patience. The meter's arithmetic is `context`'s, which is tested.
+
+#### 7.49.267 The network a container actually has
+
+`agent/container.rs` pinned `--network none` on launch, so a bot's policy reached the job and the
+container said no. Issue [#56](https://github.com/Ordinatude-Labs/aerie/issues/56).
+
+**Two states, because a container has two.** It has no interface, or the runtime's own. `Hub` and
+`Allowlist` are rules a namespace *inside* the container would have to make, and an arbitrary image
+cannot be given one — so those two are **refused there**, in a sentence naming the two that work, rather
+than quietly widened. A bot that asked for three hosts and got the whole network is the one failure this
+must never have.
+
+**`Full`, and why it is a flag.** A fourth `NetworkPolicy` says "the machine's own egress". It could not
+be a fourth word in `jobs.network_policy`: migration `0004` checks that column against three, and SQLite
+cannot widen a CHECK constraint — widening it means rebuilding a table a dozen migrations have added
+columns to. So the container's one wide choice is `jobs.network_egress` (migration `0114`), set by the
+same route that queues the job. Two columns, one decision, and no rebuild.
+
+**The argv, not the intent.** An empty slice means "no flag", which matters: the first cut pushed two
+empty strings and docker read the first as the image name — `invalid reference format`. That was caught
+by running it, which is the point of the next paragraph.
+
+**The proof is a container on this machine.** `scripts/container-network.sh` starts a hub, enrols a real
+agent with the docker runtime, and runs three jobs: `--network none` and `cat /proc/net/dev` shows `lo`
+alone; `--network egress` shows `eth0`; `--network allowlist` is refused in a sentence. It is in the gate
+and skips, loudly, when there is no runtime or no image — the gate never fetches one.
+
+**One more thing the proof found.** `aerie-hub run` had no `--network`, so the policy was only reachable
+from the window. It has one now, and `docs/operations/containers.md` documents the two that work and the
+one that is refused.
 
 #### 7.49.266 The gaps behind the card
 

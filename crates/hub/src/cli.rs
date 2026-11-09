@@ -291,6 +291,12 @@ pub enum Command {
         /// machine's default image. The agent decides whether it may.
         #[arg(long, num_args = 0..=1, default_missing_value = "")]
         container: Option<String>,
+        /// What the job may reach: `none`, `egress`, or `allowlist`.
+        ///
+        /// A container has no in-between — no interface, or the machine's own — so a container job
+        /// refuses `allowlist` rather than widening it.
+        #[arg(long, default_value = "none")]
+        network: String,
         /// Declare a secret the job needs: `<reference or ->[:<scope>[:<field>]]`.
         ///
         /// The owner is asked when the job reaches the machine, and the value reaches the
@@ -3601,11 +3607,12 @@ impl Cli {
                 timeout,
                 approval,
                 container,
+                network,
                 secret,
                 argv,
             } => {
                 run_job(
-                    &data_dir, &machine, cwd, timeout, approval, secret, container, &argv,
+                    &data_dir, &machine, cwd, timeout, approval, secret, container, &network, &argv,
                 )
                 .await
             }
@@ -8471,6 +8478,7 @@ async fn run_job(
     approval: Option<String>,
     secrets: Vec<String>,
     container: Option<String>,
+    network: &str,
     argv: &[String],
 ) -> Result<()> {
     let job_id = match crate::admin::call(
@@ -8483,9 +8491,7 @@ async fn run_job(
             approval,
             container,
             secrets,
-            // The command line says nothing about a network; a person who wants one names it when the
-            // machine is configured, which is where the policy for a bare run belongs.
-            network: String::new(),
+            network: network.to_owned(),
         },
     )
     .await?

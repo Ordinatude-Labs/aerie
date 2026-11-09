@@ -110,6 +110,15 @@ one up, stopping it, and asking what it is doing are three actions on one route
 (`/bots/computer`), separate from the route that writes the whole bot — a control that sent only a
 state would otherwise clear the model and the instructions.
 
+**A container has two network states, and one of them is proved.** The container either has no
+interface or the runtime's own; "hub only" and "these hosts" are rules a namespace inside the container
+would have to make, and an arbitrary image cannot be given one. So the job's policy reaches the
+container as `--network none` or as no flag at all, and the two narrowed policies are **refused** there
+rather than quietly widened — a bot that asked for three hosts and got the whole network would be the
+one failure mode this must never have. `scripts/container-network.sh` runs a real container and reads
+`/proc/net/dev` inside it: `lo` alone with the policy off, `eth0` with it on, and a refusal naming the
+two that work.
+
 **A bot has a network policy, and it is off.** The container is the boundary, and a boundary with no
 network is a boundary with one useful direction: a bot that cannot reach a package registry cannot
 install a dependency, and one that can reach anything is not a sandbox. So the policy is on the bot's

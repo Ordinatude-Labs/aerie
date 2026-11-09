@@ -72,8 +72,22 @@ because it resolves the reference.
 The process wrappers that a normal job gets — the egress namespace, `setpriv`,
 Landlock, the `ulimit` script — are **not** applied. The container is the
 boundary, and those tools do not exist inside an arbitrary image. The agent's
-`egress` setting therefore does not affect a container job: the container has no
-network whatever the setting says.
+`egress` setting therefore does not affect a container job.
+
+## The network
+
+A container has no in-between: it either has no interface, or the runtime's own.
+So the network is one of two, per job:
+
+| `--network` | What the container gets |
+| --- | --- |
+| `none` (the default) | `--network none`: a private namespace, no route out. |
+| `egress` | The runtime's default network — the machine's own egress. Everything else the container guarantees is unchanged: no capabilities, no new privileges, the same limits. |
+| `allowlist` | **Refused.** "These hosts only" is a rule a namespace inside the container would have to make, and an arbitrary image cannot be given one. The refusal names the two that work. |
+
+A bot's own policy (`off`, `allowlist`, `on`) is sent the same way: `off` is
+`none`, `on` is `egress`, and a bot set to `allowlist` is refused in the
+container step rather than quietly given the whole network.
 
 The risk class and the approval still apply. The classifier sees the argument
 vector before the container runs, so an R2 or R3 action still needs its
@@ -84,6 +98,7 @@ per-action approval, and the approval is bound to the exact command.
 ```
 aerie-hub run --machine <id> --cwd /srv/work --container -- date
 aerie-hub run --machine <id> --cwd /srv/work --container docker.io/library/debian:12 -- date
+aerie-hub run --machine <id> --cwd /srv/work --container --network egress -- cargo fetch
 aerie-hub task add "nightly" --machine <id> --cwd /srv/work --container -- /usr/bin/make
 aerie-hub schedule add nightly --every 3600 --machine <id> --cwd /srv/work \
   --container -- /usr/bin/make check
@@ -102,6 +117,7 @@ the schedule, the agent runs the image, and no computer has to be open.
 | The agent has no `containers.image` or an empty `images` list | The job fails with "this agent runs no containers". |
 | The runtime named in the config is not on the path | The job fails and names the binary. |
 | The requested image is not in `images` | The job fails, and the message names the image and the config key. |
+| The network policy is `allowlist` | The job is refused: a container has no interface or the machine's own, and `--network none` or `egress` are the two that work. |
 | The working directory would expose the agent's data directory | The job is refused, because the container would be able to read the machine identity, the pinned approval key, and the local store. |
 
 ## Stopping one
