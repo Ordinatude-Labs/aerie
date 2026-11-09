@@ -4,6 +4,13 @@ Status: delivery, the rules over audit actions, quiet hours, the digest at a cho
 channel table, and the retry with backoff are built. Two channels are refused by name and this
 page says why rather than implying otherwise.
 
+**What is not built: a bound on held rows.** A rule that is inside its quiet hours, or waiting for
+its digest hour, holds each event in `notification_pending` until it sends, and nothing caps that
+table. A quiet window that meets an audit storm therefore grows the table by one row per event and
+keeps it until the window closes. The bound is not written because the right one is a judgement
+(per rule? per severity? drop the oldest or refuse to hold?) and a guess here would silently discard
+a notification somebody needed.
+
 The channel scope and the egress rule are decided in
 [ADR 0017](../decisions/0017-notification-transports.md): a network destination is a per-rule URL on
 the rule's allowlist, and the payload is fixed and never carries an argv, output, prompt, reply, or
