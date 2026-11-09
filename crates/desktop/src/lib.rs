@@ -722,6 +722,7 @@ fn refresh(
                 // The profile is read before the bots, because it decides whether the left column
                 // draws a list and whether the schedule list is drawn at all.
                 load_profile(window, slot, workspace);
+                load_board(window, slot, workspace);
                 load_bots(window, slot, workspace);
                 load_schedules(window, slot, workspace);
                 load_messages(window, slot, workspace);
@@ -2629,6 +2630,9 @@ fn wire_profile(
                             }
                             window.set_profile_message(change.message.into());
                             paint_profile(&window, &workspace);
+                            // The board is bound by the toggle that just changed, so it is redrawn
+                            // from the same answer the toggle came from.
+                            load_board(&window, &slot, &workspace);
                             // A profile that names bots created them, so the column is re-read
                             // rather than guessed at.
                             load_bots(&window, &slot, &workspace);
@@ -2933,6 +2937,52 @@ fn paint_schedules(window: &AppWindow, schedules: &[hub::ScheduleInfo], selected
         })
         .collect();
     window.set_schedule_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+}
+
+/// Draws the squad's board: its tasks by state, with the owner and the evidence.
+///
+/// The order is the board's own — open, assigned, active, blocked, done, cancelled — because that is
+/// what a person scans for, and a task's own title is not an order. A state the store has that this
+/// build does not know sorts last rather than vanishing.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_board(window: &AppWindow, board: &hub::BoardInfo) {
+    let order = |state: &str| {
+        ["open", "assigned", "active", "blocked", "done", "cancelled"]
+            .iter()
+            .position(|known| *known == state)
+            .unwrap_or(usize::MAX)
+    };
+    let mut tasks: Vec<&hub::BoardTaskInfo> = board.tasks.iter().collect();
+    tasks.sort_by_key(|task| order(&task.state));
+    let rows: Vec<BoardRow> = tasks
+        .into_iter()
+        .map(|task| BoardRow {
+            title: task.title.clone().into(),
+            state: task.state.clone().into(),
+            owner: task.owner.clone().into(),
+            evidence: task.evidence.clone().into(),
+        })
+        .collect();
+    window.set_board_on(board.on);
+    window.set_board_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+    window.set_board_message(board.message.clone().into());
+}
+
+/// Reads the board and paints it.
+///
+/// The window draws one board — the installation's first squad's — because there is no squad picker
+/// yet; the route accepts a squad, so a second squad's board is one query away when the picker lands.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn load_board(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, _workspace: &Arc<Mutex<Workspace>>) {
+    let address = slot.lock().expect("the address lock").address.clone();
+    if address.is_empty() {
+        return;
+    }
+    match block_on(hub::board(&address, "")) {
+        Ok(board) => paint_board(window, &board),
+        // A hub that cannot be asked is a line on the surface, not a silent empty board.
+        Err(error) => window.set_board_message(error.message().into()),
+    }
 }
 
 /// Reads the schedules and paints them.

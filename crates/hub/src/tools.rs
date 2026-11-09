@@ -440,6 +440,106 @@ pub fn catalogue() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
+            name: "board_list".to_owned(),
+            description: "Read the squad's task board: one line per task with its state, priority, \
+                          owner, and the evidence it has produced. Reading the board changes nothing \
+                          and touches no machine."
+                .to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "board": {
+                        "type": "string",
+                        "description": "The board's identifier. Missing means the installation's first board."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: "board_claim".to_owned(),
+            description: "Claim an unowned task from the squad's board. It becomes yours and is \
+                          `assigned`; it does not become `active` until you report that work started \
+                          with `board_update`. A task has one owner, and a claim past the WIP limit \
+                          for your role is refused in one sentence."
+                .to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "task": {
+                        "type": "string",
+                        "description": "The identifier of the task to claim."
+                    }
+                },
+                "required": ["task"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: "board_update".to_owned(),
+            description: "Change a task on the board: report that work started (`start`), leave the \
+                          evidence it produced (`evidence`), say it is stuck (`block`), confirm \
+                          someone else's finished work (`verify`), or mark your own task done \
+                          (`complete`). Only the owner may start, leave evidence, block, and \
+                          complete; a task cannot be done without evidence, and no one but the \
+                          owner may complete it."
+                .to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "task": {
+                        "type": "string",
+                        "description": "The identifier of the task."
+                    },
+                    "action": {
+                        "type": "string",
+                        "enum": ["start", "evidence", "block", "verify", "complete"],
+                        "description": "What to report."
+                    },
+                    "evidence": {
+                        "type": "string",
+                        "description": "For `evidence`: a reference to what the task produced — a test result, a command log, a screenshot, or a review record."
+                    },
+                    "blocker": {
+                        "type": "string",
+                        "description": "For `block`: the named blocker."
+                    },
+                    "unblock_owner": {
+                        "type": "string",
+                        "description": "For `block`: the bot expected to clear the blocker."
+                    }
+                },
+                "required": ["task", "action"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: "board_assign".to_owned(),
+            description: "Move a task on the board to another bot, with a reason. This is the only \
+                          way an owner changes, and the reason is recorded with who moved it, to \
+                          whom, and when. A reason is required."
+                .to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "task": {
+                        "type": "string",
+                        "description": "The identifier of the task."
+                    },
+                    "to": {
+                        "type": "string",
+                        "description": "The bot that should own it next, by name."
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Why it is moving. Required, and kept."
+                    }
+                },
+                "required": ["task", "to", "reason"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
             name: "read_messages".to_owned(),
             description: "Read the messages addressed to this bot in this installation, newest \
                           first. One message per line with its sender, kind, priority, and origin; \
@@ -750,6 +850,177 @@ impl Admin {
                     Outcome::ran(mine.join("\n"))
                 }
             }
+            Err(error) => Outcome::refused(error.message().to_owned()),
+        }
+    }
+
+    /// The board a tool call acts on: the one it names, or the installation's first board.
+    ///
+    /// A bot has no second identity beyond its name, and there is no squad membership table yet, so
+    /// "the squad's board" is the installation's first board. Naming one is how a second squad's
+    /// board is reached.
+    async fn board_id(
+        &self,
+        gate: &Gate,
+        arguments: &serde_json::Value,
+    ) -> std::result::Result<String, String> {
+        if let Some(id) = arguments["board"]
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            return Ok(id.to_owned());
+        }
+        let squad = aerie_store::board::first_squad(&gate.pool)
+            .await
+            .map_err(|error| error.message().to_owned())?
+            .ok_or_else(|| "there is no squad on this hub, so there is no board".to_owned())?;
+        let board = aerie_store::board::first_board(&gate.pool, &squad)
+            .await
+            .map_err(|error| error.message().to_owned())?
+            .ok_or_else(|| "this squad has no board yet; one is made from the window".to_owned())?;
+        Ok(board.id)
+    }
+
+    /// The store a board call writes to, or the sentence saying there is none.
+    fn board_pool(&self) -> std::result::Result<&Gate, String> {
+        self.gate.as_ref().ok_or_else(|| {
+            "this hub has no store, so the board cannot be read or written".to_owned()
+        })
+    }
+
+    /// Reads the board: one line per task, grouped by state.
+    async fn board_list(&self, arguments: &serde_json::Value) -> Outcome {
+        let gate = match self.board_pool() {
+            Ok(gate) => gate,
+            Err(said) => return Outcome::refused(said),
+        };
+        let board = match self.board_id(gate, arguments).await {
+            Ok(board) => board,
+            Err(said) => return Outcome::refused(said),
+        };
+        match aerie_store::board::tasks(&gate.pool, &board).await {
+            Ok(tasks) if tasks.is_empty() => Outcome::ran("the board has no tasks"),
+            Ok(tasks) => Outcome::ran(
+                tasks
+                    .iter()
+                    .map(|task| {
+                        format!(
+                            "{} [{}] {} — owner: {} — evidence: {}",
+                            task.state,
+                            task.priority,
+                            task.title,
+                            if task.owner_name.is_empty() {
+                                "none"
+                            } else {
+                                &task.owner_name
+                            },
+                            if task.evidence.is_empty() {
+                                "none"
+                            } else {
+                                &task.evidence
+                            }
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            Err(error) => Outcome::refused(error.message().to_owned()),
+        }
+    }
+
+    /// Claims an unowned task for this bot.
+    async fn board_claim(&self, arguments: &serde_json::Value) -> Outcome {
+        let gate = match self.board_pool() {
+            Ok(gate) => gate,
+            Err(said) => return Outcome::refused(said),
+        };
+        let Some(task) = arguments["task"]
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            return Outcome::refused("board_claim needs `task`, the identifier of a task");
+        };
+        match aerie_store::board::claim(&gate.pool, task, &gate.subject).await {
+            Ok(task) => Outcome::ran(format!(
+                "{} is yours and is {}; report that work started with board_update when you begin",
+                task.title, task.state
+            )),
+            Err(error) => Outcome::refused(error.message().to_owned()),
+        }
+    }
+
+    /// Reports a state, evidence, a blocker, a review, or a completion.
+    async fn board_update(&self, arguments: &serde_json::Value) -> Outcome {
+        let gate = match self.board_pool() {
+            Ok(gate) => gate,
+            Err(said) => return Outcome::refused(said),
+        };
+        let Some(task) = arguments["task"]
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            return Outcome::refused("board_update needs `task`, the identifier of a task");
+        };
+        let Some(action) = arguments["action"].as_str().map(str::trim) else {
+            return Outcome::refused(
+                "board_update needs `action`: start, evidence, block, verify, or complete",
+            );
+        };
+        let result = match action {
+            "start" => aerie_store::board::start(&gate.pool, task, &gate.subject).await,
+            "evidence" => {
+                let evidence = arguments["evidence"].as_str().unwrap_or_default();
+                aerie_store::board::record_evidence(&gate.pool, task, &gate.subject, evidence).await
+            }
+            "block" => {
+                let blocker = arguments["blocker"].as_str().unwrap_or_default();
+                let unblock = arguments["unblock_owner"].as_str().unwrap_or_default();
+                aerie_store::board::block(&gate.pool, task, &gate.subject, blocker, unblock).await
+            }
+            "verify" => aerie_store::board::verify(&gate.pool, task, &gate.subject).await,
+            "complete" => aerie_store::board::complete(&gate.pool, task, &gate.subject).await,
+            other => {
+                return Outcome::refused(format!(
+                    "{other:?} is not a board action; the actions are start, evidence, block, \
+                     verify, and complete"
+                ));
+            }
+        };
+        match result {
+            Ok(task) => Outcome::ran(format!("{} is now {}", task.title, task.state)),
+            Err(error) => Outcome::refused(error.message().to_owned()),
+        }
+    }
+
+    /// Moves a task to another bot, with a reason.
+    async fn board_assign(&self, arguments: &serde_json::Value) -> Outcome {
+        let gate = match self.board_pool() {
+            Ok(gate) => gate,
+            Err(said) => return Outcome::refused(said),
+        };
+        let Some(task) = arguments["task"]
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            return Outcome::refused("board_assign needs `task`, the identifier of a task");
+        };
+        let Some(to) = arguments["to"]
+            .as_str()
+            .map(str::trim)
+            .filter(|to| !to.is_empty())
+        else {
+            return Outcome::refused("board_assign needs `to`, the bot's name");
+        };
+        let reason = arguments["reason"].as_str().unwrap_or_default();
+        match aerie_store::board::assign(&gate.pool, task, to, &gate.subject, reason).await {
+            Ok(task) => Outcome::ran(format!(
+                "{} is {}'s and is {}",
+                task.title, task.owner_name, task.state
+            )),
             Err(error) => Outcome::refused(error.message().to_owned()),
         }
     }
@@ -1725,6 +1996,10 @@ impl Admin {
             "forget" => self.forget(&arguments).await,
             "send_message" => self.send_message(&arguments).await,
             "read_messages" => self.read_messages(&arguments).await,
+            "board_list" => self.board_list(&arguments).await,
+            "board_claim" => self.board_claim(&arguments).await,
+            "board_update" => self.board_update(&arguments).await,
+            "board_assign" => self.board_assign(&arguments).await,
             // Listing is a second request shape on the wire, and pretending otherwise by running
             // `ls` would give the model an answer it cannot rely on. Refused in a sentence until the
             // protocol has it.
@@ -2499,15 +2774,19 @@ mod tests {
         let tools = catalogue();
         assert_eq!(
             tools.len(),
-            12,
+            16,
             "four in the container, one on this machine, two that schedule work, three that \
-             touch memory, and two in the mailbox"
+             touch memory, two in the mailbox, and four on the board"
         );
         let mut names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
         names.sort_unstable();
         assert_eq!(
             names,
             vec![
+                "board_assign",
+                "board_claim",
+                "board_list",
+                "board_update",
                 "forget",
                 "list_files",
                 "read_file",
@@ -2534,6 +2813,8 @@ mod tests {
                 // The mailbox is the installation, not the filesystem: a message names a bot or the
                 // person, and the workspace only appears as a reference.
                 "send_message" | "read_messages" => "installation",
+                // The board is the installation's own state, not a file in a workspace.
+                _ if tool.name.starts_with("board_") => "board",
                 _ => "workspace",
             };
             assert!(
@@ -2547,7 +2828,7 @@ mod tests {
             // different from a schema that forgot one.
             let takes_nothing = matches!(
                 tool.name.as_str(),
-                "list_files" | "schedule_list" | "recall" | "read_messages"
+                "list_files" | "schedule_list" | "recall" | "read_messages" | "board_list"
             );
             assert!(
                 tool.parameters.get("required").is_some() || takes_nothing,
@@ -3566,6 +3847,168 @@ mod tests {
         )
         .await;
         assert_eq!(again.decision, Decision::Refused);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_board_tools_claim_start_and_leave_evidence_without_a_card() {
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        let squad = aerie_store::squads::add(store.pool(), "owner", "alpha")
+            .await
+            .unwrap();
+        let board = aerie_store::board::create_board(store.pool(), &squad, "board")
+            .await
+            .unwrap();
+        aerie_store::bots::add(store.pool(), "Worker", "", "")
+            .await
+            .unwrap();
+        let task = aerie_store::board::add_task(store.pool(), &board, "Sort the logs", "", "high")
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut actor = admin(dir.path());
+        actor.gate = Some(Gate {
+            subject: "Worker".to_owned(),
+            pool: store.pool().clone(),
+            patience: std::time::Duration::from_secs(5),
+        });
+        let say = |name: &str, arguments: serde_json::Value| ToolCall {
+            id: "c".to_owned(),
+            name: name.to_owned(),
+            arguments: arguments.to_string(),
+        };
+
+        // Reading is R0. It names the task and says nobody owns it.
+        let listed = Executor::run(&actor, &say("board_list", serde_json::json!({}))).await;
+        assert_eq!(listed.decision, Decision::Allowed, "{}", listed.content);
+        assert_eq!(listed.risk, "R0");
+        assert!(
+            listed.content.contains("Sort the logs"),
+            "{}",
+            listed.content
+        );
+
+        // A claim is R1 and needs no card: the board is Aerie's own state.
+        let claimed = Executor::run(
+            &actor,
+            &say("board_claim", serde_json::json!({"task": task})),
+        )
+        .await;
+        assert_eq!(claimed.decision, Decision::Allowed, "{}", claimed.content);
+        assert_eq!(claimed.risk, "R1");
+        let row = aerie_store::board::get(store.pool(), &task).await.unwrap();
+        assert_eq!(row.state, "assigned", "a claim never starts the work");
+
+        // The owner's report starts it; the evidence and completion follow.
+        let started = Executor::run(
+            &actor,
+            &say(
+                "board_update",
+                serde_json::json!({"task": task, "action": "start"}),
+            ),
+        )
+        .await;
+        assert_eq!(started.decision, Decision::Allowed, "{}", started.content);
+        let evidence = Executor::run(
+            &actor,
+            &say(
+                "board_update",
+                serde_json::json!({
+                    "task": task,
+                    "action": "evidence",
+                    "evidence": "evidence/logs.txt"
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(evidence.decision, Decision::Allowed, "{}", evidence.content);
+        let done = Executor::run(
+            &actor,
+            &say(
+                "board_update",
+                serde_json::json!({"task": task, "action": "complete"}),
+            ),
+        )
+        .await;
+        assert_eq!(done.decision, Decision::Allowed, "{}", done.content);
+        assert_eq!(
+            aerie_store::board::get(store.pool(), &task)
+                .await
+                .unwrap()
+                .state,
+            "done"
+        );
+        store.close().await;
+
+        // With no store there is no board, and that is a sentence rather than a panic.
+        let dir = tempfile::tempdir().unwrap();
+        let nowhere = Executor::run(
+            &admin(dir.path()),
+            &say("board_list", serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(nowhere.decision, Decision::Refused);
+        assert!(nowhere.content.contains("no store"), "{}", nowhere.content);
+    }
+
+    #[tokio::test]
+    async fn a_bot_that_is_not_the_owner_cannot_complete_a_board_task() {
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        let squad = aerie_store::squads::add(store.pool(), "owner", "alpha")
+            .await
+            .unwrap();
+        let board = aerie_store::board::create_board(store.pool(), &squad, "board")
+            .await
+            .unwrap();
+        aerie_store::bots::add(store.pool(), "Worker", "", "")
+            .await
+            .unwrap();
+        aerie_store::bots::add(store.pool(), "Supervisor", "", "")
+            .await
+            .unwrap();
+        let task =
+            aerie_store::board::add_task(store.pool(), &board, "Sort the logs", "", "normal")
+                .await
+                .unwrap();
+        aerie_store::board::claim(store.pool(), &task, "Worker")
+            .await
+            .unwrap();
+        aerie_store::board::start(store.pool(), &task, "Worker")
+            .await
+            .unwrap();
+        aerie_store::board::record_evidence(store.pool(), &task, "Worker", "evidence/logs.txt")
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut actor = admin(dir.path());
+        actor.gate = Some(Gate {
+            subject: "Supervisor".to_owned(),
+            pool: store.pool().clone(),
+            patience: std::time::Duration::from_secs(5),
+        });
+        let refused = Executor::run(
+            &actor,
+            &ToolCall {
+                id: "c".to_owned(),
+                name: "board_update".to_owned(),
+                arguments: serde_json::json!({"task": task, "action": "complete"}).to_string(),
+            },
+        )
+        .await;
+        assert_eq!(refused.decision, Decision::Refused);
+        assert!(
+            refused.content.contains("only its owner"),
+            "{}",
+            refused.content
+        );
+        assert_eq!(
+            aerie_store::board::get(store.pool(), &task)
+                .await
+                .unwrap()
+                .state,
+            "active",
+            "the refusal changed nothing"
+        );
         store.close().await;
     }
 }
