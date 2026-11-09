@@ -268,6 +268,42 @@ pub async fn standing_grants(pool: &AnyPool) -> Result<Vec<Privilege>> {
     rows.iter().map(privilege_of).collect()
 }
 
+/// Every `session` answer that was recorded, oldest first.
+///
+/// The row says the person answered "for this session"; the grant itself is the hub process's
+/// memory, so a caller must check that memory before showing one of these as standing. A row whose
+/// grant is gone from memory is an answer that no longer stands.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the rows cannot be read.
+pub async fn session_grants(pool: &AnyPool) -> Result<Vec<Privilege>> {
+    let rows = sqlx::query(
+        "SELECT id, subject, tool, action_hash, action_json, scope, granted_by, created_at \
+         FROM privileges WHERE scope = 'session' AND consumed_at IS NULL ORDER BY created_at",
+    )
+    .fetch_all(pool)
+    .await?;
+    rows.iter().map(privilege_of).collect()
+}
+
+/// Forgets one recorded `session` answer, and returns whether there was one.
+///
+/// The grant was the hub process's memory; this is the row that recorded the answer. It is deleted
+/// only after the memory is gone, so a crash between the two leaves nothing that stands.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the row cannot be deleted.
+pub async fn forget_session(pool: &AnyPool, id: &str) -> Result<bool> {
+    let changed = sqlx::query("DELETE FROM privileges WHERE id = $1 AND scope = 'session'")
+        .bind(id)
+        .execute(pool)
+        .await?
+        .rows_affected();
+    Ok(changed > 0)
+}
+
 /// Takes a standing grant back.
 ///
 /// The row is deleted rather than marked: a revoked grant has no history worth keeping beyond the

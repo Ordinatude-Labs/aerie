@@ -224,11 +224,16 @@ component CustomizeBot inherits Rectangle {
     in-out property <string> network;
     in-out property <string> network-hosts;
     in property <string> network-message;
+    // The container its work runs in. Empty is the machine's default image — a container, never the
+    // host — so the control says so rather than looking like a field nobody filled in.
+    in-out property <string> image;
+    in property <string> image-message;
 
     callback close();
     callback save(color: string);
     callback workspace-save(workspace: string);
     callback network-save(network: string, hosts: string);
+    callback image-save(image: string);
 
     // The three policies, in the order they open up.
     property <[PrivilegeAnswer]> network-modes: [
@@ -414,6 +419,54 @@ component CustomizeBot inherits Rectangle {
             }
             if root.network-message != "" : Text {
                 text: root.network-message;
+                color: #9aa4b2;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+
+            // What its work runs as. An image names a container; an empty one asks the machine for
+            // its default image, which is still a container — this field can never send work to the
+            // host, and the line under it says so.
+            Text {
+                text: "IMAGE";
+                color: #6f7885;
+                font-size: 11px;
+                font-weight: 600;
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                LineEdit {
+                    text <=> root.image;
+                    min-height: root.field-height;
+                    horizontal-stretch: 1;
+                    placeholder-text: "the machine's default image";
+                    accepted(text) => { root.image-save(text); }
+                }
+                Rectangle {
+                    width: 64px;
+                    height: root.field-height;
+                    border-radius: 6px;
+                    background: image-save-area.has-hover ? #35618f : #2b4a6e;
+                    Text {
+                        text: "Set";
+                        color: #e8eaed;
+                        font-size: 13px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    image-save-area := TouchArea {
+                        clicked => { root.image-save(root.image); }
+                    }
+                }
+            }
+            Text {
+                text: "Empty means the machine's default image. Its work always runs in a container, never on the host.";
+                color: #6f7885;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+            if root.image-message != "" : Text {
+                text: root.image-message;
                 color: #9aa4b2;
                 font-size: 11px;
                 wrap: word-wrap;
@@ -932,6 +985,10 @@ export component AppWindow inherits Window {
     in-out property <string> customize-network-hosts: "";
     in-out property <string> customize-network-message: "";
     callback customize-network-save(network: string, hosts: string);
+    // The image its work runs in; empty is the machine's default image, never the host.
+    in-out property <string> customize-image: "";
+    in-out property <string> customize-image-message: "";
+    callback customize-image-save(image: string);
     // The grants that stand, and the one-click way to take one back. A grant a person cannot revoke is
     // a permission with no owner.
     in-out property <[GrantRow]> grant-rows: [];
@@ -2438,6 +2495,9 @@ export component AppWindow inherits Window {
         network-hosts <=> root.customize-network-hosts;
         network-message: root.customize-network-message;
         network-save(network, hosts) => { root.customize-network-save(network, hosts); }
+        image <=> root.customize-image;
+        image-message: root.customize-image-message;
+        image-save(image) => { root.customize-image-save(image); }
         close => { root.customize-close(); }
         save(color) => { root.customize-save(color); }
         workspace-save(workspace) => { root.customize-workspace-save(workspace); }

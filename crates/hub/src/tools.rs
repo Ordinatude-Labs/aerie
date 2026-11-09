@@ -1105,13 +1105,25 @@ impl Gate {
         };
         match aerie_store::privileges::standing(&self.pool, &self.subject, &call.name, action).await
         {
-            Ok(Some(_)) => {
+            Ok(Some(answer)) => {
                 // A single-use grant is spent before it is relied on, so two calls that race cannot
-                // both spend it.
+                // both spend it. An `always` grant is not spent; the spend is asked anyway and
+                // answers false, which keeps the two in one path.
                 match aerie_store::privileges::spend(&self.pool, &self.subject, &call.name, action)
                     .await
                 {
-                    Ok(_) => return Outcome::ran(String::new()).with_risk(risk.as_str()),
+                    Ok(_) => {
+                        crate::privileges::audit_use(
+                            &self.pool,
+                            &self.subject,
+                            &call.name,
+                            action,
+                            answer.as_str(),
+                            risk.as_str(),
+                        )
+                        .await;
+                        return Outcome::ran(String::new()).with_risk(risk.as_str());
+                    }
                     Err(error) => return refused(error.message().to_owned()),
                 }
             }
@@ -1120,7 +1132,18 @@ impl Gate {
         }
         let hash = aerie_store::privileges::action_hash(action).unwrap_or_default();
         match crate::privileges::allowed_in_session(&self.subject, &call.name, &hash) {
-            Ok(true) => return Outcome::ran(String::new()).with_risk(risk.as_str()),
+            Ok(true) => {
+                crate::privileges::audit_use(
+                    &self.pool,
+                    &self.subject,
+                    &call.name,
+                    action,
+                    aerie_store::privileges::Answer::Session.as_str(),
+                    risk.as_str(),
+                )
+                .await;
+                return Outcome::ran(String::new()).with_risk(risk.as_str());
+            }
             Ok(false) => {}
             Err(error) => return refused(error.message().to_owned()),
         }
@@ -1129,6 +1152,15 @@ impl Gate {
         // mode changes that, and `Why::needs_a_person` is the same rule asked about this action. An
         // R2 or R3 host action still raises the card for a full bot.
         if bot.is_full() && !why.needs_a_person() {
+            crate::privileges::audit_use(
+                &self.pool,
+                &self.subject,
+                &call.name,
+                action,
+                "full",
+                risk.as_str(),
+            )
+            .await;
             return Outcome::ran(String::new()).with_risk(risk.as_str());
         }
         // Nothing covers it, so the card goes up and the loop waits.
@@ -1139,6 +1171,7 @@ impl Gate {
                 Ok(id) => id,
                 Err(error) => return refused(error.message().to_owned()),
             };
+        crate::privileges::audit_request(&self.pool, &self.subject, &call.name, action, &id).await;
         let deadline = std::time::Instant::now() + self.patience;
         loop {
             match answered(&self.pool, &id).await {
@@ -2309,6 +2342,241 @@ mod tests {
             refused.content
         );
         assert!(refused.content.contains("refused"), "{}", refused.content);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_card_is_a_request_and_an_answer_is_a_decision_in_the_audit() {
+        // The chain had one row per call and nothing that said a person was *asked*. A request, the
+        // answer, and the use of a grant are three facts, and each is its own event.
+        let dir = tempfile::tempdir().unwrap();
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let bot = aerie_store::bots::default_bot(store.pool()).await.unwrap();
+        let listener = serve_fake_admin(
+            dir.path(),
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        );
+        let mut admin = admin(dir.path());
+        admin.gate = Some(Gate {
+            subject: bot.name.clone(),
+            pool: store.pool().clone(),
+            patience: std::time::Duration::from_secs(20),
+        });
+        let call = ToolCall {
+            id: "c1".to_owned(),
+            name: "run_host".to_owned(),
+            arguments: serde_json::json!({"argv": ["uptime"]}).to_string(),
+        };
+        let waiting = {
+            let executor = admin.clone_for_test();
+            tokio::spawn(async move { Executor::run(&executor, &call).await })
+        };
+        let id = wait_for_request(store.pool()).await;
+        let body = serde_json::to_vec(&serde_json::json!({
+            "id": id,
+            "answer": "allow-once",
+        }))
+        .unwrap();
+        crate::privileges::decide(store.pool(), &body)
+            .await
+            .unwrap();
+        let outcome = waiting.await.unwrap();
+        listener.abort();
+        assert_eq!(outcome.decision, Decision::Allowed, "{:?}", outcome.content);
+
+        let rows = aerie_store::audit::rows_after(store.pool(), 0, 100)
+            .await
+            .unwrap();
+        let event = |name: &str| -> Vec<aerie_store::audit::AuditRow> {
+            rows.iter()
+                .filter(|row| row.action == name)
+                .cloned()
+                .collect()
+        };
+        let requests = event(crate::privileges::REQUEST_EVENT);
+        assert_eq!(
+            requests.len(),
+            1,
+            "one card is one request: {:?}",
+            rows.iter().map(|row| &row.action).collect::<Vec<_>>()
+        );
+        let decisions = event(crate::privileges::DECISION_EVENT);
+        assert_eq!(decisions.len(), 1, "an answer is one decision");
+        let detail: serde_json::Value = serde_json::from_str(&decisions[0].detail_json).unwrap();
+        assert_eq!(detail["subject"], bot.name);
+        assert_eq!(detail["tool"], "run_host");
+        assert_eq!(detail["decision"], "once");
+        assert_eq!(detail["by"], "owner");
+        assert_eq!(
+            detail["action"],
+            serde_json::json!({"argv": ["uptime"]}),
+            "the event carries the action as the card drew it"
+        );
+        assert!(
+            detail.get("result").is_none() && detail.get("content").is_none(),
+            "the chain never carries the result: {detail}"
+        );
+        assert!(
+            event(crate::privileges::USE_EVENT).is_empty(),
+            "a card answer is the decision; a use is a grant covering a call"
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_always_grant_is_decided_once_and_used_by_every_call_it_covers() {
+        // The gap the audit found: a decision and a use are different events. One `always` answer is
+        // one decision, and two calls the grant covers are two uses — which is the whole point of a
+        // standing grant.
+        let dir = tempfile::tempdir().unwrap();
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let bot = aerie_store::bots::default_bot(store.pool()).await.unwrap();
+        let listener = serve_fake_admin(
+            dir.path(),
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        );
+        let mut admin = admin(dir.path());
+        admin.gate = Some(Gate {
+            subject: bot.name.clone(),
+            pool: store.pool().clone(),
+            patience: std::time::Duration::from_secs(20),
+        });
+        let action = serde_json::json!({"argv": ["uptime"]});
+        let id = aerie_store::privileges::request(store.pool(), &bot.name, "run_host", &action)
+            .await
+            .unwrap();
+        let body = serde_json::to_vec(&serde_json::json!({
+            "id": id,
+            "answer": "allow-always",
+        }))
+        .unwrap();
+        crate::privileges::decide(store.pool(), &body)
+            .await
+            .unwrap();
+
+        let call = ToolCall {
+            id: "c1".to_owned(),
+            name: "run_host".to_owned(),
+            arguments: action.to_string(),
+        };
+        for attempt in 1..=2 {
+            let outcome = Executor::run(&admin, &call).await;
+            assert_eq!(
+                outcome.decision,
+                Decision::Allowed,
+                "call {attempt}: {:?}",
+                outcome.content
+            );
+        }
+        listener.abort();
+
+        let rows = aerie_store::audit::rows_after(store.pool(), 0, 100)
+            .await
+            .unwrap();
+        let event = |name: &str| -> Vec<aerie_store::audit::AuditRow> {
+            rows.iter()
+                .filter(|row| row.action == name)
+                .cloned()
+                .collect()
+        };
+        assert_eq!(
+            event(crate::privileges::DECISION_EVENT).len(),
+            1,
+            "one answer is one decision, however many calls it covers: {:?}",
+            rows.iter().map(|row| &row.action).collect::<Vec<_>>()
+        );
+        let uses = event(crate::privileges::USE_EVENT);
+        assert_eq!(uses.len(), 2, "each call the grant covered is one use");
+        for row in &uses {
+            let detail: serde_json::Value = serde_json::from_str(&row.detail_json).unwrap();
+            assert_eq!(detail["subject"], bot.name);
+            assert_eq!(detail["tool"], "run_host");
+            assert_eq!(detail["grant"], "always");
+            assert_eq!(detail["action"], action);
+            assert!(
+                detail.get("result").is_none() && detail.get("content").is_none(),
+                "a use names the action and never the result: {detail}"
+            );
+        }
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_revoked_session_grant_raises_the_card_again() {
+        // "For this session" is a grant a person can see and take back. The memory *is* the grant, so
+        // a revocation that dropped only the row would leave the permission standing.
+        let dir = tempfile::tempdir().unwrap();
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let bot = aerie_store::bots::default_bot(store.pool()).await.unwrap();
+        let listener = serve_fake_admin(
+            dir.path(),
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        );
+        let mut admin = admin(dir.path());
+        admin.gate = Some(Gate {
+            subject: bot.name.clone(),
+            pool: store.pool().clone(),
+            patience: std::time::Duration::from_secs(20),
+        });
+        // A unique argv: the session set is process-wide, and a test is not the only thing in it.
+        let action = serde_json::json!({"argv": ["uptime", "the-session-revoked"]});
+        let id = aerie_store::privileges::request(store.pool(), &bot.name, "run_host", &action)
+            .await
+            .unwrap();
+        let body = serde_json::to_vec(&serde_json::json!({
+            "id": id,
+            "answer": "allow-session",
+        }))
+        .unwrap();
+        crate::privileges::decide(store.pool(), &body)
+            .await
+            .unwrap();
+
+        let call = ToolCall {
+            id: "c1".to_owned(),
+            name: "run_host".to_owned(),
+            arguments: action.to_string(),
+        };
+        let covered = Executor::run(&admin, &call).await;
+        assert_eq!(covered.decision, Decision::Allowed, "{:?}", covered.content);
+        assert!(
+            aerie_store::privileges::pending(store.pool())
+                .await
+                .unwrap()
+                .is_empty(),
+            "a session grant answers the call, so no card was raised"
+        );
+
+        let revocation = serde_json::to_vec(&serde_json::json!({"id": id})).unwrap();
+        crate::privileges::revoke(store.pool(), &revocation)
+            .await
+            .unwrap();
+
+        // The same action now asks: the card is written, and the answer here is a refusal so the
+        // waiting call can end.
+        let executor = admin.clone_for_test();
+        let waiting = tokio::spawn(async move { Executor::run(&executor, &call).await });
+        let raised = wait_for_request(store.pool()).await;
+        aerie_store::privileges::decide(
+            store.pool(),
+            &raised,
+            aerie_store::privileges::Answer::Refused,
+            "owner",
+        )
+        .await
+        .unwrap();
+        let refused = waiting.await.unwrap();
+        listener.abort();
+        assert_eq!(refused.decision, Decision::Refused, "{:?}", refused.content);
         store.close().await;
     }
 

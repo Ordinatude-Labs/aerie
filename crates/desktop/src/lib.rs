@@ -1417,6 +1417,51 @@ fn wire_workspace(
         }
     });
 
+    // The image field in the same panel. Its own route like the rest, because the image decides the
+    // container the bot's work runs in: a save writes the field and starts nothing, and an empty
+    // value asks for the machine's default image — never the host.
+    window.on_customize_image_save({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move |image| {
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let name = {
+                let state = workspace.lock().expect("the workspace lock");
+                state
+                    .bots
+                    .get(state.selected)
+                    .map(|bot| bot.name.clone())
+                    .unwrap_or_default()
+            };
+            if name.is_empty() {
+                return;
+            }
+            match block_on(hub::set_bot_image(&address, &name, image.as_str())) {
+                Ok(bots) => {
+                    {
+                        let mut state = workspace.lock().expect("the workspace lock");
+                        let selected = state.selected.min(bots.len().saturating_sub(1));
+                        state.bots = bots;
+                        state.selected = selected;
+                    }
+                    paint_bots(&window, &workspace);
+                    open_customize(&window, &workspace);
+                    window.set_customize_image_message(
+                        "Saved. Its next command runs in this image.".into(),
+                    );
+                }
+                Err(error) => window.set_customize_image_message(error.message().into()),
+            }
+        }
+    });
+
     // Taking a permission back. It needs no confirmation, because the safe direction should always be
     // one click: a dialog in front of a revocation is a dialog in front of the exit.
     window.on_grant_revoke({
@@ -2555,7 +2600,7 @@ fn paint_computer(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
 /// default look the same because they *are* the same, in the only place it matters.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn open_customize(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
-    let (name, color, named, path, network, hosts) = {
+    let (name, color, named, path, network, hosts, image) = {
         let state = workspace.lock().expect("the workspace lock");
         match state.bots.get(state.selected) {
             Some(bot) => (
@@ -2565,6 +2610,7 @@ fn open_customize(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
                 bot.workspace_path.clone(),
                 bot.network.clone(),
                 bot.network_hosts.clone(),
+                bot.image.clone(),
             ),
             None => return,
         }
@@ -2581,6 +2627,8 @@ fn open_customize(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
     window.set_customize_network(network.into());
     window.set_customize_network_hosts(hosts.into());
     window.set_customize_network_message("".into());
+    window.set_customize_image(image.into());
+    window.set_customize_image_message("".into());
     window.set_customize_open(true);
 }
 
@@ -3169,6 +3217,7 @@ mod conversation_tests {
             enabled: true,
             permissions: "ask".to_owned(),
             computer: "asleep".to_owned(),
+            image: String::new(),
             color: String::new(),
             workspace: String::new(),
             workspace_path: String::new(),
