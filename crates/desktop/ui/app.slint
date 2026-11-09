@@ -2546,10 +2546,11 @@ export component AppWindow inherits Window {
                     overflow: elide;
                     horizontal-stretch: 1;
                 }
-                // The machine, beside the hub. A person who sees "this machine is connected" knows a
-                // command has somewhere to run; one who sees a reason knows why it does not.
+                // The machine, beside the hub. It is the hub's machine row and not the agent
+                // process: "active" is a tool call having somewhere to run, "absent" is a machine
+                // the hub has enrolled and cannot reach, and the reason beside it is the agent's.
                 if root.machine-line != "" : Text {
-                    text: "machine: " + root.machine-line;
+                    text: root.machine-line;
                     color: #6f7885;
                     font-size: 11px;
                     vertical-alignment: center;

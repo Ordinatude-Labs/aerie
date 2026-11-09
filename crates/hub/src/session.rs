@@ -37,9 +37,13 @@ struct Slot {
 }
 
 /// The set of live sessions, keyed by machine.
-#[derive(Debug, Default)]
+///
+/// It is a handle: cloning one gives another name for the same slots. The agent listener owns the
+/// sessions and the API listener answers what the window asks about them, so the two have to be
+/// looking at one registry rather than two that can disagree.
+#[derive(Clone, Debug, Default)]
 pub struct SessionRegistry {
-    inner: Mutex<Inner>,
+    inner: std::sync::Arc<Mutex<Inner>>,
 }
 
 #[derive(Debug, Default)]
@@ -243,6 +247,22 @@ impl SessionRegistry {
     #[allow(dead_code)]
     pub fn is_empty(&self) -> aerie_core::Result<bool> {
         Ok(self.len()? == 0)
+    }
+
+    /// Returns the identifiers of the machines with a live session.
+    ///
+    /// A row in `machines` is what the hub has enrolled; a slot here is what it can talk to now.
+    /// The window's machine read needs the second to tell "enrolled and connected" from "enrolled
+    /// and gone", which are the same status in the row and different answers to a tool call.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`aerie_core::AerieError::Internal`] when the lock is poisoned.
+    pub fn connected(&self) -> aerie_core::Result<Vec<String>> {
+        let inner = self.inner.lock().map_err(|_| {
+            aerie_core::AerieError::Internal("the session registry lock is poisoned".to_owned())
+        })?;
+        Ok(inner.slots.keys().cloned().collect())
     }
 }
 

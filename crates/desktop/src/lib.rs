@@ -22,6 +22,8 @@ pub mod hub;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod icon;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod machine;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod notify;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod qr;
@@ -280,7 +282,29 @@ fn start_local_agent(
                     *started = Some(agent::start(&data_dir, &address));
                 }
                 if let Some(supervisor) = started.as_ref() {
-                    window.set_machine_line(supervisor.message().into());
+                    // The footer is the hub's answer, not the supervisor's. The supervisor is a
+                    // child process: it can be up while the hub has no session, and a footer that
+                    // printed "running" then would say a tool call works when it does not. Its
+                    // sentence is drawn only as the *reason* beside a machine the hub calls absent
+                    // or pending, and an active machine's line ignores it.
+                    let address = slot.lock().expect("the address lock").address.clone();
+                    if address.is_empty() {
+                        return;
+                    }
+                    // A hub that cannot be asked is not an error worth a sentence twice a second:
+                    // the last line stays, and the next tick tries again.
+                    let Ok(reading) = block_on(machine::read(&address)) else {
+                        return;
+                    };
+                    let state = supervisor.state();
+                    window.set_machine_line(
+                        machine::line(
+                            reading.as_ref(),
+                            Some(&state.message()),
+                            aerie_core::now_unix(),
+                        )
+                        .into(),
+                    );
                 }
             },
         );

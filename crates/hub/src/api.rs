@@ -184,6 +184,12 @@ pub struct Options {
     /// ADR 0013: the provider the hub is configured with answers, under the hub's
     /// key. A client's key authenticates the client and never selects a provider.
     pub pass_through: bool,
+    /// The live agent sessions, when this listener shares them with an agent listener.
+    ///
+    /// The window's machine read needs it to say whether the machine it names can be reached now,
+    /// which no row records. A listener started on its own leaves this empty, and then nothing is
+    /// reported as connected.
+    pub sessions: Option<crate::session::SessionRegistry>,
 }
 
 /// A caller that presented a valid key.
@@ -349,6 +355,14 @@ pub trait Api: Send + Sync {
         None
     }
 
+    /// Returns the live agent sessions, when this listener shares them with an agent listener.
+    ///
+    /// The window's machine read asks this. A listener with no agent listener keeps no sessions, so
+    /// the default is `None` and the read reports nothing as connected rather than guessing.
+    fn sessions(&self) -> Option<&crate::session::SessionRegistry> {
+        None
+    }
+
     /// Returns where a routed pass-through request goes, or `None` when this hub cannot route.
     ///
     /// Pass-through forwards rather than planning, so the model that answers is the provider's and
@@ -397,6 +411,8 @@ struct Hub {
     /// credential of the provider it chose; a hub without one cannot route.
     data_dir: Option<PathBuf>,
     limiter: Limiter,
+    /// The agent sessions, when an agent listener in this process owns them.
+    sessions: Option<crate::session::SessionRegistry>,
 }
 
 impl Hub {
@@ -412,6 +428,7 @@ impl Hub {
             config,
             data_dir,
             limiter: Limiter::new(requests_per_minute),
+            sessions: None,
         }
     }
 
@@ -692,6 +709,10 @@ impl Api for Hub {
             .as_ref()
             .map(|config| (config.base_url.as_str(), config.model.as_str()))
     }
+
+    fn sessions(&self) -> Option<&crate::session::SessionRegistry> {
+        self.sessions.as_ref()
+    }
 }
 
 /// One HTTP response that the listener writes.
@@ -781,18 +802,17 @@ pub async fn serve_bound(
     // The provider path has no pool of its own, so the listener installs the
     // audit pool once here.
     crate::provider::set_audit_pool(store.pool().clone());
-    serve_listener(
-        listener,
-        Arc::new(Hub::new(
-            store.pool().clone(),
-            config,
-            options.requests_per_minute,
-            options.data_dir.clone(),
-        )),
-        tls,
-        options,
-    )
-    .await
+    let mut hub = Hub::new(
+        store.pool().clone(),
+        config,
+        options.requests_per_minute,
+        options.data_dir.clone(),
+    );
+    // The agent listener in this process owns the sessions, and the window's machine read asks
+    // whether the machine it names holds one. A listener started without an agent listener has
+    // none, and then the read reports nothing as connected rather than guessing from a row.
+    hub.sessions = options.sessions.clone();
+    serve_listener(listener, Arc::new(hub), tls, options).await
 }
 
 /// Resolves the UI directory to an absolute path with no symbolic link.
@@ -1969,8 +1989,10 @@ pub const RENAME_PATH: &str = "/rename";
 ///
 /// The name is one of the admin reads — `status`, `teams`, `secrets`, `machines`, `desktops`,
 /// `jobs`, `audit`, `captures` — and the answer is the one the admin surface builds, so the two
-/// cannot disagree. Nothing here writes: the admin surface's one write is not reachable through
-/// this prefix, and a `GET` is the only method the caller accepts.
+/// cannot disagree. `machine` is the exception: it is this computer's machine with the live session
+/// counted, which the admin surface cannot answer because it has no sessions. Nothing here writes:
+/// the admin surface's one write is not reachable through this prefix, and a `GET` is the only
+/// method the caller accepts.
 async fn window_view<A: Api>(state: &A, name: &str, peer: SocketAddr) -> Response {
     if !peer.ip().is_loopback() {
         return error_response(
@@ -1986,6 +2008,18 @@ async fn window_view<A: Api>(state: &A, name: &str, peer: SocketAddr) -> Respons
     let Some(pool) = state.pool() else {
         return error_response(ApiErrorCode::NotFound, "this hub has no window surface");
     };
+    // The machine on this computer is the one surface that is not an admin read: the fleet list says
+    // which machines exist, and this says which of them this window can reach now, which needs the
+    // live sessions the admin surface does not have.
+    if name == "machine" {
+        return match crate::admin_api::local_machine(pool, state.sessions()).await {
+            Ok(answer) => json_response(answer.status, &answer.body),
+            Err(error) => {
+                tracing::error!(%error, "the machine read failed");
+                error_response(ApiErrorCode::Internal, "the read failed")
+            }
+        };
+    }
     let path = format!("/admin/{name}");
     let running = state
         .running_provider()
@@ -6280,6 +6314,7 @@ mod tests {
                 requests_per_minute: 0,
                 data_dir: Some(dir.path().to_path_buf()),
                 pass_through: false,
+                sessions: None,
             })
             .await
             .unwrap(),
@@ -6479,6 +6514,7 @@ mod tests {
             requests_per_minute: 0,
             data_dir: None,
             pass_through: false,
+            sessions: None,
         })
         .await;
         (address, dir)
@@ -8049,6 +8085,7 @@ mod tests {
             requests_per_minute: 0,
             data_dir: None,
             pass_through: false,
+            sessions: None,
         })
         .await;
         let (status, head, _) =
@@ -8421,6 +8458,7 @@ mod tests {
             requests_per_minute: 0,
             data_dir: None,
             pass_through: false,
+            sessions: None,
         })
         .await;
         let request = "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: test\r\nOrigin: http://127.0.0.1:5173\r\n\r\n";
@@ -8452,6 +8490,7 @@ mod tests {
             requests_per_minute: 0,
             data_dir: None,
             pass_through: false,
+            sessions: None,
         })
         .await;
         let request = "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: test\r\nOrigin: http://evil.example\r\n\r\n";
@@ -8473,6 +8512,7 @@ mod tests {
             requests_per_minute: 0,
             data_dir: None,
             pass_through: false,
+            sessions: None,
         })
         .await;
         let request = "POST /v1/chat/completions HTTP/1.1\r\nHost: test\r\nOrigin: http://127.0.0.1:5173\r\nAuthorization: Bearer test-token\r\nContent-Type: application/json\r\nContent-Length: 69\r\n\r\n{\"model\":\"ignored\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
@@ -8550,6 +8590,7 @@ mod tests {
             requests_per_minute: 0,
             data_dir: None,
             pass_through: false,
+            sessions: None,
         })
         .await;
         let (status, head, _) = raw(
@@ -8597,6 +8638,7 @@ mod tests {
             requests_per_minute: 0,
             data_dir: None,
             pass_through: false,
+            sessions: None,
         };
         tokio::spawn(serve_listener(
             listener,

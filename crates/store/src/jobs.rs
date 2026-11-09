@@ -154,6 +154,8 @@ pub struct NewJob<'a> {
 pub struct MachineRow {
     /// The machine identifier.
     pub id: String,
+    /// The name the machine was enrolled under.
+    pub name: String,
     /// The status name.
     pub status: String,
     /// The host name.
@@ -165,6 +167,9 @@ pub struct MachineRow {
     /// The binary integrity hash recorded on the first heartbeat, or empty
     /// when none is recorded yet.
     pub integrity_hash: String,
+    /// When the hub last heard from the machine, in Unix seconds, or `None`
+    /// when it has never connected.
+    pub last_seen: Option<i64>,
 }
 
 /// A job that the hub has queued for a machine.
@@ -631,7 +636,8 @@ pub async fn network_egress(pool: &AnyPool, job_id: &str) -> Result<bool> {
 /// Returns [`AerieError::Storage`] when the query fails.
 pub async fn list_machines(pool: &AnyPool) -> Result<Vec<MachineRow>> {
     let rows = sqlx::query(
-        "SELECT id, status, hostname, os, arch, COALESCE(integrity_hash, '') AS integrity_hash \
+        "SELECT id, name, status, hostname, os, arch, \
+         COALESCE(integrity_hash, '') AS integrity_hash, last_seen \
          FROM machines ORDER BY created_at DESC, id DESC",
     )
     .fetch_all(pool)
@@ -640,11 +646,13 @@ pub async fn list_machines(pool: &AnyPool) -> Result<Vec<MachineRow>> {
     for row in rows {
         machines.push(MachineRow {
             id: row.try_get("id")?,
+            name: row.try_get("name")?,
             status: row.try_get("status")?,
             hostname: row.try_get("hostname")?,
             os: row.try_get("os")?,
             arch: row.try_get("arch")?,
             integrity_hash: row.try_get("integrity_hash")?,
+            last_seen: row.try_get("last_seen")?,
         });
     }
     Ok(machines)
