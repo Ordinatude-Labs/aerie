@@ -440,6 +440,124 @@ async fn write_output(
     }
 }
 
+/// The loopback path the window reads routines from and asks them to act.
+pub const PATH: &str = "/routines";
+
+/// Answers the window's routine surface.
+///
+/// The usage profile's `routines` toggle governs this surface and nothing else: with it off the
+/// answer carries no rows and says so, because a surface that drew routines while the profile said
+/// "hide them" would be the profile lying. The rows are still in the store — a toggle hides, and
+/// never deletes.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for an action this route does not serve, and
+/// [`AerieError::Storage`] when a row cannot be read or written.
+pub async fn answer(pool: &AnyPool, body: Option<&[u8]>) -> Result<crate::admin_api::Answer> {
+    let profile = aerie_store::profiles::current(pool).await?;
+    if let Some(body) = body {
+        let Ok(request) = serde_json::from_slice::<Request>(body) else {
+            return Err(AerieError::Invalid(
+                "the body is not a routine action: it needs a name and an action".to_owned(),
+            ));
+        };
+        let name = request.name.trim();
+        if name.is_empty() {
+            return Err(AerieError::Invalid("the body names no routine".to_owned()));
+        }
+        match request.action.trim() {
+            // Pause and resume need no next time from the caller: a pause keeps the stored window,
+            // and a resume reads its next one from the engine, exactly as the command line does.
+            "pause" => {
+                aerie_store::routines::set_state(pool, name, "paused", 0).await?;
+            }
+            "resume" => {
+                let routine = aerie_store::routines::get(pool, name).await?;
+                let schedule =
+                    aerie_store::schedules::get(pool, &routine.schedule_id).await?;
+                let now = now_unix();
+                let planned =
+                    crate::scheduler::next_allowed(&schedule.spec, &schedule.window, now)?;
+                let next = planned.saturating_add(crate::scheduler::jitter(
+                    "",
+                    planned,
+                    schedule.window.jitter_secs,
+                ));
+                aerie_store::routines::set_state(pool, name, "active", next).await?;
+            }
+            "run-now" => {
+                aerie_store::routines::run_now(pool, name).await?;
+            }
+            other => {
+                return Err(AerieError::Invalid(format!(
+                    "{other} is not a routine action; use pause, resume, or run-now"
+                )));
+            }
+        }
+    }
+    let mut rows = Vec::new();
+    if profile.routines {
+        for routine in aerie_store::routines::list(pool).await? {
+            let schedule = aerie_store::schedules::get(pool, &routine.schedule_id).await?;
+            let last = aerie_store::routines::runs(pool, &routine.id, 1).await?;
+            rows.push(serde_json::json!({
+                "id": routine.id,
+                "name": routine.name,
+                "bot": routine.bot,
+                "prompt": routine.prompt,
+                "scope": routine.scope,
+                "write_scope": routine.write_scope,
+                "read_only": routine.write_scope.trim().is_empty(),
+                "budget_micros": routine.budget_micros,
+                "failures": routine.failures,
+                "state": schedule.state,
+                "next_run_at": schedule.next_run_at,
+                "spec": match &schedule.spec {
+                    aerie_store::schedules::Spec::Every { interval_secs } => {
+                        format!("every {interval_secs}s")
+                    }
+                    aerie_store::schedules::Spec::Cron { text, timezone } => {
+                        format!("cron {text} ({timezone})")
+                    }
+                },
+                "missed_run": schedule.missed_run,
+                "last_run": last.first().map(|run| serde_json::json!({
+                    "id": run.id,
+                    "state": run.state,
+                    "started_at": run.started_at,
+                    "ended_at": run.ended_at,
+                    "tokens": run.tokens,
+                    "cost_micros": run.cost_micros,
+                    "result": run.result,
+                    "error": run.error,
+                })),
+            }));
+        }
+    }
+    Ok(crate::admin_api::Answer {
+        status: 200,
+        body: serde_json::json!({
+            "routines": rows,
+            "hidden": !profile.routines,
+            "message": if profile.routines {
+                ""
+            } else {
+                "the usage profile hides routines; turn Routines on in Settings → How you work"
+            },
+        }),
+    })
+}
+
+/// One action the window asks for.
+#[derive(serde::Deserialize)]
+struct Request {
+    /// The routine's name.
+    name: String,
+    /// `pause`, `resume`, or `run-now`.
+    action: String,
+}
+
 /// Alerts the person that a routine paused itself, through the existing notification path.
 ///
 /// Two rows, and neither is a new channel: `routine.paused_after_failures` is the audit fact a
@@ -741,6 +859,89 @@ mod tests {
             "{declared}"
         );
         assert!(declared.contains("ordinary approval"), "{declared}");
+    }
+
+    #[tokio::test]
+    async fn the_window_route_is_governed_by_the_profile_toggle_and_serves_the_three_actions() {
+        let (_context, store) = context().await;
+        let routine = routine(&store, "").await;
+        // The default profile is Solo: routines off, so the surface draws nothing and says so.
+        let hidden = answer(store.pool(), None).await.unwrap();
+        assert_eq!(hidden.body["hidden"], true);
+        assert_eq!(hidden.body["routines"].as_array().unwrap().len(), 0);
+        assert!(
+            hidden.body["message"]
+                .as_str()
+                .unwrap()
+                .contains("profile hides routines"),
+            "{}",
+            hidden.body["message"]
+        );
+
+        let mut profile = aerie_store::profiles::current(store.pool()).await.unwrap();
+        profile.routines = true;
+        aerie_store::profiles::set_toggles(store.pool(), &profile)
+            .await
+            .unwrap();
+        let shown = answer(store.pool(), None).await.unwrap();
+        assert_eq!(shown.body["hidden"], false);
+        let rows = shown.body["routines"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["name"], "digest");
+        assert_eq!(rows[0]["read_only"], true);
+        assert_eq!(rows[0]["state"], "active");
+        assert!(rows[0]["spec"].as_str().unwrap().contains("cron"));
+        assert_eq!(rows[0]["budget_micros"], 2_000_000);
+
+        // The three controls the window offers, through the same store calls the command line uses.
+        answer(
+            store.pool(),
+            Some(br#"{"name":"digest","action":"pause"}"#),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            aerie_store::schedules::get(store.pool(), &routine.schedule_id)
+                .await
+                .unwrap()
+                .state,
+            "paused"
+        );
+        answer(
+            store.pool(),
+            Some(br#"{"name":"digest","action":"resume"}"#),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            aerie_store::schedules::get(store.pool(), &routine.schedule_id)
+                .await
+                .unwrap()
+                .state,
+            "active"
+        );
+        answer(
+            store.pool(),
+            Some(br#"{"name":"digest","action":"run-now"}"#),
+        )
+        .await
+        .unwrap();
+        let due = aerie_store::schedules::due(store.pool(), now_unix() + 5)
+            .await
+            .unwrap();
+        assert_eq!(due.len(), 1, "run-now makes the row due at the next tick");
+
+        let error = answer(
+            store.pool(),
+            Some(br#"{"name":"digest","action":"delete-everything"}"#),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.message().contains("pause, resume, or run-now"),
+            "{}",
+            error.message()
+        );
     }
 
     #[test]
