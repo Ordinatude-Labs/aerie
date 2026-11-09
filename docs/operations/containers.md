@@ -151,6 +151,57 @@ A cancel or a timeout kills the process group as usual, and then removes the
 container by the identifier the run wrote down. A rootless runtime can leave a
 container running when its client is killed, so the removal is not optional.
 
+## A bot's computer
+
+A bot has a computer, and it is a container that outlives the call that started it
+(ADR 0045). The window's **COMPUTER** panel starts and stops it, and the same two
+actions are on `POST /bots/computer` with `{"name": ..., "action": "start"|"stop"|"status"}`.
+
+The states are `asleep`, `starting`, `awake`, and `stopped`:
+
+| State | What it means |
+| --- | --- |
+| `asleep` | Never started, or a start that the hub stopped before the machine answered. Starting one is the next action. |
+| `starting` | The hub asked and is waiting for the machine. This is a state on purpose: the answer comes from the agent, and a row that said `awake` before anything answered would be a lie the window repeats. |
+| `awake` | The machine answered with a container identifier, and the container is running. |
+| `stopped` | It ran and was stopped, or the machine refused the start. The same next action as asleep, said honestly. |
+
+**Starting.** The route writes `starting`, asks the machine through the admin
+channel (`container_start` → the agent's `container.start`), and writes `awake`
+with the container's identifier and the start time **only when the machine
+answered with a running container**. A refusal — no runtime, an image outside the
+allowlist, an `allowlist` network policy, a workspace outside the agent's roots —
+is written as `stopped`, with no container identifier, and the machine's sentence
+is shown in the panel. A hub with no active machine refuses before it writes
+anything, and the bot stays as it was.
+
+**Stopping.** The route asks the machine to remove the container by the identifier
+the start reported, and writes `stopped` with no identifier only after the machine
+confirms. If the machine cannot be reached the row is left as it is: a stop that
+was not confirmed must not claim to have happened.
+
+**The container.** It is started by `aerie-agent` through the same
+`container::launch` a job uses, so it has the bot's workspace as its one mount, the
+bot's network policy (`off` → `--network none`, `on` → the runtime's own network,
+`allowlist` refused), the image allowlist, and the same capability, privilege,
+memory, CPU and process limits. Its command is a `sh` loop, because the computer is
+the box and tool calls bring their own work. It has no timeout: it lives until a
+stop.
+
+**Reconciliation.** A machine reboots, and a row is a claim about a machine. When
+the hub starts it waits for an agent to connect and then asks each `awake` row's
+machine whether the container is still running; one that is gone becomes `stopped`
+(and its identifier and start time are cleared). A row left in `starting` by a hub
+that stopped before the answer becomes `asleep`, because nothing will ever answer
+it. The write is conditioned on the state and identifier that were checked, so a
+computer started while the check was in flight is not stopped by a stale answer.
+
+`scripts/container-lifecycle.sh` proves the whole path on a real machine: it starts
+a hub and an agent, starts the assistant's computer through `POST /bots/computer`,
+asks the runtime whether the container is running, then stops it and asks again.
+Like `scripts/container-network.sh` it skips, loudly, when the runtime or the image
+is not there.
+
 ## What is not built
 
 - An image pull, and an image signature check. A pin is a digest in the allowlist;

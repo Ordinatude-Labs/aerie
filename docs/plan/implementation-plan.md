@@ -4540,6 +4540,7 @@ notification channel, and where fuzzing runs — are decided in
 | 257 | The router opened a provider's credential with the file-only key loader, so an installation whose key is in the platform credential store could route nothing. | Every chat request on such a machine failed with "no master key" while the key was present and working. `route::choose` now resolves the method the installation uses (`secrets::sealer_for`), which is what ADR 0033 requires of every reader of a sealed value. | 7.49.241 |
 | 258 | The Secrets surface told a person to run `aerie-hub secrets add`, which is not a command. | The subcommand is `secret`, singular, and the sentence was the only instruction on an empty surface: a person copied it, was refused, and had nothing else to go on. It names the command with its required options, and `scripts/check-doc-commands.py` now compares every command in a guide or a surface with the binary's own list. | 7.49.241 |
 | 256 | The desktop's new test files named `aerie_store::keystore` unconditionally. | A mobile build passes `--no-default-features`, and that configuration then did not compile: the tests, not the product, made the feature mandatory. They now compile both ways, and the gate runs the store's keystore tests under the feature. | 7.49.198 |
+| 322 | Start on a bot's computer wrote `starting` and asked nobody: the admin protocol had no container request, no container was ever run, nothing wrote `awake`, and the window showed "starting" forever. | The lifecycle is a request and an answer: `container_start`/`container_stop`/`container_check` in the admin protocol and `container.start`/`container.stop`/`container.check` to the agent, answered with the container id or a sentence. The agent reuses `container::launch`, so the workspace, the image allowlist and the network policy are exactly a job's. `awake` is written only with a running container; a refusal writes `stopped` and the panel shows the machine's words. A stop writes `stopped` after the machine confirms; a hub start reconciles stale `awake` rows to `stopped` and unanswered `starting` rows to `asleep`. Proved by four hub tests over a fake admin socket and `scripts/container-lifecycle.sh` (a real container started, inspected and stopped). Issue [#58](https://github.com/Ordinatude-Labs/aerie/issues/58). | 7.49.275 |
 
 
 
@@ -12288,6 +12289,66 @@ The conversation is named by the client and the hub has no other name for it: th
 
 **What the evidence is.** The route has a test that queues two messages, lists them, steers one and reads the state back, and is refused with the two action names when it asks for an action that does not exist. The window's half is compile-checked and its logic is the store's tested logic: there is no automated test for a Slint property, and this build does not claim one. Driving a real window to look at a badge is not evidence that the badge is right; it is a test of the person's patience. The meter's arithmetic is `context`'s, which is tested.
 
+#### 7.49.275 A computer that is actually started
+
+Issue [#58](https://github.com/Ordinatude-Labs/aerie/issues/58). The COMPUTER panel had a Start button
+and a state, and the state was a record and not a fact: `POST /bots/computer` wrote `starting` and
+nothing in the admin protocol could ask a machine to run a container. Nothing ever wrote `awake`, no
+container identifier was ever stored, and the window said "starting" until somebody stopped it. The
+Start button lied.
+
+**The lifecycle is a request and an answer.** `crates/hub/src/admin.rs` gains `container_start`
+(machine, bot, image, network, workspace), `container_stop` (machine, container), and
+`container_check` (machine, container), answered with `container` (the identifier and whether it is
+running) or a refusal. The listener sends them to the machine as `container.start`, `container.stop`,
+and `container.check`; the agent answers with `container.result`, on the same session and with the
+same request window the file requests use. The waiting map in `crates/hub/src/transport.rs` was
+generalised so the file and container answers share one path rather than two copies.
+
+**The machine decides, and it uses the job's own launcher.** `aerie-agent` does not get a second way
+to start a container. `container::start_computer` calls `container::launch` — the function a container
+job goes through — with the bot's workspace as the one mount, the bot's image checked against the
+allowlist, and the bot's network policy (`off` → `--network none`, `on` → no flag, `allowlist`
+refused with the sentence that already existed). The command is `sh -c 'while :; do sleep 3600;
+done'`, because the computer is the box and a tool call brings its own work. The client is left
+running so the container outlives the answer; the identifier it writes is the only handle a stop has.
+`container::stop_computer` removes it with `rm --force`, and a container the machine already lost is
+not an error. `container::computer_running` asks the runtime for `{{.State.Running}}`.
+
+**The row is written from the answer.** The route writes `starting`, asks the machine, and writes
+`awake` with the identifier and the start time only when the machine answered with a running
+container. A refusal is written as `stopped` with no identifier, and the machine's sentence travels
+back in the answer's `message` so the panel shows it rather than a computer that silently did not
+wake. A hub with no active machine still refuses before writing anything. A stop writes `stopped`
+only after the machine confirms; an unreachable machine leaves the row as it was, because a stop that
+was not confirmed must not claim to have happened.
+
+**Reconciliation, because a machine reboots.** When the hub starts it spawns
+`workspace::reconcile_when_ready`, which waits (bounded at five minutes) for an agent to connect and
+then asks each `awake` row's machine whether the container is still running. A row whose container is
+gone becomes `stopped`; a row left in `starting` by a hub that stopped before the answer becomes
+`asleep`. Both writes are conditional on the state and identifier that were checked
+(`aerie_store::bots::stop_missing_computer`, `sleep_unanswered_start`), so a computer started while the
+check was in flight is not clobbered by a stale answer. `awake_computers` — written for this and
+unused until now — is the query; `starting_computers` joins it.
+
+**The window did not change shape.** `/bots/computer` still answers `computer: {bot, state, image,
+container_id, started_at}`, and `message` is the only addition; `crates/desktop/src/hub.rs` reads it
+and `paint_computer` still draws the state the bot list carries. After a start the machine refused,
+the panel draws **Stopped** with the refusal under it.
+
+**The evidence.** Four hub tests over a temp data dir and a fake admin socket: a start writes `awake`
+only when the machine answered and writes `stopped` plus the refusal when it refused; the network
+policy reaches the request (`off` → `none`, `on` → `egress`, `allowlist` carried and refused); a stop
+clears the identifier; a reconcile turns a stale `awake` into `stopped` and leaves a running one
+alone, and turns `starting` into `asleep`. `scripts/container-lifecycle.sh` proves the machine half:
+a real hub and agent, a real start through `POST /bots/computer`, the runtime saying the container is
+running, a real stop, and the container gone afterwards.
+
+**Not claimed:** a tool call still starts its own container and does not exec into the bot's running
+one. The computer is now a real, inspectable, stoppable box; wiring `run` to exec into it is the next
+slice. An image is still not pulled, for the reason `docs/operations/containers.md` gives: a pull is a
+network fetch of unreviewed content while nobody is watching.
 #### 7.49.274 Two defects in the tool permissions
 
 An audit of the gate and the executor found two holes, both confirmed by reading the code, and neither

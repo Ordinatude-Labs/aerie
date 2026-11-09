@@ -1623,7 +1623,14 @@ fn wire_workspace(
             match block_on(hub::computer(&address, &name, "start")) {
                 // The list is the state: reading it back is what draws the answer, rather than a
                 // prediction of what the hub recorded.
-                Ok(_) => load_bots(&window, &slot, &workspace),
+                Ok(info) => {
+                    load_bots(&window, &slot, &workspace);
+                    // A machine that refused left the row `stopped`; the panel says so in the
+                    // machine's words rather than showing a computer that silently did not wake.
+                    if !info.message.is_empty() {
+                        window.set_computer_message(info.message.into());
+                    }
+                }
                 Err(error) => {
                     window.set_computer_starting(false);
                     window.set_computer_message(error.message().into());
@@ -1660,7 +1667,12 @@ fn wire_workspace(
             }
             window.set_computer_starting(true);
             match block_on(hub::computer(&address, &name, "stop")) {
-                Ok(_) => load_bots(&window, &slot, &workspace),
+                Ok(info) => {
+                    load_bots(&window, &slot, &workspace);
+                    if !info.message.is_empty() {
+                        window.set_computer_message(info.message.into());
+                    }
+                }
                 Err(error) => {
                     window.set_computer_starting(false);
                     window.set_computer_message(error.message().into());

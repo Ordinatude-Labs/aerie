@@ -9490,6 +9490,15 @@ async fn serve(
             }
         })
     };
+    // A bot's computer is a container on a machine, and a machine reboots. The rows are reconciled
+    // once an agent has connected, so a window cannot claim a computer that is gone (§7.49.275).
+    {
+        let store = store.clone();
+        let data_dir = data_dir.to_path_buf();
+        tokio::spawn(async move {
+            crate::workspace::reconcile_when_ready(store.pool(), &data_dir).await;
+        });
+    }
     // The scheduler runs beside the listener, so a schedule fires whether or not
     // a person or a client is asking for anything.
     let scheduler = {

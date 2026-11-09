@@ -636,7 +636,7 @@ pub async fn set_color(pool: &AnyPool, name: &str, color: &str) -> Result<()> {
     Ok(())
 }
 
-/// Every bot whose computer is awake, for a sweep that stops idle ones.
+/// Every bot whose computer is awake, for the reconciliation a hub does when it starts.
 ///
 /// # Errors
 ///
@@ -648,6 +648,70 @@ pub async fn awake_computers(pool: &AnyPool) -> Result<Vec<Bot>> {
     .fetch_all(pool)
     .await?;
     Ok(rows.iter().map(row_to_bot).collect())
+}
+
+/// Every bot whose computer is between a start and its answer.
+///
+/// A row in this state at hub startup is one whose start was asked for by a hub that stopped before
+/// the machine answered. Nothing will ever answer it, so reconciliation moves it to `asleep`: the row
+/// must not claim a start that has no end.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the rows cannot be read.
+pub async fn starting_computers(pool: &AnyPool) -> Result<Vec<Bot>> {
+    let rows = sqlx::query(&format!(
+        "SELECT {COLUMNS} FROM bots WHERE computer_state = 'starting' ORDER BY name"
+    ))
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.iter().map(row_to_bot).collect())
+}
+
+/// Moves an unanswered `starting` row to `asleep`, and returns whether it changed.
+///
+/// The condition is the state, not the name: reconciliation can run while a person presses Start, and
+/// a write that is not conditional would clobber the answer that arrived in between.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the row cannot be written.
+pub async fn sleep_unanswered_start(pool: &AnyPool, name: &str) -> Result<bool> {
+    let changed = sqlx::query(
+        "UPDATE bots SET computer_state = $2, container_id = '', computer_started_at = NULL, \
+         updated_at = $3 WHERE name = $1 AND computer_state = 'starting'",
+    )
+    .bind(name.trim())
+    .bind(ASLEEP)
+    .bind(now_unix())
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(changed > 0)
+}
+
+/// Moves an `awake` row whose container is gone to `stopped`, and returns whether it changed.
+///
+/// The container identifier is part of the condition: a row that was stopped and started again
+/// between the check and this write has a different container, and reconciliation must not stop the
+/// new one on a stale answer.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the row cannot be written.
+pub async fn stop_missing_computer(pool: &AnyPool, name: &str, container_id: &str) -> Result<bool> {
+    let changed = sqlx::query(
+        "UPDATE bots SET computer_state = $3, container_id = '', computer_started_at = NULL, \
+         updated_at = $4 WHERE name = $1 AND computer_state = 'awake' AND container_id = $2",
+    )
+    .bind(name.trim())
+    .bind(container_id.trim())
+    .bind(STOPPED)
+    .bind(now_unix())
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(changed > 0)
 }
 
 /// Every bot whose preference answers its own requests, for the footer and the composer.
