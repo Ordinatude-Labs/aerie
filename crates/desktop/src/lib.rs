@@ -91,6 +91,9 @@ struct Workspace {
     shown: String,
     /// The installation's usage profile, which says which surfaces the window draws (§7.15).
     profile: hub::ProfileInfo,
+    /// The selected squad's bots, and the squads a person can pick. With squads off this is the
+    /// hidden answer and the column draws every bot, which is the solo product.
+    squad: hub::SquadInfo,
 }
 
 /// The size of the desktop window.
@@ -161,6 +164,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
         wire_chat(&window, &address, &workspace);
         wire_workspace(&window, &data_dir, &address, &workspace, &providers);
         wire_profile(&window, &address, &workspace);
+        wire_squad(&window, &address, &workspace);
         wire_settings(&window, &address, &providers);
         // The name is the one the hub stores, so the tray and the title cannot disagree.
         //
@@ -722,6 +726,9 @@ fn refresh(
                 // The profile is read before the bots, because it decides whether the left column
                 // draws a list and whether the schedule list is drawn at all.
                 load_profile(window, slot, workspace);
+                // The squad is read before the board and the bots: both draw the selected squad,
+                // and the first read is what picks one when nobody has.
+                load_squad(window, slot, workspace);
                 load_board(window, slot, workspace);
                 load_bots(window, slot, workspace);
                 load_schedules(window, slot, workspace);
@@ -2686,6 +2693,10 @@ fn wire_profile(
                             }
                             window.set_profile_message(change.message.into());
                             paint_profile(&window, &workspace);
+                            // A profile with squads on may have created a squad and put its bots
+                            // in it, so the squad is read before the board and the column that
+                            // draw it.
+                            load_squad(&window, &slot, &workspace);
                             // The board is bound by the toggle that just changed, so it is redrawn
                             // from the same answer the toggle came from.
                             load_board(&window, &slot, &workspace);
@@ -2753,6 +2764,185 @@ fn wire_profile(
     });
 }
 
+/// The bots the column draws: the selected squad's when squads are on, every bot otherwise.
+///
+/// A squad is the set of bots that share a board (§7.15), so drawing a bot from another squad in this
+/// column would be drawing a worker who cannot take this board's work. With squads off — the solo
+/// product — there is no squad and the column is every bot, which is what it was before membership.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn drawn_bots(
+    bots: Vec<hub::BotInfo>,
+    profile: &hub::ProfileInfo,
+    squad: &hub::SquadInfo,
+) -> Vec<hub::BotInfo> {
+    if !profile.squads || !squad.on || squad.id.is_empty() {
+        return bots;
+    }
+    bots.into_iter()
+        .filter(|bot| squad.members.iter().any(|member| member.name == bot.name))
+        .collect()
+}
+
+/// Draws the squad panel: the squads a person can pick, the selected one's bots, and what each one
+/// does there.
+///
+/// The supervisor is a word on one row rather than a switch, because §7.15 gives a squad exactly one
+/// and the store refuses a second in a sentence naming the one already there.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_squad(window: &AppWindow, squad: &hub::SquadInfo) {
+    let names: Vec<slint::SharedString> = squad
+        .squads
+        .iter()
+        .map(|known| known.name.clone().into())
+        .collect();
+    let index = squad
+        .squads
+        .iter()
+        .position(|known| known.id == squad.id)
+        .and_then(|index| i32::try_from(index).ok())
+        .unwrap_or(0);
+    let rows: Vec<SquadRow> = squad
+        .members
+        .iter()
+        .map(|member| SquadRow {
+            name: member.name.clone().into(),
+            role: member.role.clone().into(),
+            supervisor: member.supervisor,
+        })
+        .collect();
+    let roles: Vec<slint::SharedString> =
+        squad.roles.iter().map(|role| role.clone().into()).collect();
+    window.set_squad_on(squad.on);
+    window.set_squad_names(slint::ModelRc::new(slint::VecModel::from(names)));
+    window.set_squad_index(index);
+    window.set_squad_members(slint::ModelRc::new(slint::VecModel::from(rows)));
+    window.set_squad_roles(slint::ModelRc::new(slint::VecModel::from(roles)));
+    window.set_squad_message(squad.message.clone().into());
+}
+
+/// Reads the selected squad and paints it.
+///
+/// The squad is read before the bots and the board because both draw the selected one: the bots the
+/// column lists are its members, and the board it draws is its board.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn load_squad(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mutex<Workspace>>) {
+    let address = slot.lock().expect("the address lock").address.clone();
+    if address.is_empty() {
+        return;
+    }
+    let selected = {
+        let state = workspace.lock().expect("the workspace lock");
+        state.squad.id.clone()
+    };
+    match block_on(hub::squad(&address, &selected)) {
+        Ok(squad) => {
+            {
+                let mut state = workspace.lock().expect("the workspace lock");
+                state.squad = squad;
+            }
+            let squad = {
+                let state = workspace.lock().expect("the workspace lock");
+                state.squad.clone()
+            };
+            paint_squad(window, &squad);
+        }
+        // A hub that cannot be asked is a line on the surface, not a silently empty squad.
+        Err(error) => window.set_squad_message(error.message().into()),
+    }
+}
+
+/// Connects the squad panel to the hub's `/squad` route.
+///
+/// Every callback reports one action and redraws from the hub's answer, so the panel, the column, and
+/// the board cannot disagree about who is in the squad. A refusal is the hub's sentence, drawn where
+/// the panel is rather than swallowed.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn wire_squad(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mutex<Workspace>>) {
+    // One shape for the four callbacks: send the action, then redraw what depends on membership.
+    let report = {
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move |action: &'static str, bot: String, role: String| {
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let squad = {
+                let state = workspace.lock().expect("the workspace lock");
+                state.squad.id.clone()
+            };
+            let weak = weak.clone();
+            let slot = Arc::clone(&slot);
+            let workspace = Arc::clone(&workspace);
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::save_squad(&address, &squad, action, &bot, &role));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    match outcome {
+                        Ok(squad) => {
+                            window.set_squad_message(squad.message.clone().into());
+                            {
+                                let mut state = workspace.lock().expect("the workspace lock");
+                                state.squad = squad.clone();
+                            }
+                            paint_squad(&window, &squad);
+                            // The column and the board are the squad's, so both are re-read from
+                            // the same answer the change came from.
+                            load_bots(&window, &slot, &workspace);
+                            load_board(&window, &slot, &workspace);
+                        }
+                        Err(error) => window.set_squad_message(error.message().into()),
+                    }
+                });
+            });
+        }
+    };
+
+    window.on_squad_chosen({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move |index| {
+            let Ok(index) = usize::try_from(index) else {
+                return;
+            };
+            let selected = {
+                let state = workspace.lock().expect("the workspace lock");
+                state.squad.squads.get(index).map(|squad| squad.id.clone())
+            };
+            let Some(selected) = selected else {
+                return;
+            };
+            {
+                let mut state = workspace.lock().expect("the workspace lock");
+                state.squad.id = selected;
+            }
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            load_squad(&window, &slot, &workspace);
+            load_board(&window, &slot, &workspace);
+            load_bots(&window, &slot, &workspace);
+        }
+    });
+
+    window.on_squad_add({
+        let report = report.clone();
+        move |name| report("join", name.to_string(), String::new())
+    });
+    window.on_squad_set_role({
+        let report = report.clone();
+        move |name, role| report("role", name.to_string(), role.to_string())
+    });
+    window.on_squad_supervisor({
+        let report = report;
+        move |name| report("supervisor", name.to_string(), String::new())
+    });
+}
+
 /// Reads the bots and paints the left column, then what belongs to the selected one.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn load_bots(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mutex<Workspace>>) {
@@ -2764,6 +2954,10 @@ fn load_bots(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mu
         Ok(bots) => {
             {
                 let mut state = workspace.lock().expect("the workspace lock");
+                // With squads on, the column is the selected squad's bots: a squad is what the
+                // window is looking at, and a bot outside it is not one of its workers. With squads
+                // off, or before any squad exists, it is every bot — the solo product.
+                let bots = drawn_bots(bots, &state.profile, &state.squad);
                 let selected = state.selected.min(bots.len().saturating_sub(1));
                 state.bots = bots;
                 state.selected = selected;
@@ -3026,15 +3220,19 @@ fn paint_board(window: &AppWindow, board: &hub::BoardInfo) {
 
 /// Reads the board and paints it.
 ///
-/// The window draws one board — the installation's first squad's — because there is no squad picker
-/// yet; the route accepts a squad, so a second squad's board is one query away when the picker lands.
+/// The board is the **selected squad's**: the squad picker names it in `?squad=`, and the hub refuses
+/// a board whose squad does not exist rather than drawing another squad's work under this one's name.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn load_board(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, _workspace: &Arc<Mutex<Workspace>>) {
+fn load_board(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mutex<Workspace>>) {
     let address = slot.lock().expect("the address lock").address.clone();
     if address.is_empty() {
         return;
     }
-    match block_on(hub::board(&address, "")) {
+    let squad = {
+        let state = workspace.lock().expect("the workspace lock");
+        state.squad.id.clone()
+    };
+    match block_on(hub::board(&address, &squad)) {
         Ok(board) => paint_board(window, &board),
         // A hub that cannot be asked is a line on the surface, not a silent empty board.
         Err(error) => window.set_board_message(error.message().into()),

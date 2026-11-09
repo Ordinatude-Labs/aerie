@@ -225,8 +225,13 @@ pub async fn add(pool: &AnyPool, owner: &str, name: &str) -> Result<String> {
     }
     let id = uuid::Uuid::new_v4().to_string();
     let inserted: Option<String> = sqlx::query_scalar(
+        // `created_at` is strictly greater than every squad already there, so "the first squad" is
+        // creation order even when two are made in the same second: the id is a random identifier,
+        // and ordering by it would make the installation's first squad a coin toss.
         "INSERT INTO squads (id, owner_user_id, name, created_at) \
-         SELECT $1, $2, $3, $4 \
+         SELECT $1, $2, $3, \
+                (SELECT CASE WHEN COALESCE(MAX(created_at), 0) >= $4 THEN MAX(created_at) + 1 \
+                             ELSE $4 END FROM squads) \
          WHERE (SELECT COUNT(*) FROM squads WHERE owner_user_id = $2) < $5 \
          RETURNING id",
     )
@@ -297,6 +302,28 @@ mod tests {
             .expect("the fourth is inside the new cap");
         assert_eq!(cap(store.pool()).await.unwrap(), 4);
         assert!(set_cap(store.pool(), 0).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_first_squad_is_the_first_one_made_even_in_the_same_second() {
+        let store = crate::Store::open_memory().await.unwrap();
+        let one = add(store.pool(), "owner", "one").await.unwrap();
+        let two = add(store.pool(), "owner", "two").await.unwrap();
+        let three = add(store.pool(), "owner", "three").await.unwrap();
+        assert_eq!(
+            first(store.pool()).await.unwrap().as_deref(),
+            Some(one.as_str())
+        );
+        assert_eq!(
+            every(store.pool())
+                .await
+                .unwrap()
+                .iter()
+                .map(|squad| squad.id.clone())
+                .collect::<Vec<_>>(),
+            vec![one, two, three],
+            "creation order is not a random identifier's order"
+        );
     }
 
     #[tokio::test]

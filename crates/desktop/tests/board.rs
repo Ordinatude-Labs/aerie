@@ -76,12 +76,13 @@ async fn a_solo_installation_says_the_profile_hides_the_board() {
 async fn the_board_panel_reads_tasks_by_state_with_owner_and_evidence() {
     let scratch = Scratch::new("shown");
     let running = set_up(&scratch, "small_team").await;
-    // A squad and its board are what the profile's bots do not create yet; the route draws the
-    // first squad, so the fixture makes one through the same store calls a squad route will use.
+    // The profile's bots joined the installation's squad (§7.15 membership), so the fixture uses
+    // that squad's board and the route draws it as the first squad.
     let store = store(&scratch).await;
-    let squad = aerie_store::squads::add(store.pool(), "owner", "alpha")
+    let squad = aerie_store::squads::first(store.pool())
         .await
-        .expect("a squad");
+        .expect("the squads are readable")
+        .expect("small team made a squad");
     let board = aerie_store::board::create_board(store.pool(), &squad, "board")
         .await
         .expect("a board");

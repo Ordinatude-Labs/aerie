@@ -121,6 +121,14 @@ export struct RoutineRow {
     active: bool,
 }
 
+// One bot in a squad: the role it carries there and whether it supervises the squad. §7.15 gives a
+// squad exactly one supervisor, so the marker is a word on one row rather than a column of switches.
+export struct SquadRow {
+    name: string,
+    role: string,
+    supervisor: bool,
+}
+
 // One task on the squad's board: what it is, its state, who owns it, and the evidence it left. The
 // state is drawn as a label rather than a column width so a long title never hides it.
 export struct BoardRow {
@@ -1199,6 +1207,23 @@ export component AppWindow inherits Window {
     // schedule a person cannot stop is work they started by accident.
     in-out property <[ScheduleRow]> schedule-rows: [];
     in-out property <string> schedules-message: "";
+    // The selected squad's bots, bound by the profile's `squads` toggle. The bot column and the
+    // board are the selected squad's, and `?squad=` is the identifier this picker sets. A hidden
+    // squad surface draws one sentence and deletes nothing.
+    in-out property <bool> squad-on: false;
+    in-out property <[string]> squad-names: [];
+    in-out property <int> squad-index: 0;
+    in-out property <[SquadRow]> squad-members: [];
+    in-out property <string> squad-message: "";
+    // The bot a change names, and the role it is given. One field and one list rather than a
+    // control per row: a role is a word a person types or picks, and the row is where it shows.
+    in-out property <string> squad-bot: "";
+    in-out property <[string]> squad-roles: [];
+    in-out property <int> squad-role: 0;
+    callback squad-chosen(index: int);
+    callback squad-add(name: string);
+    callback squad-set-role(name: string, role: string);
+    callback squad-supervisor(name: string);
     // The squad's board, bound by the profile's `board` toggle. With the toggle off the surface draws
     // one sentence and no rows; the tasks stay in the store.
     in-out property <bool> board-on: false;
@@ -2662,6 +2687,84 @@ export component AppWindow inherits Window {
                         }
                         if root.schedules-message != "" : Text {
                             text: root.schedules-message;
+                            color: #6f7885;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+                    }
+                    // Who is in the squad: the bots, the role each carries there, and which one
+                    // supervises it. The picker sets `?squad=`, so the board and the bot column
+                    // below are the selected squad's rather than the first one's.
+                    if root.squad-on : VerticalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: "SQUAD";
+                            color: #6f7885;
+                            font-size: 11px;
+                        }
+                        if root.squad-names.length > 1 : ComboBox {
+                            model: root.squad-names;
+                            current-index <=> root.squad-index;
+                            selected(value) => { root.squad-chosen(root.squad-index); }
+                        }
+                        for member[idx] in root.squad-members : Rectangle {
+                            height: 36px;
+                            border-radius: 8px;
+                            background: #15181d;
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 6px;
+                                spacing: 6px;
+                                Text {
+                                    text: member.name;
+                                    color: #e8eaed;
+                                    font-size: 12px;
+                                    overflow: elide;
+                                    horizontal-stretch: 1;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    text: (member.role == "" ? "no role" : member.role) + (member.supervisor ? " · supervisor" : "");
+                                    color: member.supervisor ? #7fbf8f : #6f7885;
+                                    font-size: 10px;
+                                    vertical-alignment: center;
+                                }
+                                if !member.supervisor : Button {
+                                    text: "supervisor";
+                                    clicked => { root.squad-supervisor(member.name); }
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            LineEdit {
+                                text <=> root.squad-bot;
+                                placeholder-text: "a bot's name";
+                                horizontal-stretch: 1;
+                            }
+                            Button {
+                                text: "Add";
+                                clicked => { root.squad-add(root.squad-bot); }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            if root.squad-roles.length > 0 : ComboBox {
+                                model: root.squad-roles;
+                                current-index <=> root.squad-role;
+                                horizontal-stretch: 1;
+                            }
+                            Button {
+                                text: "Set role";
+                                clicked => {
+                                    if root.squad-roles.length > 0 && root.squad-role >= 0 {
+                                        root.squad-set-role(root.squad-bot, root.squad-roles[root.squad-role]);
+                                    }
+                                }
+                            }
+                        }
+                        if root.squad-message != "" : Text {
+                            text: root.squad-message;
                             color: #6f7885;
                             font-size: 11px;
                             wrap: word-wrap;
