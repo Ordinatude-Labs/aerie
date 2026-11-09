@@ -4544,6 +4544,7 @@ notification channel, and where fuzzing runs — are decided in
 | 319 | A bot could act on its machine and could not say anything to another bot or to the person except through the window: §7.26 specified an envelope and nothing stored one. | `mailbox_messages` (migration `0116`) and `crates/store/src/mailbox.rs`: the §7.26 envelope, idempotent on the sender's `message_id`, with `origin` set by the hub and never by the sender. `send_message` (R1, through the gate) and `read_messages` (R0) are in the catalogue and the risk table. Direct bot-to-bot, notify-the-person, and a human relay whose origin stays `human`; **no squad, role, or broadcast**, because squads do not exist (ADR 0028). A body over 8192 bytes or carrying a secret is refused in a sentence, never truncated. The window's right column lists the selected bot's mailbox and `GET /messages` answers it over loopback with no key. | 7.49.272 |
 
 | 322 | Start on a bot's computer wrote `starting` and asked nobody: the admin protocol had no container request, no container was ever run, nothing wrote `awake`, and the window showed "starting" forever. | The lifecycle is a request and an answer: `container_start`/`container_stop`/`container_check` in the admin protocol and `container.start`/`container.stop`/`container.check` to the agent, answered with the container id or a sentence. The agent reuses `container::launch`, so the workspace, the image allowlist and the network policy are exactly a job's. `awake` is written only with a running container; a refusal writes `stopped` and the panel shows the machine's words. A stop writes `stopped` after the machine confirms; a hub start reconciles stale `awake` rows to `stopped` and unanswered `starting` rows to `asleep`. Proved by four hub tests over a fake admin socket and `scripts/container-lifecycle.sh` (a real container started, inspected and stopped). Issue [#58](https://github.com/Ordinatude-Labs/aerie/issues/58). | 7.49.275 |
+| 325 | The installation had no usage profile, no feature toggles, no role on a bot, no order for the bots a squad profile names, and no cap on squads: the question §7.15 opens with could be asked and not stored, and a profile could not be changed without a second way to write a bot row. | `usage_profile` (migration `0117`): one row, a column per toggle, the profile validated in code; `bots.role`, validated in code with §7.15's aliases stored as the role; `squads` and `squad_cap`, the cap enforced count-and-insert in one statement with a refusal naming it. `profiles::apply` creates a profile's bots through `bots::add`, idempotent on name, never overwriting a role or instructions a person changed, and never deleting a bot it does not name — the answer returns `kept` and says so. Solo creates no second bot; it names the installation's own assistant. `promote` turns squads and the board on and renames nothing; `collapse` refuses because there is no board to reassign from. The wizard gained a third step (default Solo), the first-run body carries the answer and `setup::check` validates it, and Settings gained the four answers and six switches. The squads toggle governs the bots column and the phone picker; routines governs the schedule list; board, shared workspace, lab, and integrations are stored and hide nothing, because no such surface exists. Evidence: store `a_fresh_installation_is_solo_with_every_optional_surface_off`, `a_named_profile_sets_its_toggles_and_custom_keeps_them`, `a_toggle_set_that_matches_a_template_keeps_that_profiles_name`, `an_unknown_profile_is_refused_and_names_the_answers`, `solo_is_one_planner_and_creates_no_second_bot`, `a_small_team_creates_an_implementer_and_a_verifier_once`, `a_release_squad_creates_the_roles_seven_fifteen_lists`, `changing_the_profile_keeps_the_bots_it_does_not_name`, `a_bots_own_role_and_instructions_are_not_overwritten_by_the_profile`, `a_role_is_a_label_and_an_unknown_one_is_refused`, `promoting_turns_the_squad_surfaces_on_and_renames_nothing`, `collapsing_refuses_because_there_is_no_board_to_reassign_from`, `a_person_can_have_three_squads_and_the_fourth_is_refused`, `the_cap_is_per_person`, `raising_the_cap_allows_the_fourth`, `a_squad_with_a_name_this_person_used_is_refused_by_name`; hub `a_fresh_hub_answers_solo_and_offers_the_four_profiles`, `applying_small_team_creates_two_bots_and_says_so`, `changing_the_profile_does_not_delete_the_bots_it_does_not_name`, `custom_stores_the_toggles_it_was_given_and_keeps_the_others`, `an_unknown_profile_is_refused_and_named`, `the_first_run_records_how_the_person_works_and_creates_the_bots_it_names`, `an_unknown_profile_is_refused_before_the_owner_is_written`; desktop `the_first_run_answer_sets_the_bots_and_settings_can_change_it`. The Slint binding is compile-checked only and no automated test is claimed for it. | 7.49.278 |
 
 
 
@@ -12291,6 +12292,73 @@ The conversation is named by the client and the hub has no other name for it: th
 **The meter.** `context` (§7.49.236) could already estimate a conversation and say whether to compact; nothing displayed it. `paint_context` sets `chat-tokens` from `context::tokens` after every turn, and the line turns red at ninety percent of `chat-window` — the threshold at which the store's answer becomes `must`, so the colour and the rule agree. **The window is not stated anywhere yet**, so it defaults to zero and the line shows a count without a percentage. Drawing a percentage against a denominator this build invented would be a number that looks like a measurement and is not one; the honest surface until a model's window is recorded is the count, and the percentage appears by itself once something sets it.
 
 **What the evidence is.** The route has a test that queues two messages, lists them, steers one and reads the state back, and is refused with the two action names when it asks for an action that does not exist. The window's half is compile-checked and its logic is the store's tested logic: there is no automated test for a Slint property, and this build does not claim one. Driving a real window to look at a badge is not evidence that the badge is right; it is a test of the person's patience. The meter's arithmetic is `context`'s, which is tested.
+
+#### 7.49.278 How you work, and the bots that follow
+
+Phase 7's first slice, and the first thing §7.15 asks for: the wizard's one question — **"How do you
+work?"** — the four answers, the bots each names, the cap on squads, and the toggles that decide what
+the window draws. ADR 0047 resumed the track and kept ADR 0028's four refusals; this slice is built
+inside them.
+
+**One row, a column per toggle.** `usage_profile` (migration `0117`) is a single row with a `CHECK` on
+the key and six boolean columns. A key/value table would have been six rows to parse and six rows to
+forget; the columns read in one statement and a seventh surface is one `ALTER TABLE … ADD COLUMN`,
+which SQLite supports and a widened `CHECK` is not. The profile name is validated in
+`crates/store/src/profiles.rs` for the same reason `memory`'s kinds and `mailbox`'s kinds are: the
+list of answers will outlive this build, and a `CHECK` cannot be widened without a table rebuild.
+
+**A profile is a template, not a lock.** `profiles::apply` writes the toggles and creates the bots the
+answer names through `bots::add` — the same call the window's **New bot** field uses, so there is no
+second way to write a bot row. A bot that already has the profile's name is reported as present and
+left exactly as it was, including a role or instructions a person changed; re-applying duplicates
+nothing. A bot the new profile does not name is not read, not changed, and not deleted: the answer
+returns it in `kept` and the sentence says it "was not named by this profile and was left in place,
+with its history." **Solo creates no second bot**: its planner is the installation's own assistant,
+the bot `default_bot` returns, which is the row the window's left column already opens with.
+
+**The roles the answers name.** Small team creates an Implementer (`worker`) and a Verifier
+(`reviewer`). Release squad creates the nine §7.15 lists: Supervisor (`coordinator`), Planner
+(`planner`), two workers, two reviewers, Support, Security, and an Integrator. `bots.role` stores the
+canonical role — an alias such as `supervisor` is stored as `coordinator` — and it is a **label**:
+nothing in the gate, the risk classes, or the container reads it. ADR 0028's sentence stays true.
+
+**The cap.** `squads` (migration `0117`) holds a squad's owner and name so the cap has rows to count.
+`squads::add` counts and inserts in one statement, so two writes racing cannot both become the fourth,
+and refuses in a sentence naming the cap and where it is set: three, from the `squad_cap` setting in
+the hub's settings table. The default is three, it is per user, and an administrator raises it there.
+
+**The toggles hide; they never delete.** Solo has squads, board, routines, shared workspace, lab, and
+integrations off; small team has squads and the board on; release squad has all six on; custom keeps
+what was chosen. Only the surfaces that exist are governed: the **squads** toggle is the bots column
+(and the phone layout's picker), and the **routines** toggle is the schedule list the right column
+draws. The other four are stored and shown in Settings and govern nothing, because no board, shared
+workspace, lab, or integration surface exists yet — hiding a page nobody built would claim a page
+exists. When those surfaces are built they read the answer a person already gave.
+
+**Promote, and collapse that refuses.** `profiles::promote` turns squads and the board on, marks the
+answer Custom because a person changed it, and creates or renames nothing: the planner keeps its row
+and its transcript. `profiles::collapse` refuses, in a sentence, because §7.15 allows a collapse only
+after a squad's open tasks are reassigned and this build has no board to reassign from; a collapse
+would strand work. The board slice replaces the refusal's body and does not remove the rule.
+
+**The window.** The wizard gained a third step with the four answers, defaulting to Solo, and the
+first-run body carries the answer (`profile`, absent for Solo) so the hub applies it before any window
+exists; `setup::check` validates it before the owner is written, so an unknown answer leaves the
+wizard open instead of a hub that is set up and unnamed. Settings gained **How you work**: the four
+answers as buttons, the six surfaces as switches, and the hub's sentence about what stayed. The left
+column's row moved into one `BotListItem` component so the solo drawing (one planner, no list, no
+**New bot**) and the squad drawing cannot drift apart.
+
+**What the evidence is.** Twelve profile tests and four squad tests in the store, five route tests,
+two setup tests, and one desktop test through the HTTP client the window uses. The names are in the register row. A Slint binding has no
+automated test, and this build does not claim one: `cargo build -p aerie-desktop` proves the markup
+compiles, and the calls the bindings make are the ones `crates/desktop/tests/first_run.rs` exercises.
+
+**What this deliberately leaves to the board slice.** The board itself, squad membership and
+assignment, the supervisor role actually held by a promoted planner, reassignment before a collapse,
+routines objects, the shared workspace surface, lab locks, connectors, an administrator hiding a
+profile from the wizard, and a window control for the cap and for promote/collapse. Each of them needs
+the board or the surface to exist before a rule about it can be more than a sentence.
 
 #### 7.49.276 What a grant left behind
 
