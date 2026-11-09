@@ -110,6 +110,7 @@ async fn started(scratch: &Scratch, base_url: &str) -> hub::Running {
             base_url: String::new(),
             api_key: String::new(),
             models: String::new(),
+            profile: "solo".to_owned(),
         },
     )
     .await
@@ -296,6 +297,7 @@ async fn a_hub_with_no_provider_refuses_with_a_sentence() {
             base_url: String::new(),
             api_key: String::new(),
             models: String::new(),
+            profile: "solo".to_owned(),
         },
     )
     .await

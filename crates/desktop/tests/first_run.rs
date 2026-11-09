@@ -52,6 +52,7 @@ async fn a_person_can_name_the_hub_and_create_the_owner_without_a_terminal() {
             base_url: String::new(),
             api_key: String::new(),
             models: String::new(),
+            profile: "solo".to_owned(),
         },
     )
     .await
@@ -64,6 +65,84 @@ async fn a_person_can_name_the_hub_and_create_the_owner_without_a_terminal() {
     assert!(!after.needs_setup, "the wizard is closed");
     assert_eq!(after.name, "Sentinel", "the hub took the name it was given");
     assert!(!after.has_provider, "no provider was asked for");
+}
+
+/// The wizard's question sets the bots, and Settings changes the answer afterwards without deleting
+/// one of them.
+///
+/// The window's half of this is a Slint binding and has no automated test: what is proved here is
+/// the two HTTP calls the binding makes — the first-run answer, and the profile route Settings
+/// sends to.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_run_answer_sets_the_bots_and_settings_can_change_it() {
+    let scratch = Scratch::new("profile");
+    let running = hub::start(&scratch.0).expect("the embedded hub starts");
+    let token = hub::first_run_token(&scratch.0, "the test")
+        .await
+        .expect("a first-run token");
+    hub::complete_setup(
+        &running.address,
+        &token,
+        &SetupForm {
+            name: "Sentinel".to_owned(),
+            owner: "owner".to_owned(),
+            password: "a long enough password".to_owned(),
+            base_url: String::new(),
+            api_key: String::new(),
+            models: String::new(),
+            profile: "small_team".to_owned(),
+        },
+    )
+    .await
+    .expect("the first run is accepted");
+
+    let profile = hub::profile(&running.address)
+        .await
+        .expect("the profile route answers");
+    assert_eq!(profile.name, "small_team");
+    assert!(profile.squads && profile.board);
+    assert!(!profile.routines, "small team has no routines");
+    let bots = hub::bots(&running.address).await.expect("the bot list");
+    let names: Vec<&str> = bots.iter().map(|bot| bot.name.as_str()).collect();
+    assert!(names.contains(&"Implementer"), "{names:?}");
+    assert!(names.contains(&"Verifier"), "{names:?}");
+    let roles: Vec<&str> = bots.iter().map(|bot| bot.role.as_str()).collect();
+    assert!(roles.contains(&"worker") && roles.contains(&"reviewer"));
+
+    // Settings changes the answer. The bots the new profile does not name stay, and the answer says
+    // so rather than leaving a person to notice an empty column.
+    let change = hub::save_profile(&running.address, "solo", None)
+        .await
+        .expect("the answer is accepted");
+    assert_eq!(change.profile.name, "solo");
+    assert_eq!(change.created, Vec::<String>::new());
+    assert!(
+        change.message.contains("left in place"),
+        "{}",
+        change.message
+    );
+    assert_eq!(
+        hub::bots(&running.address)
+            .await
+            .expect("the bot list")
+            .len(),
+        2,
+        "changing the profile deleted no bot"
+    );
+
+    // Custom keeps the toggles it was given and keeps the others.
+    let mut chosen = change.profile.clone();
+    chosen.name = "custom".to_owned();
+    chosen.routines = true;
+    let custom = hub::save_profile(&running.address, "custom", Some(&chosen))
+        .await
+        .expect("custom is accepted");
+    assert_eq!(custom.profile.name, "custom");
+    assert!(custom.profile.routines, "the toggle that was sent");
+    assert!(
+        !custom.profile.squads,
+        "the toggles that were not sent stay"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -81,6 +160,7 @@ async fn the_route_refuses_a_first_run_with_no_token() {
             base_url: String::new(),
             api_key: String::new(),
             models: String::new(),
+            profile: "solo".to_owned(),
         },
     )
     .await;
