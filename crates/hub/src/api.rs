@@ -2540,6 +2540,25 @@ async fn tools_turn<A: Api>(
         return None;
     }
     let messages = messages_of(body)?;
+    // §7.35: memory is excluded from an external call unless the conversation enables it. The
+    // entries are read either way, so the switch is the only thing that decides whether they leave
+    // this machine — a query that ran only when enabled could not be proved to be the only gate.
+    let memory_on = memory_enabled(body);
+    let memory_key = workspace
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let entries = aerie_store::memory::search(
+        pool,
+        &aerie_store::memory::Filter {
+            scope_key: (!memory_key.is_empty()).then_some(memory_key.as_str()),
+            limit: 10,
+            ..aerie_store::memory::Filter::default()
+        },
+    )
+    .await
+    .unwrap_or_default();
+    let messages = outbound_messages(messages, memory_on, &entries);
     let config = aerie_llm::Config {
         base_url: destination.base_url.clone(),
         api_key: aerie_llm::SecretKey::new(&destination.key),
@@ -2565,6 +2584,7 @@ async fn tools_turn<A: Api>(
             pool: pool.clone(),
             patience: std::time::Duration::from_secs(CARD_WAIT_SECS),
         }),
+        memory: memory_on,
         consent: std::time::Duration::from_secs(CARD_WAIT_SECS),
         timeout: std::time::Duration::from_secs(TOOL_TIMEOUT_SECS),
     };
@@ -2605,6 +2625,45 @@ async fn tools_turn<A: Api>(
         }),
         Err(error) => Some(error_response(ApiErrorCode::PolicyDenied, error.message())),
     }
+}
+
+/// True when the conversation asked for its memory to be put in front of the model.
+///
+/// The switch is a key **this hub reads and does not forward**: `{"aerie": {"memory": true}}` in the
+/// request body. It is per request because the hub has no session, and the conversation is named by
+/// the client — the same rule the message queue follows.
+///
+/// The default is `false`. §7.35 says memory is excluded from external model calls unless the user
+/// enables it for the conversation, and a default that is on is a default that sent a sentence a
+/// person kept for themselves to a provider they did not name.
+fn memory_enabled(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| value["aerie"]["memory"].as_bool())
+        .unwrap_or(false)
+}
+
+/// Puts the memory block in front of the conversation, when the conversation enabled it.
+///
+/// A pure function so the switch is provable without a provider, a socket, or a store: the test
+/// hands it entries that carry a distinctive word and asserts the word is absent from the default
+/// request and present when enabled. A system message is used because it is the role a provider
+/// treats as setup rather than as something the person said.
+fn outbound_messages(
+    messages: Vec<aerie_llm::ChatMessage>,
+    enabled: bool,
+    entries: &[aerie_store::memory::Entry],
+) -> Vec<aerie_llm::ChatMessage> {
+    let Some(block) = enabled
+        .then(|| aerie_store::memory::preface(entries))
+        .flatten()
+    else {
+        return messages;
+    };
+    let mut out = Vec::with_capacity(messages.len() + 1);
+    out.push(aerie_llm::ChatMessage::System { content: block });
+    out.extend(messages);
+    out
 }
 
 /// Reads the conversation out of a chat request.
@@ -9064,5 +9123,60 @@ mod tests {
             refused.message()
         );
         store.close().await;
+    }
+
+    #[test]
+    fn memory_stays_out_of_the_outbound_body_until_the_conversation_enables_it() {
+        // §7.35: memory is excluded from an external model call unless the user enables it for the
+        // conversation. The default is off, and "off" has to mean the words are not in the request
+        // the provider receives — not merely that they are unlabelled.
+        let entry = aerie_store::memory::Entry {
+            id: "e1".to_owned(),
+            text: "the code word is marmalade".to_owned(),
+            kind: "fact".to_owned(),
+            scope: "workspace".to_owned(),
+            scope_key: "workspace".to_owned(),
+            source: "docs/operations/memory.md".to_owned(),
+            author: "owner".to_owned(),
+            confidence: 1.0,
+            created_at: 1,
+            expires_at: None,
+            pinned: false,
+        };
+        let conversation = vec![aerie_llm::ChatMessage::User {
+            content: "what is the code word".to_owned(),
+        }];
+
+        // The default: the request is the conversation and nothing else.
+        let off = outbound_messages(conversation.clone(), false, std::slice::from_ref(&entry));
+        assert_eq!(off, conversation);
+        let off_body = serde_json::to_string(&off).unwrap();
+        assert!(!off_body.contains("marmalade"), "{off_body}");
+
+        // Enabled: the entry and its citation are in front of the conversation.
+        let on = outbound_messages(conversation, true, std::slice::from_ref(&entry));
+        assert_eq!(on.len(), 2, "one system block, then the conversation");
+        let on_body = serde_json::to_string(&on).unwrap();
+        assert!(on_body.contains("marmalade"), "{on_body}");
+        assert!(
+            on_body.contains("source: docs/operations/memory.md"),
+            "{on_body}"
+        );
+
+        // An entry with no source is flagged in the same body, not left looking cited.
+        let unsourced = aerie_store::memory::Entry {
+            source: String::new(),
+            ..entry
+        };
+        let on_body =
+            serde_json::to_string(&outbound_messages(Vec::new(), true, &[unsourced])).unwrap();
+        assert!(on_body.contains("no source"), "{on_body}");
+
+        // And the switch itself: a body without the key is off, whatever else it holds.
+        assert!(!memory_enabled(
+            br#"{"messages":[{"role":"user","content":"hi"}]}"#
+        ));
+        assert!(!memory_enabled(br#"{"aerie":{"memory":false}}"#));
+        assert!(memory_enabled(br#"{"aerie":{"memory":true}}"#));
     }
 }
