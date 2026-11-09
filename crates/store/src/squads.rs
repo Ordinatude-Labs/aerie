@@ -113,6 +113,31 @@ pub async fn list(pool: &AnyPool, owner: &str) -> Result<Vec<Squad>> {
         .collect())
 }
 
+/// Returns every squad, in creation order.
+///
+/// The installation's squads are per person, and the window shows the installation's own. A squad's
+/// owner is kept because the cap is per person; it is not the filter here.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the rows cannot be read.
+pub async fn every(pool: &AnyPool) -> Result<Vec<Squad>> {
+    let rows = sqlx::query(
+        "SELECT id, owner_user_id, name, created_at FROM squads ORDER BY created_at, id",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|row| Squad {
+            id: row.get::<String, _>("id"),
+            owner: row.get::<String, _>("owner_user_id"),
+            name: row.get::<String, _>("name"),
+            created_at: row.get::<i64, _>("created_at"),
+        })
+        .collect())
+}
+
 /// Returns the installation's first squad, or `None` before a squad exists.
 ///
 /// "First" is creation order, and it is the squad the board route and the window draw when no squad

@@ -1,0 +1,416 @@
+//! A squad's members, as the window reads them and a person changes them.
+//!
+//! One loopback route, for the reason `/board` and `/profile` are loopback (ADR 0037): the squad
+//! belongs to the installation, and the person at the machine the hub runs on is the one who owns
+//! it.
+//!
+//! - `GET /squad` answers the squads a person can pick, the selected squad's bots with the role each
+//!   one carries and which one is the supervisor, and the roles §7.15 names. `?squad=<id>` names the
+//!   squad; absent, the installation's first squad is used — the same one the board route draws.
+//! - `POST /squad` reports one membership action: `join` (put a bot in the squad, moving it when it
+//!   was in another), `role` (change a member's role), `supervisor` (make a member the squad's one
+//!   supervisor), or `remove` (take a bot out, and say what happened to the squad).
+//!
+//! **The profile's `squads` toggle bounds the surface.** With it off a read answers the toggle, no
+//! squads, and a sentence saying the profile hides squads; a write is refused in the same words.
+//! The toggle hides and deletes nothing: the rows stay, and the solo planner keeps working.
+//!
+//! **No role is read to decide anything here.** The store's membership calls decide who is a member
+//! and who supervises; a role is shown, stored, and never consulted when a tool is deciding what it
+//! may do (ADR 0028, kept by ADR 0047).
+
+use aerie_core::{AerieError, Result};
+use sqlx::AnyPool;
+
+use crate::admin_api::Answer;
+
+/// The path that reads and changes a squad's members.
+pub const PATH: &str = "/squad";
+
+/// The sentence a hidden squad surface answers with, so a read and a write say the same thing.
+pub const HIDDEN: &str = "The usage profile hides squads; Settings → How you work turns them back on. \
+                          Nothing was deleted.";
+
+/// Answers the squad route: a read, or one membership action.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the body is not an action this route has, when a write names
+/// no bot, or when the named squad does not exist; [`AerieError::PolicyDenied`] when the profile
+/// hides squads or the store refuses the change in its own sentence; and [`AerieError::Storage`]
+/// when a row cannot be read or written.
+pub async fn answer(pool: &AnyPool, target: &str, body: Option<&[u8]>) -> Result<Answer> {
+    let on = aerie_store::profiles::current(pool).await?.squads;
+    if !on {
+        if body.is_some() {
+            return Err(AerieError::PolicyDenied(HIDDEN.to_owned()));
+        }
+        return Ok(Answer {
+            status: 200,
+            body: serde_json::json!({
+                "on": false,
+                "hidden": true,
+                "squads": Vec::<serde_json::Value>::new(),
+                "squad": serde_json::Value::Null,
+                "members": Vec::<serde_json::Value>::new(),
+                "roles": aerie_store::bots::ROLES,
+                "message": HIDDEN,
+            }),
+        });
+    }
+    let query = target.split_once('?').map_or("", |(_, query)| query);
+    let named = query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(key, _)| *key == "squad")
+        .map(|(_, value)| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let Some(body) = body else {
+        let squad = match named {
+            Some(named) => Some(exists(pool, &named).await?),
+            None => aerie_store::squads::first(pool).await?,
+        };
+        return read(pool, squad.as_deref(), "", on).await;
+    };
+    let Ok(request) = serde_json::from_slice::<Request>(body) else {
+        return Err(AerieError::Invalid(
+            "the body is not a squad action: it needs an `action`".to_owned(),
+        ));
+    };
+    let squad = match request.squad.as_deref().map(str::trim) {
+        Some(named) if !named.is_empty() => exists(pool, named).await?,
+        _ => match named {
+            Some(named) => exists(pool, &named).await?,
+            None => aerie_store::squads::first(pool).await?.ok_or_else(|| {
+                AerieError::Invalid(
+                    "there is no squad yet; a profile with squads on makes one".to_owned(),
+                )
+            })?,
+        },
+    };
+    let said = match request.action.trim() {
+        "join" => {
+            let bot = required(&request.bot, "join")?;
+            let member = aerie_store::membership::join(pool, &squad, bot).await?;
+            format!("{} is in the squad.", member.name)
+        }
+        "role" => {
+            let bot = required(&request.bot, "role")?;
+            let role = required_role(&request.role)?;
+            aerie_store::membership::set_role(pool, &squad, bot, role).await?;
+            let member = aerie_store::membership::members(pool, &squad)
+                .await?
+                .into_iter()
+                .find(|member| member.name == bot.trim() || member.id == bot.trim());
+            match member {
+                Some(member) => format!(
+                    "{} is the squad's {}.",
+                    member.name,
+                    role_name(&member.role)
+                ),
+                None => "The role was changed.".to_owned(),
+            }
+        }
+        "supervisor" => {
+            let bot = required(&request.bot, "supervisor")?;
+            let member = aerie_store::membership::set_supervisor(pool, &squad, bot).await?;
+            format!("{} supervises the squad.", member.name)
+        }
+        "remove" => {
+            let bot = required(&request.bot, "remove")?;
+            aerie_store::membership::remove(pool, &squad, bot).await?
+        }
+        other => {
+            return Err(AerieError::Invalid(format!(
+                "{other:?} is not a squad action; the actions are join, role, supervisor, and remove"
+            )));
+        }
+    };
+    read(pool, Some(&squad), &said, on).await
+}
+
+/// The role's name in a sentence, or the stored value when it is empty.
+fn role_name(role: &str) -> String {
+    if role.trim().is_empty() {
+        "bot with no role".to_owned()
+    } else {
+        role.to_owned()
+    }
+}
+
+/// Answers the read: the squads, the selected one, and its bots.
+async fn read(pool: &AnyPool, squad: Option<&str>, said: &str, on: bool) -> Result<Answer> {
+    let squads = aerie_store::squads::every(pool).await?;
+    let selected = match squad {
+        Some(squad) => squads.iter().find(|known| known.id == squad),
+        None => squads.first(),
+    };
+    let Some(selected) = selected else {
+        return Ok(Answer {
+            status: 200,
+            body: serde_json::json!({
+                "on": on,
+                "hidden": !on,
+                "squads": Vec::<serde_json::Value>::new(),
+                "squad": serde_json::Value::Null,
+                "members": Vec::<serde_json::Value>::new(),
+                "roles": aerie_store::bots::ROLES,
+                "message": if said.is_empty() {
+                    "There is no squad yet; a profile with squads on makes one.".to_owned()
+                } else {
+                    said.to_owned()
+                },
+            }),
+        });
+    };
+    let members = aerie_store::membership::members(pool, &selected.id).await?;
+    Ok(Answer {
+        status: 200,
+        body: serde_json::json!({
+            "on": on,
+            "hidden": false,
+            "squads": squads
+                .iter()
+                .map(|squad| serde_json::json!({"id": squad.id, "name": squad.name}))
+                .collect::<Vec<_>>(),
+            "squad": {"id": selected.id, "name": selected.name},
+            "members": members
+                .iter()
+                .map(|member| serde_json::json!({
+                    "id": member.id,
+                    "name": member.name,
+                    "role": member.role,
+                    "supervisor": member.supervisor,
+                }))
+                .collect::<Vec<_>>(),
+            "roles": aerie_store::bots::ROLES,
+            "message": if said.is_empty() {
+                if members.is_empty() {
+                    "This squad has no bots; add one.".to_owned()
+                } else {
+                    String::new()
+                }
+            } else {
+                said.to_owned()
+            },
+        }),
+    })
+}
+
+/// The squad with this identifier, or a refusal naming it.
+async fn exists(pool: &AnyPool, squad: &str) -> Result<String> {
+    let found: Option<String> = sqlx::query_scalar("SELECT id FROM squads WHERE id = $1")
+        .bind(squad)
+        .fetch_optional(pool)
+        .await?;
+    found.ok_or_else(|| AerieError::Invalid(format!("there is no squad with identifier {squad:?}")))
+}
+
+/// One named field, or the sentence saying the action needs it.
+fn required<'a>(field: &'a Option<String>, action: &str) -> Result<&'a str> {
+    field
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| AerieError::Invalid(format!("{action} needs `bot`")))
+}
+
+/// The role an action names, or the sentence saying the action needs one.
+fn required_role(role: &Option<String>) -> Result<&str> {
+    role.as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| AerieError::Invalid("role needs `role`".to_owned()))
+}
+
+/// One membership action as the window sends it.
+#[derive(serde::Deserialize)]
+struct Request {
+    action: String,
+    #[serde(default)]
+    squad: Option<String>,
+    #[serde(default)]
+    bot: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn setup() -> (aerie_store::Store, String) {
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        let squad = aerie_store::squads::add(store.pool(), "owner", "alpha")
+            .await
+            .unwrap();
+        aerie_store::profiles::apply(store.pool(), aerie_store::profiles::SMALL_TEAM)
+            .await
+            .unwrap();
+        (store, squad)
+    }
+
+    async fn json(pool: &AnyPool, target: &str, body: Option<&[u8]>) -> serde_json::Value {
+        let answer = answer(pool, target, body).await.unwrap();
+        assert_eq!(answer.status, 200);
+        answer.body
+    }
+
+    #[tokio::test]
+    async fn the_read_names_the_members_their_roles_and_the_supervisor() {
+        let (store, squad) = setup().await;
+        let body = json(store.pool(), &format!("?squad={squad}"), None).await;
+        assert_eq!(body["on"], true);
+        assert_eq!(body["squad"]["id"], squad.as_str());
+        let names: Vec<&str> = body["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|member| member["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["Implementer", "Verifier"]);
+        assert_eq!(body["members"][0]["role"], "worker");
+        assert_eq!(body["roles"].as_array().unwrap().len(), 7);
+    }
+
+    #[tokio::test]
+    async fn an_action_joins_changes_the_role_and_sets_the_supervisor() {
+        let (store, squad) = setup().await;
+        aerie_store::bots::add(store.pool(), "Extra", "", "")
+            .await
+            .unwrap();
+        let joined = json(
+            store.pool(),
+            &format!("?squad={squad}"),
+            Some(br#"{"action":"join","bot":"Extra"}"#),
+        )
+        .await;
+        assert_eq!(joined["members"].as_array().unwrap().len(), 3);
+        assert!(joined["message"].as_str().unwrap().contains("in the squad"));
+        let roled = json(
+            store.pool(),
+            &format!("?squad={squad}"),
+            Some(br#"{"action":"role","bot":"Extra","role":"coordinator"}"#),
+        )
+        .await;
+        let extra = roled["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|member| member["name"] == "Extra")
+            .unwrap();
+        assert_eq!(extra["role"], "coordinator");
+        let supervised = json(
+            store.pool(),
+            &format!("?squad={squad}"),
+            Some(br#"{"action":"supervisor","bot":"Extra"}"#),
+        )
+        .await;
+        let extra = supervised["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|member| member["name"] == "Extra")
+            .unwrap();
+        assert_eq!(extra["supervisor"], true);
+        // A second supervisor is refused in the store's sentence, naming the first.
+        let refused = answer(
+            store.pool(),
+            &format!("?squad={squad}"),
+            Some(br#"{"action":"supervisor","bot":"Implementer"}"#),
+        )
+        .await
+        .unwrap_err();
+        assert!(refused.message().contains("Extra"), "{}", refused.message());
+        assert!(refused.message().contains("exactly one"));
+    }
+
+    #[tokio::test]
+    async fn removing_the_last_member_says_the_squad_went_with_it() {
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        let squad = aerie_store::squads::add(store.pool(), "owner", "alpha")
+            .await
+            .unwrap();
+        // Squads on, and no profile bots: Worker is the squad's only member.
+        let mut profile = aerie_store::profiles::current(store.pool()).await.unwrap();
+        profile.name = aerie_store::profiles::CUSTOM.to_owned();
+        profile.squads = true;
+        aerie_store::profiles::set_toggles(store.pool(), &profile)
+            .await
+            .unwrap();
+        aerie_store::bots::add(store.pool(), "Worker", "", "")
+            .await
+            .unwrap();
+        json(
+            store.pool(),
+            &format!("?squad={squad}"),
+            Some(br#"{"action":"join","bot":"Worker"}"#),
+        )
+        .await;
+        let removed = json(
+            store.pool(),
+            &format!("?squad={squad}"),
+            Some(br#"{"action":"remove","bot":"Worker"}"#),
+        )
+        .await;
+        let said = removed["message"].as_str().unwrap();
+        assert!(said.contains("last bot"), "{said}");
+        assert_eq!(removed["squads"].as_array().unwrap().len(), 0);
+        assert!(removed["squad"].is_null());
+    }
+
+    #[tokio::test]
+    async fn the_profile_toggle_hides_squads_and_refuses_a_write() {
+        let (store, _squad) = setup().await;
+        // Solo is the default and has squads off.
+        let body = json(store.pool(), "", None).await;
+        assert_eq!(body["on"], true, "small team has squads on");
+        aerie_store::profiles::set_toggles(
+            store.pool(),
+            &aerie_store::profiles::Profile {
+                name: aerie_store::profiles::CUSTOM.to_owned(),
+                squads: false,
+                ..aerie_store::profiles::current(store.pool()).await.unwrap()
+            },
+        )
+        .await
+        .unwrap();
+        let hidden = json(store.pool(), "", None).await;
+        assert_eq!(hidden["on"], false);
+        assert!(hidden["message"].as_str().unwrap().contains("hides squads"));
+        assert_eq!(hidden["members"].as_array().unwrap().len(), 0);
+        let refused = answer(
+            store.pool(),
+            "",
+            Some(br#"{"action":"join","bot":"Aerie"}"#),
+        )
+        .await
+        .unwrap_err();
+        assert!(refused.message().contains("hides squads"));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_action_and_an_unknown_squad_are_refused_by_name() {
+        let (store, squad) = setup().await;
+        let refused = answer(
+            store.pool(),
+            &format!("?squad={squad}"),
+            Some(br#"{"action":"promote"}"#),
+        )
+        .await
+        .unwrap_err();
+        assert!(refused.message().contains("is not a squad action"));
+        let unnamed = answer(
+            store.pool(),
+            &format!("?squad={squad}"),
+            Some(br#"{"action":"join"}"#),
+        )
+        .await
+        .unwrap_err();
+        assert!(unnamed.message().contains("needs `bot`"));
+        let squad_refused = answer(store.pool(), "?squad=nowhere", None)
+            .await
+            .unwrap_err();
+        assert!(squad_refused.message().contains("no squad with identifier"));
+    }
+}

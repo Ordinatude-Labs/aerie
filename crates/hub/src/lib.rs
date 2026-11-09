@@ -59,6 +59,7 @@ pub mod secrets;
 pub mod session;
 pub mod setup;
 pub mod smtp;
+pub mod squad;
 pub mod tailscale;
 pub mod tasks;
 pub mod tls;

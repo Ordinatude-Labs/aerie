@@ -3874,6 +3874,10 @@ mod tests {
         aerie_store::bots::add(store.pool(), "Worker", "", "")
             .await
             .unwrap();
+        // A board only gives its work to the squad's bots (§7.15).
+        aerie_store::membership::join(store.pool(), &squad, "Worker")
+            .await
+            .unwrap();
         let task = aerie_store::board::add_task(store.pool(), &board, "Sort the logs", "", "high")
             .await
             .unwrap();
@@ -3976,6 +3980,12 @@ mod tests {
             .await
             .unwrap();
         aerie_store::bots::add(store.pool(), "Supervisor", "", "")
+            .await
+            .unwrap();
+        aerie_store::membership::join(store.pool(), &squad, "Worker")
+            .await
+            .unwrap();
+        aerie_store::membership::join(store.pool(), &squad, "Supervisor")
             .await
             .unwrap();
         let task =

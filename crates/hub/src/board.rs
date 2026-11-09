@@ -279,6 +279,10 @@ mod tests {
         aerie_store::bots::add(store.pool(), "Worker", "", "")
             .await
             .unwrap();
+        // A board only gives its work to the squad's bots (§7.15), so the fixture's bot joins it.
+        aerie_store::membership::join(store.pool(), &squad, "Worker")
+            .await
+            .unwrap();
         (store, squad, board)
     }
 
