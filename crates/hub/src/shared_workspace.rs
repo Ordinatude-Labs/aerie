@@ -148,6 +148,7 @@ pub async fn answer(pool: &AnyPool, target: &str) -> Result<Answer> {
                     "chars": file.chars,
                     "author": file.author_name,
                     "at": file.at,
+                    "when": when(file.at),
                 }))
                 .collect::<Vec<_>>(),
             "template": aerie_store::squad_workspace::TEMPLATE,
@@ -163,12 +164,25 @@ pub async fn answer(pool: &AnyPool, target: &str) -> Result<Answer> {
                     "hash": version.hash,
                     "author": version.author_name,
                     "at": version.at,
+                    "when": when(version.at),
                     "diff": version.diff,
                 }))
                 .collect::<Vec<_>>(),
             "message": message,
         }),
     })
+}
+
+/// A Unix timestamp as a person reads it, in UTC.
+///
+/// The window draws the string; it does not do date arithmetic, and a time a person cannot read is
+/// a time they cannot check against the decision they remember making.
+#[must_use]
+pub fn when(unix: i64) -> String {
+    chrono::DateTime::from_timestamp(unix, 0).map_or_else(
+        || format!("{unix} (Unix seconds)"),
+        |moment| moment.format("%Y-%m-%d %H:%M UTC").to_string(),
+    )
 }
 
 /// One query value, decoded enough for an identifier, a file name, or a number.

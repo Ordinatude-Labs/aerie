@@ -2450,6 +2450,135 @@ fn board_in(value: &serde_json::Value) -> BoardInfo {
     }
 }
 
+/// One file in the squad's shared workspace, as the window lists it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct WorkspaceFileInfo {
+    /// The path inside the workspace.
+    pub path: String,
+    /// The newest version's number.
+    pub version: i64,
+    /// The bot that wrote it, or empty for the template the hub made.
+    pub author: String,
+    /// When it was written, as the hub prints it.
+    pub when: String,
+}
+
+/// One version of the selected file, with the diff it recorded.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct WorkspaceVersionInfo {
+    /// One-based.
+    pub version: i64,
+    /// The bot that wrote it, or empty.
+    pub author: String,
+    /// When it was written, as the hub prints it.
+    pub when: String,
+    /// The unified line diff from the version before it.
+    pub diff: String,
+}
+
+/// The squad's shared workspace, as the window reads it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct WorkspaceInfo {
+    /// Whether the profile lets the window draw it.
+    pub on: bool,
+    /// What the hub says about the surface — a hidden workspace's sentence, or an empty one's.
+    pub message: String,
+    /// The files, in path order.
+    pub files: Vec<WorkspaceFileInfo>,
+    /// The file the hub selected.
+    pub path: String,
+    /// Its text at the shown version.
+    pub content: String,
+    /// Which version is shown, or zero when the file has no version.
+    pub version: i64,
+    /// The shown version's diff from the one before it.
+    pub diff: String,
+    /// Every version, newest first.
+    pub versions: Vec<WorkspaceVersionInfo>,
+}
+
+/// Reads a squad's shared workspace, one file, and its history.
+///
+/// `path` and `version` are the window's selection; an empty path asks the hub for the first file,
+/// and a version of zero asks for the newest.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn shared_workspace(
+    address: &str,
+    squad: &str,
+    path: &str,
+    version: i64,
+) -> Result<WorkspaceInfo> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let mut query = String::new();
+    if !squad.is_empty() {
+        query.push_str("?squad=");
+        query.push_str(&squad.replace(' ', "%20"));
+    }
+    if !path.is_empty() {
+        query.push_str(if query.is_empty() { "?" } else { "&" });
+        query.push_str("path=");
+        query.push_str(&path.replace(' ', "%20").replace('/', "%2F"));
+    }
+    if version > 0 {
+        query.push_str(if query.is_empty() { "?" } else { "&" });
+        query.push_str(&format!("version={version}"));
+    }
+    let request = aerie_hub::http::get_request(
+        &target,
+        &format!("{}{query}", aerie_hub::shared_workspace::PATH),
+        &[],
+    )?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the shared workspace: {e}")))?;
+    Ok(workspace_in(&parsed))
+}
+
+/// One workspace out of the hub's answer.
+fn workspace_in(value: &serde_json::Value) -> WorkspaceInfo {
+    WorkspaceInfo {
+        on: value["on"].as_bool().unwrap_or(false),
+        message: value["message"].as_str().unwrap_or_default().to_owned(),
+        files: value["files"]
+            .as_array()
+            .map(|rows| {
+                rows.iter()
+                    .map(|row| WorkspaceFileInfo {
+                        path: row["path"].as_str().unwrap_or_default().to_owned(),
+                        version: row["version"].as_i64().unwrap_or(0),
+                        author: row["author"].as_str().unwrap_or_default().to_owned(),
+                        when: row["when"].as_str().unwrap_or_default().to_owned(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        path: value["path"].as_str().unwrap_or_default().to_owned(),
+        content: value["content"].as_str().unwrap_or_default().to_owned(),
+        version: value["version"].as_i64().unwrap_or(0),
+        diff: value["diff"].as_str().unwrap_or_default().to_owned(),
+        versions: value["versions"]
+            .as_array()
+            .map(|rows| {
+                rows.iter()
+                    .map(|row| WorkspaceVersionInfo {
+                        version: row["version"].as_i64().unwrap_or(0),
+                        author: row["author"].as_str().unwrap_or_default().to_owned(),
+                        when: row["when"].as_str().unwrap_or_default().to_owned(),
+                        diff: row["diff"].as_str().unwrap_or_default().to_owned(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+    }
+}
+
 /// Saves one bot, and returns the list as it now stands.
 ///
 /// # Errors

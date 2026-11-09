@@ -94,6 +94,12 @@ struct Workspace {
     /// The selected squad's bots, and the squads a person can pick. With squads off this is the
     /// hidden answer and the column draws every bot, which is the solo product.
     squad: hub::SquadInfo,
+    /// The shared workspace as the hub last answered it.
+    shared: hub::WorkspaceInfo,
+    /// Which file the person selected, and which version. Empty and zero mean "the first file,
+    /// newest version" — the choice the hub makes, kept here so a redraw asks for the same one.
+    shared_path: String,
+    shared_version: i64,
 }
 
 /// The size of the desktop window.
@@ -165,6 +171,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
         wire_workspace(&window, &data_dir, &address, &workspace, &providers);
         wire_profile(&window, &address, &workspace);
         wire_squad(&window, &address, &workspace);
+        wire_shared_workspace(&window, &address, &workspace);
         wire_settings(&window, &address, &providers);
         // The name is the one the hub stores, so the tray and the title cannot disagree.
         //
@@ -730,6 +737,7 @@ fn refresh(
                 // and the first read is what picks one when nobody has.
                 load_squad(window, slot, workspace);
                 load_board(window, slot, workspace);
+                load_shared_workspace(window, slot, workspace);
                 load_bots(window, slot, workspace);
                 load_schedules(window, slot, workspace);
                 load_routines(window, slot, workspace);
@@ -2700,6 +2708,9 @@ fn wire_profile(
                             // The board is bound by the toggle that just changed, so it is redrawn
                             // from the same answer the toggle came from.
                             load_board(&window, &slot, &workspace);
+                            // The shared workspace is bound by its own toggle, which may have
+                            // just changed, so it is read from the same answer.
+                            load_shared_workspace(&window, &slot, &workspace);
                             // A profile that names bots created them, so the column is re-read
                             // rather than guessed at.
                             load_bots(&window, &slot, &workspace);
@@ -2893,6 +2904,7 @@ fn wire_squad(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<M
                             // the same answer the change came from.
                             load_bots(&window, &slot, &workspace);
                             load_board(&window, &slot, &workspace);
+                            load_shared_workspace(&window, &slot, &workspace);
                         }
                         Err(error) => window.set_squad_message(error.message().into()),
                     }
@@ -2925,6 +2937,7 @@ fn wire_squad(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<M
             };
             load_squad(&window, &slot, &workspace);
             load_board(&window, &slot, &workspace);
+            load_shared_workspace(&window, &slot, &workspace);
             load_bots(&window, &slot, &workspace);
         }
     });
@@ -3241,6 +3254,146 @@ fn load_board(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<M
         // A hub that cannot be asked is a line on the surface, not a silent empty board.
         Err(error) => window.set_board_message(error.message().into()),
     }
+}
+
+/// Draws the squad's shared workspace: the files, the selected file, its diff, and its history.
+///
+/// The versions are drawn newest first, and the diff is the one the version recorded — the window
+/// derives nothing, so a version with no stored diff cannot appear to have one.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_shared_workspace(window: &AppWindow, shared: &hub::WorkspaceInfo) {
+    let files: Vec<WorkspaceFile> = shared
+        .files
+        .iter()
+        .map(|file| WorkspaceFile {
+            path: file.path.clone().into(),
+            version: format!("v{}", file.version).into(),
+            author: file.author.clone().into(),
+            when: file.when.clone().into(),
+        })
+        .collect();
+    let versions: Vec<WorkspaceVersionRow> = shared
+        .versions
+        .iter()
+        .map(|version| WorkspaceVersionRow {
+            version: version.version.to_string().into(),
+            author: version.author.clone().into(),
+            when: version.when.clone().into(),
+            diff: version.diff.clone().into(),
+        })
+        .collect();
+    window.set_shared_on(shared.on);
+    window.set_shared_files(slint::ModelRc::new(slint::VecModel::from(files)));
+    window.set_shared_path(shared.path.clone().into());
+    window.set_shared_version(
+        if shared.version > 0 {
+            format!("version {}", shared.version)
+        } else {
+            "not written yet".to_owned()
+        }
+        .into(),
+    );
+    window.set_shared_content(shared.content.clone().into());
+    window.set_shared_diff(shared.diff.clone().into());
+    window.set_shared_versions(slint::ModelRc::new(slint::VecModel::from(versions)));
+    window.set_shared_message(shared.message.clone().into());
+}
+
+/// Reads the selected squad's shared workspace and paints it.
+///
+/// The **selected squad's**, like the board: the squad picker names it in `?squad=`, and the file
+/// and version are the window's own choice, kept so a redraw asks for the same one.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn load_shared_workspace(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+) {
+    let address = slot.lock().expect("the address lock").address.clone();
+    if address.is_empty() {
+        return;
+    }
+    let (squad, path, version) = {
+        let state = workspace.lock().expect("the workspace lock");
+        (
+            state.squad.id.clone(),
+            state.shared_path.clone(),
+            state.shared_version,
+        )
+    };
+    match block_on(hub::shared_workspace(&address, &squad, &path, version)) {
+        Ok(shared) => {
+            {
+                let mut state = workspace.lock().expect("the workspace lock");
+                state.shared = shared.clone();
+            }
+            paint_shared_workspace(window, &shared);
+        }
+        // A hub that cannot be asked is a line on the surface, not a silently empty workspace.
+        Err(error) => window.set_shared_message(error.message().into()),
+    }
+}
+
+/// Connects the workspace panel to the hub's `/shared-workspace` route.
+///
+/// Selecting a file forgets the version, because a version number belongs to a file and the same
+/// number is a different text in another one. Selecting a version keeps the file and reads that
+/// version's text and diff, which is the history view §7.15 asks for.
+///
+/// A Slint binding has no headless test here: the store and the route are proved by their own tests,
+/// and this function is the window's wiring — it is compiled, not exercised.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn wire_shared_workspace(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+) {
+    window.on_shared_chosen({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move |path| {
+            {
+                let mut state = workspace.lock().expect("the workspace lock");
+                state.shared_path = path.to_string();
+                state.shared_version = 0;
+            }
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            load_shared_workspace(&window, &slot, &workspace);
+        }
+    });
+
+    window.on_shared_version_chosen({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move |index| {
+            let Ok(index) = usize::try_from(index) else {
+                return;
+            };
+            let chosen = {
+                let state = workspace.lock().expect("the workspace lock");
+                state
+                    .shared
+                    .versions
+                    .get(index)
+                    .map(|version| version.version)
+            };
+            let Some(chosen) = chosen else {
+                return;
+            };
+            {
+                let mut state = workspace.lock().expect("the workspace lock");
+                state.shared_version = chosen;
+            }
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            load_shared_workspace(&window, &slot, &workspace);
+        }
+    });
 }
 
 /// Reads the schedules and paints them.

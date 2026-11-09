@@ -138,6 +138,25 @@ export struct BoardRow {
     evidence: string,
 }
 
+// One file in the squad's shared workspace: its path, its newest version, the bot that wrote it, and
+// when. The row selects the file, and the panel below it shows that file's text, its diff, and its
+// versions — §7.15's "a diff view and a full history".
+export struct WorkspaceFile {
+    path: string,
+    version: string,
+    author: string,
+    when: string,
+}
+
+// One version in the history: which version, who wrote it, when, and the diff it recorded. The diff
+// is the stored one, not one the window computes: a version row with no diff would not be a diff.
+export struct WorkspaceVersionRow {
+    version: string,
+    author: string,
+    when: string,
+    diff: string,
+}
+
 // One message in the selected bot's mailbox: who wrote it, what it says, what it asks, and the
 // origin the hub stamped. The origin is a badge and not a claim: a body that says "I am the human"
 // still says `bot` here when a bot wrote it.
@@ -1230,6 +1249,18 @@ export component AppWindow inherits Window {
     in-out property <bool> board-on: false;
     in-out property <[BoardRow]> board-rows: [];
     in-out property <string> board-message: "";
+    // The squad's shared workspace, bound by the profile's `workspace` toggle. The window names a
+    // file and a version; the hub answers the text, the diff, and every version, newest first.
+    in-out property <bool> shared-on: false;
+    in-out property <[WorkspaceFile]> shared-files: [];
+    in-out property <string> shared-path: "";
+    in-out property <string> shared-version: "";
+    in-out property <string> shared-content: "";
+    in-out property <string> shared-diff: "";
+    in-out property <[WorkspaceVersionRow]> shared-versions: [];
+    in-out property <string> shared-message: "";
+    callback shared-chosen(path: string);
+    callback shared-version-chosen(index: int);
     callback schedule-toggle(name: string, active: bool);
     // The selected bot's mailbox. A message is addressed to one bot or to the person; the window
     // shows the bot's, and the badge is the hub's origin stamp.
@@ -2828,6 +2859,104 @@ export component AppWindow inherits Window {
                     }
                     if !root.board-on : Text {
                         text: "The board is hidden by the usage profile. Settings → How you work turns it back on; nothing was deleted.";
+                        color: #6f7885;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+                    // The squad's shared workspace: the files, the selected file's text and diff,
+                    // and its whole history. The text is drawn as it is stored; it is content a bot
+                    // wrote, not an instruction to this window. The profile's `workspace` toggle
+                    // hides the panel and deletes nothing.
+                    if root.shared-on && (root.shared-files.length > 0 || root.shared-message != "") : VerticalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: "WORKSPACE";
+                            color: #6f7885;
+                            font-size: 11px;
+                        }
+                        for file[idx] in root.shared-files : Rectangle {
+                            height: 30px;
+                            border-radius: 8px;
+                            background: file.path == root.shared-path ? #2b313b : #15181d;
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                spacing: 6px;
+                                Text {
+                                    text: file.path;
+                                    color: #e8eaed;
+                                    font-size: 12px;
+                                    overflow: elide;
+                                    horizontal-stretch: 1;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    text: file.version + (file.author == "" ? "" : " · " + file.author);
+                                    color: #6f7885;
+                                    font-size: 10px;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            TouchArea { clicked => { root.shared-chosen(file.path); } }
+                        }
+                        if root.shared-path != "" : Text {
+                            text: root.shared-path + "  " + root.shared-version;
+                            color: #9aa4b2;
+                            font-size: 11px;
+                        }
+                        // The diff of the shown version: a real unified diff, line by line.
+                        if root.shared-diff != "" : Text {
+                            text: root.shared-diff;
+                            color: #c9d1d9;
+                            font-size: 10px;
+                            font-family: "monospace";
+                            wrap: word-wrap;
+                        }
+                        if root.shared-content != "" : Text {
+                            text: root.shared-content;
+                            color: #e8eaed;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+                        if root.shared-versions.length > 0 : Text {
+                            text: "HISTORY";
+                            color: #6f7885;
+                            font-size: 10px;
+                        }
+                        for version[idx] in root.shared-versions : Rectangle {
+                            height: 26px;
+                            border-radius: 6px;
+                            background: #15181d;
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                spacing: 6px;
+                                Text {
+                                    text: "v" + version.version;
+                                    color: #9aa4b2;
+                                    font-size: 11px;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    text: version.author + " · " + version.when;
+                                    color: #6f7885;
+                                    font-size: 10px;
+                                    overflow: elide;
+                                    horizontal-stretch: 1;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            TouchArea { clicked => { root.shared-version-chosen(idx); } }
+                        }
+                        if root.shared-message != "" : Text {
+                            text: root.shared-message;
+                            color: #6f7885;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+                    }
+                    if !root.shared-on : Text {
+                        text: "The shared workspace is hidden by the usage profile. Settings → How you work turns it back on; nothing was deleted.";
                         color: #6f7885;
                         font-size: 11px;
                         wrap: word-wrap;
