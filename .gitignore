@@ -60,3 +60,6 @@ coverage/
 .DS_Store
 Thumbs.db
 dist/
+
+# Worktrees the team agents cut for their own slices, so the tree above stays clean.
+/wt/
