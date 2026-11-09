@@ -28,10 +28,17 @@ export struct ChatRow {
     role: string,
     text: string,
     mine: bool,
-    // A call is work the assistant did, not something it said: the transcript draws it as one
+    // A step is work the assistant did, not something it said: the transcript draws it as one
     // compact line rather than a bubble, because a person scanning a conversation wants to see the
     // answer first and the steps only when they look.
-    call: bool,
+    step: bool,
+    // A header folds or unfolds the run of steps under it, and its text already carries the count,
+    // the refusals, and which way it will move.
+    header: bool,
+    // The group a step belongs to or a header toggles.
+    group: int,
+    // The message a step came from, so a click on it can be named.
+    index: int,
 }
 
 // One file the composer is carrying: the name a person knows it by, and what it is. The path is not
@@ -961,6 +968,10 @@ export component AppWindow inherits Window {
     callback chat-attach();
     callback chat-detach(index: int);
     callback chat-model-chosen(index: int);
+    // Folding a turn's steps, and opening one of them to see all of its action. Both are the
+    // window's own state: no hub call and no permission, because nothing about the machine changes.
+    callback steps-toggle(group: int);
+    callback step-toggle(index: int);
     // How this bot answers a privilege request, always visible beside the model picker because a
     // mode that removes the question must not remove the evidence (ADR 0044).
     in-out property <string> permissions-label: "Ask";
@@ -1951,20 +1962,30 @@ export component AppWindow inherits Window {
                         }
                         for row[i] in root.chat-rows : Rectangle {
                             border-radius: 8px;
-                            background: row.call ? transparent : (row.mine ? #2b313b : #1b1f26);
+                            // A header and a step are lines, not turns: they get no bubble, so the
+                            // eye lands on what the person and the assistant said.
+                            background: (row.header || row.step) ? transparent : (row.mine ? #2b313b : #1b1f26);
                             VerticalLayout {
-                                padding: row.call ? 4px : 12px;
-                                spacing: row.call ? 0px : 4px;
-                                if !row.call : Text {
+                                padding: row.step ? 3px : (row.header ? 4px : 12px);
+                                spacing: row.step ? 0px : (row.header ? 0px : 4px);
+                                if !(row.header || row.step) : Text {
                                     text: row.role;
                                     color: #9aa4b2;
                                     font-size: 12px;
                                 }
                                 Text {
-                                    text: row.call ? "\u{2022} " + row.text : row.text;
-                                    color: row.call ? #7f8a99 : #e8eaed;
-                                    font-size: row.call ? 12px : 15px;
+                                    // A step is indented under its header, which is what says it
+                                    // belongs to it without a second label.
+                                    text: row.step ? "   " + row.text : row.text;
+                                    color: row.header ? #8fb7e8 : (row.step ? #7f8a99 : #e8eaed);
+                                    font-size: row.step ? 12px : (row.header ? 12px : 15px);
                                     wrap: word-wrap;
+                                }
+                                if row.header : TouchArea {
+                                    clicked => { root.steps-toggle(row.group); }
+                                }
+                                if row.step : TouchArea {
+                                    clicked => { root.step-toggle(row.index); }
                                 }
                             }
                         }

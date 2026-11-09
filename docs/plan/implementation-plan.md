@@ -4529,6 +4529,7 @@ notification channel, and where fuzzing runs — are decided in
 | 315 | A schedule could only be created from the window, and the owner corrected it: the bot should create one at a person's request. | `schedule_create` and `schedule_list` tools. Creating one goes through the gate — a card, an `always` grant, or a refusal — because work that runs with nobody watching is not started by accident; the schedule belongs to the bot, runs in its own workspace with its own image, and appears in the window's Upcoming list. A test proves a waiting card writes no row, an `always` writes one, and a refusal adds none. | 7.49.269 |
 | 316 | `list_files` was offered and refused in a sentence, because the agent protocol has no listing request. | It runs the box's own `ls` through the container. An image without `ls` answers "exit 127" and that is passed on as itself, not as an empty directory. | 7.49.269 |
 | 317 | A reply said what the assistant answered and nothing about what it did on the way, so a tool-using turn was one a person had to take on trust. | The turn reports its calls under `aerie.calls`; the window keeps each as a `tool` row and draws it as one compact line, and strips those rows before the next prompt because the model already has the result. | 7.49.270 |
+| 320 | Every tool call drew its own line, so a turn that read four files put five lines of canteen in front of the answer. | A consecutive run of calls folds into one header — `▸ 3 steps · 1 refused` — and opens on a click; a step's action is clipped at 72 characters and opens whole, which is why a call is stored as JSON rather than as the line it was drawn as. | 7.49.273 |
 | 263 | A provider's 404 reached the person as `{"detail":"Not Found"}` under their own prompt. | The window read only the OpenAI error shape and printed anything else whole, so a base URL that was missing its prefix produced a body with no sentence in it. Refusals are read by field name, bounded, and a 404 says that a provider's base URL usually ends in /v1. | 7.49.245 |
 | 264 | A peer could be paired by a tailnet address, which stops working when the machine is replaced. | `peer pair` accepted any endpoint, so a peer's identity was an address that Tailscale reassigns. It now requires https and a MagicDNS name, refuses address literals, and checks the name is inside the team's tailnet when one is recorded. | 7.49.245 |
 | 259 | Bots had no row and no surface, so the window's navigation was a set of tabs and a persona could not be named. | The product could not express "a different assistant" and nothing could be listed. `bots` is now a table with a name, a model (empty means the router chooses), instructions, and a switch, read and written from the window and from `aerie-hub bot`. | 7.49.242 |
@@ -12284,6 +12285,38 @@ The conversation is named by the client and the hub has no other name for it: th
 **The meter.** `context` (§7.49.236) could already estimate a conversation and say whether to compact; nothing displayed it. `paint_context` sets `chat-tokens` from `context::tokens` after every turn, and the line turns red at ninety percent of `chat-window` — the threshold at which the store's answer becomes `must`, so the colour and the rule agree. **The window is not stated anywhere yet**, so it defaults to zero and the line shows a count without a percentage. Drawing a percentage against a denominator this build invented would be a number that looks like a measurement and is not one; the honest surface until a model's window is recorded is the count, and the percentage appears by itself once something sets it.
 
 **What the evidence is.** The route has a test that queues two messages, lists them, steers one and reads the state back, and is refused with the two action names when it asks for an action that does not exist. The window's half is compile-checked and its logic is the store's tested logic: there is no automated test for a Slint property, and this build does not claim one. Driving a real window to look at a badge is not evidence that the badge is right; it is a test of the person's patience. The meter's arithmetic is `context`'s, which is tested.
+
+#### 7.49.273 Steps that fold, and a step that opens
+
+The previous slice drew every call as its own line. A turn that read four files then answered was five
+lines of canteen before the answer — worse than no lines at all, because the eye has to cross it.
+
+**A run of calls is one group.** `crates/desktop/src/transcript.rs` folds each consecutive run of tool
+messages into a header, `▸ 3 steps · 1 refused`, and stops there. Collapsed is the default. Opened, the
+header says `▾ 3 steps · 1 refused · hide` and the steps appear beneath it, indented, in the order they
+ran. Two turns in one conversation are two groups and open independently, because they are two different
+pieces of work.
+
+**An action is clipped, not lost.** A step folded shows its action cut at 72 characters on a **character**
+boundary — an argv can be a paragraph, and one line is the promise. Clicking the step opens it: the whole
+action, on its own line. That is why a call is stored as JSON (`transcript::encode`) rather than as the
+line it was drawn as: a line already cut could never be opened again, and the row would be lying about
+what it had.
+
+**The state is the window's.** Which groups and which steps are open are two sets in `Workspace`, not in
+the hub: folding a chevron changes nothing the machine knows, and a round trip for it would be a round trip
+for a click. They are cleared when the conversation changes, because a group index means a different run of
+calls in a different conversation.
+
+**Two honest fallbacks.** A message whose content will not parse is still drawn, with its text as the
+action: a transcript that dropped a row it did not understand would be one that loses work. A decision the
+window does not recognise is left out rather than guessed at.
+
+**The evidence.** Ten tests in `transcript.rs` over the folding as a plain function — no window, no hub:
+a turn with no calls draws only what was said; three calls fold to one line with a refusal counted; opening
+shows them in order and a step can name its own message; two groups open independently; a long action is
+clipped and then whole; an unparseable step and an unknown decision are shown rather than dropped; the clip
+lands on a character boundary.
 
 #### 7.49.270 The work in the transcript
 

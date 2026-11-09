@@ -28,6 +28,8 @@ pub mod qr;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod surfaces;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod transcript;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod watch;
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -78,6 +80,13 @@ struct Workspace {
     /// is a different conversation, and switching to look at another one must not send the first
     /// one's turns to the second.
     histories: std::collections::BTreeMap<String, Vec<hub::ChatMessage>>,
+    /// Which folded groups of calls are open, and which single steps are shown whole. Both are the
+    /// window's own state: the hub has no opinion about what a person has clicked.
+    open_groups: std::collections::BTreeSet<usize>,
+    open_steps: std::collections::BTreeSet<usize>,
+    /// The conversation those two sets belong to. Switching bots forgets them, because a group index
+    /// means a different run of calls in a different conversation.
+    shown: String,
 }
 
 /// The size of the desktop window.
@@ -859,7 +868,7 @@ fn wire_chat(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mu
                 // What a call line says is the window's summary of work the model already has as a
                 // tool result of its own turn. Sending it again would tell the model twice, and the
                 // second telling would be in a role the provider does not accept.
-                messages.retain(|message| message.role != CALL_ROLE);
+                messages.retain(|message| message.role != transcript::CALL_ROLE);
                 let outcome = block_on(hub::chat_with(
                     &address,
                     &messages,
@@ -883,9 +892,15 @@ fn wire_chat(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mu
                                 // order it happened: a person reading a conversation should see the
                                 // work and then the answer.
                                 for call in &reply.calls {
+                                    // The whole step, not a line: the row can be drawn folded or
+                                    // whole, and a line cut here could never be opened again.
                                     history.push(hub::ChatMessage {
-                                        role: CALL_ROLE,
-                                        content: call_line(call),
+                                        role: transcript::CALL_ROLE,
+                                        content: transcript::encode(&transcript::Step {
+                                            tool: call.tool.clone(),
+                                            action: call.action.clone(),
+                                            decision: call.decision.clone(),
+                                        }),
                                     });
                                 }
                                 history.push(hub::ChatMessage {
@@ -1020,8 +1035,12 @@ fn drain_queue(
                         let history = state.histories.entry(bot).or_default();
                         for call in &reply.calls {
                             history.push(hub::ChatMessage {
-                                role: CALL_ROLE,
-                                content: call_line(call),
+                                role: transcript::CALL_ROLE,
+                                content: transcript::encode(&transcript::Step {
+                                    tool: call.tool.clone(),
+                                    action: call.action.clone(),
+                                    decision: call.decision.clone(),
+                                }),
                             });
                         }
                         history.push(hub::ChatMessage {
@@ -1059,24 +1078,29 @@ fn conversation_name(state: &Workspace) -> String {
 /// Draws the conversation the selected bot is having.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn paint_chat(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
-    let state = workspace.lock().expect("the workspace lock");
+    let mut state = workspace.lock().expect("the workspace lock");
     // The same answer the send path uses, and it has to be: a reply filed under one key and drawn
     // from another is a reply that arrives and is never shown, which is what an empty bot list did.
     let name = conversation_name(&state);
+    if state.shown != name {
+        state.open_groups.clear();
+        state.open_steps.clear();
+        state.shown = name.clone();
+    }
     let rows: Vec<ChatRow> = state
         .histories
         .get(&name)
         .map(|history| {
-            history
-                .iter()
-                .map(|message| {
-                    let mine = message.role == "user";
-                    ChatRow {
-                        role: if mine { "You" } else { "Aerie" }.into(),
-                        text: message.content.clone().into(),
-                        mine,
-                        call: message.role == CALL_ROLE,
-                    }
+            transcript::rows(history, &state.open_groups, &state.open_steps)
+                .into_iter()
+                .map(|row| ChatRow {
+                    role: row.role.into(),
+                    text: row.text.into(),
+                    mine: row.mine,
+                    step: row.step,
+                    header: row.header,
+                    group: row.group,
+                    index: row.index,
                 })
                 .collect()
         })
@@ -1521,6 +1545,50 @@ fn wire_workspace(
     // model means beyond the index, which today is nothing. It stays a callback because a later
     // per-bot default needs somewhere to land.
     window.on_chat_model_chosen(|_| {});
+
+    // Folding a turn's steps is the window's own business: it changes nothing the hub knows, and a
+    // round trip for it would be a round trip for a click on a chevron.
+    window.on_steps_toggle({
+        let weak = window.as_weak();
+        let workspace = Arc::clone(workspace);
+        move |group| {
+            let Ok(group) = usize::try_from(group) else {
+                return;
+            };
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            {
+                let mut state = workspace.lock().expect("the workspace lock");
+                if !state.open_groups.remove(&group) {
+                    state.open_groups.insert(group);
+                }
+            }
+            paint_chat(&window, &workspace);
+        }
+    });
+
+    // Opening one step is the same kind of click one level down: the action was clipped to fit one
+    // line, and this is the person saying they want all of it.
+    window.on_step_toggle({
+        let weak = window.as_weak();
+        let workspace = Arc::clone(workspace);
+        move |index| {
+            let Ok(index) = usize::try_from(index) else {
+                return;
+            };
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            {
+                let mut state = workspace.lock().expect("the workspace lock");
+                if !state.open_steps.remove(&index) {
+                    state.open_steps.insert(index);
+                }
+            }
+            paint_chat(&window, &workspace);
+        }
+    });
 
     // The right column's Start button: spool the selected bot's computer up (ADR 0045).
     //
@@ -2397,29 +2465,6 @@ fn load_bots(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mu
         }
         // A hub with no owner has no bots to list, and the window is on the first-run form anyway.
         Err(error) => window.set_chat_message(error.message().into()),
-    }
-}
-
-/// The role a tool call's line carries in the transcript.
-///
-/// It is not `user` and not `assistant` because it is neither: it is what the assistant **did**, and the
-/// transcript draws it as a compact line rather than a bubble. The value also matters to `compose` — a call
-/// line is never sent back to the model, because the model already has the real result as a tool message.
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-const CALL_ROLE: &str = "tool";
-
-/// Draws one call as the line a person reads: the tool, what it did, and how it ended.
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn call_line(call: &hub::CallInfo) -> String {
-    let verb = if call.decision == "refused" {
-        "refused"
-    } else {
-        "done"
-    };
-    if call.action.is_empty() {
-        format!("{} · {verb}", call.tool)
-    } else {
-        format!("{} · {} · {verb}", call.tool, call.action)
     }
 }
 
