@@ -139,21 +139,45 @@ pub async fn ensure_master_key(data_dir: &Path, store: &aerie_store::Store) -> R
             data_dir.display(),
             path.display()
         ))),
-        KeyPlan::CreateFile => {
-            aerie_store::MasterKey::load_or_create(&path)
-                .map_err(|e| aerie_core::AerieError::Config(format!("the master key: {e}")))?;
-            // `load_or_create` writes with the mode the OS gives a new file. The key is the one
-            // thing here that must not be readable by another account on the machine.
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-                    .map_err(|e| aerie_core::AerieError::Config(format!("mode 0600: {e}")))?;
+        KeyPlan::CreateFile => create_file(&path),
+        KeyPlan::CreateInStore => match create_in_store(store, &path).await {
+            Ok(()) => Ok(()),
+            // The probe said the platform store worked, and it did work a moment ago: a session bus
+            // that stops answering between the probe and the write is a machine that is busy, not a
+            // machine that is broken. Nothing is sealed yet — that is what `CreateInStore` means —
+            // so a file key loses nothing and is the difference between a window that opens and one
+            // that refuses its first run. The method the window reports is read back from the disk,
+            // so the surface still says which one it got.
+            Err(error) if sealed_count == 0 => {
+                tracing::warn!(
+                    %error,
+                    "the platform credential store refused the master key; using a file instead"
+                );
+                create_file(&path)
             }
-            Ok(())
-        }
-        KeyPlan::CreateInStore => create_in_store(store, &path).await,
+            Err(error) => Err(error),
+        },
     }
+}
+
+/// Writes the master key to its own file, readable only by this account.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError::Config`] when the key cannot be written or its mode cannot be
+/// restricted.
+fn create_file(path: &Path) -> Result<()> {
+    aerie_store::MasterKey::load_or_create(path)
+        .map_err(|e| aerie_core::AerieError::Config(format!("the master key: {e}")))?;
+    // `load_or_create` writes with the mode the OS gives a new file. The key is the one thing here
+    // that must not be readable by another account on the machine.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| aerie_core::AerieError::Config(format!("mode 0600: {e}")))?;
+    }
+    Ok(())
 }
 
 /// Creates a key in the platform credential store and records the envelope.
@@ -1250,6 +1274,37 @@ mod tests {
             name: name.to_owned(),
             text: text.to_owned(),
         }
+    }
+
+    #[test]
+    fn a_file_key_is_readable_only_by_this_account_and_is_made_once() {
+        // The fallback the platform store now has: when the session bus refuses the write between the
+        // probe and the enrolment, the first run still happens, with the key in a file nobody else can
+        // read. The mode is the property that matters, not the call succeeding.
+        let dir = std::env::temp_dir().join(format!("aerie-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        let path = dir.join("master.key");
+        create_file(&path).expect("the first key");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path)
+                .expect("the key")
+                .permissions()
+                .mode();
+            assert_eq!(
+                mode & 0o777,
+                0o600,
+                "the key is readable by this account only"
+            );
+        }
+        let first = std::fs::read(&path).expect("the key bytes");
+        // A second call is the existing key, not a new one: a key that changed under a store of
+        // sealed values would make every one of them unreadable.
+        create_file(&path).expect("the same key");
+        assert_eq!(std::fs::read(&path).expect("the key bytes"), first);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
