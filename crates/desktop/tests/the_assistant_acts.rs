@@ -155,9 +155,15 @@ async fn the_assistant_reads_a_file_out_of_its_workspace_and_answers_with_it() {
     assert_eq!(folded[1].text, "\u{25b8} 1 step");
     assert_eq!(folded[2].text, "the word is marmalade");
     let opened = aerie_desktop::transcript::rows(&history, &[0].into_iter().collect(), &nothing);
-    assert_eq!(opened.len(), 4, "the question, the header, the step, the answer");
+    assert_eq!(
+        opened.len(),
+        4,
+        "the question, the header, the step, the answer"
+    );
     assert!(
-        opened[2].text.starts_with("read_file \u{b7} allowed \u{b7} "),
+        opened[2]
+            .text
+            .starts_with("read_file \u{b7} allowed \u{b7} "),
         "the open step names the tool and the file: {}",
         opened[2].text
     );

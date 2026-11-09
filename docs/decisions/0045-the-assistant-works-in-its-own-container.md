@@ -54,6 +54,17 @@ because a sandbox that reaches the internet before anybody said so is an exfiltr
 host and remote requests as allowed; it changes nothing about the container, which needed no permission
 in the first place. The mode stays per bot, per session, and off at every start.
 
+*Amended 2026-11-08.* That sentence overreached, and the code did too. Full permissions covers what the
+box does **inside** the boundary, and host actions **below R2**. It never covers a destructive (`R2`) or
+critical (`R3`) action: those raise the card in every mode, for every bot, because
+`aerie_policy::RiskClass::always_needs_approval` says no policy mode changes that and
+`aerie_policy::tools::Why::needs_a_person` says the same — both were written before full permissions
+existed, and the gate was ignoring them by returning allowed for a full bot before it had classified the
+action at all. The gate now classifies the action with the same classifier the machine uses when it
+queues the job, records that class rather than a constant `R2`, and lets a full bot through only for a
+class that does not need a person. A host `ls` runs without a card; a host `curl` still asks. The
+container stays ungated, as above.
+
 **The workspace survives the container.** The container is disposable (`--rm`); the mounted directory is
 the work. Removing a bot's container loses no file, and a run that needs a tool the image lacks is a
 refusal naming the image rather than a silent failure — installing packages in the image is the

@@ -363,6 +363,7 @@ are named after the table. Last update 2026-11-07.
 
 | Work package | State | Evidence |
 |---|---|---|
+| Two defects in the tool permissions | done | `run` on a bot with no image asked the admin channel for **no container**, which is the host path, and ran ungated on the machine: `container()` is now `Some(image)` unconditionally (empty is the agent's default, and it refuses in a sentence when it has none), `run_host` is the only `None`, and `schedule_create` no longer writes a host schedule. `Gate::decide` allowed a bot in full permissions before classifying the action and wrote `"R2"` for every gated call; it now classifies the action with `PolicyEngine::classify` (the hub's own bundle, so the card and the run agree), records and returns that class, and lets a full bot through only when `Why::needs_a_person` is false — R2 and R3 raise the card in every mode, as `RiskClass::always_needs_approval` always said. Three tests, one of which fails on the previous code. [§7.49.274](implementation-plan.md#749274-two-defects-in-the-tool-permissions) |
 | OpenAI-compatible chat client | done | `crates/llm/src/client.rs`: request build, HTTP over rustls, chunked and content-length bodies, 16 MiB cap, 60 s timeout |
 | The provider key never prints | done | `SecretKey` with a redacting `Debug`, a test that formats the config and looks for the key |
 | The call goes through the broker | done | `crates/hub/src/provider.rs` takes a broker slot and returns `Busy` unchanged |
