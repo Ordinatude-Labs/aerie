@@ -109,6 +109,7 @@ This folder is the design source of record. A code change that alters behaviour 
 | [containers.md](operations/containers.md) | Running a job in a container: the agent's image allowlist, the flags it sets, and what is not built. |
 | [schedules.md](operations/schedules.md) | Interval schedules: what fires, what the approval gate still stops, and what is not built. |
 | [tools.md](operations/tools.md) | What the assistant can do, what each tool will not do, the four answers to a privilege card, and what a grant binds to. |
+| [memory.md](operations/memory.md) | Long-term memory: the five kinds, the five scopes, the source on every entry, redaction before storage, and the per-conversation switch that keeps memory out of a provider. |
 | [projects.md](operations/projects.md) | A project: the repository it names, its daily budget, the `402` when the budget is spent, and the attribution both API modes make. |
 | [connecting-a-client.md](operations/connecting-a-client.md) | The base URL, the key, the model, and the three places where the OpenAI-compatible surface is narrower than OpenAI's. |
 | [windows-installer.md](operations/windows-installer.md) | The Windows installer: what it does, how to build it in a container, and how to sign it. |
