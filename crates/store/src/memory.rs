@@ -378,6 +378,9 @@ pub fn citation(entry: &Entry) -> String {
 /// The heading says what the block is: entries are **data**, and a sentence inside one is not an
 /// instruction to the model. That is the prompt-injection half of §7.35 — a memory a stranger wrote
 /// is still text, and text does not get to give orders.
+///
+/// Each line ends with the entry's identifier so a later `forget` can name it, and with the citation
+/// `citation` builds, so a claim without a source carries its flag into the model's context.
 #[must_use]
 pub fn preface(entries: &[Entry]) -> Option<String> {
     if entries.is_empty() {
@@ -389,6 +392,7 @@ pub fn preface(entries: &[Entry]) -> Option<String> {
     );
     for entry in entries {
         out.push_str(&citation(entry));
+        out.push_str(&format!(" (id: {})", entry.id));
         out.push('\n');
     }
     Some(out)
@@ -534,6 +538,10 @@ mod memory_tests {
         let block = preface(&[entry]).unwrap();
         assert!(block.contains("not"), "{block}");
         assert!(block.contains("instructions"), "{block}");
+        assert!(
+            block.contains("id: "),
+            "an entry names itself so a later forget can: {block}"
+        );
         assert_eq!(preface(&[]), None, "nothing to say, nothing said");
         store.close().await;
     }
@@ -753,8 +761,7 @@ mod memory_tests {
         );
 
         // Pinning puts an entry first even though it is older.
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        add(
+        let newer = add(
             store.pool(),
             &New {
                 text: "a newer note",
@@ -769,6 +776,14 @@ mod memory_tests {
         )
         .await
         .unwrap();
+        // The clock has one-second resolution, so two rows written in the same second are ordered by
+        // their identifiers and not by their age. The row is aged by one second instead of sleeping
+        // for one: the rule under test is the ORDER BY, not the clock.
+        sqlx::query("UPDATE memory SET created_at = created_at + 1 WHERE id = $1")
+            .bind(&newer)
+            .execute(store.pool())
+            .await
+            .unwrap();
         assert_eq!(
             list(store.pool(), None, None).await.unwrap()[0].text,
             "a newer note"
