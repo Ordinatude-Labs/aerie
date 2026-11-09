@@ -12271,6 +12271,58 @@ The conversation is named by the client and the hub has no other name for it: th
 **What the evidence is.** The route has a test that queues two messages, lists them, steers one and reads the state back, and is refused with the two action names when it asks for an action that does not exist. The window's half is compile-checked and its logic is the store's tested logic: there is no automated test for a Slint property, and this build does not claim one. Driving a real window to look at a badge is not evidence that the badge is right; it is a test of the person's patience. The meter's arithmetic is `context`'s, which is tested.
 
 
+#### 7.49.284 A routine is a prompt, not a cron line
+
+The Phase 7 track's third slice is routines, and the first thing it discovered is that a routine is
+not a schedule with a different payload. A schedule fires an **argv** on a machine. A routine fires
+**the assistant**: a prompt, a scope, a schedule, a time zone, and a spend cap, where the run is the
+same tool loop a person's conversation uses. If the slice had added a command that called a model, the
+gate, the risk classes, the container boundary, and the read-only default would each have needed a
+second implementation — and a second implementation of a permission rule is a second answer to one
+question.
+
+**The engine is reused, not copied.** `routines` (migration `0119`) owns the prompt, scope, declared
+write, bot, owner, and cap, and owns **one** `schedules` row through `schedules.routine_id`. Cron in an
+IANA zone, the window, jitter, the missed-window policy, pause and resume, and the run counter stay
+where they already were. `scheduler::tick` sees `routine_id` and calls `routine::fire` instead of
+creating a task; the window is advanced before the model is called, so a crash skips the window rather
+than repeating it, exactly as the job path does. A routine's timing row has no argv and is deliberately
+absent from `schedule list`: it is not a schedule a person made.
+
+**Read-only is an offered catalogue, not a promise.** With no declared write, only five read tools are
+offered and the executor refuses every other name before the machine is asked. A declared write runs
+the ordinary catalogue through the ordinary `Gate`, so an R2 or R3 action raises the same card a
+person's turn raises, and an unanswered card is a refusal. `run` and `run_host` are not in the
+read-only set at all: a command is read-only or not *per command*, and this build cannot show that a
+particular argv writes. Offering it and hoping would have made "read-only" a word in a comment.
+
+**The cap needed a number the loop did not report.** `tools::Asker` returned only the assistant's
+answer, and `api`'s own comment said the loop "does not add up what the provider reported". So the
+trait now returns `(Assistant, TokenUsage)`, and the routine's meter prices each call with
+`prices::cost_micros` — the existing price table, the existing micro-unit. The meter refuses the next
+call at the cap and withholds a reply that would pass it. A model with **no price** is refused rather
+than run uncapped: that is the honest fallback the slice was told to take, and it is written in
+`docs/operations/routines.md`.
+
+**Two failures pause and alert.** The second consecutive failure sets the schedule row to `paused` and
+writes `routine.paused_after_failures` plus the local `notification` row that `aerie-hub notify` writes
+when it has no webhook. `notify_rules` reads the first and the window reads the second; no channel was
+added.
+
+**Output goes to the workspace and the inbox, not to the person on every run.** A successful run writes
+`routines/<name>/<run id>.md` through a temporary file and a rename, and sends one `inform` message to
+`human`. The run record carries start, end, state, tokens, cost, actions, and result, under an
+idempotency key of `<routine id>:<planned time>` that is unique in `routine_runs`, so two hubs or a
+crash in the middle cannot turn one window into two runs.
+
+**What is not built is named.** The window draws the list and offers pause, resume, and Run now; it has
+no add form. A run stores its record and does not create a conversation. The Slint binding is
+compile-checked only, and no automated test is claimed for it; the HTTP route, the store calls, and the
+profile gate are tested. `docs/operations/routines.md` carries the seven bullets with the same
+built/not-built answer, including the one gap this slice cannot close without a real provider in the
+test suite: the token total is the meter's sum of the provider's reported usage, and no test drives a
+provider to check it end to end.
+
 #### 7.49.283 The board, and the rules that make it one
 
 A squad's board is the second slice of the resumed Phase 7 track (issue
@@ -12353,58 +12405,6 @@ closed or reassigned. The old sentence and its test are replaced rather than lef
 `a_solo_installation_says_the_profile_hides_the_board` and
 `the_board_panel_reads_tasks_by_state_with_owner_and_evidence`. Operations:
 [docs/operations/board.md](../operations/board.md).
-#### 7.49.284 A routine is a prompt, not a cron line
-
-The Phase 7 track's third slice is routines, and the first thing it discovered is that a routine is
-not a schedule with a different payload. A schedule fires an **argv** on a machine. A routine fires
-**the assistant**: a prompt, a scope, a schedule, a time zone, and a spend cap, where the run is the
-same tool loop a person's conversation uses. If the slice had added a command that called a model, the
-gate, the risk classes, the container boundary, and the read-only default would each have needed a
-second implementation — and a second implementation of a permission rule is a second answer to one
-question.
-
-**The engine is reused, not copied.** `routines` (migration `0119`) owns the prompt, scope, declared
-write, bot, owner, and cap, and owns **one** `schedules` row through `schedules.routine_id`. Cron in an
-IANA zone, the window, jitter, the missed-window policy, pause and resume, and the run counter stay
-where they already were. `scheduler::tick` sees `routine_id` and calls `routine::fire` instead of
-creating a task; the window is advanced before the model is called, so a crash skips the window rather
-than repeating it, exactly as the job path does. A routine's timing row has no argv and is deliberately
-absent from `schedule list`: it is not a schedule a person made.
-
-**Read-only is an offered catalogue, not a promise.** With no declared write, only five read tools are
-offered and the executor refuses every other name before the machine is asked. A declared write runs
-the ordinary catalogue through the ordinary `Gate`, so an R2 or R3 action raises the same card a
-person's turn raises, and an unanswered card is a refusal. `run` and `run_host` are not in the
-read-only set at all: a command is read-only or not *per command*, and this build cannot show that a
-particular argv writes. Offering it and hoping would have made "read-only" a word in a comment.
-
-**The cap needed a number the loop did not report.** `tools::Asker` returned only the assistant's
-answer, and `api`'s own comment said the loop "does not add up what the provider reported". So the
-trait now returns `(Assistant, TokenUsage)`, and the routine's meter prices each call with
-`prices::cost_micros` — the existing price table, the existing micro-unit. The meter refuses the next
-call at the cap and withholds a reply that would pass it. A model with **no price** is refused rather
-than run uncapped: that is the honest fallback the slice was told to take, and it is written in
-`docs/operations/routines.md`.
-
-**Two failures pause and alert.** The second consecutive failure sets the schedule row to `paused` and
-writes `routine.paused_after_failures` plus the local `notification` row that `aerie-hub notify` writes
-when it has no webhook. `notify_rules` reads the first and the window reads the second; no channel was
-added.
-
-**Output goes to the workspace and the inbox, not to the person on every run.** A successful run writes
-`routines/<name>/<run id>.md` through a temporary file and a rename, and sends one `inform` message to
-`human`. The run record carries start, end, state, tokens, cost, actions, and result, under an
-idempotency key of `<routine id>:<planned time>` that is unique in `routine_runs`, so two hubs or a
-crash in the middle cannot turn one window into two runs.
-
-**What is not built is named.** The window draws the list and offers pause, resume, and Run now; it has
-no add form. A run stores its record and does not create a conversation. The Slint binding is
-compile-checked only, and no automated test is claimed for it; the HTTP route, the store calls, and the
-profile gate are tested. `docs/operations/routines.md` carries the seven bullets with the same
-built/not-built answer, including the one gap this slice cannot close without a real provider in the
-test suite: the token total is the meter's sum of the provider's reported usage, and no test drives a
-provider to check it end to end.
-
 #### 7.49.282 A machine that can take work
 
 The machine line learned the difference between a row and a session in §7.49.277, and the rest of the hub
