@@ -110,6 +110,7 @@ This folder is the design source of record. A code change that alters behaviour 
 | [schedules.md](operations/schedules.md) | Interval schedules: what fires, what the approval gate still stops, and what is not built. |
 | [tools.md](operations/tools.md) | What the assistant can do, what each tool will not do, the four answers to a privilege card, and what a grant binds to. |
 | [memory.md](operations/memory.md) | Long-term memory: the five kinds, the five scopes, the source on every entry, redaction before storage, and the per-conversation switch that keeps memory out of a provider. |
+| [workspace.md](operations/workspace.md) | A squad's shared workspace: the version on every write, the real diff, the 30-second lock, the append-only files, and why a workspace file is data and not an instruction. |
 | [messaging.md](operations/messaging.md) | The mailbox: the envelope a message carries, idempotency on its identifier, the body limit and secret scan, who may write `origin`, and what a message cannot do. |
 | [profiles.md](operations/profiles.md) | Usage profiles: the first-run question, the bots it names, the six feature toggles and the two they govern today, the squad cap, and the promote and collapse rules. |
 | [projects.md](operations/projects.md) | A project: the repository it names, its daily budget, the `402` when the budget is spent, and the attribution both API modes make. |
