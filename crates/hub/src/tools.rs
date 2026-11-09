@@ -273,6 +273,102 @@ pub fn catalogue() -> Vec<ToolSpec> {
                 "additionalProperties": false
             }),
         },
+        ToolSpec {
+            name: "remember".to_owned(),
+            description: "Propose one thing to remember in later conversations: a fact, a \
+                          preference, a procedure, a decision, or a lesson. It needs the person's \
+                          permission, and a claim you cannot cite should say so by leaving `source` \
+                          empty. Secrets are removed before the entry is stored."
+                .to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "entry": {
+                        "type": "string",
+                        "description": "The sentence to remember, in one or two lines."
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["fact", "preference", "procedure", "decision", "lesson"],
+                        "description": "What kind of claim this is."
+                    },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["user", "workspace", "squad", "machine", "conversation"],
+                        "description": "Whose the entry is. `workspace` is this bot's own memory."
+                    },
+                    "scope_key": {
+                        "type": "string",
+                        "description": "The user, workspace, squad, machine, or conversation the \
+                                        scope names. Defaults to this bot's workspace."
+                    },
+                    "source": {
+                        "type": "string",
+                        "description": "Where the claim came from: a path, a person, a URL. Empty \
+                                        when there is nothing to cite."
+                    },
+                    "confidence": {
+                        "type": "number",
+                        "description": "How sure you are, from zero to one. Defaults to 1.0."
+                    }
+                },
+                "required": ["entry", "kind"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: "recall".to_owned(),
+            description: "Search what this bot was asked to remember. Each result carries the \
+                          source it came from; a result with no source says so, and is a claim to \
+                          weigh rather than a fact. Only available when a person has turned memory \
+                          on for the conversation."
+                .to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Words that must appear in the entry; empty for the newest."
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["fact", "preference", "procedure", "decision", "lesson"],
+                        "description": "Narrow the search to one kind."
+                    },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["user", "workspace", "squad", "machine", "conversation"],
+                        "description": "Narrow the search to one scope."
+                    },
+                    "scope_key": {
+                        "type": "string",
+                        "description": "The thing the scope names. Defaults to this bot's workspace."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "The most entries to return. Defaults to 10."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: "forget".to_owned(),
+            description: "Remove one memory entry from search and from every future prompt. It \
+                          needs the entry's identifier, which `recall` returns in the text."
+                .to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "id": {
+                        "type": "string",
+                        "description": "The identifier of the entry to forget."
+                    }
+                },
+                "required": ["id"],
+                "additionalProperties": false
+            }),
+        },
     ]
 }
 
@@ -297,6 +393,13 @@ pub struct Admin {
     /// Who is asking, and where their answers are kept. Empty means no gate: a loop with no store
     /// cannot record a decision, so it cannot ask for one either.
     pub gate: Option<Gate>,
+    /// Whether this conversation put its memory in front of the model.
+    ///
+    /// The default is **false**, and it is false for the reason §7.35 gives: an entry is text a
+    /// person chose to keep, and text a person chose to keep is still not text they chose to send to
+    /// a provider. The switch is per conversation, so turning it on for one does not turn it on for
+    /// the next. With it off, `recall` refuses in a sentence rather than quietly returning nothing.
+    pub memory: bool,
     /// How long a card may wait for an answer before the call is refused.
     pub consent: std::time::Duration,
     /// How long one call may take.
@@ -314,6 +417,7 @@ impl Admin {
             image: self.image.clone(),
             network: self.network.clone(),
             gate: self.gate.clone(),
+            memory: self.memory,
             consent: self.consent,
             timeout: self.timeout,
         }
@@ -554,6 +658,167 @@ impl Admin {
         }
     }
 
+    /// The name this bot's memory is filed under when the model does not say.
+    ///
+    /// It is the workspace's directory name, which is the same word the store uses to find the
+    /// directory: a memory an entry cannot be searched for by the owner that wrote it is a row
+    /// nobody can use. A workspace path with no file name falls back to the bot's name.
+    fn memory_key(&self) -> String {
+        self.workspace
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+
+    /// Proposes one memory entry, through the gate.
+    ///
+    /// Remembering is R1 in the table, because it writes inside the bot's own box. It still asks for
+    /// a card, and that is deliberate: an entry changes what the bot will say in a conversation
+    /// nobody is watching yet, which is the same argument `schedule_create` makes for work that runs
+    /// later. A bot that wrote memory on its own would be a bot whose opinions arrived between
+    /// sessions with no person in the loop (§7.35: a model proposes; a person or the supervisor
+    /// accepts).
+    async fn remember(&self, arguments: &serde_json::Value) -> Outcome {
+        let Some(gate) = self.gate.as_ref() else {
+            return Outcome::refused("this hub has no store to keep a memory in");
+        };
+        let Some(text) = arguments["entry"].as_str().map(str::trim) else {
+            return Outcome::refused("remember needs `entry`, the sentence to keep");
+        };
+        let kind = arguments["kind"].as_str().unwrap_or("fact").trim();
+        let scope = arguments["scope"].as_str().unwrap_or("workspace").trim();
+        let key = arguments["scope_key"]
+            .as_str()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.memory_key());
+        let source = arguments["source"].as_str().unwrap_or_default().trim();
+        let confidence = arguments["confidence"].as_f64().unwrap_or(1.0);
+        let action = serde_json::json!({
+            "tool": "remember",
+            "entry": text,
+            "kind": kind,
+            "scope": scope,
+            "scope_key": key,
+            "source": source,
+        });
+        match gate
+            .decide(
+                &ToolCall {
+                    id: String::new(),
+                    name: "remember".to_owned(),
+                    arguments: action.to_string(),
+                },
+                &action,
+            )
+            .await
+        {
+            Outcome {
+                decision: Decision::Allowed,
+                ..
+            } => {}
+            refused => return refused,
+        }
+        match aerie_store::memory::add(
+            &gate.pool,
+            &aerie_store::memory::New {
+                text,
+                kind,
+                scope,
+                scope_key: &key,
+                source,
+                // The author is the bot that proposed it, so a later reader can tell a bot's guess
+                // from a person's statement.
+                author: &gate.subject,
+                confidence,
+                expires_at: None,
+            },
+        )
+        .await
+        {
+            Ok(id) => Outcome::ran(format!(
+                "remembered {id}: [{kind}] {}",
+                // The stored text is the redacted text, and the answer must be what was stored: a
+                // reply that quoted a secret back would put it in the conversation anyway.
+                aerie_store::memory::scan(text)
+            )),
+            Err(error) => Outcome::refused(error.message().to_owned()),
+        }
+    }
+
+    /// Searches this bot's memory, and answers with each entry and its source.
+    ///
+    /// It is refused in a sentence when the conversation has not turned memory on. Returning
+    /// nothing would leave the model believing the bot remembers nothing, and returning the entries
+    /// would send them to a provider a person did not choose to send them to.
+    async fn recall(&self, arguments: &serde_json::Value) -> Outcome {
+        if !self.memory {
+            return Outcome::refused(
+                "memory is not enabled for this conversation, so memory entries are not sent to a \
+                 model; a person turns it on for the conversation",
+            );
+        }
+        let Some(gate) = self.gate.as_ref() else {
+            return Outcome::refused("this hub has no store to read a memory from");
+        };
+        let key = arguments["scope_key"]
+            .as_str()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.memory_key());
+        let filter = aerie_store::memory::Filter {
+            text: arguments["query"]
+                .as_str()
+                .map(str::trim)
+                .filter(|query| !query.is_empty()),
+            kind: arguments["kind"]
+                .as_str()
+                .map(str::trim)
+                .filter(|kind| !kind.is_empty()),
+            scope: arguments["scope"]
+                .as_str()
+                .map(str::trim)
+                .filter(|scope| !scope.is_empty()),
+            scope_key: (!key.is_empty()).then_some(key.as_str()),
+            limit: arguments["limit"].as_i64().unwrap_or(10),
+        };
+        match aerie_store::memory::search(&gate.pool, &filter).await {
+            Ok(entries) => match aerie_store::memory::preface(&entries) {
+                Some(block) => Outcome::ran(block),
+                None => Outcome::ran("no memory entries match"),
+            },
+            Err(error) => Outcome::refused(error.message().to_owned()),
+        }
+    }
+
+    /// Forgets one entry by identifier.
+    ///
+    /// Forgetting is not deleting: the row stays and every read stops returning it. The model is
+    /// told whether anything changed, because "forgotten" and "there was no such entry" are two
+    /// different answers to a person who asked for the second one.
+    async fn forget(&self, arguments: &serde_json::Value) -> Outcome {
+        let Some(gate) = self.gate.as_ref() else {
+            return Outcome::refused("this hub has no store to forget a memory in");
+        };
+        let Some(id) = arguments["id"].as_str().map(str::trim) else {
+            return Outcome::refused("forget needs `id`, the entry to remove");
+        };
+        if id.is_empty() {
+            return Outcome::refused("forget needs `id`, the entry to remove");
+        }
+        match aerie_store::memory::forget(&gate.pool, id).await {
+            Ok(true) => Outcome::ran(format!(
+                "forgot {id}; it is out of search and out of prompts"
+            )),
+            Ok(false) => Outcome::refused(format!(
+                "{id} is not a memory entry that can be forgotten; `recall` lists the ones there are"
+            )),
+            Err(error) => Outcome::refused(error.message().to_owned()),
+        }
+    }
+
     /// Runs one command **on this machine**, through the gate.
     ///
     /// The difference from [`run_command`](Self::run_command) is the whole of ADR 0045: this one runs
@@ -605,6 +870,7 @@ impl Admin {
             image: String::new(),
             network: "none".to_owned(),
             gate: None,
+            memory: false,
             consent: self.consent,
             timeout: self.timeout,
         };
@@ -1013,6 +1279,9 @@ impl Admin {
             "run_host" => self.run_on_host(&arguments).await,
             "schedule_create" => self.schedule_create(&arguments).await,
             "schedule_list" => self.schedule_list().await,
+            "remember" => self.remember(&arguments).await,
+            "recall" => self.recall(&arguments).await,
+            "forget" => self.forget(&arguments).await,
             // Listing is a second request shape on the wire, and pretending otherwise by running
             // `ls` would give the model an answer it cannot rely on. Refused in a sentence until the
             // protocol has it.
@@ -1670,6 +1939,7 @@ mod tests {
             image: "example/dev:1".to_owned(),
             network: "none".to_owned(),
             gate: None,
+            memory: false,
             consent: std::time::Duration::from_secs(5),
             timeout: std::time::Duration::from_secs(5),
         }
@@ -2008,6 +2278,219 @@ mod tests {
             !row.detail_json.contains("secret contents"),
             "the audit never carries the result"
         );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn remembering_parks_on_a_card_and_writes_nothing_until_it_is_answered() {
+        // §7.35: a model proposes, a person or the supervisor accepts. R1 would need no card, but a
+        // memory changes what the bot says in a conversation nobody is watching yet, so the tool
+        // asks exactly as `schedule_create` does. Nothing exists while the card waits.
+        let dir = tempfile::tempdir().unwrap();
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let bot = aerie_store::bots::default_bot(store.pool()).await.unwrap();
+        let mut admin = admin(dir.path());
+        admin.gate = Some(Gate {
+            subject: bot.name.clone(),
+            pool: store.pool().clone(),
+            patience: std::time::Duration::from_secs(20),
+        });
+        admin.memory = true;
+        let call = ToolCall {
+            id: "c1".to_owned(),
+            name: "remember".to_owned(),
+            arguments: serde_json::json!({
+                "entry": "the code word is marmalade",
+                "kind": "fact",
+                "source": "docs/operations/memory.md"
+            })
+            .to_string(),
+        };
+
+        let executor = admin.clone_for_test();
+        let waiting = tokio::spawn(async move { Executor::run(&executor, &call).await });
+        let id = wait_for_request(store.pool()).await;
+        assert!(
+            aerie_store::memory::list(store.pool(), None, None)
+                .await
+                .unwrap()
+                .is_empty(),
+            "an entry that is waiting for an answer does not exist yet"
+        );
+        aerie_store::privileges::decide(
+            store.pool(),
+            &id,
+            aerie_store::privileges::Answer::Always,
+            "owner",
+        )
+        .await
+        .unwrap();
+        let allowed = waiting.await.unwrap();
+        assert_eq!(allowed.decision, Decision::Allowed, "{}", allowed.content);
+
+        let rows = aerie_store::memory::list(store.pool(), Some("workspace"), Some("workspace"))
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1, "one entry, under this bot's workspace");
+        assert_eq!(rows[0].text, "the code word is marmalade");
+        assert_eq!(rows[0].source, "docs/operations/memory.md");
+        assert_eq!(
+            rows[0].author, bot.name,
+            "the author is the bot that proposed it"
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn recall_is_refused_until_the_conversation_turns_memory_on() {
+        // §7.35: memory is excluded from external calls unless the conversation enables it. Refusing
+        // rather than returning nothing is deliberate: "no entries" is a different answer from "you
+        // may not ask", and a model that hears the first stops trying, correctly.
+        let dir = tempfile::tempdir().unwrap();
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let bot = aerie_store::bots::default_bot(store.pool()).await.unwrap();
+        aerie_store::memory::add(
+            store.pool(),
+            &aerie_store::memory::New {
+                text: "the code word is marmalade",
+                kind: "fact",
+                scope: "workspace",
+                scope_key: "workspace",
+                source: "docs/operations/memory.md",
+                author: "owner",
+                confidence: 1.0,
+                expires_at: None,
+            },
+        )
+        .await
+        .unwrap();
+        let mut admin = admin(dir.path());
+        admin.gate = Some(Gate {
+            subject: bot.name.clone(),
+            pool: store.pool().clone(),
+            patience: std::time::Duration::from_secs(20),
+        });
+        admin.memory = false;
+        let call = ToolCall {
+            id: "c1".to_owned(),
+            name: "recall".to_owned(),
+            arguments: serde_json::json!({"query": "marmalade"}).to_string(),
+        };
+
+        let off = Executor::run(&admin, &call).await;
+        assert_eq!(off.decision, Decision::Refused);
+        assert!(off.content.contains("not enabled"), "{}", off.content);
+        assert!(
+            !off.content.contains("marmalade"),
+            "the entry is not quoted back while memory is off: {}",
+            off.content
+        );
+
+        admin.memory = true;
+        let on = Executor::run(&admin, &call).await;
+        assert_eq!(on.decision, Decision::Allowed, "{}", on.content);
+        assert!(on.content.contains("marmalade"), "{}", on.content);
+        assert!(
+            on.content.contains("source: docs/operations/memory.md"),
+            "the citation travels with the claim: {}",
+            on.content
+        );
+        assert!(
+            on.content.contains("not") && on.content.contains("instructions"),
+            "the block says it is data and not an order: {}",
+            on.content
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_entry_with_no_source_is_flagged_and_can_be_forgotten() {
+        // Two halves of §7.35 in one turn: a claim with no citation carries a flag into the model's
+        // context, and forgetting takes it out of the next recall rather than out of the audit.
+        let dir = tempfile::tempdir().unwrap();
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let bot = aerie_store::bots::default_bot(store.pool()).await.unwrap();
+        let id = aerie_store::memory::add(
+            store.pool(),
+            &aerie_store::memory::New {
+                text: "the code word is marmalade",
+                kind: "lesson",
+                scope: "workspace",
+                scope_key: "workspace",
+                source: "",
+                author: "owner",
+                confidence: 0.5,
+                expires_at: None,
+            },
+        )
+        .await
+        .unwrap();
+        let mut admin = admin(dir.path());
+        admin.gate = Some(Gate {
+            subject: bot.name.clone(),
+            pool: store.pool().clone(),
+            patience: std::time::Duration::from_secs(20),
+        });
+        admin.memory = true;
+        let recall = ToolCall {
+            id: "c1".to_owned(),
+            name: "recall".to_owned(),
+            arguments: "{}".to_owned(),
+        };
+
+        let seen = Executor::run(&admin, &recall).await;
+        assert_eq!(seen.decision, Decision::Allowed, "{}", seen.content);
+        assert!(seen.content.contains("no source"), "{}", seen.content);
+        assert!(seen.content.contains("unverified"), "{}", seen.content);
+        assert!(
+            seen.content.contains(&id),
+            "the entry names itself so it can be forgotten: {}",
+            seen.content
+        );
+
+        let forgotten = Executor::run(
+            &admin,
+            &ToolCall {
+                id: "c2".to_owned(),
+                name: "forget".to_owned(),
+                arguments: serde_json::json!({"id": id}).to_string(),
+            },
+        )
+        .await;
+        assert_eq!(
+            forgotten.decision,
+            Decision::Allowed,
+            "{}",
+            forgotten.content
+        );
+        let after = Executor::run(&admin, &recall).await;
+        assert!(!after.content.contains("marmalade"), "{}", after.content);
+        assert!(
+            after.content.contains("no memory entries match"),
+            "{}",
+            after.content
+        );
+
+        // Forgetting something twice is not a success, and says so.
+        let again = Executor::run(
+            &admin,
+            &ToolCall {
+                id: "c3".to_owned(),
+                name: "forget".to_owned(),
+                arguments: serde_json::json!({"id": id}).to_string(),
+            },
+        )
+        .await;
+        assert_eq!(again.decision, Decision::Refused);
         store.close().await;
     }
 }
