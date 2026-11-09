@@ -116,9 +116,19 @@ async fn the_assistant_reads_a_file_out_of_its_workspace_and_answers_with_it() {
 
     let _ = running;
     assert_eq!(
-        reply, "the word is marmalade",
+        reply.content, "the word is marmalade",
         "the answer is the model's, about what the machine read"
     );
+    // And the window is told what was done, which is what it draws above the answer. A reply that
+    // said the word without saying where it came from is one a person has to take on trust.
+    assert_eq!(reply.calls.len(), 1, "one call, reported");
+    assert_eq!(reply.calls[0].tool, "read_file");
+    assert!(
+        reply.calls[0].action.ends_with("hello.txt"),
+        "the call names the file: {}",
+        reply.calls[0].action
+    );
+    assert_eq!(reply.calls[0].decision, "allowed");
 
     // Two requests, and the second carried the tool's result. The fake model echoes nothing: the word
     // is in that message because a file on this machine held it.

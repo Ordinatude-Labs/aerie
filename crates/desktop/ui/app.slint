@@ -28,6 +28,10 @@ export struct ChatRow {
     role: string,
     text: string,
     mine: bool,
+    // A call is work the assistant did, not something it said: the transcript draws it as one
+    // compact line rather than a bubble, because a person scanning a conversation wants to see the
+    // answer first and the steps only when they look.
+    call: bool,
 }
 
 // One file the composer is carrying: the name a person knows it by, and what it is. The path is not
@@ -1947,19 +1951,19 @@ export component AppWindow inherits Window {
                         }
                         for row[i] in root.chat-rows : Rectangle {
                             border-radius: 8px;
-                            background: row.mine ? #2b313b : #1b1f26;
+                            background: row.call ? transparent : (row.mine ? #2b313b : #1b1f26);
                             VerticalLayout {
-                                padding: 12px;
-                                spacing: 4px;
-                                Text {
+                                padding: row.call ? 4px : 12px;
+                                spacing: row.call ? 0px : 4px;
+                                if !row.call : Text {
                                     text: row.role;
                                     color: #9aa4b2;
                                     font-size: 12px;
                                 }
                                 Text {
-                                    text: row.text;
-                                    color: #e8eaed;
-                                    font-size: 15px;
+                                    text: row.call ? "\u{2022} " + row.text : row.text;
+                                    color: row.call ? #7f8a99 : #e8eaed;
+                                    font-size: row.call ? 12px : 15px;
                                     wrap: word-wrap;
                                 }
                             }

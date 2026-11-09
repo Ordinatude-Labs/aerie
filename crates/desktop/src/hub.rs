@@ -565,7 +565,7 @@ pub struct ChatMessage {
 /// # Errors
 ///
 /// Returns [`aerie_core::AerieError`] when the request cannot be made, or the hub refuses it.
-pub async fn chat(address: &str, messages: &[ChatMessage]) -> Result<String> {
+pub async fn chat(address: &str, messages: &[ChatMessage]) -> Result<Reply> {
     chat_with(address, messages, &[], None, "").await
 }
 
@@ -590,7 +590,7 @@ pub async fn chat_with(
     files: &[crate::attach::Attachment],
     model: Option<&str>,
     bot: &str,
-) -> Result<String> {
+) -> Result<Reply> {
     // Waits for the hub without a sleep, the way the rename does.
     setup_state(address).await?;
     let target = aerie_hub::http::Target::parse(address)?;
@@ -636,13 +636,32 @@ pub async fn chat_with(
     }
     let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
         .map_err(|e| aerie_core::AerieError::Storage(format!("the chat answer: {e}")))?;
-    // A provider that returns no content is not a reply, and an empty bubble would look like one.
-    match parsed["choices"][0]["message"]["content"].as_str() {
-        Some(reply) if !reply.is_empty() => Ok(reply.to_owned()),
-        _ => Err(aerie_core::AerieError::Storage(
+    // What the assistant did on the way, when the hub's tool loop ran the turn. An OpenAI client
+    // ignores the key; the window draws it under the reply.
+    let calls = parsed["aerie"]["calls"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .map(|row| CallInfo {
+                    tool: row["tool"].as_str().unwrap_or_default().to_owned(),
+                    action: row["action"].as_str().unwrap_or_default().to_owned(),
+                    decision: row["decision"].as_str().unwrap_or_default().to_owned(),
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let content = parsed["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    // A reply with neither words nor calls is not a reply. One with calls and no words **is** a turn:
+    // the assistant acted and then had nothing to add.
+    if content.is_empty() && calls.is_empty() {
+        return Err(aerie_core::AerieError::Storage(
             "the hub answered with no reply".to_owned(),
-        )),
+        ));
     }
+    Ok(Reply { content, calls })
 }
 
 /// Folds the attached files into the last user message.
@@ -1636,6 +1655,26 @@ pub fn action_line(action: &serde_json::Value) -> String {
         return String::new();
     }
     action.to_string()
+}
+
+/// One tool call the assistant made, as the transcript draws it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CallInfo {
+    /// The tool's name.
+    pub tool: String,
+    /// The action, as the card would have drawn it.
+    pub action: String,
+    /// `allowed` or `refused`.
+    pub decision: String,
+}
+
+/// One reply: what the assistant said, and what it did on the way.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Reply {
+    /// The words, which may be empty when the turn only acted.
+    pub content: String,
+    /// The calls, in order.
+    pub calls: Vec<CallInfo>,
 }
 
 /// One bot's computer, as the right column draws it.

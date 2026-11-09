@@ -856,6 +856,10 @@ fn wire_chat(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mu
                         },
                     );
                 }
+                // What a call line says is the window's summary of work the model already has as a
+                // tool result of its own turn. Sending it again would tell the model twice, and the
+                // second telling would be in a role the provider does not accept.
+                messages.retain(|message| message.role != CALL_ROLE);
                 let outcome = block_on(hub::chat_with(
                     &address,
                     &messages,
@@ -874,10 +878,21 @@ fn wire_chat(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mu
                         match &outcome {
                             // The reply is part of the conversation, so the next prompt sends what
                             // the provider just said as well as what the person did.
-                            Ok(reply) => history.push(hub::ChatMessage {
-                                role: "assistant",
-                                content: reply.clone(),
-                            }),
+                            Ok(reply) => {
+                                // What it did goes into the transcript **before** what it said, in the
+                                // order it happened: a person reading a conversation should see the
+                                // work and then the answer.
+                                for call in &reply.calls {
+                                    history.push(hub::ChatMessage {
+                                        role: CALL_ROLE,
+                                        content: call_line(call),
+                                    });
+                                }
+                                history.push(hub::ChatMessage {
+                                    role: "assistant",
+                                    content: reply.content.clone(),
+                                });
+                            }
                             // A refusal is not a turn: the question stays in the transcript, and
                             // the reply is dropped so the conversation is not advanced by an error.
                             Err(_) => {
@@ -1000,16 +1015,20 @@ fn drain_queue(
             window.set_chat_queued(i32::try_from(waiting.saturating_sub(1)).unwrap_or(0));
             match started {
                 Ok(reply) => {
-                    workspace
-                        .lock()
-                        .expect("the workspace lock")
-                        .histories
-                        .entry(bot)
-                        .or_default()
-                        .push(hub::ChatMessage {
+                    {
+                        let mut state = workspace.lock().expect("the workspace lock");
+                        let history = state.histories.entry(bot).or_default();
+                        for call in &reply.calls {
+                            history.push(hub::ChatMessage {
+                                role: CALL_ROLE,
+                                content: call_line(call),
+                            });
+                        }
+                        history.push(hub::ChatMessage {
                             role: "assistant",
-                            content: reply,
+                            content: reply.content,
                         });
+                    }
                     paint_chat(&window, &workspace);
                 }
                 Err(error) => window.set_chat_message(error.message().into()),
@@ -1056,6 +1075,7 @@ fn paint_chat(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
                         role: if mine { "You" } else { "Aerie" }.into(),
                         text: message.content.clone().into(),
                         mine,
+                        call: message.role == CALL_ROLE,
                     }
                 })
                 .collect()
@@ -2377,6 +2397,29 @@ fn load_bots(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mu
         }
         // A hub with no owner has no bots to list, and the window is on the first-run form anyway.
         Err(error) => window.set_chat_message(error.message().into()),
+    }
+}
+
+/// The role a tool call's line carries in the transcript.
+///
+/// It is not `user` and not `assistant` because it is neither: it is what the assistant **did**, and the
+/// transcript draws it as a compact line rather than a bubble. The value also matters to `compose` — a call
+/// line is never sent back to the model, because the model already has the real result as a tool message.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const CALL_ROLE: &str = "tool";
+
+/// Draws one call as the line a person reads: the tool, what it did, and how it ended.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn call_line(call: &hub::CallInfo) -> String {
+    let verb = if call.decision == "refused" {
+        "refused"
+    } else {
+        "done"
+    };
+    if call.action.is_empty() {
+        format!("{} · {verb}", call.tool)
+    } else {
+        format!("{} · {} · {verb}", call.tool, call.action)
     }
 }
 

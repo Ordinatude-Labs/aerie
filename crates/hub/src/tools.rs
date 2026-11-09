@@ -840,6 +840,25 @@ impl Gate {
     }
 }
 
+/// Draws a call's arguments the way the card draws an action: an `argv` joined, a path as a path, and
+/// anything else as compact JSON.
+#[must_use]
+pub fn action_of(arguments: &str) -> String {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(arguments) else {
+        return arguments.to_owned();
+    };
+    if let Some(argv) = value["argv"].as_array() {
+        let words: Vec<&str> = argv.iter().filter_map(serde_json::Value::as_str).collect();
+        if !words.is_empty() {
+            return words.join(" ");
+        }
+    }
+    if let Some(path) = value["path"].as_str() {
+        return path.to_owned();
+    }
+    value.to_string()
+}
+
 /// Turns a model's name for a schedule into one a route can carry: lower case, and anything that is not
 /// a letter, a digit, `-` or `_` becomes `-`.
 fn slug_or(name: &str) -> String {
@@ -1061,6 +1080,17 @@ pub struct Loop<'a, E: Executor> {
     pub pool: Option<&'a AnyPool>,
 }
 
+/// One call, as a person watching would want it drawn.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Call {
+    /// The tool's name.
+    pub tool: String,
+    /// The action, as the card would have drawn it.
+    pub action: String,
+    /// `allowed` or `refused`.
+    pub decision: String,
+}
+
 /// What one turn produced.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Turn {
@@ -1068,6 +1098,13 @@ pub struct Turn {
     pub content: String,
     /// Every tool message the loop appended, in order.
     pub tool_messages: Vec<ChatMessage>,
+    /// Every call, in order, as a transcript would draw them.
+    ///
+    /// The loop already knows the tool, the action and the decision — it writes them into the audit row.
+    /// This is the same three facts for the **conversation**, because a reply that says "done" without
+    /// saying what was done is one nobody can check. The result is not here: it is what the model
+    /// already has, and a transcript that printed a file on every read would be unreadable.
+    pub calls: Vec<Call>,
     /// How many times the model was asked.
     pub turns: u32,
 }
@@ -1124,7 +1161,8 @@ impl<E: Executor> Loop<'_, E> {
                 turn.content = assistant.content;
                 return Ok(turn);
             }
-            let results = self.run_calls(&assistant).await;
+            let (results, calls) = self.run_calls(&assistant).await;
+            turn.calls.extend(calls);
             for message in results {
                 messages.push(message.clone());
                 turn.tool_messages.push(message);
@@ -1137,21 +1175,27 @@ impl<E: Executor> Loop<'_, E> {
     /// The order matters: a model that says "read the file, then edit it" is relying on the sequence
     /// even when the calls could run concurrently, and answering out of order is a way to make a
     /// working plan fail intermittently.
-    async fn run_calls(&self, assistant: &Assistant) -> Vec<ChatMessage> {
+    async fn run_calls(&self, assistant: &Assistant) -> (Vec<ChatMessage>, Vec<Call>) {
         let mut messages = Vec::with_capacity(assistant.tool_calls.len());
+        let mut calls = Vec::with_capacity(assistant.tool_calls.len());
         for chunk in assistant.tool_calls.chunks(MAX_PARALLEL) {
             let outcomes: Vec<Outcome> =
                 futures_util::future::join_all(chunk.iter().map(|call| self.executor.run(call)))
                     .await;
             for (call, outcome) in chunk.iter().zip(outcomes) {
                 self.audit(call, &outcome).await;
+                calls.push(Call {
+                    tool: call.name.clone(),
+                    action: action_of(&call.arguments),
+                    decision: outcome.decision.as_str().to_owned(),
+                });
                 messages.push(ChatMessage::Tool {
                     tool_call_id: call.id.clone(),
                     content: outcome.content,
                 });
             }
         }
-        messages
+        (messages, calls)
     }
 
     /// Writes the one audit row a call is owed.
@@ -1248,6 +1292,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_action_is_drawn_from_the_arguments_rather_than_dumped() {
+        // A card that said `{"path":"notes.txt"}` would be a card nobody reads. The line is the argv,
+        // or the path, or the JSON when there is nothing better to say.
+        assert_eq!(action_of(r#"{"argv":["ls","-1"]}"#), "ls -1");
+        assert_eq!(action_of(r#"{"path":"notes.txt"}"#), "notes.txt");
+        assert_eq!(action_of(r#"{"tool":"x"}"#), r#"{"tool":"x"}"#);
+        assert_eq!(action_of("not json"), "not json");
+        // An argv with no words says nothing, so the arguments stand in rather than a blank line.
+        assert_eq!(action_of(r#"{"argv":[]}"#), r#"{"argv":[]}"#);
+    }
+
     fn call(id: &str, name: &str) -> ToolCall {
         ToolCall {
             id: id.to_owned(),
@@ -1297,6 +1353,10 @@ mod tests {
 
         assert_eq!(turn.content, "the file says hello");
         assert_eq!(turn.turns, 2);
+        // The window draws these, so the loop has to say what it did, not only what came back.
+        assert_eq!(turn.calls.len(), 1);
+        assert_eq!(turn.calls[0].tool, "read_file");
+        assert_eq!(turn.calls[0].decision, "allowed");
         assert_eq!(turn.tool_messages.len(), 1);
         match &turn.tool_messages[0] {
             ChatMessage::Tool {
@@ -1374,6 +1434,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(turn.content, "I could not write there.");
+        assert_eq!(turn.calls[0].decision, "refused");
         match &turn.tool_messages[0] {
             ChatMessage::Tool { content, .. } => {
                 assert!(content.starts_with("refused: "), "{content}");

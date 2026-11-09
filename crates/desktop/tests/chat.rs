@@ -31,6 +31,11 @@ impl Drop for Scratch {
 /// Reading the request first is what makes the assertion about the reply meaningful: an endpoint
 /// that never read the body could answer before the client had finished writing it.
 async fn start_provider(reply: &'static str) -> String {
+    start_provider_with(reply, serde_json::Value::Null).await
+}
+
+/// The same provider, answering with the `aerie` key the hub adds to a turn it ran itself.
+async fn start_provider_with(reply: &'static str, aerie: serde_json::Value) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("a provider port");
@@ -40,6 +45,7 @@ async fn start_provider(reply: &'static str) -> String {
             let Ok((mut stream, _)) = listener.accept().await else {
                 return;
             };
+            let aerie = aerie.clone();
             tokio::spawn(async move {
                 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
                 let mut buffer = vec![0_u8; 64 * 1024];
@@ -53,6 +59,7 @@ async fn start_provider(reply: &'static str) -> String {
                         "message": { "role": "assistant", "content": reply },
                         "finish_reason": "stop",
                     }],
+                    "aerie": aerie,
                 })
                 .to_string();
                 let answer = format!(
@@ -125,7 +132,45 @@ async fn the_window_sends_a_prompt_with_no_key_and_gets_the_reply() {
     )
     .await
     .expect("the hub answers a loopback peer without a key");
-    assert_eq!(reply, "Hello from the provider.");
+    assert_eq!(reply.content, "Hello from the provider.");
+    assert!(
+        reply.calls.is_empty(),
+        "a turn that ran no tools reported calls"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_that_ran_tools_reports_what_it_did() {
+    // The window draws the calls under the reply, so what the hub put in the answer has to survive
+    // the trip through the client. A turn with no words and one call is still a turn.
+    let scratch = Scratch::new("calls");
+    let base_url = start_provider_with(
+        "",
+        serde_json::json!({
+            "calls": [
+                { "tool": "read_file", "action": "notes.txt", "decision": "allowed" },
+                { "tool": "run_host", "action": "ls -1", "decision": "refused" },
+            ],
+        }),
+    )
+    .await;
+    let running = started(&scratch, &base_url).await;
+
+    let reply = hub::chat(
+        &running.address,
+        &[ChatMessage {
+            role: "user",
+            content: "What is in notes.txt?".to_owned(),
+        }],
+    )
+    .await
+    .expect("a turn that acted and said nothing is still a reply");
+    assert_eq!(reply.content, "");
+    assert_eq!(reply.calls.len(), 2);
+    assert_eq!(reply.calls[0].tool, "read_file");
+    assert_eq!(reply.calls[0].action, "notes.txt");
+    assert_eq!(reply.calls[0].decision, "allowed");
+    assert_eq!(reply.calls[1].decision, "refused");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -2588,6 +2588,15 @@ async fn tools_turn<A: Api>(
                     "message": { "role": "assistant", "content": turn.content },
                     "finish_reason": "stop",
                 }],
+                // What the assistant did on the way, under our own key so an OpenAI client ignores it:
+                // a reply that says "done" without saying what was done is one nobody can check.
+                "aerie": {
+                    "calls": turn.calls.iter().map(|call| serde_json::json!({
+                        "tool": call.tool,
+                        "action": call.action,
+                        "decision": call.decision,
+                    })).collect::<Vec<_>>(),
+                },
             }))
             .unwrap_or_default(),
             headers: Vec::new(),

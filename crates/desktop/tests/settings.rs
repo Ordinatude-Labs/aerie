@@ -169,7 +169,7 @@ async fn the_key_typed_at_setup_can_be_replaced_from_the_window() {
     let reply = hub::chat(&running.address, &question())
         .await
         .expect("the next message is answered");
-    assert_eq!(reply, "Hello again.");
+    assert_eq!(reply.content, "Hello again.");
     let seen = seen.lock().unwrap().clone();
     let last = seen.last().cloned().unwrap_or_default();
     assert!(
@@ -202,7 +202,7 @@ async fn a_saved_endpoint_is_the_one_the_next_message_uses() {
     let reply = hub::chat(&running.address, &question())
         .await
         .expect("the next message is answered");
-    assert_eq!(reply, "from the right endpoint");
+    assert_eq!(reply.content, "from the right endpoint");
     assert!(
         wrong_seen.lock().unwrap().is_empty(),
         "the old endpoint was still asked"
@@ -254,7 +254,8 @@ async fn a_provider_can_be_turned_off_from_the_window() {
     assert_eq!(
         hub::chat(&running.address, &question())
             .await
-            .expect("the enabled provider answers"),
+            .expect("the enabled provider answers")
+            .content,
         "unused"
     );
 }
@@ -301,7 +302,7 @@ async fn a_model_picked_in_the_window_is_the_model_the_provider_is_asked_for() {
     let reply = hub::chat_with(&running.address, &question(), &[], Some("test-model"), "")
         .await
         .expect("the chosen model answers");
-    assert_eq!(reply, "from the chosen model");
+    assert_eq!(reply.content, "from the chosen model");
 
     // A model nobody serves is a refusal with the names that exist, not a silent substitution.
     let refused = hub::chat_with(&running.address, &question(), &[], Some("gpt-9"), "")
@@ -363,7 +364,7 @@ async fn a_bot_is_a_listed_row_whose_instructions_and_model_are_its_own() {
     )
     .await
     .expect("the bot answers");
-    assert_eq!(reply, "from the reviewer");
+    assert_eq!(reply.content, "from the reviewer");
     let request = seen
         .lock()
         .unwrap()

@@ -4528,6 +4528,7 @@ notification channel, and where fuzzing runs — are decided in
 | 314 | The risk class of a tool existed only in prose: the argv classifier answered for commands, and a tool is a name, so nothing said that `read_file` and `run_host` are different kinds of thing. | `aerie_policy::tools::risk_of` — R0/R1 inside the box, R2 for `run_host` and `schedule_create`, and R2 for any name it does not know — with `needs_a_person`, the class attached to every outcome by the executor, `with_risk` never lowering one, and three tests. | 7.49.269 |
 | 315 | A schedule could only be created from the window, and the owner corrected it: the bot should create one at a person's request. | `schedule_create` and `schedule_list` tools. Creating one goes through the gate — a card, an `always` grant, or a refusal — because work that runs with nobody watching is not started by accident; the schedule belongs to the bot, runs in its own workspace with its own image, and appears in the window's Upcoming list. A test proves a waiting card writes no row, an `always` writes one, and a refusal adds none. | 7.49.269 |
 | 316 | `list_files` was offered and refused in a sentence, because the agent protocol has no listing request. | It runs the box's own `ls` through the container. An image without `ls` answers "exit 127" and that is passed on as itself, not as an empty directory. | 7.49.269 |
+| 317 | A reply said what the assistant answered and nothing about what it did on the way, so a tool-using turn was one a person had to take on trust. | The turn reports its calls under `aerie.calls`; the window keeps each as a `tool` row and draws it as one compact line, and strips those rows before the next prompt because the model already has the result. | 7.49.270 |
 | 263 | A provider's 404 reached the person as `{"detail":"Not Found"}` under their own prompt. | The window read only the OpenAI error shape and printed anything else whole, so a base URL that was missing its prefix produced a body with no sentence in it. Refusals are read by field name, bounded, and a 404 says that a provider's base URL usually ends in /v1. | 7.49.245 |
 | 264 | A peer could be paired by a tailnet address, which stops working when the machine is replaced. | `peer pair` accepted any endpoint, so a peer's identity was an address that Tailscale reassigns. It now requires https and a MagicDNS name, refuses address literals, and checks the name is inside the team's tailnet when one is recorded. | 7.49.245 |
 | 259 | Bots had no row and no surface, so the window's navigation was a set of tabs and a persona could not be named. | The product could not express "a different assistant" and nothing could be listed. `bots` is now a table with a name, a model (empty means the router chooses), instructions, and a switch, read and written from the window and from `aerie-hub bot`. | 7.49.242 |
@@ -12283,6 +12284,38 @@ The conversation is named by the client and the hub has no other name for it: th
 **The meter.** `context` (§7.49.236) could already estimate a conversation and say whether to compact; nothing displayed it. `paint_context` sets `chat-tokens` from `context::tokens` after every turn, and the line turns red at ninety percent of `chat-window` — the threshold at which the store's answer becomes `must`, so the colour and the rule agree. **The window is not stated anywhere yet**, so it defaults to zero and the line shows a count without a percentage. Drawing a percentage against a denominator this build invented would be a number that looks like a measurement and is not one; the honest surface until a model's window is recorded is the count, and the percentage appears by itself once something sets it.
 
 **What the evidence is.** The route has a test that queues two messages, lists them, steers one and reads the state back, and is refused with the two action names when it asks for an action that does not exist. The window's half is compile-checked and its logic is the store's tested logic: there is no automated test for a Slint property, and this build does not claim one. Driving a real window to look at a badge is not evidence that the badge is right; it is a test of the person's patience. The meter's arithmetic is `context`'s, which is tested.
+
+#### 7.49.270 The work in the transcript
+
+A reply that says "I read it and the word is marmalade" is one a person has to take on trust. The window
+now draws **what was done** above what was said.
+
+**The turn carries its calls.** `tools::Turn` gained `calls: Vec<Call>`, and `run_calls` records one
+`Call { tool, action, decision }` per executed call, in the order they ran. The response body carries them
+under `"aerie": {"calls": [...]}` — **our own key**, so an OpenAI client still parses the answer as a
+completion and ignores what it does not know.
+
+**An action is drawn, not dumped.** `tools::action_of` turns a call's arguments into the line a person
+reads: an `argv` joined with spaces, a `path` as a path, and anything else as compact JSON. A transcript row
+that said `{"path":"notes.txt"}` would be a row nobody reads.
+
+**A call is not a message.** `hub::Reply { content, calls }` replaces the bare string the window's client
+returned, and the window keeps each call as a `hub::ChatMessage` whose role is `tool` — neither `user` nor
+`assistant`, because it is neither. Two consequences, both deliberate:
+
+- `paint_chat` draws a `tool` row as **one compact line** (`• read_file · notes.txt · done`) with no bubble
+  and no role label, so the answer stays the thing the eye lands on;
+- the send path **strips `tool` rows** before a prompt goes out: the model already has the real result as a
+  tool message of its own turn, and saying it again would tell it twice — in a role providers do not accept.
+
+**A turn with no words is still a turn.** The client used to refuse an empty `content`; it now refuses only
+one with neither words nor calls. An assistant that acted and then had nothing to add has said something.
+
+**The evidence.** `a_turn_that_ran_tools_reports_what_it_did` proves the calls survive the client, including
+the empty-content case and a refusal alongside an allowed call. `an_action_is_drawn_from_the_arguments_rather_than_dumped`
+proves the action line. Two loop tests assert the decisions, and `the_assistant_acts` — the end-to-end proof
+of a real file read — now also asserts that the window is told which tool ran, on which file, and that it was
+allowed.
 
 #### 7.49.269 The rules, and a bot that schedules its own work
 
