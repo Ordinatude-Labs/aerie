@@ -89,6 +89,8 @@ struct Workspace {
     /// The conversation those two sets belong to. Switching bots forgets them, because a group index
     /// means a different run of calls in a different conversation.
     shown: String,
+    /// The installation's usage profile, which says which surfaces the window draws (§7.15).
+    profile: hub::ProfileInfo,
 }
 
 /// The size of the desktop window.
@@ -158,6 +160,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
         wire_setup(&window, &data_dir, &address, &workspace);
         wire_chat(&window, &address, &workspace);
         wire_workspace(&window, &data_dir, &address, &workspace, &providers);
+        wire_profile(&window, &address, &workspace);
         wire_settings(&window, &address, &providers);
         // The name is the one the hub stores, so the tray and the title cannot disagree.
         //
@@ -377,7 +380,7 @@ fn wire_setup(
         move || {
             if let Some(window) = weak.upgrade() {
                 let step = window.get_wizard_step();
-                if step < 5 {
+                if step < 6 {
                     window.set_wizard_step(step + 1);
                 }
                 window.set_wizard_message(slint::SharedString::default());
@@ -406,14 +409,18 @@ fn wire_setup(
             };
             // Skipping is choosing the step's own "none": the answer is recorded, so the summary says
             // what was skipped rather than leaving a blank that looks unfinished.
+            // The step numbers moved by one when "How do you work?" became step 2. The profile step
+            // is skippable and its skip is Solo, the default product: `skip` records the step's own
+            // "none", and this step's "none" is one planner.
             match window.get_wizard_step() {
-                2 => window.set_setup_provider_mode("none".into()),
-                3 => window.set_setup_network_mode("skip".into()),
-                4 => window.set_setup_team_mode("skip".into()),
+                2 => window.set_setup_profile("solo".into()),
+                3 => window.set_setup_provider_mode("none".into()),
+                4 => window.set_setup_network_mode("skip".into()),
+                5 => window.set_setup_team_mode("skip".into()),
                 _ => {}
             }
             let step = window.get_wizard_step();
-            if step < 5 {
+            if step < 6 {
                 window.set_wizard_step(step + 1);
             }
             window.set_wizard_message(slint::SharedString::default());
@@ -564,6 +571,9 @@ fn wire_setup(
                 },
                 api_key: window.get_setup_api_key().to_string(),
                 models: window.get_setup_models().to_string(),
+                // The answer to "How do you work?" (§7.15). The hub applies it as part of the first
+                // run, through the same store call Settings uses afterwards.
+                profile: window.get_setup_profile().to_string(),
             };
             let network_mode = window.get_setup_network_mode().to_string();
             let tailnet_dns = window.get_setup_tailnet_dns().to_string();
@@ -709,6 +719,9 @@ fn refresh(
             // column stayed empty for the life of the window — and every read keyed off a bot (files,
             // secrets, the conversation) stayed empty with it.
             if !status.needs_setup {
+                // The profile is read before the bots, because it decides whether the left column
+                // draws a list and whether the schedule list is drawn at all.
+                load_profile(window, slot, workspace);
                 load_bots(window, slot, workspace);
                 load_schedules(window, slot, workspace);
                 load_messages(window, slot, workspace);
@@ -2526,6 +2539,160 @@ fn paint_code(window: &AppWindow, code: &str, command: &str) {
     }
 }
 
+/// Reads the usage profile and paints the surfaces its toggles govern.
+///
+/// A toggle that is off hides a surface and deletes nothing, so a failed read leaves the last answer
+/// drawn rather than turning everything off: an unreachable hub must not look like Solo.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn load_profile(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+) {
+    let address = slot.lock().expect("the address lock").address.clone();
+    if address.is_empty() {
+        return;
+    }
+    match block_on(hub::profile(&address)) {
+        Ok(profile) => {
+            {
+                let mut state = workspace.lock().expect("the workspace lock");
+                state.profile = profile;
+            }
+            paint_profile(window, workspace);
+        }
+        Err(error) => window.set_profile_message(error.message().into()),
+    }
+}
+
+/// Draws what the profile allows: the bot list (squads), the schedule list (routines), and the six
+/// switches in Settings.
+///
+/// The other four toggles are stored and shown but govern no surface yet, because no board, shared
+/// workspace, lab, or integration surface exists to hide.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_profile(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
+    let profile = {
+        let mut state = workspace.lock().expect("the workspace lock");
+        // A profile with squads off draws one bot, so the selection has to be one that is drawn.
+        if !state.profile.squads {
+            state.selected = state.selected.min(state.bots.len().saturating_sub(1));
+        }
+        state.profile.clone()
+    };
+    window.set_squads_on(profile.squads);
+    window.set_routines_on(profile.routines);
+    window.set_profile_name(profile.name.into());
+    window.set_profile_squads(profile.squads);
+    window.set_profile_board(profile.board);
+    window.set_profile_routines(profile.routines);
+    window.set_profile_workspace(profile.workspace);
+    window.set_profile_lab(profile.lab);
+    window.set_profile_integrations(profile.integrations);
+}
+
+/// Connects the Settings "How you work" controls to the hub's profile route.
+///
+/// The answer is a template and not a mode: picking one copies a starting configuration and creates
+/// the bots it names, and changing it never deletes a bot or its history — the hub's answer names
+/// what stayed, and that sentence is what the panel shows.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn wire_profile(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+) {
+    window.on_profile_chosen({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move |name| {
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let weak = weak.clone();
+            let slot = Arc::clone(&slot);
+            let workspace = Arc::clone(&workspace);
+            let name = name.to_string();
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::save_profile(&address, &name, None));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    match outcome {
+                        Ok(change) => {
+                            {
+                                let mut state = workspace.lock().expect("the workspace lock");
+                                state.profile = change.profile;
+                            }
+                            window.set_profile_message(change.message.into());
+                            paint_profile(&window, &workspace);
+                            // A profile that names bots created them, so the column is re-read
+                            // rather than guessed at.
+                            load_bots(&window, &slot, &workspace);
+                        }
+                        Err(error) => window.set_profile_message(error.message().into()),
+                    }
+                });
+            });
+        }
+    });
+
+    window.on_profile_toggle({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move |surface, on| {
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let mut toggles = {
+                let state = workspace.lock().expect("the workspace lock");
+                state.profile.clone()
+            };
+            match surface.as_str() {
+                "squads" => toggles.squads = on,
+                "board" => toggles.board = on,
+                "routines" => toggles.routines = on,
+                "workspace" => toggles.workspace = on,
+                "lab" => toggles.lab = on,
+                "integrations" => toggles.integrations = on,
+                // A surface this build does not know is not one the window drew.
+                _ => return,
+            }
+            let weak = weak.clone();
+            let workspace = Arc::clone(&workspace);
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::save_profile(
+                    &address,
+                    aerie_store::profiles::CUSTOM,
+                    Some(&toggles),
+                ));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    match outcome {
+                        Ok(change) => {
+                            {
+                                let mut state = workspace.lock().expect("the workspace lock");
+                                state.profile = change.profile;
+                            }
+                            window.set_profile_message(change.message.into());
+                            paint_profile(&window, &workspace);
+                            paint_bots(&window, &workspace);
+                        }
+                        Err(error) => window.set_profile_message(error.message().into()),
+                    }
+                });
+            });
+        }
+    });
+}
+
 /// Reads the bots and paints the left column, then what belongs to the selected one.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn load_bots(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mutex<Workspace>>) {
@@ -3320,6 +3487,7 @@ mod conversation_tests {
             workspace_path: String::new(),
             network: "off".to_owned(),
             network_hosts: String::new(),
+            role: String::new(),
         }];
         assert_eq!(conversation_name(&state), "Reviewer");
     }

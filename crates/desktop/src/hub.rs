@@ -503,6 +503,7 @@ pub async fn complete_setup(address: &str, token: &str, form: &SetupForm) -> Res
         "owner": form.owner,
         "password": form.password,
         "provider": form.provider(),
+        "profile": form.profile,
     });
     let bytes = serde_json::to_vec(&body)
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the form: {e}")))?;
@@ -872,6 +873,9 @@ pub struct SetupForm {
     pub api_key: String,
     /// The models it serves, comma separated, or empty when no endpoint was given.
     pub models: String,
+    /// The answer to "How do you work?" (§7.15) — `solo`, `small_team`, `release_squad`, or
+    /// `custom` — or empty for Solo.
+    pub profile: String,
 }
 
 impl SetupForm {
@@ -1355,6 +1359,8 @@ pub struct BotInfo {
     pub network: String,
     /// The hosts an allowlist names.
     pub network_hosts: String,
+    /// The role a usage profile gave it (§7.15), or empty. A label: it decides nothing.
+    pub role: String,
 }
 
 impl BotInfo {
@@ -1959,7 +1965,134 @@ fn bots_in(body: &serde_json::Value) -> Vec<BotInfo> {
                         .to_owned(),
                     network: row["network"].as_str().unwrap_or("off").to_owned(),
                     network_hosts: row["network_hosts"].as_str().unwrap_or_default().to_owned(),
+                    role: row["role"].as_str().unwrap_or_default().to_owned(),
                 })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The installation's usage profile, as the hub stores it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ProfileInfo {
+    /// `solo`, `small_team`, `release_squad`, or `custom`.
+    pub name: String,
+    /// Squads: the bot list beyond one planner, and the squad surfaces.
+    pub squads: bool,
+    /// The task board.
+    pub board: bool,
+    /// Routines: the schedules the window draws today.
+    pub routines: bool,
+    /// The shared workspace.
+    pub workspace: bool,
+    /// Lab topology and exclusive resource locks.
+    pub lab: bool,
+    /// Connectors and the integration surfaces.
+    pub integrations: bool,
+}
+
+/// What changing the profile did, in the hub's words.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ProfileChange {
+    /// The profile as it is now stored.
+    pub profile: ProfileInfo,
+    /// Bots the profile named that did not exist and were created now.
+    pub created: Vec<String>,
+    /// Bots the profile named that already existed.
+    pub present: Vec<String>,
+    /// Bots that exist and that the profile does not name. None was deleted.
+    pub kept: Vec<String>,
+    /// One sentence saying what happened, including what stayed.
+    pub message: String,
+}
+
+/// Reads the installation's usage profile.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn profile(address: &str) -> Result<ProfileInfo> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::get_request(&target, aerie_hub::profile::PATH, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the profile: {e}")))?;
+    Ok(profile_in(&parsed["profile"]))
+}
+
+/// Records a new answer to "How do you work?", and returns what it did.
+///
+/// A named profile's toggles are its template, so only a Custom answer sends toggles; the hub keeps
+/// the stored value of any toggle the request leaves out.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the body cannot be built, the hub refuses, or it cannot
+/// be reached.
+pub async fn save_profile(
+    address: &str,
+    name: &str,
+    toggles: Option<&ProfileInfo>,
+) -> Result<ProfileChange> {
+    let mut body = serde_json::json!({ "profile": name });
+    if let Some(toggles) = toggles {
+        body["squads"] = serde_json::Value::Bool(toggles.squads);
+        body["board"] = serde_json::Value::Bool(toggles.board);
+        body["routines"] = serde_json::Value::Bool(toggles.routines);
+        body["workspace"] = serde_json::Value::Bool(toggles.workspace);
+        body["lab"] = serde_json::Value::Bool(toggles.lab);
+        body["integrations"] = serde_json::Value::Bool(toggles.integrations);
+    }
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|e| aerie_core::AerieError::Invalid(format!("the profile: {e}")))?;
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::post_request(
+        &target,
+        aerie_hub::profile::PATH,
+        &[],
+        "application/json",
+        &bytes,
+    )?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the profile answer: {e}")))?;
+    Ok(ProfileChange {
+        profile: profile_in(&parsed["profile"]),
+        created: names_in(&parsed["created"]),
+        present: names_in(&parsed["present"]),
+        kept: names_in(&parsed["kept"]),
+        message: parsed["message"].as_str().unwrap_or_default().to_owned(),
+    })
+}
+
+/// One profile out of the hub's answer.
+fn profile_in(value: &serde_json::Value) -> ProfileInfo {
+    ProfileInfo {
+        name: value["name"].as_str().unwrap_or_default().to_owned(),
+        squads: value["squads"].as_bool().unwrap_or(false),
+        board: value["board"].as_bool().unwrap_or(false),
+        routines: value["routines"].as_bool().unwrap_or(false),
+        workspace: value["workspace"].as_bool().unwrap_or(false),
+        lab: value["lab"].as_bool().unwrap_or(false),
+        integrations: value["integrations"].as_bool().unwrap_or(false),
+    }
+}
+
+/// A list of bot names out of the hub's answer.
+fn names_in(value: &serde_json::Value) -> Vec<String> {
+    value
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| row.as_str().map(str::to_owned))
                 .collect()
         })
         .unwrap_or_default()

@@ -197,12 +197,42 @@ pub async fn set_requirement(pool: &AnyPool, policy: &RequirementPolicy) -> Resu
 pub const MAX_APP_NAME: usize = 40;
 
 /// Reads one settings value.
-async fn stored(pool: &AnyPool, key: &str) -> Result<Option<String>> {
+///
+/// Public because more than one module keeps a setting in this table, and each one spelling the
+/// same `SELECT` is the copy-paste the review checklist asks to be replaced by one helper.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError::Storage`] when the query fails.
+pub async fn value(pool: &AnyPool, key: &str) -> Result<Option<String>> {
     let row = sqlx::query("SELECT value FROM settings WHERE key = $1")
         .bind(key)
         .fetch_optional(pool)
         .await?;
     Ok(row.and_then(|row| row.try_get::<String, _>("value").ok()))
+}
+
+/// Stores one settings value, replacing whatever the key held.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError::Storage`] when the write fails.
+pub async fn set_value(pool: &AnyPool, key: &str, value: &str) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, $3) \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+    )
+    .bind(key)
+    .bind(value)
+    .bind(aerie_core::now_unix())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Reads one settings value.
+async fn stored(pool: &AnyPool, key: &str) -> Result<Option<String>> {
+    value(pool, key).await
 }
 
 /// Stores which provider this installation answers with.

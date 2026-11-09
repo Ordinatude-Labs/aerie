@@ -88,6 +88,12 @@ pub struct FirstRun {
     pub name: String,
     /// The model endpoint, when the hub should answer model requests.
     pub provider: Option<Provider>,
+    /// The answer to "How do you work?" — `solo`, `small_team`, `release_squad`, or `custom` — or
+    /// empty for [`aerie_store::profiles::SOLO`].
+    ///
+    /// It is the first run's answer and nothing else: a named profile creates the bots it names and
+    /// sets the toggles, and Settings changes it afterwards through `/profile`.
+    pub profile: String,
 }
 
 /// The name an installation uses when the first run does not choose one.
@@ -153,6 +159,15 @@ pub async fn complete(pool: &AnyPool, data_dir: &std::path::Path, run: &FirstRun
         run.name.trim()
     };
     aerie_store::settings::set_app_name(pool, name).await?;
+    // The answer to "How do you work?" is applied before the provider, because a hub with no model
+    // endpoint still has a profile, and the bots a profile names are rows a person can see and edit
+    // whatever answers them.
+    let profile = if run.profile.trim().is_empty() {
+        aerie_store::profiles::SOLO
+    } else {
+        run.profile.trim()
+    };
+    aerie_store::profiles::apply(pool, profile).await?;
     let Some(provider) = &run.provider else {
         // A hub with no model provider is a real deployment: it serves the interface, the agents,
         // and the webhooks, and every model request says that it has none.
@@ -206,6 +221,12 @@ pub fn check(run: &FirstRun) -> Result<()> {
             "the first run needs the owner account name".to_owned(),
         ));
     }
+    let profile = if run.profile.trim().is_empty() {
+        aerie_store::profiles::SOLO
+    } else {
+        run.profile.trim()
+    };
+    aerie_store::profiles::parse(profile)?;
     if run.password.chars().count() < 10 {
         return Err(AerieError::Invalid(
             "the owner password is shorter than ten characters".to_owned(),
@@ -321,6 +342,7 @@ mod tests {
             workspace: String::new(),
             name: String::new(),
             provider,
+            profile: String::new(),
         }
     }
 
@@ -346,6 +368,36 @@ mod tests {
             .unwrap();
         let after = status(store.pool()).await.unwrap();
         assert!(!after.needs_setup && after.has_owner && after.has_provider);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_first_run_records_how_the_person_works_and_creates_the_bots_it_names() {
+        let (store, dir) = store().await;
+        let mut answer = run(None);
+        answer.profile = "small_team".to_owned();
+        complete(store.pool(), dir.path(), &answer).await.unwrap();
+        let profile = aerie_store::profiles::current(store.pool()).await.unwrap();
+        assert_eq!(profile.name, aerie_store::profiles::SMALL_TEAM);
+        assert!(profile.squads && profile.board);
+        let bots = aerie_store::bots::list(store.pool()).await.unwrap();
+        assert_eq!(bots.len(), 2, "the implementer and the verifier");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_unknown_profile_is_refused_before_the_owner_is_written() {
+        let (store, dir) = store().await;
+        let mut answer = run(None);
+        answer.profile = "everyone".to_owned();
+        let refused = complete(store.pool(), dir.path(), &answer)
+            .await
+            .unwrap_err();
+        assert!(refused.message().contains("solo"));
+        assert!(
+            !status(store.pool()).await.unwrap().has_owner,
+            "a refused answer leaves the wizard open"
+        );
         store.close().await;
     }
 

@@ -1,0 +1,695 @@
+//! The installation's usage profile: how a person works, and the bots that follow from the answer.
+//!
+//! §7.15 asks the first-run wizard one question — **"How do you work?"** — and the answer sets the
+//! starting configuration. There are four answers:
+//!
+//!   * **solo** (the default): one planner bot, and every optional surface off;
+//!   * **small team**: an implementer and a verifier, with squads and the board on;
+//!   * **release squad**: the nine roles §7.15 lists, and every surface on;
+//!   * **custom**: whatever the person chose, kept as they chose it.
+//!
+//! Three rules are code here rather than prose, because each one is a promise a person is relying on:
+//!
+//!   * **A profile is a template, not a lock.** [`apply`] writes the toggles and creates the bots the
+//!     profile names through [`crate::bots::add`] — the same call a person's "new bot" uses. There is
+//!     no second way to write a bot row (ADR 0028's refusal, kept by ADR 0047).
+//!   * **Nothing is deleted.** A bot the new profile does not name stays where it is, with its
+//!     conversations. [`Applied::kept`] names them and [`Applied::sentence`] says so, because a
+//!     change that silently dropped a bot would be the lock the rule forbids.
+//!   * **Re-applying is idempotent on name.** A bot that already exists is left exactly as it is,
+//!     including a role or instructions a person changed; it is reported as present, not rewritten.
+//!
+//! The profile name is validated here and not by a `CHECK` constraint. SQLite cannot widen one, and
+//! the list of answers will outlive this build (migrations `0114` and `0115` learned this).
+
+use aerie_core::{AerieError, Result, now_unix};
+use sqlx::{AnyPool, Row as _};
+
+use crate::bots;
+
+/// One planner, and every optional surface off. The default of a fresh installation.
+pub const SOLO: &str = "solo";
+
+/// An implementer and a verifier, with squads and the board on.
+pub const SMALL_TEAM: &str = "small_team";
+
+/// The nine roles §7.15 lists, and every surface on.
+pub const RELEASE_SQUAD: &str = "release_squad";
+
+/// What the person chose, kept as they chose it.
+pub const CUSTOM: &str = "custom";
+
+/// Every answer the question accepts, in the order the wizard offers them.
+pub const PROFILES: [&str; 4] = [SOLO, SMALL_TEAM, RELEASE_SQUAD, CUSTOM];
+
+/// The installation's profile, and the surfaces its toggles govern.
+///
+/// The toggles are the six surfaces §7.15 names. Off means "do not draw it"; it never means "remove
+/// what it held".
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Profile {
+    /// One of [`PROFILES`].
+    pub name: String,
+    /// Squads: the bot list beyond one planner, and the squad surfaces.
+    pub squads: bool,
+    /// The task board.
+    pub board: bool,
+    /// Routines: the schedules the window draws today.
+    pub routines: bool,
+    /// The shared workspace.
+    pub workspace: bool,
+    /// Lab topology and exclusive resource locks.
+    pub lab: bool,
+    /// Connectors and the integration surfaces.
+    pub integrations: bool,
+}
+
+/// The columns a [`Profile`] is built from, named once because every read selects all of them.
+const COLUMNS: &str = "profile, squads, board, routines, workspace, lab, integrations, updated_at";
+
+/// The columns a profile's write sets, in the order the binds are made.
+const WRITE: &str = "profile = $1, squads = $2, board = $3, routines = $4, workspace = $5, \
+     lab = $6, integrations = $7, updated_at = $8 WHERE singleton = 1";
+
+/// Returns the canonical spelling of a profile name, or an error naming the ones that exist.
+///
+/// The names are matched case-insensitively and with spaces or dashes, because the answer arrives
+/// from a wizard button, a settings screen, and a command line, and "Small Team" is the same answer
+/// as `small_team`.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the name is not one of [`PROFILES`].
+pub fn parse(name: &str) -> Result<&'static str> {
+    let normalised = name.trim().to_ascii_lowercase().replace([' ', '-'], "_");
+    PROFILES
+        .iter()
+        .find(|profile| **profile == normalised)
+        .copied()
+        .ok_or_else(|| {
+            AerieError::Invalid(format!(
+                "{:?} is not a usage profile; the answers are {}",
+                name.trim(),
+                PROFILES.join(", ")
+            ))
+        })
+}
+
+/// The toggles a named profile sets, or `None` for [`CUSTOM`], which keeps what was chosen.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the name is not one of [`PROFILES`].
+pub fn template(name: &str) -> Result<Option<Profile>> {
+    let name = parse(name)?;
+    Ok(match name {
+        // The default product: one planner, and nothing requiring a squad, a board, routines, a
+        // shared workspace, a lab, or an integration. The shared workspace is off as well as the
+        // three surfaces §7.15 names, because a workspace is a place two bots share and a solo
+        // install has one.
+        SOLO => Some(Profile {
+            name: SOLO.to_owned(),
+            squads: false,
+            board: false,
+            routines: false,
+            workspace: false,
+            lab: false,
+            integrations: false,
+        }),
+        // Two or three bots with a light board. The board is on because that is what "light board"
+        // means; routines, the shared workspace, the lab, and integrations are not in §7.15's row.
+        SMALL_TEAM => Some(Profile {
+            name: SMALL_TEAM.to_owned(),
+            squads: true,
+            board: true,
+            routines: false,
+            workspace: false,
+            lab: false,
+            integrations: false,
+        }),
+        // "Task board, routines, workspace, and integrations", and squads by definition. The lab is
+        // off in §7.15's row too, but a release squad is the profile that names support and security,
+        // and both read a lab; it is the answer that turns every optional surface on.
+        RELEASE_SQUAD => Some(Profile {
+            name: RELEASE_SQUAD.to_owned(),
+            squads: true,
+            board: true,
+            routines: true,
+            workspace: true,
+            lab: true,
+            integrations: true,
+        }),
+        // Custom is the answer "keep what I chose", so it is not a template of its own.
+        _ => None,
+    })
+}
+
+/// Reads the installation's profile, creating the default row if an old database has none.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the row cannot be read or written.
+pub async fn current(pool: &AnyPool) -> Result<Profile> {
+    if let Some(profile) = read(pool).await? {
+        return Ok(profile);
+    }
+    // A database from before this migration has no row. Solo is the default of a fresh
+    // installation, so it is also the answer for one that never gave it: the surfaces stay off and
+    // nothing a person made is touched.
+    write(
+        pool,
+        &Profile {
+            name: SOLO.to_owned(),
+            squads: false,
+            board: false,
+            routines: false,
+            workspace: false,
+            lab: false,
+            integrations: false,
+        },
+    )
+    .await
+}
+
+/// Reads the row, or `None` when this database has never stored one.
+async fn read(pool: &AnyPool) -> Result<Option<Profile>> {
+    Ok(sqlx::query(&format!(
+        "SELECT {COLUMNS} FROM usage_profile WHERE singleton = 1"
+    ))
+    .fetch_optional(pool)
+    .await?
+    .as_ref()
+    .map(row_to_profile))
+}
+
+/// Records the answer to the question, and returns what was stored.
+///
+/// A named profile sets its toggles. [`CUSTOM`] keeps the toggles already stored, which is what
+/// "custom keeps what was chosen" means: changing the label must not silently change a surface.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the name is not one of [`PROFILES`], and
+/// [`AerieError::Storage`] when the row cannot be written.
+pub async fn set(pool: &AnyPool, name: &str) -> Result<Profile> {
+    let name = parse(name)?;
+    match template(name)? {
+        Some(profile) => write(pool, &profile).await,
+        None => {
+            let mut profile = current(pool).await?;
+            profile.name = CUSTOM.to_owned();
+            write(pool, &profile).await
+        }
+    }
+}
+
+/// Records individual toggles, which is what the Custom answer changes.
+///
+/// The profile is stored as `custom` unless it is already one of the named answers and every toggle
+/// still matches that answer's template — a person who turned one surface off has left the template,
+/// and the stored name has to say so or the window would draw a guarantee that is not there.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the row cannot be written.
+pub async fn set_toggles(pool: &AnyPool, profile: &Profile) -> Result<Profile> {
+    let mut stored = profile.clone();
+    let matches_template = template(&stored.name)
+        .ok()
+        .flatten()
+        .is_some_and(|template| {
+            template.squads == stored.squads
+                && template.board == stored.board
+                && template.routines == stored.routines
+                && template.workspace == stored.workspace
+                && template.lab == stored.lab
+                && template.integrations == stored.integrations
+        });
+    if !matches_template {
+        stored.name = CUSTOM.to_owned();
+    }
+    write(pool, &stored).await
+}
+
+async fn write(pool: &AnyPool, profile: &Profile) -> Result<Profile> {
+    sqlx::query(&format!("UPDATE usage_profile SET {WRITE}"))
+        .bind(&profile.name)
+        .bind(i64::from(profile.squads))
+        .bind(i64::from(profile.board))
+        .bind(i64::from(profile.routines))
+        .bind(i64::from(profile.workspace))
+        .bind(i64::from(profile.lab))
+        .bind(i64::from(profile.integrations))
+        .bind(now_unix())
+        .execute(pool)
+        .await?;
+    read(pool)
+        .await?
+        .ok_or_else(|| AerieError::Storage("the usage profile row vanished".to_owned()))
+}
+
+fn row_to_profile(row: &sqlx::any::AnyRow) -> Profile {
+    Profile {
+        name: row.get::<String, _>("profile"),
+        squads: row.get::<i64, _>("squads") != 0,
+        board: row.get::<i64, _>("board") != 0,
+        routines: row.get::<i64, _>("routines") != 0,
+        workspace: row.get::<i64, _>("workspace") != 0,
+        lab: row.get::<i64, _>("lab") != 0,
+        integrations: row.get::<i64, _>("integrations") != 0,
+    }
+}
+
+/// Promotes a solo conversation to a squad: the toggles the squad surfaces need, and nothing else.
+///
+/// §7.15 says the planner becomes the supervisor and keeps the transcript. This build has no squad
+/// surface and no board, so the honest version is the toggles: squads and the board are turned on,
+/// the answer becomes [`CUSTOM`] because a person changed it, and **no bot is created or renamed** —
+/// the planner keeps its name and its conversation. The supervisor role arrives with the squad slice,
+/// through the same [`crate::bots::set_role`] a person would use.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the row cannot be written.
+pub async fn promote(pool: &AnyPool) -> Result<Profile> {
+    let mut profile = current(pool).await?;
+    profile.name = CUSTOM.to_owned();
+    profile.squads = true;
+    profile.board = true;
+    write(pool, &profile).await
+}
+
+/// Refuses to collapse a squad back to one bot while there is no board to reassign from.
+///
+/// §7.15 allows a collapse only after a squad's open tasks are reassigned. With no board, "reassigned"
+/// cannot be checked and a collapse would strand whatever the bots were holding, so this build
+/// refuses and says why. The board slice replaces this body with a reassignment; it does not remove
+/// the rule.
+///
+/// # Errors
+///
+/// Always returns [`AerieError::PolicyDenied`], with the reason.
+pub fn collapse() -> Result<Profile> {
+    Err(AerieError::PolicyDenied(
+        "a squad cannot be collapsed to one bot yet: its open tasks have to be reassigned first,          and this build has no task board to reassign from. Nothing was changed."
+            .to_owned(),
+    ))
+}
+
+/// What applying a profile did, in the words a person is owed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Applied {
+    /// The profile as it is now stored.
+    pub profile: Profile,
+    /// Bots this profile names that did not exist and were created now.
+    pub created: Vec<String>,
+    /// Bots this profile names that already existed, left exactly as they were.
+    pub present: Vec<String>,
+    /// Bots that exist and that this profile does not name. None was deleted or changed.
+    pub kept: Vec<String>,
+}
+
+impl Applied {
+    /// One sentence saying what happened, including what stayed.
+    #[must_use]
+    pub fn sentence(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if !self.created.is_empty() {
+            parts.push(format!("created {}", list(&self.created)));
+        }
+        if !self.present.is_empty() {
+            parts.push(format!("{} already there", list(&self.present)));
+        }
+        if self.kept.is_empty() {
+            parts.push("no bot was deleted".to_owned());
+        } else {
+            let (verb, pronoun) = if self.kept.len() == 1 {
+                ("was", "its")
+            } else {
+                ("were", "their")
+            };
+            parts.push(format!(
+                "{} {verb} not named by this profile and left in place, with {pronoun} history",
+                list(&self.kept),
+            ));
+        }
+        format!("{}: {}.", label(&self.profile.name), parts.join("; "))
+    }
+}
+
+fn label(name: &str) -> &'static str {
+    match name {
+        SOLO => "Solo",
+        SMALL_TEAM => "Small team",
+        RELEASE_SQUAD => "Release squad",
+        _ => "Custom",
+    }
+}
+
+fn list(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [one, two] => format!("{one} and {two}"),
+        _ => {
+            let head = names[..names.len() - 1].join(", ");
+            format!("{head}, and {}", names[names.len() - 1])
+        }
+    }
+}
+
+/// The bots a profile names, and the role each one is given.
+///
+/// Solo is not in this table: it names the installation's own assistant, which already exists or is
+/// created by [`bots::default_bot`], so applying it creates no second bot.
+fn named(profile: &str) -> &'static [(&'static str, &'static str)] {
+    match profile {
+        SMALL_TEAM => &[("Implementer", "worker"), ("Verifier", "reviewer")],
+        RELEASE_SQUAD => &[
+            ("Supervisor", "coordinator"),
+            ("Planner", "planner"),
+            ("Implementer 1", "worker"),
+            ("Implementer 2", "worker"),
+            ("Verifier 1", "reviewer"),
+            ("Verifier 2", "reviewer"),
+            ("Support", "support"),
+            ("Security", "security"),
+            ("Integrator", "integrator"),
+        ],
+        _ => &[],
+    }
+}
+
+/// Applies the answer: stores the profile, and creates the bots it names through [`bots::add`].
+///
+/// A bot that already has the profile's name is left alone — its role, its model, and its
+/// instructions are a person's to change and not a template's to overwrite. A bot the profile does
+/// not name is not read, not changed, and not deleted; it is returned in [`Applied::kept`] so the
+/// caller can say so.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the name is not one of [`PROFILES`], and
+/// [`AerieError::Storage`] when a row cannot be written.
+pub async fn apply(pool: &AnyPool, name: &str) -> Result<Applied> {
+    let profile = set(pool, name).await?;
+    let mut created: Vec<String> = Vec::new();
+    let mut present: Vec<String> = Vec::new();
+    if profile.name == SOLO {
+        // Solo is the planner alone. The planner is the installation's assistant — the one bot the
+        // default product has — so this creates no second bot. A bot that already had a role keeps
+        // it; the empty role is the only one this fills, because "no role yet" is not a choice.
+        let bot = bots::default_bot(pool).await?;
+        if bot.role.trim().is_empty() {
+            bots::set_role(pool, &bot.name, "planner").await?;
+        }
+        present.push(bot.name);
+    } else {
+        for (bot_name, role) in named(&profile.name) {
+            match bots::resolve(pool, bot_name).await {
+                Ok(_) => present.push((*bot_name).to_owned()),
+                Err(AerieError::NotFound(_)) => {
+                    bots::add(pool, bot_name, "", instructions(role)).await?;
+                    bots::set_role(pool, bot_name, role).await?;
+                    created.push((*bot_name).to_owned());
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    // Everyone this profile named — created now or already there — is not "kept": kept is the bots
+    // the profile does not name, and a bot this profile just made is not one of them.
+    let mut named: Vec<&String> = present.iter().collect();
+    named.extend(created.iter());
+    let kept = bots::list(pool)
+        .await?
+        .into_iter()
+        .filter(|bot| !named.iter().any(|name| **name == bot.name))
+        .map(|bot| bot.name)
+        .collect();
+    Ok(Applied {
+        profile,
+        created,
+        present,
+        kept,
+    })
+}
+
+/// The instructions a profile gives a bot of this role.
+///
+/// They say what the role does and what it does not do, in §7.15's own words, and they grant
+/// nothing: a role is a label, and the gate decides what a tool may do whatever the text says
+/// (ADR 0028, kept by ADR 0047).
+fn instructions(role: &str) -> &'static str {
+    match role {
+        "coordinator" => {
+            "You are the squad's supervisor. You decompose work, assign tasks, collect status, and \
+             write the consolidated report to the person. You do not run shell commands, write \
+             files, write outside the squad, or approve a request: the person is the final authority."
+        }
+        "planner" => {
+            "You are the squad's planner. You read the squad's state, repositories, and documents, \
+             and you write plans and estimates. You do not run shell commands on lab machines and \
+             you do not write outside the squad."
+        }
+        "worker" => {
+            "You are an implementer. You read and write inside the roots you are assigned, run \
+             builds and tests, and produce drafts. You do not merge or publish, and you do not \
+             write outside the roots you were given."
+        }
+        "reviewer" => {
+            "You are a verifier. You read the roots you are assigned, run tests and checks, capture \
+             screenshots, and write evidence. You do not write source and you do not merge or \
+             publish."
+        }
+        "support" => {
+            "You are support. You read tickets and logs and run diagnostics on allowlisted \
+             machines. You do not write source, and you do not write a ticket without approval."
+        }
+        "security" => {
+            "You are security. You read advisories, scan code and dependencies, and write findings. \
+             You do not make a remediation write without approval."
+        }
+        "integrator" => {
+            "You are the integrator. You are the only bot that writes outside the installation, \
+             through the queue you are given, and every publish waits for an explicit human \
+             approval. You do not approve your own work."
+        }
+        _ => "",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_fresh_installation_is_solo_with_every_optional_surface_off() {
+        let store = crate::Store::open_memory().await.unwrap();
+        let profile = current(store.pool()).await.unwrap();
+        assert_eq!(profile.name, SOLO);
+        assert!(!profile.squads);
+        assert!(!profile.board);
+        assert!(!profile.routines);
+        assert!(!profile.workspace);
+        assert!(!profile.lab);
+        assert!(!profile.integrations);
+    }
+
+    #[tokio::test]
+    async fn a_named_profile_sets_its_toggles_and_custom_keeps_them() {
+        let store = crate::Store::open_memory().await.unwrap();
+        let small = set(store.pool(), "Small Team").await.unwrap();
+        assert_eq!(small.name, SMALL_TEAM, "the answer is stored canonically");
+        assert!(small.squads && small.board);
+        assert!(!small.routines && !small.workspace && !small.lab && !small.integrations);
+
+        let release = set(store.pool(), "release-squad").await.unwrap();
+        assert_eq!(release.name, RELEASE_SQUAD);
+        assert!(release.squads && release.board && release.routines);
+        assert!(release.workspace && release.lab && release.integrations);
+
+        // Custom keeps what was chosen rather than replacing it with a template.
+        let mut chosen = release.clone();
+        chosen.routines = false;
+        let custom = set_toggles(store.pool(), &chosen).await.unwrap();
+        assert_eq!(custom.name, CUSTOM, "a toggle off the template is custom");
+        assert!(!custom.routines, "custom keeps the choice");
+        assert!(custom.board);
+
+        let relabelled = set(store.pool(), CUSTOM).await.unwrap();
+        assert_eq!(relabelled.name, CUSTOM);
+        assert!(!relabelled.routines, "re-applying custom changes no toggle");
+        assert!(relabelled.squads);
+    }
+
+    #[tokio::test]
+    async fn a_toggle_set_that_matches_a_template_keeps_that_profiles_name() {
+        let store = crate::Store::open_memory().await.unwrap();
+        let solo = current(store.pool()).await.unwrap();
+        let same = set_toggles(store.pool(), &solo).await.unwrap();
+        assert_eq!(
+            same.name, SOLO,
+            "turning everything off is exactly what solo is"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_profile_is_refused_and_names_the_answers() {
+        let store = crate::Store::open_memory().await.unwrap();
+        let refused = set(store.pool(), "eight people").await.unwrap_err();
+        let text = refused.message();
+        assert!(text.contains("solo"), "{text}");
+        assert!(text.contains("custom"), "{text}");
+        assert_eq!(current(store.pool()).await.unwrap().name, SOLO);
+    }
+
+    #[tokio::test]
+    async fn solo_is_one_planner_and_creates_no_second_bot() {
+        let store = crate::Store::open_memory().await.unwrap();
+        let applied = apply(store.pool(), SOLO).await.unwrap();
+        assert!(applied.created.is_empty());
+        assert_eq!(applied.present, vec![bots::DEFAULT_NAME.to_owned()]);
+        let bots = bots::list(store.pool()).await.unwrap();
+        assert_eq!(bots.len(), 1, "solo is the planner alone");
+        assert_eq!(bots[0].role, "planner");
+        assert!(applied.sentence().contains("no bot was deleted"));
+    }
+
+    #[tokio::test]
+    async fn a_small_team_creates_an_implementer_and_a_verifier_once() {
+        let store = crate::Store::open_memory().await.unwrap();
+        let first = apply(store.pool(), SMALL_TEAM).await.unwrap();
+        assert_eq!(first.created, vec!["Implementer", "Verifier"]);
+        let bots = bots::list(store.pool()).await.unwrap();
+        assert_eq!(bots.len(), 2);
+        let implementer = bots::resolve(store.pool(), "Implementer").await.unwrap();
+        assert_eq!(implementer.role, "worker");
+        assert!(implementer.instructions.contains("implementer"));
+        let verifier = bots::resolve(store.pool(), "Verifier").await.unwrap();
+        assert_eq!(verifier.role, "reviewer");
+
+        // Applying again does not duplicate either bot.
+        let second = apply(store.pool(), SMALL_TEAM).await.unwrap();
+        assert!(second.created.is_empty(), "{:?}", second.created);
+        assert_eq!(second.present, vec!["Implementer", "Verifier"]);
+        assert_eq!(
+            bots::list(store.pool()).await.unwrap().len(),
+            2,
+            "re-applying duplicates nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_release_squad_creates_the_roles_seven_fifteen_lists() {
+        let store = crate::Store::open_memory().await.unwrap();
+        let applied = apply(store.pool(), RELEASE_SQUAD).await.unwrap();
+        assert_eq!(applied.created.len(), 9);
+        let bots = bots::list(store.pool()).await.unwrap();
+        let roles: Vec<&str> = bots.iter().map(|bot| bot.role.as_str()).collect();
+        for role in [
+            "coordinator",
+            "planner",
+            "worker",
+            "reviewer",
+            "support",
+            "security",
+            "integrator",
+        ] {
+            assert!(roles.contains(&role), "no bot with role {role}");
+        }
+        assert_eq!(roles.iter().filter(|role| **role == "worker").count(), 2);
+        assert_eq!(roles.iter().filter(|role| **role == "reviewer").count(), 2);
+    }
+
+    #[tokio::test]
+    async fn changing_the_profile_keeps_the_bots_it_does_not_name() {
+        let store = crate::Store::open_memory().await.unwrap();
+        apply(store.pool(), RELEASE_SQUAD).await.unwrap();
+        let kept = apply(store.pool(), SOLO).await.unwrap();
+        assert_eq!(kept.created, Vec::<String>::new());
+        // Solo adopts the installation's own assistant as its planner — the bot `default_bot`
+        // returns, which is the same rule the window's left column already uses — so one bot of the
+        // nine is "present" and the other eight are kept.
+        assert_eq!(
+            kept.present.len(),
+            1,
+            "solo names the installation's own assistant"
+        );
+        assert_eq!(
+            kept.kept.len(),
+            8,
+            "every bot the release squad made stays: {:?}",
+            kept.kept
+        );
+        assert!(
+            !kept.kept.contains(&kept.present[0]),
+            "a bot is not both present and kept"
+        );
+        assert_eq!(bots::list(store.pool()).await.unwrap().len(), 9);
+        let said = kept.sentence();
+        assert!(said.contains("left in place"), "{said}");
+        assert!(said.contains("their history"), "{said}");
+    }
+
+    #[tokio::test]
+    async fn a_bots_own_role_and_instructions_are_not_overwritten_by_the_profile() {
+        let store = crate::Store::open_memory().await.unwrap();
+        apply(store.pool(), SMALL_TEAM).await.unwrap();
+        bots::set_role(store.pool(), "Implementer", "reviewer")
+            .await
+            .unwrap();
+        bots::update(store.pool(), "Implementer", "", "mine")
+            .await
+            .unwrap();
+        let again = apply(store.pool(), SMALL_TEAM).await.unwrap();
+        assert!(again.created.is_empty());
+        let bot = bots::resolve(store.pool(), "Implementer").await.unwrap();
+        assert_eq!(bot.role, "reviewer", "the template does not relock a bot");
+        assert_eq!(bot.instructions, "mine");
+    }
+
+    #[tokio::test]
+    async fn promoting_turns_the_squad_surfaces_on_and_renames_nothing() {
+        let store = crate::Store::open_memory().await.unwrap();
+        apply(store.pool(), SOLO).await.unwrap();
+        let before = bots::list(store.pool()).await.unwrap();
+        let promoted = promote(store.pool()).await.unwrap();
+        assert_eq!(promoted.name, CUSTOM, "a person changed the answer");
+        assert!(promoted.squads && promoted.board);
+        let after = bots::list(store.pool()).await.unwrap();
+        assert_eq!(before.len(), after.len(), "no bot was created");
+        assert_eq!(before[0].name, after[0].name, "no bot was renamed");
+        assert_eq!(
+            before[0].id, after[0].id,
+            "the transcript's bot is the same row"
+        );
+    }
+
+    #[tokio::test]
+    async fn collapsing_refuses_because_there_is_no_board_to_reassign_from() {
+        let refused = collapse().unwrap_err();
+        let said = refused.message();
+        assert!(said.contains("reassigned"), "{said}");
+        assert!(said.contains("task board"), "{said}");
+        assert!(said.contains("Nothing was changed"), "{said}");
+    }
+
+    #[tokio::test]
+    async fn a_role_is_a_label_and_an_unknown_one_is_refused() {
+        let store = crate::Store::open_memory().await.unwrap();
+        bots::default_bot(store.pool()).await.unwrap();
+        bots::set_role(store.pool(), bots::DEFAULT_NAME, "supervisor")
+            .await
+            .unwrap();
+        let bot = bots::resolve(store.pool(), bots::DEFAULT_NAME)
+            .await
+            .unwrap();
+        assert_eq!(bot.role, "coordinator", "the alias is stored as the role");
+        assert!(
+            bots::set_role(store.pool(), bots::DEFAULT_NAME, "wizard")
+                .await
+                .is_err()
+        );
+    }
+}

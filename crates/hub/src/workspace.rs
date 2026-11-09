@@ -88,6 +88,9 @@ pub async fn bots(
                     "model": bot.model,
                     "instructions": bot.instructions,
                     "enabled": bot.enabled,
+                    // The role a profile gave it (§7.15). A label, not a grant: nothing here decides
+                    // what a tool may do (ADR 0028, kept by ADR 0047).
+                    "role": bot.role,
                     // How this bot answers a privilege request. The composer shows it beside the
                     // model picker, always, because a mode that removes the question must not
                     // remove the evidence (ADR 0044).

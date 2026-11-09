@@ -1020,6 +1020,7 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAd
         || path == crate::workspace::VAULT
         || path == crate::workspace::TEAMS
         || path == crate::workspace::NETWORK
+        || path == crate::profile::PATH
     {
         return workspace_route(state, method, path, target, raw, end, options, peer).await;
     }
@@ -2105,6 +2106,8 @@ async fn workspace_route<A: Api>(
             .await
     } else if path == crate::workspace::SCHEDULES {
         crate::workspace::schedules(pool, body).await
+    } else if path == crate::profile::PATH {
+        crate::profile::answer(pool, body).await
     } else if path == crate::workspace::MESSAGES {
         let query = target.split_once('?').map_or("", |(_, query)| query);
         crate::workspace::messages(pool, query, body).await
@@ -2367,6 +2370,10 @@ fn parse_first_run(body: &[u8]) -> std::result::Result<crate::setup::FirstRun, S
         name: String,
         #[serde(default)]
         provider: Option<ProviderRequest>,
+        // The answer to "How do you work?" (§7.15). Absent is Solo, which is the default product
+        // and the answer a client that predates the question gets.
+        #[serde(default)]
+        profile: String,
     }
     let request: Request = serde_json::from_slice(body)
         .map_err(|error| format!("the body is not a first run: {error}"))?;
@@ -2382,6 +2389,7 @@ fn parse_first_run(body: &[u8]) -> std::result::Result<crate::setup::FirstRun, S
             models: provider.models,
             api_key: provider.api_key,
         }),
+        profile: request.profile,
     })
 }
 

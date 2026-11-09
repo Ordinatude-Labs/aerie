@@ -2,7 +2,6 @@
 
 Status: draft. Design source of record. Update at every phase gate.
 
-
 ## 1. Problem
 
 Several agent products now combine a desktop or web chat client with a local execution daemon. The daemon connects outbound to a gateway. A remote model can then run commands on the machine. The client shows multiple machines, terminals, jobs, approvals, and artifacts.
@@ -1926,7 +1925,6 @@ Rules:
 - A diff preview and a version history for the rule set.
 - A per-machine drift view and a "why was this blocked" lookup.
 - A sandbox test console for a single command, with no side effects.
-
 
 #### Container execution
 
@@ -4530,9 +4528,14 @@ notification channel, and where fuzzing runs — are decided in
 | 316 | `list_files` was offered and refused in a sentence, because the agent protocol has no listing request. | It runs the box's own `ls` through the container. An image without `ls` answers "exit 127" and that is passed on as itself, not as an empty directory. | 7.49.269 |
 | 317 | A reply said what the assistant answered and nothing about what it did on the way, so a tool-using turn was one a person had to take on trust. | The turn reports its calls under `aerie.calls`; the window keeps each as a `tool` row and draws it as one compact line, and strips those rows before the next prompt because the model already has the result. | 7.49.270 |
 | 318 | A bot had no long-term memory: every preference it was told lived only in the conversation that heard it, so the same instruction had to be repeated, and nothing recorded where a remembered claim came from. | `memory` (migration `0115`) with entry, kind, scope and scope key, source, author, confidence, created time, expiry, pinned, and forgotten; kind and scope validated in `aerie_store::memory` because SQLite cannot widen a `CHECK`. `remember` is R1 and still goes through the gate, `recall` is R0 and carries the citation on every line, and an entry with no source is flagged as unverified. Entries are redacted with the agent's own `Redactor` before storage, and are kept out of every external request unless the conversation opts in with `{"aerie":{"memory":true}}`. Three hub tests, one body test, and six store tests. | 7.49.271 |
+| 319 | A bot could act on its machine and could not say anything to another bot or to the person except through the window: §7.26 specified an envelope and nothing stored one. | `mailbox_messages` (migration `0116`) and `crates/store/src/mailbox.rs`: the §7.26 envelope, idempotent on the sender's `message_id`, with `origin` set by the hub and never by the sender. `send_message` (R1, through the gate) and `read_messages` (R0) are in the catalogue and the risk table. Direct bot-to-bot, notify-the-person, and a human relay whose origin stays `human`; **no squad, role, or broadcast**, because squads do not exist (ADR 0028). A body over 8192 bytes or carrying a secret is refused in a sentence, never truncated. The window's right column lists the selected bot's mailbox and `GET /messages` answers it over loopback with no key. | 7.49.272 |
 | 320 | Every tool call drew its own line, so a turn that read four files put five lines of canteen in front of the answer. | A consecutive run of calls folds into one header — `▸ 3 steps · 1 refused` — and opens on a click; a step's action is clipped at 72 characters and opens whole, which is why a call is stored as JSON rather than as the line it was drawn as. | 7.49.273 |
 | 321 | Two holes in the tool permissions. `run` on a bot with no image sent `container: None` to the admin channel — the **host** path — so it was ungated arbitrary argv on the machine; and `Gate::decide` allowed a bot in full permissions before it classified the action while `host_risk()` wrote `"R2"` for every gated call, ignoring `RiskClass::always_needs_approval` and `Why::needs_a_person`. | `container()` is `Some(image)` unconditionally (empty is the agent's default image, and the agent refuses in a sentence when it has none); `run_host` is the only `None`, and `schedule_create` no longer writes a host schedule. The gate classifies the action with `PolicyEngine::classify` and the hub's own bundle, carries that class into the outcome, the audit row and the result, and lets a full bot through only when `needs_a_person` is false — R2 and R3 still raise the card in every mode; an unclassifiable argv is R2. `Executor::run` also records the classifier's class for `run` and `list_files` (never below the name's floor), so a `sudo` argv is not filed as R1. Four tests, one of which fails on the old code. | 7.49.274 |
+| 322 | Start on a bot's computer wrote `starting` and asked nobody: the admin protocol had no container request, no container was ever run, nothing wrote `awake`, and the window showed "starting" forever. | The lifecycle is a request and an answer: `container_start`/`container_stop`/`container_check` in the admin protocol and `container.start`/`container.stop`/`container.check` to the agent, answered with the container id or a sentence. The agent reuses `container::launch`, so the workspace, the image allowlist and the network policy are exactly a job's. `awake` is written only with a running container; a refusal writes `stopped` and the panel shows the machine's words. A stop writes `stopped` after the machine confirms; a hub start reconciles stale `awake` rows to `stopped` and unanswered `starting` rows to `asleep`. Proved by four hub tests over a fake admin socket and `scripts/container-lifecycle.sh` (a real container started, inspected and stopped). Issue [#58](https://github.com/Ordinatude-Labs/aerie/issues/58). | 7.49.275 |
 | 323 | Three gaps around a permission, all confirmed by reading the code: a decision left no audit event of its own; a `session` grant was invisible in Settings and could not be revoked; and `bots.image` was set but never shown in Customize. | `privilege.request`, `privilege.decision`, and `privilege.use` rows carry the subject, the tool, the action's hash, the action as the card drew it, the answer, and — for a use — which grant and the class; never the result. One `always` answer is one decision and every covered call is a use (hub test). The Settings list adds session answers whose memory still stands, with their `once`/`session`/`always` origin, and `POST /privileges/revoke` drops the memory before the recorded answer (hub and desktop tests; the same action then raises a card again). The bot list carries `image`, `/bots/computer` takes an `image` action that saves without starting anything, and Customize draws an **IMAGE** field saying empty is the machine's default image — never the host; proved through the hub's HTTP client and the store row, with the Slint binding compile-checked. | 7.49.276 |
+| 324 | The footer reported the **supervisor's** sentence, so it said a machine was "connected" whenever the agent process was up — including when the hub had no session and a tool call had nowhere to run. There was also no test that the agent is restarted after it dies or that a stop leaves it stopped. | The footer reads the hub's machine row: `GET /window/machine` answers the row for this host with `name`, `status`, a derived `state` (`active` / `pending` / `absent`, or `quarantined`/`revoked`), and `last_seen`. The state counts the live session, so `SessionRegistry` became a clonable handle shared by the agent and API listeners and `api::Options` carries it; a row that says `active` with nothing connected reads `absent`. `agent::State` makes the supervisor an enum and it is drawn only as the reason beside a non-active machine, and the state is set before the backoff so "restarting" is true for the whole wait. Proved by a hub unit test (absent, active with a session, absent again, null) and four tests in `crates/desktop/tests/local_machine.rs` through a real embedded hub and agent, including a restart after `kill -9` and a stop that stays stopped. The Slint binding is compile-checked; the sentence is a pure function with its own tests. | 7.49.277 |
+| 325 | The installation had no usage profile, no feature toggles, no role on a bot, no order for the bots a squad profile names, and no cap on squads: the question §7.15 opens with could be asked and not stored, and a profile could not be changed without a second way to write a bot row. | `usage_profile` (migration `0117`): one row, a column per toggle, the profile validated in code; `bots.role`, validated in code with §7.15's aliases stored as the role; `squads` and `squad_cap`, the cap enforced count-and-insert in one statement with a refusal naming it. `profiles::apply` creates a profile's bots through `bots::add`, idempotent on name, never overwriting a role or instructions a person changed, and never deleting a bot it does not name — the answer returns `kept` and says so. Solo creates no second bot; it names the installation's own assistant. `promote` turns squads and the board on and renames nothing; `collapse` refuses because there is no board to reassign from. The wizard gained a third step (default Solo), the first-run body carries the answer and `setup::check` validates it, and Settings gained the four answers and six switches. The squads toggle governs the bots column and the phone picker; routines governs the schedule list; board, shared workspace, lab, and integrations are stored and hide nothing, because no such surface exists. Evidence: store `a_fresh_installation_is_solo_with_every_optional_surface_off`, `a_named_profile_sets_its_toggles_and_custom_keeps_them`, `a_toggle_set_that_matches_a_template_keeps_that_profiles_name`, `an_unknown_profile_is_refused_and_names_the_answers`, `solo_is_one_planner_and_creates_no_second_bot`, `a_small_team_creates_an_implementer_and_a_verifier_once`, `a_release_squad_creates_the_roles_seven_fifteen_lists`, `changing_the_profile_keeps_the_bots_it_does_not_name`, `a_bots_own_role_and_instructions_are_not_overwritten_by_the_profile`, `a_role_is_a_label_and_an_unknown_one_is_refused`, `promoting_turns_the_squad_surfaces_on_and_renames_nothing`, `collapsing_refuses_because_there_is_no_board_to_reassign_from`, `a_person_can_have_three_squads_and_the_fourth_is_refused`, `the_cap_is_per_person`, `raising_the_cap_allows_the_fourth`, `a_squad_with_a_name_this_person_used_is_refused_by_name`; hub `a_fresh_hub_answers_solo_and_offers_the_four_profiles`, `applying_small_team_creates_two_bots_and_says_so`, `changing_the_profile_does_not_delete_the_bots_it_does_not_name`, `custom_stores_the_toggles_it_was_given_and_keeps_the_others`, `an_unknown_profile_is_refused_and_named`, `the_first_run_records_how_the_person_works_and_creates_the_bots_it_names`, `an_unknown_profile_is_refused_before_the_owner_is_written`; desktop `the_first_run_answer_sets_the_bots_and_settings_can_change_it`. The Slint binding is compile-checked only and no automated test is claimed for it. | 7.49.278 |
+| 326 | Two `Store::open` calls on one fresh SQLite file corrupt the migration bookkeeping: both read an empty `_sqlx_migrations`, both apply migration 1, and the loser exits with "table users already exists" — or blocks the other for its whole busy timeout. The window makes it ordinary, because it starts its hub on a thread and opens the same store from its own helpers. | A process-wide mutex around a file store's open-and-migrate in `crates/store/src/pool.rs`, covering the connect as well as the migration. In-memory stores and PostgreSQL are untouched, because neither can race the same way. `crates/store/tests/two_openers.rs` is the race as a test. Two *processes* meeting at the same instant are still not serialized, and `ADR 0014` says so. | 7.49.280 |
 | 263 | A provider's 404 reached the person as `{"detail":"Not Found"}` under their own prompt. | The window read only the OpenAI error shape and printed anything else whole, so a base URL that was missing its prefix produced a body with no sentence in it. Refusals are read by field name, bounded, and a 404 says that a provider's base URL usually ends in /v1. | 7.49.245 |
 | 264 | A peer could be paired by a tailnet address, which stops working when the machine is replaced. | `peer pair` accepted any endpoint, so a peer's identity was an address that Tailscale reassigns. It now requires https and a MagicDNS name, refuses address literals, and checks the name is inside the team's tailnet when one is recorded. | 7.49.245 |
 | 259 | Bots had no row and no surface, so the window's navigation was a set of tabs and a persona could not be named. | The product could not express "a different assistant" and nothing could be listed. `bots` is now a table with a name, a model (empty means the router chooses), instructions, and a switch, read and written from the window and from `aerie-hub bot`. | 7.49.242 |
@@ -4541,48 +4544,6 @@ notification channel, and where fuzzing runs — are decided in
 | 257 | The router opened a provider's credential with the file-only key loader, so an installation whose key is in the platform credential store could route nothing. | Every chat request on such a machine failed with "no master key" while the key was present and working. `route::choose` now resolves the method the installation uses (`secrets::sealer_for`), which is what ADR 0033 requires of every reader of a sealed value. | 7.49.241 |
 | 258 | The Secrets surface told a person to run `aerie-hub secrets add`, which is not a command. | The subcommand is `secret`, singular, and the sentence was the only instruction on an empty surface: a person copied it, was refused, and had nothing else to go on. It names the command with its required options, and `scripts/check-doc-commands.py` now compares every command in a guide or a surface with the binary's own list. | 7.49.241 |
 | 256 | The desktop's new test files named `aerie_store::keystore` unconditionally. | A mobile build passes `--no-default-features`, and that configuration then did not compile: the tests, not the product, made the feature mandatory. They now compile both ways, and the gate runs the store's keystore tests under the feature. | 7.49.198 |
-| 319 | A bot could act on its machine and could not say anything to another bot or to the person except through the window: §7.26 specified an envelope and nothing stored one. | `mailbox_messages` (migration `0116`) and `crates/store/src/mailbox.rs`: the §7.26 envelope, idempotent on the sender's `message_id`, with `origin` set by the hub and never by the sender. `send_message` (R1, through the gate) and `read_messages` (R0) are in the catalogue and the risk table. Direct bot-to-bot, notify-the-person, and a human relay whose origin stays `human`; **no squad, role, or broadcast**, because squads do not exist (ADR 0028). A body over 8192 bytes or carrying a secret is refused in a sentence, never truncated. The window's right column lists the selected bot's mailbox and `GET /messages` answers it over loopback with no key. | 7.49.272 |
-
-| 322 | Start on a bot's computer wrote `starting` and asked nobody: the admin protocol had no container request, no container was ever run, nothing wrote `awake`, and the window showed "starting" forever. | The lifecycle is a request and an answer: `container_start`/`container_stop`/`container_check` in the admin protocol and `container.start`/`container.stop`/`container.check` to the agent, answered with the container id or a sentence. The agent reuses `container::launch`, so the workspace, the image allowlist and the network policy are exactly a job's. `awake` is written only with a running container; a refusal writes `stopped` and the panel shows the machine's words. A stop writes `stopped` after the machine confirms; a hub start reconciles stale `awake` rows to `stopped` and unanswered `starting` rows to `asleep`. Proved by four hub tests over a fake admin socket and `scripts/container-lifecycle.sh` (a real container started, inspected and stopped). Issue [#58](https://github.com/Ordinatude-Labs/aerie/issues/58). | 7.49.275 |
-| 324 | The footer reported the **supervisor's** sentence, so it said a machine was "connected" whenever the agent process was up — including when the hub had no session and a tool call had nowhere to run. There was also no test that the agent is restarted after it dies or that a stop leaves it stopped. | The footer reads the hub's machine row: `GET /window/machine` answers the row for this host with `name`, `status`, a derived `state` (`active` / `pending` / `absent`, or `quarantined`/`revoked`), and `last_seen`. The state counts the live session, so `SessionRegistry` became a clonable handle shared by the agent and API listeners and `api::Options` carries it; a row that says `active` with nothing connected reads `absent`. `agent::State` makes the supervisor an enum and it is drawn only as the reason beside a non-active machine, and the state is set before the backoff so "restarting" is true for the whole wait. Proved by a hub unit test (absent, active with a session, absent again, null) and four tests in `crates/desktop/tests/local_machine.rs` through a real embedded hub and agent, including a restart after `kill -9` and a stop that stays stopped. The Slint binding is compile-checked; the sentence is a pure function with its own tests. | 7.49.277 |
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -7201,7 +7162,6 @@ Aerie implements all of these as optional capabilities. A user who works alone k
 | Credentials sent in chat (anti-pattern) | Secret broker with short-lived leases and masking; chat is scanned and blocked for secret patterns |
 | Transcripts unreadable or partially readable | Every bot turn, tool call, and handoff is stored and searchable by task, bot, and time |
 
-
 ## Appendix C: Candidate features (not yet committed)
 
 The following were promoted into the plan on 2026-10-25: playbooks with checkpoints (§7.33), fleet emergency stop, backup and restore drill, and high availability (§7.34), long-term memory (§7.35), notifications and escalation (§7.36), policy and prompt versioning, what-if replay, evidence bundles, immutable audit export, organization and workspace model, residency and processing flags, evals (§7.37), and browser automation with a no-bypass policy (§7.38).
@@ -7407,8 +7367,6 @@ because clippy reads the MSRV: `is_multiple_of` replaces four hand-written
 modulo checks, and one nested `if let` became a single `if let` chain.
 
 See row 37.
-
-
 
 #### 7.49.22 The malicious sample set says where the classifier is weak
 
@@ -8597,7 +8555,6 @@ The fix is one line, and the test is the point: issue a plain key and an admin k
 both, and assert the role survived. A column list and a bind list have to agree, and only
 a round trip can prove that they do.
 
-
 #### 7.49.72 The key every machine held
 
 The approval grant is an HMAC, so both ends need the same key, so every agent that
@@ -8922,7 +8879,6 @@ dialect is a store that a second dialect can read with the same text. It is not;
 whose text has to be moved into the overlap, and the overlap turned out to be smaller than the
 sentence implied but big enough to hold this SQL.
 
-
 #### 7.49.83 The pool swap, done
 
 Stage 2's second half is the one that was described as a type alias: `SqlitePool` becomes
@@ -8973,7 +8929,6 @@ running suite could find, and one deviation from the plan that made the code mor
 than the plan asked. What it bought is a store that a second dialect can be pointed at
 without touching a query.
 
-
 #### 7.49.84 One schema, two dialects
 
 Stage 3 is a second set of migrations. The obvious form — write fifty-four files twice and
@@ -9011,7 +8966,6 @@ That comparison found the tenth type. Every column of `information_schema.column
 support the Postgres type PgTypeInfo(Name)*. The nine types in the ADR were gathered from
 ordinary DDL; a system catalogue is the one place a query has to cast, and a future
 PostgreSQL query that reads a catalogue will hit it again.
-
 
 #### 7.49.85 One hub serves
 
@@ -9059,7 +9013,6 @@ the ADR calls split-brain detection rather than split-brain prevention. The term
 counted; nothing yet records which term wrote a row. That is the next stage, and the ADR says
 so.
 
-
 #### 7.49.86 The first Postgres run
 
 The port had a schema, a pool, and a lease, and nothing had ever pointed a hub at a real server.
@@ -9102,7 +9055,6 @@ including the audit chain. That is one hub on one server, which is the first hal
 acceptance for this stage. The second half, two hubs on one server, is what the lease was built
 for and has not been run yet.
 
-
 #### 7.49.87 The terminal that stopped printing
 
 The gate went red on a step that had nothing to do with the work: `an R0 terminal with no
@@ -9127,7 +9079,6 @@ The general lesson is the one this project keeps relearning: a change that is ri
 can break a path three thousand lines away, and the gate is the only thing that will say so. The
 narrower lesson is that "handle the signal and do something tidy" is not free in a process that
 also owns a terminal.
-
 
 #### 7.49.88 Eighteen seconds of silence
 
@@ -9160,7 +9111,6 @@ the hub already says about an agent it cannot hash.
 Why the gate was green earlier on the same source is the part worth keeping: the first read is
 cold only after a build, and a build is what the gate does. The fault was always there; the
 sequence was not.
-
 
 #### 7.49.89 The first step out of a single owner
 
@@ -9196,7 +9146,6 @@ visibility level, no role binding on a project, and the criteria signer is still
 enabled owner" rather than the person who acted. Those are §7.45, and they are the rest of the
 phase.
 
-
 #### 7.49.90 The event was right, the read after it was not
 
 The freeze test flaked a second time, and the second time is the interesting one because the
@@ -9220,7 +9169,6 @@ the machine as much as the code. The first failure was a real mistake — pollin
 instead of waiting for an event. The second was the opposite: trusting a read to agree with an
 event immediately.
 
-
 #### 7.49.91 Who signed this
 
 `criteria sign` wrote `current_owner` into the `signer` column. With one account that was
@@ -9241,7 +9189,6 @@ default is still the oldest enabled owner, so a single-account installation is u
 What is left is the rest of the record. The 59 other places in the command line that write an
 audit row still pass no actor, and they should name one; the acting account is resolved per
 command now, so that is a mechanical change rather than a design one.
-
 
 #### 7.49.92 The appliance that cannot link
 
@@ -9271,7 +9218,6 @@ has never run on.
 The general lesson: "the next blocker is the only blocker" is an assumption, and it is worth one
 command to test. Here the test was `ls /usr/bin/ld`.
 
-
 #### 7.49.93 The chain that could not say who
 
 The audit chain records an action and a detail. It has a nullable `actor_user_id`, and 36 of the
@@ -9296,7 +9242,6 @@ moment it is the only actor there is; my first reading of the code assumed those
 the change, and they did not, which is the sort of thing a query settles and an assumption does
 not.
 
-
 #### 7.49.94 The page that says which hub is answering
 
 Stage 6 ends with the operator surface. Two hubs on one database raise a question that no
@@ -9314,7 +9259,6 @@ That closes the stage's acceptance: a Postgres deployment, two hubs, a term that
 that says so. What the stage does not have is a *write* surface — a browser cannot take the lease,
 stop a hub, or drain one — and that is deliberate: the admin surface is read-only by design, and a
 takeover is something the lease does on its own when a hub stops renewing.
-
 
 #### 7.49.95 A desktop is not a job container
 
@@ -9335,7 +9279,6 @@ rectangle fight. And the runtime is checked even though nothing starts, because 
 What is left is the part that needs a decision rather than code: the surface. Pixels or a protocol,
 terminated where, and what the audit row for a *watched* session says — a desktop is the first
 surface in this system where the observer matters as much as the command.
-
 
 #### 7.49.96 Copy, paste, and drop — through the gate, not around it
 
@@ -9364,7 +9307,6 @@ a person who wants to move a secret without typing it now has a shorter path. Th
 makes the residual risk answerable afterwards, which is the same trade the audit chain makes
 everywhere else.
 
-
 #### 7.49.97 A paste is allowed, and it says what it was
 
 The first draft of the desktop clipboard reused the local rule: refuse a sensitive shape. That rule
@@ -9388,7 +9330,6 @@ What an operator gets from this is the answer to "was a credential pasted into t
 when". What nobody gets is "was it the right one" — and the ADR says so, in the consequences, next
 to the sentence that admits a paste moves a secret without ever typing it.
 
-
 #### 7.49.98 The tunnel, and the one control inside it
 
 The join is small in lines and holds the only security control the desktop has: a view-only session
@@ -9410,7 +9351,6 @@ shape is a second thing to get wrong. No new module was needed.
 What is left is the client that speaks the frames — a browser application that decodes RFB, and the
 short-lived single-use token the ADR requires before it may connect. Until that exists the tunnel
 has no user, and the phase row says so.
-
 
 #### 7.49.99 The header a browser cannot set
 
@@ -9436,7 +9376,6 @@ unreachable from the client that has to use it, and the only way to find that ou
 who wrote the client. Here the agent that built the route said so itself, in one line, at the bottom of
 its report.
 
-
 #### 7.49.100 The stream that accepted and said nothing
 
 Every desktop test up to this point used a fake socket, and a fake socket cannot tell you that a
@@ -9460,7 +9399,6 @@ What the run did prove, before it failed: the image is pulled and started by arg
 the display lock is claimed as `:99`, and the port mapping is published on loopback only. Those are
 the parts that were in doubt, and they hold.
 
-
 #### 7.49.101 The flag a desktop image cannot use
 
 With the port contract written down, the next image answered nothing at all — `Connection refused` —
@@ -9480,7 +9418,6 @@ With it removed, the first real frame arrives: `framebuffer 1024x768 name 'e0775
 the first time in this project that a desktop has been shown to work against a real container rather
 than a fake socket, and it took three separate defects to get there — a port contract, a display
 mismatch, and a uid mapping that nobody would have predicted from reading the code.
-
 
 #### 7.49.102 A stream that lived in another process
 
@@ -9521,7 +9458,6 @@ The lesson is the one the desktop keeps repeating: a test that holds every
 component in one process proves the components and not the deployment. The four
 route tests were correct, and the command that an operator runs was wrong.
 
-
 #### 7.49.103 The check that read somebody else's branch
 
 The identity rule is an allow list: every commit must be Ryan Marrs. It was implemented over
@@ -9543,7 +9479,6 @@ There is a real policy question underneath, which this record does not answer: i
 is merged, the history will contain a commit by somebody else, and the allow list will refuse it.
 Squashing on merge with the project identity, or amending the rule to allow named contributors,
 are both answers; picking one is the owner's decision and not a side effect of fixing a script.
-
 
 #### 7.49.104 The picture, and the two things it exposed
 
@@ -9574,7 +9509,6 @@ that key and pointer events are refused and the two control messages are not.
 Three tests, three sizes of lie a unit test cannot catch: a socket that accepts, a subprotocol that
 matches in Python but not in a browser, and a mode that is safe and useless.
 
-
 #### 7.49.105 Two names in an allow list
 
 The identity rule was written when the repository had one author, and it said so plainly: every
@@ -9598,7 +9532,6 @@ What this does not fix, and should not pretend to: the repository still has no b
 (`CONTRIBUTING.md` records that the organisation plan returns 403), so the rule is enforced by the
 gate on the machine that runs it, not by the host. With two contributors that stops being a
 convenience and starts being the reason to pay for a plan that offers it.
-
 
 #### 7.49.106 The merge commit
 
@@ -10171,7 +10104,6 @@ pinned it says the 1.99 toolchain failed on three lints the tree predates, and t
 So the rule this row adds is small and it is about order rather than code: after a pull, the gate runs before
 anything else, and a red gate is fixed as its own change with its own row. Otherwise the next commit carries
 somebody else's failure, and the record of which change broke what is gone.
-
 
 #### 7.49.123 An advisory we can name and cannot fix
 
@@ -12250,9 +12182,6 @@ empty range. The test caught it on its first run, and the helper now has its own
 they can be compared. A month whose ledger sums to less than `grant_usage` is a defect in one of
 them, and it is now a question somebody can ask.
 
-
-
-
 #### 7.49.233 The price that did not say what it was
 
 A price row held three integers: two rates and a discount. That is enough to compute a charge and not enough to route on, because it cannot say *why* a number is low. A promotional rate and a permanent one were the same row, so the cheapest route could follow a discount that ends tomorrow; and a price an operator typed from a page last month looked exactly like one the provider reported through its own API.
@@ -12292,6 +12221,104 @@ The conversation is named by the client and the hub has no other name for it: th
 **The meter.** `context` (§7.49.236) could already estimate a conversation and say whether to compact; nothing displayed it. `paint_context` sets `chat-tokens` from `context::tokens` after every turn, and the line turns red at ninety percent of `chat-window` — the threshold at which the store's answer becomes `must`, so the colour and the rule agree. **The window is not stated anywhere yet**, so it defaults to zero and the line shows a count without a percentage. Drawing a percentage against a denominator this build invented would be a number that looks like a measurement and is not one; the honest surface until a model's window is recorded is the count, and the percentage appears by itself once something sets it.
 
 **What the evidence is.** The route has a test that queues two messages, lists them, steers one and reads the state back, and is refused with the two action names when it asks for an action that does not exist. The window's half is compile-checked and its logic is the store's tested logic: there is no automated test for a Slint property, and this build does not claim one. Driving a real window to look at a badge is not evidence that the badge is right; it is a test of the person's patience. The meter's arithmetic is `context`'s, which is tested.
+
+#### 7.49.280 Two openers, one fresh database
+
+Found while merging the usage profile, by a first-run test that had passed for weeks.
+
+**The failure.** `crates/desktop/tests/first_run.rs` starts the embedded hub (which opens the store on
+its own thread) and then mints a first-run token (which opens the same store a moment later). Both run
+the migrations. `sqlx`'s SQLite migrator takes no advisory lock: two connections that open the same
+fresh file at the same moment both read an empty `_sqlx_migrations`, both apply migration 1, and the
+loser dies with `table users already exists` — or, worse, the hub thread sits on the lock while the
+window's own setup request is refused for the six seconds `setup_state` waits.
+
+**How it was found.** The test failed three times in a row with `Storage("connect: Connection refused
+(os error 111)")` after 8 s. It was not the port: instrumenting the hub thread showed it stopped at
+`Store::open` and never reached the listener. `crates/store/tests/two_openers.rs` reproduces it in one
+second with two threads and no window: `the second opener failed: migration failed: while executing
+migration 1: table users already exists`.
+
+**The fix.** `crates/store/src/pool.rs` holds a process-wide `tokio::sync::Mutex` around the
+open-and-migrate of a **file** store. In-memory stores are private to their connection and cannot race
+anybody; PostgreSQL's migrator takes its own advisory lock. The guard covers the connect as well as the
+migration, because a second opener that read the schema between the first one's rows and its tables
+would be the same failure in another place.
+
+**What is still not covered, and said so.** Two *processes* opening one fresh file at the same instant
+are not serialized: the hub lease is taken after the store opens, so it stops a second hub from serving
+and cannot stop it from migrating. A lock file or an advisory lock inside the store is the fix and it is
+not built; [ADR 0014](../../docs/decisions/0014-postgres-and-two-hub-failover.md) carries the note.
+
+**The evidence.** `crates/store/tests/two_openers.rs` — two threads, one fresh file, both openers
+succeed, elapsed 2.4 s. The first-run test that exposed it passes, 6/6.
+
+#### 7.49.278 How you work, and the bots that follow
+
+Phase 7's first slice, and the first thing §7.15 asks for: the wizard's one question — **"How do you
+work?"** — the four answers, the bots each names, the cap on squads, and the toggles that decide what
+the window draws. ADR 0047 resumed the track and kept ADR 0028's four refusals; this slice is built
+inside them.
+
+**One row, a column per toggle.** `usage_profile` (migration `0117`) is a single row with a `CHECK` on
+the key and six boolean columns. A key/value table would have been six rows to parse and six rows to
+forget; the columns read in one statement and a seventh surface is one `ALTER TABLE … ADD COLUMN`,
+which SQLite supports and a widened `CHECK` is not. The profile name is validated in
+`crates/store/src/profiles.rs` for the same reason `memory`'s kinds and `mailbox`'s kinds are: the
+list of answers will outlive this build, and a `CHECK` cannot be widened without a table rebuild.
+
+**A profile is a template, not a lock.** `profiles::apply` writes the toggles and creates the bots the
+answer names through `bots::add` — the same call the window's **New bot** field uses, so there is no
+second way to write a bot row. A bot that already has the profile's name is reported as present and
+left exactly as it was, including a role or instructions a person changed; re-applying duplicates
+nothing. A bot the new profile does not name is not read, not changed, and not deleted: the answer
+returns it in `kept` and the sentence says it "was not named by this profile and was left in place,
+with its history." **Solo creates no second bot**: its planner is the installation's own assistant,
+the bot `default_bot` returns, which is the row the window's left column already opens with.
+
+**The roles the answers name.** Small team creates an Implementer (`worker`) and a Verifier
+(`reviewer`). Release squad creates the nine §7.15 lists: Supervisor (`coordinator`), Planner
+(`planner`), two workers, two reviewers, Support, Security, and an Integrator. `bots.role` stores the
+canonical role — an alias such as `supervisor` is stored as `coordinator` — and it is a **label**:
+nothing in the gate, the risk classes, or the container reads it. ADR 0028's sentence stays true.
+
+**The cap.** `squads` (migration `0117`) holds a squad's owner and name so the cap has rows to count.
+`squads::add` counts and inserts in one statement, so two writes racing cannot both become the fourth,
+and refuses in a sentence naming the cap and where it is set: three, from the `squad_cap` setting in
+the hub's settings table. The default is three, it is per user, and an administrator raises it there.
+
+**The toggles hide; they never delete.** Solo has squads, board, routines, shared workspace, lab, and
+integrations off; small team has squads and the board on; release squad has all six on; custom keeps
+what was chosen. Only the surfaces that exist are governed: the **squads** toggle is the bots column
+(and the phone layout's picker), and the **routines** toggle is the schedule list the right column
+draws. The other four are stored and shown in Settings and govern nothing, because no board, shared
+workspace, lab, or integration surface exists yet — hiding a page nobody built would claim a page
+exists. When those surfaces are built they read the answer a person already gave.
+
+**Promote, and collapse that refuses.** `profiles::promote` turns squads and the board on, marks the
+answer Custom because a person changed it, and creates or renames nothing: the planner keeps its row
+and its transcript. `profiles::collapse` refuses, in a sentence, because §7.15 allows a collapse only
+after a squad's open tasks are reassigned and this build has no board to reassign from; a collapse
+would strand work. The board slice replaces the refusal's body and does not remove the rule.
+
+**The window.** The wizard gained a third step with the four answers, defaulting to Solo, and the
+first-run body carries the answer (`profile`, absent for Solo) so the hub applies it before any window
+exists; `setup::check` validates it before the owner is written, so an unknown answer leaves the
+wizard open instead of a hub that is set up and unnamed. Settings gained **How you work**: the four
+answers as buttons, the six surfaces as switches, and the hub's sentence about what stayed. The left
+column's row moved into one `BotListItem` component so the solo drawing (one planner, no list, no
+**New bot**) and the squad drawing cannot drift apart.
+
+**What the evidence is.** Twelve profile tests and four squad tests in the store, five route tests,
+two setup tests, and one desktop test through the HTTP client the window uses. The names are in the register row. A Slint binding has no
+automated test, and this build does not claim one: `cargo build -p aerie-desktop` proves the markup
+compiles, and the calls the bindings make are the ones `crates/desktop/tests/first_run.rs` exercises.
+
+**What this deliberately leaves to the board slice.** The board itself, squad membership and
+assignment, the supervisor role actually held by a promoted planner, reassignment before a collapse,
+routines objects, the shared workspace surface, lab locks, connectors, an administrator hiding a
+profile from the wizard, and a window control for the cap and for promote/collapse. Each of them needs
+the board or the surface to exist before a rule about it can be more than a sentence.
 
 #### 7.49.277 What the footer is actually saying
 
@@ -12404,7 +12431,6 @@ already had.
 Evidence: `cargo test -p aerie-hub --lib privileges::tests::` (7), `tools::tests::` (24, three new),
 `workspace::tests::` (22, one new), `cargo test -p aerie-desktop --test session_grants --test bot_image
 --test privilege_card` (3), `cargo clippy -p aerie-hub -p aerie-store -p aerie-desktop --all-targets`.
-
 
 #### 7.49.275 A computer that is actually started
 
@@ -14057,7 +14083,6 @@ and no compiler is needed — then asserts that the guard refuses, names the pid
 escape hatch, ignores a process with no data directory, and passes once the process is gone. And the fix itself was
 tested the way it failed: a smoke run interrupted with `TERM` at sixty seconds now leaves nothing behind, which the
 guard confirms by exiting 0.
-
 
 #### 7.49.209 The track that no host could build
 

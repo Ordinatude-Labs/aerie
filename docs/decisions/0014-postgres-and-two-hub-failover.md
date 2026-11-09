@@ -90,6 +90,17 @@ right to act.**
    the reason: the file is a single-writer store and a lease in it that two processes cannot
    both reach is not a lease. The doctor says which mode a deployment is in.
 
+   **A note added on 2026-11-09, after the race was found.** The lease is taken *after* the store
+   is opened, so it stops a second hub from *serving* and cannot stop it from *migrating*. Two
+   openers of one fresh SQLite file both read an empty `_sqlx_migrations`, both apply migration 1,
+   and the loser exits with "table users already exists" about a database that is fine. What is
+   built is a process-wide mutex around a file store's open-and-migrate in
+   `crates/store/src/pool.rs`, which is where the race actually happens: the window starts its hub
+   on a thread and its own first-run helpers open the same store a moment later
+   (`crates/store/tests/two_openers.rs` is that race as a test). Two *processes* meeting at the same
+   instant are still not serialized — a lock file or an advisory lock in the store would be the fix,
+   and neither is built. It is written here rather than left to be discovered.
+
 ## What `Any` can carry
 
 Both limits below were measured against PostgreSQL 16 and `sqlx` 0.8.6 with `AnyPool`

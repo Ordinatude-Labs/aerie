@@ -22,7 +22,7 @@ pub const DEFAULT_NAME: &str = "Aerie";
 /// They used to be spelled out in four places, and a column added to the row and forgotten in one of
 /// them did not fail to compile: it panicked with `ColumnNotFound` the first time that read ran.
 const COLUMNS: &str = "id, name, model, instructions, enabled, permissions, image, computer_state, \
-     container_id, computer_started_at, color, workspace, network, network_hosts";
+     container_id, computer_started_at, color, workspace, network, network_hosts, role";
 
 /// One bot.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -63,6 +63,53 @@ pub struct Bot {
     /// It is a **preference**, not a grant: a bot in `full` still cannot do what the gate refuses, and
     /// turning it off leaves no permission behind.
     pub permissions: String,
+    /// One of [`ROLES`], or empty for a bot made without one (§7.15).
+    ///
+    /// A role is a **label**, not a grant: nothing about the gate, the risk classes, or the
+    /// container reads it. ADR 0028's sentence — a role never grants a capability — is what keeps
+    /// it that way, and ADR 0047 keeps the sentence.
+    pub role: String,
+}
+
+/// Every role §7.15 names.
+pub const ROLES: [&str; 7] = [
+    "coordinator",
+    "planner",
+    "worker",
+    "reviewer",
+    "support",
+    "security",
+    "integrator",
+];
+
+/// Returns the canonical role for a name or its §7.15 alias, or an error listing the roles.
+///
+/// The aliases are the software-domain words the plan gives each role — supervisor, analyst,
+/// implementer, verifier, connector — because those are the words a person picked from the wizard.
+/// They are stored as the role, so a job and a report do not have to know two vocabularies.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the name is neither a role nor an alias.
+pub fn parse_role(name: &str) -> Result<&'static str> {
+    let normalised = name.trim().to_ascii_lowercase();
+    let role = match normalised.as_str() {
+        "coordinator" | "supervisor" => "coordinator",
+        "planner" | "analyst" => "planner",
+        "worker" | "implementer" => "worker",
+        "reviewer" | "verifier" => "reviewer",
+        "support" => "support",
+        "security" => "security",
+        "integrator" | "connector" => "integrator",
+        _ => {
+            return Err(AerieError::Invalid(format!(
+                "{:?} is not a bot role; the roles are {}",
+                name.trim(),
+                ROLES.join(", ")
+            )));
+        }
+    };
+    Ok(role)
 }
 
 /// Checks the parts of a bot that do not need the database.
@@ -274,6 +321,38 @@ impl Bot {
     pub fn is_awake(&self) -> bool {
         self.computer == AWAKE
     }
+}
+
+/// Changes one bot's role.
+///
+/// The role is stored as the role and not as the alias: a supervisor is a coordinator, and one
+/// spelling is what lets a report and a job name the same thing. An empty role clears it.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a name that is not a role, and [`AerieError::NotFound`] when
+/// no such bot exists.
+pub async fn set_role(pool: &AnyPool, name: &str, role: &str) -> Result<()> {
+    let role = if role.trim().is_empty() {
+        ""
+    } else {
+        parse_role(role)?
+    };
+    let changed =
+        sqlx::query("UPDATE bots SET role = $2, updated_at = $3 WHERE name = $1 OR id = $1")
+            .bind(name.trim())
+            .bind(role)
+            .bind(now_unix())
+            .execute(pool)
+            .await?
+            .rows_affected();
+    if changed == 0 {
+        return Err(AerieError::NotFound(format!(
+            "no bot called {:?}",
+            name.trim()
+        )));
+    }
+    Ok(())
 }
 
 /// The computer is running, and a tool call can exec into it.
@@ -791,6 +870,7 @@ fn row_to_bot(row: &sqlx::any::AnyRow) -> Bot {
         workspace: row.get::<String, _>("workspace"),
         network: row.get::<String, _>("network"),
         network_hosts: row.get::<String, _>("network_hosts"),
+        role: row.get::<String, _>("role"),
     }
 }
 

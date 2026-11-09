@@ -44,6 +44,7 @@ pub mod onepassword;
 pub mod planner;
 pub mod poll;
 pub mod privileges;
+pub mod profile;
 pub mod prompt;
 pub mod provider;
 pub mod provider_config;

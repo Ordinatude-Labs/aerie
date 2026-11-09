@@ -215,6 +215,54 @@ component SetupOption inherits Rectangle {
     TouchArea { clicked => { root.chosen(); } }
 }
 
+// One row of the bots column. Drawn once, because the squads toggle shows either the whole list or
+// the one planner and the two drawings must not drift apart.
+component BotListItem inherits Rectangle {
+    in property <string> name;
+    in property <string> detail;
+    in property <image> icon;
+    in property <bool> selected;
+    in property <length> touch-target;
+    callback chosen();
+    callback icon-clicked();
+    height: touch-target;
+    border-radius: 8px;
+    background: selected ? #2b313b : transparent;
+    // The row selects the bot. It is declared before the contents so the icon's own TouchArea sits
+    // above it: a later sibling would swallow the click meant for the icon.
+    TouchArea { clicked => { root.chosen(); } }
+    HorizontalLayout {
+        alignment: center;
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 8px;
+        // The icon is the control: clicking it opens the panel that changes it, which is the one
+        // place a bot's colour lives.
+        Image {
+            source: root.icon;
+            width: 20px;
+            height: 30px;
+            TouchArea { clicked => { root.icon-clicked(); } }
+        }
+        VerticalLayout {
+            alignment: center;
+            vertical-stretch: 1;
+            spacing: 1px;
+            Text {
+                text: root.name;
+                color: root.selected ? #ffffff : #e8eaed;
+                font-size: 14px;
+            }
+            Text {
+                text: root.detail;
+                color: #6f7885;
+                font-size: 11px;
+                overflow: elide;
+            }
+        }
+    }
+}
+
 // Customize one bot. A modal rather than a page because it is about the bot you are looking at, and
 // because the left column is navigation: a colour chip that navigated away would lose the
 // conversation.
@@ -536,6 +584,8 @@ component Wizard inherits Rectangle {
     in-out property <string> team-mode;
     in-out property <string> team-name;
     in-out property <string> team-invite;
+    // "How do you work?" (§7.15). Solo is the default, and the profile the hub applies.
+    in-out property <string> profile;
     in-out property <[PanelRow]> summary;
 
     callback next();
@@ -561,15 +611,18 @@ component Wizard inherits Rectangle {
     property <bool> team-valid: team-mode == "skip"
         || (team-mode == "create" && !team-name.is-empty)
         || (team-mode == "join" && !team-invite.is-empty);
+    // The profile step is always valid: it has a default, and a person who does not care about the
+    // question gets Solo rather than a form that will not move.
     property <bool> step-valid:
         step == 0 ? name-valid :
         step == 1 ? owner-valid :
-        step == 2 ? models-valid :
-        step == 3 ? network-valid :
-        step == 4 ? team-valid : true;
-    property <bool> skippable: step == 2 || step == 3 || step == 4;
+        step == 2 ? true :
+        step == 3 ? models-valid :
+        step == 4 ? network-valid :
+        step == 5 ? team-valid : true;
+    property <bool> skippable: step == 2 || step == 3 || step == 4 || step == 5;
     property <string> next-label:
-        step == 5 ? (busy ? "Creating the installation…" : "Finish setup") : "Next";
+        step == 6 ? (busy ? "Creating the installation…" : "Finish setup") : "Next";
 
     background: #00000080;
 
@@ -683,8 +736,45 @@ component Wizard inherits Rectangle {
                             }
                         }
 
-                        // 3. Models.
+                        // 3. How you work. §7.15's one question, and the answer is a starting
+                        // configuration rather than a mode: every surface it turns on can be turned
+                        // off later, and every bot it creates is an ordinary bot.
                         if step == 2 : VerticalLayout {
+                            spacing: 8px;
+                            SetupOption {
+                                title: "Solo";
+                                detail: "One planner bot, and no board, routines, shared workspace, lab, or integrations. The default, and everything it leaves out can be added later.";
+                                selected: root.profile == "solo";
+                                chosen => { root.profile = "solo"; }
+                            }
+                            SetupOption {
+                                title: "Small team";
+                                detail: "An implementer and a verifier, with squads and a light task board on.";
+                                selected: root.profile == "small_team";
+                                chosen => { root.profile = "small_team"; }
+                            }
+                            SetupOption {
+                                title: "Release squad";
+                                detail: "A supervisor, a planner, two implementers, two verifiers, support, security, and an integrator; every surface on.";
+                                selected: root.profile == "release_squad";
+                                chosen => { root.profile = "release_squad"; }
+                            }
+                            SetupOption {
+                                title: "Custom";
+                                detail: "Start from what is set now and choose each surface in Settings.";
+                                selected: root.profile == "custom";
+                                chosen => { root.profile = "custom"; }
+                            }
+                            Text {
+                                text: "Bots are created through the same call a new bot uses, and changing this later never deletes one or its history.";
+                                color: #6f7885;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        // 4. Models.
+                        if step == 3 : VerticalLayout {
                             spacing: 8px;
                             SetupOption {
                                 title: "Use a model provider";
@@ -727,8 +817,8 @@ component Wizard inherits Rectangle {
                             }
                         }
 
-                        // 4. Network.
-                        if step == 3 : VerticalLayout {
+                        // 5. Network.
+                        if step == 4 : VerticalLayout {
                             spacing: 8px;
                             SetupOption {
                                 title: "Connect this hub to a Tailscale network";
@@ -817,8 +907,8 @@ component Wizard inherits Rectangle {
                             }
                         }
 
-                        // 5. Team.
-                        if step == 4 : VerticalLayout {
+                        // 6. Team.
+                        if step == 5 : VerticalLayout {
                             spacing: 8px;
                             SetupOption {
                                 title: "Create a team";
@@ -850,8 +940,8 @@ component Wizard inherits Rectangle {
                             }
                         }
 
-                        // 6. Summary.
-                        if step == 5 : VerticalLayout {
+                        // 7. Summary.
+                        if step == 6 : VerticalLayout {
                             spacing: 6px;
                             for row[idx] in root.summary : Rectangle {
                                 border-radius: 6px;
@@ -903,7 +993,7 @@ component Wizard inherits Rectangle {
                             text: root.next-label;
                             enabled: root.step-valid && !root.busy;
                             clicked => {
-                                if (root.step == 5) { root.finish(); } else { root.next(); }
+                                if (root.step == 6) { root.finish(); } else { root.next(); }
                             }
                         }
                     }
@@ -944,6 +1034,23 @@ export component AppWindow inherits Window {
     in-out property <string> form-name: "Aerie";
     // A new bot's name, typed in the left column.
     in-out property <string> form-bot-name: "";
+
+    // What the usage profile lets the window draw (§7.15). A toggle hides a surface; it never
+    // deletes the rows behind it. `squads-on` is the bot list and the squad surfaces, and
+    // `routines-on` is the schedule list — the two surfaces the toggles govern today.
+    in-out property <bool> squads-on: true;
+    in-out property <bool> routines-on: true;
+    // The answer as the hub stores it, and the Custom toggles Settings shows.
+    in-out property <string> profile-name: "solo";
+    in-out property <bool> profile-squads: false;
+    in-out property <bool> profile-board: false;
+    in-out property <bool> profile-routines: false;
+    in-out property <bool> profile-workspace: false;
+    in-out property <bool> profile-lab: false;
+    in-out property <bool> profile-integrations: false;
+    in-out property <string> profile-message: "";
+    callback profile-chosen(name: string);
+    callback profile-toggle(surface: string, on: bool);
 
     callback rename(name: string);
 
@@ -1161,20 +1268,24 @@ export component AppWindow inherits Window {
     in-out property <string> setup-team-mode: "skip";
     in-out property <string> setup-team-name: "";
     in-out property <string> setup-team-invite: "";
+    // The answer to "How do you work?" (§7.15). Solo is the default product: one planner.
+    in-out property <string> setup-profile: "solo";
     in-out property <[PanelRow]> setup-summary: [];
     in-out property <image> setup-code-qr;
     in-out property <string> setup-code-text: "";
     in-out property <[string]> wizard-titles: [
         "Set up " + root.app-name,
         "Your account",
+        "How do you work?",
         "Where models come from",
         "Reaching other machines",
         "A team",
         "Ready"
     ];
     in-out property <[string]> wizard-helpers: [
-        "This hub has no owner yet. Six short steps; nothing here needs the internet, and the optional steps can be skipped.",
+        "This hub has no owner yet. Seven short steps; nothing here needs the internet, and the optional steps can be skipped.",
         "This is the owner of the installation. The password is hashed by the hub and never shown again.",
+        "The answer sets the bots that exist and the surfaces the window draws. It is a template: nothing is locked in, and Settings changes it later.",
         "Chat is stored on this machine either way. Without a provider nothing answers.",
         "Aerie can read a network Tailscale has already made and paste you the key that joins one. It cannot create a network, and it cannot join this machine to one for you.",
         "A team is who shares a vault and whose machines can reach each other.",
@@ -1243,7 +1354,9 @@ export component AppWindow inherits Window {
 
                 Rectangle { horizontal-stretch: 1; }
 
-                if compact && !root.settings-open : ComboBox {
+                // The picker is the bot list in the phone layout, so the squads toggle governs it
+                // the same way it governs the column: off is one planner, and no list to pick from.
+                if compact && !root.settings-open && root.squads-on : ComboBox {
                     model: root.bot-names;
                     current-index <=> root.bot-index;
                     width: 180px;
@@ -1385,6 +1498,94 @@ export component AppWindow inherits Window {
                 }
                 Text {
                     text: "Master key: " + root.key-method;
+                    color: #9aa4b2;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+
+                Rectangle { height: 8px; }
+
+                // How you work (§7.15). The answer is a template and not a mode: the buttons copy a
+                // starting configuration, and the switches below choose surfaces one at a time. A
+                // surface switched off hides its page and deletes nothing.
+                Text { text: "How you work"; color: #e8eaed; font-size: 18px; }
+                Text {
+                    text: "The answer sets which bots exist and which surfaces the window draws. Changing it never deletes a bot or its history.";
+                    color: #9aa4b2;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Button {
+                        text: "Solo";
+                        clicked => { root.profile-chosen("solo"); }
+                    }
+                    Button {
+                        text: "Small team";
+                        clicked => { root.profile-chosen("small_team"); }
+                    }
+                    Button {
+                        text: "Release squad";
+                        clicked => { root.profile-chosen("release_squad"); }
+                    }
+                    Button {
+                        text: "Custom";
+                        clicked => { root.profile-chosen("custom"); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Text {
+                        text: "now: " + root.profile-name;
+                        color: #6f7885;
+                        font-size: 11px;
+                    }
+                }
+                // The six surfaces §7.15 names. Changing one is the Custom answer, so the switches
+                // are how a person chooses each feature without a second vocabulary.
+                HorizontalLayout {
+                    spacing: 12px;
+                    squads-box := CheckBox {
+                        text: "Squads";
+                        checked: root.profile-squads;
+                        toggled => { root.profile-toggle("squads", squads-box.checked); }
+                    }
+                    board-box := CheckBox {
+                        text: "Board";
+                        checked: root.profile-board;
+                        toggled => { root.profile-toggle("board", board-box.checked); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                HorizontalLayout {
+                    spacing: 12px;
+                    routines-box := CheckBox {
+                        text: "Routines";
+                        checked: root.profile-routines;
+                        toggled => { root.profile-toggle("routines", routines-box.checked); }
+                    }
+                    workspace-box := CheckBox {
+                        text: "Shared workspace";
+                        checked: root.profile-workspace;
+                        toggled => { root.profile-toggle("workspace", workspace-box.checked); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                HorizontalLayout {
+                    spacing: 12px;
+                    lab-box := CheckBox {
+                        text: "Lab";
+                        checked: root.profile-lab;
+                        toggled => { root.profile-toggle("lab", lab-box.checked); }
+                    }
+                    integrations-box := CheckBox {
+                        text: "Integrations";
+                        checked: root.profile-integrations;
+                        toggled => { root.profile-toggle("integrations", integrations-box.checked); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                if root.profile-message != "" : Text {
+                    text: root.profile-message;
                     color: #9aa4b2;
                     font-size: 13px;
                     wrap: word-wrap;
@@ -1956,53 +2157,25 @@ export component AppWindow inherits Window {
 
                     Rectangle { height: 6px; }
 
-                    for bot[idx] in root.bots : Rectangle {
-                        height: root.touch-target;
-                        border-radius: 8px;
-                        background: idx == root.bot-index ? #2b313b : transparent;
-                        // The row selects the bot. It is declared before the contents so the icon's
-                        // own TouchArea sits above it: a later sibling would swallow the click
-                        // meant for the icon.
-                        TouchArea {
-                            clicked => { root.bot-chosen(idx); }
-                        }
-                        HorizontalLayout {
-                            alignment: center;
-                            padding-left: 8px;
-                            padding-right: 8px;
-                            spacing: 8px;
-                            // The icon is the control: clicking it opens the panel that changes it,
-                            // which is the one place a bot's colour lives.
-                            Image {
-                                source: bot.icon;
-                                width: 20px;
-                                height: 30px;
-                                TouchArea {
-                                    clicked => { root.bot-icon-clicked(idx); }
-                                }
-                            }
-                            VerticalLayout {
-                                alignment: center;
-                                vertical-stretch: 1;
-                                spacing: 1px;
-                                Text {
-                                    text: bot.name;
-                                    color: idx == root.bot-index ? #ffffff : #e8eaed;
-                                    font-size: 14px;
-                                }
-                                Text {
-                                    text: bot.detail;
-                                    color: #6f7885;
-                                    font-size: 11px;
-                                    overflow: elide;
-                                }
-                            }
-                        }
+                    // Squads off is the Solo product: one bot, drawn on its own, and no list of
+                    // others to choose between. Nothing is deleted — a bot the profile does not
+                    // name is still a row, and turning squads on draws it again.
+                    for bot[idx] in root.bots : BotListItem {
+                        // With squads off only the bot the conversation is held with is drawn; the
+                        // rest keep their rows and their history.
+                        visible: root.squads-on || idx == root.bot-index;
+                        name: bot.name;
+                        detail: bot.detail;
+                        icon: bot.icon;
+                        selected: idx == root.bot-index;
+                        touch-target: root.touch-target;
+                        chosen => { root.bot-chosen(idx); }
+                        icon-clicked => { root.bot-icon-clicked(idx); }
                     }
 
                     Rectangle { vertical-stretch: 1; }
 
-                    LineEdit {
+                    if root.squads-on : LineEdit {
                         text <=> root.form-bot-name;
                         min-height: root.field-height;
                         placeholder-text: "New bot";
@@ -2012,6 +2185,12 @@ export component AppWindow inherits Window {
                                 root.form-bot-name = "";
                             }
                         }
+                    }
+                    if !root.squads-on : Text {
+                        text: "One planner. Settings → How you work adds a squad.";
+                        color: #6f7885;
+                        font-size: 11px;
+                        wrap: word-wrap;
                     }
                 }
             }
@@ -2395,8 +2574,9 @@ export component AppWindow inherits Window {
 
                     // What is coming up: the bot's schedules, with a switch on each. The list is
                     // drawn here rather than in a Panel because a panel's rows are text and this is
-                    // a control.
-                    if root.schedule-rows.length > 0 : VerticalLayout {
+                    // a control. Routines off hides the list and stops nothing: the schedules keep
+                    // their rows and their runs.
+                    if root.routines-on && root.schedule-rows.length > 0 : VerticalLayout {
                         spacing: 6px;
                         Text {
                             text: "UPCOMING";
@@ -2612,6 +2792,7 @@ export component AppWindow inherits Window {
         team-mode <=> root.setup-team-mode;
         team-name <=> root.setup-team-name;
         team-invite <=> root.setup-team-invite;
+        profile <=> root.setup-profile;
         summary <=> root.setup-summary;
         next => { root.setup-next(); }
         back => { root.setup-back(); }

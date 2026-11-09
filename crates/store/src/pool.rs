@@ -18,6 +18,26 @@ pub static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 /// the schema and a migration cannot be added to one dialect alone.
 pub static MIGRATIONS_POSTGRES: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/postgres");
 
+/// One migration at a time, per process.
+///
+/// SQLite has no advisory lock in `sqlx`'s migrator. Two connections that open the same fresh file at
+/// the same moment both read an empty `_sqlx_migrations`, both apply migration 1, and the loser dies
+/// with "table users already exists" — a half-migrated impression about a database that is fine. The
+/// window makes this ordinary rather than exotic: it starts its hub on a thread that opens the store,
+/// and its own first-run helpers open the same store a moment later.
+///
+/// The guard is process-wide and covers a **file** database only. An in-memory store is private to its
+/// connection and cannot race anybody, and PostgreSQL's migrator takes its own advisory lock. Two
+/// *processes* are still not serialized by this: the hub lease is what stops a second hub, and the
+/// lease is taken after the store is open, so a second process can still meet the same window. That
+/// is written down in `docs/operations/backup-and-restore.md` rather than hidden.
+static MIGRATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Returns true when a URL is a file database that two openers could race over.
+fn is_shared_file(url: &str) -> bool {
+    url.starts_with("sqlite:") && !url.contains(":memory:") && !url.contains("mode=memory")
+}
+
 /// The dialect this process talks to.
 ///
 /// A process has one database: the hub is one store and one data directory. A few
@@ -105,6 +125,13 @@ impl Store {
     /// driver matches its scheme, or when a migration fails.
     pub async fn open_url(url: &str, max_connections: u32) -> Result<Self> {
         sqlx::any::install_default_drivers();
+        // Held across the connect as well as the migration: a second opener that read the schema
+        // between the first one's rows and its tables would be the same failure in a different place.
+        let _one_at_a_time = if is_shared_file(url) {
+            Some(MIGRATE.lock().await)
+        } else {
+            None
+        };
         let dialect = Dialect::of(url);
         let options = AnyConnectOptions::from_str(url)
             .map_err(|e| AerieError::Storage(format!("bad database URL: {e}")))?;
