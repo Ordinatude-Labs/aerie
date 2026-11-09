@@ -51,6 +51,7 @@ pub mod prompt;
 pub mod provider;
 pub mod provider_config;
 pub mod route;
+pub mod routine;
 pub mod scheduler;
 pub mod secret_leases;
 pub mod secret_provider;

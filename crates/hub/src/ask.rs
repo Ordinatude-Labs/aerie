@@ -129,7 +129,7 @@ pub async fn ask(
 ///
 /// A failed read yields the default value for that fact and a warning, so the
 /// turn continues with the facts that the hub can read.
-async fn facts(pool: &AnyPool) -> crate::prompt::Facts {
+pub(crate) async fn facts(pool: &AnyPool) -> crate::prompt::Facts {
     let machines = match jobs::list_machines(pool).await {
         Ok(rows) => {
             let active = rows.iter().filter(|row| row.status == "active").count();

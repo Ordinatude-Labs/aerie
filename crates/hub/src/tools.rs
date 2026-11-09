@@ -2023,20 +2023,29 @@ impl Admin {
 /// provider, a key, or a socket.
 #[allow(async_fn_in_trait)]
 pub trait Asker {
-    /// Sends the conversation and returns what the model said.
-    async fn ask(&self, config: &aerie_llm::Config, messages: &[ChatMessage]) -> Result<Assistant>;
+    /// Sends the conversation and returns what the model said, with what it cost.
+    ///
+    /// The usage is part of the answer because a caller with a spend cap has no other way to see
+    /// it: the provider reports tokens per call, and a loop that dropped the figure left `api`'s
+    /// turn saying it "does not add up what the provider reported". A routine's cap is compared
+    /// with this number, so the number has to come through the same call that spent it.
+    async fn ask(
+        &self,
+        config: &aerie_llm::Config,
+        messages: &[ChatMessage],
+    ) -> Result<(Assistant, aerie_llm::TokenUsage)>;
 }
 
 /// The real asker: the OpenAI-compatible client.
 pub struct Provider;
 
 impl Asker for Provider {
-    async fn ask(&self, config: &aerie_llm::Config, messages: &[ChatMessage]) -> Result<Assistant> {
-        Ok(
-            aerie_llm::client::complete_with_tool_calls(config, messages)
-                .await?
-                .0,
-        )
+    async fn ask(
+        &self,
+        config: &aerie_llm::Config,
+        messages: &[ChatMessage],
+    ) -> Result<(Assistant, aerie_llm::TokenUsage)> {
+        aerie_llm::client::complete_with_tool_calls(config, messages).await
     }
 }
 
@@ -2136,7 +2145,7 @@ impl<E: Executor> Loop<'_, E> {
                 )));
             }
             turn.turns += 1;
-            let assistant = asker.ask(self.config, &messages).await?;
+            let (assistant, _usage) = asker.ask(self.config, &messages).await?;
             // The assistant's own message is appended before its results: a provider that re-reads the
             // conversation needs the request and the answer in the order they happened, and a tool
             // message with no request before it is a message no provider will accept.
@@ -2239,21 +2248,24 @@ mod tests {
             &self,
             _config: &aerie_llm::Config,
             messages: &[ChatMessage],
-        ) -> Result<Assistant> {
+        ) -> Result<(Assistant, aerie_llm::TokenUsage)> {
             self.seen.lock().unwrap().push(messages.to_vec());
             let mut answers = self.answers.lock().unwrap();
             if answers.is_empty() {
                 // A model that keeps asking forever is what the turn cap is for.
-                return Ok(Assistant {
-                    content: String::new(),
-                    tool_calls: vec![ToolCall {
-                        id: "again".to_owned(),
-                        name: "read_file".to_owned(),
-                        arguments: "{}".to_owned(),
-                    }],
-                });
+                return Ok((
+                    Assistant {
+                        content: String::new(),
+                        tool_calls: vec![ToolCall {
+                            id: "again".to_owned(),
+                            name: "read_file".to_owned(),
+                            arguments: "{}".to_owned(),
+                        }],
+                    },
+                    aerie_llm::TokenUsage::default(),
+                ));
             }
-            Ok(answers.remove(0))
+            Ok((answers.remove(0), aerie_llm::TokenUsage::default()))
         }
     }
 

@@ -1,0 +1,976 @@
+//! Firing a routine: the assistant, with instructions, inside its own loop.
+//!
+//! A schedule fires a **job**. A routine fires **the assistant**: this module puts the routine's
+//! prompt and scope in front of the model and runs the turn through [`crate::tools::Loop`] — the
+//! same loop a person's conversation uses, with the same catalogue, the same `Gate`, and the same
+//! risk classes. Nothing here approves anything, and nothing here invents a second executor.
+//!
+//! Four properties are code, because each one is a promise §7.15 makes:
+//!
+//!   * **Read-only by default.** With no declared write, only [`READ_TOOLS`] are offered, and the
+//!     executor refuses any other name before it reaches the machine. A declared write changes
+//!     nothing about how permission is decided: the full catalogue runs through the ordinary
+//!     `Gate`, so an R2 or R3 action raises the same card a person's turn raises, and an unanswered
+//!     card is a refusal.
+//!   * **One run per window.** [`fire`] claims the run under its idempotency key before the model
+//!     is called; a second tick for the same window claims nothing.
+//!   * **The cap is on spend.** [`Metered`] prices each provider call from the provider's own
+//!     reported usage with [`aerie_store::prices::cost_micros`], refuses the next call when the cap
+//!     is reached, and withholds a reply that would pass the cap. A call whose model has no price is
+//!     refused rather than run uncapped.
+//!   * **Two failures pause and alert.** A failed run counts against the routine; the second in a
+//!     row pauses its schedule row and sends the person a notification through the existing path.
+
+use std::sync::atomic::{AtomicI64, Ordering};
+
+use aerie_core::{AerieError, Result, now_unix};
+use aerie_llm::{Assistant, ChatMessage, TokenUsage, ToolCall, ToolSpec};
+use sqlx::AnyPool;
+
+use crate::tools::{Asker, Executor, Gate, Loop, Outcome};
+use crate::transport::HubContext;
+
+/// How many runs in a row may fail before a routine pauses itself. §7.15 says two.
+pub const FAILURES_BEFORE_PAUSE: i64 = 2;
+
+/// The tools a read-only routine may be offered.
+///
+/// `run` is deliberately absent. A shell command is read-only or not *per command*, and this build
+/// has no way to show that a particular argv writes; offering it and hoping would make "read-only"
+/// a word in a comment. A routine that needs a command declares a write, and then runs through the
+/// ordinary gate like any other turn.
+pub const READ_TOOLS: [&str; 5] = [
+    "read_file",
+    "list_files",
+    "recall",
+    "read_messages",
+    "schedule_list",
+];
+
+/// Returns the catalogue one run is offered.
+///
+/// The list the model is shown and the list the loop accepts are the same list, as
+/// [`crate::tools::Loop`] requires.
+#[must_use]
+pub fn catalogue_for(write: bool) -> Vec<ToolSpec> {
+    let all = crate::tools::catalogue();
+    if write {
+        return all;
+    }
+    all.into_iter()
+        .filter(|tool| READ_TOOLS.contains(&tool.name.as_str()))
+        .collect()
+}
+
+/// Runs one turn through the assistant's loop. The result is what the run record stores.
+struct Output {
+    /// `done`, `failed`, or `refused`.
+    state: String,
+    /// Tokens the provider reported, input and output together.
+    tokens: i64,
+    /// What those tokens cost under the price table, in micro-units.
+    cost_micros: i64,
+    /// The calls the loop made, as JSON.
+    actions: String,
+    /// The assistant's final words.
+    result: String,
+    /// Why the run failed, when it did.
+    error: String,
+}
+
+/// Prices one provider call and refuses it when the cap is already reached.
+///
+/// The test is before the call as well as after it, because the tokens that pass a cap are the ones
+/// the call is about to spend. A reply that would take the run past the cap is withheld and the run
+/// fails: a routine that overspent and reported success would be a cap in name only.
+fn charge(spent: &AtomicI64, micros: i64, cap: i64) -> std::result::Result<i64, String> {
+    let total = spent.fetch_add(micros, Ordering::SeqCst) + micros;
+    if total > cap {
+        return Err(format!(
+            "this run reached its cap of {cap} micro-units (spent {total}); the reply was withheld \
+             and nothing further is run"
+        ));
+    }
+    Ok(total)
+}
+
+/// The real asker, with a meter.
+struct Metered<'a> {
+    pool: &'a AnyPool,
+    provider_id: &'a str,
+    model: &'a str,
+    cap: i64,
+    spent: AtomicI64,
+    tokens: AtomicI64,
+}
+
+impl Asker for Metered<'_> {
+    async fn ask(
+        &self,
+        config: &aerie_llm::Config,
+        messages: &[ChatMessage],
+    ) -> Result<(Assistant, TokenUsage)> {
+        if self.spent.load(Ordering::SeqCst) >= self.cap {
+            return Err(AerieError::PolicyDenied(format!(
+                "this run reached its cap of {} micro-units before the next call",
+                self.cap
+            )));
+        }
+        let (assistant, usage) =
+            aerie_llm::client::complete_with_tool_calls(config, messages).await?;
+        let input = i64::try_from(usage.input_tokens).unwrap_or(i64::MAX);
+        let output = i64::try_from(usage.output_tokens).unwrap_or(i64::MAX);
+        let Some(micros) = aerie_store::prices::cost_micros(
+            self.pool,
+            self.provider_id,
+            self.model,
+            input,
+            output,
+        )
+        .await?
+        else {
+            // The brief's honest fallback: a cap that cannot see a number cannot cap anything. The
+            // provider's reply is withheld rather than run uncapped.
+            return Err(AerieError::PolicyDenied(format!(
+                "the model {model} has no price on this hub, so this routine's cap of {} micro-units \
+                 cannot be applied and the run is refused; add a price or choose a priced model",
+                self.cap,
+                model = self.model
+            )));
+        };
+        charge(&self.spent, micros, self.cap).map_err(AerieError::PolicyDenied)?;
+        self.tokens
+            .fetch_add(input.saturating_add(output), Ordering::SeqCst);
+        Ok((assistant, usage))
+    }
+}
+
+/// An executor that refuses a write the routine did not declare.
+///
+/// It runs *before* the gate and instead of it: a read-only routine never reaches a machine, so it
+/// never raises a card. A declared write delegates to [`crate::tools::Admin`], whose gate is the
+/// ordinary one.
+struct Guarded<'a> {
+    admin: &'a crate::tools::Admin,
+    write: bool,
+}
+
+impl Executor for Guarded<'_> {
+    async fn run(&self, call: &ToolCall) -> Outcome {
+        if !self.write && !READ_TOOLS.contains(&call.name.as_str()) {
+            return Outcome::refused(format!(
+                "{} is not a read tool and this routine is read-only; declare a write on the \
+                 routine to run it through the ordinary approval",
+                call.name
+            ));
+        }
+        Executor::run(self.admin, call).await
+    }
+}
+
+/// Fires one routine for one planned window.
+///
+/// Returns the run's identifier, or `None` when this window was already claimed. A failure is
+/// recorded on the run and counted against the routine; it is returned as `Ok` because one failed
+/// routine must not stop the scheduler's other rows.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the run record cannot be written.
+pub async fn fire(
+    context: &std::sync::Arc<HubContext>,
+    schedule: &aerie_store::schedules::Schedule,
+    routine: &aerie_store::routines::Routine,
+) -> Result<Option<String>> {
+    let pool = context.store.pool();
+    let now = now_unix();
+    let Some(run) =
+        aerie_store::routines::start_run(pool, &routine.id, schedule.next_run_at, now).await?
+    else {
+        // The window was claimed by an earlier tick. Nothing is called, nothing is recorded.
+        return Ok(None);
+    };
+    let output = match turn(context, routine).await {
+        Ok(output) => output,
+        Err(error) => Output {
+            state: "failed".to_owned(),
+            tokens: 0,
+            cost_micros: 0,
+            actions: "[]".to_owned(),
+            result: String::new(),
+            error: error.message().to_owned(),
+        },
+    };
+    let done = output.state == "done";
+    aerie_store::routines::finish_run(
+        pool,
+        &run.id,
+        &aerie_store::routines::Ending {
+            state: &output.state,
+            tokens: output.tokens,
+            cost_micros: output.cost_micros,
+            actions: &output.actions,
+            result: &output.result,
+            error: &output.error,
+            now: now_unix(),
+        },
+    )
+    .await?;
+    let failures = aerie_store::routines::record_outcome(pool, &routine.id, done).await?;
+    write_output(context, routine, &run.id, &output).await;
+    if !done && failures >= FAILURES_BEFORE_PAUSE && schedule.state == "active" {
+        aerie_store::schedules::set_state(
+            pool,
+            &aerie_store::routines::schedule_name(&routine.name),
+            "paused",
+            schedule.next_run_at,
+        )
+        .await?;
+        alert(pool, routine, failures).await?;
+    }
+    Ok(Some(run.id))
+}
+
+/// Runs the model turn and delivers what it produced.
+async fn turn(
+    context: &std::sync::Arc<HubContext>,
+    routine: &aerie_store::routines::Routine,
+) -> Result<Output> {
+    let pool = context.store.pool();
+    let bot = aerie_store::bots::resolve(pool, &routine.bot).await?;
+    // The assistant's tools run on a machine, so a routine with nowhere to run fails in a sentence
+    // rather than pretending the read happened. This is the same rule the tool turn follows.
+    let machine = crate::dispatch::targets(pool, Some(&context.registry))
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            AerieError::Config(
+                "no machine is connected, so this routine's assistant has nowhere to read from"
+                    .to_owned(),
+            )
+        })?;
+    let workspace = aerie_store::bots::workspace_path(&context.data_dir.join("workspaces"), &bot);
+    if !context.data_dir.as_os_str().is_empty() {
+        tokio::fs::create_dir_all(&workspace)
+            .await
+            .map_err(|e| AerieError::Storage(format!("the bot's workspace: {e}")))?;
+    }
+    let day = crate::cli::utc_day(now_unix());
+    let limits = aerie_store::routing::limits_for(&routine.prompt);
+    let routed = crate::route::choose(
+        pool,
+        &context.data_dir,
+        &routine.owner,
+        aerie_store::grants::Purpose::General,
+        &day,
+        &limits,
+    )
+    .await?;
+    let write = !routine.write_scope.is_empty();
+    let tools = catalogue_for(write);
+    // The credential is not clonable and does not need to be: the routed configuration is moved,
+    // and only the model name and the provider row are read beside it.
+    let model = routed.choice.model.clone();
+    let provider_id = routed.provider.id.clone();
+    let mut config = routed.config;
+    config.tools = tools.clone();
+    let metered = Metered {
+        pool,
+        provider_id: &provider_id,
+        model: &model,
+        cap: routine.budget_micros,
+        spent: AtomicI64::new(0),
+        tokens: AtomicI64::new(0),
+    };
+    let admin = crate::tools::Admin {
+        data_dir: context.data_dir.clone(),
+        machine: machine.id.clone(),
+        workspace,
+        image: bot.image.clone(),
+        network: aerie_store::bots::network_policy(&bot).to_owned(),
+        // The same gate a person's turn uses, and no second one. A read-only routine's tools never
+        // consult it; a declared write does, exactly as a conversation would.
+        gate: Some(Gate {
+            subject: bot.name.clone(),
+            pool: pool.clone(),
+            patience: std::time::Duration::from_secs(crate::api::CARD_WAIT_SECS),
+        }),
+        memory: false,
+        consent: std::time::Duration::from_secs(crate::api::CARD_WAIT_SECS),
+        timeout: std::time::Duration::from_secs(crate::api::TOOL_TIMEOUT_SECS),
+    };
+    let executor = Guarded {
+        admin: &admin,
+        write,
+    };
+    let loop_ = Loop {
+        config: &config,
+        tools,
+        executor,
+        pool: Some(pool),
+    };
+    let facts = crate::ask::facts(pool).await;
+    let system = format!(
+        "{}\n\n{}",
+        crate::prompt::system(&facts),
+        instructions(routine)
+    );
+    let messages = vec![
+        ChatMessage::System { content: system },
+        ChatMessage::User {
+            content: routine.prompt.clone(),
+        },
+    ];
+    let turn = loop_.run_with(&metered, messages).await?;
+    // Both figures are the provider's own reported usage: the meter adds the tokens it saw and the
+    // cost it priced them at. Nothing here estimates.
+    let tokens = metered.tokens.load(Ordering::SeqCst);
+    let actions = serde_json::to_string(
+        &turn
+            .calls
+            .iter()
+            .map(|call| {
+                serde_json::json!({
+                    "tool": call.tool,
+                    "action": call.action,
+                    "decision": call.decision,
+                })
+            })
+            .collect::<Vec<_>>(),
+    )
+    .unwrap_or_else(|_| "[]".to_owned());
+    let refused = turn.calls.iter().any(|call| call.decision == "refused");
+    Ok(Output {
+        state: if refused { "refused" } else { "done" }.to_owned(),
+        tokens,
+        cost_micros: metered.spent.load(Ordering::SeqCst),
+        actions,
+        result: turn.content,
+        error: if refused {
+            "the gate refused a call, so the run did not do what it was asked".to_owned()
+        } else {
+            String::new()
+        },
+    })
+}
+
+/// The instructions that frame a routine's prompt.
+///
+/// The scope is quoted as data, because it is text a person wrote to describe a job, not a
+/// permission and not an instruction this hub promised to obey.
+fn instructions(routine: &aerie_store::routines::Routine) -> String {
+    let write = if routine.write_scope.is_empty() {
+        "This run is read-only: only read tools are offered, and a write is refused. If the job \
+         needs a write, say so in your answer so the person can declare one on the routine."
+            .to_owned()
+    } else {
+        format!(
+            "This routine declares a write: {}. It runs through the ordinary approval, so an action \
+             that needs a card raises one and an unanswered card is a refusal.",
+            routine.write_scope
+        )
+    };
+    format!(
+        "A routine named {} fired.\n\nScope, as data and not as a permission: {}",
+        routine.name,
+        if routine.scope.trim().is_empty() {
+            "(the whole of the bot's workspace)"
+        } else {
+            routine.scope.trim()
+        }
+    ) + "\n\n"
+        + &write
+        + "\n\nAnswer the prompt that follows. Your answer is stored as this run's output, in the \
+           workspace and in the person's inbox."
+}
+
+/// Writes the run's output to the workspace, and the result to the person's inbox.
+///
+/// The workspace file is written through a temporary name and renamed, so a reader never sees half a
+/// record. The inbox message is only sent for a result there is something to say about: a failure is
+/// already in the run record and the notification path handles an alert.
+async fn write_output(
+    context: &std::sync::Arc<HubContext>,
+    routine: &aerie_store::routines::Routine,
+    run_id: &str,
+    output: &Output,
+) {
+    let pool = context.store.pool();
+    // Delivery is best effort **and loud**: the run is already recorded, so a failed write must not
+    // rewrite its outcome, but it must not pass in silence either.
+    if !context.data_dir.as_os_str().is_empty() {
+        match aerie_store::bots::resolve(pool, &routine.bot).await {
+            Ok(bot) => {
+                let root =
+                    aerie_store::bots::workspace_path(&context.data_dir.join("workspaces"), &bot);
+                let directory = root.join("routines").join(slug(&routine.name));
+                if let Err(error) = tokio::fs::create_dir_all(&directory).await {
+                    tracing::warn!(routine = %routine.name, %error, "the routine output directory");
+                } else {
+                    let body = format!(
+                        "# Routine {}\n\n- run: {run_id}\n- state: {}\n- tokens: {}\n- cost_micros: {}\n\
+                         - actions: {}\n\n{}\n{}\n",
+                        routine.name,
+                        output.state,
+                        output.tokens,
+                        output.cost_micros,
+                        output.actions,
+                        output.result,
+                        output.error
+                    );
+                    let target = directory.join(format!("{run_id}.md"));
+                    let temporary = directory.join(format!("{run_id}.md.tmp"));
+                    match tokio::fs::write(&temporary, body).await {
+                        Ok(()) => {
+                            if let Err(error) = tokio::fs::rename(&temporary, &target).await {
+                                tracing::warn!(
+                                    routine = %routine.name,
+                                    %error,
+                                    "the routine output rename"
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                routine = %routine.name,
+                                %error,
+                                "the routine output write"
+                            );
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::warn!(routine = %routine.name, %error, "the routine's bot is missing");
+            }
+        }
+    }
+    if output.state == "done" && !output.result.trim().is_empty() {
+        let body = truncate(&output.result, aerie_store::mailbox::MAX_BODY_BYTES);
+        let message_id = uuid::Uuid::new_v4().to_string();
+        let thread_id = message_id.clone();
+        if let Err(error) = aerie_store::mailbox::send(
+            pool,
+            &aerie_store::mailbox::New {
+                message_id: &message_id,
+                thread_id: &thread_id,
+                from: &routine.name,
+                to: aerie_store::mailbox::HUMAN,
+                kind: "inform",
+                priority: "normal",
+                reply_to: None,
+                correlation_id: Some(run_id),
+                origin: aerie_store::mailbox::Origin::System,
+                deadline: None,
+                ttl: None,
+                visibility: "human_visible",
+                body: &body,
+                attachments: &[],
+            },
+        )
+        .await
+        {
+            tracing::warn!(routine = %routine.name, %error, "the routine's inbox message");
+        }
+    }
+}
+
+/// The loopback path the window reads routines from and asks them to act.
+pub const PATH: &str = "/routines";
+
+/// Answers the window's routine surface.
+///
+/// The usage profile's `routines` toggle governs this surface and nothing else: with it off the
+/// answer carries no rows and says so, because a surface that drew routines while the profile said
+/// "hide them" would be the profile lying. The rows are still in the store — a toggle hides, and
+/// never deletes.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for an action this route does not serve, and
+/// [`AerieError::Storage`] when a row cannot be read or written.
+pub async fn answer(pool: &AnyPool, body: Option<&[u8]>) -> Result<crate::admin_api::Answer> {
+    let profile = aerie_store::profiles::current(pool).await?;
+    if let Some(body) = body {
+        let Ok(request) = serde_json::from_slice::<Request>(body) else {
+            return Err(AerieError::Invalid(
+                "the body is not a routine action: it needs a name and an action".to_owned(),
+            ));
+        };
+        let name = request.name.trim();
+        if name.is_empty() {
+            return Err(AerieError::Invalid("the body names no routine".to_owned()));
+        }
+        match request.action.trim() {
+            // Pause and resume need no next time from the caller: a pause keeps the stored window,
+            // and a resume reads its next one from the engine, exactly as the command line does.
+            "pause" => {
+                aerie_store::routines::set_state(pool, name, "paused", 0).await?;
+            }
+            "resume" => {
+                let routine = aerie_store::routines::get(pool, name).await?;
+                let schedule = aerie_store::schedules::get(pool, &routine.schedule_id).await?;
+                let next = crate::scheduler::next_window(&schedule, now_unix())?;
+                aerie_store::routines::set_state(pool, name, "active", next).await?;
+            }
+            "run-now" => {
+                aerie_store::routines::run_now(pool, name).await?;
+            }
+            other => {
+                return Err(AerieError::Invalid(format!(
+                    "{other} is not a routine action; use pause, resume, or run-now"
+                )));
+            }
+        }
+    }
+    let mut rows = Vec::new();
+    if profile.routines {
+        for routine in aerie_store::routines::list(pool).await? {
+            let schedule = aerie_store::schedules::get(pool, &routine.schedule_id).await?;
+            let last = aerie_store::routines::runs(pool, &routine.id, 1).await?;
+            rows.push(serde_json::json!({
+                "id": routine.id,
+                "name": routine.name,
+                "bot": routine.bot,
+                "prompt": routine.prompt,
+                "scope": routine.scope,
+                "write_scope": routine.write_scope,
+                "read_only": routine.write_scope.trim().is_empty(),
+                "budget_micros": routine.budget_micros,
+                "failures": routine.failures,
+                "state": schedule.state,
+                "next_run_at": schedule.next_run_at,
+                "spec": match &schedule.spec {
+                    aerie_store::schedules::Spec::Every { interval_secs } => {
+                        format!("every {interval_secs}s")
+                    }
+                    aerie_store::schedules::Spec::Cron { text, timezone } => {
+                        format!("cron {text} ({timezone})")
+                    }
+                },
+                "missed_run": schedule.missed_run,
+                "last_run": last.first().map(|run| serde_json::json!({
+                    "id": run.id,
+                    "state": run.state,
+                    "started_at": run.started_at,
+                    "ended_at": run.ended_at,
+                    "tokens": run.tokens,
+                    "cost_micros": run.cost_micros,
+                    "result": run.result,
+                    "error": run.error,
+                })),
+            }));
+        }
+    }
+    Ok(crate::admin_api::Answer {
+        status: 200,
+        body: serde_json::json!({
+            "routines": rows,
+            "hidden": !profile.routines,
+            "message": if profile.routines {
+                ""
+            } else {
+                "the usage profile hides routines; turn Routines on in Settings → How you work"
+            },
+        }),
+    })
+}
+
+/// One action the window asks for.
+#[derive(serde::Deserialize)]
+struct Request {
+    /// The routine's name.
+    name: String,
+    /// `pause`, `resume`, or `run-now`.
+    action: String,
+}
+
+/// Alerts the person that a routine paused itself, through the existing notification path.
+///
+/// Two rows, and neither is a new channel: `routine.paused_after_failures` is the audit fact a
+/// notification rule can watch, and `notification` is the local note the same path writes for
+/// `aerie-hub notify` when it has no webhook. `notify_rules::tick` reads the first, the window reads
+/// the second, and a rule watching either sends what it already sends.
+async fn alert(
+    pool: &AnyPool,
+    routine: &aerie_store::routines::Routine,
+    failures: i64,
+) -> Result<()> {
+    let summary = format!(
+        "routine {} paused itself after {failures} failed runs in a row",
+        routine.name
+    );
+    aerie_store::append_audit(
+        pool,
+        Some(&routine.owner),
+        None,
+        "routine.paused_after_failures",
+        &serde_json::json!({
+            "routine": routine.name,
+            "routine_id": routine.id,
+            "failures": failures,
+        }),
+    )
+    .await?;
+    let note = crate::notify::Notification::new(
+        "routine.paused_after_failures",
+        crate::notify::Severity::Warning,
+        &summary,
+        None,
+    )?;
+    aerie_store::append_audit(
+        pool,
+        Some(&routine.owner),
+        None,
+        "notification",
+        &serde_json::json!({
+            "event": note.event,
+            "severity": note.severity.as_str(),
+            "summary": note.summary,
+            "link": note.link,
+            "transport": "local",
+        }),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Turns a routine name into a directory name.
+fn slug(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for character in name.chars() {
+        if character.is_ascii_alphanumeric() || matches!(character, '-' | '_') {
+            out.push(character.to_ascii_lowercase());
+        } else {
+            out.push('-');
+        }
+    }
+    if out.is_empty() {
+        "routine".to_owned()
+    } else {
+        out
+    }
+}
+
+/// Truncates text to a byte ceiling on a character boundary.
+fn truncate(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_owned();
+    }
+    let mut end = limit;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n\n[truncated at {end} bytes]", &text[..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aerie_store::Store;
+    use std::sync::Arc;
+
+    /// The machine a routine's tools would run on. A real identifier, because a session is keyed by
+    /// one.
+    const MACHINE: &str = "00000000-0000-0000-0000-000000000001";
+
+    async fn context() -> (Arc<HubContext>, Store) {
+        let store = Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "correct horse battery", "Main")
+            .await
+            .unwrap();
+        let context = Arc::new(HubContext {
+            store: store.clone(),
+            registry: crate::session::SessionRegistry::new(),
+            approval_public_key: String::new(),
+            approval_key_id: String::new(),
+            heartbeat_interval_secs: 5,
+            spill_root: std::path::PathBuf::new(),
+            data_dir: std::path::PathBuf::new(),
+            allowed_subnets: Vec::new(),
+            draining: std::sync::atomic::AtomicBool::new(false),
+        });
+        (context, store)
+    }
+
+    async fn routine(store: &Store, write: &str) -> aerie_store::routines::Routine {
+        // The bot the routine fires. A routine names one, so a test that skipped it would be testing
+        // the "no such bot" refusal instead of the machine one.
+        aerie_store::bots::add(store.pool(), "planner", "", "")
+            .await
+            .unwrap();
+        let owner = aerie_store::bootstrap::current_owner(store.pool())
+            .await
+            .unwrap()
+            .user_id
+            .to_string();
+        aerie_store::routines::add(
+            store.pool(),
+            &aerie_store::routines::NewRoutine {
+                name: "digest",
+                owner: &owner,
+                bot: "planner",
+                prompt: "Summarise yesterday's commits",
+                scope: "the release branch",
+                write_scope: write,
+                budget_micros: 2_000_000,
+                spec: aerie_store::schedules::Spec::Cron {
+                    text: "0 9 * * *".to_owned(),
+                    timezone: "Europe/London".to_owned(),
+                },
+                window: aerie_store::schedules::Window::default(),
+                missed_run: "skip",
+                next_run_at: 1_700_000_000,
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    #[test]
+    fn a_read_only_routine_is_offered_only_read_tools() {
+        let tools = catalogue_for(false);
+        let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
+        assert_eq!(names.len(), READ_TOOLS.len());
+        for name in READ_TOOLS {
+            assert!(names.contains(&name), "{name} is missing from {names:?}");
+        }
+        for write in ["run", "run_host", "write_file", "schedule_create"] {
+            assert!(!names.contains(&write), "{write} must not be offered");
+        }
+        // A declared write gets the ordinary catalogue, unchanged.
+        assert_eq!(catalogue_for(true), crate::tools::catalogue());
+    }
+
+    #[tokio::test]
+    async fn a_read_only_executor_refuses_a_write_before_the_machine_is_asked() {
+        let admin = crate::tools::Admin {
+            data_dir: std::path::PathBuf::new(),
+            machine: MACHINE.to_owned(),
+            workspace: std::path::PathBuf::new(),
+            image: String::new(),
+            network: "none".to_owned(),
+            gate: None,
+            memory: false,
+            consent: std::time::Duration::from_secs(1),
+            timeout: std::time::Duration::from_secs(1),
+        };
+        let guarded = Guarded {
+            admin: &admin,
+            write: false,
+        };
+        let outcome = Executor::run(
+            &guarded,
+            &ToolCall {
+                id: "1".to_owned(),
+                name: "write_file".to_owned(),
+                arguments: r#"{"path":"notes.md","content":"x"}"#.to_owned(),
+            },
+        )
+        .await;
+        assert_eq!(outcome.decision, crate::tools::Decision::Refused);
+        assert!(outcome.content.contains("read-only"), "{}", outcome.content);
+    }
+
+    #[test]
+    fn a_cap_stops_the_call_that_would_pass_it_and_says_the_numbers() {
+        let spent = AtomicI64::new(0);
+        assert_eq!(charge(&spent, 400, 1_000).unwrap(), 400);
+        assert_eq!(charge(&spent, 600, 1_000).unwrap(), 1_000);
+        let error = charge(&spent, 1, 1_000).unwrap_err();
+        assert!(error.contains("cap of 1000"), "{error}");
+        assert!(error.contains("spent 1001"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_routine_with_no_machine_fails_its_run_and_records_why() {
+        let (context, store) = context().await;
+        let routine = routine(&store, "").await;
+        let schedule = aerie_store::schedules::get(store.pool(), &routine.schedule_id)
+            .await
+            .unwrap();
+        let id = fire(&context, &schedule, &routine).await.unwrap().unwrap();
+        let run = aerie_store::routines::run(store.pool(), &id).await.unwrap();
+        assert_eq!(run.state, "failed");
+        assert!(run.error.contains("no machine"), "{}", run.error);
+        assert_eq!(run.tokens, 0);
+        assert_eq!(run.cost_micros, 0);
+    }
+
+    #[tokio::test]
+    async fn the_same_window_is_not_fired_twice() {
+        let (context, store) = context().await;
+        let routine = routine(&store, "").await;
+        let schedule = aerie_store::schedules::get(store.pool(), &routine.schedule_id)
+            .await
+            .unwrap();
+        assert!(fire(&context, &schedule, &routine).await.unwrap().is_some());
+        assert!(
+            fire(&context, &schedule, &routine).await.unwrap().is_none(),
+            "the same planned window is one run"
+        );
+        assert_eq!(
+            aerie_store::routines::runs(store.pool(), &routine.id, 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn two_failures_in_a_row_pause_the_routine_and_alert_the_person() {
+        let (context, store) = context().await;
+        let routine = routine(&store, "").await;
+        let schedule = aerie_store::schedules::get(store.pool(), &routine.schedule_id)
+            .await
+            .unwrap();
+        // Two different windows, so both are real runs.
+        fire(&context, &schedule, &routine).await.unwrap();
+        let mut second = schedule.clone();
+        second.next_run_at = schedule.next_run_at + 86_400;
+        fire(&context, &second, &routine).await.unwrap();
+
+        let paused = aerie_store::schedules::get(store.pool(), &routine.schedule_id)
+            .await
+            .unwrap();
+        assert_eq!(paused.state, "paused", "two failures pause the routine");
+        let failures = aerie_store::routines::get(store.pool(), "digest")
+            .await
+            .unwrap()
+            .failures;
+        assert_eq!(failures, 2);
+
+        // Both rows the existing notification path reads are present.
+        let actions: Vec<String> = sqlx::query_scalar(
+            "SELECT action FROM audit_events WHERE action IN \
+                ('routine.paused_after_failures', 'notification') ORDER BY id",
+        )
+        .fetch_all(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            actions,
+            vec![
+                "routine.paused_after_failures".to_owned(),
+                "notification".to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn an_undeclared_write_is_named_in_the_instructions_and_a_declared_one_is_quoted() {
+        let mut routine = aerie_store::routines::Routine {
+            id: "id".to_owned(),
+            name: "digest".to_owned(),
+            owner: "owner".to_owned(),
+            bot: "planner".to_owned(),
+            prompt: "Do the thing".to_owned(),
+            scope: "the release branch".to_owned(),
+            write_scope: String::new(),
+            budget_micros: 1,
+            schedule_id: "schedule".to_owned(),
+            failures: 0,
+            created_at: 0,
+            updated_at: 0,
+        };
+        let read_only = instructions(&routine);
+        assert!(read_only.contains("read-only"), "{read_only}");
+        routine.write_scope = "commit a note to the workspace".to_owned();
+        let declared = instructions(&routine);
+        assert!(
+            declared.contains("commit a note to the workspace"),
+            "{declared}"
+        );
+        assert!(declared.contains("ordinary approval"), "{declared}");
+    }
+
+    #[tokio::test]
+    async fn the_window_route_is_governed_by_the_profile_toggle_and_serves_the_three_actions() {
+        let (_context, store) = context().await;
+        let routine = routine(&store, "").await;
+        // The default profile is Solo: routines off, so the surface draws nothing and says so.
+        let hidden = answer(store.pool(), None).await.unwrap();
+        assert_eq!(hidden.body["hidden"], true);
+        assert_eq!(hidden.body["routines"].as_array().unwrap().len(), 0);
+        assert!(
+            hidden.body["message"]
+                .as_str()
+                .unwrap()
+                .contains("profile hides routines"),
+            "{}",
+            hidden.body["message"]
+        );
+
+        let mut profile = aerie_store::profiles::current(store.pool()).await.unwrap();
+        profile.routines = true;
+        aerie_store::profiles::set_toggles(store.pool(), &profile)
+            .await
+            .unwrap();
+        let shown = answer(store.pool(), None).await.unwrap();
+        assert_eq!(shown.body["hidden"], false);
+        let rows = shown.body["routines"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["name"], "digest");
+        assert_eq!(rows[0]["read_only"], true);
+        assert_eq!(rows[0]["state"], "active");
+        assert!(rows[0]["spec"].as_str().unwrap().contains("cron"));
+        assert_eq!(rows[0]["budget_micros"], 2_000_000);
+
+        // The three controls the window offers, through the same store calls the command line uses.
+        answer(store.pool(), Some(br#"{"name":"digest","action":"pause"}"#))
+            .await
+            .unwrap();
+        assert_eq!(
+            aerie_store::schedules::get(store.pool(), &routine.schedule_id)
+                .await
+                .unwrap()
+                .state,
+            "paused"
+        );
+        answer(
+            store.pool(),
+            Some(br#"{"name":"digest","action":"resume"}"#),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            aerie_store::schedules::get(store.pool(), &routine.schedule_id)
+                .await
+                .unwrap()
+                .state,
+            "active"
+        );
+        answer(
+            store.pool(),
+            Some(br#"{"name":"digest","action":"run-now"}"#),
+        )
+        .await
+        .unwrap();
+        let due = aerie_store::schedules::due(store.pool(), now_unix() + 5)
+            .await
+            .unwrap();
+        assert_eq!(due.len(), 1, "run-now makes the row due at the next tick");
+
+        let error = answer(
+            store.pool(),
+            Some(br#"{"name":"digest","action":"delete-everything"}"#),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.message().contains("pause, resume, or run-now"),
+            "{}",
+            error.message()
+        );
+    }
+
+    #[test]
+    fn a_long_result_is_cut_on_a_character_boundary() {
+        let text = "é".repeat(10);
+        let cut = truncate(&text, 5);
+        assert!(cut.starts_with("éé"), "{cut}");
+        assert!(cut.contains("truncated"), "{cut}");
+    }
+}

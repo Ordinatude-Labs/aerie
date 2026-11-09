@@ -51,6 +51,11 @@ pub struct Schedule {
     pub last_task_id: Option<String>,
     /// The bot whose work this is, or empty for the installation's own.
     pub bot: String,
+    /// The routine this row times, when it is a routine's row rather than a command's.
+    ///
+    /// A schedule with `Some` here has no argv to run: the scheduler calls the routine runner
+    /// instead of creating a task. `None` is every schedule a person made.
+    pub routine_id: Option<String>,
 }
 
 /// When inside the day a schedule may fire, and on which days.
@@ -315,6 +320,7 @@ fn row_to_schedule(row: &sqlx::any::AnyRow) -> Result<Schedule> {
         missed_run: row.try_get("missed_run")?,
         failures: row.try_get("failures")?,
         last_task_id: row.try_get("last_task_id")?,
+        routine_id: row.try_get("routine_id")?,
     })
 }
 
@@ -348,11 +354,14 @@ pub async fn get(pool: &AnyPool, id: &str) -> Result<Schedule> {
 
 /// Returns every schedule, in name order.
 ///
+/// A routine's timing row is not here: it has no command, it is not a schedule a person made, and
+/// listing it would offer a row that cannot be run as one. `routines::list` is the surface for those.
+///
 /// # Errors
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
 pub async fn list(pool: &AnyPool) -> Result<Vec<Schedule>> {
-    let rows = sqlx::query("SELECT * FROM schedules ORDER BY name")
+    let rows = sqlx::query("SELECT * FROM schedules WHERE routine_id IS NULL ORDER BY name")
         .fetch_all(pool)
         .await?;
     rows.iter().map(row_to_schedule).collect()

@@ -7,6 +7,11 @@
 //! per-action approval. A refusal is recorded and the schedule waits for its next
 //! window.
 //!
+//! A schedule whose `routine_id` is set is a **routine's** timing row: it has no
+//! command, and the tick calls [`crate::routine::fire`] instead of creating a task.
+//! The cron, the window, the jitter, the missed-window policy, pause and resume are
+//! all this engine's, so a routine does not get a second one.
+//!
 //! The tick runs inside the serving process, next to the listener. Two hubs on
 //! the same store would both tick, so the store's single-row lease is a later
 //! change; the deployment is one hub per store, and the row is advanced before
@@ -141,6 +146,20 @@ pub fn jitter(schedule_id: &str, planned: i64, jitter_secs: u32) -> i64 {
     bytes.copy_from_slice(&digest[..8]);
     let value = u64::from_be_bytes(bytes);
     (value % (u64::from(jitter_secs) + 1)) as i64
+}
+
+/// Returns the next time a **new** rule is due, window and jitter included.
+///
+/// A rule that is not stored yet has no identifier for the jitter's seed, so the seed is empty. One
+/// function for this question means the command line's add, a routine's add, and the tick cannot
+/// disagree about when "next" is.
+///
+/// # Errors
+///
+/// Returns the error from [`next_allowed`].
+pub fn next_due(spec: &Spec, window: &Window, after: i64) -> aerie_core::Result<i64> {
+    let planned = next_allowed(spec, window, after)?;
+    Ok(planned.saturating_add(jitter("", planned, window.jitter_secs)))
 }
 
 /// Returns the next time a stored schedule is due, window and jitter included.
@@ -315,6 +334,59 @@ pub async fn tick(context: &Arc<HubContext>) -> aerie_core::Result<Vec<String>> 
                 .await?;
                 continue;
             }
+        }
+        // A routine's timing row is fired through the assistant's loop, not the task dispatcher: a
+        // schedule runs a command, and a routine runs the assistant with instructions (§7.15). The
+        // window is spent before the model is called, exactly as the job path spends it before
+        // dispatch, so a crash skips the window instead of repeating it. The run's own idempotency
+        // key is a second guard for two hubs meeting at the same instant.
+        if let Some(routine_id) = schedule.routine_id.as_deref() {
+            let routine = match aerie_store::routines::get(pool, routine_id).await {
+                Ok(routine) => routine,
+                Err(error) => {
+                    tracing::error!(schedule = %schedule.name, %error, "a routine row is missing");
+                    aerie_store::schedules::advance(
+                        pool,
+                        &schedule.id,
+                        now,
+                        next_window(&schedule, now)?,
+                        None,
+                    )
+                    .await?;
+                    continue;
+                }
+            };
+            let next_due = next_window(&schedule, now)?;
+            aerie_store::schedules::advance(pool, &schedule.id, now, next_due, None).await?;
+            aerie_store::append_audit(
+                pool,
+                Some(&routine.owner),
+                None,
+                "routine.fired",
+                &serde_json::json!({
+                    "routine": routine.name,
+                    "routine_id": routine.id,
+                    "planned_at": schedule.next_run_at,
+                    "fired_at": now,
+                }),
+            )
+            .await?;
+            match crate::routine::fire(context, &schedule, &routine).await {
+                Ok(Some(run_id)) => {
+                    tracing::info!(routine = %routine.name, run_id, "a routine ran");
+                    created.push(run_id);
+                }
+                Ok(None) => {
+                    tracing::info!(
+                        routine = %routine.name,
+                        "a routine window was already claimed"
+                    );
+                }
+                Err(error) => {
+                    tracing::error!(routine = %routine.name, %error, "a routine could not record its run");
+                }
+            }
+            continue;
         }
         // The window is spent before anything can fail, so a crash or a refusal
         // skips this run instead of repeating it.
@@ -588,6 +660,39 @@ mod tests {
 
     fn show(stamp: i64) -> String {
         crate::cron::format(stamp, crate::cron::time_zone("UTC").unwrap())
+    }
+
+    #[test]
+    fn a_new_rule_is_due_when_a_stored_one_with_no_identifier_would_be() {
+        // The add paths use `next_due`, the tick uses `next_window`. They must answer the same time
+        // for the same rule, or "when next" on the command line is not when it fires.
+        let spec = hourly();
+        let window = window(9 * 60, 17 * 60, &[], 120);
+        let after = at("2026-01-01T18:30:00Z");
+        let stored = aerie_store::schedules::Schedule {
+            id: String::new(),
+            name: "routine:digest".to_owned(),
+            machine_id: None,
+            argv: Vec::new(),
+            container: None,
+            cwd: String::new(),
+            spec: spec.clone(),
+            window: window.clone(),
+            state: "active".to_owned(),
+            next_run_at: 0,
+            last_run_at: None,
+            runs: 0,
+            max_runs: None,
+            missed_run: "skip".to_owned(),
+            failures: 0,
+            last_task_id: None,
+            bot: String::new(),
+            routine_id: Some("id".to_owned()),
+        };
+        assert_eq!(
+            next_due(&spec, &window, after).unwrap(),
+            next_window(&stored, after).unwrap()
+        );
     }
 
     #[test]
@@ -1059,6 +1164,65 @@ mod tests {
             .await
             .unwrap();
         assert!(tick(&context).await.unwrap().is_empty());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_routine_timing_row_fires_the_assistant_and_not_a_task() {
+        let (context, store) = context().await;
+        // The bot the routine names; the routine fires the assistant, not a command.
+        aerie_store::bots::add(store.pool(), "planner", "", "")
+            .await
+            .unwrap();
+        let owner = aerie_store::bootstrap::current_owner(store.pool())
+            .await
+            .unwrap()
+            .user_id
+            .to_string();
+        let routine = aerie_store::routines::add(
+            store.pool(),
+            &aerie_store::routines::NewRoutine {
+                name: "digest",
+                owner: &owner,
+                bot: "planner",
+                prompt: "Summarise yesterday",
+                scope: "",
+                write_scope: "",
+                budget_micros: 1_000_000,
+                spec: Spec::Every { interval_secs: 60 },
+                window: Window::default(),
+                missed_run: "skip",
+                next_run_at: 0,
+            },
+        )
+        .await
+        .unwrap();
+        aerie_store::routines::run_now(store.pool(), "digest")
+            .await
+            .unwrap();
+
+        let fired = tick(&context).await.unwrap();
+        // The tick returns the **run** identifier, not a task identifier.
+        assert_eq!(fired.len(), 1);
+        let run = aerie_store::routines::run(store.pool(), &fired[0])
+            .await
+            .unwrap();
+        assert_eq!(run.routine_id, routine.id);
+        // With no machine connected the assistant cannot read, and the run says why instead of
+        // pretending. What the test proves is the path: no task was created at all.
+        assert_eq!(run.state, "failed");
+        assert!(run.error.contains("no machine"), "{}", run.error);
+        let tasks = aerie_store::tasks::list(store.pool(), None, None)
+            .await
+            .unwrap();
+        assert!(tasks.is_empty(), "a routine creates no task: {tasks:?}");
+
+        // The engine advanced the window, so the same planned time cannot fire twice.
+        let after = aerie_store::schedules::get(store.pool(), &routine.schedule_id)
+            .await
+            .unwrap();
+        assert!(after.next_run_at > 0);
+        assert!(after.last_task_id.is_none());
         store.close().await;
     }
 }

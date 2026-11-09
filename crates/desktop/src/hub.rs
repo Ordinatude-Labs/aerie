@@ -1836,6 +1836,115 @@ pub async fn set_schedule_state(
     schedules(address).await
 }
 
+/// One routine, as the window's panel draws it.
+///
+/// `read_only` is the routine's declared state: true means only read tools were offered, so the row
+/// can say so. The last run's state is there because a routine that paused itself is the one fact a
+/// person needs before they look at anything else.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RoutineInfo {
+    /// The handle a change names it by.
+    pub name: String,
+    /// The bot whose assistant runs.
+    pub bot: String,
+    /// When it fires, in words.
+    pub when: String,
+    /// `active` or `paused`.
+    pub state: String,
+    /// True when the routine declared no write.
+    pub read_only: bool,
+    /// The most one run may spend, in micro-units.
+    pub budget_micros: i64,
+    /// The last run's state, or empty when it has not run.
+    pub last_state: String,
+    /// The last run's tokens.
+    pub last_tokens: i64,
+    /// The last run's cost, in micro-units.
+    pub last_cost_micros: i64,
+}
+
+impl RoutineInfo {
+    /// True when it will fire.
+    #[must_use]
+    pub fn active(&self) -> bool {
+        self.state == "active"
+    }
+}
+
+/// Reads the routines the window draws, and the sentence the profile leaves behind.
+///
+/// The hub omits the rows when the usage profile's routines toggle is off; it also returns the
+/// message saying so, which is what the panel prints instead of an empty box.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub cannot be asked or refuses the read.
+pub async fn routines(address: &str) -> Result<(Vec<RoutineInfo>, String)> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::get_request(&target, aerie_hub::routine::PATH, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the routine list: {e}")))?;
+    let rows = parsed["routines"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .map(|row| RoutineInfo {
+                    name: row["name"].as_str().unwrap_or_default().to_owned(),
+                    bot: row["bot"].as_str().unwrap_or_default().to_owned(),
+                    when: row["spec"].as_str().unwrap_or_default().to_owned(),
+                    state: row["state"].as_str().unwrap_or_default().to_owned(),
+                    read_only: row["read_only"].as_bool().unwrap_or(true),
+                    budget_micros: row["budget_micros"].as_i64().unwrap_or(0),
+                    last_state: row["last_run"]["state"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    last_tokens: row["last_run"]["tokens"].as_i64().unwrap_or(0),
+                    last_cost_micros: row["last_run"]["cost_micros"].as_i64().unwrap_or(0),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok((
+        rows,
+        parsed["message"].as_str().unwrap_or_default().to_owned(),
+    ))
+}
+
+/// Pauses, resumes, or runs one routine, and returns the list as it now stands.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses, naming the routine.
+pub async fn routine_action(
+    address: &str,
+    name: &str,
+    action: &str,
+) -> Result<(Vec<RoutineInfo>, String)> {
+    let body = serde_json::json!({ "name": name, "action": action });
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|e| aerie_core::AerieError::Invalid(format!("the routine: {e}")))?;
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::post_request(
+        &target,
+        aerie_hub::routine::PATH,
+        &[],
+        "application/json",
+        &bytes,
+    )?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    routines(address).await
+}
+
 /// One message, as the window's right column draws it.
 ///
 /// The badge a person relies on is `origin`: the hub's stamp, never the sender's claim. `to` is kept

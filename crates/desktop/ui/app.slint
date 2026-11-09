@@ -111,6 +111,16 @@ export struct ScheduleRow {
     active: bool,
 }
 
+// One routine: a prompt with a schedule and a cap, not a command. `detail` says what it may do
+// (read-only, or the declared write) and what its last run cost, because those are the two facts a
+// person needs before deciding to leave it running.
+export struct RoutineRow {
+    name: string,
+    when: string,
+    detail: string,
+    active: bool,
+}
+
 // One task on the squad's board: what it is, its state, who owns it, and the evidence it left. The
 // state is drawn as a label rather than a column width so a long title never hides it.
 export struct BoardRow {
@@ -1049,6 +1059,9 @@ export component AppWindow inherits Window {
     // `routines-on` is the schedule list — the two surfaces the toggles govern today.
     in-out property <bool> squads-on: true;
     in-out property <bool> routines-on: true;
+    // The routines the panel draws, and the sentence the profile leaves when it hides them.
+    in-out property <[RoutineRow]> routine-rows: [];
+    in-out property <string> routines-message: "";
     // The answer as the hub stores it, and the Custom toggles Settings shows.
     in-out property <string> profile-name: "solo";
     in-out property <bool> profile-squads: false;
@@ -1060,6 +1073,10 @@ export component AppWindow inherits Window {
     in-out property <string> profile-message: "";
     callback profile-chosen(name: string);
     callback profile-toggle(surface: string, on: bool);
+    // A routine's switch pauses or resumes it, and Run now makes it due at the next tick. Both are
+    // the same hub calls the command line makes.
+    callback routine-toggle(name: string, active: bool);
+    callback routine-run(name: string);
 
     callback rename(name: string);
 
@@ -2706,6 +2723,82 @@ export component AppWindow inherits Window {
                         color: #6f7885;
                         font-size: 11px;
                         wrap: word-wrap;
+                    }
+                    // The routines: the assistant's own scheduled prompts. The toggle hides the
+                    // list and stops nothing — a routine keeps its rows, its runs, and its cap.
+                    if root.routines-on && (root.routine-rows.length > 0 || root.routines-message != "") : VerticalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: "ROUTINES";
+                            color: #6f7885;
+                            font-size: 11px;
+                        }
+                        for routine[idx] in root.routine-rows : Rectangle {
+                            height: 44px;
+                            border-radius: 8px;
+                            background: #15181d;
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                spacing: 8px;
+                                VerticalLayout {
+                                    spacing: 2px;
+                                    alignment: center;
+                                    horizontal-stretch: 1;
+                                    Text {
+                                        text: routine.name;
+                                        color: routine.active ? #e8eaed : #6f7885;
+                                        font-size: 12px;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: routine.detail;
+                                        color: #6f7885;
+                                        font-size: 11px;
+                                        overflow: elide;
+                                    }
+                                }
+                                Rectangle {
+                                    width: 62px;
+                                    height: 22px;
+                                    border-radius: 6px;
+                                    background: #1d2530;
+                                    Text {
+                                        text: "Run now";
+                                        color: #8fb4dc;
+                                        font-size: 11px;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                    run-area := TouchArea {
+                                        clicked => { root.routine-run(routine.name); }
+                                    }
+                                }
+                                Rectangle {
+                                    width: 34px;
+                                    height: 20px;
+                                    border-radius: 10px;
+                                    background: routine.active ? #3b6ea5 : #2b313b;
+                                    Rectangle {
+                                        width: 16px;
+                                        height: 16px;
+                                        y: 2px;
+                                        x: routine.active ? 16px : 2px;
+                                        border-radius: 8px;
+                                        background: routine.active ? #ffffff : #6f7885;
+                                    }
+                                    routine-area := TouchArea {
+                                        clicked => { root.routine-toggle(routine.name, routine.active); }
+                                    }
+                                }
+                            }
+                        }
+                        if root.routines-message != "" : Text {
+                            text: root.routines-message;
+                            color: #6f7885;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
                     }
                     // The bot's mailbox: what another bot, or the person, has addressed to it. A
                     // message is drawn here rather than in the transcript because it belongs to the

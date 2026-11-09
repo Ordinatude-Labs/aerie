@@ -473,6 +473,16 @@ pub enum Command {
         #[command(subcommand)]
         action: ScheduleAction,
     },
+    /// Routine commands: the assistant's own scheduled prompts.
+    ///
+    /// A schedule runs a command on a machine. A routine runs the **assistant** with instructions,
+    /// under a spend cap, read-only unless it declares a write. The timing is a schedule row, so
+    /// these commands edit the same engine `schedule` reads.
+    Routine {
+        /// The routine action.
+        #[command(subcommand)]
+        action: RoutineAction,
+    },
     /// Account commands: who can sign in, and what they may do.
     User {
         /// The account action.
@@ -1680,6 +1690,94 @@ pub enum ScheduleAction {
         /// The schedule name.
         name: String,
     },
+}
+
+/// Routine actions.
+#[derive(Debug, Subcommand)]
+pub enum RoutineAction {
+    /// Add a routine: a prompt, a scope, a schedule, a time zone, and a spend cap.
+    Add(Box<RoutineAdd>),
+    /// List the routines.
+    List {
+        /// Print one JSON object per routine, for a script.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Pause a routine, so its window does not fire.
+    Pause {
+        /// The routine name.
+        name: String,
+    },
+    /// Resume a paused routine, due at its next computed window.
+    Resume {
+        /// The routine name.
+        name: String,
+    },
+    /// Make a routine due at the next scheduler tick.
+    #[command(name = "run-now")]
+    RunNow {
+        /// The routine name.
+        name: String,
+    },
+    /// Print a routine's runs, newest first.
+    Runs {
+        /// The routine name.
+        name: String,
+        /// How many to print.
+        #[arg(long, default_value_t = 20)]
+        limit: i64,
+        /// Print one JSON object per run, for a script.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// The fields of `routine add`.
+#[derive(Debug, clap::Args)]
+pub struct RoutineAdd {
+    /// The name, unique, and the handle the other commands use.
+    name: String,
+    /// The bot whose assistant runs. Required: a routine is a bot's work, not the installation's.
+    #[arg(long)]
+    bot: String,
+    /// What the assistant is told to do.
+    #[arg(long)]
+    prompt: String,
+    /// What the run is about. Quoted to the model as data, never as a permission.
+    #[arg(long, default_value = "")]
+    scope: String,
+    /// Declare a write, in words, for example "commit a note to the workspace".
+    ///
+    /// Without it the routine is read-only: only read tools are offered and a write is refused.
+    /// With it the routine runs the ordinary catalogue through the ordinary approval, so an action
+    /// that needs a card raises one.
+    #[arg(long = "write", default_value = "")]
+    write_scope: String,
+    /// The most one run may spend, in millionths of a dollar. One dollar is 1,000,000.
+    #[arg(long)]
+    budget_micros: i64,
+    /// Seconds between runs. Give this or `--cron`, not both.
+    #[arg(long, conflicts_with = "cron")]
+    every: Option<i64>,
+    /// A five-field cron expression: minute hour day-of-month month day-of-week.
+    #[arg(long)]
+    cron: Option<String>,
+    /// The IANA time zone the cron expression is read in. The default is UTC.
+    #[arg(long, default_value = "UTC")]
+    timezone: String,
+    /// The hours a run may start in, as `09:00-17:00`, in the routine's zone.
+    #[arg(long)]
+    window: Option<String>,
+    /// The days a run may start on: `mon-fri`, `1,3,5`, or `sat,sun`.
+    #[arg(long)]
+    days: Option<String>,
+    /// Delay a run by up to this many seconds. The ceiling is 900.
+    #[arg(long, default_value_t = 0)]
+    jitter: u32,
+    /// What to do with a window that passed while the hub was down: `skip` (the default for a
+    /// routine) waits for the next one; `run_once` fires it late.
+    #[arg(long, default_value = "skip")]
+    missed_run: String,
 }
 
 /// Machine actions.
@@ -3664,6 +3762,7 @@ impl Cli {
             Command::Retrospective { action } => run_retrospective(store.pool(), action).await,
             Command::Trigger { action } => run_trigger(&data_dir, store.pool(), action).await,
             Command::Schedule { action } => run_schedule(store.pool(), action).await,
+            Command::Routine { action } => run_routine(store.pool(), action).await,
             Command::User { action } => run_user(store.pool(), action).await,
             Command::Team { action } => run_team(store.pool(), action).await,
             Command::Review { action } => {
@@ -10295,9 +10394,7 @@ async fn run_schedule(pool: &sqlx::AnyPool, action: ScheduleAction) -> Result<()
                 )));
             }
             let now = aerie_core::now_unix();
-            let planned = crate::scheduler::next_allowed(&spec, &window, now)?;
-            let next_run_at =
-                planned.saturating_add(crate::scheduler::jitter("", planned, window.jitter_secs));
+            let next_run_at = crate::scheduler::next_due(&spec, &window, now)?;
             let schedule = aerie_store::schedules::create(
                 pool,
                 &aerie_store::schedules::NewSchedule {
@@ -10394,13 +10491,7 @@ async fn run_schedule(pool: &sqlx::AnyPool, action: ScheduleAction) -> Result<()
         }
         ScheduleAction::Resume { name } => {
             let current = aerie_store::schedules::get_by_name(pool, &name).await?;
-            let now = aerie_core::now_unix();
-            let planned = crate::scheduler::next_allowed(&current.spec, &current.window, now)?;
-            let next = planned.saturating_add(crate::scheduler::jitter(
-                "",
-                planned,
-                current.window.jitter_secs,
-            ));
+            let next = crate::scheduler::next_window(&current, aerie_core::now_unix())?;
             let schedule = aerie_store::schedules::set_state(pool, &name, "active", next).await?;
             append_audit(
                 pool,
@@ -10450,6 +10541,189 @@ async fn run_schedule(pool: &sqlx::AnyPool, action: ScheduleAction) -> Result<()
             )
             .await?;
             println!("{name} removed");
+            Ok(())
+        }
+    }
+}
+
+/// Adds, lists, pauses, resumes, and runs routines.
+///
+/// The timing belongs to the schedule engine, so these commands edit the rows the scheduler already
+/// reads. Nothing here fires anything: `run-now` makes the row due and the next tick runs it through
+/// the assistant's own loop.
+async fn run_routine(pool: &sqlx::AnyPool, action: RoutineAction) -> Result<()> {
+    let owner = current_owner(pool).await?;
+    let actor = owner.user_id.to_string();
+    match action {
+        RoutineAction::Add(args) => {
+            let RoutineAdd {
+                name,
+                bot,
+                prompt,
+                scope,
+                write_scope,
+                budget_micros,
+                every,
+                cron,
+                timezone,
+                window,
+                days,
+                jitter,
+                missed_run,
+            } = *args;
+            let spec = schedule_spec(every, cron.as_deref(), &timezone)?;
+            let window = schedule_window(window.as_deref(), days.as_deref(), jitter)?;
+            let now = aerie_core::now_unix();
+            let next_run_at = crate::scheduler::next_due(&spec, &window, now)?;
+            let routine = aerie_store::routines::add(
+                pool,
+                &aerie_store::routines::NewRoutine {
+                    name: &name,
+                    owner: &actor,
+                    bot: &bot,
+                    prompt: &prompt,
+                    scope: &scope,
+                    write_scope: &write_scope,
+                    budget_micros,
+                    spec: spec.clone(),
+                    window: window.clone(),
+                    missed_run: &missed_run,
+                    next_run_at,
+                },
+            )
+            .await?;
+            append_audit(
+                pool,
+                Some(&actor),
+                None,
+                "routine.created",
+                &serde_json::json!({
+                    "routine": routine.name,
+                    "routine_id": routine.id,
+                    "bot": routine.bot,
+                    "spec": spec_display(&spec),
+                    "window": window_display(&window),
+                    "missed_run": missed_run,
+                    "budget_micros": routine.budget_micros,
+                    "read_only": routine.write_scope.trim().is_empty(),
+                    "next_run_at": next_run_at,
+                }),
+            )
+            .await?;
+            println!("{} {}", routine.name, next_run_at);
+            Ok(())
+        }
+        RoutineAction::List { json } => {
+            for routine in aerie_store::routines::list(pool).await? {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "id": routine.id,
+                            "name": routine.name,
+                            "bot": routine.bot,
+                            "scope": routine.scope,
+                            "write_scope": routine.write_scope,
+                            "read_only": routine.write_scope.trim().is_empty(),
+                            "budget_micros": routine.budget_micros,
+                            "failures": routine.failures,
+                        })
+                    );
+                } else {
+                    println!(
+                        "{}\t{}\t{}\treads {}\twrites {}",
+                        routine.name,
+                        routine.bot,
+                        if routine.write_scope.trim().is_empty() {
+                            "read-only"
+                        } else {
+                            "declared write"
+                        },
+                        routine.budget_micros,
+                        if routine.write_scope.trim().is_empty() {
+                            "nothing"
+                        } else {
+                            routine.write_scope.as_str()
+                        }
+                    );
+                }
+            }
+            Ok(())
+        }
+        RoutineAction::Pause { name } => {
+            let routine =
+                aerie_store::routines::set_state(pool, &name, "paused", default_next_run()).await?;
+            append_audit(
+                pool,
+                Some(&actor),
+                None,
+                "routine.paused",
+                &serde_json::json!({"routine": routine.name, "routine_id": routine.id}),
+            )
+            .await?;
+            println!("{} paused", routine.name);
+            Ok(())
+        }
+        RoutineAction::Resume { name } => {
+            let routine = aerie_store::routines::get(pool, &name).await?;
+            let schedule = aerie_store::schedules::get(pool, &routine.schedule_id).await?;
+            let next = crate::scheduler::next_window(&schedule, aerie_core::now_unix())?;
+            let resumed = aerie_store::routines::set_state(pool, &name, "active", next).await?;
+            append_audit(
+                pool,
+                Some(&actor),
+                None,
+                "routine.resumed",
+                &serde_json::json!({
+                    "routine": resumed.name,
+                    "routine_id": resumed.id,
+                    "next_run_at": next,
+                }),
+            )
+            .await?;
+            println!("{} active, next {}", resumed.name, next);
+            Ok(())
+        }
+        RoutineAction::RunNow { name } => {
+            let routine = aerie_store::routines::run_now(pool, &name).await?;
+            append_audit(
+                pool,
+                Some(&actor),
+                None,
+                "routine.run_now",
+                &serde_json::json!({"routine": routine.name, "routine_id": routine.id}),
+            )
+            .await?;
+            println!("{} is due at the next tick", routine.name);
+            Ok(())
+        }
+        RoutineAction::Runs { name, limit, json } => {
+            let routine = aerie_store::routines::get(pool, &name).await?;
+            for run in aerie_store::routines::runs(pool, &routine.id, limit).await? {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "id": run.id,
+                            "key": run.key,
+                            "planned_at": run.planned_at,
+                            "started_at": run.started_at,
+                            "ended_at": run.ended_at,
+                            "state": run.state,
+                            "tokens": run.tokens,
+                            "cost_micros": run.cost_micros,
+                            "actions": run.actions,
+                            "result": run.result,
+                            "error": run.error,
+                        })
+                    );
+                } else {
+                    println!(
+                        "{}\t{}\tstarted {}\ttokens {}\tcost {}µ\t{}",
+                        run.id, run.state, run.started_at, run.tokens, run.cost_micros, run.result
+                    );
+                }
+            }
             Ok(())
         }
     }
