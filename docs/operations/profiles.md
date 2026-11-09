@@ -85,9 +85,11 @@ enforced anywhere else would be a cap a second caller could skip.
   keeps the transcript. In this build `aerie_store::profiles::promote` turns squads and the board on,
   marks the answer **Custom** because a person changed it, and creates or renames nothing. The
   supervisor role arrives with the squad slice.
-- **Collapse.** A squad collapses back to one bot only after its open tasks are reassigned. With no
-  board, "reassigned" cannot be checked and a collapse would strand work, so `collapse` **refuses**
-  with that reason and changes nothing. The board slice replaces the refusal's body; the rule stays.
+- **Collapse.** A squad collapses back to one bot only after its open tasks are reassigned.
+  `profiles::collapse` checks the squad's board and **refuses** while any task that is neither `done`
+  nor `cancelled` is not owned by the planner, naming the tasks and changing nothing. Once they are
+  closed or reassigned it succeeds, turns the squads surface off, and deletes nothing
+  ([the board](board.md)).
 
 ## Where it lives
 

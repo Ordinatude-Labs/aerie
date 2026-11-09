@@ -178,7 +178,7 @@ pub fn parse_priority(priority: &str) -> Result<&'static str> {
     let normalised = priority.trim().to_ascii_lowercase();
     PRIORITIES
         .iter()
-        .find(|known| **known == &normalised)
+        .find(|known| **known == normalised)
         .copied()
         .ok_or_else(|| {
             AerieError::Invalid(format!(
