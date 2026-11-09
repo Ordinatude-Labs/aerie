@@ -3,9 +3,9 @@
 Status: partly built. The Phase 7 track was resumed by the owner
 ([ADR 0047](../decisions/0047-phase-7-is-resumed.md)) after [ADR 0028](../decisions/0028-phase-7-track-dropped.md)
 dropped it; ADR 0028's four refusals still hold. The first slice — the usage profile, the bots it
-names, the cap, and the feature toggles — is built (§7.49.278), and the second, the task board, is
-built too (§7.49.283, [board](../operations/board.md)). The squad object a person can see, squad
-membership, and the shared workspace are the next slices.
+names, the cap, and the feature toggles — is built (§7.49.278), the second, the task board, is built
+too (§7.49.283, [board](../operations/board.md)), and squad membership is built (§7.49.286). The
+shared workspace is the next slice.
 
 A squad is a named set of bots that share a task board and a workspace, each with one role. Squads
 are optional, and the default product is still one bot with tools, one conversation, and one task at a
@@ -61,18 +61,42 @@ when the task asks for one), and a blocked task naming its blocker and unblock o
 tools — `board_list` (R0), `board_claim`, `board_update`, `board_assign` (R1) — none of which needs a
 card, and the window draws the board. See [the board](../operations/board.md).
 
+**Membership: who is in a squad.** A bot belongs to **one** squad and carries **one** role in it
+(§7.15), so membership is `bots.squad_id` (migration `0120`) and the role is `bots.role`. A bot in
+no squad is the solo planner and keeps working. `GET`/`POST /squad` on the loopback prefix reads the
+squads, the selected one, and its members, and reports one action — `join` (moving a bot when it was
+in another squad), `role`, `supervisor`, or `remove`. The profile's `squads` toggle hides the surface
+and refuses a write, deleting nothing.
+
+**One supervisor.** `squads.supervisor_bot_id` holds one identifier, and the store refuses a second
+supervisor in a sentence naming the bot already there. A supervisor that leaves the squad stops
+supervising it in the same transaction.
+
+**Membership decides who may be assigned work, and nothing else.** `board_claim` and `board_assign`
+refuse an owner who is not in the board's squad, in a sentence naming the squad. No role is read to
+decide it, and a role still grants no capability.
+
+**Existing bots and profiles.** Migration `0120` makes the installation's default squad when there
+are bots and no squad, and puts every bot without a squad in the installation's first squad; a fresh
+installation has no bots and so gets no squad. `profiles::apply` puts the bots a squad profile names
+in that squad and makes the coordinator its supervisor when the squad has none. A bot a person
+already moved to a squad stays there, and solo joins nobody.
+
+**Moving and removing.** Moving a bot is an update and never an insert, so it spends none of the
+cap. Removing the last member removes the squad and its empty board, and says so; the removal is
+refused while the board still holds tasks, naming the count.
+
 **Promote and collapse.** `profiles::promote` turns squads and the board on and renames nothing; the
 planner keeps its row and its transcript. `profiles::collapse` checks the board: it refuses while any
 open task is not the planner's, naming the tasks, and succeeds once they are closed or reassigned.
 
 ## What is not built
 
-- The squad object: a squad a person can name, see, and put bots in. The `squads` table holds only an
-  owner and a name, for the cap.
-- Squad membership: which bots are in which squad, and a board chosen per squad in the window (the
-  route takes `?squad=`, and the window draws the first squad's board).
-- A promoted planner actually holding the `coordinator` role — the role arrives with the squad slice.
-- The shared workspace, routines objects, lab locks, and connectors.
+- Creating and naming a squad in the window. A squad is made by a profile (`profiles::apply`) or by
+  a store caller; there is no "new squad" control.
+- A promoted planner actually being made the supervisor. `profiles::promote` turns squads and the
+  board on and renames nothing; making the planner the supervisor is a `/squad` `supervisor` action.
+- The shared workspace, lab locks, and connectors.
 - An administrator hiding a profile from the wizard, and a window control for the cap.
 
 ## Open items

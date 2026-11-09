@@ -38,10 +38,12 @@ pub struct Member {
 
 /// Returns one squad's bots, in name order, with its supervisor marked.
 ///
+/// An identifier no squad has answers no bots rather than an error: a caller that has to be told
+/// "there is no such squad" asks [`crate::squads::first`] or the route's own check, which names it.
+///
 /// # Errors
 ///
-/// Returns [`AerieError::NotFound`] when no such squad exists, and [`AerieError::Storage`] when the
-/// rows cannot be read.
+/// Returns [`AerieError::Storage`] when the rows cannot be read.
 pub async fn members(pool: &AnyPool, squad: &str) -> Result<Vec<Member>> {
     let supervisor = supervisor_of(pool, squad).await?;
     let rows = sqlx::query("SELECT id, name, role FROM bots WHERE squad_id = $1 ORDER BY name, id")
@@ -596,6 +598,8 @@ mod tests {
             ignore_missing: false,
             locking: true,
             no_tx: false,
+            table_name: std::borrow::Cow::Borrowed("_sqlx_migrations"),
+            create_schemas: std::borrow::Cow::Borrowed(&[]),
         };
         up_to_119.run(&pool).await.unwrap();
         sqlx::query(

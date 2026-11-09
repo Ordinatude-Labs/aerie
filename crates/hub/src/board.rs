@@ -396,6 +396,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_bot_outside_the_squad_cannot_claim_or_be_assigned_its_work() {
+        let (store, _squad, _board) = setup().await;
+        aerie_store::profiles::apply(store.pool(), aerie_store::profiles::SMALL_TEAM)
+            .await
+            .unwrap();
+        // A second squad, and a bot in it. The route asks the store, so the refusal is the store's
+        // sentence and it names the squad the board belongs to.
+        let other = aerie_store::squads::add(store.pool(), "owner", "beta")
+            .await
+            .unwrap();
+        aerie_store::bots::add(store.pool(), "Outsider", "", "")
+            .await
+            .unwrap();
+        aerie_store::membership::join(store.pool(), &other, "Outsider")
+            .await
+            .unwrap();
+        let body = json(
+            store.pool(),
+            "",
+            Some(br#"{"action":"add","title":"Sort the logs"}"#),
+        )
+        .await;
+        let id = body["tasks"][0]["id"].as_str().unwrap().to_owned();
+        let claimed = answer(
+            store.pool(),
+            "",
+            Some(format!(r#"{{"action":"claim","task":"{id}","bot":"Outsider"}}"#).as_bytes()),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            claimed.message().contains("not in squad"),
+            "{}",
+            claimed.message()
+        );
+        assert!(claimed.message().contains("alpha"), "{}", claimed.message());
+        let assigned = answer(
+            store.pool(),
+            "",
+            Some(
+                format!(
+                    r#"{{"action":"assign","task":"{id}","to":"Outsider","by":"Implementer","reason":"load"}}"#
+                )
+                .as_bytes(),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            assigned.message().contains("alpha"),
+            "{}",
+            assigned.message()
+        );
+    }
+
+    #[tokio::test]
     async fn an_unknown_action_and_an_unknown_squad_are_refused_by_name() {
         let (store, _squad, _board) = setup().await;
         aerie_store::profiles::apply(store.pool(), aerie_store::profiles::SMALL_TEAM)

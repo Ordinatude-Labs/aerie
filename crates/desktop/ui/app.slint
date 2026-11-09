@@ -1224,6 +1224,7 @@ export component AppWindow inherits Window {
     callback squad-add(name: string);
     callback squad-set-role(name: string, role: string);
     callback squad-supervisor(name: string);
+    callback squad-remove(name: string);
     // The squad's board, bound by the profile's `board` toggle. With the toggle off the surface draws
     // one sentence and no rows; the tasks stay in the store.
     in-out property <bool> board-on: false;
@@ -2732,6 +2733,10 @@ export component AppWindow inherits Window {
                                 if !member.supervisor : Button {
                                     text: "supervisor";
                                     clicked => { root.squad-supervisor(member.name); }
+                                }
+                                Button {
+                                    text: "remove";
+                                    clicked => { root.squad-remove(member.name); }
                                 }
                             }
                         }

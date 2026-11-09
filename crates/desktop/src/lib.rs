@@ -2938,8 +2938,12 @@ fn wire_squad(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<M
         move |name, role| report("role", name.to_string(), role.to_string())
     });
     window.on_squad_supervisor({
-        let report = report;
+        let report = report.clone();
         move |name| report("supervisor", name.to_string(), String::new())
+    });
+    window.on_squad_remove({
+        let report = report;
+        move |name| report("remove", name.to_string(), String::new())
     });
 }
 
@@ -3872,5 +3876,60 @@ mod conversation_tests {
             role: String::new(),
         }];
         assert_eq!(conversation_name(&state), "Reviewer");
+    }
+
+    /// One bot, as the column needs it.
+    fn bot(name: &str) -> hub::BotInfo {
+        hub::BotInfo {
+            id: format!("id-{name}"),
+            name: name.to_owned(),
+            ..hub::BotInfo::default()
+        }
+    }
+
+    fn squad(
+        profile_on: bool,
+        squad_on: bool,
+        members: &[&str],
+    ) -> (hub::ProfileInfo, hub::SquadInfo) {
+        let profile = hub::ProfileInfo {
+            squads: profile_on,
+            ..hub::ProfileInfo::default()
+        };
+        let squad = hub::SquadInfo {
+            on: squad_on,
+            id: if squad_on {
+                "s1".to_owned()
+            } else {
+                String::new()
+            },
+            members: members
+                .iter()
+                .map(|name| hub::SquadMember {
+                    name: (*name).to_owned(),
+                    ..hub::SquadMember::default()
+                })
+                .collect(),
+            ..hub::SquadInfo::default()
+        };
+        (profile, squad)
+    }
+
+    #[test]
+    fn the_column_draws_the_selected_squads_bots_and_solo_draws_them_all() {
+        let bots = vec![bot("Implementer"), bot("Verifier"), bot("Outsider")];
+        let (profile, selected) = squad(true, true, &["Implementer", "Verifier"]);
+        let drawn: Vec<String> = drawn_bots(bots.clone(), &profile, &selected)
+            .into_iter()
+            .map(|bot| bot.name)
+            .collect();
+        assert_eq!(drawn, vec!["Implementer", "Verifier"]);
+        // Squads off is the solo product, exactly as it was: every bot.
+        let (solo, hidden) = squad(false, false, &[]);
+        assert_eq!(drawn_bots(bots.clone(), &solo, &hidden).len(), 3);
+        // An empty squad is drawn empty rather than falling back to every bot, which would be a
+        // column of bots that cannot take this squad's work.
+        let (on, empty) = squad(true, true, &[]);
+        assert!(drawn_bots(bots, &on, &empty).is_empty());
     }
 }
