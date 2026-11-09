@@ -397,27 +397,52 @@ async fn write_output(
     output: &Output,
 ) {
     let pool = context.store.pool();
-    if !context.data_dir.as_os_str().is_empty()
-        && let Ok(bot) = aerie_store::bots::resolve(pool, &routine.bot).await
-    {
-        let root = aerie_store::bots::workspace_path(&context.data_dir.join("workspaces"), &bot);
-        let directory = root.join("routines").join(slug(&routine.name));
-        if tokio::fs::create_dir_all(&directory).await.is_ok() {
-            let body = format!(
-                "# Routine {}\n\n- run: {run_id}\n- state: {}\n- tokens: {}\n- cost_micros: {}\n\
-                 - actions: {}\n\n{}\n{}\n",
-                routine.name,
-                output.state,
-                output.tokens,
-                output.cost_micros,
-                output.actions,
-                output.result,
-                output.error
-            );
-            let target = directory.join(format!("{run_id}.md"));
-            let temporary = directory.join(format!("{run_id}.md.tmp"));
-            if tokio::fs::write(&temporary, body).await.is_ok() {
-                let _ = tokio::fs::rename(&temporary, &target).await;
+    // Delivery is best effort **and loud**: the run is already recorded, so a failed write must not
+    // rewrite its outcome, but it must not pass in silence either.
+    if !context.data_dir.as_os_str().is_empty() {
+        match aerie_store::bots::resolve(pool, &routine.bot).await {
+            Ok(bot) => {
+                let root =
+                    aerie_store::bots::workspace_path(&context.data_dir.join("workspaces"), &bot);
+                let directory = root.join("routines").join(slug(&routine.name));
+                if let Err(error) = tokio::fs::create_dir_all(&directory).await {
+                    tracing::warn!(routine = %routine.name, %error, "the routine output directory");
+                } else {
+                    let body = format!(
+                        "# Routine {}\n\n- run: {run_id}\n- state: {}\n- tokens: {}\n- cost_micros: {}\n\
+                         - actions: {}\n\n{}\n{}\n",
+                        routine.name,
+                        output.state,
+                        output.tokens,
+                        output.cost_micros,
+                        output.actions,
+                        output.result,
+                        output.error
+                    );
+                    let target = directory.join(format!("{run_id}.md"));
+                    let temporary = directory.join(format!("{run_id}.md.tmp"));
+                    match tokio::fs::write(&temporary, body).await {
+                        Ok(()) => {
+                            if let Err(error) = tokio::fs::rename(&temporary, &target).await {
+                                tracing::warn!(
+                                    routine = %routine.name,
+                                    %error,
+                                    "the routine output rename"
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                routine = %routine.name,
+                                %error,
+                                "the routine output write"
+                            );
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::warn!(routine = %routine.name, %error, "the routine's bot is missing");
             }
         }
     }
@@ -425,7 +450,7 @@ async fn write_output(
         let body = truncate(&output.result, aerie_store::mailbox::MAX_BODY_BYTES);
         let message_id = uuid::Uuid::new_v4().to_string();
         let thread_id = message_id.clone();
-        let _ = aerie_store::mailbox::send(
+        if let Err(error) = aerie_store::mailbox::send(
             pool,
             &aerie_store::mailbox::New {
                 message_id: &message_id,
@@ -444,7 +469,10 @@ async fn write_output(
                 attachments: &[],
             },
         )
-        .await;
+        .await
+        {
+            tracing::warn!(routine = %routine.name, %error, "the routine's inbox message");
+        }
     }
 }
 
@@ -483,14 +511,7 @@ pub async fn answer(pool: &AnyPool, body: Option<&[u8]>) -> Result<crate::admin_
             "resume" => {
                 let routine = aerie_store::routines::get(pool, name).await?;
                 let schedule = aerie_store::schedules::get(pool, &routine.schedule_id).await?;
-                let now = now_unix();
-                let planned =
-                    crate::scheduler::next_allowed(&schedule.spec, &schedule.window, now)?;
-                let next = planned.saturating_add(crate::scheduler::jitter(
-                    "",
-                    planned,
-                    schedule.window.jitter_secs,
-                ));
+                let next = crate::scheduler::next_window(&schedule, now_unix())?;
                 aerie_store::routines::set_state(pool, name, "active", next).await?;
             }
             "run-now" => {

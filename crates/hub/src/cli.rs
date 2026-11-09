@@ -10394,9 +10394,7 @@ async fn run_schedule(pool: &sqlx::AnyPool, action: ScheduleAction) -> Result<()
                 )));
             }
             let now = aerie_core::now_unix();
-            let planned = crate::scheduler::next_allowed(&spec, &window, now)?;
-            let next_run_at =
-                planned.saturating_add(crate::scheduler::jitter("", planned, window.jitter_secs));
+            let next_run_at = crate::scheduler::next_due(&spec, &window, now)?;
             let schedule = aerie_store::schedules::create(
                 pool,
                 &aerie_store::schedules::NewSchedule {
@@ -10493,13 +10491,7 @@ async fn run_schedule(pool: &sqlx::AnyPool, action: ScheduleAction) -> Result<()
         }
         ScheduleAction::Resume { name } => {
             let current = aerie_store::schedules::get_by_name(pool, &name).await?;
-            let now = aerie_core::now_unix();
-            let planned = crate::scheduler::next_allowed(&current.spec, &current.window, now)?;
-            let next = planned.saturating_add(crate::scheduler::jitter(
-                "",
-                planned,
-                current.window.jitter_secs,
-            ));
+            let next = crate::scheduler::next_window(&current, aerie_core::now_unix())?;
             let schedule = aerie_store::schedules::set_state(pool, &name, "active", next).await?;
             append_audit(
                 pool,
@@ -10582,9 +10574,7 @@ async fn run_routine(pool: &sqlx::AnyPool, action: RoutineAction) -> Result<()> 
             let spec = schedule_spec(every, cron.as_deref(), &timezone)?;
             let window = schedule_window(window.as_deref(), days.as_deref(), jitter)?;
             let now = aerie_core::now_unix();
-            let planned = crate::scheduler::next_allowed(&spec, &window, now)?;
-            let next_run_at =
-                planned.saturating_add(crate::scheduler::jitter("", planned, window.jitter_secs));
+            let next_run_at = crate::scheduler::next_due(&spec, &window, now)?;
             let routine = aerie_store::routines::add(
                 pool,
                 &aerie_store::routines::NewRoutine {
@@ -10677,13 +10667,7 @@ async fn run_routine(pool: &sqlx::AnyPool, action: RoutineAction) -> Result<()> 
         RoutineAction::Resume { name } => {
             let routine = aerie_store::routines::get(pool, &name).await?;
             let schedule = aerie_store::schedules::get(pool, &routine.schedule_id).await?;
-            let now = aerie_core::now_unix();
-            let planned = crate::scheduler::next_allowed(&schedule.spec, &schedule.window, now)?;
-            let next = planned.saturating_add(crate::scheduler::jitter(
-                "",
-                planned,
-                schedule.window.jitter_secs,
-            ));
+            let next = crate::scheduler::next_window(&schedule, aerie_core::now_unix())?;
             let resumed = aerie_store::routines::set_state(pool, &name, "active", next).await?;
             append_audit(
                 pool,

@@ -148,6 +148,20 @@ pub fn jitter(schedule_id: &str, planned: i64, jitter_secs: u32) -> i64 {
     (value % (u64::from(jitter_secs) + 1)) as i64
 }
 
+/// Returns the next time a **new** rule is due, window and jitter included.
+///
+/// A rule that is not stored yet has no identifier for the jitter's seed, so the seed is empty. One
+/// function for this question means the command line's add, a routine's add, and the tick cannot
+/// disagree about when "next" is.
+///
+/// # Errors
+///
+/// Returns the error from [`next_allowed`].
+pub fn next_due(spec: &Spec, window: &Window, after: i64) -> aerie_core::Result<i64> {
+    let planned = next_allowed(spec, window, after)?;
+    Ok(planned.saturating_add(jitter("", planned, window.jitter_secs)))
+}
+
 /// Returns the next time a stored schedule is due, window and jitter included.
 ///
 /// # Errors
@@ -646,6 +660,39 @@ mod tests {
 
     fn show(stamp: i64) -> String {
         crate::cron::format(stamp, crate::cron::time_zone("UTC").unwrap())
+    }
+
+    #[test]
+    fn a_new_rule_is_due_when_a_stored_one_with_no_identifier_would_be() {
+        // The add paths use `next_due`, the tick uses `next_window`. They must answer the same time
+        // for the same rule, or "when next" on the command line is not when it fires.
+        let spec = hourly();
+        let window = window(9 * 60, 17 * 60, &[], 120);
+        let after = at("2026-01-01T18:30:00Z");
+        let stored = aerie_store::schedules::Schedule {
+            id: String::new(),
+            name: "routine:digest".to_owned(),
+            machine_id: None,
+            argv: Vec::new(),
+            container: None,
+            cwd: String::new(),
+            spec: spec.clone(),
+            window: window.clone(),
+            state: "active".to_owned(),
+            next_run_at: 0,
+            last_run_at: None,
+            runs: 0,
+            max_runs: None,
+            missed_run: "skip".to_owned(),
+            failures: 0,
+            last_task_id: None,
+            bot: String::new(),
+            routine_id: Some("id".to_owned()),
+        };
+        assert_eq!(
+            next_due(&spec, &window, after).unwrap(),
+            next_window(&stored, after).unwrap()
+        );
     }
 
     #[test]

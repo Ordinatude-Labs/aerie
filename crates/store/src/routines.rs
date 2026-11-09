@@ -345,16 +345,25 @@ pub async fn add(pool: &AnyPool, new: &NewRoutine<'_>) -> Result<Routine> {
     if let Err(error) = written {
         // The schedule row is not a routine on its own and would fire nothing; leaving it would be a
         // row the routine list never shows and the scheduler keeps reading.
-        let _ = sqlx::query("DELETE FROM schedules WHERE id = $1")
+        let cleanup = sqlx::query("DELETE FROM schedules WHERE id = $1")
             .bind(&schedule_id)
             .execute(pool)
             .await;
-        return Err(match error {
+        let refusal = match error {
             sqlx::Error::Database(ref db) if db.is_unique_violation() => {
                 AerieError::Invalid(format!("a routine named {name} already exists"))
             }
             other => AerieError::Storage(format!("routine: {other}")),
-        });
+        };
+        return match cleanup {
+            Ok(_) => Err(refusal),
+            // The refusal is still the answer, but a half-written routine must be named rather than
+            // left behind quietly.
+            Err(cleanup) => Err(AerieError::Storage(format!(
+                "{}; and the timing row {schedule_id} could not be removed: {cleanup}",
+                refusal.message()
+            ))),
+        };
     }
     get(pool, name).await
 }
