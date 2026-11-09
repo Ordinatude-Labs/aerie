@@ -53,6 +53,7 @@ An ADR records one decision, its context, and its consequences. A decision that 
 | [0045](0045-the-assistant-works-in-its-own-container.md) | The assistant works in its own container, and the host is a privilege | accepted |
 | [0046](0046-one-mark-and-a-colour-per-bot.md) | One mark, and a colour per bot | accepted |
 | [0047](0047-phase-7-is-resumed.md) | The Phase 7 track is resumed | accepted |
+| [0048](0048-one-dependency-is-pinned-to-a-revision.md) | One dependency is pinned to a git revision, to ship a patched SQLite | accepted |
 
 ## Format
 
