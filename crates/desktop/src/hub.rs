@@ -1530,6 +1530,177 @@ fn squad_in(value: &serde_json::Value) -> SquadInfo {
     }
 }
 
+/// One lab resource, as `/lab` names it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LabResource {
+    /// The identifier.
+    pub id: String,
+    /// `build_server`, `test_vm`, `appliance`, `network_unit`, or `shared_directory`.
+    pub kind: String,
+    /// The handle every lab command uses.
+    pub name: String,
+    /// The comma-separated labels.
+    pub labels: String,
+    /// The person answerable for it.
+    pub owner: String,
+    /// How to reach it.
+    pub access_path: String,
+    /// The value a person recorded. Nothing restores it.
+    pub snapshot_baseline: String,
+    /// The hash a person typed.
+    pub config_hash: String,
+    /// `ready`, `maintenance`, or `retired`.
+    pub status: String,
+    /// The enrolled machine this resource is, or empty.
+    pub machine: String,
+    /// The name of the vault entry, never a value.
+    pub secret: String,
+    /// Whether a lock on this resource refuses a dispatched job.
+    pub enforced: bool,
+    /// `unlocked`, `held`, or `stale`.
+    pub lock: String,
+    /// Who holds the lock, or who left it.
+    pub lock_owner: String,
+    /// When the lock ends, or when it ended.
+    pub lock_until: i64,
+}
+
+/// The lab the window draws, and what the hub says about it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LabInfo {
+    /// Whether the profile lets the window draw it.
+    pub on: bool,
+    /// Whether the profile hides it.
+    pub hidden: bool,
+    /// Every resource, in kind order.
+    pub resources: Vec<LabResource>,
+    /// The evidence of the resource the read named, if it named one.
+    pub evidence: Vec<LabEvidence>,
+    /// What the hub says — a hidden lab's sentence, or an empty one's.
+    pub message: String,
+}
+
+/// One piece of test evidence, as `/lab` names it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LabEvidence {
+    /// The machine the command ran on.
+    pub machine: String,
+    /// The command.
+    pub command: String,
+    /// Who ran it.
+    pub operator: String,
+    /// The verified artefact that holds the output.
+    pub artefact: String,
+    /// When it was recorded.
+    pub at: i64,
+}
+
+/// Reads the lab, and the evidence of one resource when a name is given.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn lab(address: &str, resource: &str) -> Result<LabInfo> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let path = if resource.is_empty() {
+        aerie_hub::lab::PATH.to_owned()
+    } else {
+        format!(
+            "{}?resource={}",
+            aerie_hub::lab::PATH,
+            resource.replace(' ', "%20")
+        )
+    };
+    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the lab: {e}")))?;
+    Ok(lab_in(&parsed))
+}
+
+/// Reports one lab action and returns the lab as it now stands.
+///
+/// The action is `add`, `lock`, `unlock`, or `evidence`; the hub's refusal is its own sentence.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the body cannot be built, the hub refuses, or it cannot
+/// be reached.
+pub async fn save_lab(address: &str, body: serde_json::Value) -> Result<LabInfo> {
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|e| aerie_core::AerieError::Invalid(format!("the lab action: {e}")))?;
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::post_request(
+        &target,
+        aerie_hub::lab::PATH,
+        &[],
+        "application/json",
+        &bytes,
+    )?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the lab answer: {e}")))?;
+    Ok(lab_in(&parsed))
+}
+
+/// The lab out of the hub's answer.
+fn lab_in(value: &serde_json::Value) -> LabInfo {
+    LabInfo {
+        on: value["on"].as_bool().unwrap_or(false),
+        hidden: value["hidden"].as_bool().unwrap_or(false),
+        resources: value["resources"]
+            .as_array()
+            .map(|rows| {
+                rows.iter()
+                    .map(|row| LabResource {
+                        id: row["id"].as_str().unwrap_or_default().to_owned(),
+                        kind: row["kind"].as_str().unwrap_or_default().to_owned(),
+                        name: row["name"].as_str().unwrap_or_default().to_owned(),
+                        labels: row["labels"].as_str().unwrap_or_default().to_owned(),
+                        owner: row["owner"].as_str().unwrap_or_default().to_owned(),
+                        access_path: row["access_path"].as_str().unwrap_or_default().to_owned(),
+                        snapshot_baseline: row["snapshot_baseline"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned(),
+                        config_hash: row["config_hash"].as_str().unwrap_or_default().to_owned(),
+                        status: row["status"].as_str().unwrap_or_default().to_owned(),
+                        machine: row["machine"].as_str().unwrap_or_default().to_owned(),
+                        secret: row["secret"].as_str().unwrap_or_default().to_owned(),
+                        enforced: row["enforced"].as_bool().unwrap_or(false),
+                        lock: row["lock"]["state"].as_str().unwrap_or_default().to_owned(),
+                        lock_owner: row["lock"]["owner"].as_str().unwrap_or_default().to_owned(),
+                        lock_until: row["lock"]["until"].as_i64().unwrap_or(0),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        evidence: value["evidence"]
+            .as_array()
+            .map(|rows| {
+                rows.iter()
+                    .map(|row| LabEvidence {
+                        machine: row["machine"].as_str().unwrap_or_default().to_owned(),
+                        command: row["command"].as_str().unwrap_or_default().to_owned(),
+                        operator: row["operator"].as_str().unwrap_or_default().to_owned(),
+                        artefact: row["artefact"].as_str().unwrap_or_default().to_owned(),
+                        at: row["at"].as_i64().unwrap_or(0),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        message: value["message"].as_str().unwrap_or_default().to_owned(),
+    }
+}
+
 /// One secret in a vault, without its value.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct VaultEntry {
