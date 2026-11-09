@@ -495,9 +495,9 @@ fn record_from_row(row: &sqlx::any::AnyRow) -> Result<Record> {
 /// Returns [`AerieError::Integrity`] when a stored state is not one that the
 /// schema allows, and [`AerieError::Storage`] when the query fails.
 pub async fn get(pool: &AnyPool, id: &str) -> Result<Option<Record>> {
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM evidence_bundle WHERE id = $1"
-    ))
+    )))
     .bind(id)
     .fetch_optional(pool)
     .await?;
@@ -511,10 +511,10 @@ pub async fn get(pool: &AnyPool, id: &str) -> Result<Option<Record>> {
 /// Returns [`AerieError::Integrity`] when a stored state is not one that the
 /// schema allows, and [`AerieError::Storage`] when the query fails.
 pub async fn list(pool: &AnyPool, commit_sha: &str) -> Result<Vec<Record>> {
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM evidence_bundle WHERE commit_sha = $1 \
          ORDER BY received_at ASC, id ASC"
-    ))
+    )))
     .bind(commit_sha)
     .fetch_all(pool)
     .await?;

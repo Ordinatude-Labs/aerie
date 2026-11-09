@@ -261,7 +261,7 @@ pub async fn search(pool: &AnyPool, filter: &Filter<'_>) -> Result<Vec<Entry>> {
     let words = filter.text.unwrap_or_default().trim();
     let pattern = format!("%{}%", escape_like(words));
     let limit = filter.limit.clamp(1, 200);
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM memory \
          WHERE forgotten = 0 \
            AND (expires_at IS NULL OR expires_at > $1) \
@@ -271,7 +271,7 @@ pub async fn search(pool: &AnyPool, filter: &Filter<'_>) -> Result<Vec<Entry>> {
            AND ($5 = '' OR entry LIKE $6 ESCAPE '\\') \
          ORDER BY pinned DESC, created_at DESC, id \
          LIMIT $7"
-    ))
+    )))
     .bind(now_unix())
     .bind(kind)
     .bind(scope)

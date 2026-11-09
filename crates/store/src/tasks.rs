@@ -429,11 +429,13 @@ pub async fn refuse(pool: &AnyPool, id: &str, result_json: &str) -> Result<()> {
 /// Returns [`AerieError::NotFound`] when the task does not exist, and
 /// [`AerieError::Storage`] when the query fails.
 pub async fn get(pool: &AnyPool, id: &str) -> Result<Task> {
-    let row = sqlx::query(&format!("SELECT {COLUMNS} FROM tasks WHERE id = $1"))
-        .bind(id)
-        .fetch_optional(pool)
-        .await?
-        .ok_or_else(|| AerieError::NotFound(format!("task {id}")))?;
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM tasks WHERE id = $1"
+    )))
+    .bind(id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| AerieError::NotFound(format!("task {id}")))?;
     task_from_row(&row)
 }
 
@@ -446,11 +448,11 @@ pub async fn get(pool: &AnyPool, id: &str) -> Result<Task> {
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
 pub async fn list(pool: &AnyPool, parent: Option<&str>, state: Option<&str>) -> Result<Vec<Task>> {
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM tasks \
          WHERE ($1 IS NULL OR parent_id = $2) AND ($3 IS NULL OR state = $4) \
          ORDER BY created_at ASC, id ASC"
-    ))
+    )))
     .bind(parent)
     .bind(parent)
     .bind(state)
@@ -466,9 +468,9 @@ pub async fn list(pool: &AnyPool, parent: Option<&str>, state: Option<&str>) -> 
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
 pub async fn children(pool: &AnyPool, id: &str) -> Result<Vec<Task>> {
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM tasks WHERE parent_id = $1 ORDER BY created_at ASC, id ASC"
-    ))
+    )))
     .bind(id)
     .fetch_all(pool)
     .await?;

@@ -138,7 +138,7 @@ pub async fn snapshot(pool: &AnyPool, target: &Path) -> Result<Backup> {
     // The path goes into the statement, so quote it by escaping the quote
     // character rather than by binding: SQLite does not bind a file name here.
     let quoted = target.display().to_string().replace('\'', "''");
-    sqlx::query(&format!("VACUUM INTO '{quoted}'"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("VACUUM INTO '{quoted}'")))
         .execute(pool)
         .await
         .map_err(|e| AerieError::Storage(format!("write the copy: {e}")))?;

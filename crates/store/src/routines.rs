@@ -388,9 +388,9 @@ fn days_to_text(days: &[u8]) -> Option<String> {
 /// Returns [`AerieError::NotFound`] when nothing has that name or identifier.
 pub async fn get(pool: &AnyPool, name_or_id: &str) -> Result<Routine> {
     let name_or_id = name_or_id.trim();
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM routines WHERE name = $1 OR id = $1"
-    ))
+    )))
     .bind(name_or_id)
     .fetch_optional(pool)
     .await?
@@ -404,9 +404,11 @@ pub async fn get(pool: &AnyPool, name_or_id: &str) -> Result<Routine> {
 ///
 /// Returns [`AerieError::Storage`] when the rows cannot be read.
 pub async fn list(pool: &AnyPool) -> Result<Vec<Routine>> {
-    let rows = sqlx::query(&format!("SELECT {COLUMNS} FROM routines ORDER BY name"))
-        .fetch_all(pool)
-        .await?;
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM routines ORDER BY name"
+    )))
+    .fetch_all(pool)
+    .await?;
     rows.iter().map(row_to_routine).collect()
 }
 
@@ -416,9 +418,9 @@ pub async fn list(pool: &AnyPool) -> Result<Vec<Routine>> {
 ///
 /// Returns [`AerieError::Storage`] when the row cannot be read.
 pub async fn for_schedule(pool: &AnyPool, schedule_id: &str) -> Result<Option<Routine>> {
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM routines WHERE schedule_id = $1"
-    ))
+    )))
     .bind(schedule_id)
     .fetch_optional(pool)
     .await?;
@@ -524,9 +526,9 @@ pub async fn start_run(
 ///
 /// Returns [`AerieError::NotFound`] when no run has that identifier.
 pub async fn run(pool: &AnyPool, id: &str) -> Result<Run> {
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {RUN_COLUMNS} FROM routine_runs WHERE id = $1"
-    ))
+    )))
     .bind(id)
     .fetch_optional(pool)
     .await?
@@ -611,10 +613,10 @@ pub async fn record_outcome(pool: &AnyPool, routine_id: &str, done: bool) -> Res
 /// Returns [`AerieError::Storage`] when the rows cannot be read.
 pub async fn runs(pool: &AnyPool, routine_id: &str, limit: i64) -> Result<Vec<Run>> {
     let limit = limit.clamp(1, 500);
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {RUN_COLUMNS} FROM routine_runs WHERE routine_id = $1 \
          ORDER BY started_at DESC, id DESC LIMIT $2"
-    ))
+    )))
     .bind(routine_id)
     .bind(limit)
     .fetch_all(pool)

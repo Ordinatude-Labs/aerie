@@ -369,9 +369,9 @@ pub async fn draft(
     let attachments_json = serde_json::to_string(attachments)
         .map_err(|error| AerieError::Internal(format!("the attachment list: {error}")))?;
     let now = now_unix();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO outbound_message ({COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)"
-    ))
+    )))
     .bind(&id)
     .bind(account)
     .bind(&recipients_json)
@@ -417,9 +417,9 @@ pub async fn draft(
 
 /// Reads one message inside a transaction.
 async fn draft_in_tx(tx: &mut sqlx::Transaction<'_, sqlx::Any>, id: &str) -> Result<Draft> {
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM outbound_message WHERE id = $1"
-    ))
+    )))
     .bind(id)
     .fetch_optional(&mut **tx)
     .await?;
@@ -800,18 +800,18 @@ pub async fn refuse(pool: &AnyPool, id: &str, reason: &str) -> Result<()> {
 pub async fn messages(pool: &AnyPool, state: Option<State>) -> Result<Vec<Draft>> {
     let rows = match state {
         Some(state) => {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "SELECT {COLUMNS} FROM outbound_message WHERE state = $1 \
                  ORDER BY created_at ASC, id ASC"
-            ))
+            )))
             .bind(state.as_str())
             .fetch_all(pool)
             .await?
         }
         None => {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "SELECT {COLUMNS} FROM outbound_message ORDER BY created_at ASC, id ASC"
-            ))
+            )))
             .fetch_all(pool)
             .await?
         }
@@ -826,9 +826,9 @@ pub async fn messages(pool: &AnyPool, state: Option<State>) -> Result<Vec<Draft>
 /// Returns [`AerieError::Integrity`] when a stored document or state is not one
 /// that the schema allows, and [`AerieError::Storage`] when the query fails.
 pub async fn get(pool: &AnyPool, id: &str) -> Result<Option<Draft>> {
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM outbound_message WHERE id = $1"
-    ))
+    )))
     .bind(id)
     .fetch_optional(pool)
     .await?;
@@ -1005,9 +1005,9 @@ mod tests {
         let pool = store.pool();
         let draft = draft_one(pool).await;
 
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {COLUMNS} FROM outbound_message WHERE id = $1"
-        ))
+        )))
         .bind(&draft.id)
         .fetch_one(pool)
         .await

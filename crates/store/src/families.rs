@@ -209,9 +209,9 @@ pub async fn independent(pool: &AnyPool, verifier: &str, worker: &str) -> Result
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
 pub async fn list(pool: &AnyPool) -> Result<Vec<Row>> {
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM model_family ORDER BY model ASC"
-    ))
+    )))
     .fetch_all(pool)
     .await?;
     rows.iter().map(row_from).collect()

@@ -558,10 +558,10 @@ pub async fn events(pool: &AnyPool, workflow_id: &str) -> Result<Vec<Event>> {
     if exists.is_none() {
         return Err(AerieError::NotFound(format!("workflow {workflow_id}")));
     }
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM workflow_event WHERE workflow_id = $1 \
          ORDER BY transition_number ASC"
-    ))
+    )))
     .bind(workflow_id)
     .fetch_all(pool)
     .await?;

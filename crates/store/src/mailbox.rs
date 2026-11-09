@@ -504,9 +504,9 @@ fn same_message(existing: &Message, new: &New<'_>) -> Result<Message> {
 
 /// Reads one row by its identifier.
 async fn fetch(pool: &AnyPool, message_id: &str) -> Result<Option<Message>> {
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM mailbox_messages WHERE message_id = $1"
-    ))
+    )))
     .bind(message_id)
     .fetch_optional(pool)
     .await?;
@@ -519,11 +519,11 @@ async fn fetch(pool: &AnyPool, message_id: &str) -> Result<Option<Message>> {
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
 pub async fn read(pool: &AnyPool, recipient: &str, limit: i64) -> Result<Vec<Message>> {
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM mailbox_messages \
          WHERE recipient = $1 AND (expires_at IS NULL OR expires_at > $2) \
          ORDER BY created_at DESC, message_id DESC LIMIT $3"
-    ))
+    )))
     .bind(recipient)
     .bind(now_unix())
     .bind(limit.max(1))
@@ -557,10 +557,10 @@ pub async fn thread_of(pool: &AnyPool, message_id: &str) -> Result<Option<String
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
 pub async fn thread(pool: &AnyPool, thread_id: &str) -> Result<Vec<Message>> {
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM mailbox_messages WHERE thread_id = $1 \
          ORDER BY created_at ASC, message_id ASC"
-    ))
+    )))
     .bind(thread_id)
     .fetch_all(pool)
     .await?;
@@ -580,9 +580,9 @@ pub async fn thread_for(
     thread_id: &str,
     participant: &str,
 ) -> Result<Vec<Message>> {
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM mailbox_messages          WHERE thread_id = $1 AND (sender = $2 OR recipient = $2)          ORDER BY created_at ASC, message_id ASC"
-    ))
+    )))
     .bind(thread_id)
     .bind(participant)
     .fetch_all(pool)

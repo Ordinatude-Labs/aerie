@@ -148,9 +148,9 @@ pub async fn add_criterion(
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
 pub async fn list_criteria(pool: &AnyPool, project: &str) -> Result<Vec<Criterion>> {
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM acceptance_criteria WHERE project = $1 ORDER BY id ASC"
-    ))
+    )))
     .bind(project)
     .fetch_all(pool)
     .await?;

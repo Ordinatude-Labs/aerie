@@ -556,9 +556,9 @@ pub async fn promote(
 /// Returns [`AerieError::Integrity`] when a stored reason or stage is not one
 /// that the schema allows, and [`AerieError::Storage`] when the query fails.
 pub async fn get(pool: &AnyPool, id: &str) -> Result<Option<Case>> {
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM unclassified_case WHERE id = $1"
-    ))
+    )))
     .bind(id)
     .fetch_optional(pool)
     .await?;
@@ -574,9 +574,9 @@ pub async fn get(pool: &AnyPool, id: &str) -> Result<Option<Case>> {
 /// Returns [`AerieError::Integrity`] when a stored reason or stage is not one
 /// that the schema allows, and [`AerieError::Storage`] when the query fails.
 pub async fn list(pool: &AnyPool) -> Result<Vec<Case>> {
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM unclassified_case ORDER BY created_at ASC, rowid ASC"
-    ))
+    )))
     .fetch_all(pool)
     .await?;
     rows.iter().map(case_from_row).collect()
