@@ -260,6 +260,42 @@ fn row_to_profile(row: &sqlx::any::AnyRow) -> Profile {
     }
 }
 
+/// Promotes a solo conversation to a squad: the toggles the squad surfaces need, and nothing else.
+///
+/// §7.15 says the planner becomes the supervisor and keeps the transcript. This build has no squad
+/// surface and no board, so the honest version is the toggles: squads and the board are turned on,
+/// the answer becomes [`CUSTOM`] because a person changed it, and **no bot is created or renamed** —
+/// the planner keeps its name and its conversation. The supervisor role arrives with the squad slice,
+/// through the same [`crate::bots::set_role`] a person would use.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Storage`] when the row cannot be written.
+pub async fn promote(pool: &AnyPool) -> Result<Profile> {
+    let mut profile = current(pool).await?;
+    profile.name = CUSTOM.to_owned();
+    profile.squads = true;
+    profile.board = true;
+    write(pool, &profile).await
+}
+
+/// Refuses to collapse a squad back to one bot while there is no board to reassign from.
+///
+/// §7.15 allows a collapse only after a squad's open tasks are reassigned. With no board, "reassigned"
+/// cannot be checked and a collapse would strand whatever the bots were holding, so this build
+/// refuses and says why. The board slice replaces this body with a reassignment; it does not remove
+/// the rule.
+///
+/// # Errors
+///
+/// Always returns [`AerieError::PolicyDenied`], with the reason.
+pub fn collapse() -> Result<Profile> {
+    Err(AerieError::PolicyDenied(
+        "a squad cannot be collapsed to one bot yet: its open tasks have to be reassigned first,          and this build has no task board to reassign from. Nothing was changed."
+            .to_owned(),
+    ))
+}
+
 /// What applying a profile did, in the words a person is owed.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Applied {
@@ -611,6 +647,32 @@ mod tests {
         let bot = bots::resolve(store.pool(), "Implementer").await.unwrap();
         assert_eq!(bot.role, "reviewer", "the template does not relock a bot");
         assert_eq!(bot.instructions, "mine");
+    }
+
+    #[tokio::test]
+    async fn promoting_turns_the_squad_surfaces_on_and_renames_nothing() {
+        let store = crate::Store::open_memory().await.unwrap();
+        apply(store.pool(), SOLO).await.unwrap();
+        let before = bots::list(store.pool()).await.unwrap();
+        let promoted = promote(store.pool()).await.unwrap();
+        assert_eq!(promoted.name, CUSTOM, "a person changed the answer");
+        assert!(promoted.squads && promoted.board);
+        let after = bots::list(store.pool()).await.unwrap();
+        assert_eq!(before.len(), after.len(), "no bot was created");
+        assert_eq!(before[0].name, after[0].name, "no bot was renamed");
+        assert_eq!(
+            before[0].id, after[0].id,
+            "the transcript's bot is the same row"
+        );
+    }
+
+    #[tokio::test]
+    async fn collapsing_refuses_because_there_is_no_board_to_reassign_from() {
+        let refused = collapse().unwrap_err();
+        let said = refused.message();
+        assert!(said.contains("reassigned"), "{said}");
+        assert!(said.contains("task board"), "{said}");
+        assert!(said.contains("Nothing was changed"), "{said}");
     }
 
     #[tokio::test]
