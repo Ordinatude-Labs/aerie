@@ -72,6 +72,7 @@ pub mod residency;
 pub mod retrospective;
 pub mod reviewer_bindings;
 pub mod reviews;
+pub mod routines;
 pub mod routing;
 pub mod schedules;
 pub mod secret_leases;
