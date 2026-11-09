@@ -40,6 +40,20 @@ for argument in "$@"; do
   esac
 done
 
+# Runs one companion script and names it when it fails.
+#
+# `set -e` ends the gate on a non-zero status without printing anything, so a failing script used to
+# stop the run with the last line being whatever that script happened to print last: a red gate whose
+# reason had to be guessed. This says which step failed and exits with its status.
+step_script() {
+  local name="$1"
+  shift
+  if ! "$@"; then
+    echo "check: the $name step failed (see the output above)" >&2
+    exit 1
+  fi
+}
+
 echo "== stale processes =="
 # A script from an earlier run can leave its hub and agent alive, and a leaked hub holds a
 # SQLite lock: the next gate then reports "database is locked" as a failure of a tree that
@@ -113,22 +127,22 @@ rm -f "$test_log"
 echo "== capture =="
 # The X11 backend is only real under a display, and no desktop runs this gate, so
 # the proof happens in a virtual one. The test returns early without a display.
-bash scripts/capture-check.sh
+step_script "capture" bash scripts/capture-check.sh
 
 echo "== audio =="
 # The capture is real: it records one second from whatever sound server this machine
 # runs, and skips with a message when there is none.
-bash scripts/audio-check.sh
+step_script "audio" bash scripts/audio-check.sh
 
 echo "== video =="
 # A recording is proved by a decoder that this project does not own: ffprobe and ffmpeg
 # over the file the binary wrote.
-bash scripts/video-check.sh
+step_script "video" bash scripts/video-check.sh
 
 echo "== portal =="
 # The Wayland backend is a D-Bus call. No compositor runs here, so the gate proves the
 # call, the answer, and the file removal against a fake portal on a private session bus.
-bash scripts/portal-check.sh
+step_script "portal" bash scripts/portal-check.sh
 
 echo "== eval =="
 # The eval harness runs the planner's reply parser and the gate against fixed
@@ -178,7 +192,7 @@ echo "== drill =="
 # opens, shows its signed criteria, and verifies its own audit chain. It runs
 # here because a backup that does not restore is a control nobody has.
 if [ -x target/debug/aerie-hub ] && [ -x target/debug/aerie-install ]; then
-  scripts/drill.sh > /dev/null
+  step_script "drill" scripts/drill.sh > /dev/null
   echo "the backup drill passed"
 else
   echo "the binaries are not built; skipping the drill"
@@ -190,7 +204,7 @@ echo "== smoke =="
 # becoming active, one job dispatched, its output read back, and the chain checked.
 # It is the only check that would notice a fleet link that compiles and cannot run.
 if [ -x target/debug/aerie-hub ] && [ -x target/debug/aerie-agent ]; then
-  scripts/smoke.sh > /dev/null
+  step_script "smoke" scripts/smoke.sh > /dev/null
   echo "the hub and agent ran a job end to end"
 else
   echo "the binaries are not built; skipping the smoke run"
@@ -202,7 +216,7 @@ echo "== container network =="
 # that ignores it is the failure worth catching. It skips, with the reason, when there is no runtime
 # or no image on this host — the gate never fetches one.
 if [ -x target/debug/aerie-hub ] && [ -x target/debug/aerie-agent ]; then
-  bash scripts/container-network.sh
+  step_script "container network" bash scripts/container-network.sh
 else
   echo "the binaries are not built; skipping the container network proof"
 fi
@@ -213,7 +227,7 @@ echo "== container lifecycle =="
 # started through the lifecycle, inspected as running, and gone after a stop. It skips, with the
 # reason, when there is no runtime or no image on this host.
 if [ -x target/debug/aerie-hub ] && [ -x target/debug/aerie-agent ]; then
-  bash scripts/container-lifecycle.sh
+  step_script "container lifecycle" bash scripts/container-lifecycle.sh
 else
   echo "the binaries are not built; skipping the container lifecycle proof"
 fi
@@ -221,14 +235,14 @@ fi
 echo "== postgres smoke =="
 # The whole smoke run against a server. It skips, with the reason, when there is
 # no PostgreSQL to run it against.
-./scripts/postgres-smoke.sh
+step_script "postgres smoke" ./scripts/postgres-smoke.sh
 
 echo "== failover =="
 # Two hubs on one store: the second is refused, a standby takes the term when the
 # leader dies, and a clean stop hands it over at once. Only a real pair of
 # processes can show that the lease arbitrates between them.
 if [ -x target/debug/aerie-hub ]; then
-  scripts/failover-check.sh > /dev/null
+  step_script "failover" scripts/failover-check.sh > /dev/null
   echo "the hub lease arbitrated between two hubs"
 else
   echo "the hub binary is not built; skipping the failover run"
@@ -259,7 +273,7 @@ else
 fi
 
 echo "== identity =="
-./scripts/check-identity.sh
+step_script "identity" ./scripts/check-identity.sh
 
 if [[ $full -eq 1 ]]; then
   echo "== tpm =="
@@ -290,7 +304,7 @@ fi
 echo "== postgres =="
 # Both migration sets applied to their own server, then the catalogues compared.
 # Skipped, with the reason, when there is no server.
-./scripts/postgres-check.sh
+step_script "postgres" ./scripts/postgres-check.sh
 
 echo "== findings =="
 # The checker's own rule is proved before it is trusted: a row whose unescaped `|` ends
