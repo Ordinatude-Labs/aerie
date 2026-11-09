@@ -12273,55 +12273,6 @@ The conversation is named by the client and the hub has no other name for it: th
 **What the evidence is.** The route has a test that queues two messages, lists them, steers one and reads the state back, and is refused with the two action names when it asks for an action that does not exist. The window's half is compile-checked and its logic is the store's tested logic: there is no automated test for a Slint property, and this build does not claim one. Driving a real window to look at a badge is not evidence that the badge is right; it is a test of the person's patience. The meter's arithmetic is `context`'s, which is tested.
 
 
-#### 7.49.285 The SQLite we ship moved, and not far enough
-
-Issue [#66](https://github.com/Ordinatude-Labs/aerie/issues/66) is the upgrade §7.49.281 deferred: sqlx
-0.8 to 0.9, the release that was supposed to bring `libsqlite3-sys` 0.39 and SQLite 3.54 and close
-RUSTSEC-2026-0459. The upgrade is done. **The advisory is not closed**, and the reason is in the
-dependency, not in this tree.
-
-**What changed.** `Cargo.toml` moves `sqlx` from 0.8 to 0.9 with the same feature list. 0.9 splits the
-SQLite feature into `sqlite-bundled` and `sqlite-unbundled` but keeps `sqlite` itself, so nothing the
-workspace names was renamed. Three API changes reached the code:
-
-- `sqlx::query` now takes `impl SqlSafeStr`, which is implemented for `&'static str` and for nothing
-  else that could hold interpolated data. The store builds 54 statements with `format!` from
-  **compile-time constants only** — the column lists (`TASK_COLUMNS`, `COLUMNS`, `SELECT`), and table
-  names passed by internal callers (`policy_bundles`, `prompt_bundles`). Every value is bound. Each of
-  those 54 call sites is wrapped in `sqlx::AssertSqlSafe`, which is the one intended way to pass an
-  owned `String`; no SQL text was rewritten, no parameter moved, and no `SELECT` changed its rows.
-- `sqlx::migrate::Migrator` gained `table_name` and `create_schemas`. Only the upgrade test in
-  `crates/store/src/pool.rs` constructs a migrator by hand (to stop before `0056`); it uses the
-  defaults, `_sqlx_migrations` and no schemas. The `migrate!` macros are untouched.
-- `libsqlite3-sys` moves from 0.30.1 to **0.37.0**, the highest version 0.9.0 accepts: bundled SQLite
-  goes from 3.46.0 to 3.51.3.
-
-**Why 0.37 is not the fix.** `sqlx-sqlite` 0.9.0 declares
-`libsqlite3-sys = ">=0.30.1, <0.38.0"`. The advisory's patched release is **0.39.0**, which bundles
-SQLite 3.54.0; 0.37.0 bundles 3.51.3 and 0.38.2 bundles 3.53.2, both of them before 3.54.0. Asking for
-the patched version is refused by the resolver, not by Aerie:
-`cargo update -p libsqlite3-sys --precise 0.39.0` fails with "failed to select a version for the
-requirement `libsqlite3-sys = ">=0.30.1, <0.38.0"`". Upstream widened the bound to `<0.40.0` in
-[#4502](https://github.com/launchbadge/sqlx/pull/4502), but that commit is on `main`, and there is no
-0.9.1 on crates.io. `[patch.crates-io]` cannot bridge it either: a patch must satisfy the version
-requirement it replaces.
-
-**What that means for `.cargo/audit.toml`.** The RUSTSEC-2026-0459 entry **stays**, with its
-reachability argument. `cargo audit` is green because the ignore is there, not because the shipped
-SQLite is patched, and saying otherwise would be the claim this section exists to prevent. The ignore
-is still dated and still removable; it now names the bound as the thing that removes it.
-
-**What is proved.** The store opens a fresh file, applies every migration, and reopens it without
-applying one twice (`migrations_run_once`, `a_file_store_reopens_without_error`); the upgrade test
-still walks a database from before `0056` to the head with its owner intact
-(`an_existing_owner_survives_the_account_migration`); two threads on one fresh file still meet the
-process-wide migration mutex (`crates/store/tests/two_openers.rs`); the two dialects still have one
-catalogue (`the_two_dialects_have_the_same_catalogue`, `both_dialects_ship_the_same_migrations`, and
-`scripts/sqlite-to-postgres.py --check`); and the full workspace suite passes against SQLite 3.51.3.
-
-**What closes it.** A sqlx point release that admits `libsqlite3-sys` 0.39, or a pinned revision of
-that upstream commit with the reviewer's agreement. Then the version bump, the removal of the
-RUSTSEC-2026-0459 entry, and a dated line here saying the copy in the binaries is the patched one.
 #### 7.49.286 Who is in a squad
 
 Membership is the join §7.15 assumes and nothing before this slice wrote: a squad existed as a row,
@@ -12387,6 +12338,55 @@ selected squad in the board's `?squad=`. With squads off the solo planner behave
 `a_solo_installation_says_the_profile_hides_squads`, `the_column_draws_the_selected_squads_bots_and_solo_draws_them_all`. The Slint binding is compile-checked only and no
 automated test is claimed for it.
 
+#### 7.49.285 The SQLite we ship moved, and not far enough
+
+Issue [#66](https://github.com/Ordinatude-Labs/aerie/issues/66) is the upgrade §7.49.281 deferred: sqlx
+0.8 to 0.9, the release that was supposed to bring `libsqlite3-sys` 0.39 and SQLite 3.54 and close
+RUSTSEC-2026-0459. The upgrade is done. **The advisory is not closed**, and the reason is in the
+dependency, not in this tree.
+
+**What changed.** `Cargo.toml` moves `sqlx` from 0.8 to 0.9 with the same feature list. 0.9 splits the
+SQLite feature into `sqlite-bundled` and `sqlite-unbundled` but keeps `sqlite` itself, so nothing the
+workspace names was renamed. Three API changes reached the code:
+
+- `sqlx::query` now takes `impl SqlSafeStr`, which is implemented for `&'static str` and for nothing
+  else that could hold interpolated data. The store builds 54 statements with `format!` from
+  **compile-time constants only** — the column lists (`TASK_COLUMNS`, `COLUMNS`, `SELECT`), and table
+  names passed by internal callers (`policy_bundles`, `prompt_bundles`). Every value is bound. Each of
+  those 54 call sites is wrapped in `sqlx::AssertSqlSafe`, which is the one intended way to pass an
+  owned `String`; no SQL text was rewritten, no parameter moved, and no `SELECT` changed its rows.
+- `sqlx::migrate::Migrator` gained `table_name` and `create_schemas`. Only the upgrade test in
+  `crates/store/src/pool.rs` constructs a migrator by hand (to stop before `0056`); it uses the
+  defaults, `_sqlx_migrations` and no schemas. The `migrate!` macros are untouched.
+- `libsqlite3-sys` moves from 0.30.1 to **0.37.0**, the highest version 0.9.0 accepts: bundled SQLite
+  goes from 3.46.0 to 3.51.3.
+
+**Why 0.37 is not the fix.** `sqlx-sqlite` 0.9.0 declares
+`libsqlite3-sys = ">=0.30.1, <0.38.0"`. The advisory's patched release is **0.39.0**, which bundles
+SQLite 3.54.0; 0.37.0 bundles 3.51.3 and 0.38.2 bundles 3.53.2, both of them before 3.54.0. Asking for
+the patched version is refused by the resolver, not by Aerie:
+`cargo update -p libsqlite3-sys --precise 0.39.0` fails with "failed to select a version for the
+requirement `libsqlite3-sys = ">=0.30.1, <0.38.0"`". Upstream widened the bound to `<0.40.0` in
+[#4502](https://github.com/launchbadge/sqlx/pull/4502), but that commit is on `main`, and there is no
+0.9.1 on crates.io. `[patch.crates-io]` cannot bridge it either: a patch must satisfy the version
+requirement it replaces.
+
+**What that means for `.cargo/audit.toml`.** The RUSTSEC-2026-0459 entry **stays**, with its
+reachability argument. `cargo audit` is green because the ignore is there, not because the shipped
+SQLite is patched, and saying otherwise would be the claim this section exists to prevent. The ignore
+is still dated and still removable; it now names the bound as the thing that removes it.
+
+**What is proved.** The store opens a fresh file, applies every migration, and reopens it without
+applying one twice (`migrations_run_once`, `a_file_store_reopens_without_error`); the upgrade test
+still walks a database from before `0056` to the head with its owner intact
+(`an_existing_owner_survives_the_account_migration`); two threads on one fresh file still meet the
+process-wide migration mutex (`crates/store/tests/two_openers.rs`); the two dialects still have one
+catalogue (`the_two_dialects_have_the_same_catalogue`, `both_dialects_ship_the_same_migrations`, and
+`scripts/sqlite-to-postgres.py --check`); and the full workspace suite passes against SQLite 3.51.3.
+
+**What closes it.** A sqlx point release that admits `libsqlite3-sys` 0.39, or a pinned revision of
+that upstream commit with the reviewer's agreement. Then the version bump, the removal of the
+RUSTSEC-2026-0459 entry, and a dated line here saying the copy in the binaries is the patched one.
 #### 7.49.284 A routine is a prompt, not a cron line
 
 The Phase 7 track's third slice is routines, and the first thing it discovered is that a routine is
