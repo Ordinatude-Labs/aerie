@@ -12,7 +12,8 @@ what runs. Three statements, and everything below follows from them:
 
 1. **The container is the boundary.** A bot works in its own container, on one directory of this machine.
    What happens inside that box is ordinary work and raises no card — a hundred commands do not ask a
-   hundred times.
+   hundred times. A bot with no image of its own still asks for a container: an empty image is the
+   machine's default image, never the host. The only tool that reaches the host is `run_host`.
 2. **Leaving the box is a privilege.** A command on this machine, or work that will run later with nobody
    watching, is asked about: a card with the exact action on it, answered once, for the session, always,
    or refused.
@@ -28,12 +29,17 @@ what runs. Three statements, and everything below follows from them:
 | `schedule_list` | The bot's own scheduled tasks | R0 | no |
 | `write_file` | A file in the bot's workspace | R1 | no |
 | `run` | A command in the bot's container | R1 | no |
-| `run_host` | A command on this machine | R2 | **yes** |
+| `run_host` | A command on this machine | the action's class | **yes for R2/R3** |
 | `schedule_create` | A task that will run later | R2 | **yes** |
 
 The table is `aerie_policy::tools::risk_of`, in code, and a test asserts that every name the catalogue
 offers has a class and a sentence. A name the table does not know is **R2**: an unclassified tool is one
 nobody has thought about, and the safe direction for that is to ask.
+
+The class a **card and an audit row carry** is the class of the action, not of the name: the gate asks the
+argv classifier — the same `PolicyEngine` the machine uses when it queues the job — so `run_host` with
+`ls` is R0 and `run_host` with `curl` is R2. The name's class is what an action the classifier cannot read
+falls back to, and an action the classifier cannot answer for is R2, never a pass.
 
 ### What each one will not do
 
@@ -43,7 +49,9 @@ nobody has thought about, and the safe direction for that is to ask.
   a refusal rather than a door.
 - **`run`** gets the bot's container, with no capabilities, no new privileges, the configured memory, CPU
   and PID limits, and the network its policy names — `off` unless a person turned it on. The image is the
-  bot's, and the agent refuses one that is not on its allowlist.
+  bot's, and the agent refuses one that is not on its allowlist. A bot with no image of its own asks for
+  the machine's **default** image (an empty name, `Some("")`), which the agent resolves — and refuses in a
+  sentence when it has no default. It never falls back to running the command on the host.
 - **`run_host`** runs the job with no container, so it is asked about first. There is no way for the model
   to answer its own card.
 - **`schedule_create`** writes a schedule for **this bot**, in **its own workspace**, with **its own
@@ -86,10 +94,15 @@ stopping would leave the model with no result and the person with no explanation
 A bot can be set to answer its own requests — the **Allow all** control beside the model picker, saved as
 the bot's preference and always shown. It is a preference and not a grant:
 
+- it covers what the box does inside the boundary, and host actions **below R2**;
 - it answers the *card*, never a **refusal**: what the policy refuses stays refused;
+- **it never covers a destructive (R2) or critical (R3) action.** Those raise the card in every mode,
+  for every bot, whatever the preference says — `aerie_policy::RiskClass::always_needs_approval` says no
+  policy mode changes that, and the gate now obeys it instead of returning allowed before it had
+  classified the action. A full bot's host `ls` runs; its host `curl` still asks;
 - it never writes a standing grant, so turning it off leaves nothing behind;
 - it does not open the network, the sandbox, or the container;
-- every call it allows is recorded as allowed.
+- every call it allows is recorded as allowed, under the class of the action it decided.
 
 ## What is not built
 

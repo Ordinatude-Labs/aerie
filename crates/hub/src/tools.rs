@@ -99,8 +99,9 @@ impl Outcome {
 
     /// Returns the outcome with a named risk class.
     ///
-    /// A class that is already set is never lowered: the gate sets R2 for a host call before the
-    /// executor sees it, and a tool's own R1 must not overwrite that.
+    /// A class that is already set is never lowered: the gate records the class of the action it
+    /// decided before the executor sees the outcome, and a later coarser class must not overwrite it.
+    /// A tool's own class is only attached where the gate set none.
     #[must_use]
     pub fn with_risk(mut self, risk: impl Into<String>) -> Self {
         let asked = risk.into();
@@ -562,7 +563,9 @@ impl Admin {
             "argv": words,
             "every_secs": if once { 0 } else { every },
         });
-        match gate
+        // The class the gate decided travels with the call into the audit row, so the row says what
+        // the action was, not what the tool is called.
+        let risk = match gate
             .decide(
                 &ToolCall {
                     id: String::new(),
@@ -575,10 +578,11 @@ impl Admin {
         {
             Outcome {
                 decision: Decision::Allowed,
+                risk,
                 ..
-            } => {}
+            } => risk,
             refused => return refused,
-        }
+        };
         let now = aerie_core::now_unix();
         let spec = aerie_store::schedules::Spec::Every {
             interval_secs: every,
@@ -595,8 +599,9 @@ impl Admin {
                 window: aerie_store::schedules::Window::default(),
                 next_run_at: now + after,
                 // In the bot's container: a scheduled task is the bot working, and the container is
-                // where its work happens (ADR 0045).
-                container: (!self.image.is_empty()).then_some(self.image.as_str()),
+                // where its work happens (ADR 0045). An empty image asks for the machine's default,
+                // exactly as a `run` does — a schedule must never fall back to the host.
+                container: Some(self.image.as_str()),
                 max_runs: once.then_some(1),
                 missed_run: "skip",
             },
@@ -612,8 +617,9 @@ impl Admin {
                     format!("every {}s", every)
                 },
                 self.workspace.display()
-            )),
-            Err(error) => Outcome::refused(error.message().to_owned()),
+            ))
+            .with_risk(risk.as_str()),
+            Err(error) => Outcome::refused(error.message().to_owned()).with_risk(risk.as_str()),
         }
     }
 
@@ -846,7 +852,8 @@ impl Admin {
             );
         };
         let action = serde_json::json!({ "argv": words });
-        match gate
+        // The class the gate decided travels with the call into the audit row.
+        let risk = match gate
             .decide(
                 &ToolCall {
                     id: String::new(),
@@ -859,10 +866,11 @@ impl Admin {
         {
             Outcome {
                 decision: Decision::Allowed,
+                risk,
                 ..
-            } => {}
+            } => risk,
             refused => return refused,
-        }
+        };
         let host = Admin {
             data_dir: self.data_dir.clone(),
             machine: self.machine.clone(),
@@ -874,15 +882,28 @@ impl Admin {
             consent: self.consent,
             timeout: self.timeout,
         };
-        host.run_words(words).await
+        // `None` and not the empty image: this is the tool that means the host.
+        host.run_words_in(None, words)
+            .await
+            .with_risk(risk.as_str())
     }
 
-    /// Dispatches one argv to the machine, and waits for it.
+    /// Dispatches one argv to the bot's container, and waits for it.
     ///
-    /// The container is `Some(image)` for a container call and `None` for a host call: an empty image
-    /// name asks the machine for its default, which is a different thing from asking for no container
-    /// at all.
+    /// Every tool that works *inside* the boundary comes through here, and here is always a container:
+    /// an empty image name asks the machine for its default, which is a different thing from asking for
+    /// no container at all. The host has its own door, [`run_words_in`](Self::run_words_in) with
+    /// `None`, and the only caller that passes it is `run_host`, which is gated.
     async fn run_words(&self, words: Vec<String>) -> Outcome {
+        self.run_words_in(self.container(), words).await
+    }
+
+    /// Dispatches one argv with an explicit container choice, and waits for it.
+    ///
+    /// `Some(image)` is a container and `None` is the host. Inside the boundary nothing may pass
+    /// `None`: a bot with no image still gets `Some("")`, which the agent resolves to its own default
+    /// and refuses in a sentence when it has none.
+    async fn run_words_in(&self, container: Option<String>, words: Vec<String>) -> Outcome {
         let seconds = self.timeout.as_secs().max(1);
         let queued = self
             .ask(&crate::admin::Request::Run {
@@ -892,16 +913,23 @@ impl Admin {
                 timeout_secs: seconds,
                 approval: None,
                 secrets: Vec::new(),
-                container: self.container(),
+                container,
                 network: self.network.clone(),
             })
             .await;
         self.wait_for_job(queued).await
     }
 
-    /// The container a call asks for: the bot's image, or none for a host call.
+    /// The container a call inside the boundary asks for: the bot's image, or empty for the machine's
+    /// default.
+    ///
+    /// It is `Some` unconditionally, and that is the point: an empty image name is a request for the
+    /// agent's default, and `Some("")` has never meant "no container". Answering `None` for a bot with
+    /// no image would send `run`, `list_files` and every other covering tool to the **host**, ungated,
+    /// which is the one place they must never go. The host is `run_host` alone, and it passes `None`
+    /// explicitly.
     fn container(&self) -> Option<String> {
-        (!self.image.is_empty()).then(|| self.image.clone())
+        Some(self.image.clone())
     }
 
     /// Polls a queued job until it is terminal, and renders its answer.
@@ -1032,6 +1060,11 @@ impl Admin {
 /// answers: a standing grant, then a grant for this session, then the bot's own preference — and only
 /// then a card.
 ///
+/// The class it decides is **the action's**, from the argv classifier, and it is carried into the
+/// outcome and the audit row. A bot in full permissions answers its own requests only for a class the
+/// policy crate says does not need a person; R2 and R3 raise the card in every mode, because
+/// `RiskClass::always_needs_approval` says no policy mode changes that.
+///
 /// The wait is bounded. A card nobody answers is not a yes: when the deadline passes the call is
 /// refused with a sentence saying it went unanswered, because an assistant holding a queue forever is
 /// an assistant nobody can use.
@@ -1048,13 +1081,23 @@ pub struct Gate {
 impl Gate {
     /// Decides whether one host call may run, asking a person when it has to.
     async fn decide(&self, call: &ToolCall, action: &serde_json::Value) -> Outcome {
-        // A bot that answers its own requests is not asked. A preference, not a grant: a refusal is
-        // still a refusal, and the network and the sandbox are untouched (ADR 0044, amended).
-        match aerie_store::bots::resolve(&self.pool, &self.subject).await {
-            Ok(bot) if bot.is_full() => return Outcome::ran(String::new()).with_risk(host_risk()),
-            Ok(_) => {}
-            Err(error) => return Outcome::refused(error.message().to_owned()),
-        }
+        // The class of **the action about to run**, from the same classifier the machine uses when it
+        // queues the job, so the card and the run agree about what is dangerous. It is not a constant:
+        // `ls` on the host is not `curl | sh` on the host, and a gate that called them both R2 taught
+        // nobody anything.
+        let risk = action_risk(call, action);
+        let why = aerie_policy::tools::Why {
+            class: risk,
+            reason: aerie_policy::tools::risk_of(&call.name).reason,
+        };
+        let refused = |reason: String| Outcome::refused(reason).with_risk(risk.as_str());
+        // A bot that answers its own requests is not asked — for an action the policy crate says does
+        // not need a person. That is a preference, not a grant: a refusal is still a refusal, and the
+        // network and the sandbox are untouched (ADR 0044, amended).
+        let bot = match aerie_store::bots::resolve(&self.pool, &self.subject).await {
+            Ok(bot) => bot,
+            Err(error) => return refused(error.message().to_owned()),
+        };
         match aerie_store::privileges::standing(&self.pool, &self.subject, &call.name, action).await
         {
             Ok(Some(_)) => {
@@ -1063,18 +1106,25 @@ impl Gate {
                 match aerie_store::privileges::spend(&self.pool, &self.subject, &call.name, action)
                     .await
                 {
-                    Ok(_) => return Outcome::ran(String::new()).with_risk(host_risk()),
-                    Err(error) => return Outcome::refused(error.message().to_owned()),
+                    Ok(_) => return Outcome::ran(String::new()).with_risk(risk.as_str()),
+                    Err(error) => return refused(error.message().to_owned()),
                 }
             }
             Ok(None) => {}
-            Err(error) => return Outcome::refused(error.message().to_owned()),
+            Err(error) => return refused(error.message().to_owned()),
         }
         let hash = aerie_store::privileges::action_hash(action).unwrap_or_default();
         match crate::privileges::allowed_in_session(&self.subject, &call.name, &hash) {
-            Ok(true) => return Outcome::ran(String::new()).with_risk(host_risk()),
+            Ok(true) => return Outcome::ran(String::new()).with_risk(risk.as_str()),
             Ok(false) => {}
-            Err(error) => return Outcome::refused(error.message().to_owned()),
+            Err(error) => return refused(error.message().to_owned()),
+        }
+        // The bot's own preference answers its requests for the ordinary work. It does **not** answer
+        // for a class that always needs a person: `RiskClass::always_needs_approval` says no policy
+        // mode changes that, and `Why::needs_a_person` is the same rule asked about this action. An
+        // R2 or R3 host action still raises the card for a full bot.
+        if bot.is_full() && !why.needs_a_person() {
+            return Outcome::ran(String::new()).with_risk(risk.as_str());
         }
         // Nothing covers it, so the card goes up and the loop waits.
         let id =
@@ -1082,20 +1132,22 @@ impl Gate {
                 .await
             {
                 Ok(id) => id,
-                Err(error) => return Outcome::refused(error.message().to_owned()),
+                Err(error) => return refused(error.message().to_owned()),
             };
         let deadline = std::time::Instant::now() + self.patience;
         loop {
             match answered(&self.pool, &id).await {
-                Ok(Answered::Allowed) => return Outcome::ran(String::new()).with_risk(host_risk()),
+                Ok(Answered::Allowed) => {
+                    return Outcome::ran(String::new()).with_risk(risk.as_str());
+                }
                 Ok(Answered::Refused) => {
-                    return Outcome::refused("the person at this machine refused that command");
+                    return refused("the person at this machine refused that command".to_owned());
                 }
                 Ok(Answered::Waiting) => {}
-                Err(error) => return Outcome::refused(error.message().to_owned()),
+                Err(error) => return refused(error.message().to_owned()),
             }
             if std::time::Instant::now() >= deadline {
-                return Outcome::refused(format!(
+                return refused(format!(
                     "nobody answered the permission card within {}s, so it was refused; ask again \
                      when somebody is at the machine",
                     self.patience.as_secs()
@@ -1158,9 +1210,50 @@ fn argv_of(arguments: &serde_json::Value) -> std::result::Result<Vec<String>, Ou
     Ok(words)
 }
 
-/// The risk class a host call is recorded under.
-fn host_risk() -> String {
-    "R2".to_owned()
+/// The class of the action about to run, answered the way the machine's own job path answers it.
+///
+/// The argv goes through the same [`PolicyEngine`] that `admin::queue` and `tasks::queue_job` use, with
+/// the same bundle, so the card and the run it allows cannot disagree. An action that is not an argv is
+/// classified by its **name**, from [`aerie_policy::tools::risk_of`]: the classifier has nothing to say
+/// about a name.
+///
+/// Nothing here may answer "no class". An argv the classifier cannot answer for, or a bundle that will
+/// not load, is [`RiskClass::R2`](aerie_policy::RiskClass) — the class the crate gives an unknown
+/// action — so the card goes up instead of the call going through.
+fn action_risk(call: &ToolCall, action: &serde_json::Value) -> aerie_policy::RiskClass {
+    use aerie_policy::{CapabilitySet, PolicyBundle, PolicyEngine, RiskClass};
+    let Some(argv) = action["argv"].as_array() else {
+        return aerie_policy::tools::risk_of(&call.name).class;
+    };
+    let mut words = Vec::with_capacity(argv.len());
+    for word in argv {
+        match word.as_str() {
+            Some(word) => words.push(word.to_owned()),
+            // A part that is not a string is an action nobody has classified.
+            None => return RiskClass::R2,
+        }
+    }
+    if words.is_empty() {
+        return RiskClass::R2;
+    }
+    let Ok(bundle) = PolicyBundle::from_json(crate::cli::DEFAULT_POLICY_BUNDLE) else {
+        return RiskClass::R2;
+    };
+    let capabilities = CapabilitySet::baseline();
+    let Ok(classified) = PolicyEngine::new(&bundle, &capabilities).classify(&words) else {
+        return RiskClass::R2;
+    };
+    // A hard deny carries the class the crate gives it (`risk()`, which is R3), and that always asks;
+    // the agent is what refuses it outright. A class the classifier cannot answer for is R2, never a
+    // pass.
+    let class = classified.risk();
+    // A schedule runs later, with nobody watching, whatever its argv is, so the tool's own class is a
+    // floor for it. A host action is the other case: `ls` there is R0 and `curl` is R2, and the action
+    // is what the card is about.
+    if call.name == "schedule_create" {
+        return class.max(aerie_policy::tools::risk_of(&call.name).class);
+    }
+    class
 }
 
 /// What has become of one request.
@@ -1253,10 +1346,15 @@ impl Executor for Admin {
     async fn run(&self, call: &ToolCall) -> Outcome {
         // The class comes from the tool's **name**, not from its arguments: `read_file` and `run` are
         // two names with very different consequences, and the argv classifier has nothing to say about
-        // a name. An outcome that already carries one (the gate sets R2) keeps it — it cannot be lower.
+        // a name. An outcome the gate has already classified keeps the gate's class, which is the
+        // classifier's answer for the action itself; the name's class must not overwrite it.
         let why = aerie_policy::tools::risk_of(&call.name);
         let outcome = self.dispatch(call).await;
-        outcome.with_risk(why.class.as_str())
+        if outcome.risk.is_empty() {
+            outcome.with_risk(why.class.as_str())
+        } else {
+            outcome
+        }
     }
 }
 
@@ -2146,6 +2244,164 @@ mod tests {
             refused.content
         );
         assert!(refused.content.contains("refused"), "{}", refused.content);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_bot_with_no_image_asks_for_a_container_and_never_for_the_host() {
+        // An empty image is a request for the machine's default image, and `Some("")` never meant
+        // "no container". Answering `None` here sent `run` to the host, ungated, which is the one
+        // place a covering tool must never go: the host is `run_host` alone.
+        let dir = tempfile::tempdir().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let listener = serve_fake_admin(dir.path(), std::sync::Arc::clone(&seen));
+        let mut admin = admin(dir.path());
+        admin.image = String::new();
+        let outcome = Executor::run(
+            &admin,
+            &ToolCall {
+                id: "c1".to_owned(),
+                name: "run".to_owned(),
+                arguments: serde_json::json!({"argv": ["echo", "hi"]}).to_string(),
+            },
+        )
+        .await;
+        listener.abort();
+
+        assert_eq!(outcome.decision, Decision::Allowed, "{}", outcome.content);
+        let requests = seen.lock().unwrap();
+        let run = requests
+            .iter()
+            .find(|request| request.contains("\"request\":\"run\""))
+            .expect("a run was asked for");
+        assert!(
+            run.contains("\"container\":\"\""),
+            "the empty image asks for the machine's default container, not the host: {run}"
+        );
+        assert!(
+            !run.contains("\"container\":null"),
+            "a host request is not made: {run}"
+        );
+    }
+
+    /// A bot in full permissions, ready to ask the gate questions.
+    async fn full_bot(store: &aerie_store::Store) -> aerie_store::bots::Bot {
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let bot = aerie_store::bots::default_bot(store.pool()).await.unwrap();
+        aerie_store::bots::set_permissions(store.pool(), &bot.name, "full")
+            .await
+            .unwrap();
+        bot
+    }
+
+    #[tokio::test]
+    async fn a_full_bot_runs_an_r0_host_action_without_a_card_and_records_its_class() {
+        // The action's class, not a constant: `ls` on the host is R0 whatever the tool is called, so a
+        // bot in full permissions runs it — and the row says R0, which is the classifier's answer, not
+        // the R2 the gate used to write for every host call.
+        let dir = tempfile::tempdir().unwrap();
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        let bot = full_bot(&store).await;
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let listener = serve_fake_admin(dir.path(), std::sync::Arc::clone(&seen));
+        let mut admin = admin(dir.path());
+        admin.gate = Some(Gate {
+            subject: bot.name.clone(),
+            pool: store.pool().clone(),
+            patience: std::time::Duration::from_secs(20),
+        });
+        let call = ToolCall {
+            id: "c1".to_owned(),
+            name: "run_host".to_owned(),
+            arguments: serde_json::json!({"argv": ["ls"]}).to_string(),
+        };
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            Executor::run(&admin, &call),
+        )
+        .await
+        .expect("a full bot is not kept waiting for a card it does not need");
+        listener.abort();
+
+        assert_eq!(outcome.decision, Decision::Allowed, "{}", outcome.content);
+        assert_eq!(
+            outcome.risk, "R0",
+            "the recorded class is the classifier's, not the tool name's and not R2"
+        );
+        assert!(
+            aerie_store::privileges::pending(store.pool())
+                .await
+                .unwrap()
+                .is_empty(),
+            "no card was raised"
+        );
+        let runs: Vec<String> = seen.lock().unwrap().clone();
+        assert!(
+            runs.iter()
+                .any(|request| request.contains("\"request\":\"run\"")),
+            "the command ran"
+        );
+        assert!(
+            !runs.iter().any(|request| request.contains("\"container\"")),
+            "`run_host` passes no container at all: {runs:?}"
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_full_bot_is_still_asked_about_an_r2_host_action_and_a_refusal_runs_nothing() {
+        // The policy crate's invariant, which this gate ignored: R2 and R3 always need a person, in
+        // every mode. A full bot raises the card, and a refusal leaves no job behind.
+        let dir = tempfile::tempdir().unwrap();
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        let bot = full_bot(&store).await;
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let listener = serve_fake_admin(dir.path(), std::sync::Arc::clone(&seen));
+        let mut admin = admin(dir.path());
+        admin.gate = Some(Gate {
+            subject: bot.name.clone(),
+            pool: store.pool().clone(),
+            patience: std::time::Duration::from_secs(20),
+        });
+        let call = ToolCall {
+            id: "c1".to_owned(),
+            name: "run_host".to_owned(),
+            arguments: serde_json::json!({"argv": ["curl", "https://example.com"]}).to_string(),
+        };
+        let executor = admin.clone_for_test();
+        let waiting = tokio::spawn(async move { Executor::run(&executor, &call).await });
+        let id = wait_for_request(store.pool()).await;
+        assert!(
+            aerie_store::privileges::pending(store.pool())
+                .await
+                .unwrap()
+                .iter()
+                .any(|row| row.id == id && row.tool == "run_host"),
+            "the card is for the host tool"
+        );
+        aerie_store::privileges::decide(
+            store.pool(),
+            &id,
+            aerie_store::privileges::Answer::Refused,
+            "owner",
+        )
+        .await
+        .unwrap();
+        let refused = waiting.await.unwrap();
+        listener.abort();
+
+        assert_eq!(refused.decision, Decision::Refused);
+        assert_eq!(refused.risk, "R2", "the card carries the action's class");
+        assert!(
+            !seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|request| request.contains("\"request\":\"run\"")),
+            "a refusal queues nothing"
+        );
         store.close().await;
     }
 

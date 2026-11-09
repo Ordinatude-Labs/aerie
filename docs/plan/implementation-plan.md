@@ -4531,6 +4531,7 @@ notification channel, and where fuzzing runs — are decided in
 | 317 | A reply said what the assistant answered and nothing about what it did on the way, so a tool-using turn was one a person had to take on trust. | The turn reports its calls under `aerie.calls`; the window keeps each as a `tool` row and draws it as one compact line, and strips those rows before the next prompt because the model already has the result. | 7.49.270 |
 | 318 | A bot had no long-term memory: every preference it was told lived only in the conversation that heard it, so the same instruction had to be repeated, and nothing recorded where a remembered claim came from. | `memory` (migration `0115`) with entry, kind, scope and scope key, source, author, confidence, created time, expiry, pinned, and forgotten; kind and scope validated in `aerie_store::memory` because SQLite cannot widen a `CHECK`. `remember` is R1 and still goes through the gate, `recall` is R0 and carries the citation on every line, and an entry with no source is flagged as unverified. Entries are redacted with the agent's own `Redactor` before storage, and are kept out of every external request unless the conversation opts in with `{"aerie":{"memory":true}}`. Three hub tests, one body test, and six store tests. | 7.49.271 |
 | 320 | Every tool call drew its own line, so a turn that read four files put five lines of canteen in front of the answer. | A consecutive run of calls folds into one header — `▸ 3 steps · 1 refused` — and opens on a click; a step's action is clipped at 72 characters and opens whole, which is why a call is stored as JSON rather than as the line it was drawn as. | 7.49.273 |
+| 321 | Two holes in the tool permissions. `run` on a bot with no image sent `container: None` to the admin channel — the **host** path — so it was ungated arbitrary argv on the machine; and `Gate::decide` allowed a bot in full permissions before it classified the action while `host_risk()` wrote `"R2"` for every gated call, ignoring `RiskClass::always_needs_approval` and `Why::needs_a_person`. | `container()` is `Some(image)` unconditionally (empty is the agent's default image, and the agent refuses in a sentence when it has none); `run_host` is the only `None`, and `schedule_create` no longer writes a host schedule. The gate classifies the action with `PolicyEngine::classify` and the hub's own bundle, carries that class into the outcome, the audit row and the result, and lets a full bot through only when `needs_a_person` is false — R2 and R3 still raise the card in every mode; an unclassifiable argv is R2. Three tests, one of which fails on the old code. | 7.49.274 |
 | 263 | A provider's 404 reached the person as `{"detail":"Not Found"}` under their own prompt. | The window read only the OpenAI error shape and printed anything else whole, so a base URL that was missing its prefix produced a body with no sentence in it. Refusals are read by field name, bounded, and a 404 says that a provider's base URL usually ends in /v1. | 7.49.245 |
 | 264 | A peer could be paired by a tailnet address, which stops working when the machine is replaced. | `peer pair` accepted any endpoint, so a peer's identity was an address that Tailscale reassigns. It now requires https and a MagicDNS name, refuses address literals, and checks the name is inside the team's tailnet when one is recorded. | 7.49.245 |
 | 259 | Bots had no row and no surface, so the window's navigation was a set of tabs and a persona could not be named. | The product could not express "a different assistant" and nothing could be listed. `bots` is now a table with a name, a model (empty means the router chooses), instructions, and a switch, read and written from the window and from `aerie-hub bot`. | 7.49.242 |
@@ -12286,6 +12287,50 @@ The conversation is named by the client and the hub has no other name for it: th
 **The meter.** `context` (§7.49.236) could already estimate a conversation and say whether to compact; nothing displayed it. `paint_context` sets `chat-tokens` from `context::tokens` after every turn, and the line turns red at ninety percent of `chat-window` — the threshold at which the store's answer becomes `must`, so the colour and the rule agree. **The window is not stated anywhere yet**, so it defaults to zero and the line shows a count without a percentage. Drawing a percentage against a denominator this build invented would be a number that looks like a measurement and is not one; the honest surface until a model's window is recorded is the count, and the percentage appears by itself once something sets it.
 
 **What the evidence is.** The route has a test that queues two messages, lists them, steers one and reads the state back, and is refused with the two action names when it asks for an action that does not exist. The window's half is compile-checked and its logic is the store's tested logic: there is no automated test for a Slint property, and this build does not claim one. Driving a real window to look at a badge is not evidence that the badge is right; it is a test of the person's patience. The meter's arithmetic is `context`'s, which is tested.
+
+#### 7.49.274 Two defects in the tool permissions
+
+An audit of the gate and the executor found two holes, both confirmed by reading the code, and neither
+visible from a test that only proves a happy path.
+
+**A `run` on a bot with no image was a run on the host.** `Admin::container()` answered `None` when the
+bot's image was empty, and `run_words` sent that `None` to the admin channel — which is the *host* path.
+`run_command` has no gate, because "the container is the boundary", so a bot with no image got ungated
+arbitrary argv **on the machine**. This was a host-execution path and it is named as one. What made it
+worse is that the agent already defined the answer: `agent::container::image` reads an empty request as
+"the agent's default image" and refuses in one sentence when it has none, so `Some("")` was meaningful
+the whole time and `None` was never what an empty image meant.
+
+`container()` now returns `Some(self.image.clone())` unconditionally, and `run_words` was split into
+`run_words` (the bot's container, always) and `run_words_in` (an explicit choice). `run_host` is the only
+caller that passes `None`, which is what that tool means and is gated and R2 by name. `schedule_create`
+had the same mistake in its own line — an empty image wrote a schedule that would run on the host — and
+now stores `Some("")` too. `read_file` and `write_file` never went through `container()`: their paths are
+resolved inside the workspace and served by the agent's file requests, so they were already confined.
+
+**Full permissions ignored the policy crate's own invariant.** `Gate::decide` returned allowed for a bot
+whose preference was `full` *before* it looked at the risk class, and `host_risk()` answered `"R2"` for
+every gated call. `aerie_policy::RiskClass::always_needs_approval` says R2 and R3 always need a
+per-action human approval and that no policy mode changes it; `aerie_policy::tools::Why::needs_a_person`
+says the same. Nothing called either on this path: two documented rules with no code honouring them.
+
+The gate now decides the class of **the action about to run** with `PolicyEngine::classify` and the same
+bundle the hub's own job path uses (`admin::queue`, `tasks::queue_job`), so the card and the run agree.
+That class is carried into the outcome and the audit row in place of the `"R2"` constant, and through
+`run_on_host`/`schedule_create` into the result of the command itself, which used to lose it. A full bot
+passes only when the class does not need a person (`Why::needs_a_person`, built on the action's class),
+and an argv the classifier cannot answer for is R2 — never a pass. The order for everything else is
+unchanged: standing grant (a `once` is spent before it is relied on), session grant, the bot's
+preference, then the card. `schedule_create` keeps its name's R2 as a **floor**, because a task that
+runs later with nobody watching is not made safe by an argv that happens to be a read.
+
+**The evidence.** `a_bot_with_no_image_asks_for_a_container_and_never_for_the_host` fails on the previous
+code — it sees a `run` request with no `container` field at all, the host shape — and passes now with
+`"container":""` on the wire. `a_full_bot_runs_an_r0_host_action_without_a_card_and_records_its_class`
+proves a full bot's host `ls` runs, raises no card, and is recorded as **R0** rather than R2.
+`a_full_bot_is_still_asked_about_an_r2_host_action_and_a_refusal_runs_nothing` proves the card goes up
+for a full bot's host `curl` and that a refusal queues nothing; it fails if the preference check is put
+back in front of the class. The five existing gate and executor tests still pass.
 
 #### 7.49.273 Steps that fold, and a step that opens
 
