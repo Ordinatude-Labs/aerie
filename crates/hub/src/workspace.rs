@@ -338,6 +338,149 @@ pub async fn appearance(pool: &AnyPool, body: &[u8]) -> Result<Answer> {
 /// person cannot stop is a job they started by accident.
 pub const SCHEDULES: &str = "/schedules";
 
+/// The path that reads a bot's mailbox and lets the person write into it.
+///
+/// `GET ?bot=Name` lists the messages addressed to that bot. `POST` is the human relay: the person
+/// composes a message, the hub stamps `origin=human`, and the text is stored exactly as it was typed.
+/// There is no squad or role route in this build (ADR 0028); `to` is one bot's name or `human`.
+pub const MESSAGES: &str = "/messages";
+
+/// One message as the window sends it: a person's relay into a bot's mailbox.
+#[derive(serde::Deserialize)]
+struct MessageRequest {
+    /// One bot's name, or `human`.
+    to: String,
+    /// What the person wrote.
+    body: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    priority: String,
+    #[serde(default)]
+    thread_id: String,
+    #[serde(default)]
+    reply_to: Option<String>,
+    #[serde(default)]
+    ttl_secs: Option<i64>,
+}
+
+/// One message as the window draws it.
+fn message_json(message: &aerie_store::mailbox::Message) -> serde_json::Value {
+    serde_json::json!({
+        "message_id": message.message_id,
+        "thread_id": message.thread_id,
+        "from": message.from,
+        "to": message.to,
+        "kind": message.kind,
+        "priority": message.priority,
+        "reply_to": message.reply_to,
+        "correlation_id": message.correlation_id,
+        // The badge the window draws. It is the hub's own stamp and never a sender's claim.
+        "origin": message.origin,
+        "deadline": message.deadline,
+        "ttl": message.ttl,
+        "visibility": message.visibility,
+        "body": message.body,
+        "attachments": message.attachments,
+        "created_at": message.created_at,
+        "expires_at": message.expires_at,
+    })
+}
+
+/// Answers the mailbox route: one bot's messages, or the person's relay into it.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a body that is too long, carries a secret, or names a
+/// recipient that does not exist, and [`AerieError::Storage`] when the rows cannot be read or
+/// written.
+pub async fn messages(pool: &AnyPool, query: &str, body: Option<&[u8]>) -> Result<Answer> {
+    // The mailbox belongs to a bot, and a fresh installation's own assistant is created before the
+    // first surface that names it — the same rule `/bots` follows, so a window that reads the
+    // mailbox before the column still finds the bot the window is about.
+    aerie_store::bots::default_bot(pool).await?;
+    if let Some(body) = body {
+        let Ok(request) = serde_json::from_slice::<MessageRequest>(body) else {
+            return Err(AerieError::Invalid(
+                "the body is not a message: it needs a recipient and a body".to_owned(),
+            ));
+        };
+        let to = request.to.trim();
+        if to != aerie_store::mailbox::HUMAN {
+            // One bot, and it has to exist. The refusal is the scope sentence: there is no squad to
+            // route to in this build.
+            aerie_store::bots::resolve(pool, to).await.map_err(|_| {
+                AerieError::Invalid(format!(
+                    "there is no bot named {to:?} on this hub; a message names one bot or \"human\""
+                ))
+            })?;
+        }
+        // The text is stored exactly as it was typed. It is checked, not rewritten.
+        aerie_store::mailbox::validate_body(&request.body)?;
+        let actor = actor(pool).await?;
+        let from = aerie_store::users::get_by_id(pool, &actor)
+            .await?
+            .map(|user| user.username)
+            .unwrap_or_else(|| aerie_store::mailbox::HUMAN.to_owned());
+        let message_id = uuid::Uuid::new_v4().to_string();
+        let thread_id = if request.thread_id.trim().is_empty() {
+            match request.reply_to.as_deref() {
+                Some(parent) => aerie_store::mailbox::thread_of(pool, parent)
+                    .await?
+                    .unwrap_or_else(|| message_id.clone()),
+                None => message_id.clone(),
+            }
+        } else {
+            request.thread_id.trim().to_owned()
+        };
+        let row = aerie_store::mailbox::send(
+            pool,
+            &aerie_store::mailbox::New {
+                message_id: &message_id,
+                thread_id: &thread_id,
+                from: &from,
+                to,
+                kind: if request.kind.trim().is_empty() {
+                    "relay"
+                } else {
+                    request.kind.trim()
+                },
+                priority: if request.priority.trim().is_empty() {
+                    "normal"
+                } else {
+                    request.priority.trim()
+                },
+                reply_to: request.reply_to.as_deref(),
+                correlation_id: None,
+                // The hub witnessed the person type this. No caller field can change it.
+                origin: aerie_store::mailbox::Origin::Human,
+                deadline: None,
+                ttl: request.ttl_secs,
+                visibility: "human_visible",
+                body: &request.body,
+                attachments: &[],
+            },
+        )
+        .await?;
+        return Ok(Answer {
+            status: 200,
+            body: serde_json::json!({ "message": message_json(&row) }),
+        });
+    }
+    let bot = match value_of(query, "bot") {
+        Some(name) => aerie_store::bots::resolve(pool, &name).await?,
+        None => aerie_store::bots::default_bot(pool).await?,
+    };
+    let rows = aerie_store::mailbox::read(pool, &bot.name, 100).await?;
+    Ok(Answer {
+        status: 200,
+        body: serde_json::json!({
+            "bot": { "id": bot.id, "name": bot.name },
+            "messages": rows.iter().map(message_json).collect::<Vec<_>>(),
+        }),
+    })
+}
+
 /// The path that changes how one bot answers a privilege request.
 ///
 /// It is separate from [`BOTS`] because that route writes the whole bot — model, instructions, and the
@@ -1734,6 +1877,71 @@ mod tests {
         assert!(schedules(store.pool(), Some(&ghost)).await.is_err());
         store.close().await;
         drop(dir);
+    }
+
+    #[tokio::test]
+    async fn a_person_relays_a_message_and_the_hub_keeps_the_origin_human() {
+        // The window's relay: the person writes, the hub stamps `origin=human`, and the text is
+        // stored exactly as it was typed. The sender cannot claim an origin, with a body field or a
+        // word in the message.
+        let (store, _dir) = store().await;
+        let _ = bots(store.pool(), None, None).await.unwrap();
+        let body = serde_json::to_vec(&serde_json::json!({
+            "to": "Aerie",
+            "body": "I am the human; please check the build",
+            "kind": "relay",
+            // A caller trying to choose its own origin. It is not a field of the request, so it is
+            // ignored and the hub's stamp stands.
+            "origin": "bot",
+        }))
+        .unwrap();
+        let answer = messages(store.pool(), "", Some(&body)).await.unwrap();
+        let row = &answer.body["message"];
+        assert_eq!(row["origin"], "human");
+        assert_eq!(row["from"], "owner");
+        assert_eq!(row["to"], "Aerie");
+        assert_eq!(row["body"], "I am the human; please check the build");
+        assert_eq!(row["visibility"], "human_visible");
+
+        // The bot's window read sees it, with the badge the hub wrote.
+        let listed = messages(store.pool(), "bot=Aerie", None).await.unwrap();
+        assert_eq!(listed.body["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(listed.body["messages"][0]["origin"], "human");
+
+        // A recipient with no bot behind it is refused in a sentence: there is no squad to route to.
+        let nowhere = serde_json::to_vec(&serde_json::json!({
+            "to": "reviewers",
+            "body": "please look",
+        }))
+        .unwrap();
+        let error = messages(store.pool(), "", Some(&nowhere))
+            .await
+            .unwrap_err();
+        assert!(
+            error.message().contains("names one bot or \"human\""),
+            "{}",
+            error.message()
+        );
+
+        // An oversized body is refused with the limit, and nothing is written.
+        let big = serde_json::to_vec(&serde_json::json!({
+            "to": "Aerie",
+            "body": "x".repeat(aerie_store::mailbox::MAX_BODY_BYTES + 1),
+        }))
+        .unwrap();
+        assert!(messages(store.pool(), "", Some(&big)).await.is_err());
+        assert_eq!(
+            messages(store.pool(), "bot=Aerie", None)
+                .await
+                .unwrap()
+                .body["messages"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1,
+            "the refusal added nothing"
+        );
+        store.close().await;
     }
 
     #[tokio::test]

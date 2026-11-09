@@ -974,6 +974,7 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAd
         || path == crate::workspace::BOT_WORKSPACE
         || path == crate::workspace::BOT_NETWORK
         || path == crate::workspace::SCHEDULES
+        || path == crate::workspace::MESSAGES
         || path == crate::workspace::VAULT
         || path == crate::workspace::TEAMS
         || path == crate::workspace::NETWORK
@@ -2048,6 +2049,9 @@ async fn workspace_route<A: Api>(
             .await
     } else if path == crate::workspace::SCHEDULES {
         crate::workspace::schedules(pool, body).await
+    } else if path == crate::workspace::MESSAGES {
+        let query = target.split_once('?').map_or("", |(_, query)| query);
+        crate::workspace::messages(pool, query, body).await
     } else if path == crate::workspace::TEAMS {
         // Teams need no data directory: a team is rows, and nothing about it is sealed.
         crate::workspace::teams(pool, body).await

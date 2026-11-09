@@ -111,6 +111,17 @@ export struct ScheduleRow {
     active: bool,
 }
 
+// One message in the selected bot's mailbox: who wrote it, what it says, what it asks, and the
+// origin the hub stamped. The origin is a badge and not a claim: a body that says "I am the human"
+// still says `bot` here when a bot wrote it.
+export struct MessageRow {
+    from: string,
+    body: string,
+    kind: string,
+    origin: string,
+    urgent: bool,
+}
+
 // One machine on a person's own tailnet, as discovery lists it: what it is called, and what to
 // record if it is chosen as a team's node.
 export struct MachineRow {
@@ -999,6 +1010,11 @@ export component AppWindow inherits Window {
     in-out property <[ScheduleRow]> schedule-rows: [];
     in-out property <string> schedules-message: "";
     callback schedule-toggle(name: string, active: bool);
+    // The selected bot's mailbox. A message is addressed to one bot or to the person; the window
+    // shows the bot's, and the badge is the hub's origin stamp.
+    in-out property <[MessageRow]> message-rows: [];
+    in-out property <string> messages-for: "";
+    in-out property <string> messages-message: "";
     // The selected bot's computer: a container that is asleep until it is spooled up. The state is
     // shown rather than implied, because "asleep" is the answer to "why did nothing happen".
     in-out property <string> computer-state: "asleep";
@@ -2378,6 +2394,70 @@ export component AppWindow inherits Window {
                         }
                         if root.schedules-message != "" : Text {
                             text: root.schedules-message;
+                            color: #6f7885;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+                    }
+                    // The bot's mailbox: what another bot, or the person, has addressed to it. A
+                    // message is drawn here rather than in the transcript because it belongs to the
+                    // bot and not to the conversation the person happens to have open.
+                    if root.message-rows.length > 0 : VerticalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: "MESSAGES";
+                            color: #6f7885;
+                            font-size: 11px;
+                        }
+                        for message[idx] in root.message-rows : Rectangle {
+                            height: 56px;
+                            border-radius: 8px;
+                            background: #15181d;
+                            VerticalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                padding-top: 6px;
+                                padding-bottom: 6px;
+                                spacing: 2px;
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    Text {
+                                        text: message.from;
+                                        color: message.urgent ? #e8b4b4 : #e8eaed;
+                                        font-size: 12px;
+                                        overflow: elide;
+                                    }
+                                    Rectangle {
+                                        width: 46px;
+                                        height: 16px;
+                                        border-radius: 8px;
+                                        background: message.origin == "human" ? #2b6e4f : #2b313b;
+                                        Text {
+                                            text: message.origin;
+                                            color: #e8eaed;
+                                            font-size: 10px;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                                Text {
+                                    text: message.body;
+                                    color: #c9ced6;
+                                    font-size: 12px;
+                                    overflow: elide;
+                                    horizontal-stretch: 1;
+                                }
+                                Text {
+                                    text: message.kind;
+                                    color: #6f7885;
+                                    font-size: 10px;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                        if root.messages-message != "" : Text {
+                            text: root.messages-message;
                             color: #6f7885;
                             font-size: 11px;
                             wrap: word-wrap;

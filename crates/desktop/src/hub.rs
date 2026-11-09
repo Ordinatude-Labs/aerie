@@ -1786,6 +1786,94 @@ pub async fn set_schedule_state(
     schedules(address).await
 }
 
+/// One message, as the window's right column draws it.
+///
+/// The badge a person relies on is `origin`: the hub's stamp, never the sender's claim. `to` is kept
+/// because it is what distinguishes a bot-to-bot message from one for the person.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MessageInfo {
+    /// The sender's identifier, and the idempotency key.
+    pub message_id: String,
+    /// The conversation.
+    pub thread_id: String,
+    /// Who wrote it.
+    pub from: String,
+    /// Who it is for: a bot's name, or `human`.
+    pub to: String,
+    /// `request`, `response`, `inform`, `handoff`, `relay`, or `escalation`.
+    pub kind: String,
+    /// `low`, `normal`, `high`, or `blocking`.
+    pub priority: String,
+    /// `human`, `bot`, `system`, or `trigger`, as the hub witnessed it.
+    pub origin: String,
+    /// What it says.
+    pub body: String,
+    /// When the hub received it.
+    pub created_at: i64,
+}
+
+impl MessageInfo {
+    /// True when the person is the recipient.
+    #[must_use]
+    pub fn is_for_a_person(&self) -> bool {
+        self.to == aerie_store::mailbox::HUMAN
+    }
+
+    /// True when it wants attention before ordinary work.
+    #[must_use]
+    pub fn is_urgent(&self) -> bool {
+        matches!(self.priority.as_str(), "high" | "blocking")
+    }
+}
+
+/// Reads one bot's mailbox from the hub.
+///
+/// The request carries no key, like every other window read: it goes over loopback, and ADR 0032
+/// makes a loopback peer the owner on the window's routes. The bot is named in the query because the
+/// route reads one mailbox at a time.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn messages(address: &str, bot: &str) -> Result<Vec<MessageInfo>> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let path = if bot.is_empty() {
+        aerie_hub::workspace::MESSAGES.to_owned()
+    } else {
+        format!(
+            "{}?bot={}",
+            aerie_hub::workspace::MESSAGES,
+            bot.replace(' ', "%20")
+        )
+    };
+    let request = aerie_hub::http::get_request(&target, &path, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&answer.body)
+        .map_err(|e| aerie_core::AerieError::Storage(format!("the mailbox: {e}")))?;
+    Ok(parsed["messages"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .map(|row| MessageInfo {
+                    message_id: row["message_id"].as_str().unwrap_or_default().to_owned(),
+                    thread_id: row["thread_id"].as_str().unwrap_or_default().to_owned(),
+                    from: row["from"].as_str().unwrap_or_default().to_owned(),
+                    to: row["to"].as_str().unwrap_or_default().to_owned(),
+                    kind: row["kind"].as_str().unwrap_or_default().to_owned(),
+                    priority: row["priority"].as_str().unwrap_or_default().to_owned(),
+                    origin: row["origin"].as_str().unwrap_or_default().to_owned(),
+                    body: row["body"].as_str().unwrap_or_default().to_owned(),
+                    created_at: row["created_at"].as_i64().unwrap_or(0),
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
 /// Reads the bots, creating the installation's own on a hub that has none.
 ///
 /// # Errors

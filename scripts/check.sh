@@ -185,6 +185,17 @@ else
   echo "the binaries are not built; skipping the container network proof"
 fi
 
+echo "== container lifecycle =="
+# Issue #58: Start on a bot's computer wrote `starting` and nothing ever asked a machine to run
+# anything. The state machine is proved by unit tests; this proves the machine — a real container
+# started through the lifecycle, inspected as running, and gone after a stop. It skips, with the
+# reason, when there is no runtime or no image on this host.
+if [ -x target/debug/aerie-hub ] && [ -x target/debug/aerie-agent ]; then
+  bash scripts/container-lifecycle.sh
+else
+  echo "the binaries are not built; skipping the container lifecycle proof"
+fi
+
 echo "== postgres smoke =="
 # The whole smoke run against a server. It skips, with the reason, when there is
 # no PostgreSQL to run it against.

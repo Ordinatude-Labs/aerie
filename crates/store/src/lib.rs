@@ -49,6 +49,7 @@ pub mod keys;
 pub mod keystore;
 pub mod leases;
 pub mod mail;
+pub mod mailbox;
 pub mod master_key;
 pub mod memory;
 pub mod message_queue;
