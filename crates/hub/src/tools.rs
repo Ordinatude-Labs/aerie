@@ -678,12 +678,17 @@ impl Admin {
 
     /// Proposes one memory entry, through the gate.
     ///
-    /// Remembering is R1 in the table, because it writes inside the bot's own box. It still asks for
-    /// a card, and that is deliberate: an entry changes what the bot will say in a conversation
+    /// Remembering is R1 in the table, because it writes inside the bot's own box. It asks for a
+    /// card, and that is deliberate: an entry changes what the bot will say in a conversation
     /// nobody is watching yet, which is the same argument `schedule_create` makes for work that runs
     /// later. A bot that wrote memory on its own would be a bot whose opinions arrived between
     /// sessions with no person in the loop (§7.35: a model proposes; a person or the supervisor
     /// accepts).
+    ///
+    /// The one exception is the one the mode names: a bot in full permissions answers its own R1
+    /// requests, so `remember` lands without a card there. That is full permissions meaning what it
+    /// says rather than this tool forgetting to ask — R2 and R3 still card in every mode
+    /// (§7.49.274).
     async fn remember(&self, arguments: &serde_json::Value) -> Outcome {
         let Some(gate) = self.gate.as_ref() else {
             return Outcome::refused("this hub has no store to keep a memory in");
