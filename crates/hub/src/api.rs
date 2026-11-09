@@ -734,6 +734,34 @@ pub async fn serve(
         .parse()
         .map_err(|e| AerieError::Config(format!("bad listen address: {e}")))?;
     require_tls_for_remote(parsed, tls.is_some())?;
+    let listener = TcpListener::bind(parsed)
+        .await
+        .map_err(|e| AerieError::Storage(format!("bind {address}: {e}")))?;
+    serve_bound(store, listener, config, tls, options).await
+}
+
+/// Serves on a listener the caller bound.
+///
+/// A caller that has to know the address **before** the server starts cannot bind, release, and hope
+/// nothing takes the port: that window is real, and under a load of parallel tests it is taken. This
+/// entry point exists so such a caller keeps its own listener and hands it over instead. The address
+/// the listener is bound to is what is logged and what it serves on.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the listener's address cannot be read or the TLS
+/// configuration cannot be loaded.
+pub async fn serve_bound(
+    store: &Store,
+    listener: TcpListener,
+    config: Option<Config>,
+    tls: Option<crate::tls::Config>,
+    options: Options,
+) -> Result<()> {
+    let local = listener
+        .local_addr()
+        .map_err(|e| AerieError::Storage(format!("listen address: {e}")))?;
+    require_tls_for_remote(local, tls.is_some())?;
     let tls = match tls {
         Some(config) => {
             // rustls has no default provider until one is installed. The agent
@@ -743,12 +771,6 @@ pub async fn serve(
         }
         None => None,
     };
-    let listener = TcpListener::bind(parsed)
-        .await
-        .map_err(|e| AerieError::Storage(format!("bind {address}: {e}")))?;
-    let local = listener
-        .local_addr()
-        .map_err(|e| AerieError::Storage(format!("listen address: {e}")))?;
     let options = Arc::new(canonical_options(options).await?);
     tracing::info!(
         address = %local,

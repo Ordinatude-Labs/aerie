@@ -216,13 +216,12 @@ pub fn key_method(data_dir: &Path, envelope: bool) -> &'static str {
     }
 }
 
-/// A bound port and the listener that holds it./// A bound port and the listener that holds it.
+/// A bound port and the listener that holds it.
 ///
 /// The address has to be known before the server starts, because the front end shows it and the
-/// window is drawn before the first request. Binding port zero, reading the chosen port and passing
-/// the listener back would need an entry point the server does not have yet; this reserves the port
-/// and releases it immediately, which is the same window every server has between choosing a port
-/// and binding it.
+/// window is drawn before the first request. The listener is therefore **kept** and handed to the
+/// server (`api::serve_bound`), not released: a port that is chosen and then released is a port
+/// another process may take in between, which under a load of parallel tests is not theoretical.
 fn reserve_port() -> Result<(u16, TcpListener)> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .map_err(|e| aerie_core::AerieError::Config(format!("bind loopback: {e}")))?;
@@ -246,10 +245,8 @@ pub fn start(data_dir: &Path) -> Result<Running> {
         aerie_core::AerieError::Config(format!("create {}: {e}", data_dir.display()))
     })?;
     let (port, listener) = reserve_port()?;
-    // The listener is released before the server binds, so the port is free for it. Keeping it
-    // would be better and needs a server entry point that accepts a listener; that is recorded as a
-    // follow-up rather than hidden here.
-    drop(listener);
+    // Kept, and handed to the server below: `api::serve_bound` takes a listener the caller bound,
+    // so the port the window shows is the port the hub is on with no window in between.
     let (agent_port, agent_listener) = reserve_port()?;
     // This one is *kept*. The agent listener already has an entry point that accepts a bound
     // listener (`transport::serve_until_with`), so there is no window in which the port is free for
@@ -257,9 +254,9 @@ pub fn start(data_dir: &Path) -> Result<Running> {
     let agent_address = format!("127.0.0.1:{agent_port}");
     let address = format!("127.0.0.1:{port}");
     let dir = data_dir.to_path_buf();
-    let serve_address = address.clone();
     let key_slot = Arc::new(std::sync::Mutex::new("none"));
     let slot_for_thread = Arc::clone(&key_slot);
+    let listener_for_thread = listener;
     let agent_slot = Arc::new(std::sync::Mutex::new(String::new()));
     let agent_slot_for_thread = Arc::clone(&agent_slot);
     let agent_for_thread = agent_address.clone();
@@ -381,8 +378,17 @@ pub fn start(data_dir: &Path) -> Result<Running> {
                         tracing::error!(%error, "the embedded agent listener stopped");
                     }
                 });
+                let bound = match listener_for_thread.set_nonblocking(true).and_then(|()| {
+                    tokio::net::TcpListener::from_std(listener_for_thread)
+                }) {
+                    Ok(bound) => bound,
+                    Err(error) => {
+                        tracing::error!(%error, "the embedded hub has no listener");
+                        return;
+                    }
+                };
                 if let Err(error) =
-                    aerie_hub::api::serve(&store, &serve_address, config, None, options).await
+                    aerie_hub::api::serve_bound(&store, bound, config, None, options).await
                 {
                     tracing::error!(%error, "the embedded hub stopped");
                 }
