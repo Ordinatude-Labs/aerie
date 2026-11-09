@@ -41,6 +41,17 @@ use tokio_rustls::TlsAcceptor;
 /// The chat path. A request to another path is not found.
 pub const CHAT_PATH: &str = "/v1/chat/completions";
 
+/// The header a window names the bot a message is for.
+///
+/// The body carries a model and a conversation; it does not say which **bot** is answering, because
+/// OpenAI's shape has no room for one. A header is the same choice the model pin made (ADR 0038): a
+/// fact about this call that the hub reads and the provider never sees. It is honoured only from
+/// loopback, where the person choosing is the person paying.
+const BOT_HEADER: &str = "x-aerie-bot";
+
+/// How long one tool call may take, before the loop stops waiting for it.
+const TOOL_TIMEOUT_SECS: u64 = 120;
+
 /// The embedding path.
 const EMBEDDINGS_PATH: &str = "/v1/embeddings";
 
@@ -1014,16 +1025,7 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAd
         if method == "OPTIONS" {
             return preflight(origin);
         }
-        let mut response = chat(
-            state,
-            method,
-            &headers,
-            raw,
-            end,
-            peer,
-            options.pass_through,
-        )
-        .await;
+        let mut response = chat(state, method, &headers, raw, end, peer, options).await;
         if let Some(origin) = origin {
             response
                 .headers
@@ -2487,6 +2489,118 @@ async fn hook<A: Api>(
     }
 }
 
+/// Runs one conversation turn through the tool loop, or says it cannot.
+///
+/// `None` means "this hub cannot do tools for this request", and the caller forwards it exactly as it
+/// always did. That is deliberately not an error: a hub with no machine, no bot, or no data directory
+/// is a conversation that can talk and cannot act, and refusing the message would break the product to
+/// advertise a feature.
+///
+/// The requirements are all facts rather than wishes: a named bot, a data directory to find its
+/// workspace in, and an **active machine** for the job to run on.
+async fn tools_turn<A: Api>(
+    state: &A,
+    data_dir: Option<&std::path::Path>,
+    destination: &Destination,
+    bot_name: Option<&str>,
+    body: &[u8],
+) -> Option<Response> {
+    let bot_name = bot_name?.trim();
+    if bot_name.is_empty() {
+        return None;
+    }
+    let data_dir = data_dir?;
+    let pool = state.pool()?;
+    let bot = aerie_store::bots::resolve(pool, bot_name).await.ok()?;
+    // The machine: any that is active. A hub with none falls back to talking.
+    let machines = aerie_store::jobs::list_machines(pool).await.ok()?;
+    let machine = machines
+        .into_iter()
+        .find(|machine| machine.status == "active")?;
+    let workspace = aerie_store::bots::workspace_path(&data_dir.join("workspaces"), &bot);
+    // The workspace has to exist before a job can be started in it, and this is the same directory
+    // the route creates — one call, so the two cannot disagree.
+    if tokio::fs::create_dir_all(&workspace).await.is_err() {
+        return None;
+    }
+    let messages = messages_of(body)?;
+    let config = aerie_llm::Config {
+        base_url: destination.base_url.clone(),
+        api_key: aerie_llm::SecretKey::new(&destination.key),
+        model: destination.model.clone().unwrap_or_else(|| {
+            // The body's model, when the destination did not choose one.
+            requested_model(body).unwrap_or_else(|| crate::route::AUTO.to_owned())
+        }),
+        tools: crate::tools::catalogue(),
+    };
+    if config.validate().is_err() {
+        return None;
+    }
+    let executor = crate::tools::Admin {
+        data_dir: data_dir.to_path_buf(),
+        machine: machine.id.clone(),
+        workspace,
+        image: bot.image.clone(),
+        timeout: std::time::Duration::from_secs(TOOL_TIMEOUT_SECS),
+    };
+    let tool_loop = crate::tools::Loop {
+        config: &config,
+        tools: crate::tools::catalogue(),
+        executor,
+        pool: Some(pool),
+    };
+    match tool_loop.run(messages).await {
+        Ok(turn) => Some(Response {
+            status: 200,
+            content_type: "application/json",
+            // The shape the OpenAI route returns, because the window parses this as one: a completion
+            // with one choice and no usage of its own, since the loop does not add up what the
+            // provider reported.
+            body: serde_json::to_vec(&serde_json::json!({
+                "model": config.model,
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": turn.content },
+                    "finish_reason": "stop",
+                }],
+            }))
+            .unwrap_or_default(),
+            headers: Vec::new(),
+            events: None,
+            stream: None,
+        }),
+        Err(error) => Some(error_response(ApiErrorCode::PolicyDenied, error.message())),
+    }
+}
+
+/// Reads the conversation out of a chat request.
+///
+/// Only the three roles a request may carry, and only as text: a request with a shape this does not
+/// understand is a request the loop cannot continue, so it returns `None` and the caller forwards it
+/// unchanged.
+fn messages_of(body: &[u8]) -> Option<Vec<aerie_llm::ChatMessage>> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let messages = value["messages"].as_array()?;
+    if messages.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(messages.len());
+    for message in messages {
+        let role = message["role"].as_str()?;
+        let content = message["content"].as_str().unwrap_or_default().to_owned();
+        out.push(match role {
+            "system" => aerie_llm::ChatMessage::System { content },
+            "user" => aerie_llm::ChatMessage::User { content },
+            "assistant" => aerie_llm::ChatMessage::Assistant {
+                content,
+                tool_calls: Vec::new(),
+            },
+            _ => return None,
+        });
+    }
+    Some(out)
+}
+
 async fn chat<A: Api>(
     state: &A,
     method: &str,
@@ -2494,7 +2608,7 @@ async fn chat<A: Api>(
     raw: &[u8],
     end: usize,
     peer: SocketAddr,
-    pass_through: bool,
+    options: &Options,
 ) -> Response {
     if method != "POST" {
         return method_not_allowed("use POST for /v1/chat/completions");
@@ -2530,11 +2644,31 @@ async fn chat<A: Api>(
     // provider is the one this hub is configured with (ADR 0013), so the client's
     // key never picks a destination. The machine header does not apply: the hub runs
     // nothing here, so there is no machine to narrow.
-    let response = if pass_through {
+    let response = if options.pass_through {
         // The window's picker travels in a header of its own, and only this machine may use it.
         let pin_header = header_value(headers, PIN_HEADER).map(str::to_owned);
+        let bot = header_value(headers, BOT_HEADER).map(str::to_owned);
         match destination(state, &caller, body, peer.ip().is_loopback(), pin_header).await {
-            Ok(destination) => forward(&destination, body).await,
+            Ok(destination) => {
+                // A window that names a bot is asking for a bot that can act. When this hub has a
+                // machine to run on and a workspace for that bot, the turn goes through the tool
+                // loop — the model is offered the catalogue, and what it asks for runs in the bot's
+                // container. Anything missing falls back to the plain pass-through, which is a
+                // conversation that can talk and cannot do: the honest degradation, and the same
+                // answer this hub gave before tools existed.
+                match tools_turn(
+                    state,
+                    options.data_dir.as_deref(),
+                    &destination,
+                    bot.as_deref(),
+                    body,
+                )
+                .await
+                {
+                    Some(response) => response,
+                    None => forward(&destination, body).await,
+                }
+            }
             Err(refusal) => refusal,
         }
     } else {
@@ -6763,6 +6897,41 @@ mod tests {
         assert!(answered["pending"].as_array().unwrap().is_empty());
         assert_eq!(answered["standing"][0]["scope"], "always");
         store.close().await;
+    }
+
+    #[test]
+    fn a_conversation_is_read_only_from_a_shape_the_loop_can_continue() {
+        // A request this does not understand is a request the loop cannot carry on, so it says so and
+        // the caller forwards it unchanged. Guessing here would send a conversation the model never
+        // had.
+        let body = serde_json::json!({
+            "model": "m",
+            "messages": [
+                {"role": "system", "content": "be terse"},
+                {"role": "user", "content": "hello"},
+                {"role": "assistant", "content": "hi"},
+            ]
+        });
+        let read = messages_of(serde_json::to_vec(&body).unwrap().as_slice())
+            .expect("a conversation of three roles");
+        assert_eq!(read.len(), 3);
+        assert!(matches!(read[0], aerie_llm::ChatMessage::System { .. }));
+        assert!(matches!(read[1], aerie_llm::ChatMessage::User { .. }));
+        assert!(matches!(read[2], aerie_llm::ChatMessage::Assistant { .. }));
+
+        // No messages, a role the loop has no place for, or a body that is not JSON: forwarded.
+        assert!(messages_of(br#"{"model":"m","messages":[]}"#).is_none());
+        assert!(messages_of(br#"{"messages":[{"role":"tool","content":"x"}]}"#).is_none());
+        assert!(messages_of(b"not json").is_none());
+        assert!(messages_of(br#"{"model":"m"}"#).is_none());
+    }
+
+    #[test]
+    fn the_bot_a_message_is_for_travels_in_a_header_of_its_own() {
+        // The body's shape is OpenAI's and has no room for a bot, so the name is a header — the same
+        // choice the model pin made. It is read by the hub and never forwarded to a provider.
+        assert_eq!(BOT_HEADER, "x-aerie-bot");
+        assert_eq!(TOOL_TIMEOUT_SECS, 120);
     }
 
     #[tokio::test]

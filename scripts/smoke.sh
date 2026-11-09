@@ -295,13 +295,24 @@ kill "$agent_pid" 2>/dev/null || true
 wait "$agent_pid" 2>/dev/null || true
 "$agent" --config "$config" connect >>"$dir/agent.log" 2>&1 &
 agent_pid=$!
-for _ in $(seq 1 100); do
+# Ten seconds was the wait, and it was short enough to fail on a loaded machine: every
+# `machine list` here is a process, and the gate runs this immediately after the whole test
+# suite. Thirty seconds, and a sentence when it runs out rather than a step failing later
+# with no reason beside it.
+reconnected=0
+for _ in $(seq 1 300); do
   if "$hub" --data-dir "$dir" machine list --json 2>/dev/null \
     | grep -q '"status":"active"'; then
+    reconnected=1
     break
   fi
   sleep 0.1
 done
+if [ "$reconnected" -ne 1 ]; then
+  echo "$prog: the agent did not come back within 30 seconds of its restart" >&2
+  tail -20 "$dir/agent.log" >&2 || true
+  exit 1
+fi
 
 step "the agent pinned the approval key from its welcome"
 if ! "$agent" --config "$config" check 2>&1 | grep -q '"approval_key":"'; then
@@ -1017,13 +1028,24 @@ kill "$agent_pid" 2>/dev/null || true
 wait "$agent_pid" 2>/dev/null || true
 "$agent" --config "$config" connect >>"$dir/agent.log" 2>&1 &
 agent_pid=$!
-for _ in $(seq 1 100); do
+# Ten seconds was the wait, and it was short enough to fail on a loaded machine: every
+# `machine list` here is a process, and the gate runs this immediately after the whole test
+# suite. Thirty seconds, and a sentence when it runs out rather than a step failing later
+# with no reason beside it.
+reconnected=0
+for _ in $(seq 1 300); do
   if "$hub" --data-dir "$dir" machine list --json 2>/dev/null \
     | grep -q '"status":"active"'; then
+    reconnected=1
     break
   fi
   sleep 0.1
 done
+if [ "$reconnected" -ne 1 ]; then
+  echo "$prog: the agent did not come back within 30 seconds of its restart" >&2
+  tail -20 "$dir/agent.log" >&2 || true
+  exit 1
+fi
 
 # The terminal gate refuses a command that is not an absolute path, because a
 # terminal outlives the environment that resolved a name.

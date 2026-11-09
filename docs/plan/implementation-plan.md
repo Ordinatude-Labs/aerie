@@ -4516,6 +4516,8 @@ notification channel, and where fuzzing runs — are decided in
 | 303 | The chat could not act: the model was never told a tool existed, a `tool_calls` reply was discarded, and nothing bounded how long an assistant could keep asking. | Built: `crates/hub/src/tools.rs` — `Loop` over an `Executor` and an `Asker`, caps of 40 turns and 8 parallel calls and a 4 KiB result cap with a marker, a refusal as a tool result, one `tool.call` audit row per call carrying the action hash and the result length but never the result, and `tools::catalogue` with the four tools. Seven tests with a scripted model. ADR 0044 amended. Wiring it in and the executors are slice 4 (#51). | 7.49.262 |
 | 304 | The loop had no executor, and the embedded hub served no admin channel, so nothing could ask a machine to run anything. | Built: `admin::serve` in the embedded hub, and `tools::Admin` — `run` as a container job with the bot's workspace as the working directory and the image, polled to a terminal state and bounded; `read_file`/`write_file` through the admin file requests with the path resolved inside the workspace; `list_files` refused in a sentence because the protocol has no listing request; an unknown tool refused with the catalogue. Four tests, one against a fake admin socket. ADR 0045 amended. | 7.49.263 |
 | 305 | The gate failed for about one minute a day: the quiet-hours smoke step used a window of `00:00-23:59`, which does not cover the last minute of the UTC day, so it saw a notification sent when it expected one held. | The window is built around the current minute (`-2` to `+2`), so the step no longer depends on the hour it runs at — which the comment beside it already claimed and the code did not do. Found at 00:00 UTC. | 7.49.263 |
+| 306 | The loop could not be used from the chat route: the hub had no way to know which bot a message was for, so it had no workspace and no image to give the executor. | Built: `x-aerie-bot`, honoured only from loopback; `tools_turn` runs the turn through the loop when there is a bot, a data directory and an **active machine**, and returns `None` — forward it unchanged — otherwise; `messages_of` reads only the shapes the loop can continue. The window sends the header, and its settings test proves the fallback with no machine enrolled. ADR 0044 amended. | 7.49.264 |
+| 307 | The gate failed a second way that had nothing to do with the change: after the agent was restarted mid-smoke, the script waited ten seconds for it to reconnect, and on a loaded machine that is a coin toss. It now waits thirty, prints the agent log, and says so when it gives up, instead of a later step failing with no reason beside it. | A second flake found by running the gate, recorded rather than absorbed. | 7.49.264 |
 | 263 | A provider's 404 reached the person as `{"detail":"Not Found"}` under their own prompt. | The window read only the OpenAI error shape and printed anything else whole, so a base URL that was missing its prefix produced a body with no sentence in it. Refusals are read by field name, bounded, and a 404 says that a provider's base URL usually ends in /v1. | 7.49.245 |
 | 264 | A peer could be paired by a tailnet address, which stops working when the machine is replaced. | `peer pair` accepted any endpoint, so a peer's identity was an address that Tailscale reassigns. It now requires https and a MagicDNS name, refuses address literals, and checks the name is inside the team's tailnet when one is recorded. | 7.49.245 |
 | 259 | Bots had no row and no surface, so the window's navigation was a set of tabs and a persona could not be named. | The product could not express "a different assistant" and nothing could be listed. `bots` is now a table with a name, a model (empty means the router chooses), instructions, and a switch, read and written from the window and from `aerie-hub bot`. | 7.49.242 |
@@ -12271,6 +12273,37 @@ The conversation is named by the client and the hub has no other name for it: th
 **The meter.** `context` (§7.49.236) could already estimate a conversation and say whether to compact; nothing displayed it. `paint_context` sets `chat-tokens` from `context::tokens` after every turn, and the line turns red at ninety percent of `chat-window` — the threshold at which the store's answer becomes `must`, so the colour and the rule agree. **The window is not stated anywhere yet**, so it defaults to zero and the line shows a count without a percentage. Drawing a percentage against a denominator this build invented would be a number that looks like a measurement and is not one; the honest surface until a model's window is recorded is the count, and the percentage appears by itself once something sets it.
 
 **What the evidence is.** The route has a test that queues two messages, lists them, steers one and reads the state back, and is refused with the two action names when it asks for an action that does not exist. The window's half is compile-checked and its logic is the store's tested logic: there is no automated test for a Slint property, and this build does not claim one. Driving a real window to look at a badge is not evidence that the badge is right; it is a test of the person's patience. The meter's arithmetic is `context`'s, which is tested.
+
+#### 7.49.264 Saying which bot is answering
+
+The loop, the catalogue and the executor all existed and the chat route still passed the request
+straight through, because the hub had no way to know **which bot** a message was for — and a bot is
+where the workspace and the image are.
+
+**A header, for the same reason the model pin is one.** `x-aerie-bot` carries the name, is honoured
+only from loopback, and is never forwarded to a provider. The body's shape is OpenAI's and has no room
+for it, and inventing a default bot would put every conversation in one bot's directory.
+
+**`tools_turn` decides, and `None` means "forward it".** When the header names a bot, the hub has a
+data directory, and a machine is **active**, the turn runs through the loop: the catalogue is offered,
+the executor is `Admin` with that bot's workspace and image, and the answer comes back in the
+completion shape the window already parses. When any of those is missing the caller forwards the
+request exactly as before. That is deliberate: a conversation that can talk and cannot act is what this
+product was until now, and refusing the message to advertise a feature would break it to show off.
+
+**The conversation is read strictly.** `messages_of` accepts the three roles a request may carry, and
+returns `None` for anything else — an empty list, a role the loop cannot continue, a body that is not
+JSON. Guessing at a shape would send the model a conversation it never had.
+
+**The evidence.** The window's own settings test now exercises the path: it saves a bot, speaks to it,
+and gets the fake provider's answer — which proves the **fallback**, because that hub has enrolled no
+machine. `messages_of` has its own test for the shapes it must refuse, and the header and timeout are
+asserted so a rename cannot pass quietly.
+
+**Not claimed:** a tool actually running from the window. Every piece is in place — the header, the
+loop, the executor, the workspace, the machine — and the first end-to-end proof needs a container
+runtime, which this host's gate does not have. That is the next thing to stand up on a machine with
+`podman`.
 
 #### 7.49.263 The executor that asks a machine
 

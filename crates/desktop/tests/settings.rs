@@ -298,13 +298,13 @@ async fn a_model_picked_in_the_window_is_the_model_the_provider_is_asked_for() {
     let (base_url, _seen) = start_provider("from the chosen model").await;
     let running = started(&scratch, &base_url, "sk-one").await;
 
-    let reply = hub::chat_with(&running.address, &question(), &[], Some("test-model"))
+    let reply = hub::chat_with(&running.address, &question(), &[], Some("test-model"), "")
         .await
         .expect("the chosen model answers");
     assert_eq!(reply, "from the chosen model");
 
     // A model nobody serves is a refusal with the names that exist, not a silent substitution.
-    let refused = hub::chat_with(&running.address, &question(), &[], Some("gpt-9"))
+    let refused = hub::chat_with(&running.address, &question(), &[], Some("gpt-9"), "")
         .await
         .expect_err("a model nobody serves answered");
     assert!(
@@ -358,6 +358,8 @@ async fn a_bot_is_a_listed_row_whose_instructions_and_model_are_its_own() {
         ],
         &[],
         Some(&reviewer.model),
+        // The bot's name, which is what lets the hub find its workspace and its container.
+        &reviewer.name,
     )
     .await
     .expect("the bot answers");

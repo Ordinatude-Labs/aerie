@@ -566,7 +566,7 @@ pub struct ChatMessage {
 ///
 /// Returns [`aerie_core::AerieError`] when the request cannot be made, or the hub refuses it.
 pub async fn chat(address: &str, messages: &[ChatMessage]) -> Result<String> {
-    chat_with(address, messages, &[], None).await
+    chat_with(address, messages, &[], None, "").await
 }
 
 /// Sends the conversation with the files and the model the composer chose.
@@ -589,6 +589,7 @@ pub async fn chat_with(
     messages: &[ChatMessage],
     files: &[crate::attach::Attachment],
     model: Option<&str>,
+    bot: &str,
 ) -> Result<String> {
     // Waits for the hub without a sleep, the way the rename does.
     setup_state(address).await?;
@@ -608,10 +609,16 @@ pub async fn chat_with(
         .map_err(|e| aerie_core::AerieError::Invalid(format!("the conversation: {e}")))?;
     // The chosen model travels in a header of its own: a model in the body is a name the provider is
     // asked for, and the hub keeps that distinct from a person at this machine choosing (ADR 0038).
-    let headers: Vec<(&str, &str)> = model
-        .filter(|model| !model.is_empty())
-        .map(|model| vec![("x-aerie-model", model)])
-        .unwrap_or_default();
+    // The bot is a header for the same reason the model is: the body's shape is OpenAI's and has no
+    // room for either. The hub uses it to find the workspace and the container the tools run in, and
+    // the provider never sees it.
+    let mut headers: Vec<(&str, &str)> = Vec::new();
+    if let Some(model) = model.filter(|model| !model.is_empty()) {
+        headers.push(("x-aerie-model", model));
+    }
+    if !bot.trim().is_empty() {
+        headers.push(("x-aerie-bot", bot));
+    }
     let request = aerie_hub::http::post_request(
         &target,
         aerie_hub::api::CHAT_PATH,

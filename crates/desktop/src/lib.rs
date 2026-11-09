@@ -825,6 +825,7 @@ fn wire_chat(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mu
                     &messages,
                     &files,
                     model.as_deref(),
+                    &bot,
                 ));
                 let conversation = conversation.clone();
                 let _ = slint::invoke_from_event_loop(move || {

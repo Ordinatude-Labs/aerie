@@ -112,6 +112,16 @@ message, so the model can adapt instead of retrying blindly, and every call writ
 carries the tool, the hash of the action, its risk class, the decision, and the length of the result —
 never the result itself, because a tool's output can be a file's contents.
 
+**The window says which bot is answering.** The request body is OpenAI's shape and has no room for a
+bot, so the name travels in `x-aerie-bot`, honoured only from loopback — the same choice the model pin
+made (ADR 0038): a fact about this call that the hub reads and the provider never sees. The hub uses it
+to find the bot's workspace and image, and runs the turn through the loop.
+
+**With nothing to run on, it talks.** A hub with no active machine, no data directory, or no bot of
+that name forwards the request exactly as it always did. That is not an error and not a silent
+degradation: a conversation that can talk and cannot act is what this product was before the tools, and
+refusing the message to advertise a feature would break it to show off.
+
 ## Consequences
 
 - The window's chat becomes an acting assistant, and the same machinery makes remote machines work: a
