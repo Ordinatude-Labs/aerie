@@ -7,6 +7,11 @@
 //! per-action approval. A refusal is recorded and the schedule waits for its next
 //! window.
 //!
+//! A schedule whose `routine_id` is set is a **routine's** timing row: it has no
+//! command, and the tick calls [`crate::routine::fire`] instead of creating a task.
+//! The cron, the window, the jitter, the missed-window policy, pause and resume are
+//! all this engine's, so a routine does not get a second one.
+//!
 //! The tick runs inside the serving process, next to the listener. Two hubs on
 //! the same store would both tick, so the store's single-row lease is a later
 //! change; the deployment is one hub per store, and the row is advanced before
@@ -315,6 +320,59 @@ pub async fn tick(context: &Arc<HubContext>) -> aerie_core::Result<Vec<String>> 
                 .await?;
                 continue;
             }
+        }
+        // A routine's timing row is fired through the assistant's loop, not the task dispatcher: a
+        // schedule runs a command, and a routine runs the assistant with instructions (§7.15). The
+        // window is spent before the model is called, exactly as the job path spends it before
+        // dispatch, so a crash skips the window instead of repeating it. The run's own idempotency
+        // key is a second guard for two hubs meeting at the same instant.
+        if let Some(routine_id) = schedule.routine_id.as_deref() {
+            let routine = match aerie_store::routines::get(pool, routine_id).await {
+                Ok(routine) => routine,
+                Err(error) => {
+                    tracing::error!(schedule = %schedule.name, %error, "a routine row is missing");
+                    aerie_store::schedules::advance(
+                        pool,
+                        &schedule.id,
+                        now,
+                        next_window(&schedule, now)?,
+                        None,
+                    )
+                    .await?;
+                    continue;
+                }
+            };
+            let next_due = next_window(&schedule, now)?;
+            aerie_store::schedules::advance(pool, &schedule.id, now, next_due, None).await?;
+            aerie_store::append_audit(
+                pool,
+                Some(&routine.owner),
+                None,
+                "routine.fired",
+                &serde_json::json!({
+                    "routine": routine.name,
+                    "routine_id": routine.id,
+                    "planned_at": schedule.next_run_at,
+                    "fired_at": now,
+                }),
+            )
+            .await?;
+            match crate::routine::fire(context, &schedule, &routine).await {
+                Ok(Some(run_id)) => {
+                    tracing::info!(routine = %routine.name, run_id, "a routine ran");
+                    created.push(run_id);
+                }
+                Ok(None) => {
+                    tracing::info!(
+                        routine = %routine.name,
+                        "a routine window was already claimed"
+                    );
+                }
+                Err(error) => {
+                    tracing::error!(routine = %routine.name, %error, "a routine could not record its run");
+                }
+            }
+            continue;
         }
         // The window is spent before anything can fail, so a crash or a refusal
         // skips this run instead of repeating it.

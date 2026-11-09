@@ -50,13 +50,13 @@ pub const CHAT_PATH: &str = "/v1/chat/completions";
 const BOT_HEADER: &str = "x-aerie-bot";
 
 /// How long one tool call may take, before the loop stops waiting for it.
-const TOOL_TIMEOUT_SECS: u64 = 120;
+pub(crate) const TOOL_TIMEOUT_SECS: u64 = 120;
 
 /// How long a permission card may wait for an answer before the call is refused.
 ///
 /// Five minutes: long enough for somebody who stepped away to come back, short enough that a turn
 /// nobody is watching ends instead of holding the queue until the window closes.
-const CARD_WAIT_SECS: u64 = 300;
+pub(crate) const CARD_WAIT_SECS: u64 = 300;
 
 /// The embedding path.
 const EMBEDDINGS_PATH: &str = "/v1/embeddings";
