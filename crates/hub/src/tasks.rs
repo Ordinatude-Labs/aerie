@@ -375,6 +375,17 @@ async fn unavailable(pool: &AnyPool, task_id: &str, machine: &str) -> Result<Opt
             hold.reason
         ))));
     }
+    // §7.15: "No bot runs on a locked resource." The dispatcher chooses a machine, so this is the
+    // only place a lab lock can refuse a task: the resource that is this machine, held by somebody
+    // whose lock has not ended. It is asked here, in the gate the fleet hold is asked in, so there is
+    // one answer to "why was this refused" and not a second rule beside it.
+    if let Some(locked) = aerie_store::lab::refusal_for_machine(pool, machine, now_unix()).await? {
+        return Ok(Some(AerieError::Busy(format!(
+            "task {task_id} cannot go to machine {machine}: it is the lab resource {}, held by {} \
+             until {}; a locked resource takes no work",
+            locked.resource, locked.owner, locked.until
+        ))));
+    }
     Ok(None)
 }
 
@@ -579,6 +590,87 @@ mod tests {
 
     fn read_argv() -> serde_json::Value {
         json!({ "machine": MACHINE, "argv": ["uname", "-a"] })
+    }
+
+    /// One build server in the lab, bound to the test's machine.
+    async fn lab_server(store: &Store) -> String {
+        aerie_store::lab::add(
+            store.pool(),
+            &aerie_store::lab::NewResource {
+                kind: "build_server",
+                name: "build-01",
+                owner: "alice",
+                access_path: "ssh build01.lab",
+                machine_id: MACHINE,
+                ..aerie_store::lab::NewResource::default()
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_task_for_a_machine_that_is_a_locked_lab_resource_is_refused_and_stays_pending() {
+        // §7.15: "No bot runs on a locked resource." The dispatcher chooses a machine, and this
+        // machine is the lab's build server; the lock is asked in the same gate the fleet hold is.
+        let (context, store) = context().await;
+        active_machine(&context, &store).await;
+        lab_server(&store).await;
+        let lock = aerie_store::lab::lock(store.pool(), "build-01", "alice", 600)
+            .await
+            .unwrap();
+        assert!(lock.enforced);
+        let id = task(&store, read_argv()).await;
+
+        let error = dispatch_within(&context, &id, std::time::Duration::ZERO, true)
+            .await
+            .unwrap_err();
+
+        assert!(
+            error.message().contains("the lab resource build-01"),
+            "{}",
+            error.message()
+        );
+        assert!(
+            error.message().contains("held by alice until"),
+            "{}",
+            error.message()
+        );
+        assert!(error.message().contains(&id), "{}", error.message());
+        let stored = aerie_store::tasks::get(store.pool(), &id).await.unwrap();
+        assert_eq!(stored.state, "pending", "a refusal leaves the task pending");
+        assert_eq!(aerie_store::test_support::job_count(store.pool()).await, 0);
+
+        // When the lock ends, the same task is dispatched: the refusal was the lock, not the task.
+        aerie_store::lab::unlock(store.pool(), "build-01", "alice")
+            .await
+            .unwrap();
+        dispatch_within(&context, &id, std::time::Duration::ZERO, true)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stale_lock_does_not_refuse_a_task() {
+        // A lock that outlived its holder is visible as stale and is not honoured: the machine is
+        // free, and refusing work for a booking nobody renewed would stop the lab for a forgotten
+        // row.
+        let (context, store) = context().await;
+        active_machine(&context, &store).await;
+        let id = lab_server(&store).await;
+        aerie_store::lab::lock(store.pool(), "build-01", "alice", 60)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE leases SET expires_at = 1 WHERE name = $1")
+            .bind(aerie_store::lab::lease_name(&id))
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let task = task(&store, read_argv()).await;
+
+        dispatch_within(&context, &task, std::time::Duration::ZERO, true)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

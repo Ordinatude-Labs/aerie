@@ -483,6 +483,15 @@ pub enum Command {
         #[command(subcommand)]
         action: RoutineAction,
     },
+    /// Lab commands: the inventory, and the reservation on an exclusive resource.
+    ///
+    /// A lock is a lease with an owner and an end. It refuses new work for a resource that is a
+    /// machine; it cancels nothing, and it is not a permission (§7.15).
+    Lab {
+        /// The lab action.
+        #[command(subcommand)]
+        action: LabAction,
+    },
     /// Account commands: who can sign in, and what they may do.
     User {
         /// The account action.
@@ -1730,6 +1739,81 @@ pub enum RoutineAction {
         #[arg(long)]
         json: bool,
     },
+}
+
+/// Lab actions.
+#[derive(Debug, Subcommand)]
+pub enum LabAction {
+    /// Inventory one resource: the six things §7.15 names.
+    Add(Box<LabAdd>),
+    /// List the inventory, one line per resource.
+    List {
+        /// Print one JSON object per resource, for a script.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Take the exclusive lock on a resource, for a time that ends by itself.
+    Lock {
+        /// The resource name.
+        name: String,
+        /// The person holding it, in the words they use for themselves.
+        #[arg(long)]
+        owner: String,
+        /// How long the lock runs, in seconds. Defaults to one hour.
+        #[arg(long = "ttl-secs")]
+        ttl_secs: Option<i64>,
+    },
+    /// Release a lock. A live lock is released only by its holder.
+    Unlock {
+        /// The resource name.
+        name: String,
+        /// The person releasing it.
+        #[arg(long)]
+        owner: String,
+    },
+    /// Print one resource, or the whole lab, with each lock's state.
+    Status {
+        /// The resource name; absent prints every resource.
+        name: Option<String>,
+        /// Print the status as JSON, for a script.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// The fields of `lab add`.
+#[derive(Debug, clap::Args)]
+pub struct LabAdd {
+    /// The name every other lab command uses.
+    name: String,
+    /// The kind: `build_server`, `test_vm`, `appliance`, `network_unit`, or `shared_directory`.
+    #[arg(long)]
+    kind: String,
+    /// The person answerable for the resource.
+    #[arg(long)]
+    owner: String,
+    /// How to reach it — `ssh build01.lab`, a URL, a path. Never a credential.
+    #[arg(long = "access")]
+    access_path: String,
+    /// A label. Repeat for more.
+    #[arg(long = "label")]
+    labels: Vec<String>,
+    /// The starting point a person wrote down — a commit id, an image digest, a hash. Nothing
+    /// restores it; there is no hypervisor in this build.
+    #[arg(long)]
+    snapshot: Option<String>,
+    /// A config hash a person typed: `sha256:<hex>`, `git:<commit>`, or a bare hex hash.
+    #[arg(long = "config-hash")]
+    config_hash: Option<String>,
+    /// `ready`, `maintenance`, or `retired`. Defaults to `ready`.
+    #[arg(long)]
+    status: Option<String>,
+    /// The enrolled machine this resource is. Required to lock a resource that is a machine.
+    #[arg(long)]
+    machine: Option<String>,
+    /// The name of a vault entry that holds the credential. Never the value.
+    #[arg(long)]
+    secret: Option<String>,
 }
 
 /// The fields of `routine add`.
@@ -3763,6 +3847,7 @@ impl Cli {
             Command::Trigger { action } => run_trigger(&data_dir, store.pool(), action).await,
             Command::Schedule { action } => run_schedule(store.pool(), action).await,
             Command::Routine { action } => run_routine(store.pool(), action).await,
+            Command::Lab { action } => run_lab(store.pool(), action).await,
             Command::User { action } => run_user(store.pool(), action).await,
             Command::Team { action } => run_team(store.pool(), action).await,
             Command::Review { action } => {
@@ -10551,6 +10636,198 @@ async fn run_schedule(pool: &sqlx::AnyPool, action: ScheduleAction) -> Result<()
 /// The timing belongs to the schedule engine, so these commands edit the rows the scheduler already
 /// reads. Nothing here fires anything: `run-now` makes the row due and the next tick runs it through
 /// the assistant's own loop.
+async fn run_lab(pool: &sqlx::AnyPool, action: LabAction) -> Result<()> {
+    match action {
+        LabAction::Add(args) => {
+            let LabAdd {
+                name,
+                kind,
+                owner,
+                access_path,
+                labels,
+                snapshot,
+                config_hash,
+                status,
+                machine,
+                secret,
+            } = *args;
+            let labels = labels.join(",");
+            let id = aerie_store::lab::add(
+                pool,
+                &aerie_store::lab::NewResource {
+                    kind: &kind,
+                    name: &name,
+                    labels: &labels,
+                    owner: &owner,
+                    access_path: &access_path,
+                    snapshot_baseline: snapshot.as_deref().unwrap_or_default(),
+                    config_hash: config_hash.as_deref().unwrap_or_default(),
+                    status: status.as_deref().unwrap_or_default(),
+                    machine_id: machine.as_deref().unwrap_or_default(),
+                    secret_ref: secret.as_deref().unwrap_or_default(),
+                },
+            )
+            .await?;
+            println!("{id}");
+            tracing::info!(resource = %name, id = %id, "lab resource inventoried");
+            Ok(())
+        }
+        LabAction::List { json } => {
+            let now = aerie_core::now_unix();
+            for resource in aerie_store::lab::list(pool).await? {
+                let state = aerie_store::lab::lock_state(pool, &resource.id, now).await?;
+                if json {
+                    let value = serde_json::json!({
+                        "id": resource.id,
+                        "name": resource.name,
+                        "kind": resource.kind,
+                        "labels": resource.labels,
+                        "owner": resource.owner,
+                        "access_path": resource.access_path,
+                        "snapshot_baseline": resource.snapshot_baseline,
+                        "config_hash": resource.config_hash,
+                        "status": resource.status,
+                        "machine": resource.machine_id,
+                        "secret": resource.secret_ref,
+                        "enforced": resource.enforceable(),
+                        "lock": state.as_str(),
+                        "lock_owner": state.owner(),
+                    });
+                    println!(
+                        "{}",
+                        serde_json::to_string(&value)
+                            .map_err(|e| AerieError::Internal(format!("render the lab: {e}")))?
+                    );
+                } else {
+                    println!(
+                        "{}\t{}\t{}\t{}\t{}\t{}",
+                        resource.name,
+                        resource.kind,
+                        resource.status,
+                        state.as_str(),
+                        state.owner(),
+                        resource.machine_id
+                    );
+                }
+            }
+            Ok(())
+        }
+        LabAction::Lock {
+            name,
+            owner,
+            ttl_secs,
+        } => {
+            let ttl = ttl_secs.unwrap_or(aerie_store::lab::DEFAULT_TTL_SECS);
+            let lock = aerie_store::lab::lock(pool, &name, &owner, ttl).await?;
+            println!("{}\t{}\t{}", lock.name, lock.owner, lock.until);
+            if !lock.enforced {
+                tracing::info!(
+                    resource = %lock.name,
+                    "the lock is recorded, and it refuses no job: this resource is not a machine"
+                );
+                println!(
+                    "note: {} is not an enrolled machine, so this lock refuses no dispatched job; \
+                     it records who is using the resource and until when",
+                    lock.name
+                );
+            }
+            Ok(())
+        }
+        LabAction::Unlock { name, owner } => {
+            if aerie_store::lab::unlock(pool, &name, &owner).await? {
+                tracing::info!(resource = %name, "lab lock released");
+            } else {
+                tracing::info!(resource = %name, "no lab lock was set");
+                println!("no lock was set on {name}");
+            }
+            Ok(())
+        }
+        LabAction::Status { name, json } => {
+            let now = aerie_core::now_unix();
+            let rows = match name {
+                Some(name) => vec![aerie_store::lab::get(pool, &name).await?],
+                None => aerie_store::lab::list(pool).await?,
+            };
+            for resource in rows {
+                let state = aerie_store::lab::lock_state(pool, &resource.id, now).await?;
+                if json {
+                    let value = serde_json::json!({
+                        "name": resource.name,
+                        "kind": resource.kind,
+                        "status": resource.status,
+                        "owner": resource.owner,
+                        "access_path": resource.access_path,
+                        "snapshot_baseline": resource.snapshot_baseline,
+                        "config_hash": resource.config_hash,
+                        "labels": resource.labels,
+                        "machine": resource.machine_id,
+                        "secret": resource.secret_ref,
+                        "enforced": resource.enforceable(),
+                        "lock": state.as_str(),
+                        "lock_owner": state.owner(),
+                    });
+                    println!(
+                        "{}",
+                        serde_json::to_string(&value)
+                            .map_err(|e| AerieError::Internal(format!("render the lab: {e}")))?
+                    );
+                    continue;
+                }
+                println!("{} ({})", resource.name, resource.kind);
+                println!("  status     {}", resource.status);
+                println!("  owner      {}", resource.owner);
+                println!("  access     {}", resource.access_path);
+                println!("  labels     {}", resource.labels);
+                println!(
+                    "  baseline   {}   (recorded; nothing restores it)",
+                    if resource.snapshot_baseline.is_empty() {
+                        "-"
+                    } else {
+                        &resource.snapshot_baseline
+                    }
+                );
+                println!(
+                    "  config     {}",
+                    if resource.config_hash.is_empty() {
+                        "-"
+                    } else {
+                        &resource.config_hash
+                    }
+                );
+                println!(
+                    "  machine    {}",
+                    if resource.machine_id.is_empty() {
+                        "- (not a machine; a lock refuses no job)"
+                    } else {
+                        &resource.machine_id
+                    }
+                );
+                println!(
+                    "  secret     {}",
+                    if resource.secret_ref.is_empty() {
+                        "-"
+                    } else {
+                        &resource.secret_ref
+                    }
+                );
+                match state {
+                    aerie_store::lab::LockState::Unlocked => println!("  lock       unlocked"),
+                    aerie_store::lab::LockState::Held { owner, until } => {
+                        println!("  lock       held by {owner} until {until}");
+                    }
+                    aerie_store::lab::LockState::Stale { owner, ended } => {
+                        println!(
+                            "  lock       STALE: {owner} took it and it ended at {ended}; it \
+                             refuses no job and anybody may release it"
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 async fn run_routine(pool: &sqlx::AnyPool, action: RoutineAction) -> Result<()> {
     let owner = current_owner(pool).await?;
     let actor = owner.user_id.to_string();

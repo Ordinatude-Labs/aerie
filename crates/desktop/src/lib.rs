@@ -94,6 +94,9 @@ struct Workspace {
     /// The selected squad's bots, and the squads a person can pick. With squads off this is the
     /// hidden answer and the column draws every bot, which is the solo product.
     squad: hub::SquadInfo,
+    /// The lab: the resources, their locks, and what the profile says about the surface. With the
+    /// toggle off this is the hidden answer and the panel draws one sentence.
+    lab: hub::LabInfo,
 }
 
 /// The size of the desktop window.
@@ -165,6 +168,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
         wire_workspace(&window, &data_dir, &address, &workspace, &providers);
         wire_profile(&window, &address, &workspace);
         wire_squad(&window, &address, &workspace);
+        wire_lab(&window, &address);
         wire_settings(&window, &address, &providers);
         // The name is the one the hub stores, so the tray and the title cannot disagree.
         //
@@ -730,6 +734,7 @@ fn refresh(
                 // and the first read is what picks one when nobody has.
                 load_squad(window, slot, workspace);
                 load_board(window, slot, workspace);
+                load_lab(window, slot, workspace);
                 load_bots(window, slot, workspace);
                 load_schedules(window, slot, workspace);
                 load_routines(window, slot, workspace);
@@ -2632,8 +2637,8 @@ fn load_profile(
 /// Draws what the profile allows: the bot list (squads), the schedule list (routines), and the six
 /// switches in Settings.
 ///
-/// The other four toggles are stored and shown but govern no surface yet, because no board, shared
-/// workspace, lab, or integration surface exists to hide.
+/// The shared workspace and integration toggles are stored and shown but govern no surface yet,
+/// because no such surface exists to hide.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn paint_profile(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
     let profile = {
@@ -2700,6 +2705,9 @@ fn wire_profile(
                             // The board is bound by the toggle that just changed, so it is redrawn
                             // from the same answer the toggle came from.
                             load_board(&window, &slot, &workspace);
+                            // The lab is bound by the toggle that just changed, so it is redrawn
+                            // from the same answer the toggle came from.
+                            load_lab(&window, &slot, &workspace);
                             // A profile that names bots created them, so the column is re-read
                             // rather than guessed at.
                             load_bots(&window, &slot, &workspace);
@@ -2944,6 +2952,120 @@ fn wire_squad(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<M
     window.on_squad_remove({
         let report = report;
         move |name| report("remove", name.to_string(), String::new())
+    });
+}
+
+/// Draws the lab: the inventory, each resource's lock, and the sentence the profile or the hub sent.
+///
+/// A resource that is not an enrolled machine is drawn with "records only" beside its lock, because
+/// its lock refuses no dispatched job and a row that implied otherwise would be a lie a person waits
+/// on.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_lab(window: &AppWindow, lab: &hub::LabInfo) {
+    let rows: Vec<LabRow> = lab
+        .resources
+        .iter()
+        .map(|resource| LabRow {
+            name: resource.name.clone().into(),
+            detail: format!("{} · {}", resource.kind, resource.status).into(),
+            lock: if resource.lock == "unlocked" {
+                "unlocked".to_owned()
+            } else {
+                format!("{} by {}", resource.lock, resource.lock_owner)
+            }
+            .into(),
+            enforced: resource.enforced,
+        })
+        .collect();
+    window.set_lab_on(lab.on);
+    window.set_lab_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+    window.set_lab_message(lab.message.clone().into());
+}
+
+/// Reads the lab and paints it.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn load_lab(window: &AppWindow, slot: &Arc<Mutex<Embedded>>, workspace: &Arc<Mutex<Workspace>>) {
+    let address = slot.lock().expect("the address lock").address.clone();
+    if address.is_empty() {
+        return;
+    }
+    match block_on(hub::lab(&address, "")) {
+        Ok(lab) => {
+            {
+                let mut state = workspace.lock().expect("the workspace lock");
+                state.lab = lab.clone();
+            }
+            paint_lab(window, &lab);
+        }
+        // A hub that cannot be asked is a line on the surface, not a silently empty lab.
+        Err(error) => window.set_lab_message(error.message().into()),
+    }
+}
+
+/// Connects the lab panel to the hub's `/lab` route.
+///
+/// Every callback reports one action and redraws from the hub's answer, so the rows and the locks
+/// cannot disagree. A refusal is the hub's sentence, drawn where the panel is rather than swallowed.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn wire_lab(window: &AppWindow, slot: &Arc<Mutex<Embedded>>) {
+    let report = {
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move |body: serde_json::Value| {
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let weak = weak.clone();
+            std::thread::spawn(move || {
+                let outcome = block_on(hub::save_lab(&address, body));
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    match outcome {
+                        Ok(lab) => {
+                            window.set_lab_message(lab.message.clone().into());
+                            paint_lab(&window, &lab);
+                        }
+                        Err(error) => window.set_lab_message(error.message().into()),
+                    }
+                });
+            });
+        }
+    };
+
+    window.on_lab_add({
+        let report = report.clone();
+        move |name, kind, owner, access| {
+            report(serde_json::json!({
+                "action": "add",
+                "name": name.to_string(),
+                "kind": kind.to_string(),
+                "owner": owner.to_string(),
+                "access_path": access.to_string(),
+            }));
+        }
+    });
+    window.on_lab_lock({
+        let report = report.clone();
+        move |name, owner| {
+            report(serde_json::json!({
+                "action": "lock",
+                "name": name.to_string(),
+                "owner": owner.to_string(),
+            }));
+        }
+    });
+    window.on_lab_unlock({
+        let report = report;
+        move |name, owner| {
+            report(serde_json::json!({
+                "action": "unlock",
+                "name": name.to_string(),
+                "owner": owner.to_string(),
+            }));
+        }
     });
 }
 

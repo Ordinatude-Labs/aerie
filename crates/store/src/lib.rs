@@ -53,6 +53,7 @@ pub mod kdf;
 pub mod keys;
 #[cfg(feature = "keystore")]
 pub mod keystore;
+pub mod lab;
 pub mod leases;
 pub mod mail;
 pub mod mailbox;
