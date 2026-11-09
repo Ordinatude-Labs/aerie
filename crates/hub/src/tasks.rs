@@ -63,7 +63,26 @@ struct Payload {
 /// [`AerieError::Invalid`] when the payload is not usable. Every refusal names the task and the
 /// reason.
 pub async fn dispatch(context: &Arc<HubContext>, task_id: &str) -> Result<String> {
-    dispatch_within(context, task_id, crate::dispatch::RECONNECT_GRACE).await
+    dispatch_within(context, task_id, crate::dispatch::RECONNECT_GRACE, true).await
+}
+
+/// Dispatches a task a **person** named with `aerie-hub task dispatch`.
+///
+/// The connected-machine rule exists because automated work that lands in a queue nobody reads waits
+/// in silence until its own timeout. An explicit dispatch is the opposite of automatic: a person named
+/// this task and this machine, and queueing it for a machine whose agent is not up is a thing operators
+/// do on purpose — the smoke run queues one and then cancels it to prove a cancelled job never ran.
+///
+/// So the row is still checked (a quarantined or revoked machine is refused, because no session can
+/// change that), and the machine's session is **not** required. The warning says what the person has
+/// done, and the task stays `queued` where `task collect` will keep saying so.
+///
+/// # Errors
+///
+/// Returns [`AerieError::PolicyDenied`] when the task is not pending or the machine may not take work,
+/// and [`AerieError::Invalid`] when the payload is not usable.
+pub async fn dispatch_explicitly(context: &Arc<HubContext>, task_id: &str) -> Result<String> {
+    dispatch_within(context, task_id, std::time::Duration::ZERO, false).await
 }
 
 /// [`dispatch`], with the time it may spend waiting for a session to return.
@@ -74,6 +93,7 @@ async fn dispatch_within(
     context: &Arc<HubContext>,
     task_id: &str,
     grace: std::time::Duration,
+    require_session: bool,
 ) -> Result<String> {
     let pool = context.store.pool();
     let task = aerie_store::tasks::get(pool, task_id).await?;
@@ -104,7 +124,9 @@ async fn dispatch_within(
             if let Some(error) = unavailable(pool, task_id, &machine).await? {
                 return Err(error);
             }
-            if !crate::dispatch::wait_for_session(&context.registry, &machine, grace).await? {
+            if require_session
+                && !crate::dispatch::wait_for_session(&context.registry, &machine, grace).await?
+            {
                 return Err(AerieError::PolicyDenied(format!(
                     "task {task_id} cannot go to machine {machine}: {}",
                     crate::dispatch::no_session(&machine)
@@ -128,23 +150,35 @@ async fn dispatch_within(
     if let Some(error) = unavailable(pool, task_id, &machine).await? {
         return Err(error);
     }
-    if !context.registry.is_connected(&machine)? {
-        return Err(AerieError::PolicyDenied(format!(
-            "task {task_id} cannot go to machine {machine}: {}",
-            crate::dispatch::no_session(&machine)
-        )));
+    if require_session {
+        if !context.registry.is_connected(&machine)? {
+            return Err(AerieError::PolicyDenied(format!(
+                "task {task_id} cannot go to machine {machine}: {}",
+                crate::dispatch::no_session(&machine)
+            )));
+        }
+    } else if !context.registry.is_connected(&machine)? {
+        // Named on purpose for a machine that is down: say so, and queue it. Silence here would be the
+        // same silence the strict rule exists to remove.
+        tracing::warn!(
+            task_id,
+            machine_id = %machine,
+            msg = %crate::dispatch::no_session(&machine),
+            "a person queued a task for a machine with no agent"
+        );
     }
     aerie_store::tasks::claim(pool, task_id, &machine).await?;
     let cwd = payload.cwd.as_deref().unwrap_or(".");
-    let job_id = match queue_job(
+    let job_id = match queue_job(&Queued {
         pool,
-        &context.registry,
+        registry: &context.registry,
         task_id,
-        &machine,
-        &payload.argv,
+        machine: &machine,
+        argv: &payload.argv,
         cwd,
-        payload.container.as_deref(),
-    )
+        container: payload.container.as_deref(),
+        require_session,
+    })
     .await
     {
         Ok(job_id) => job_id,
@@ -349,21 +383,45 @@ async fn unavailable(pool: &AnyPool, task_id: &str, machine: &str) -> Result<Opt
 /// The gate is the one in [`crate::admin`]: the fleet hold, the machine status,
 /// the policy engine, the approval record, and the artefact check. The gate is
 /// repeated here because the admin queue is private to its module.
-async fn queue_job(
-    pool: &AnyPool,
-    registry: &crate::session::SessionRegistry,
-    task_id: &str,
-    machine: &str,
-    argv: &[String],
-    cwd: &str,
-    container: Option<&str>,
-) -> Result<String> {
+/// Everything one queued job needs, gathered so the call site reads as a description.
+struct Queued<'a> {
+    /// The store the job is written to.
+    pool: &'a AnyPool,
+    /// The sessions, which decide whether the machine is connected.
+    registry: &'a crate::session::SessionRegistry,
+    /// The task being dispatched.
+    task_id: &'a str,
+    /// The machine it goes to.
+    machine: &'a str,
+    /// What to run.
+    argv: &'a [String],
+    /// Where to run it.
+    cwd: &'a str,
+    /// A container image, or none for the machine's default.
+    container: Option<&'a str>,
+    /// Whether a connected agent is required. A person's own dispatch may say no.
+    require_session: bool,
+}
+
+async fn queue_job(queued: &Queued<'_>) -> Result<String> {
+    let Queued {
+        pool,
+        registry,
+        task_id,
+        machine,
+        argv,
+        cwd,
+        container,
+        require_session,
+    } = *queued;
     if let Some(error) = unavailable(pool, task_id, machine).await? {
         return Err(error);
     }
     // Checked again after the claim: a session can end while the gate asks its questions, and a job
-    // queued to a socket that has just closed waits for a timeout instead of saying why.
-    if !registry.is_connected(machine)? {
+    // queued to a socket that has just closed waits for a timeout instead of saying why. An explicit
+    // dispatch is the one caller that may skip this, because a person asked for this machine knowing
+    // it is down (`dispatch_explicitly`).
+    if require_session && !registry.is_connected(machine)? {
         return Err(AerieError::PolicyDenied(format!(
             "task {task_id} cannot go to machine {machine}: {}",
             crate::dispatch::no_session(machine)
@@ -548,7 +606,7 @@ mod tests {
         active_machine_that_is_disconnected(&store).await;
         let id = task(&store, read_argv()).await;
 
-        let error = dispatch_within(&context, &id, std::time::Duration::ZERO)
+        let error = dispatch_within(&context, &id, std::time::Duration::ZERO, true)
             .await
             .unwrap_err();
 
@@ -572,7 +630,7 @@ mod tests {
         active_machine_that_is_disconnected(&store).await;
         let id = task(&store, json!({ "argv": ["uname", "-a"] })).await;
 
-        let error = dispatch_within(&context, &id, std::time::Duration::ZERO)
+        let error = dispatch_within(&context, &id, std::time::Duration::ZERO, true)
             .await
             .unwrap_err();
 
@@ -599,13 +657,56 @@ mod tests {
                 .unwrap();
         });
 
-        let job_id = dispatch_within(&context, &id, std::time::Duration::from_secs(2))
+        let job_id = dispatch_within(&context, &id, std::time::Duration::from_secs(2), true)
             .await
             .unwrap();
 
         assert!(!job_id.is_empty());
         let stored = aerie_store::tasks::get(store.pool(), &id).await.unwrap();
         assert_eq!(stored.state, "running");
+    }
+
+    #[tokio::test]
+    async fn a_person_may_queue_a_task_for_a_machine_that_is_down() {
+        // The strict rule protects automated work from waiting in a queue nobody reads. An explicit
+        // dispatch is not automated: a person named this machine, and the smoke run queues one and
+        // cancels it to prove a cancelled job never ran. The state says `queued`, which is the truth.
+        let (context, store) = context().await;
+        active_machine_that_is_disconnected(&store).await;
+        let id = task(&store, read_argv()).await;
+
+        let job_id = dispatch_explicitly(&context, &id).await.unwrap();
+
+        assert!(!job_id.is_empty());
+        let stored = aerie_store::tasks::get(store.pool(), &id).await.unwrap();
+        assert_eq!(stored.state, "running");
+        assert_eq!(stored.machine.as_deref(), Some(MACHINE));
+        // And the one rule the explicit path does keep: the job is queued for that machine and has
+        // not started, because nothing is there to start it.
+        assert_eq!(
+            aerie_store::jobs::job_status(store.pool(), &job_id)
+                .await
+                .unwrap()
+                .0,
+            "queued"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_explicit_dispatch_still_refuses_a_quarantined_machine() {
+        // A session cannot make a quarantined machine a target, and neither can a person naming it.
+        let (context, store) = context().await;
+        active_machine_that_is_disconnected(&store).await;
+        aerie_store::jobs::set_machine_status(store.pool(), MACHINE, "quarantined")
+            .await
+            .unwrap();
+        let id = task(&store, read_argv()).await;
+
+        let error = dispatch_explicitly(&context, &id).await.unwrap_err();
+
+        assert!(error.message().contains(&id), "{}", error.message());
+        let stored = aerie_store::tasks::get(store.pool(), &id).await.unwrap();
+        assert_eq!(stored.state, "pending");
     }
 
     #[tokio::test]

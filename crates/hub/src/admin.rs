@@ -1217,10 +1217,16 @@ async fn answer(context: &Arc<HubContext>, request: Request) -> Response {
             Ok(response) => response,
             Err(error) => from_error(&error),
         },
-        Request::TaskDispatch { task } => match crate::tasks::dispatch(context, &task).await {
-            Ok(job_id) => Response::Accepted { job_id },
-            Err(error) => from_error(&error),
-        },
+        // A person's own dispatch: `aerie-hub task dispatch` names the task and the machine, and
+        // queueing one for a machine whose agent is down is a deliberate act rather than the silent
+        // wait the connected-machine rule exists to remove. The scheduler and the tools keep the
+        // strict path.
+        Request::TaskDispatch { task } => {
+            match crate::tasks::dispatch_explicitly(context, &task).await {
+                Ok(job_id) => Response::Accepted { job_id },
+                Err(error) => from_error(&error),
+            }
+        }
         Request::TaskCollect { task } => collect_task(context, &task).await,
         Request::TaskRelease { parent } => {
             match crate::tasks::dispatch_children(context, &parent).await {
