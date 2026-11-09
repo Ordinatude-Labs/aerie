@@ -515,12 +515,32 @@ pub async fn start_run(
 ///
 /// Returns [`AerieError::NotFound`] when no run has that identifier.
 pub async fn run(pool: &AnyPool, id: &str) -> Result<Run> {
-    let row = sqlx::query(&format!("SELECT {RUN_COLUMNS} FROM routine_runs WHERE id = $1"))
-        .bind(id)
-        .fetch_optional(pool)
-        .await?
-        .ok_or_else(|| AerieError::NotFound(format!("routine run {id}")))?;
+    let row = sqlx::query(&format!(
+        "SELECT {RUN_COLUMNS} FROM routine_runs WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| AerieError::NotFound(format!("routine run {id}")))?;
     row_to_run(&row)
+}
+
+/// How a run ended: its state, what it spent, and what it produced.
+pub struct Ending<'a> {
+    /// `done`, `failed`, `refused`, or `skipped`.
+    pub state: &'a str,
+    /// The tokens the provider reported.
+    pub tokens: i64,
+    /// The cost those tokens carry, in micro-units.
+    pub cost_micros: i64,
+    /// The calls the loop made, as JSON.
+    pub actions: &'a str,
+    /// The assistant's final words.
+    pub result: &'a str,
+    /// Why a failed run failed.
+    pub error: &'a str,
+    /// When it ended, in Unix seconds.
+    pub now: i64,
 }
 
 /// Ends one run with what it cost and what it produced.
@@ -529,20 +549,11 @@ pub async fn run(pool: &AnyPool, id: &str) -> Result<Run> {
 ///
 /// Returns [`AerieError::Invalid`] for an unknown state, and [`AerieError::Storage`] when the write
 /// fails.
-pub async fn finish_run(
-    pool: &AnyPool,
-    id: &str,
-    state: &str,
-    tokens: i64,
-    cost_micros: i64,
-    actions: &str,
-    result: &str,
-    error: &str,
-    now: i64,
-) -> Result<()> {
-    if !STATES.contains(&state) {
+pub async fn finish_run(pool: &AnyPool, id: &str, ending: &Ending<'_>) -> Result<()> {
+    if !STATES.contains(&ending.state) {
         return Err(AerieError::Invalid(format!(
-            "{state} is not a run state; use {}",
+            "{} is not a run state; use {}",
+            ending.state,
             STATES.join(", ")
         )));
     }
@@ -550,13 +561,13 @@ pub async fn finish_run(
         "UPDATE routine_runs SET state = $1, tokens = $2, cost_micros = $3, actions = $4, \
          result = $5, error = $6, ended_at = $7 WHERE id = $8",
     )
-    .bind(state)
-    .bind(tokens)
-    .bind(cost_micros)
-    .bind(actions)
-    .bind(result)
-    .bind(error)
-    .bind(now)
+    .bind(ending.state)
+    .bind(ending.tokens)
+    .bind(ending.cost_micros)
+    .bind(ending.actions)
+    .bind(ending.result)
+    .bind(ending.error)
+    .bind(ending.now)
     .bind(id)
     .execute(pool)
     .await?;
@@ -641,9 +652,12 @@ mod tests {
     #[tokio::test]
     async fn a_routine_is_a_prompt_a_scope_a_schedule_and_a_cap() {
         let store = store().await;
-        let routine = add(store.pool(), &new("morning", "Summarise yesterday's commits"))
-            .await
-            .unwrap();
+        let routine = add(
+            store.pool(),
+            &new("morning", "Summarise yesterday's commits"),
+        )
+        .await
+        .unwrap();
         assert_eq!(routine.name, "morning");
         assert_eq!(routine.prompt, "Summarise yesterday's commits");
         assert_eq!(routine.scope, "the release branch");
@@ -697,11 +711,7 @@ mod tests {
         let store = store().await;
         add(store.pool(), &new("digest", "One")).await.unwrap();
         let error = add(store.pool(), &new("digest", "Two")).await.unwrap_err();
-        assert!(
-            error.message().contains("digest"),
-            "{}",
-            error.message()
-        );
+        assert!(error.message().contains("digest"), "{}", error.message());
         // The refused second add left no timing row behind.
         assert_eq!(list(store.pool()).await.unwrap().len(), 1);
     }
@@ -740,13 +750,15 @@ mod tests {
         finish_run(
             store.pool(),
             &run.id,
-            "done",
-            120,
-            4_500,
-            r#"[{"tool":"read_file","decision":"allowed"}]"#,
-            "Nothing to report",
-            "",
-            20,
+            &Ending {
+                state: "done",
+                tokens: 120,
+                cost_micros: 4_500,
+                actions: r#"[{"tool":"read_file","decision":"allowed"}]"#,
+                result: "Nothing to report",
+                error: "",
+                now: 20,
+            },
         )
         .await
         .unwrap();
@@ -763,17 +775,39 @@ mod tests {
     async fn two_failures_in_a_row_are_counted_and_a_success_clears_them() {
         let store = store().await;
         let routine = add(store.pool(), &new("digest", "One")).await.unwrap();
-        assert_eq!(record_outcome(store.pool(), &routine.id, false).await.unwrap(), 1);
-        assert_eq!(record_outcome(store.pool(), &routine.id, false).await.unwrap(), 2);
-        assert_eq!(record_outcome(store.pool(), &routine.id, true).await.unwrap(), 0);
-        assert_eq!(record_outcome(store.pool(), &routine.id, false).await.unwrap(), 1);
+        assert_eq!(
+            record_outcome(store.pool(), &routine.id, false)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            record_outcome(store.pool(), &routine.id, false)
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            record_outcome(store.pool(), &routine.id, true)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            record_outcome(store.pool(), &routine.id, false)
+                .await
+                .unwrap(),
+            1
+        );
     }
 
     #[tokio::test]
     async fn pause_and_resume_move_the_engine_row_and_run_now_makes_it_due() {
         let store = store().await;
         let routine = add(store.pool(), &new("digest", "One")).await.unwrap();
-        let paused = set_state(store.pool(), "digest", "paused", 0).await.unwrap();
+        let paused = set_state(store.pool(), "digest", "paused", 0)
+            .await
+            .unwrap();
         assert_eq!(paused.id, routine.id);
         let schedule = schedules::get(store.pool(), &routine.schedule_id)
             .await
@@ -796,6 +830,10 @@ mod tests {
         start_run(store.pool(), &routine.id, 10, 11).await.unwrap();
         remove(store.pool(), "digest").await.unwrap();
         assert!(list(store.pool()).await.unwrap().is_empty());
-        assert!(schedules::get(store.pool(), &routine.schedule_id).await.is_err());
+        assert!(
+            schedules::get(store.pool(), &routine.schedule_id)
+                .await
+                .is_err()
+        );
     }
 }

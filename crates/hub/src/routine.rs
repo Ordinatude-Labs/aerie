@@ -24,7 +24,7 @@
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use aerie_core::{AerieError, Result, now_unix};
-use aerie_llm::{Assistant, ChatMessage, ToolCall, ToolSpec, TokenUsage};
+use aerie_llm::{Assistant, ChatMessage, TokenUsage, ToolCall, ToolSpec};
 use sqlx::AnyPool;
 
 use crate::tools::{Asker, Executor, Gate, Loop, Outcome};
@@ -116,8 +116,8 @@ impl Asker for Metered<'_> {
                 self.cap
             )));
         }
-        let (assistant, usage) = aerie_llm::client::complete_with_tool_calls(config, messages)
-            .await?;
+        let (assistant, usage) =
+            aerie_llm::client::complete_with_tool_calls(config, messages).await?;
         let input = i64::try_from(usage.input_tokens).unwrap_or(i64::MAX);
         let output = i64::try_from(usage.output_tokens).unwrap_or(i64::MAX);
         let Some(micros) = aerie_store::prices::cost_micros(
@@ -139,7 +139,8 @@ impl Asker for Metered<'_> {
             )));
         };
         charge(&self.spent, micros, self.cap).map_err(AerieError::PolicyDenied)?;
-        self.tokens.fetch_add(input.saturating_add(output), Ordering::SeqCst);
+        self.tokens
+            .fetch_add(input.saturating_add(output), Ordering::SeqCst);
         Ok((assistant, usage))
     }
 }
@@ -204,13 +205,15 @@ pub async fn fire(
     aerie_store::routines::finish_run(
         pool,
         &run.id,
-        &output.state,
-        output.tokens,
-        output.cost_micros,
-        &output.actions,
-        &output.result,
-        &output.error,
-        now_unix(),
+        &aerie_store::routines::Ending {
+            state: &output.state,
+            tokens: output.tokens,
+            cost_micros: output.cost_micros,
+            actions: &output.actions,
+            result: &output.result,
+            error: &output.error,
+            now: now_unix(),
+        },
     )
     .await?;
     let failures = aerie_store::routines::record_outcome(pool, &routine.id, done).await?;
@@ -403,8 +406,13 @@ async fn write_output(
             let body = format!(
                 "# Routine {}\n\n- run: {run_id}\n- state: {}\n- tokens: {}\n- cost_micros: {}\n\
                  - actions: {}\n\n{}\n{}\n",
-                routine.name, output.state, output.tokens, output.cost_micros, output.actions,
-                output.result, output.error
+                routine.name,
+                output.state,
+                output.tokens,
+                output.cost_micros,
+                output.actions,
+                output.result,
+                output.error
             );
             let target = directory.join(format!("{run_id}.md"));
             let temporary = directory.join(format!("{run_id}.md.tmp"));
@@ -474,8 +482,7 @@ pub async fn answer(pool: &AnyPool, body: Option<&[u8]>) -> Result<crate::admin_
             }
             "resume" => {
                 let routine = aerie_store::routines::get(pool, name).await?;
-                let schedule =
-                    aerie_store::schedules::get(pool, &routine.schedule_id).await?;
+                let schedule = aerie_store::schedules::get(pool, &routine.schedule_id).await?;
                 let now = now_unix();
                 let planned =
                     crate::scheduler::next_allowed(&schedule.spec, &schedule.window, now)?;
@@ -742,11 +749,7 @@ mod tests {
         )
         .await;
         assert_eq!(outcome.decision, crate::tools::Decision::Refused);
-        assert!(
-            outcome.content.contains("read-only"),
-            "{}",
-            outcome.content
-        );
+        assert!(outcome.content.contains("read-only"), "{}", outcome.content);
     }
 
     #[test]
@@ -819,12 +822,13 @@ mod tests {
         assert_eq!(failures, 2);
 
         // Both rows the existing notification path reads are present.
-        let actions: Vec<String> =
-            sqlx::query_scalar("SELECT action FROM audit_events WHERE action IN \
-                ('routine.paused_after_failures', 'notification') ORDER BY id")
-                .fetch_all(store.pool())
-                .await
-                .unwrap();
+        let actions: Vec<String> = sqlx::query_scalar(
+            "SELECT action FROM audit_events WHERE action IN \
+                ('routine.paused_after_failures', 'notification') ORDER BY id",
+        )
+        .fetch_all(store.pool())
+        .await
+        .unwrap();
         assert_eq!(
             actions,
             vec![
@@ -894,12 +898,9 @@ mod tests {
         assert_eq!(rows[0]["budget_micros"], 2_000_000);
 
         // The three controls the window offers, through the same store calls the command line uses.
-        answer(
-            store.pool(),
-            Some(br#"{"name":"digest","action":"pause"}"#),
-        )
-        .await
-        .unwrap();
+        answer(store.pool(), Some(br#"{"name":"digest","action":"pause"}"#))
+            .await
+            .unwrap();
         assert_eq!(
             aerie_store::schedules::get(store.pool(), &routine.schedule_id)
                 .await

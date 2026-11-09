@@ -724,6 +724,7 @@ fn refresh(
                 load_profile(window, slot, workspace);
                 load_bots(window, slot, workspace);
                 load_schedules(window, slot, workspace);
+                load_routines(window, slot, workspace);
                 load_messages(window, slot, workspace);
             }
             window.set_app_name(status.name.clone().into());
@@ -1847,6 +1848,61 @@ fn wire_workspace(
         }
     });
 
+    // A routine's own controls. Pausing is the same safety a schedule has, and Run now is the
+    // person saying "do it at the next tick" without waiting for the cron to come round. Both call
+    // the hub route the command line uses, so there is one implementation of each action.
+    window.on_routine_toggle({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move |name, active| {
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let action = if active { "pause" } else { "resume" };
+            match block_on(hub::routine_action(&address, name.as_str(), action)) {
+                Ok((rows, message)) => {
+                    paint_routines(&window, &rows, &message, &workspace);
+                    window.set_routines_message(
+                        if active {
+                            "Paused. It will not fire until it is switched on again."
+                        } else {
+                            "On. It fires at its next time."
+                        }
+                        .into(),
+                    );
+                }
+                Err(error) => window.set_routines_message(error.message().into()),
+            }
+        }
+    });
+
+    window.on_routine_run({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move |name| {
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            match block_on(hub::routine_action(&address, name.as_str(), "run-now")) {
+                Ok((rows, message)) => {
+                    paint_routines(&window, &rows, &message, &workspace);
+                    window.set_routines_message("Due at the next scheduler tick.".into());
+                }
+                Err(error) => window.set_routines_message(error.message().into()),
+            }
+        }
+    });
+
     // The permissions control in the composer: always visible, one click to change, and saved as the
     // bot's preference rather than held for this session (ADR 0044, amended).
     window.on_permissions_toggle({
@@ -2958,6 +3014,84 @@ fn load_schedules(
         Ok(list) => paint_schedules(window, &list, &selected),
         // A hub that cannot be asked is a line on the surface, not a silent empty list.
         Err(error) => window.set_schedules_message(error.message().into()),
+    }
+}
+
+/// Draws the routines the panel lists, for the selected bot first.
+///
+/// The row says what the routine may do and what it last cost, because those are the two facts a
+/// person checks before leaving it switched on. A routine the profile hides arrives as no rows plus
+/// the hub's sentence, which is drawn rather than an empty box.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_routines(
+    window: &AppWindow,
+    routines: &[hub::RoutineInfo],
+    message: &str,
+    workspace: &Arc<Mutex<Workspace>>,
+) {
+    let selected = {
+        let state = workspace.lock().expect("the workspace lock");
+        state
+            .bots
+            .get(state.selected)
+            .map(|bot| bot.name.clone())
+            .unwrap_or_default()
+    };
+    let mut ordered: Vec<&hub::RoutineInfo> = routines
+        .iter()
+        .filter(|routine| routine.bot == selected)
+        .collect();
+    ordered.extend(routines.iter().filter(|routine| routine.bot != selected));
+    let rows: Vec<RoutineRow> = ordered
+        .iter()
+        .map(|routine| RoutineRow {
+            name: routine.name.clone().into(),
+            when: routine.when.clone().into(),
+            detail: format!(
+                "{} · {} µ per run{}",
+                if routine.read_only {
+                    "read-only"
+                } else {
+                    "declared write"
+                },
+                routine.budget_micros,
+                if routine.last_state.is_empty() {
+                    String::new()
+                } else if routine.last_state == "done" {
+                    format!(
+                        " · last run {} tokens, {} µ",
+                        routine.last_tokens, routine.last_cost_micros
+                    )
+                } else {
+                    format!(" · last run {}", routine.last_state)
+                }
+            )
+            .into(),
+            active: routine.active(),
+        })
+        .collect();
+    window.set_routine_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+    window.set_routines_message(message.into());
+}
+
+/// Reads the routines and paints them.
+///
+/// The read happens whether or not the profile's toggle is on: the hub is what decides whether to
+/// answer rows or a sentence saying the profile hides them, so the window cannot disagree with the
+/// profile it just painted.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn load_routines(
+    window: &AppWindow,
+    slot: &Arc<Mutex<Embedded>>,
+    workspace: &Arc<Mutex<Workspace>>,
+) {
+    let address = slot.lock().expect("the address lock").address.clone();
+    if address.is_empty() {
+        return;
+    }
+    match block_on(hub::routines(&address)) {
+        Ok((rows, message)) => paint_routines(window, &rows, &message, workspace),
+        Err(error) => window.set_routines_message(error.message().into()),
     }
 }
 
