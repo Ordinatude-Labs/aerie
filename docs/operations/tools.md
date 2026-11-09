@@ -105,6 +105,7 @@ answered:
 | `privilege.request` | a card is raised for an exact action | the bot, the tool, the action's hash, and the action **as the card drew it** |
 | `privilege.decision` | a person answers the card | the same four, the answer (`once`, `session`, `always`, `refused`), and who answered |
 | `privilege.use` | a call runs because a grant covered it | the same four, which grant (`once`, `session`, `always`, or `full` for the bot's own preference), and the class the gate decided |
+| `privilege.revoke` | a person takes a grant back | the bot, the tool, the action's hash, and who revoked it — read **before** the grant is deleted, because an entry that names nothing records nothing |
 
 The result is never in any of them, and the arguments are never there beyond what the card showed. One
 `always` answer is **one** `privilege.decision`; every call it covers is its own `privilege.use`, which is

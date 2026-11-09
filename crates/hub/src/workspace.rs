@@ -2503,7 +2503,9 @@ mod tests {
             "image": "ghcr.io/example/dev:1",
         }))
         .unwrap();
-        let answer = computer(store.pool(), Some(dir.path()), &set).await.unwrap();
+        let answer = computer(store.pool(), Some(dir.path()), &set)
+            .await
+            .unwrap();
         assert_eq!(answer.body["computer"]["image"], "ghcr.io/example/dev:1");
         assert_eq!(
             answer.body["computer"]["state"], "asleep",
@@ -2526,7 +2528,9 @@ mod tests {
             "image": "",
         }))
         .unwrap();
-        let answer = computer(store.pool(), Some(dir.path()), &clear).await.unwrap();
+        let answer = computer(store.pool(), Some(dir.path()), &clear)
+            .await
+            .unwrap();
         assert_eq!(answer.body["computer"]["image"], "");
         assert_eq!(
             aerie_store::bots::resolve(store.pool(), "Aerie")

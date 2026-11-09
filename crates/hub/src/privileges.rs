@@ -95,6 +95,10 @@ pub const DECISION_EVENT: &str = "privilege.decision";
 /// The audit event one call running under a grant is written under.
 pub const USE_EVENT: &str = "privilege.use";
 
+/// Taking a permission away is an event in its own right: the chain has to show not only what was
+/// granted but when it stopped being granted.
+pub const REVOKE_EVENT: &str = "privilege.revoke";
+
 /// The detail every privilege event carries: who, which tool, which exact action, and the action
 /// **as the card drew it**.
 ///
@@ -360,12 +364,33 @@ pub async fn revoke(pool: &AnyPool, body: &[u8]) -> Result<HttpAnswer> {
         .await?
         .into_iter()
         .find(|privilege| privilege.id == revocation.id);
-    match session {
+    let removed = match session {
         Some(privilege) => {
             forget_session(&privilege.subject, &privilege.tool, &privilege.action_hash)?;
             aerie_store::privileges::forget_session(pool, &privilege.id).await?;
+            Some((privilege.subject, privilege.tool, privilege.action_hash))
         }
-        None => aerie_store::privileges::revoke(pool, &revocation.id).await?,
+        None => {
+            // The row is read before it is deleted, because an audit entry that names nothing is
+            // not a record of what was taken away.
+            let granted = aerie_store::privileges::standing_grants(pool)
+                .await?
+                .into_iter()
+                .find(|privilege| privilege.id == revocation.id);
+            aerie_store::privileges::revoke(pool, &revocation.id).await?;
+            granted.map(|privilege| (privilege.subject, privilege.tool, privilege.action_hash))
+        }
+    };
+    if let Some((subject, tool, hash)) = removed {
+        let mut record = serde_json::json!({
+            "subject": subject,
+            "tool": tool,
+            "action_hash": hash,
+        });
+        // The revocation is the person's own act, so it carries no risk class of its own: what it
+        // inherited is the answer's, and that is on the decision row.
+        record["by"] = serde_json::Value::String("owner".to_owned());
+        append(pool, REVOKE_EVENT, record).await;
     }
     Ok(HttpAnswer {
         status: 200,
@@ -520,6 +545,19 @@ mod tests {
                 .iter()
                 .all(|row| row.id != id),
             "the answer it recorded is gone with it"
+        );
+        // The chain says what was taken away. A permission that leaves no trace of being withdrawn
+        // is one an audit can never show was withdrawn.
+        let revoked: Vec<_> = aerie_store::audit::rows_after(store.pool(), 0, 1_000)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.action == REVOKE_EVENT)
+            .collect();
+        assert_eq!(revoked.len(), 1, "one revocation, one row: {revoked:?}");
+        assert!(
+            revoked[0].detail_json.contains(&hash),
+            "the revocation names the action hash it took back"
         );
         store.close().await;
     }

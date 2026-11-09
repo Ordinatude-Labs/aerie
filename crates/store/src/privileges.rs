@@ -307,7 +307,8 @@ pub async fn forget_session(pool: &AnyPool, id: &str) -> Result<bool> {
 /// Takes a standing grant back.
 ///
 /// The row is deleted rather than marked: a revoked grant has no history worth keeping beyond the
-/// audit row that records the revocation, and a deleted row cannot be read as a grant by mistake.
+/// audit row the hub writes (`privilege.revoke`, in `crates/hub/src/privileges.rs`), and a deleted
+/// row cannot be read as a grant by mistake.
 ///
 /// # Errors
 ///
