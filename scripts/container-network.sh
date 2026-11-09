@@ -5,8 +5,10 @@
 # never install a dependency. The unit tests prove the argv; this proves the **machine** — a real
 # container, a real runtime, and the interfaces actually present inside it.
 #
-# It uses docker rather than podman because a rootless podman needs `newuidmap`, which this host does
-# not have. The agent asks for the runtime in its config, so the choice is a fact rather than a guess.
+# The runtime is `AERIE_TEST_RUNTIME` (docker by default): the agent asks for it in its config, so the
+# choice is a fact rather than a guess. The interfaces differ between the two — a rootless podman gets
+# `tap0` from slirp4netns where docker gets `eth0` — so what is asserted is "nothing but loopback" and
+# "something that is not loopback", which is the claim that matters either way.
 set -eu
 
 prog=container-network
@@ -15,16 +17,17 @@ cd "$root"
 
 hub=$root/target/debug/aerie-hub
 agent=$root/target/debug/aerie-agent
+runtime=${AERIE_TEST_RUNTIME:-docker}
 image=${AERIE_TEST_IMAGE:-postgres:16}
 
 [ -x "$hub" ] || { echo "$prog: run cargo build --workspace --bins first" >&2; exit 1; }
 [ -x "$agent" ] || { echo "$prog: run cargo build --workspace --bins first" >&2; exit 1; }
-if ! command -v docker >/dev/null 2>&1; then
-  echo "$prog: no docker on this host, so the container network proof did not run"
+if ! command -v "$runtime" >/dev/null 2>&1; then
+  echo "$prog: no $runtime on this host, so the container network proof did not run"
   exit 0
 fi
-if ! docker image inspect "$image" >/dev/null 2>&1; then
-  echo "$prog: the image $image is not on this machine, so the proof did not run"
+if ! "$runtime" image inspect "$image" >/dev/null 2>&1; then
+  echo "$prog: the image $image is not in $runtime on this machine, so the proof did not run"
   exit 0
 fi
 
@@ -78,7 +81,7 @@ cat >"$dir/agent.json" <<JSON
   "allowed_roots": ["$dir"],
   "egress": "off",
   "containers": {
-    "runtime": "docker",
+    "runtime": "$runtime",
     "image": "$image",
     "images": ["$image"],
     "memory_mb": 256,
@@ -137,11 +140,11 @@ interfaces() {
 
 step "a container with network none"
 out=$(interfaces none) || exit 1
-echo "$out" | grep -q " lo:" || {
+echo "$out" | grep -qE "^ +lo:" || {
   echo "$prog: the container had no loopback, which is not a container" >&2
   exit 1
 }
-if echo "$out" | grep -q " eth0:"; then
+if echo "$out" | grep -qE "^ +(eth|tap|en|ens|wlan)[a-z0-9]*:"; then
   echo "$prog: a job with --network none had an interface" >&2
   echo "$out" >&2
   exit 1
@@ -150,12 +153,14 @@ step "it has only loopback"
 
 step "a container with network egress"
 out=$(interfaces egress) || exit 1
-echo "$out" | grep -q " eth0:" || {
-  echo "$prog: a job with --network egress had no interface" >&2
+# Any interface that is not loopback is the claim: podman's slirp4netns names it `tap0` and docker's
+# bridge names it `eth0`, and the product does not care which.
+echo "$out" | grep -qE "^ +(eth|tap|en|ens|wlan)[a-z0-9]*:" || {
+  echo "$prog: a job with --network egress had no interface but loopback" >&2
   echo "$out" >&2
   exit 1
 }
-step "it has eth0, so a container can now install a dependency"
+step "it has an interface, so a container can now install a dependency"
 
 step "a container asked for a host allowlist is refused"
 if "$hub" --data-dir "$dir" run --timeout 60 --machine "$machine" --cwd "$work" \

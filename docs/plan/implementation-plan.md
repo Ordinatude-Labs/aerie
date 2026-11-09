@@ -12306,6 +12306,14 @@ agent with the docker runtime, and runs three jobs: `--network none` and `cat /p
 alone; `--network egress` shows `eth0`; `--network allowlist` is refused in a sentence. It is in the gate
 and skips, loudly, when there is no runtime or no image — the gate never fetches one.
 
+**The runtime this was proved on was fixed first.** `podman` on this host could not run a container at
+all, and the gate had been skipping every container step because of it: `newuidmap` was not installed,
+the ecryptfs home needed `fuse-overlayfs` as a mount program, and a job with a network needed
+`slirp4netns`. All three are packages plus one line of `storage.conf`, and with them the smoke run's
+three container steps — a job in a container, a container with no interface but loopback, and a
+scheduled container job — run for the first time on this machine. The prerequisites are written down in
+`docs/operations/containers.md` because each one fails with a sentence that looks like a broken product.
+
 **One more thing the proof found.** `aerie-hub run` had no `--network`, so the policy was only reachable
 from the window. It has one now, and `docs/operations/containers.md` documents the two that work and the
 one that is refused.

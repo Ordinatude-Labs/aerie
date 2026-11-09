@@ -93,6 +93,31 @@ The risk class and the approval still apply. The classifier sees the argument
 vector before the container runs, so an R2 or R3 action still needs its
 per-action approval, and the approval is bound to the exact command.
 
+## What a rootless runtime needs
+
+A rootless `podman` needs three things that are not part of podman, and each one fails with a different
+sentence. They are worth knowing because the first failure looks like a broken product and is a missing
+package:
+
+| Missing | The sentence | The fix |
+| --- | --- | --- |
+| `newuidmap` and `newgidmap` (the `uidmap` package) | `command required for rootless mode with multiple IDs` | Install `uidmap`; the subuid and subgid ranges are usually already in `/etc/subuid` and `/etc/subgid`. |
+| A mount program where the kernel's overlay driver cannot work — an **ecryptfs**, ZFS or NFS home | `'overlay' is not supported over ecryptfs, a mount_program is required` | Install `fuse-overlayfs` and set it in `~/.config/containers/storage.conf` **under `[storage.options]`**, not under `[storage]`. |
+| `slirp4netns` (podman 4; passt on newer) | `could not find slirp4netns, the network namespace can't be configured` | Install `slirp4netns`. Only a job with a network needs it: `--network none` works without it. |
+
+`~/.config/containers/storage.conf` for an ecryptfs home, in full:
+
+```toml
+[storage]
+driver = "overlay"
+
+[storage.options]
+mount_program = "/usr/bin/fuse-overlayfs"
+```
+
+`scripts/container-network.sh` skips, loudly, when the runtime or the image is not there, so a host
+without any of this still has a green gate and a sentence saying the container steps did not run.
+
 ## Asking for one
 
 ```
