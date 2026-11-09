@@ -181,6 +181,20 @@ pub fn directory(root: &Path, squad_name: &str, squad_id: &str) -> PathBuf {
         .join(directory_name(squad_name, squad_id))
 }
 
+/// Returns one squad's workspace directory below the installation's data directory.
+///
+/// It is the same answer as [`directory`], read from the squad row rather than from arguments, so a
+/// caller cannot name a directory a squad does not have.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when the squad does not exist, and [`AerieError::Storage`] when
+/// the row cannot be read.
+pub async fn directory_of(pool: &AnyPool, root: &Path, squad: &str) -> Result<PathBuf> {
+    let (id, name) = squad_row(pool, squad).await?;
+    Ok(directory(root, &name, &id))
+}
+
 /// Reads a squad's name and identifier, or says the squad is gone.
 async fn squad_row(pool: &AnyPool, squad: &str) -> Result<(String, String)> {
     let row = sqlx::query("SELECT id, name FROM squads WHERE id = $1")
@@ -632,6 +646,26 @@ pub fn sync(
         AerieError::Storage(format!("rename onto {}: {error}", target.display()))
     })?;
     Ok(())
+}
+
+/// Writes one file into one squad's workspace directory, resolving the directory from its row.
+///
+/// It is [`sync`] with the squad named by identifier, which is what a caller has after a write.
+///
+/// # Errors
+///
+/// Returns [`AerieError::NotFound`] when the squad does not exist, [`AerieError::Invalid`] for a
+/// path the rule refuses, and [`AerieError::Storage`] when the directory or the file cannot be
+/// written.
+pub async fn sync_squad(
+    pool: &AnyPool,
+    root: &Path,
+    squad: &str,
+    path: &str,
+    content: &str,
+) -> Result<()> {
+    let (id, name) = squad_row(pool, squad).await?;
+    sync(root, &name, &id, path, content)
 }
 
 /// One line of a diff, or a hunk header.

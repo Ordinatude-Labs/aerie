@@ -109,6 +109,21 @@ pub fn risk_of(tool: &str) -> Why {
             class: RiskClass::R1,
             reason: "moves a board task to another owner",
         },
+        // The shared workspace is Aerie's own state too: a file a squad works from, inside the
+        // installation, with no host command and nothing leaving the box. A read is R0 and a write
+        // is R1, the same line the board draws — and like the board, neither is gated.
+        "workspace_list" => Why {
+            class: RiskClass::R0,
+            reason: "lists the files in the squad's shared workspace",
+        },
+        "workspace_read" => Why {
+            class: RiskClass::R0,
+            reason: "reads one file from the squad's shared workspace",
+        },
+        "workspace_write" => Why {
+            class: RiskClass::R1,
+            reason: "writes one version of a file in the squad's shared workspace",
+        },
         _ => Why {
             class: RiskClass::R2,
             reason: "is not a tool this policy knows, and a name nobody has classified is asked about",
@@ -161,6 +176,9 @@ mod tests {
             ("board_claim", RiskClass::R1),
             ("board_update", RiskClass::R1),
             ("board_assign", RiskClass::R1),
+            ("workspace_list", RiskClass::R0),
+            ("workspace_read", RiskClass::R0),
+            ("workspace_write", RiskClass::R1),
             ("run", RiskClass::R1),
             ("remember", RiskClass::R1),
             ("forget", RiskClass::R1),
@@ -201,6 +219,9 @@ mod tests {
             "board_claim",
             "board_update",
             "board_assign",
+            "workspace_list",
+            "workspace_read",
+            "workspace_write",
         ] {
             assert!(!risk_of(tool).needs_a_person(), "{tool} is inside the box");
         }

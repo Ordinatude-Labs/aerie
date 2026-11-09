@@ -58,6 +58,7 @@ pub mod secret_provider;
 pub mod secrets;
 pub mod session;
 pub mod setup;
+pub mod shared_workspace;
 pub mod smtp;
 pub mod squad;
 pub mod tailscale;
