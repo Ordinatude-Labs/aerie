@@ -404,9 +404,11 @@ pub async fn get(pool: &AnyPool, name_or_id: &str) -> Result<Routine> {
 ///
 /// Returns [`AerieError::Storage`] when the rows cannot be read.
 pub async fn list(pool: &AnyPool) -> Result<Vec<Routine>> {
-    let rows = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {COLUMNS} FROM routines ORDER BY name")))
-        .fetch_all(pool)
-        .await?;
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM routines ORDER BY name"
+    )))
+    .fetch_all(pool)
+    .await?;
     rows.iter().map(row_to_routine).collect()
 }
 

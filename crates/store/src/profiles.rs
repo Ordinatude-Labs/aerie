@@ -232,17 +232,19 @@ pub async fn set_toggles(pool: &AnyPool, profile: &Profile) -> Result<Profile> {
 }
 
 async fn write(pool: &AnyPool, profile: &Profile) -> Result<Profile> {
-    sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE usage_profile SET {WRITE}")))
-        .bind(&profile.name)
-        .bind(i64::from(profile.squads))
-        .bind(i64::from(profile.board))
-        .bind(i64::from(profile.routines))
-        .bind(i64::from(profile.workspace))
-        .bind(i64::from(profile.lab))
-        .bind(i64::from(profile.integrations))
-        .bind(now_unix())
-        .execute(pool)
-        .await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE usage_profile SET {WRITE}"
+    )))
+    .bind(&profile.name)
+    .bind(i64::from(profile.squads))
+    .bind(i64::from(profile.board))
+    .bind(i64::from(profile.routines))
+    .bind(i64::from(profile.workspace))
+    .bind(i64::from(profile.lab))
+    .bind(i64::from(profile.integrations))
+    .bind(now_unix())
+    .execute(pool)
+    .await?;
     read(pool)
         .await?
         .ok_or_else(|| AerieError::Storage("the usage profile row vanished".to_owned()))

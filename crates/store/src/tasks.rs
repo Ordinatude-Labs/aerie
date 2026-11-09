@@ -429,11 +429,13 @@ pub async fn refuse(pool: &AnyPool, id: &str, result_json: &str) -> Result<()> {
 /// Returns [`AerieError::NotFound`] when the task does not exist, and
 /// [`AerieError::Storage`] when the query fails.
 pub async fn get(pool: &AnyPool, id: &str) -> Result<Task> {
-    let row = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {COLUMNS} FROM tasks WHERE id = $1")))
-        .bind(id)
-        .fetch_optional(pool)
-        .await?
-        .ok_or_else(|| AerieError::NotFound(format!("task {id}")))?;
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM tasks WHERE id = $1"
+    )))
+    .bind(id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| AerieError::NotFound(format!("task {id}")))?;
     task_from_row(&row)
 }
 

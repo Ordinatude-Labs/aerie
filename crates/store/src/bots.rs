@@ -182,9 +182,11 @@ pub async fn add(pool: &AnyPool, name: &str, model: &str, instructions: &str) ->
 ///
 /// Returns [`AerieError::Storage`] when the rows cannot be read.
 pub async fn list(pool: &AnyPool) -> Result<Vec<Bot>> {
-    let rows = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {COLUMNS} FROM bots ORDER BY name, id")))
-        .fetch_all(pool)
-        .await?;
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM bots ORDER BY name, id"
+    )))
+    .fetch_all(pool)
+    .await?;
     Ok(rows.iter().map(row_to_bot).collect())
 }
 

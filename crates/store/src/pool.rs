@@ -227,7 +227,9 @@ async fn apply_sqlite_pragmas(conn: &mut AnyConnection) -> std::result::Result<(
         format!("PRAGMA busy_timeout = {}", BUSY_TIMEOUT.as_millis()),
     ];
     for statement in statements {
-        sqlx::query(sqlx::AssertSqlSafe(statement)).execute(&mut *conn).await?;
+        sqlx::query(sqlx::AssertSqlSafe(statement))
+            .execute(&mut *conn)
+            .await?;
     }
     Ok(())
 }

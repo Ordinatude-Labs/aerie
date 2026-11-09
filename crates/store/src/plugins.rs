@@ -430,10 +430,12 @@ pub async fn record_tools(pool: &AnyPool, plugin: &str, tools: &[(String, String
 /// a query or a write fails.
 pub async fn set_state(pool: &AnyPool, plugin: &str, state: State) -> Result<Plugin> {
     let mut tx = pool.begin().await?;
-    let row = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {COLUMNS} FROM plugins WHERE id = $1")))
-        .bind(plugin)
-        .fetch_optional(&mut *tx)
-        .await?;
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM plugins WHERE id = $1"
+    )))
+    .bind(plugin)
+    .fetch_optional(&mut *tx)
+    .await?;
     let row = row.ok_or_else(|| AerieError::NotFound(format!("plugin {plugin}")))?;
     let current = plugin_from_row(&row)?;
     if current.state == State::Uninstalled && state == State::Installed {
@@ -514,10 +516,12 @@ pub async fn tools(pool: &AnyPool) -> Result<Vec<(String, Tool)>> {
 /// [`AerieError::Integrity`] when a stored state is not one that the schema
 /// allows.
 pub async fn get(pool: &AnyPool, plugin: &str) -> Result<Option<Plugin>> {
-    let row = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {COLUMNS} FROM plugins WHERE id = $1")))
-        .bind(plugin)
-        .fetch_optional(pool)
-        .await?;
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM plugins WHERE id = $1"
+    )))
+    .bind(plugin)
+    .fetch_optional(pool)
+    .await?;
     row.as_ref().map(plugin_from_row).transpose()
 }
 
