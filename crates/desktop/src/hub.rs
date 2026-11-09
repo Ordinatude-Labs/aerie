@@ -304,12 +304,18 @@ pub fn start(data_dir: &Path) -> Result<Running> {
                         None
                     }
                 };
+                // One registry for both listeners: the agent listener puts this machine in a slot
+                // when it connects, and the window's `machine` read asks the same registry whether it
+                // is there now. Two registries would be two answers, and the footer would show the
+                // one that is not the truth a tool call uses.
+                let sessions = aerie_hub::session::SessionRegistry::new();
                 let options = aerie_hub::api::Options {
                     ui_dir: None,
                     allow_origins: Vec::new(),
                     requests_per_minute: 0,
                     data_dir: Some(dir.clone()),
                     pass_through: true,
+                    sessions: Some(sessions.clone()),
                 };
                 // The agent listener runs beside the API one, on its own port, because a machine has
                 // to be able to enrol and connect to this hub for any tool call to have somewhere to
@@ -322,7 +328,7 @@ pub fn start(data_dir: &Path) -> Result<Running> {
                 let hub_address = agent_for_thread.clone();
                 let agent_context = std::sync::Arc::new(aerie_hub::transport::HubContext {
                     store: (*store).clone(),
-                    registry: aerie_hub::session::SessionRegistry::new(),
+                    registry: sessions,
                     approval_public_key: String::new(),
                     approval_key_id: String::new(),
                     heartbeat_interval_secs: 15,

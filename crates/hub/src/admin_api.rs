@@ -641,10 +641,12 @@ async fn machines(pool: &AnyPool) -> Result<Answer> {
                 .map(|hold| json!({ "reason": hold.reason.clone(), "since": hold.since }));
             json!({
                 "id": row.id,
+                "name": row.name,
                 "hostname": row.hostname,
                 "os": row.os,
                 "arch": row.arch,
                 "status": row.status,
+                "last_seen": row.last_seen,
                 "held": hold,
                 "integrity": row.integrity_hash,
             })
@@ -653,6 +655,70 @@ async fn machines(pool: &AnyPool) -> Result<Answer> {
     Ok(Answer {
         status: 200,
         body: json!({ "machines": machines }),
+    })
+}
+
+/// The machine on this computer, in the terms a tool call uses.
+///
+/// The row is the hub's, and the statuses are the row's; the one thing the row cannot say is whether
+/// anything is **listening** on that machine now. So the answer separates the two: `status` is what
+/// was written (pending, active, quarantined, revoked) and `state` is what a tool call would find —
+/// `active` only when a live session holds the slot, `absent` when the row is enrolled and nothing
+/// answers, `pending` before the first session. A row that was revoked is reported as revoked: that
+/// is a decision, not an absence.
+///
+/// The machine is the one whose host name is this host's, because the window reads over loopback and
+/// therefore runs on the same computer as this hub. When several rows name it — a re-enrolment after
+/// a reset — the one that is not revoked and was last heard from wins, so the footer shows the
+/// machine a tool call would actually land on.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError::Storage`] when the machine rows cannot be read.
+pub async fn local_machine(
+    pool: &AnyPool,
+    sessions: Option<&crate::session::SessionRegistry>,
+) -> Result<Answer> {
+    let here = aerie_core::host::host_name_or_unknown();
+    let rows = aerie_store::jobs::list_machines(pool).await?;
+    let row = rows
+        .into_iter()
+        .filter(|row| row.hostname == here)
+        .max_by_key(|row| (row.status != "revoked", row.last_seen.unwrap_or(0)));
+    let Some(row) = row else {
+        return Ok(Answer {
+            status: 200,
+            body: json!({ "machine": null }),
+        });
+    };
+    let connected = match sessions {
+        // A hub with no registry keeps no sessions, so nothing is connected. That is the honest
+        // answer for the API-only listener: this process cannot reach an agent.
+        Some(sessions) => sessions.connected()?.iter().any(|id| id == &row.id),
+        None => false,
+    };
+    let state = match row.status.as_str() {
+        "pending" => "pending",
+        "quarantined" => "quarantined",
+        "revoked" => "revoked",
+        _ if connected => "active",
+        _ => "absent",
+    };
+    Ok(Answer {
+        status: 200,
+        body: json!({
+            "machine": {
+                "id": row.id,
+                "name": row.name,
+                "hostname": row.hostname,
+                "status": row.status,
+                "state": state,
+                "last_seen": row.last_seen,
+                // The window reads this over loopback, so the row for this host is this window's
+                // machine. It is stated rather than assumed by the reader of the answer.
+                "local": true,
+            },
+        }),
     })
 }
 

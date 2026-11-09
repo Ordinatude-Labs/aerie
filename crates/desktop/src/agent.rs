@@ -38,7 +38,52 @@ const RESTART_MAX_SECS: u64 = 60;
 #[derive(Clone)]
 pub struct Supervisor {
     stop: Arc<AtomicBool>,
-    message: Arc<std::sync::Mutex<String>>,
+    state: Arc<std::sync::Mutex<State>>,
+}
+
+/// What the supervisor is doing, which is the **reason** beside a machine the hub says is not there.
+///
+/// It is a state and not a sentence because the footer has to tell a claim from a reason: "the agent
+/// is connected" printed next to the hub's "absent" is the disagreement a person needs to see, and
+/// printing it as if it were the machine's state would be the footer lying in the agent's favour.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum State {
+    /// The supervisor thread has not got as far as the binary yet.
+    Starting,
+    /// Enrolling this machine with a one-time token.
+    Enrolling,
+    /// The agent holds a session and the supervisor is waiting for it.
+    Connected,
+    /// The agent is between sessions, waiting out the backoff before trying again.
+    Restarting {
+        /// The reason the last session ended, or empty when it simply exited.
+        reason: String,
+    },
+    /// The supervisor will not try again, and the reason says why.
+    Stopped(String),
+}
+
+impl State {
+    /// The sentence the footer shows when this is the reason a machine is absent or pending.
+    #[must_use]
+    pub fn message(&self) -> String {
+        match self {
+            Self::Starting => "waiting for the agent to start".to_owned(),
+            Self::Enrolling => "the agent is enrolling".to_owned(),
+            Self::Connected => "the agent says it is connected".to_owned(),
+            Self::Restarting { reason } if reason.is_empty() => {
+                "the agent is restarting".to_owned()
+            }
+            Self::Restarting { reason } => format!("the agent is restarting: {reason}"),
+            Self::Stopped(reason) => reason.clone(),
+        }
+    }
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self::Starting
+    }
 }
 
 impl Supervisor {
@@ -50,12 +95,22 @@ impl Supervisor {
         self.stop.store(true, Ordering::SeqCst);
     }
 
-    /// The last thing the supervisor has to say, or an empty string.
+    /// What the supervisor is doing.
     ///
-    /// The footer draws it: "enrolled as this-host" while it works, and the reason when it does not.
+    /// The footer uses it only as the reason beside the hub's own answer; the hub's machine row is
+    /// what says whether a tool call can run.
+    #[must_use]
+    pub fn state(&self) -> State {
+        self.state.lock().expect("the agent state").clone()
+    }
+
+    /// The last thing the supervisor has to say.
+    ///
+    /// Kept for the places that want one sentence: the agent's own words while it enrols, and the
+    /// reason it will not start.
     #[must_use]
     pub fn message(&self) -> String {
-        self.message.lock().expect("the agent message").clone()
+        self.state().message()
     }
 }
 
@@ -168,16 +223,16 @@ pub fn hub_url(agent_address: &str) -> String {
 /// before anything reads it.
 pub fn start(data_dir: &Path, agent_address: &str) -> Supervisor {
     let stop = Arc::new(AtomicBool::new(false));
-    let message = Arc::new(std::sync::Mutex::new(String::new()));
+    let state = Arc::new(std::sync::Mutex::new(State::Starting));
     let supervisor = Supervisor {
         stop: Arc::clone(&stop),
-        message: Arc::clone(&message),
+        state: Arc::clone(&state),
     };
     let dir = data_dir.to_path_buf();
     let address = agent_address.to_owned();
     std::thread::Builder::new()
         .name("aerie-agent-supervisor".to_owned())
-        .spawn(move || supervise(&dir, &address, &stop, &message))
+        .spawn(move || supervise(&dir, &address, &stop, &state))
         .ok();
     supervisor
 }
@@ -187,15 +242,15 @@ fn supervise(
     data_dir: &Path,
     agent_address: &str,
     stop: &AtomicBool,
-    message: &Arc<std::sync::Mutex<String>>,
+    state: &Arc<std::sync::Mutex<State>>,
 ) {
-    let say = |text: String| {
-        *message.lock().expect("the agent message") = text;
+    let say = |next: State| {
+        *state.lock().expect("the agent state") = next;
     };
     let binary = match binary() {
         Ok(binary) => binary,
         Err(error) => {
-            say(error.message().to_owned());
+            say(State::Stopped(error.message().to_owned()));
             return;
         }
     };
@@ -203,36 +258,39 @@ fn supervise(
     let config = match write_config(data_dir, &url) {
         Ok(config) => config,
         Err(error) => {
-            say(error.message().to_owned());
+            say(State::Stopped(error.message().to_owned()));
             return;
         }
     };
     let mut delay = RESTART_SECS;
     while !stop.load(Ordering::SeqCst) {
         if !enrolled(data_dir) {
-            say("enrolling this machine…".to_owned());
-            match enrol(&binary, &config, data_dir, &url) {
-                Ok(()) => say("this machine is enrolled".to_owned()),
-                Err(error) => {
-                    // A refused enrolment is not retried slowly: the token is single-use and the
-                    // reason it failed is what a person needs to read.
-                    say(error.message().to_owned());
-                    if stopped(stop, delay) {
-                        return;
-                    }
-                    delay = (delay * 2).min(RESTART_MAX_SECS);
-                    continue;
+            say(State::Enrolling);
+            if let Err(error) = enrol(&binary, &config, data_dir, &url) {
+                // A refused enrolment is not retried slowly: the token is single-use and the reason
+                // it failed is what a person needs to read. The state is set before the backoff, so
+                // the footer says "restarting" for the whole wait rather than claiming a session
+                // that is not there.
+                say(State::Restarting {
+                    reason: error.message().to_owned(),
+                });
+                if stopped(stop, delay) {
+                    return;
                 }
+                delay = (delay * 2).min(RESTART_MAX_SECS);
+                continue;
             }
         }
-        say("this machine is connected".to_owned());
-        match connect(&binary, &config, data_dir, stop) {
+        say(State::Connected);
+        let reason = match connect(&binary, &config, data_dir, stop) {
             Ok(()) => {
                 delay = RESTART_SECS;
-                say("the agent exited".to_owned());
+                String::new()
             }
-            Err(error) => say(error.message().to_owned()),
-        }
+            Err(error) => error.message().to_owned(),
+        };
+        // A quit is checked inside the backoff, so the window closes without waiting out a delay.
+        say(State::Restarting { reason });
         if stopped(stop, delay) {
             return;
         }

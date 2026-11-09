@@ -3838,6 +3838,9 @@ impl Cli {
                         // lives in the data directory.
                         data_dir: Some(data_dir.clone()),
                         pass_through,
+                        // This listener does not serve agents, so it has no sessions to
+                        // report: the window's machine read says nothing is connected.
+                        sessions: None,
                     },
                 )
                 .await
@@ -9463,9 +9466,13 @@ async fn serve(
     let local = listener
         .local_addr()
         .map_err(|e| AerieError::Storage(format!("listen address: {e}")))?;
+    // One registry for both listeners. The agent listener puts a machine in a slot when it connects;
+    // the API listener answers the window's `machine` read from the same slots, so "connected" in the
+    // footer and "connected" on the transport are one fact rather than two that can disagree.
+    let sessions = crate::session::SessionRegistry::new();
     let context = std::sync::Arc::new(crate::transport::HubContext {
         store: store.clone(),
-        registry: crate::session::SessionRegistry::new(),
+        registry: sessions.clone(),
         approval_public_key: approval
             .as_ref()
             .map(|key| key.public_key.clone())
@@ -9558,6 +9565,7 @@ async fn serve(
             requests_per_minute: API_REQUESTS_PER_MINUTE,
             data_dir: Some(data_dir.to_path_buf()),
             pass_through: false,
+            sessions: Some(sessions),
         };
         let config = api_config;
         tokio::spawn(async move {
