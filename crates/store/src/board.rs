@@ -378,9 +378,9 @@ pub async fn add_task(
 ///
 /// Returns [`AerieError::NotFound`] when no such task exists.
 pub async fn get(pool: &AnyPool, id: &str) -> Result<Task> {
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {TASK_COLUMNS} {TASK_JOINS} WHERE t.id = $1"
-    ))
+    )))
     .bind(id.trim())
     .fetch_optional(pool)
     .await?
@@ -394,9 +394,9 @@ pub async fn get(pool: &AnyPool, id: &str) -> Result<Task> {
 ///
 /// Returns [`AerieError::Storage`] when the rows cannot be read.
 pub async fn tasks(pool: &AnyPool, board: &str) -> Result<Vec<Task>> {
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {TASK_COLUMNS} {TASK_JOINS} WHERE t.board_id = $1 ORDER BY t.created_at, t.id"
-    ))
+    )))
     .bind(board.trim())
     .fetch_all(pool)
     .await?;
@@ -862,13 +862,13 @@ pub async fn open_tasks_not_owned_by(
     // The planner is named the way a caller knows it — a bot's name or its identifier — and the
     // owner column holds the identifier, so the comparison has to be against the resolved one.
     let planner = crate::bots::resolve(pool, planner).await?;
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {TASK_COLUMNS} {TASK_JOINS} \
          JOIN boards board ON board.id = t.board_id \
          WHERE board.squad_id = $1 AND t.state NOT IN ($3, $4) \
            AND (t.owner IS NULL OR t.owner <> $2) \
          ORDER BY t.created_at, t.id"
-    ))
+    )))
     .bind(squad.trim())
     .bind(&planner.id)
     .bind(DONE)

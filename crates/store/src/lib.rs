@@ -8,6 +8,11 @@
 //! - the encrypted secret store, with AES-256-GCM under a master key.
 //!
 //! Every function takes a pool. The caller decides the transaction boundary.
+//!
+//! SQL text is a literal or is assembled from compile-time constants only. sqlx
+//! 0.9 refuses a non-`'static` string from `query`, so where the store builds one
+//! from a column list or an internal table name it wraps it in
+//! [`sqlx::AssertSqlSafe`]; every value in those statements is still bound.
 
 #![cfg_attr(
     test,

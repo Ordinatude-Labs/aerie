@@ -4540,6 +4540,7 @@ notification channel, and where fuzzing runs — are decided in
 | 328 | A machine row said `active` and nothing was connected to it, so a task, a schedule, a webhook, or a bot's computer start could be sent to a machine whose agent had stopped: the work waited in a queue nobody read until the job timed out. | One definition, `crate::dispatch::targets`: a target is a row that says `active` **and** a session that holds the slot. The task dispatcher, the admin job queue, the bot-computer start and stop, the reconcile, and the assistant's tool turn all use it. An API listener with no registry says it cannot see sessions instead of guessing, and a trigger with no machine named sends an empty machine so the process that owns the sessions chooses. A task waits up to five seconds for a session that is reconnecting and then refuses in a sentence; a person's Start does not wait. `aerie-hub task dispatch` is a *person* naming one task and one machine, and queueing it for a machine whose agent is down is a thing operators do on purpose: the smoke run queues one and cancels it to prove a cancelled job never reached the machine, and it failed the first time this rule landed. So the explicit dispatch (`tasks::dispatch_explicitly`) skips the session requirement, still refuses a machine whose *row* says it may not work, warns in the log, and leaves the task `queued` where `task collect` keeps saying so. Everything automated — the scheduler, a task's children, the assistant's tools — keeps the strict rule. Proved by tests in `dispatch`, `tasks`, `admin`, and `workspace`, including the active-with-no-session case that failed before the change. | 7.49.282 |
 | 329 | A squad had no board a bot could claim from: §7.15's six assignment rules (one owner, a reassignment with a reason, a WIP limit per role, assignment never starting work, no done without evidence, only the owner completing, and a blocked task naming its blocker and unblock owner) were prose, and `profiles::collapse` refused with "there is no board to reassign from". | `boards`, `board_tasks`, and `board_reassignments` (migration `0118`; the task table is `board_tasks` because `tasks` belongs to the job table migration `0014`, and the lifecycle is `open`/`assigned`/`active`/`blocked`/`done`/`cancelled`, validated in code) and `crates/store/src/board.rs`, where each rule is a function with a test: `claim` and `assign` write one owner and one history row, an empty reason is refused, triggers refuse a rewritten history, `limit_for` reads `wip_limit.<role>` (default two) and `claim`/`start` refuse in a sentence naming the limit and the bot, `start` alone makes a task active, `complete` refuses no evidence and refuses anyone but the owner (with `verify` for a task that needs a reviewer), and `block` refuses an unnamed blocker or a non-bot unblock owner. `board_list` (R0) and `board_claim`/`board_update`/`board_assign` (R1) are in the catalogue and `risk_of`; none needs the gate, because the board is Aerie's own state and nothing is read from a role to decide a permission. `GET`/`POST /board` on the loopback prefix answer and write the squad's board, bounded by the `usage_profile.board` toggle (off hides it and refuses a write, deleting nothing), and the window draws a BOARD section from `paint_board`. `profiles::collapse` now refuses while an open task is not the planner's, naming the tasks, and succeeds once they are closed or reassigned. Evidence: store `a_claim_assigns_and_never_starts_the_work`, `a_reassignment_needs_a_reason_and_is_recorded_forever`, `a_claim_past_the_wip_limit_is_refused_naming_the_limit_and_the_bot`, `a_task_cannot_be_done_without_evidence`, `a_coordinator_cannot_complete_someone_elses_task_and_a_reviewer_must_confirm`, `a_blocked_task_names_its_blocker_and_an_owner_for_the_unblock`, `the_collapse_read_names_the_tasks_the_planner_does_not_own`, `collapsing_refuses_while_an_open_task_is_not_the_planners`; policy `every_tool_the_catalogue_offers_has_a_class_and_a_sentence`, `only_the_two_that_leave_the_box_need_a_person`; hub `the_board_tools_claim_start_and_leave_evidence_without_a_card`, `a_bot_that_is_not_the_owner_cannot_complete_a_board_task`, `every_offered_tool_names_itself_and_what_it_touches`, `the_read_answers_by_state_with_owner_and_evidence`, `the_profile_toggle_hides_the_board_and_refuses_a_write`, `a_post_adds_and_reports_a_task_and_a_write_needs_its_bot`, `an_unknown_action_and_an_unknown_squad_are_refused_by_name`; desktop `a_solo_installation_says_the_profile_hides_the_board`, `the_board_panel_reads_tasks_by_state_with_owner_and_evidence`. The Slint binding is compile-checked only and no automated test is claimed for it. | 7.49.283 |
 | 330 | A routine had no object of its own: the schedule engine could fire a job but nothing could fire the assistant with instructions, bound its spend, record what a run cost, or stop a routine that kept failing. | `routines` and `routine_runs` (migration `0119`), with the timing owned by the existing engine through `schedules.routine_id`; the scheduler calls `routine::fire` instead of creating a task. Read-only by default: five read tools offered and every other name refused; a declared write runs the ordinary catalogue through the same `Gate` a turn uses. `tools::Asker` now returns the provider's usage, so the cap is priced by `prices::cost_micros` and an unpriced model refuses the run instead of running uncapped. Every run has the key `<routine id>:<planned time>` and a record of start, end, tokens, cost, actions, and result. Missing windows are skipped by the engine's `skip` policy. Two consecutive failures pause the schedule row and write `routine.paused_after_failures` plus the local `notification` row, the existing path. Output goes to the bot's workspace (temp file then rename) and one `inform` message to `human`. `aerie-hub routine add/list/pause/resume/run-now/runs`; `GET`/`POST /routines` for the panel, with the `routines` toggle returning no rows and the sentence saying the profile hides them. Evidence: store `a_routine_is_a_prompt_a_scope_a_schedule_and_a_cap`, `a_routine_without_a_prompt_or_a_cap_is_refused_and_named`, `two_routines_with_one_name_are_refused_by_name`, `one_window_starts_one_run_whatever_the_tick_count`, `a_run_records_its_tokens_its_cost_and_its_result`, `two_failures_in_a_row_are_counted_and_a_success_clears_them`, `pause_and_resume_move_the_engine_row_and_run_now_makes_it_due`, `removing_a_routine_removes_its_runs_and_its_timing_row`; hub `a_read_only_routine_is_offered_only_read_tools`, `a_read_only_executor_refuses_a_write_before_the_machine_is_asked`, `a_cap_stops_the_call_that_would_pass_it_and_says_the_numbers`, `a_routine_with_no_machine_fails_its_run_and_records_why`, `the_same_window_is_not_fired_twice`, `two_failures_in_a_row_pause_the_routine_and_alert_the_person`, `the_window_route_is_governed_by_the_profile_toggle_and_serves_the_three_actions`, `an_undeclared_write_is_named_in_the_instructions_and_a_declared_one_is_quoted`, `a_long_result_is_cut_on_a_character_boundary`, scheduler `a_routine_timing_row_fires_the_assistant_and_not_a_task`. The Slint binding is compile-checked only; no automated test is claimed for it, and no test drives a real provider to check the token total end to end. | 7.49.284 |
+| 331 | The SQLite bundled into every hub binary still carried RUSTSEC-2026-0459 (CVE-2026-119375, SQLite before 3.54.0) on sqlx 0.8, and issue #66 wanted the 0.9 upgrade to remove the ignore rather than keep arguing it down. | `Cargo.toml` moves sqlx 0.8 to 0.9.0 with the same features; 0.9 requires `SqlSafeStr`, so the 54 statements the store assembles from compile-time constants (column lists and internal table names, every value bound) are wrapped in `sqlx::AssertSqlSafe` with no SQL text or parameter changed; `Migrator` gains its new `table_name`/`create_schemas` defaults in the upgrade test; `libsqlite3-sys` moves 0.30.1 to 0.37.0 (SQLite 3.46.0 to 3.51.3). **The advisory is not closed:** sqlx-sqlite 0.9.0 requires `libsqlite3-sys >=0.30.1, <0.38.0`, and 0.37 and 0.38 bundle SQLite before 3.54.0; the patched 0.39.0 is only reachable from sqlx `main` (#4502) and no 0.9.1 exists, so `.cargo/audit.toml` keeps the RUSTSEC-2026-0459 ignore and `cargo audit` is green because of it. Evidence: store `migrations_run_once`, `a_file_store_reopens_without_error`, `an_existing_owner_survives_the_account_migration`, `the_two_dialects_have_the_same_catalogue`, `both_dialects_ship_the_same_migrations`, `every_connection_gets_the_pragmas`, `foreign_keys_are_on`, `two_threads_can_open_one_fresh_database`; `scripts/sqlite-to-postgres.py --check`; the full workspace suite. §7.49.285. **And it did not close the advisory:** sqlx-sqlite 0.9.0 requires `libsqlite3-sys >=0.30.1, <0.38.0`, so the newest reachable crate is 0.37.0 with SQLite 3.51.3 — before the patched 3.54.0 that needs 0.39. Linking the system SQLite is not a way out on this machine either (3.45.1, older than the bundled copy). The ignore in `.cargo/audit.toml` therefore stays, with its rationale corrected to say so, and it also lost the `rsa` entry the upgrade made dead: sqlx 0.9 drops `rsa` entirely. | 7.49.285 |
 
 | 263 | A provider's 404 reached the person as `{"detail":"Not Found"}` under their own prompt. | The window read only the OpenAI error shape and printed anything else whole, so a base URL that was missing its prefix produced a body with no sentence in it. Refusals are read by field name, bounded, and a 404 says that a provider's base URL usually ends in /v1. | 7.49.245 |
 | 264 | A peer could be paired by a tailnet address, which stops working when the machine is replaced. | `peer pair` accepted any endpoint, so a peer's identity was an address that Tailscale reassigns. It now requires https and a MagicDNS name, refuses address literals, and checks the name is inside the team's tailnet when one is recorded. | 7.49.245 |
@@ -12271,6 +12272,56 @@ The conversation is named by the client and the hub has no other name for it: th
 **What the evidence is.** The route has a test that queues two messages, lists them, steers one and reads the state back, and is refused with the two action names when it asks for an action that does not exist. The window's half is compile-checked and its logic is the store's tested logic: there is no automated test for a Slint property, and this build does not claim one. Driving a real window to look at a badge is not evidence that the badge is right; it is a test of the person's patience. The meter's arithmetic is `context`'s, which is tested.
 
 
+#### 7.49.285 The SQLite we ship moved, and not far enough
+
+Issue [#66](https://github.com/Ordinatude-Labs/aerie/issues/66) is the upgrade §7.49.281 deferred: sqlx
+0.8 to 0.9, the release that was supposed to bring `libsqlite3-sys` 0.39 and SQLite 3.54 and close
+RUSTSEC-2026-0459. The upgrade is done. **The advisory is not closed**, and the reason is in the
+dependency, not in this tree.
+
+**What changed.** `Cargo.toml` moves `sqlx` from 0.8 to 0.9 with the same feature list. 0.9 splits the
+SQLite feature into `sqlite-bundled` and `sqlite-unbundled` but keeps `sqlite` itself, so nothing the
+workspace names was renamed. Three API changes reached the code:
+
+- `sqlx::query` now takes `impl SqlSafeStr`, which is implemented for `&'static str` and for nothing
+  else that could hold interpolated data. The store builds 54 statements with `format!` from
+  **compile-time constants only** — the column lists (`TASK_COLUMNS`, `COLUMNS`, `SELECT`), and table
+  names passed by internal callers (`policy_bundles`, `prompt_bundles`). Every value is bound. Each of
+  those 54 call sites is wrapped in `sqlx::AssertSqlSafe`, which is the one intended way to pass an
+  owned `String`; no SQL text was rewritten, no parameter moved, and no `SELECT` changed its rows.
+- `sqlx::migrate::Migrator` gained `table_name` and `create_schemas`. Only the upgrade test in
+  `crates/store/src/pool.rs` constructs a migrator by hand (to stop before `0056`); it uses the
+  defaults, `_sqlx_migrations` and no schemas. The `migrate!` macros are untouched.
+- `libsqlite3-sys` moves from 0.30.1 to **0.37.0**, the highest version 0.9.0 accepts: bundled SQLite
+  goes from 3.46.0 to 3.51.3.
+
+**Why 0.37 is not the fix.** `sqlx-sqlite` 0.9.0 declares
+`libsqlite3-sys = ">=0.30.1, <0.38.0"`. The advisory's patched release is **0.39.0**, which bundles
+SQLite 3.54.0; 0.37.0 bundles 3.51.3 and 0.38.2 bundles 3.53.2, both of them before 3.54.0. Asking for
+the patched version is refused by the resolver, not by Aerie:
+`cargo update -p libsqlite3-sys --precise 0.39.0` fails with "failed to select a version for the
+requirement `libsqlite3-sys = ">=0.30.1, <0.38.0"`". Upstream widened the bound to `<0.40.0` in
+[#4502](https://github.com/launchbadge/sqlx/pull/4502), but that commit is on `main`, and there is no
+0.9.1 on crates.io. `[patch.crates-io]` cannot bridge it either: a patch must satisfy the version
+requirement it replaces.
+
+**What that means for `.cargo/audit.toml`.** The RUSTSEC-2026-0459 entry **stays**, with its
+reachability argument. `cargo audit` is green because the ignore is there, not because the shipped
+SQLite is patched, and saying otherwise would be the claim this section exists to prevent. The ignore
+is still dated and still removable; it now names the bound as the thing that removes it.
+
+**What is proved.** The store opens a fresh file, applies every migration, and reopens it without
+applying one twice (`migrations_run_once`, `a_file_store_reopens_without_error`); the upgrade test
+still walks a database from before `0056` to the head with its owner intact
+(`an_existing_owner_survives_the_account_migration`); two threads on one fresh file still meet the
+process-wide migration mutex (`crates/store/tests/two_openers.rs`); the two dialects still have one
+catalogue (`the_two_dialects_have_the_same_catalogue`, `both_dialects_ship_the_same_migrations`, and
+`scripts/sqlite-to-postgres.py --check`); and the full workspace suite passes against SQLite 3.51.3.
+
+**What closes it.** A sqlx point release that admits `libsqlite3-sys` 0.39, or a pinned revision of
+that upstream commit with the reviewer's agreement. Then the version bump, the removal of the
+RUSTSEC-2026-0459 entry, and a dated line here saying the copy in the binaries is the patched one.
+
 #### 7.49.284 A routine is a prompt, not a cron line
 
 The Phase 7 track's third slice is routines, and the first thing it discovered is that a routine is
@@ -12466,9 +12517,15 @@ feature turning on `bundled`, so the SQLite in every hub binary is the one in th
 a reason to say "not our dependency".
 
 **The patched library is out of reach without a major bump.** sqlx 0.8 pins `libsqlite3-sys ^0.30`;
-patch `0.39` is what bundles SQLite 3.54.1 and it arrives with sqlx 0.9, which declares Rust 1.94 against
-this tree's 1.99. So the fix is a store-wide `Any` migration and a slice of its own, not a line in this
-one: issue [#66](https://github.com/Ordinatude-Labs/aerie/issues/66).
+patch `0.39` is what bundles SQLite 3.54.1 and it needs a newer sqlx, which declares Rust 1.94 against
+this tree's 1.99. So the fix is a store-wide migration and a slice of its own, not a line in this one:
+issue [#66](https://github.com/Ordinatude-Labs/aerie/issues/66).
+
+**Update, later on 2026-11-09: the bump landed and the advisory is still open.** §7.49.285 takes sqlx to
+0.9 and proves that 0.9.0 requires `libsqlite3-sys >=0.30.1, <0.38.0`, so the newest reachable crate is
+0.37.0 with SQLite 3.51.3 — better than 0.30.1's, and still before the patched 3.54.0. Upstream has
+widened the bound to `<0.40.0` on `main` with no 0.9.1 released. What closed today is the `rsa` advisory,
+which sqlx 0.9 dropped entirely; what did not is this one.
 
 **What is done now, and it is an argument rather than a shrug.** The advisory is ignored in
 `.cargo/audit.toml` with its reachability written out: the crafted pair has to be written into the
@@ -12481,6 +12538,11 @@ carries it.
 **This is the owner's call, not the engineer's.** The ignore is visible, dated, and removable; if the risk
 is not worth carrying for the length of an sqlx migration, the migration moves up the queue. That is
 recorded here so the decision is a decision and not a default.
+
+**2026-11-09 — the upgrade landed; the advisory did not close.** sqlx is now 0.9.0 (§7.49.285). This
+section's premise that 0.9 brings `libsqlite3-s` 0.39 was wrong: 0.9.0 admits only `>=0.30.1, <0.38.0`,
+so the binaries bundle SQLite 3.51.3 and the RUSTSEC-2026-0459 ignore above still applies. The release
+that admits the patched 0.39 has not been cut.
 
 #### 7.49.280 Two openers, one fresh database
 

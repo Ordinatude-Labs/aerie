@@ -189,9 +189,11 @@ pub async fn add(pool: &AnyPool, name: &str, model: &str, instructions: &str) ->
 ///
 /// Returns [`AerieError::Storage`] when the rows cannot be read.
 pub async fn list(pool: &AnyPool) -> Result<Vec<Bot>> {
-    let rows = sqlx::query(&format!("SELECT {COLUMNS} FROM bots ORDER BY name, id"))
-        .fetch_all(pool)
-        .await?;
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM bots ORDER BY name, id"
+    )))
+    .fetch_all(pool)
+    .await?;
     Ok(rows.iter().map(row_to_bot).collect())
 }
 
@@ -202,9 +204,9 @@ pub async fn list(pool: &AnyPool) -> Result<Vec<Bot>> {
 /// Returns [`AerieError::NotFound`] when no such bot exists.
 pub async fn resolve(pool: &AnyPool, name_or_id: &str) -> Result<Bot> {
     let name_or_id = name_or_id.trim();
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM bots WHERE name = $1 OR id = $1"
-    ))
+    )))
     .bind(name_or_id)
     .fetch_optional(pool)
     .await?
@@ -728,9 +730,9 @@ pub async fn set_color(pool: &AnyPool, name: &str, color: &str) -> Result<()> {
 ///
 /// Returns [`AerieError::Storage`] when the rows cannot be read.
 pub async fn awake_computers(pool: &AnyPool) -> Result<Vec<Bot>> {
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM bots WHERE computer_state = 'awake' ORDER BY name"
-    ))
+    )))
     .fetch_all(pool)
     .await?;
     Ok(rows.iter().map(row_to_bot).collect())
@@ -746,9 +748,9 @@ pub async fn awake_computers(pool: &AnyPool) -> Result<Vec<Bot>> {
 ///
 /// Returns [`AerieError::Storage`] when the rows cannot be read.
 pub async fn starting_computers(pool: &AnyPool) -> Result<Vec<Bot>> {
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM bots WHERE computer_state = 'starting' ORDER BY name"
-    ))
+    )))
     .fetch_all(pool)
     .await?;
     Ok(rows.iter().map(row_to_bot).collect())
@@ -847,9 +849,9 @@ pub async fn set_enabled(pool: &AnyPool, name: &str, enabled: bool) -> Result<()
 ///
 /// Returns [`AerieError::Storage`] when the row cannot be read or written.
 pub async fn default_bot(pool: &AnyPool) -> Result<Bot> {
-    let existing = sqlx::query(&format!(
+    let existing = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM bots ORDER BY created_at, id LIMIT 1"
-    ))
+    )))
     .fetch_optional(pool)
     .await?;
     if let Some(row) = existing {

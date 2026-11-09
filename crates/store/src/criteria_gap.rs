@@ -119,9 +119,9 @@ fn proposal_from_row(row: &sqlx::any::AnyRow) -> Result<Proposal> {
 
 /// Reads one proposal inside a transaction.
 async fn proposal_in_tx(tx: &mut Transaction<'_, Any>, id: &str) -> Result<Proposal> {
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM ac_gap_proposal WHERE id = $1"
-    ))
+    )))
     .bind(id)
     .fetch_optional(&mut **tx)
     .await?;
@@ -405,10 +405,10 @@ fn decide_by<'a>(proposal_id: &str, decided_by: &'a str) -> Result<&'a str> {
 ///
 /// Returns [`AerieError::Storage`] when the query fails.
 pub async fn open_proposals(pool: &AnyPool, project: &str) -> Result<Vec<Proposal>> {
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM ac_gap_proposal WHERE project = $1 AND state = $2 \
          ORDER BY created_at ASC, id ASC"
-    ))
+    )))
     .bind(project)
     .bind(State::Open.as_str())
     .fetch_all(pool)
@@ -424,9 +424,9 @@ pub async fn open_proposals(pool: &AnyPool, project: &str) -> Result<Vec<Proposa
 /// [`AerieError::Integrity`] when a stored state is not one that the schema
 /// allows.
 pub async fn get(pool: &AnyPool, id: &str) -> Result<Option<Proposal>> {
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM ac_gap_proposal WHERE id = $1"
-    ))
+    )))
     .bind(id)
     .fetch_optional(pool)
     .await?;
