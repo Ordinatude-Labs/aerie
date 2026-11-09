@@ -4537,6 +4537,7 @@ notification channel, and where fuzzing runs — are decided in
 | 325 | The installation had no usage profile, no feature toggles, no role on a bot, no order for the bots a squad profile names, and no cap on squads: the question §7.15 opens with could be asked and not stored, and a profile could not be changed without a second way to write a bot row. | `usage_profile` (migration `0117`): one row, a column per toggle, the profile validated in code; `bots.role`, validated in code with §7.15's aliases stored as the role; `squads` and `squad_cap`, the cap enforced count-and-insert in one statement with a refusal naming it. `profiles::apply` creates a profile's bots through `bots::add`, idempotent on name, never overwriting a role or instructions a person changed, and never deleting a bot it does not name — the answer returns `kept` and says so. Solo creates no second bot; it names the installation's own assistant. `promote` turns squads and the board on and renames nothing; `collapse` refuses because there is no board to reassign from. The wizard gained a third step (default Solo), the first-run body carries the answer and `setup::check` validates it, and Settings gained the four answers and six switches. The squads toggle governs the bots column and the phone picker; routines governs the schedule list; board, shared workspace, lab, and integrations are stored and hide nothing, because no such surface exists. Evidence: store `a_fresh_installation_is_solo_with_every_optional_surface_off`, `a_named_profile_sets_its_toggles_and_custom_keeps_them`, `a_toggle_set_that_matches_a_template_keeps_that_profiles_name`, `an_unknown_profile_is_refused_and_names_the_answers`, `solo_is_one_planner_and_creates_no_second_bot`, `a_small_team_creates_an_implementer_and_a_verifier_once`, `a_release_squad_creates_the_roles_seven_fifteen_lists`, `changing_the_profile_keeps_the_bots_it_does_not_name`, `a_bots_own_role_and_instructions_are_not_overwritten_by_the_profile`, `a_role_is_a_label_and_an_unknown_one_is_refused`, `promoting_turns_the_squad_surfaces_on_and_renames_nothing`, `collapsing_refuses_because_there_is_no_board_to_reassign_from`, `a_person_can_have_three_squads_and_the_fourth_is_refused`, `the_cap_is_per_person`, `raising_the_cap_allows_the_fourth`, `a_squad_with_a_name_this_person_used_is_refused_by_name`; hub `a_fresh_hub_answers_solo_and_offers_the_four_profiles`, `applying_small_team_creates_two_bots_and_says_so`, `changing_the_profile_does_not_delete_the_bots_it_does_not_name`, `custom_stores_the_toggles_it_was_given_and_keeps_the_others`, `an_unknown_profile_is_refused_and_named`, `the_first_run_records_how_the_person_works_and_creates_the_bots_it_names`, `an_unknown_profile_is_refused_before_the_owner_is_written`; desktop `the_first_run_answer_sets_the_bots_and_settings_can_change_it`. The Slint binding is compile-checked only and no automated test is claimed for it. | 7.49.278 |
 | 326 | Two `Store::open` calls on one fresh SQLite file corrupt the migration bookkeeping: both read an empty `_sqlx_migrations`, both apply migration 1, and the loser exits with "table users already exists" — or blocks the other for its whole busy timeout. The window makes it ordinary, because it starts its hub on a thread and opens the same store from its own helpers. | A process-wide mutex around a file store's open-and-migrate in `crates/store/src/pool.rs`, covering the connect as well as the migration. In-memory stores and PostgreSQL are untouched, because neither can race the same way. `crates/store/tests/two_openers.rs` is the race as a test. Two *processes* meeting at the same instant are still not serialized, and `ADR 0014` says so. | 7.49.280 |
 | 327 | `cargo audit` failed the gate on RUSTSEC-2026-0459: the SQLite bundled through sqlx's `libsqlite3-sys` 0.30.1 is older than 3.54.0, and a crafted database plus `-wal` pair can make queries return stale process memory. Aerie ships that copy. | The patched library arrives with sqlx 0.9, which is a store-wide `Any` migration (issue [#66](https://github.com/Ordinatude-Labs/aerie/issues/66)), so the advisory is ignored with its reachability written out in `.cargo/audit.toml`: the crafted pair must be written into the operator's own data directory, where an attacker can already rewrite the store and the chain. The ignore is dated, names the upgrade as the fix, and is the owner's call to keep or lift. | 7.49.281 |
+| 328 | A machine row said `active` and nothing was connected to it, so a task, a schedule, a webhook, or a bot's computer start could be sent to a machine whose agent had stopped: the work waited in a queue nobody read until the job timed out. | One definition, `crate::dispatch``::targets`: a target is a row that says `active` **and** a session that holds the slot. The task dispatcher, the admin job queue, the bot-computer start and stop, the reconcile, and the assistant's tool turn all use it. An API listener with no registry says it cannot see sessions instead of guessing, and a trigger with no machine named sends an empty machine so the process that owns the sessions chooses. A task waits up to five seconds for a session that is reconnecting and then refuses in a sentence; a person's Start does not wait. Proved by tests in `dispatch`, `tasks`, `admin`, and `workspace`, including the active-with-no-session case that failed before the change. | 7.49.282 |
 | 263 | A provider's 404 reached the person as `{"detail":"Not Found"}` under their own prompt. | The window read only the OpenAI error shape and printed anything else whole, so a base URL that was missing its prefix produced a body with no sentence in it. Refusals are read by field name, bounded, and a 404 says that a provider's base URL usually ends in /v1. | 7.49.245 |
 | 264 | A peer could be paired by a tailnet address, which stops working when the machine is replaced. | `peer pair` accepted any endpoint, so a peer's identity was an address that Tailscale reassigns. It now requires https and a MagicDNS name, refuses address literals, and checks the name is inside the team's tailnet when one is recorded. | 7.49.245 |
 | 259 | Bots had no row and no surface, so the window's navigation was a set of tabs and a persona could not be named. | The product could not express "a different assistant" and nothing could be listed. `bots` is now a table with a name, a model (empty means the router chooses), instructions, and a switch, read and written from the window and from `aerie-hub bot`. | 7.49.242 |
@@ -4545,6 +4546,49 @@ notification channel, and where fuzzing runs — are decided in
 | 257 | The router opened a provider's credential with the file-only key loader, so an installation whose key is in the platform credential store could route nothing. | Every chat request on such a machine failed with "no master key" while the key was present and working. `route::choose` now resolves the method the installation uses (`secrets::sealer_for`), which is what ADR 0033 requires of every reader of a sealed value. | 7.49.241 |
 | 258 | The Secrets surface told a person to run `aerie-hub secrets add`, which is not a command. | The subcommand is `secret`, singular, and the sentence was the only instruction on an empty surface: a person copied it, was refused, and had nothing else to go on. It names the command with its required options, and `scripts/check-doc-commands.py` now compares every command in a guide or a surface with the binary's own list. | 7.49.241 |
 | 256 | The desktop's new test files named `aerie_store::keystore` unconditionally. | A mobile build passes `--no-default-features`, and that configuration then did not compile: the tests, not the product, made the feature mandatory. They now compile both ways, and the gate runs the store's keystore tests under the feature. | 7.49.198 |
+
+| 319 | A bot could act on its machine and could not say anything to another bot or to the person except through the window: §7.26 specified an envelope and nothing stored one. | `mailbox_messages` (migration `0116`) and `crates/store/src/mailbox.rs`: the §7.26 envelope, idempotent on the sender's `message_id`, with `origin` set by the hub and never by the sender. `send_message` (R1, through the gate) and `read_messages` (R0) are in the catalogue and the risk table. Direct bot-to-bot, notify-the-person, and a human relay whose origin stays `human`; **no squad, role, or broadcast**, because squads do not exist (ADR 0028). A body over 8192 bytes or carrying a secret is refused in a sentence, never truncated. The window's right column lists the selected bot's mailbox and `GET /messages` answers it over loopback with no key. | 7.49.272 |
+
+| 322 | Start on a bot's computer wrote `starting` and asked nobody: the admin protocol had no container request, no container was ever run, nothing wrote `awake`, and the window showed "starting" forever. | The lifecycle is a request and an answer: `container_start`/`container_stop`/`container_check` in the admin protocol and `container.start`/`container.stop`/`container.check` to the agent, answered with the container id or a sentence. The agent reuses `container::launch`, so the workspace, the image allowlist and the network policy are exactly a job's. `awake` is written only with a running container; a refusal writes `stopped` and the panel shows the machine's words. A stop writes `stopped` after the machine confirms; a hub start reconciles stale `awake` rows to `stopped` and unanswered `starting` rows to `asleep`. Proved by four hub tests over a fake admin socket and `scripts/container-lifecycle.sh` (a real container started, inspected and stopped). Issue [#58](https://github.com/Ordinatude-Labs/aerie/issues/58). | 7.49.275 |
+| 324 | The footer reported the **supervisor's** sentence, so it said a machine was "connected" whenever the agent process was up — including when the hub had no session and a tool call had nowhere to run. There was also no test that the agent is restarted after it dies or that a stop leaves it stopped. | The footer reads the hub's machine row: `GET /window/machine` answers the row for this host with `name`, `status`, a derived `state` (`active` / `pending` / `absent`, or `quarantined`/`revoked`), and `last_seen`. The state counts the live session, so `SessionRegistry` became a clonable handle shared by the agent and API listeners and `api::Options` carries it; a row that says `active` with nothing connected reads `absent`. `agent::State` makes the supervisor an enum and it is drawn only as the reason beside a non-active machine, and the state is set before the backoff so "restarting" is true for the whole wait. Proved by a hub unit test (absent, active with a session, absent again, null) and four tests in `crates/desktop/tests/local_machine.rs` through a real embedded hub and agent, including a restart after `kill -9` and a stop that stays stopped. The Slint binding is compile-checked; the sentence is a pure function with its own tests. | 7.49.277 |
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 #### 7.49.3 Rules a later phase must not undo
 
@@ -12223,6 +12267,7 @@ The conversation is named by the client and the hub has no other name for it: th
 
 **What the evidence is.** The route has a test that queues two messages, lists them, steers one and reads the state back, and is refused with the two action names when it asks for an action that does not exist. The window's half is compile-checked and its logic is the store's tested logic: there is no automated test for a Slint property, and this build does not claim one. Driving a real window to look at a badge is not evidence that the badge is right; it is a test of the person's patience. The meter's arithmetic is `context`'s, which is tested.
 
+
 #### 7.49.281 An advisory in the SQLite we ship
 
 `cargo audit` in the gate turned red on 2026-11-09 against a dependency nobody here had changed:
@@ -12250,6 +12295,47 @@ carries it.
 **This is the owner's call, not the engineer's.** The ignore is visible, dated, and removable; if the risk
 is not worth carrying for the length of an sqlx migration, the migration moves up the queue. That is
 recorded here so the decision is a decision and not a default.
+
+#### 7.49.282 A machine that can take work
+
+The machine line learned the difference between a row and a session in §7.49.277, and the rest of the hub
+did not. `active_machine` and `active_machines` in `workspace.rs`, the task dispatcher, the admin job
+queue, and the trigger sources all chose a machine by `machines.status = 'active'` alone. A row is a
+decision — enrolled, quarantined, revoked — and a session is the fact that an agent is connected now. A
+supervisor normally restores a stopped agent within seconds, which is why nobody had seen the
+consequence; with the agent deliberately stopped, a job was queued to a socket with nothing behind it and
+waited out its own timeout, and a bot's computer start was asked for on a machine that could not answer.
+
+**One definition.** `crate::dispatch::targets` is the only place that answers the question: a machine can
+take work when its row says `active` **and** a live session holds its slot. `active_machine`,
+`active_machines`, the task dispatcher's first-machine choice, the admin queue, the bot's computer start
+and stop, the reconcile, and the assistant's tool turn all call it. A quarantined row with a session is
+still not a target: the decision outranks the connection, and the order is stated in the function rather
+than left to each caller.
+
+**A hub that cannot see sessions says so.** `api::Options` already carried the registry for the footer; a
+standalone API listener does not have one. `dispatch::targets` returns a `Config` error naming that cause
+instead of reading `active` as though it meant connected, and a trigger that names no machine sends an
+empty machine to the admin channel, so the process that owns the registry makes the choice. The admin
+queue gained that empty-machine form for the same reason: a CLI, a webhook in an API-only listener, and a
+schedule all have one place to ask and no second guess to keep in step.
+
+**Wait, then refuse.** Refusing at the first empty registry would break a real workflow: the supervisor
+reconnects a stopped agent, and a schedule or webhook that failed every time one reconnected would be
+flakier than the machine. A task and a named job therefore wait up to `RECONNECT_GRACE` (five seconds,
+the supervisor's normal window) and then refuse with the fact that was missing — `machine <id> is enrolled
+and active, but no agent is connected to it; start the agent on <id> and try again`, or `no machine is
+connected to this hub; start an agent on a machine first`. A person's Start does not wait: the window can
+ask again, and the refusal is the actionable answer instead of five seconds of silence. The predicate in
+both cases is the same function.
+
+**What was proved.** `dispatch` tests show an `active` row with no session is not a target (the case that
+failed before the change: run against the old status-only filter, the test reports the `MachineRow` as a
+target), a session makes it one, a quarantined row with a session is still not one, and a hub with no
+registry says so. `tasks` adds the active-but-disconnected refusal, the unnamed dispatch skipping the
+disconnected row, and a returning session that is waited for. `workspace` proves a Start on the only,
+active, disconnected machine is refused in the sentence and writes nothing. `admin` proves a job for such
+a machine writes no job row. All 631 hub tests pass.
 
 #### 7.49.280 Two openers, one fresh database
 
@@ -12348,7 +12434,6 @@ assignment, the supervisor role actually held by a promoted planner, reassignmen
 routines objects, the shared workspace surface, lab locks, connectors, an administrator hiding a
 profile from the wizard, and a window control for the cap and for promote/collapse. Each of them needs
 the board or the surface to exist before a rule about it can be more than a sentence.
-
 #### 7.49.277 What the footer is actually saying
 
 The machine line reported the **supervisor's** sentence. `crates/desktop/src/agent.rs` keeps

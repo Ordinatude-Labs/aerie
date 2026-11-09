@@ -172,32 +172,25 @@ pub async fn handle(
         return refuse(pool, &trigger, Refusal::Replay).await;
     }
 
-    act(data_dir, pool, &trigger, &event_id, now, Refusal::Gate).await
+    act(data_dir, pool, &trigger, &event_id, now).await
 }
 
 /// Queues the trigger's command and records what happened.
 ///
 /// Both a signed webhook and an API ping end here, so the gate, the audit rows, and
-/// the answers are one implementation. `when_no_machine` is the refusal a caller
-/// gets when there is no machine to run on: the two entry points name it
-/// differently, because a webhook is signed and a ping is authenticated.
+/// the answers are one implementation.
 async fn act(
     data_dir: &Path,
     pool: &sqlx::AnyPool,
     trigger: &aerie_store::triggers::Trigger,
     event_id: &str,
     now: i64,
-    when_no_machine: Refusal,
 ) -> Result<Outcome> {
-    // The trigger may name no machine, and `queue` needs one. The first active
-    // machine stands in, which is the rule `task dispatch` uses.
-    let machine = match trigger.machine_id.clone() {
-        Some(machine) => Some(machine),
-        None => first_active(pool).await?,
-    };
-    let Some(machine) = machine else {
-        return Ok(Outcome::Refused(when_no_machine));
-    };
+    // A trigger may name no machine. This process may not have the session registry — a standalone
+    // API listener does not — so it does not choose from the rows; an empty machine asks the admin
+    // channel, which runs in the process that owns the sessions, to pick the first machine that can
+    // take work. The gate and the explanation are then in one place instead of two guesses.
+    let machine = trigger.machine_id.clone().unwrap_or_default();
     let request = crate::admin::Request::Run {
         machine,
         argv: trigger.argv.clone(),
@@ -331,7 +324,7 @@ pub async fn fire_event(
             }),
         )
         .await;
-        match act(data_dir, pool, &trigger, &event_id, now, Refusal::Gate).await {
+        match act(data_dir, pool, &trigger, &event_id, now).await {
             Ok(Outcome::Accepted) => {
                 tracing::info!(trigger = %trigger.name, event, machine, "an event trigger started work")
             }
@@ -489,7 +482,7 @@ pub async fn poll_once(
             }),
         )
         .await?;
-        match act(data_dir, pool, trigger, &event_id, now, Refusal::Gate).await {
+        match act(data_dir, pool, trigger, &event_id, now).await {
             Ok(Outcome::Accepted) => {
                 tracing::info!(trigger = %trigger.name, event = %event_id, "a connector started work")
             }
@@ -729,15 +722,6 @@ fn cursor_of(body: &serde_json::Value, path: &str) -> Option<String> {
 /// How long one machine event is remembered, so a flapping machine is coalesced.
 pub const EVENT_WINDOW_SECS: i64 = 60;
 
-/// Returns the identifier of the first active machine.
-async fn first_active(pool: &sqlx::AnyPool) -> Result<Option<String>> {
-    Ok(aerie_store::jobs::list_machines(pool)
-        .await?
-        .into_iter()
-        .find(|row| row.status == "active")
-        .map(|row| row.id))
-}
-
 /// The path prefix of an API ping.
 pub const PING_PREFIX: &str = "/ping/";
 
@@ -805,7 +789,7 @@ pub async fn ping(
         }),
     )
     .await?;
-    act(data_dir, pool, &trigger, &event_id, now, Refusal::Gate).await
+    act(data_dir, pool, &trigger, &event_id, now).await
 }
 
 /// What the shared body checks decided.

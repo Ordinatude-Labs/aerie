@@ -44,8 +44,12 @@ const MAX_REQUEST: usize = 4 * 1024 * 1024;
 #[serde(tag = "request", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     /// Queue a job on a machine.
+    ///
+    /// An empty `machine` asks the process that owns the sessions to choose the first machine that
+    /// can take work. That is the form a trigger or a CLI uses when it cannot see the registry
+    /// itself: the choice is made where the answer exists instead of guessed from a row's status.
     Run {
-        /// The machine identifier.
+        /// The machine identifier, or empty to let the hub choose a connected machine.
         machine: String,
         /// The argument vector.
         argv: Vec<String>,
@@ -1416,11 +1420,15 @@ async fn known_machine(context: &Arc<HubContext>, machine: &str) -> Result<Machi
 
 /// Returns a machine that may serve a request, or refuses with its state.
 ///
-/// A job is refused for a machine that is not active, and so is a file read, a
-/// file write, and a terminal: quarantining a machine and then reading its files
-/// would make the quarantine a label. Fleet operations use [`known_machine`],
-/// because an operator must be able to see and release a machine whatever state it
-/// is in.
+/// A job is refused for a machine that is not active, and so is a file read, a file write, and a
+/// terminal: quarantining a machine and then reading its files would make the quarantine a label.
+/// Fleet operations use [`known_machine`], because an operator must be able to see and release a
+/// machine whatever state it is in.
+///
+/// The row's `active` is a decision and not a connection. A request that names a machine goes to that
+/// machine's session, so this also asks the registry: an active row with no session is refused here,
+/// in a sentence that names the reason, rather than one layer down as "no open session" after the
+/// gate has already been asked to approve the work.
 async fn active_machine(context: &Arc<HubContext>, machine: &str) -> Result<MachineId> {
     let machine_id = known_machine(context, machine).await?;
     let status =
@@ -1428,6 +1436,11 @@ async fn active_machine(context: &Arc<HubContext>, machine: &str) -> Result<Mach
     if status != "active" {
         return Err(AerieError::PolicyDenied(format!(
             "machine {machine_id} is {status}; it serves no request until it is active"
+        )));
+    }
+    if !context.registry.is_connected(&machine_id.to_string())? {
+        return Err(AerieError::PolicyDenied(crate::dispatch::no_session(
+            &machine_id.to_string(),
         )));
     }
     Ok(machine_id)
@@ -1775,6 +1788,24 @@ async fn queue(
             hold.reason
         )));
     }
+    // An empty machine asks this process — the one that owns the sessions — to choose, so a caller
+    // that cannot see the registry (a CLI, a trigger in an API-only listener) does not have to guess
+    // from a row's status. A named machine is checked against the row and then against the registry.
+    let machine = if machine.trim().is_empty() {
+        match crate::dispatch::first(
+            context.store.pool(),
+            Some(&context.registry),
+            crate::dispatch::RECONNECT_GRACE,
+        )
+        .await?
+        {
+            Some(row) => row.id,
+            None => return Err(AerieError::Busy(crate::dispatch::NO_TARGET.to_owned())),
+        }
+    } else {
+        machine.to_owned()
+    };
+    let machine = machine.as_str();
     let machine_id = MachineId::parse(machine)?;
     let known = aerie_store::jobs::list_machines(context.store.pool()).await?;
     let Some(row) = known.iter().find(|row| row.id == machine_id.to_string()) else {
@@ -1792,6 +1823,20 @@ async fn queue(
         return Err(AerieError::Busy(format!(
             "machine {machine} is on hold: {}; release it before you queue a job",
             hold.reason
+        )));
+    }
+    // The row is a decision; the session is the fact. A job queued to a machine whose agent stopped
+    // waits in a queue nobody reads until its own timeout, so the wait here is the same bounded one
+    // the task dispatcher uses, for the same reconnect it covers.
+    if !crate::dispatch::wait_for_session(
+        &context.registry,
+        &machine_id.to_string(),
+        crate::dispatch::RECONNECT_GRACE,
+    )
+    .await?
+    {
+        return Err(AerieError::PolicyDenied(crate::dispatch::no_session(
+            &machine_id.to_string(),
         )));
     }
     let bundle = aerie_policy::PolicyBundle::from_json(crate::cli::DEFAULT_POLICY_BUNDLE)?;
@@ -2566,9 +2611,14 @@ mod tests {
                 .await
                 .unwrap();
             aerie_store::test_support::insert_machine(store.pool(), MACHINE).await;
+            // The fake agent is connected: a job is queued to a session, not to a row.
+            let registry = SessionRegistry::new();
+            registry
+                .attach_with_close(&aerie_core::MachineId::parse(MACHINE).unwrap())
+                .unwrap();
             let context = Arc::new(HubContext {
                 store: store.clone(),
-                registry: SessionRegistry::new(),
+                registry,
                 approval_public_key: String::new(),
                 approval_key_id: String::new(),
                 heartbeat_interval_secs: 5,
@@ -3047,9 +3097,13 @@ mod tests {
             aerie_store::bootstrap_owner(store.pool(), "owner", "correct horse battery", "Main")
                 .await
                 .unwrap();
+            let registry = SessionRegistry::new();
+            registry
+                .attach_with_close(&aerie_core::MachineId::parse(MACHINE).unwrap())
+                .unwrap();
             let context = Arc::new(HubContext {
                 store: store.clone(),
-                registry: SessionRegistry::new(),
+                registry,
                 approval_public_key: String::new(),
                 approval_key_id: String::new(),
                 heartbeat_interval_secs: 5,
@@ -3114,6 +3168,35 @@ mod tests {
             assert_eq!(code, "policy_denied");
             assert!(message.contains(&id), "{message}");
             assert!(message.contains("claimed"), "{message}");
+        }
+
+        #[tokio::test]
+        async fn a_job_for_a_machine_with_no_agent_says_so_instead_of_queueing() {
+            // The row says `active`, so the old gate let the job through and it waited out its
+            // timeout. The refusal names the fact that is missing and writes no job.
+            const OTHER: &str = "00000000-0000-0000-0000-000000000002";
+            let (context, store) = context().await;
+            aerie_store::test_support::insert_machine(store.pool(), OTHER).await;
+
+            let error = queue(
+                &context,
+                OTHER,
+                &["uname".to_owned(), "-a".to_owned()],
+                ".".to_owned(),
+                30,
+                None,
+                &[],
+                None,
+                "none",
+            )
+            .await
+            .unwrap_err();
+
+            assert!(
+                matches!(&error, AerieError::PolicyDenied(message) if message.contains("no agent is connected")),
+                "{error:?}"
+            );
+            assert_eq!(aerie_store::test_support::job_count(store.pool()).await, 0);
         }
 
         #[tokio::test]

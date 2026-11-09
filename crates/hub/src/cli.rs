@@ -9502,8 +9502,11 @@ async fn serve(
     {
         let store = store.clone();
         let data_dir = data_dir.to_path_buf();
+        // The registry is shared with the listeners, so the reconcile asks the machines that are
+        // connected now rather than every row that says `active`.
+        let registry = sessions.clone();
         tokio::spawn(async move {
-            crate::workspace::reconcile_when_ready(store.pool(), &data_dir).await;
+            crate::workspace::reconcile_when_ready(store.pool(), Some(&registry), &data_dir).await;
         });
     }
     // The scheduler runs beside the listener, so a schedule fires whether or not

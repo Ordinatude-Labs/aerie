@@ -2102,8 +2102,13 @@ async fn workspace_route<A: Api>(
     } else if path == crate::workspace::APPEARANCE {
         crate::workspace::appearance(pool, body.unwrap_or_default()).await
     } else if path == crate::workspace::COMPUTER {
-        crate::workspace::computer(pool, options.data_dir.as_deref(), body.unwrap_or_default())
-            .await
+        crate::workspace::computer(
+            pool,
+            state.sessions(),
+            options.data_dir.as_deref(),
+            body.unwrap_or_default(),
+        )
+        .await
     } else if path == crate::workspace::SCHEDULES {
         crate::workspace::schedules(pool, body).await
     } else if path == crate::profile::PATH {
@@ -2582,7 +2587,8 @@ async fn hook<A: Api>(
 /// advertise a feature.
 ///
 /// The requirements are all facts rather than wishes: a named bot, a data directory to find its
-/// workspace in, and an **active machine** for the job to run on.
+/// workspace in, and a **machine that can take work** — an active row with an agent connected — for
+/// the job to run on.
 async fn tools_turn<A: Api>(
     state: &A,
     data_dir: Option<&std::path::Path>,
@@ -2597,11 +2603,13 @@ async fn tools_turn<A: Api>(
     let data_dir = data_dir?;
     let pool = state.pool()?;
     let bot = aerie_store::bots::resolve(pool, bot_name).await.ok()?;
-    // The machine: any that is active. A hub with none falls back to talking.
-    let machines = aerie_store::jobs::list_machines(pool).await.ok()?;
-    let machine = machines
+    // The machine: any that can take work. A hub with none falls back to talking, which is the
+    // honest answer when the tools have nowhere to run.
+    let machine = crate::dispatch::targets(pool, state.sessions())
+        .await
+        .ok()?
         .into_iter()
-        .find(|machine| machine.status == "active")?;
+        .next()?;
     let workspace = aerie_store::bots::workspace_path(&data_dir.join("workspaces"), &bot);
     // The workspace has to exist before a job can be started in it, and this is the same directory
     // the route creates — one call, so the two cannot disagree.

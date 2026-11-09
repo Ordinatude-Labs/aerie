@@ -27,6 +27,7 @@ pub mod caldav;
 pub mod captures;
 pub mod cli;
 pub mod cron;
+pub mod dispatch;
 pub mod escalation;
 pub mod federation;
 pub mod gcp;
