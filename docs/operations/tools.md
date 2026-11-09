@@ -75,7 +75,15 @@ A grant is bound to the **hash of the exact action**, not to a tool and not to a
 JSON of the action, and the same hash is in the audit row.
 
 **Settings lists every grant that stands**, with the promise it makes and the way out of it. A session
-grant says "until this hub stops", because that is a different promise from "always".
+grant says "until this hub stops", because that is a different promise from "always". It is in the same
+list as the others and it is revoked the same way: a session grant is the hub process's memory, so the
+revocation drops the memory first and the row that recorded the answer after it — a crash between the
+two leaves no grant behind. A session answer whose memory is gone (a restart is the ordinary way) is not
+offered as a grant, because it is not one.
+
+**The image is in Customize too.** A bot's `image` is the container its work runs in, and **Customize**
+shows it beside the workspace and the network policy. An empty field means the machine's **default
+image** — still a container, never the host. Saving it writes the row and starts nothing.
 
 **No default and no timeout.** A card that expired into "allow" would be a permission nobody gave; a card
 nobody answers is refused, with a sentence saying so, after five minutes.
@@ -88,6 +96,21 @@ what happened, not a copy of what was read.
 
 A failure to write the row is logged loudly and does not stop the turn: the call has already happened, so
 stopping would leave the model with no result and the person with no explanation.
+
+**A permission is three events of its own**, because a call row cannot say who was asked or what they
+answered:
+
+| Event | Written when | Carries |
+| --- | --- | --- |
+| `privilege.request` | a card is raised for an exact action | the bot, the tool, the action's hash, and the action **as the card drew it** |
+| `privilege.decision` | a person answers the card | the same four, the answer (`once`, `session`, `always`, `refused`), and who answered |
+| `privilege.use` | a call runs because a grant covered it | the same four, which grant (`once`, `session`, `always`, or `full` for the bot's own preference), and the class the gate decided |
+
+The result is never in any of them, and the arguments are never there beyond what the card showed. One
+`always` answer is **one** `privilege.decision`; every call it covers is its own `privilege.use`, which is
+the difference between a decision and its use. A card answer is the decision, so the call that was waiting
+on it writes no use row; the grant-covering path does. A failure to write one is logged and does not stop
+the card or the call, the same rule the call row follows.
 
 The class the row carries is the **action's**, wherever the action could be read: the gate's classifier
 for a gated tool, and the same classifier for `run` and `list_files`, whose work inside the container has

@@ -95,6 +95,10 @@ pub async fn bots(
                     // The state of the container it works in (ADR 0045). The right column shows it,
                     // because "asleep" is the answer to "why did nothing happen".
                     "computer": bot.computer,
+                    // The container its work runs in, empty for the machine's default. Customize
+                    // shows it, because a person should be able to see what their bot is running as
+                    // — and an empty image is a *default*, never the host.
+                    "image": bot.image,
                     // The body of this bot's icon, empty for the installation's default. The left
                     // column draws it, which is how two personas are told apart at a glance.
                     "color": bot.color,
@@ -515,10 +519,11 @@ pub async fn bot_permissions(pool: &AnyPool, body: &[u8]) -> Result<Answer> {
 #[derive(serde::Deserialize)]
 struct ComputerRequest {
     name: String,
-    /// `start`, `stop`, or `status`.
+    /// `start`, `stop`, `status`, or `image`.
     #[serde(default)]
     action: String,
-    /// The image to wake it with, when the bot has none yet.
+    /// The image to wake it with, when the bot has none yet; for `image`, the image its work runs
+    /// in from now on.
     #[serde(default)]
     image: String,
 }
@@ -530,12 +535,17 @@ struct ComputerRequest {
 /// container's identifier only when the machine answered with one — or `stopped` with the refusal it
 /// gave. Nothing here starts a container in this process, and nothing here says `awake` on a guess.
 ///
+/// `image` is the fourth action and it is not a lifecycle change: it says which container the bot's
+/// work runs in and is saved without starting anything, because Customize edits it while the panel is
+/// open. An empty image means **the machine's default**, which is still a container: the one thing it
+/// never means is the host.
+///
 /// The state a stop leaves is `stopped` rather than `asleep`, so the window can say "stopped" about a
 /// computer that ran and "asleep" about one that never has.
 ///
 /// # Errors
 ///
-/// Returns [`AerieError::Invalid`] for an action that is not one of the three, and
+/// Returns [`AerieError::Invalid`] for an action that is not one of the four, and
 /// [`AerieError::NotFound`] when no such bot exists. A machine's refusal is not an error: it is the
 /// answer, and the row records it.
 pub async fn computer(pool: &AnyPool, data_dir: Option<&Path>, body: &[u8]) -> Result<Answer> {
@@ -548,6 +558,11 @@ pub async fn computer(pool: &AnyPool, data_dir: Option<&Path>, body: &[u8]) -> R
     let bot = aerie_store::bots::resolve(pool, &request.name).await?;
     match request.action.as_str() {
         "status" => {}
+        "image" => {
+            // The image, and nothing else: it is what Customize edits, and a save must not start a
+            // container or need a machine to be enrolled.
+            aerie_store::bots::set_image(pool, &bot.name, &request.image).await?;
+        }
         "start" => {
             // A bot with no image of its own uses the agent's default, which is the agent's choice.
             if !request.image.trim().is_empty() {
@@ -602,7 +617,7 @@ pub async fn computer(pool: &AnyPool, data_dir: Option<&Path>, body: &[u8]) -> R
         },
         other => {
             return Err(AerieError::Invalid(format!(
-                "{other:?} is not a computer action; use start, stop, or status"
+                "{other:?} is not a computer action; use start, stop, status, or image"
             )));
         }
     }
@@ -2465,6 +2480,62 @@ mod tests {
             .unwrap();
         assert_eq!(bot.computer, aerie_store::bots::ASLEEP);
         server.abort();
+        store.close().await;
+        drop(dir);
+    }
+
+    #[tokio::test]
+    async fn a_bots_image_is_saved_and_listed_and_empty_means_the_machines_default() {
+        // The image decides which container the bot's work runs in. Customize shows and edits it, so
+        // the route saves it without a lifecycle change and the bot list carries it back. Empty is
+        // the machine's default — a container, never the host.
+        let (store, dir) = store().await;
+        let listing = bots(store.pool(), None, None).await.unwrap();
+        assert_eq!(
+            listing.body["bots"][0]["image"], "",
+            "a new bot has no image of its own, and the list says so: {}",
+            listing.body
+        );
+
+        let set = serde_json::to_vec(&serde_json::json!({
+            "name": "Aerie",
+            "action": "image",
+            "image": "ghcr.io/example/dev:1",
+        }))
+        .unwrap();
+        let answer = computer(store.pool(), Some(dir.path()), &set).await.unwrap();
+        assert_eq!(answer.body["computer"]["image"], "ghcr.io/example/dev:1");
+        assert_eq!(
+            answer.body["computer"]["state"], "asleep",
+            "saving an image does not start a container"
+        );
+        let listing = bots(store.pool(), None, None).await.unwrap();
+        assert_eq!(listing.body["bots"][0]["image"], "ghcr.io/example/dev:1");
+        assert_eq!(
+            aerie_store::bots::resolve(store.pool(), "Aerie")
+                .await
+                .unwrap()
+                .image,
+            "ghcr.io/example/dev:1",
+            "the row is what a job reads"
+        );
+
+        let clear = serde_json::to_vec(&serde_json::json!({
+            "name": "Aerie",
+            "action": "image",
+            "image": "",
+        }))
+        .unwrap();
+        let answer = computer(store.pool(), Some(dir.path()), &clear).await.unwrap();
+        assert_eq!(answer.body["computer"]["image"], "");
+        assert_eq!(
+            aerie_store::bots::resolve(store.pool(), "Aerie")
+                .await
+                .unwrap()
+                .image,
+            "",
+            "empty is the machine's default, and it is stored as empty"
+        );
         store.close().await;
         drop(dir);
     }

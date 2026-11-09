@@ -4532,6 +4532,7 @@ notification channel, and where fuzzing runs — are decided in
 | 318 | A bot had no long-term memory: every preference it was told lived only in the conversation that heard it, so the same instruction had to be repeated, and nothing recorded where a remembered claim came from. | `memory` (migration `0115`) with entry, kind, scope and scope key, source, author, confidence, created time, expiry, pinned, and forgotten; kind and scope validated in `aerie_store::memory` because SQLite cannot widen a `CHECK`. `remember` is R1 and still goes through the gate, `recall` is R0 and carries the citation on every line, and an entry with no source is flagged as unverified. Entries are redacted with the agent's own `Redactor` before storage, and are kept out of every external request unless the conversation opts in with `{"aerie":{"memory":true}}`. Three hub tests, one body test, and six store tests. | 7.49.271 |
 | 320 | Every tool call drew its own line, so a turn that read four files put five lines of canteen in front of the answer. | A consecutive run of calls folds into one header — `▸ 3 steps · 1 refused` — and opens on a click; a step's action is clipped at 72 characters and opens whole, which is why a call is stored as JSON rather than as the line it was drawn as. | 7.49.273 |
 | 321 | Two holes in the tool permissions. `run` on a bot with no image sent `container: None` to the admin channel — the **host** path — so it was ungated arbitrary argv on the machine; and `Gate::decide` allowed a bot in full permissions before it classified the action while `host_risk()` wrote `"R2"` for every gated call, ignoring `RiskClass::always_needs_approval` and `Why::needs_a_person`. | `container()` is `Some(image)` unconditionally (empty is the agent's default image, and the agent refuses in a sentence when it has none); `run_host` is the only `None`, and `schedule_create` no longer writes a host schedule. The gate classifies the action with `PolicyEngine::classify` and the hub's own bundle, carries that class into the outcome, the audit row and the result, and lets a full bot through only when `needs_a_person` is false — R2 and R3 still raise the card in every mode; an unclassifiable argv is R2. `Executor::run` also records the classifier's class for `run` and `list_files` (never below the name's floor), so a `sudo` argv is not filed as R1. Four tests, one of which fails on the old code. | 7.49.274 |
+| 323 | Three gaps around a permission, all confirmed by reading the code: a decision left no audit event of its own; a `session` grant was invisible in Settings and could not be revoked; and `bots.image` was set but never shown in Customize. | `privilege.request`, `privilege.decision`, and `privilege.use` rows carry the subject, the tool, the action's hash, the action as the card drew it, the answer, and — for a use — which grant and the class; never the result. One `always` answer is one decision and every covered call is a use (hub test). The Settings list adds session answers whose memory still stands, with their `once`/`session`/`always` origin, and `POST /privileges/revoke` drops the memory before the recorded answer (hub and desktop tests; the same action then raises a card again). The bot list carries `image`, `/bots/computer` takes an `image` action that saves without starting anything, and Customize draws an **IMAGE** field saying empty is the machine's default image — never the host; proved through the hub's HTTP client and the store row, with the Slint binding compile-checked. | 7.49.276 |
 | 263 | A provider's 404 reached the person as `{"detail":"Not Found"}` under their own prompt. | The window read only the OpenAI error shape and printed anything else whole, so a base URL that was missing its prefix produced a body with no sentence in it. Refusals are read by field name, bounded, and a 404 says that a provider's base URL usually ends in /v1. | 7.49.245 |
 | 264 | A peer could be paired by a tailnet address, which stops working when the machine is replaced. | `peer pair` accepted any endpoint, so a peer's identity was an address that Tailscale reassigns. It now requires https and a MagicDNS name, refuses address literals, and checks the name is inside the team's tailnet when one is recorded. | 7.49.245 |
 | 259 | Bots had no row and no surface, so the window's navigation was a set of tabs and a persona could not be named. | The product could not express "a different assistant" and nothing could be listed. `bots` is now a table with a name, a model (empty means the router chooses), instructions, and a switch, read and written from the window and from `aerie-hub bot`. | 7.49.242 |
@@ -12290,6 +12291,58 @@ The conversation is named by the client and the hub has no other name for it: th
 **The meter.** `context` (§7.49.236) could already estimate a conversation and say whether to compact; nothing displayed it. `paint_context` sets `chat-tokens` from `context::tokens` after every turn, and the line turns red at ninety percent of `chat-window` — the threshold at which the store's answer becomes `must`, so the colour and the rule agree. **The window is not stated anywhere yet**, so it defaults to zero and the line shows a count without a percentage. Drawing a percentage against a denominator this build invented would be a number that looks like a measurement and is not one; the honest surface until a model's window is recorded is the count, and the percentage appears by itself once something sets it.
 
 **What the evidence is.** The route has a test that queues two messages, lists them, steers one and reads the state back, and is refused with the two action names when it asks for an action that does not exist. The window's half is compile-checked and its logic is the store's tested logic: there is no automated test for a Slint property, and this build does not claim one. Driving a real window to look at a badge is not evidence that the badge is right; it is a test of the person's patience. The meter's arithmetic is `context`'s, which is tested.
+
+#### 7.49.276 What a grant left behind
+
+Three findings on the tools line, all three confirmed by reading the code, and all three about the
+*surfaces* around a decision rather than the decision itself.
+
+**A decision left no event of its own.** A grant was stored (`crates/store/src/privileges.rs`), decided
+(`crates/hub/src/privileges.rs`), and spent at the gate (`crates/hub/src/tools.rs`), and the chain held
+one `tool.call` row per call. Nothing said *a person was asked*, *what they answered*, or *that a grant
+was used* — so "why did this run?" could be answered for the call and not for the permission, which is
+the part a person actually granted. The chain now carries three events built from the same actions: a
+`privilege.request` when a card is raised, a `privilege.decision` when the card is answered, and a
+`privilege.use` for every call a grant covers. Each carries the bot, the tool, the action's hash, and the
+action **as the card drew it** — never the result, and never the arguments beyond what the card showed.
+One `always` answer is one decision; two calls it covers are two uses. The hub test proves exactly that
+count against a real gate and a real store, and a second one proves a card writes a request and an answer
+writes a decision.
+
+**A session grant could not be seen or taken back.** `standing_grants` excludes `session` on purpose —
+it is a store row, and the grant is the hub process's memory — so the Settings list drew only what
+outlived the process, and the panel's own copy already promised a "until this hub stops" row that never
+appeared. The list now adds every `session` answer whose memory is still present, so the row says where
+it came from (`once`, `session`, or `always`). `POST /privileges/revoke` keeps its shape and now takes a
+session grant: the memory is dropped **first** and the row that recorded the answer after it, because a
+crash between the two must not leave a grant behind. A session answer with no memory behind it — a
+restart is the ordinary way — is not offered as a grant, because it is not one. Two tests at the hub and
+one through the window's own HTTP client prove the listing, the revocation, and that the same action
+raises the card again afterwards.
+
+**A bot's image was invisible in the window.** `bots.image` decides which container a bot's work runs in
+and was set through `POST /bots/computer` only by a `start`, behind a machine check, so Customize — which
+shows the workspace and the network policy — never showed it. The bot list carries `image`, the
+`/bots/computer` route takes an `image` action that saves it without starting anything or needing a
+machine, and Customize draws an **IMAGE** field beside **WORKSPACE** and **NETWORK** with "empty means
+the machine's default image" on the control. Empty is a *default image*, never the host: the invariant
+`Executor::container` established (`Some(image.clone())`, empty resolved by the agent) is untouched. The
+window's half is proved through the hub's own HTTP client and the store row, the way
+`crates/desktop/tests/` proves the rest; the Slint binding is compile-checked and has no automated test.
+
+**What the reading found that the brief did not say.** The desktop's `GrantInfo` and the Settings row
+already had a `session` branch ("until this hub stops"), and `docs/operations/tools.md` already promised
+that Settings lists every grant — so the surface was half-built against a list that could never contain
+one. Also, `tools::audit` hashes `{"tool","arguments"}` while a privilege is keyed on the action
+(`{"argv":…}`), so a `tool.call` row and a `privilege.*` row for the same call carry different hashes;
+the new events use the privilege hash, which is the one a grant is bound to, and the call row keeps the
+hash it already had. Neither mismatch is fixed here; the second is recorded as the shape the chain
+already had.
+
+Evidence: `cargo test -p aerie-hub --lib privileges::tests::` (7), `tools::tests::` (24, three new),
+`workspace::tests::` (22, one new), `cargo test -p aerie-desktop --test session_grants --test bot_image
+--test privilege_card` (3), `cargo clippy -p aerie-hub -p aerie-store -p aerie-desktop --all-targets`.
+
 
 #### 7.49.275 A computer that is actually started
 

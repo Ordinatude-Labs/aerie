@@ -1328,6 +1328,9 @@ pub struct BotInfo {
     pub permissions: String,
     /// `asleep`, `starting`, `awake`, or `stopped`: its container's lifecycle (ADR 0045).
     pub computer: String,
+    /// The container image its work runs in; empty for the machine's default. The default is a
+    /// container, never the host.
+    pub image: String,
     /// The body of its icon, `#rrggbb`, or empty for the installation's default.
     pub color: String,
     /// The directory it works in, as a name inside the installation's workspace root; empty for the
@@ -1401,6 +1404,35 @@ pub async fn set_bot_workspace(address: &str, name: &str, workspace: &str) -> Re
     let request = aerie_hub::http::post_request(
         &target,
         aerie_hub::workspace::BOT_WORKSPACE,
+        &[],
+        "application/json",
+        &bytes,
+    )?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    bots(address).await
+}
+
+/// Sets the container image one bot's work runs in, and returns the bots as they now stand.
+///
+/// The image is not a lifecycle change: it is saved without starting a container and with no machine
+/// enrolled, because it is what the Customize panel edits. Empty asks for the machine's **default**
+/// image, which is still a container — the one thing it never means is the host.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses, in the hub's own words.
+pub async fn set_bot_image(address: &str, name: &str, image: &str) -> Result<Vec<BotInfo>> {
+    let body = serde_json::json!({ "name": name, "action": "image", "image": image });
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|e| aerie_core::AerieError::Invalid(format!("the image: {e}")))?;
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::post_request(
+        &target,
+        aerie_hub::workspace::COMPUTER,
         &[],
         "application/json",
         &bytes,
@@ -1906,6 +1938,7 @@ fn bots_in(body: &serde_json::Value) -> Vec<BotInfo> {
                     enabled: row["enabled"].as_bool().unwrap_or(false),
                     permissions: row["permissions"].as_str().unwrap_or("ask").to_owned(),
                     computer: row["computer"].as_str().unwrap_or("asleep").to_owned(),
+                    image: row["image"].as_str().unwrap_or_default().to_owned(),
                     color: row["color"].as_str().unwrap_or_default().to_owned(),
                     workspace: row["workspace"].as_str().unwrap_or_default().to_owned(),
                     workspace_path: row["workspace_path"]
