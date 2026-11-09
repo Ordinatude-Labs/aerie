@@ -465,7 +465,7 @@ Status: complete, with three items carried into Phase 2 by dependency. Last upda
 
 ## Phase 7 status
 
-Status: dropped for 1.0, by decision ([ADR 0028](../decisions/0028-phase-7-track-dropped.md)). Two packages were built under other phases and stay, and three are partly built. Last update 2026-11-06.
+Status: dropped for 1.0, by decision ([ADR 0028](../decisions/0028-phase-7-track-dropped.md)). Two packages were built under other phases and stay, and four are partly built. Last update 2026-11-08.
 
 | Work package | State | Evidence |
 |---|---|---|
