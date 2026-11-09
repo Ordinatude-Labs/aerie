@@ -130,6 +130,38 @@ async fn the_assistant_reads_a_file_out_of_its_workspace_and_answers_with_it() {
     );
     assert_eq!(reply.calls[0].decision, "allowed");
 
+    // The window's transcript, built from that reply the way the window builds it: the steps in the
+    // order they ran, the answer last, and the steps folded behind one line until a person opens it.
+    let history: Vec<ChatMessage> = std::iter::once(ChatMessage {
+        role: "user",
+        content: "What is the word in hello.txt?".to_owned(),
+    })
+    .chain(reply.calls.iter().map(|call| ChatMessage {
+        role: aerie_desktop::transcript::CALL_ROLE,
+        content: aerie_desktop::transcript::encode(&aerie_desktop::transcript::Step {
+            tool: call.tool.clone(),
+            action: call.action.clone(),
+            decision: call.decision.clone(),
+        }),
+    }))
+    .chain(std::iter::once(ChatMessage {
+        role: "assistant",
+        content: reply.content.clone(),
+    }))
+    .collect();
+    let nothing = std::collections::BTreeSet::new();
+    let folded = aerie_desktop::transcript::rows(&history, &nothing, &nothing);
+    assert_eq!(folded.len(), 3, "the question, one folded step, the answer");
+    assert_eq!(folded[1].text, "\u{25b8} 1 step");
+    assert_eq!(folded[2].text, "the word is marmalade");
+    let opened = aerie_desktop::transcript::rows(&history, &[0].into_iter().collect(), &nothing);
+    assert_eq!(opened.len(), 4, "the question, the header, the step, the answer");
+    assert!(
+        opened[2].text.starts_with("read_file \u{b7} allowed \u{b7} "),
+        "the open step names the tool and the file: {}",
+        opened[2].text
+    );
+
     // Two requests, and the second carried the tool's result. The fake model echoes nothing: the word
     // is in that message because a file on this machine held it.
     let requests = seen.lock().unwrap();
