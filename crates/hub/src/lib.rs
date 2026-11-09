@@ -40,6 +40,7 @@ pub mod hub_lease;
 pub mod imap;
 pub mod inject;
 pub mod keepass;
+pub mod lab;
 pub mod notify;
 pub mod notify_rules;
 pub mod onepassword;

@@ -1831,6 +1831,22 @@ async fn queue(
             hold.reason
         )));
     }
+    // §7.15: "No bot runs on a locked resource." A person's queue command is work too, and the same
+    // lock refuses it; the sentence names the resource, the holder, and the end, because that is what
+    // the person needs in order to ask the holder or wait.
+    if let Some(locked) = aerie_store::lab::refusal_for_machine(
+        context.store.pool(),
+        &machine_id.to_string(),
+        aerie_core::now_unix(),
+    )
+    .await?
+    {
+        return Err(AerieError::Busy(format!(
+            "machine {machine} is the lab resource {}, held by {} until {}; a locked resource takes \
+             no job",
+            locked.resource, locked.owner, locked.until
+        )));
+    }
     // The row is a decision; the session is the fact. A job queued to a machine whose agent stopped
     // waits in a queue nobody reads until its own timeout, so the wait here is the same bounded one
     // the task dispatcher uses, for the same reconnect it covers.
