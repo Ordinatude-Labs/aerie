@@ -46,6 +46,12 @@ not orphan its tasks. The window and the routes resolve the name.
 | A task that needs verification needs a reviewer | `verify`, `complete` | `<task> needs a reviewer's confirmation before it can be done, and none has confirmed it` |
 | A blocked task names its blocker and unblock owner | `block` | `a blocked task names its blocker …` / `… names the bot that will unblock it` |
 
+**What the limit counts, and what it does not.** It counts tasks in `active` — §7.15's words are "two
+active tasks per bot" — so a bot may hold several assigned tasks without meeting it. That is deliberate:
+an assignment is somebody else's decision, and a bot that could not be handed work because it was idle
+would be a board that stalls. If a squad wants assigned work counted too, that is a different limit and
+it is not built.
+
 **Changing the WIP limit.** The default is the `wip_limit` setting. A role can have its own in
 `wip_limit.<role>` — `wip_limit.reviewer`, for example. A value that is not a positive number is
 ignored in favour of the default: a limit nobody can parse must not become "no limit".

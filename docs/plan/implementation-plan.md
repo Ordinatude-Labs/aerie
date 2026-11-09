@@ -12405,34 +12405,6 @@ built/not-built answer, including the one gap this slice cannot close without a 
 test suite: the token total is the meter's sum of the provider's reported usage, and no test drives a
 provider to check it end to end.
 
-#### 7.49.281 An advisory in the SQLite we ship
-
-`cargo audit` in the gate turned red on 2026-11-09 against a dependency nobody here had changed:
-**RUSTSEC-2026-0459**, `libsqlite3-sys` 0.30.1 bundling SQLite before 3.54.0. A database file opened
-beside a `-wal` whose page size differs from the file's makes ordinary queries return stale bytes of the
-process's own memory. Medium, 6.8, local, and it needs a crafted file pair.
-
-**Aerie ships the affected copy.** `cargo tree -e features -i libsqlite3-sys` shows sqlx's `sqlite`
-feature turning on `bundled`, so the SQLite in every hub binary is the one in the advisory. That is not
-a reason to say "not our dependency".
-
-**The patched library is out of reach without a major bump.** sqlx 0.8 pins `libsqlite3-sys ^0.30`;
-patch `0.39` is what bundles SQLite 3.54.1 and it arrives with sqlx 0.9, which declares Rust 1.94 against
-this tree's 1.99. So the fix is a store-wide `Any` migration and a slice of its own, not a line in this
-one: issue [#66](https://github.com/Ordinatude-Labs/aerie/issues/66).
-
-**What is done now, and it is an argument rather than a shrug.** The advisory is ignored in
-`.cargo/audit.toml` with its reachability written out: the crafted pair has to be written into the
-operator's own data directory — `/var/lib/aerie`, `~/.local/share/aerie`, an agent's 0700 directory — and
-an attacker with write access there can already rewrite the store, the audit chain and every sealed row.
-What the advisory adds them is process memory; what it gives someone without that access is nothing,
-because opening the file is the trigger. The entry says the upgrade is the fix and names the issue that
-carries it.
-
-**This is the owner's call, not the engineer's.** The ignore is visible, dated, and removable; if the risk
-is not worth carrying for the length of an sqlx migration, the migration moves up the queue. That is
-recorded here so the decision is a decision and not a default.
-
 #### 7.49.282 A machine that can take work
 
 The machine line learned the difference between a row and a session in §7.49.277, and the rest of the hub
@@ -12481,6 +12453,34 @@ registry says so. `tasks` adds the active-but-disconnected refusal, the unnamed 
 disconnected row, and a returning session that is waited for. `workspace` proves a Start on the only,
 active, disconnected machine is refused in the sentence and writes nothing. `admin` proves a job for such
 a machine writes no job row. All 631 hub tests pass.
+
+#### 7.49.281 An advisory in the SQLite we ship
+
+`cargo audit` in the gate turned red on 2026-11-09 against a dependency nobody here had changed:
+**RUSTSEC-2026-0459**, `libsqlite3-sys` 0.30.1 bundling SQLite before 3.54.0. A database file opened
+beside a `-wal` whose page size differs from the file's makes ordinary queries return stale bytes of the
+process's own memory. Medium, 6.8, local, and it needs a crafted file pair.
+
+**Aerie ships the affected copy.** `cargo tree -e features -i libsqlite3-sys` shows sqlx's `sqlite`
+feature turning on `bundled`, so the SQLite in every hub binary is the one in the advisory. That is not
+a reason to say "not our dependency".
+
+**The patched library is out of reach without a major bump.** sqlx 0.8 pins `libsqlite3-sys ^0.30`;
+patch `0.39` is what bundles SQLite 3.54.1 and it arrives with sqlx 0.9, which declares Rust 1.94 against
+this tree's 1.99. So the fix is a store-wide `Any` migration and a slice of its own, not a line in this
+one: issue [#66](https://github.com/Ordinatude-Labs/aerie/issues/66).
+
+**What is done now, and it is an argument rather than a shrug.** The advisory is ignored in
+`.cargo/audit.toml` with its reachability written out: the crafted pair has to be written into the
+operator's own data directory — `/var/lib/aerie`, `~/.local/share/aerie`, an agent's 0700 directory — and
+an attacker with write access there can already rewrite the store, the audit chain and every sealed row.
+What the advisory adds them is process memory; what it gives someone without that access is nothing,
+because opening the file is the trigger. The entry says the upgrade is the fix and names the issue that
+carries it.
+
+**This is the owner's call, not the engineer's.** The ignore is visible, dated, and removable; if the risk
+is not worth carrying for the length of an sqlx migration, the migration moves up the queue. That is
+recorded here so the decision is a decision and not a default.
 
 #### 7.49.280 Two openers, one fresh database
 
