@@ -99,6 +99,10 @@ pub async fn bots(
                     // default — and `workspace_path` is where that is, so the window shows the
                     // directory a job will actually run in rather than a name a person has to
                     // resolve themselves.
+                    // What its container may reach (ADR 0045). The window shows it beside the
+                    // computer, because "why can it not fetch a crate" is answered here.
+                    "network": bot.network,
+                    "network_hosts": bot.network_hosts,
                     "workspace": bot.workspace,
                     // A hub with no data directory has no workspace root to resolve against, so the
                     // name is what it can say and the path is empty rather than invented.
@@ -177,6 +181,47 @@ async fn save_bot(pool: &AnyPool, body: &[u8]) -> Result<()> {
 /// machine: a hub with no enrolled machine refuses with that sentence rather than pretending, which is
 /// what [`aerie-hub`]'s `run` does for a job and what this will do once slice 1 of the tools plan lands.
 pub const COMPUTER: &str = "/bots/computer";
+
+/// The path that changes what one bot's container may reach.
+pub const BOT_NETWORK: &str = "/bots/network";
+
+/// One bot's network policy, as the window sends it.
+#[derive(serde::Deserialize)]
+struct NetworkRequest {
+    name: String,
+    /// `off`, `allowlist`, or `on`.
+    #[serde(default)]
+    network: String,
+    /// The hosts an allowlist names, comma separated.
+    #[serde(default)]
+    hosts: String,
+}
+
+/// Changes one bot's network policy, and returns the bots as they now stand.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a policy that is not one of the three, or an allowlist with no
+/// hosts, and [`AerieError::NotFound`] when there is no such bot.
+pub async fn bot_network(pool: &AnyPool, body: &[u8]) -> Result<Answer> {
+    let Ok(request) = serde_json::from_slice::<NetworkRequest>(body) else {
+        return Err(AerieError::Invalid(
+            "the body is not a network change: it needs a name and a policy".to_owned(),
+        ));
+    };
+    // A change that names no hosts keeps the ones already there: a person who switches to `off` and
+    // back should not have to type their allowlist twice, and an empty string is not an instruction to
+    // forget it.
+    let hosts = if request.hosts.trim().is_empty() {
+        aerie_store::bots::resolve(pool, &request.name)
+            .await?
+            .network_hosts
+    } else {
+        request.hosts.clone()
+    };
+    aerie_store::bots::set_network(pool, &request.name, &request.network, &hosts).await?;
+    bots(pool, None, None).await
+}
 
 /// The path that changes the directory one bot works in.
 ///
@@ -679,9 +724,9 @@ pub async fn network(
     })
 }
 
-/// One change to the network, as the window sends it.
+/// One change to the tailnet, as the window sends it.
 #[derive(serde::Deserialize)]
-struct NetworkRequest {
+struct TailnetRequest {
     /// `configure`, `join`, `team-tag`, or `code`.
     #[serde(default)]
     action: String,
@@ -745,7 +790,7 @@ async fn change_network(
     data_dir: &std::path::Path,
     body: &[u8],
 ) -> Result<Changed> {
-    let Ok(request) = serde_json::from_slice::<NetworkRequest>(body) else {
+    let Ok(request) = serde_json::from_slice::<TailnetRequest>(body) else {
         return Err(AerieError::Invalid(
             "the body is not a network change".to_owned(),
         ));
@@ -1459,6 +1504,70 @@ mod tests {
                 "{refused:?} is outside the installation"
             );
         }
+        store.close().await;
+        drop(dir);
+    }
+
+    #[tokio::test]
+    async fn a_bots_network_is_off_until_a_person_names_one() {
+        // The route is the whole of the choice: a bot reaches nothing by default, an allowlist with no
+        // hosts is a policy that reaches nothing and is refused rather than stored, and the answer
+        // carries both so the window can show what it chose.
+        let (store, dir) = store().await;
+        let answer = bots(store.pool(), Some(dir.path()), None).await.unwrap();
+        assert_eq!(answer.body["bots"][0]["network"], "off");
+
+        let choose = serde_json::to_vec(&serde_json::json!({
+            "name": "Aerie",
+            "network": "allowlist",
+            "hosts": "crates.io, index.crates.io",
+        }))
+        .unwrap();
+        let answer = bot_network(store.pool(), &choose).await.unwrap();
+        assert_eq!(answer.body["bots"][0]["network"], "allowlist");
+        assert_eq!(
+            answer.body["bots"][0]["network_hosts"],
+            "crates.io,index.crates.io"
+        );
+
+        // A policy that is not one of the three is refused, and so is an allowlist with nothing to
+        // reach — on a bot that has never named a host, because naming none on a bot that has keeps
+        // the ones it has.
+        let nonsense = serde_json::to_vec(&serde_json::json!({
+            "name": "Aerie",
+            "network": "sometimes",
+        }))
+        .unwrap();
+        assert!(bot_network(store.pool(), &nonsense).await.is_err());
+
+        let fresh = serde_json::to_vec(&serde_json::json!({
+            "name": "Fresh",
+            "model": "",
+            "instructions": "",
+        }))
+        .unwrap();
+        bots(store.pool(), None, Some(&fresh)).await.unwrap();
+        let empty = serde_json::to_vec(&serde_json::json!({
+            "name": "Fresh",
+            "network": "allowlist",
+        }))
+        .unwrap();
+        assert!(
+            bot_network(store.pool(), &empty).await.is_err(),
+            "an allowlist with no hosts reaches nothing"
+        );
+
+        let off = serde_json::to_vec(&serde_json::json!({
+            "name": "Aerie",
+            "network": "off",
+        }))
+        .unwrap();
+        let answer = bot_network(store.pool(), &off).await.unwrap();
+        assert_eq!(answer.body["bots"][0]["network"], "off");
+        assert_eq!(
+            answer.body["bots"][0]["network_hosts"], "crates.io,index.crates.io",
+            "the hosts are kept, so switching back does not need typing them again"
+        );
         store.close().await;
         drop(dir);
     }

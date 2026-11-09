@@ -1317,6 +1317,10 @@ pub struct BotInfo {
     /// Where that is on this machine, as the hub resolves it. Empty when the hub has no data
     /// directory to resolve against.
     pub workspace_path: String,
+    /// What its container may reach: `off`, `allowlist`, or `on`.
+    pub network: String,
+    /// The hosts an allowlist names.
+    pub network_hosts: String,
 }
 
 impl BotInfo {
@@ -1418,7 +1422,115 @@ pub async fn set_bot_appearance(address: &str, name: &str, color: &str) -> Resul
     bots(address).await
 }
 
-/// One call waiting for a person's answer.
+/// One grant that stands: what it allows, and how long it lasts.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct GrantInfo {
+    /// The grant's identifier, which is what a revocation sends.
+    pub id: String,
+    /// The bot it belongs to.
+    pub subject: String,
+    /// The tool it covers.
+    pub tool: String,
+    /// The action, as the card drew it.
+    pub action: String,
+    /// `always`, or `session` for a grant that lives until the hub stops.
+    pub scope: String,
+}
+
+/// Sets one bot's network policy, and returns the bots as they now stand.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses, in its own words.
+pub async fn set_bot_network(
+    address: &str,
+    name: &str,
+    network: &str,
+    hosts: &str,
+) -> Result<Vec<BotInfo>> {
+    let body = serde_json::json!({ "name": name, "network": network, "hosts": hosts });
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|e| aerie_core::AerieError::Invalid(format!("the network policy: {e}")))?;
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::post_request(
+        &target,
+        aerie_hub::workspace::BOT_NETWORK,
+        &[],
+        "application/json",
+        &bytes,
+    )?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    bots(address).await
+}
+
+/// Reads the grants that stand.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses or cannot be reached.
+pub async fn grants(address: &str) -> Result<Vec<GrantInfo>> {
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::get_request(&target, aerie_hub::privileges::PATH, &[])?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    Ok(grant_rows(&answer.body))
+}
+
+/// Revokes one standing grant, and returns the grants that still stand.
+///
+/// # Errors
+///
+/// Returns [`aerie_core::AerieError`] when the hub refuses, naming the reason.
+pub async fn revoke_grant(address: &str, id: &str) -> Result<Vec<GrantInfo>> {
+    let body = serde_json::json!({ "id": id });
+    let bytes = serde_json::to_vec(&body)
+        .map_err(|e| aerie_core::AerieError::Invalid(format!("the revocation: {e}")))?;
+    let target = aerie_hub::http::Target::parse(address)?;
+    let request = aerie_hub::http::post_request(
+        &target,
+        aerie_hub::privileges::REVOKE_PATH,
+        &[],
+        "application/json",
+        &bytes,
+    )?;
+    let answer =
+        aerie_hub::http::exchange(&target, &aerie_hub::http::Limits::default(), &request).await?;
+    if answer.status != 200 {
+        return Err(aerie_core::AerieError::Invalid(reason(&answer.body)));
+    }
+    Ok(grant_rows(&answer.body))
+}
+
+/// Reads the standing grants out of a privileges answer.
+fn grant_rows(body: &[u8]) -> Vec<GrantInfo> {
+    let parsed: serde_json::Value = match serde_json::from_slice(body) {
+        Ok(value) => value,
+        Err(_) => return Vec::new(),
+    };
+    parsed["standing"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .map(|row| GrantInfo {
+                    id: row["id"].as_str().unwrap_or_default().to_owned(),
+                    subject: row["subject"].as_str().unwrap_or_default().to_owned(),
+                    tool: row["tool"].as_str().unwrap_or_default().to_owned(),
+                    action: action_line(&row["action"]),
+                    scope: row["scope"].as_str().unwrap_or_default().to_owned(),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// One call waiting for a person's answer./// One call waiting for a person's answer.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PrivilegeInfo {
     /// The request's identifier, which is the only thing an answer sends.
@@ -1670,6 +1782,8 @@ fn bots_in(body: &serde_json::Value) -> Vec<BotInfo> {
                         .as_str()
                         .unwrap_or_default()
                         .to_owned(),
+                    network: row["network"].as_str().unwrap_or("off").to_owned(),
+                    network_hosts: row["network_hosts"].as_str().unwrap_or_default().to_owned(),
                 })
                 .collect()
         })

@@ -22,7 +22,7 @@ pub const DEFAULT_NAME: &str = "Aerie";
 /// They used to be spelled out in four places, and a column added to the row and forgotten in one of
 /// them did not fail to compile: it panicked with `ColumnNotFound` the first time that read ran.
 const COLUMNS: &str = "id, name, model, instructions, enabled, permissions, image, computer_state, \
-     container_id, computer_started_at, color, workspace";
+     container_id, computer_started_at, color, workspace, network, network_hosts";
 
 /// One bot.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -54,6 +54,10 @@ pub struct Bot {
     /// directory it was given and nowhere else, and a stored absolute path would turn "one directory"
     /// into "anywhere the hub's user can write".
     pub workspace: String,
+    /// What its container may reach: `off`, `allowlist`, or `on`.
+    pub network: String,
+    /// The hosts an `allowlist` bot may reach, comma separated.
+    pub network_hosts: String,
     /// How it answers the privilege card: `ask` or `full` (ADR 0044, amended).
     ///
     /// It is a **preference**, not a grant: a bot in `full` still cannot do what the gate refuses, and
@@ -367,6 +371,102 @@ pub async fn set_computer(
     Ok(())
 }
 
+/// The network policies a bot may have.
+pub const NETWORK_MODES: [&str; 3] = ["off", "allowlist", "on"];
+
+/// Checks a network policy and the hosts that go with it.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] naming the reason, in the words the window shows.
+pub fn validate_network(network: &str, hosts: &str) -> Result<()> {
+    let network = network.trim();
+    if !NETWORK_MODES.contains(&network) {
+        return Err(AerieError::Invalid(format!(
+            "{network:?} is not a network policy; use off, allowlist, or on"
+        )));
+    }
+    if network != "allowlist" {
+        return Ok(());
+    }
+    let hosts = hosts.trim();
+    if hosts.is_empty() {
+        return Err(AerieError::Invalid(
+            "an allowlist with no hosts reaches nothing; name at least one host, or choose off"
+                .to_owned(),
+        ));
+    }
+    for host in hosts.split(',') {
+        let host = host.trim();
+        if host.is_empty() {
+            return Err(AerieError::Invalid(
+                "an allowlist holds a host and nothing empty between the commas".to_owned(),
+            ));
+        }
+        if host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(AerieError::Invalid(format!(
+                "{host:?} is not a host name: an allowlist is hosts, comma separated, with no spaces"
+            )));
+        }
+        if host.contains('/') {
+            return Err(AerieError::Invalid(format!(
+                "{host:?} has a path in it; an allowlist names hosts, and a host is a name"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Sets one bot's network policy and the hosts an allowlist names.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] for a policy that is not one of the three or an allowlist with no
+/// hosts, and [`AerieError::NotFound`] when no such bot exists.
+pub async fn set_network(pool: &AnyPool, name: &str, network: &str, hosts: &str) -> Result<()> {
+    validate_network(network, hosts)?;
+    let changed = sqlx::query(
+        "UPDATE bots SET network = $2, network_hosts = $3, updated_at = $4 \
+         WHERE name = $1 OR id = $1",
+    )
+    .bind(name.trim())
+    .bind(network.trim())
+    // The hosts are stored trimmed and joined without spaces, so two spellings of one list are one
+    // list and the agent is handed something it can split.
+    .bind(
+        hosts
+            .split(',')
+            .map(str::trim)
+            .filter(|host| !host.is_empty())
+            .collect::<Vec<_>>()
+            .join(","),
+    )
+    .bind(now_unix())
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if changed == 0 {
+        return Err(AerieError::NotFound(format!(
+            "no bot called {:?}",
+            name.trim()
+        )));
+    }
+    Ok(())
+}
+
+/// Returns the policy name a job is dispatched with.
+///
+/// The agent's word for "no network" is `none`, and the window's is `off`: one is what a machine is
+/// told and the other is what a person chose, and this is the one place they meet.
+#[must_use]
+pub fn network_policy(bot: &Bot) -> &'static str {
+    match bot.network.trim() {
+        "allowlist" => "allowlist",
+        "on" => "hub",
+        _ => "none",
+    }
+}
+
 /// Checks a workspace is a name a bot may be given: relative, inside the root, and not a way out.
 ///
 /// This is the whole of a bot's reach, so it is checked rather than trusted. `.`, `..`, an absolute
@@ -623,6 +723,71 @@ fn row_to_bot(row: &sqlx::any::AnyRow) -> Bot {
         started_at: row.get::<Option<i64>, _>("computer_started_at"),
         color: row.get::<String, _>("color"),
         workspace: row.get::<String, _>("workspace"),
+        network: row.get::<String, _>("network"),
+        network_hosts: row.get::<String, _>("network_hosts"),
+    }
+}
+
+#[cfg(test)]
+mod network_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_bot_reaches_nothing_until_somebody_says_otherwise() {
+        // ADR 0045: the container is the boundary, and a boundary with no network is a boundary with
+        // one useful direction. A fresh bot reaches nothing, and every other answer is one a person
+        // gave.
+        let store = crate::Store::open_memory().await.unwrap();
+        let bot = default_bot(store.pool()).await.unwrap();
+        assert_eq!(bot.network, "off");
+        assert_eq!(network_policy(&bot), "none", "the agent's word for off");
+
+        set_network(
+            store.pool(),
+            &bot.name,
+            "allowlist",
+            " crates.io , index.crates.io ",
+        )
+        .await
+        .unwrap();
+        let listed = resolve(store.pool(), &bot.name).await.unwrap();
+        assert_eq!(listed.network, "allowlist");
+        assert_eq!(
+            listed.network_hosts, "crates.io,index.crates.io",
+            "one spelling of one list, so the agent can split it"
+        );
+        assert_eq!(network_policy(&listed), "allowlist");
+        assert_eq!(list(store.pool()).await.unwrap()[0].network, "allowlist");
+
+        set_network(store.pool(), &bot.name, "on", "")
+            .await
+            .unwrap();
+        assert_eq!(
+            network_policy(&resolve(store.pool(), &bot.name).await.unwrap()),
+            "hub"
+        );
+
+        // Every refusal names the reason.
+        for (mode, hosts) in [
+            ("sometimes", ""),
+            ("allowlist", ""),
+            ("allowlist", ","),
+            ("allowlist", "crates .io"),
+            ("allowlist", "crates.io/path"),
+        ] {
+            assert!(
+                set_network(store.pool(), &bot.name, mode, hosts)
+                    .await
+                    .is_err(),
+                "{mode:?} with {hosts:?} is not a policy"
+            );
+        }
+        // A refusal leaves the row as it was.
+        assert_eq!(
+            resolve(store.pool(), &bot.name).await.unwrap().network,
+            "on"
+        );
+        store.close().await;
     }
 }
 

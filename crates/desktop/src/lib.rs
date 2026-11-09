@@ -1124,6 +1124,9 @@ fn wire_workspace(
                         ))
                     });
                     let teams = block_on(hub::teams(&address));
+                    // The standing grants: a permission a person can take back has to be visible
+                    // somewhere, and Settings is where a person looks for what is in force.
+                    let grants = block_on(hub::grants(&address));
                     let _ = slint::invoke_from_event_loop(move || {
                         let Some(window) = weak.upgrade() else {
                             return;
@@ -1142,6 +1145,13 @@ fn wire_workspace(
                             Err(error) => window.set_settings_message(error.message().into()),
                         }
                         paint_network(&window, &network_slot);
+                        match grants {
+                            Ok(rows) => {
+                                paint_grants(&window, &rows);
+                                window.set_grants_message(slint::SharedString::default());
+                            }
+                            Err(error) => window.set_grants_message(error.message().into()),
+                        }
                         match teams {
                             Ok(list) => {
                                 // The list is kept, so choosing a team is a redraw and not a
@@ -1309,6 +1319,79 @@ fn wire_workspace(
                 Err(error) => {
                     window.set_customize_workspace_message(error.message().into());
                 }
+            }
+        }
+    });
+
+    // The network chips in the same panel. Its own route like the rest: a policy that leaves a bot
+    // able to reach more than a person chose is the one mistake this field can make, so it is the hub
+    // that decides what a policy is.
+    window.on_customize_network_save({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        let workspace = Arc::clone(workspace);
+        move |network, hosts| {
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let name = {
+                let state = workspace.lock().expect("the workspace lock");
+                state
+                    .bots
+                    .get(state.selected)
+                    .map(|bot| bot.name.clone())
+                    .unwrap_or_default()
+            };
+            if name.is_empty() {
+                return;
+            }
+            match block_on(hub::set_bot_network(
+                &address,
+                &name,
+                network.as_str(),
+                hosts.as_str(),
+            )) {
+                Ok(bots) => {
+                    {
+                        let mut state = workspace.lock().expect("the workspace lock");
+                        let selected = state.selected.min(bots.len().saturating_sub(1));
+                        state.bots = bots;
+                        state.selected = selected;
+                    }
+                    paint_bots(&window, &workspace);
+                    open_customize(&window, &workspace);
+                    window.set_customize_network_message(
+                        "Saved. Its next command runs with this policy.".into(),
+                    );
+                }
+                Err(error) => window.set_customize_network_message(error.message().into()),
+            }
+        }
+    });
+
+    // Taking a permission back. It needs no confirmation, because the safe direction should always be
+    // one click: a dialog in front of a revocation is a dialog in front of the exit.
+    window.on_grant_revoke({
+        let weak = window.as_weak();
+        let slot = Arc::clone(slot);
+        move |id| {
+            let address = slot.lock().expect("the address lock").address.clone();
+            if address.is_empty() {
+                return;
+            }
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            match block_on(hub::revoke_grant(&address, id.as_str())) {
+                Ok(rows) => {
+                    paint_grants(&window, &rows);
+                    window.set_grants_message("Revoked. It will be asked again.".into());
+                }
+                Err(error) => window.set_grants_message(error.message().into()),
             }
         }
     });
@@ -2320,6 +2403,22 @@ fn paint_privileges(window: &AppWindow, rows: &[hub::PrivilegeInfo], selected: &
     window.set_privilege_rows(slint::ModelRc::new(slint::VecModel::from(drawn)));
 }
 
+/// Draws the grants that stand, newest action first as the hub lists them.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn paint_grants(window: &AppWindow, rows: &[hub::GrantInfo]) {
+    let drawn: Vec<GrantRow> = rows
+        .iter()
+        .map(|row| GrantRow {
+            id: row.id.clone().into(),
+            subject: row.subject.clone().into(),
+            tool: row.tool.clone().into(),
+            action: row.action.clone().into(),
+            scope: row.scope.clone().into(),
+        })
+        .collect();
+    window.set_grant_rows(slint::ModelRc::new(slint::VecModel::from(drawn)));
+}
+
 /// Reads the waiting requests and paints them.
 ///
 /// The turn runs in the hub, so a request can appear at any moment with nothing happening in the
@@ -2368,7 +2467,7 @@ fn paint_computer(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
 /// default look the same because they *are* the same, in the only place it matters.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn open_customize(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
-    let (name, color, named, path) = {
+    let (name, color, named, path, network, hosts) = {
         let state = workspace.lock().expect("the workspace lock");
         match state.bots.get(state.selected) {
             Some(bot) => (
@@ -2376,6 +2475,8 @@ fn open_customize(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
                 icon::colour_of(&bot.color),
                 bot.workspace.clone(),
                 bot.workspace_path.clone(),
+                bot.network.clone(),
+                bot.network_hosts.clone(),
             ),
             None => return,
         }
@@ -2389,6 +2490,9 @@ fn open_customize(window: &AppWindow, workspace: &Arc<Mutex<Workspace>>) {
     window.set_customize_workspace(named.into());
     window.set_customize_workspace_path(path.into());
     window.set_customize_workspace_message("".into());
+    window.set_customize_network(network.into());
+    window.set_customize_network_hosts(hosts.into());
+    window.set_customize_network_message("".into());
     window.set_customize_open(true);
 }
 
@@ -2980,6 +3084,8 @@ mod conversation_tests {
             color: String::new(),
             workspace: String::new(),
             workspace_path: String::new(),
+            network: "off".to_owned(),
+            network_hosts: String::new(),
         }];
         assert_eq!(conversation_name(&state), "Reviewer");
     }

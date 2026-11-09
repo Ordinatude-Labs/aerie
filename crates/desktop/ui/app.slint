@@ -66,6 +66,15 @@ export struct PrivilegeRow {
     scope: string,
 }
 
+// One standing grant, as Settings lists it: what it allows, and how long it lasts.
+export struct GrantRow {
+    id: string,
+    subject: string,
+    tool: string,
+    action: string,
+    scope: string,
+}
+
 // One answer a privilege card offers: the words a person reads, and the word the hub is sent.
 export struct PrivilegeAnswer {
     label: string,
@@ -201,10 +210,21 @@ component CustomizeBot inherits Rectangle {
     in-out property <string> workspace;
     in property <string> workspace-path;
     in property <string> workspace-message;
+    in-out property <string> network;
+    in-out property <string> network-hosts;
+    in property <string> network-message;
 
     callback close();
     callback save(color: string);
     callback workspace-save(workspace: string);
+    callback network-save(network: string, hosts: string);
+
+    // The three policies, in the order they open up.
+    property <[PrivilegeAnswer]> network-modes: [
+        { label: "Off", value: "off" },
+        { label: "Allowlist", value: "allowlist" },
+        { label: "On", value: "on" },
+    ];
 
     width: 100%;
     height: 100%;
@@ -340,6 +360,49 @@ component CustomizeBot inherits Rectangle {
             }
             if root.workspace-message != "" : Text {
                 text: root.workspace-message;
+                color: #9aa4b2;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+
+            // What its container may reach. Three choices and no free text for the mode: "sometimes"
+            // is not a network policy, and a string that has to be validated before it can be trusted
+            // is a string somebody will get wrong.
+            Text {
+                text: "NETWORK";
+                color: #6f7885;
+                font-size: 11px;
+                font-weight: 600;
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                for mode[midx] in root.network-modes : Rectangle {
+                    width: 92px;
+                    height: 30px;
+                    border-radius: 6px;
+                    border-width: root.network == mode.value ? 2px : 1px;
+                    border-color: root.network == mode.value ? #e8eaed : #2b313b;
+                    background: mode-area.has-hover ? #232830 : #15181d;
+                    Text {
+                        text: mode.label;
+                        color: #e8eaed;
+                        font-size: 12px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    mode-area := TouchArea {
+                        clicked => { root.network-save(mode.value, root.network-hosts); }
+                    }
+                }
+            }
+            if root.network == "allowlist" : LineEdit {
+                text <=> root.network-hosts;
+                min-height: root.field-height;
+                placeholder-text: "crates.io, index.crates.io";
+                accepted(text) => { root.network-save("allowlist", text); }
+            }
+            if root.network-message != "" : Text {
+                text: root.network-message;
                 color: #9aa4b2;
                 font-size: 11px;
                 wrap: word-wrap;
@@ -852,6 +915,17 @@ export component AppWindow inherits Window {
     in-out property <string> chat-message: "";
     // The calls waiting for an answer. Empty is the ordinary state; a card is drawn only from a
     // pending request row the hub wrote, so nothing a model says can raise one.
+    // What a bot's container may reach, in the customize panel: `off`, `allowlist`, or `on`, and the
+    // hosts an allowlist names.
+    in-out property <string> customize-network: "off";
+    in-out property <string> customize-network-hosts: "";
+    in-out property <string> customize-network-message: "";
+    callback customize-network-save(network: string, hosts: string);
+    // The grants that stand, and the one-click way to take one back. A grant a person cannot revoke is
+    // a permission with no owner.
+    in-out property <[GrantRow]> grant-rows: [];
+    in-out property <string> grants-message: "";
+    callback grant-revoke(id: string);
     in-out property <[PrivilegeRow]> privilege-rows: [];
     in-out property <string> privilege-message: "";
     // The four, in the order they are drawn: the shortest grant first, and the refusal last so it is
@@ -1321,6 +1395,72 @@ export component AppWindow inherits Window {
                     empty: "Reading the hub…";
                     rows: root.security-rows;
                     message: root.security-message;
+                }
+                // The grants that stand. A permission a person cannot take back is a permission with
+                // no owner, so every row carries the way out of it — and a session grant says so,
+                // because it is gone when the hub stops and that is a different promise.
+                Text {
+                    text: "Standing grants";
+                    color: #e8eaed;
+                    font-size: 18px;
+                }
+                if root.grant-rows.length == 0 : Text {
+                    text: "Nothing has been allowed for longer than one call.";
+                    color: #9aa4b2;
+                    font-size: 13px;
+                }
+                for grant[gidx] in root.grant-rows : Rectangle {
+                    border-radius: 8px;
+                    background: #15181d;
+                    HorizontalLayout {
+                        padding: 10px;
+                        spacing: 8px;
+                        VerticalLayout {
+                            spacing: 2px;
+                            horizontal-stretch: 1;
+                            Text {
+                                text: grant.subject + " · " + grant.tool;
+                                color: #e8eaed;
+                                font-size: 13px;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: grant.action;
+                                color: #9aa4b2;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
+                            Text {
+                                text: grant.scope == "session"
+                                    ? "until this hub stops"
+                                    : "always, until it is revoked";
+                                color: #6f7885;
+                                font-size: 11px;
+                            }
+                        }
+                        Rectangle {
+                            width: 76px;
+                            height: 30px;
+                            border-radius: 6px;
+                            background: revoke-area.has-hover ? #4a2a2a : #33201f;
+                            Text {
+                                text: "Revoke";
+                                color: #e8b4b4;
+                                font-size: 12px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            revoke-area := TouchArea {
+                                clicked => { root.grant-revoke(grant.id); }
+                            }
+                        }
+                    }
+                }
+                if root.grants-message != "" : Text {
+                    text: root.grants-message;
+                    color: #9aa4b2;
+                    font-size: 12px;
+                    wrap: word-wrap;
                 }
                 Text { text: "Teams"; color: #e8eaed; font-size: 18px; }
                 Text {
@@ -2269,6 +2409,10 @@ export component AppWindow inherits Window {
         workspace <=> root.customize-workspace;
         workspace-path: root.customize-workspace-path;
         workspace-message: root.customize-workspace-message;
+        network: root.customize-network;
+        network-hosts <=> root.customize-network-hosts;
+        network-message: root.customize-network-message;
+        network-save(network, hosts) => { root.customize-network-save(network, hosts); }
         close => { root.customize-close(); }
         save(color) => { root.customize-save(color); }
         workspace-save(workspace) => { root.customize-workspace-save(workspace); }

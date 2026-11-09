@@ -65,6 +65,10 @@ pub enum Request {
         /// default image; the agent decides whether it may.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         container: Option<String>,
+        /// What the job may reach: `none`, `hub`, or `allowlist`. Absent is `none`, which is what every
+        /// caller before this field meant.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        network: String,
     },
     /// Ask a job to stop.
     Cancel {
@@ -1087,6 +1091,7 @@ async fn answer(context: &Arc<HubContext>, request: Request) -> Response {
             approval,
             secrets,
             container,
+            network,
         } => match queue(
             context,
             &machine,
@@ -1096,6 +1101,7 @@ async fn answer(context: &Arc<HubContext>, request: Request) -> Response {
             approval.as_deref(),
             &secrets,
             container.as_deref(),
+            &network,
         )
         .await
         {
@@ -1607,6 +1613,7 @@ async fn queue(
     approval: Option<&str>,
     secrets: &[String],
     container: Option<&str>,
+    network: &str,
 ) -> Result<String> {
     if argv.is_empty() {
         return Err(AerieError::Invalid("the command is empty".to_owned()));
@@ -1695,7 +1702,18 @@ async fn queue(
         cwd: &cwd,
         env_json: "{}",
         risk_class: risk.as_str(),
-        network_policy: "none",
+        // The caller's policy or none: an unknown word is refused rather than quietly downgraded to
+        // nothing, because a person who asked for `on` and got `off` would debug the wrong thing.
+        network_policy: match network.trim() {
+            "" | "none" | "off" => "none",
+            "hub" | "on" => "hub",
+            "allowlist" => "allowlist",
+            other => {
+                return Err(AerieError::Invalid(format!(
+                    "{other:?} is not a network policy; use none, hub, or allowlist"
+                )));
+            }
+        },
         requested_by: None,
         container,
         secrets_json: &secrets_json,
@@ -2028,6 +2046,7 @@ mod tests {
             approval: None,
             secrets: vec!["secret://vault/db#password:fd:AERIE_SECRET_FD".to_owned()],
             container: None,
+            network: String::new(),
         });
     }
 
@@ -2077,6 +2096,7 @@ mod tests {
             approval: None,
             secrets: Vec::new(),
             container: None,
+            network: String::new(),
         });
         request_round_trips(Request::Run {
             machine: "m-1".to_owned(),
@@ -2086,6 +2106,7 @@ mod tests {
             approval: Some("a-1".to_owned()),
             container: None,
             secrets: Vec::new(),
+            network: String::new(),
         });
     }
 
@@ -2099,6 +2120,7 @@ mod tests {
             approval: None,
             container: None,
             secrets: Vec::new(),
+            network: String::new(),
         })
         .unwrap();
         assert!(!text.contains("approval"));
@@ -2440,6 +2462,7 @@ mod tests {
                 None,
                 &[],
                 None,
+                "none",
             )
             .await
             .unwrap_err();
@@ -2463,6 +2486,7 @@ mod tests {
                 Some(&id),
                 &[],
                 None,
+                "none",
             )
             .await
             .unwrap();
@@ -2483,6 +2507,7 @@ mod tests {
                 Some(&id),
                 &[],
                 None,
+                "none",
             )
             .await
             .unwrap_err();
@@ -2511,6 +2536,7 @@ mod tests {
                 Some(&id),
                 &[],
                 None,
+                "none",
             )
             .await
             .unwrap_err();
@@ -2539,6 +2565,7 @@ mod tests {
                 Some(&id),
                 &[],
                 None,
+                "none",
             )
             .await
             .unwrap_err();
@@ -2736,6 +2763,7 @@ mod tests {
                 None,
                 &[],
                 None,
+                "none",
             )
             .await
             .unwrap_err();
@@ -2767,6 +2795,7 @@ mod tests {
                 Some(&id),
                 &[],
                 None,
+                "none",
             )
             .await
             .unwrap();
@@ -2795,6 +2824,7 @@ mod tests {
                 None,
                 &[],
                 None,
+                "none",
             )
             .await
             .unwrap_err();

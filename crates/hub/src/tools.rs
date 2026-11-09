@@ -156,6 +156,25 @@ pub fn catalogue() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
+            name: "run_host".to_owned(),
+            description: "Run a command on this machine, outside the container. It needs a person's \
+                          permission every time, unless they have allowed it, and a refusal is one \
+                          sentence. Use it only when the container cannot do the job."
+                .to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "argv": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "The command and its arguments, as separate strings."
+                    }
+                },
+                "required": ["argv"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
             name: "read_file".to_owned(),
             description: "Read a text file from this bot's workspace. The path is relative to the                           workspace; anything outside it is refused."
                 .to_owned(),
@@ -216,11 +235,33 @@ pub struct Admin {
     pub workspace: std::path::PathBuf,
     /// The bot's image, or empty for the machine's default.
     pub image: String,
+    /// The bot's network policy, in the agent's words: `none`, `hub`, or `allowlist`.
+    pub network: String,
+    /// Who is asking, and where their answers are kept. Empty means no gate: a loop with no store
+    /// cannot record a decision, so it cannot ask for one either.
+    pub gate: Option<Gate>,
+    /// How long a card may wait for an answer before the call is refused.
+    pub consent: std::time::Duration,
     /// How long one call may take.
     pub timeout: std::time::Duration,
 }
 
 impl Admin {
+    /// Returns a copy, for a test that has to move one into a task while keeping the settings.
+    #[cfg(test)]
+    fn clone_for_test(&self) -> Self {
+        Self {
+            data_dir: self.data_dir.clone(),
+            machine: self.machine.clone(),
+            workspace: self.workspace.clone(),
+            image: self.image.clone(),
+            network: self.network.clone(),
+            gate: self.gate.clone(),
+            consent: self.consent,
+            timeout: self.timeout,
+        }
+    }
+
     /// Resolves a model-supplied path inside the workspace, or refuses.
     ///
     /// The check is on the **joined** path and not on the string: `../..` is refused, and so is a
@@ -262,9 +303,24 @@ impl Admin {
     }
 
     /// Runs one command in the bot's container, and waits for it.
+    ///
+    /// No gate: the container is the boundary (ADR 0045), so there is nothing to ask about.
     async fn run_command(&self, arguments: &serde_json::Value) -> Outcome {
+        match argv_of(arguments) {
+            Ok(words) => self.run_words(words).await,
+            Err(refusal) => refusal,
+        }
+    }
+
+    /// Runs one command **on this machine**, through the gate.
+    ///
+    /// The difference from [`run_command`](Self::run_command) is the whole of ADR 0045: this one runs
+    /// outside the container, so it is asked about first. Everything after the answer is the same
+    /// dispatch, because a job is a job — what changes is that this one carries no container and the
+    /// machine's own network policy rather than the bot's.
+    async fn run_on_host(&self, arguments: &serde_json::Value) -> Outcome {
         let Some(argv) = arguments["argv"].as_array() else {
-            return Outcome::refused("run needs `argv`, an array of strings");
+            return Outcome::refused("run_host needs `argv`, an array of strings");
         };
         let mut words = Vec::with_capacity(argv.len());
         for word in argv {
@@ -276,21 +332,76 @@ impl Admin {
         if words.is_empty() {
             return Outcome::refused("`argv` is empty; there is nothing to run");
         }
+        let Some(gate) = self.gate.as_ref() else {
+            return Outcome::refused(
+                "this hub has no store to record a permission in, so a command on this machine \
+                 cannot be asked about and is refused",
+            );
+        };
+        let action = serde_json::json!({ "argv": words });
+        match gate
+            .decide(
+                &ToolCall {
+                    id: String::new(),
+                    name: "run_host".to_owned(),
+                    arguments: action.to_string(),
+                },
+                &action,
+            )
+            .await
+        {
+            Outcome {
+                decision: Decision::Allowed,
+                ..
+            } => {}
+            refused => return refused,
+        }
+        let host = Admin {
+            data_dir: self.data_dir.clone(),
+            machine: self.machine.clone(),
+            workspace: self.workspace.clone(),
+            image: String::new(),
+            network: "none".to_owned(),
+            gate: None,
+            consent: self.consent,
+            timeout: self.timeout,
+        };
+        host.run_words(words).await
+    }
+
+    /// Dispatches one argv to the machine, and waits for it.
+    ///
+    /// The container is `Some(image)` for a container call and `None` for a host call: an empty image
+    /// name asks the machine for its default, which is a different thing from asking for no container
+    /// at all.
+    async fn run_words(&self, words: Vec<String>) -> Outcome {
         let seconds = self.timeout.as_secs().max(1);
         let queued = self
             .ask(&crate::admin::Request::Run {
                 machine: self.machine.clone(),
                 argv: words,
-                // The workspace is where a tool acts, and the container mounts it (ADR 0045).
                 cwd: self.workspace.display().to_string(),
                 timeout_secs: seconds,
                 approval: None,
                 secrets: Vec::new(),
-                // Empty asks for the machine's default image; the bot's image names one when it has
-                // one, and the agent decides whether it may run it.
-                container: Some(self.image.clone()),
+                container: self.container(),
+                network: self.network.clone(),
             })
             .await;
+        self.wait_for_job(queued).await
+    }
+
+    /// The container a call asks for: the bot's image, or none for a host call.
+    fn container(&self) -> Option<String> {
+        (!self.image.is_empty()).then(|| self.image.clone())
+    }
+
+    /// Polls a queued job until it is terminal, and renders its answer.
+    ///
+    /// The wait is bounded by the call's own timeout plus a margin for the machine to start it, so a
+    /// command that ignores its limit cannot hold the turn forever. A job still running at the bound
+    /// says so and names itself, because a person can go and look at it.
+    async fn wait_for_job(&self, queued: crate::admin::Response) -> Outcome {
         let job = match queued {
             crate::admin::Response::Accepted { job_id } => job_id,
             crate::admin::Response::Rejected { message, .. } => return Outcome::refused(message),
@@ -300,8 +411,6 @@ impl Admin {
                 ));
             }
         };
-        // The wait is bounded by the call's own timeout plus a margin for the machine to start it, so
-        // a command that ignores its limit cannot hold the turn forever.
         let deadline =
             std::time::Instant::now() + self.timeout + std::time::Duration::from_secs(30);
         loop {
@@ -408,6 +517,151 @@ impl Admin {
     }
 }
 
+/// Where a host call asks for permission, and waits for the answer.
+///
+/// The gate lives here rather than in the loop because it belongs to the **target**: a container call
+/// needs no permission (ADR 0045), and a host call does. The order it asks in is the order of the four
+/// answers: a standing grant, then a grant for this session, then the bot's own preference — and only
+/// then a card.
+///
+/// The wait is bounded. A card nobody answers is not a yes: when the deadline passes the call is
+/// refused with a sentence saying it went unanswered, because an assistant holding a queue forever is
+/// an assistant nobody can use.
+#[derive(Clone, Debug)]
+pub struct Gate {
+    /// The bot asking.
+    pub subject: String,
+    /// The store the requests and grants live in.
+    pub pool: AnyPool,
+    /// How long a card may wait.
+    pub patience: std::time::Duration,
+}
+
+impl Gate {
+    /// Decides whether one host call may run, asking a person when it has to.
+    async fn decide(&self, call: &ToolCall, action: &serde_json::Value) -> Outcome {
+        // A bot that answers its own requests is not asked. A preference, not a grant: a refusal is
+        // still a refusal, and the network and the sandbox are untouched (ADR 0044, amended).
+        match aerie_store::bots::resolve(&self.pool, &self.subject).await {
+            Ok(bot) if bot.is_full() => return Outcome::ran(String::new()).with_risk(host_risk()),
+            Ok(_) => {}
+            Err(error) => return Outcome::refused(error.message().to_owned()),
+        }
+        match aerie_store::privileges::standing(&self.pool, &self.subject, &call.name, action).await
+        {
+            Ok(Some(_)) => {
+                // A single-use grant is spent before it is relied on, so two calls that race cannot
+                // both spend it.
+                match aerie_store::privileges::spend(&self.pool, &self.subject, &call.name, action)
+                    .await
+                {
+                    Ok(_) => return Outcome::ran(String::new()).with_risk(host_risk()),
+                    Err(error) => return Outcome::refused(error.message().to_owned()),
+                }
+            }
+            Ok(None) => {}
+            Err(error) => return Outcome::refused(error.message().to_owned()),
+        }
+        let hash = aerie_store::privileges::action_hash(action).unwrap_or_default();
+        match crate::privileges::allowed_in_session(&self.subject, &call.name, &hash) {
+            Ok(true) => return Outcome::ran(String::new()).with_risk(host_risk()),
+            Ok(false) => {}
+            Err(error) => return Outcome::refused(error.message().to_owned()),
+        }
+        // Nothing covers it, so the card goes up and the loop waits.
+        let id =
+            match aerie_store::privileges::request(&self.pool, &self.subject, &call.name, action)
+                .await
+            {
+                Ok(id) => id,
+                Err(error) => return Outcome::refused(error.message().to_owned()),
+            };
+        let deadline = std::time::Instant::now() + self.patience;
+        loop {
+            match answered(&self.pool, &id).await {
+                Ok(Answered::Allowed) => return Outcome::ran(String::new()).with_risk(host_risk()),
+                Ok(Answered::Refused) => {
+                    return Outcome::refused("the person at this machine refused that command");
+                }
+                Ok(Answered::Waiting) => {}
+                Err(error) => return Outcome::refused(error.message().to_owned()),
+            }
+            if std::time::Instant::now() >= deadline {
+                return Outcome::refused(format!(
+                    "nobody answered the permission card within {}s, so it was refused; ask again \
+                     when somebody is at the machine",
+                    self.patience.as_secs()
+                ));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+}
+
+/// Reads an argv out of a call's arguments, or refuses with the sentence the model reads.
+fn argv_of(arguments: &serde_json::Value) -> std::result::Result<Vec<String>, Outcome> {
+    let Some(argv) = arguments["argv"].as_array() else {
+        return Err(Outcome::refused("run needs `argv`, an array of strings"));
+    };
+    let mut words = Vec::with_capacity(argv.len());
+    for word in argv {
+        match word.as_str() {
+            Some(word) => words.push(word.to_owned()),
+            None => {
+                return Err(Outcome::refused(
+                    "every argument in `argv` has to be a string",
+                ));
+            }
+        }
+    }
+    if words.is_empty() {
+        return Err(Outcome::refused("`argv` is empty; there is nothing to run"));
+    }
+    Ok(words)
+}
+
+/// The risk class a host call is recorded under.
+fn host_risk() -> String {
+    "R2".to_owned()
+}
+
+/// What has become of one request.
+enum Answered {
+    /// It is still waiting for a person.
+    Waiting,
+    /// Somebody allowed it.
+    Allowed,
+    /// Somebody refused it.
+    Refused,
+}
+
+/// Reads the answer to one request out of the store.
+///
+/// A row that was answered and is gone from `pending` is found in the grants: an `allow-*` answer
+/// writes a row with the grant's scope, and a refusal writes one with `refused`. That is why the read
+/// is two queries and not a field: the decision is the row's scope, and a request that is still
+/// waiting is the row that is still `pending`.
+async fn answered(pool: &AnyPool, id: &str) -> aerie_core::Result<Answered> {
+    if aerie_store::privileges::pending(pool)
+        .await?
+        .iter()
+        .any(|row| row.id == id)
+    {
+        return Ok(Answered::Waiting);
+    }
+    let scope: Option<String> = sqlx::query_scalar("SELECT scope FROM privileges WHERE id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(match scope.as_deref() {
+        Some("refused") => Answered::Refused,
+        // `once` is spent by the caller above; `session` and `always` are the two that allow, and a
+        // row that is simply gone was answered and then revoked, which is not a yes.
+        Some("once" | "session" | "always") => Answered::Allowed,
+        _ => Answered::Refused,
+    })
+}
+
 /// Turns an admin file answer into an outcome.
 fn decode_file(answer: crate::admin::Response) -> Outcome {
     match answer {
@@ -472,6 +726,7 @@ impl Executor for Admin {
             "run" => self.run_command(&arguments).await,
             "read_file" => self.read(&arguments).await,
             "write_file" => self.write(&arguments).await,
+            "run_host" => self.run_on_host(&arguments).await,
             // Listing is a second request shape on the wire, and pretending otherwise by running
             // `ls` would give the model an answer it cannot rely on. Refused in a sentence until the
             // protocol has it.
@@ -918,16 +1173,27 @@ mod tests {
         let tools = catalogue();
         assert_eq!(
             tools.len(),
-            4,
-            "the catalogue is the four tools the plan names"
+            5,
+            "four in the container, and one on this machine"
         );
         let mut names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
         names.sort_unstable();
-        assert_eq!(names, vec!["list_files", "read_file", "run", "write_file"]);
+        assert_eq!(
+            names,
+            vec!["list_files", "read_file", "run", "run_host", "write_file"]
+        );
         for tool in &tools {
             assert!(!tool.description.is_empty(), "{} is described", tool.name);
+            // Each says where it acts, and the host one says the opposite on purpose: it is the tool
+            // that is **not** in the workspace, and a model that cannot tell them apart will pick the
+            // wrong one every time.
+            let where_it_acts = if tool.name == "run_host" {
+                "this machine"
+            } else {
+                "workspace"
+            };
             assert!(
-                tool.description.contains("workspace"),
+                tool.description.contains(where_it_acts),
                 "{} says where it acts: {}",
                 tool.name,
                 tool.description
@@ -947,6 +1213,9 @@ mod tests {
             machine: "this-one".to_owned(),
             workspace: dir.join("workspace"),
             image: "example/dev:1".to_owned(),
+            network: "none".to_owned(),
+            gate: None,
+            consent: std::time::Duration::from_secs(5),
             timeout: std::time::Duration::from_secs(5),
         }
     }
@@ -1061,6 +1330,107 @@ mod tests {
             outcome.content.contains("read_file"),
             "it lists what it does offer"
         );
+    }
+
+    #[tokio::test]
+    async fn a_command_on_this_machine_waits_for_the_card_and_obeys_it() {
+        // The whole difference between the two run tools (ADR 0045): this one is asked about first.
+        // The card is written, the answer decides, and a refusal is a sentence the model can read.
+        let dir = tempfile::tempdir().unwrap();
+        let store = aerie_store::Store::open_memory().await.unwrap();
+        aerie_store::bootstrap_owner(store.pool(), "owner", "a long password 1", "Home")
+            .await
+            .unwrap();
+        let bot = aerie_store::bots::default_bot(store.pool()).await.unwrap();
+        let listener = serve_fake_admin(
+            dir.path(),
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        );
+
+        let mut admin = admin(dir.path());
+        admin.gate = Some(Gate {
+            subject: bot.name.clone(),
+            pool: store.pool().clone(),
+            patience: std::time::Duration::from_secs(20),
+        });
+        let call = ToolCall {
+            id: "c1".to_owned(),
+            name: "run_host".to_owned(),
+            arguments: serde_json::json!({"argv": ["uptime"]}).to_string(),
+        };
+
+        // Nothing has been granted, so the call parks on a card and the loop waits.
+        let waiting = {
+            let executor = admin.clone_for_test();
+            tokio::spawn(async move { Executor::run(&executor, &call).await })
+        };
+        let id = wait_for_request(store.pool()).await;
+        // The card names the argv as the action, which is what a person reads.
+        assert!(
+            aerie_store::privileges::pending(store.pool())
+                .await
+                .unwrap()
+                .iter()
+                .any(|row| row.id == id && row.tool == "run_host"),
+            "the request is for the host tool"
+        );
+        // Answering it lets the command run.
+        aerie_store::privileges::decide(
+            store.pool(),
+            &id,
+            aerie_store::privileges::Answer::Always,
+            "owner",
+        )
+        .await
+        .unwrap();
+        let allowed = waiting.await.unwrap();
+        listener.abort();
+        assert_eq!(allowed.decision, Decision::Allowed, "{:?}", allowed.content);
+        assert!(allowed.content.contains("hi"), "{}", allowed.content);
+
+        // And a refusal is one sentence, with the command never run.
+        let refused_call = ToolCall {
+            id: "c2".to_owned(),
+            name: "run_host".to_owned(),
+            arguments: serde_json::json!({"argv": ["id"]}).to_string(),
+        };
+        let executor = admin.clone_for_test();
+        let waiting = tokio::spawn(async move { Executor::run(&executor, &refused_call).await });
+        let id = wait_for_request(store.pool()).await;
+        aerie_store::privileges::decide(
+            store.pool(),
+            &id,
+            aerie_store::privileges::Answer::Refused,
+            "owner",
+        )
+        .await
+        .unwrap();
+        let refused = waiting.await.unwrap();
+        assert_eq!(refused.decision, Decision::Refused);
+        assert!(
+            refused.content.starts_with("refused: "),
+            "{}",
+            refused.content
+        );
+        assert!(refused.content.contains("refused"), "{}", refused.content);
+        store.close().await;
+    }
+
+    /// Waits for a pending request to appear, and returns its identifier.
+    async fn wait_for_request(pool: &sqlx::AnyPool) -> String {
+        let started = std::time::Instant::now();
+        loop {
+            if let Ok(rows) = aerie_store::privileges::pending(pool).await
+                && let Some(row) = rows.first()
+            {
+                return row.id.clone();
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(20),
+                "no card was raised"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
     }
 
     /// A Unix socket that answers admin requests, so the executor's shape is proved without an agent.

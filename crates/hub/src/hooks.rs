@@ -206,6 +206,8 @@ async fn act(
         approval: None,
         container: trigger.container.clone(),
         secrets: Vec::new(),
+        // A trigger's network comes from the machine's own configuration: it is not a bot's policy.
+        network: String::new(),
     };
     let outcome = crate::admin::call(data_dir, &request).await;
 

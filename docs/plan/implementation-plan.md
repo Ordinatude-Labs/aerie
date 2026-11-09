@@ -4519,6 +4519,9 @@ notification channel, and where fuzzing runs — are decided in
 | 306 | The loop could not be used from the chat route: the hub had no way to know which bot a message was for, so it had no workspace and no image to give the executor. | Built: `x-aerie-bot`, honoured only from loopback; `tools_turn` runs the turn through the loop when there is a bot, a data directory and an **active machine**, and returns `None` — forward it unchanged — otherwise; `messages_of` reads only the shapes the loop can continue. The window sends the header, and its settings test proves the fallback with no machine enrolled. ADR 0044 amended. | 7.49.264 |
 | 307 | The gate failed a second way that had nothing to do with the change: after the agent was restarted mid-smoke, the script waited ten seconds for it to reconnect, and on a loaded machine that is a coin toss. It now waits thirty, prints the agent log, and says so when it gives up, instead of a later step failing with no reason beside it. | A second flake found by running the gate, recorded rather than absorbed. | 7.49.264 |
 | 308 | The hub could hold a privilege request and the window had no card: no way to see one, and no way to answer it. | Built: `hub::{privileges, decide_privilege, action_line}` and a **card** above the composer drawn from pending request rows — the bot, the tool, and the action as one line — with the four answers (once, session, always, refuse) and no default. A half-second timer reads the list, because the turn runs in the hub. Proven end to end by `crates/desktop/tests/privilege_card.rs`: read, answer, once and refuse leaving nothing standing, always leaving a grant, and a wrong word refused. The loop does not raise a card yet — its calls all run in the bot's container, which needs none. | 7.49.265 |
+| 308 | The card existed and nothing could raise it: every tool ran in the bot's container, which needs no permission, so the four answers had nothing to answer. | Built: `run_host` in the catalogue and `tools::Gate` — standing grant (a `once` grant spent before it is relied on), session grant, the bot's own preference, then a card the loop waits on, bounded at five minutes and refused in a sentence when nobody answers. Tested with a real request, an `always` answer that runs the command, and a refusal that does not. | 7.49.266 |
+| 309 | A bot could not be given a network policy: the container was `--network none` and nothing in the product could say otherwise, so a bot could not install a dependency. | `bots.network` and `bots.network_hosts` (migration `0113`) with `off` as the default, an allowlist with no hosts refused, `POST /bots/network`, three chips and a host field in **Customize**, and the policy handed to every job the bot dispatches. The hosts are kept across a mode change. Issue [#56](https://github.com/Ordinatude-Labs/aerie/issues/56) is the container half. | 7.49.266 |
+| 310 | A standing grant could not be taken back from the product: `privileges::revoke` existed with no route, and nothing listed what was in force. | `POST /privileges/revoke`, and a **Standing grants** list in Settings with **Revoke** on every row, saying whether it lasts until the hub stops or until it is revoked. No confirmation, because a revocation is the safe direction. | 7.49.266 |
 | 263 | A provider's 404 reached the person as `{"detail":"Not Found"}` under their own prompt. | The window read only the OpenAI error shape and printed anything else whole, so a base URL that was missing its prefix produced a body with no sentence in it. Refusals are read by field name, bounded, and a 404 says that a provider's base URL usually ends in /v1. | 7.49.245 |
 | 264 | A peer could be paired by a tailnet address, which stops working when the machine is replaced. | `peer pair` accepted any endpoint, so a peer's identity was an address that Tailscale reassigns. It now requires https and a MagicDNS name, refuses address literals, and checks the name is inside the team's tailnet when one is recorded. | 7.49.245 |
 | 259 | Bots had no row and no surface, so the window's navigation was a set of tabs and a persona could not be named. | The product could not express "a different assistant" and nothing could be listed. `bots` is now a table with a name, a model (empty means the router chooses), instructions, and a switch, read and written from the window and from `aerie-hub bot`. | 7.49.242 |
@@ -12274,6 +12277,40 @@ The conversation is named by the client and the hub has no other name for it: th
 **The meter.** `context` (§7.49.236) could already estimate a conversation and say whether to compact; nothing displayed it. `paint_context` sets `chat-tokens` from `context::tokens` after every turn, and the line turns red at ninety percent of `chat-window` — the threshold at which the store's answer becomes `must`, so the colour and the rule agree. **The window is not stated anywhere yet**, so it defaults to zero and the line shows a count without a percentage. Drawing a percentage against a denominator this build invented would be a number that looks like a measurement and is not one; the honest surface until a model's window is recorded is the count, and the percentage appears by itself once something sets it.
 
 **What the evidence is.** The route has a test that queues two messages, lists them, steers one and reads the state back, and is refused with the two action names when it asks for an action that does not exist. The window's half is compile-checked and its logic is the store's tested logic: there is no automated test for a Slint property, and this build does not claim one. Driving a real window to look at a badge is not evidence that the badge is right; it is a test of the person's patience. The meter's arithmetic is `context`'s, which is tested.
+
+#### 7.49.266 The gaps behind the card
+
+Three things the card could not do, closed together because each is the other's reason to exist.
+
+**A host target that raises it.** `run` acts in the bot's container and is not asked about (ADR 0045);
+`run_host` acts on this machine and is. `tools::Gate` decides in the order of the four answers: a
+standing grant — a `once` grant is **spent** before it is relied on, so two calls that race cannot both
+spend it — then a session grant, then the bot's own preference, and only then a card. The loop waits on
+it, and the wait is bounded at five minutes: a card nobody answers is refused with a sentence saying so,
+because an assistant holding a queue forever is an assistant nobody can use.
+
+**A network policy per bot.** Migration `0113` adds `bots.network` (`off`, `allowlist`, `on`) and the
+hosts an allowlist names. Off is the default, and an allowlist with no hosts is a policy that reaches
+nothing and is refused rather than stored. `POST /bots/network` changes it, the **Customize** panel
+draws three chips and a host field, and the executor hands the policy to the job: `bots::network_policy`
+is the one place the window's `off` and the agent's `none` meet. The hosts are kept when the mode leaves
+`allowlist`, so switching away and back does not need typing them twice.
+
+**A grant that can be taken back.** `POST /privileges/revoke` deletes a standing grant, and Settings
+lists every one with **Revoke** beside it and the promise it makes — "until this hub stops" for a session
+grant, "always, until it is revoked" for the other. A revocation needs no confirmation: the safe
+direction should be one click, and a dialog in front of the exit is a dialog in front of the exit.
+
+**The evidence.** `a_command_on_this_machine_waits_for_the_card_and_obeys_it` raises a real request,
+answers it `always`, and sees the command run; then raises another, refuses it, and sees one sentence and
+no command. The network policy has two tests — the store's, and the route's, including the hosts being
+kept across a mode change. The catalogue test now checks that the host tool says *where it acts*, because
+a model that cannot tell `run` from `run_host` will pick the wrong one every time.
+
+**Not claimed:** a container that honours the policy. `agent/container.rs` still pins `--network none` on
+launch (issue [#56](https://github.com/Ordinatude-Labs/aerie/issues/56)), so the policy reaches the job
+and the agent decides — and today the agent's container says no. That is a refusal, not a silent
+downgrade, and it is the next piece of this plan.
 
 #### 7.49.265 The card, in the conversation
 

@@ -52,6 +52,12 @@ const BOT_HEADER: &str = "x-aerie-bot";
 /// How long one tool call may take, before the loop stops waiting for it.
 const TOOL_TIMEOUT_SECS: u64 = 120;
 
+/// How long a permission card may wait for an answer before the call is refused.
+///
+/// Five minutes: long enough for somebody who stepped away to come back, short enough that a turn
+/// nobody is watching ends instead of holding the queue until the window closes.
+const CARD_WAIT_SECS: u64 = 300;
+
 /// The embedding path.
 const EMBEDDINGS_PATH: &str = "/v1/embeddings";
 
@@ -958,14 +964,15 @@ async fn handle<A: Api>(state: &A, raw: &[u8], options: &Options, peer: SocketAd
     if path == crate::provider_config::MODELS_PATH {
         return provider_models_route(state, method, raw, end, options, peer).await;
     }
-    if path == crate::privileges::PATH {
-        return privileges_route(state, method, raw, end, peer).await;
+    if path == crate::privileges::PATH || path == crate::privileges::REVOKE_PATH {
+        return privileges_route(state, method, path, raw, end, peer).await;
     }
     if path == crate::workspace::BOTS
         || path == crate::workspace::BOT_PERMISSIONS
         || path == crate::workspace::COMPUTER
         || path == crate::workspace::APPEARANCE
         || path == crate::workspace::BOT_WORKSPACE
+        || path == crate::workspace::BOT_NETWORK
         || path == crate::workspace::SCHEDULES
         || path == crate::workspace::VAULT
         || path == crate::workspace::TEAMS
@@ -2027,6 +2034,8 @@ async fn workspace_route<A: Api>(
         crate::workspace::bots(pool, options.data_dir.as_deref(), body).await
     } else if path == crate::workspace::BOT_PERMISSIONS {
         crate::workspace::bot_permissions(pool, body.unwrap_or_default()).await
+    } else if path == crate::workspace::BOT_NETWORK {
+        crate::workspace::bot_network(pool, body.unwrap_or_default()).await
     } else if path == crate::workspace::BOT_WORKSPACE {
         let Some(data_dir) = options.data_dir.as_deref() else {
             return error_response(ApiErrorCode::NotFound, "this hub has no data directory");
@@ -2111,6 +2120,7 @@ async fn providers_route<A: Api>(
 async fn privileges_route<A: Api>(
     state: &A,
     method: &str,
+    path: &str,
     raw: &[u8],
     end: usize,
     peer: SocketAddr,
@@ -2135,6 +2145,12 @@ async fn privileges_route<A: Api>(
     }
     if method != "POST" {
         return method_not_allowed("use GET or POST for the privilege card");
+    }
+    if path == crate::privileges::REVOKE_PATH {
+        return match crate::privileges::revoke(pool, raw.get(end..).unwrap_or_default()).await {
+            Ok(answer) => json_response(answer.status, &answer.body),
+            Err(error) => error_response(ApiErrorCode::InvalidRequest, error.message()),
+        };
     }
     match crate::privileges::decide(pool, raw.get(end..).unwrap_or_default()).await {
         Ok(answer) => json_response(answer.status, &answer.body),
@@ -2541,6 +2557,15 @@ async fn tools_turn<A: Api>(
         machine: machine.id.clone(),
         workspace,
         image: bot.image.clone(),
+        network: aerie_store::bots::network_policy(&bot).to_owned(),
+        // The gate, so a command **on this machine** raises a card and a command in the container
+        // does not (ADR 0045).
+        gate: Some(crate::tools::Gate {
+            subject: bot.name.clone(),
+            pool: pool.clone(),
+            patience: std::time::Duration::from_secs(CARD_WAIT_SECS),
+        }),
+        consent: std::time::Duration::from_secs(CARD_WAIT_SECS),
         timeout: std::time::Duration::from_secs(TOOL_TIMEOUT_SECS),
     };
     let tool_loop = crate::tools::Loop {

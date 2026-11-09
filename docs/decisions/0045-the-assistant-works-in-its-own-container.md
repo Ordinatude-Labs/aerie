@@ -110,6 +110,13 @@ one up, stopping it, and asking what it is doing are three actions on one route
 (`/bots/computer`), separate from the route that writes the whole bot — a control that sent only a
 state would otherwise clear the model and the instructions.
 
+**A bot has a network policy, and it is off.** The container is the boundary, and a boundary with no
+network is a boundary with one useful direction: a bot that cannot reach a package registry cannot
+install a dependency, and one that can reach anything is not a sandbox. So the policy is on the bot's
+row — `off`, `allowlist` with named hosts, or `on` — and every job the bot's tools dispatch carries it.
+An allowlist with no hosts reaches nothing, and is refused rather than stored, because a policy that
+does what `off` does is a sentence somebody will misread.
+
 ## Consequences
 
 - A long job — a hundred commands, a build, a test loop — runs uninterrupted, which was the point of

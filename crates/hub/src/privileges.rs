@@ -196,6 +196,37 @@ pub async fn decide(pool: &AnyPool, body: &[u8]) -> Result<HttpAnswer> {
     })
 }
 
+/// The path that revokes a standing grant.
+pub const REVOKE_PATH: &str = "/privileges/revoke";
+
+/// One revocation from the window.
+#[derive(serde::Deserialize)]
+struct Revocation {
+    id: String,
+}
+
+/// Revokes one standing grant, and returns the state the window draws next.
+///
+/// A revocation is the safe direction, so it needs no step-up: taking a permission away is a thing a
+/// person should always be able to do quickly.
+///
+/// # Errors
+///
+/// Returns [`AerieError::Invalid`] when the body names no grant, and [`AerieError::NotFound`] when
+/// there is no such grant.
+pub async fn revoke(pool: &AnyPool, body: &[u8]) -> Result<HttpAnswer> {
+    let Ok(revocation) = serde_json::from_slice::<Revocation>(body) else {
+        return Err(AerieError::Invalid(
+            "the body is not a revocation: it needs an id".to_owned(),
+        ));
+    };
+    aerie_store::privileges::revoke(pool, &revocation.id).await?;
+    Ok(HttpAnswer {
+        status: 200,
+        body: snapshot(pool).await?,
+    })
+}
+
 /// One mode change from the window.
 #[derive(serde::Deserialize)]
 struct ModeChange {

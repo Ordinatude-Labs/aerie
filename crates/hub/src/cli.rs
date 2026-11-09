@@ -8483,6 +8483,9 @@ async fn run_job(
             approval,
             container,
             secrets,
+            // The command line says nothing about a network; a person who wants one names it when the
+            // machine is configured, which is where the policy for a bare run belongs.
+            network: String::new(),
         },
     )
     .await?

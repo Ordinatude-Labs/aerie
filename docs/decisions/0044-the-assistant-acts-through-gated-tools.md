@@ -122,6 +122,18 @@ that name forwards the request exactly as it always did. That is not an error an
 degradation: a conversation that can talk and cannot act is what this product was before the tools, and
 refusing the message to advertise a feature would break it to show off.
 
+**The gate belongs to the target, and the loop waits on it.** `run` acts in the container and is not
+asked about; `run_host` acts on this machine and is. The order a host call asks in is the order of the
+four answers: a standing grant (a `once` grant is **spent** before it is relied on, so two calls that
+race cannot both spend it), then a grant for the session, then the bot's own preference — and only
+then a card, which the loop waits on. The wait is bounded at five minutes and a card nobody answers is
+**not** a yes: the call is refused with a sentence saying so, because an assistant holding a queue
+forever is an assistant nobody can use.
+
+**A grant is revocable, and the revocation is one click.** `POST /privileges/revoke` deletes a standing
+grant, and Settings lists every one of them with the way out beside it. A session grant says "until this
+hub stops", because that is a different promise from "always".
+
 ## Consequences
 
 - The window's chat becomes an acting assistant, and the same machinery makes remote machines work: a
