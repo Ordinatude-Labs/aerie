@@ -4514,6 +4514,8 @@ notification channel, and where fuzzing runs — are decided in
 | 301 | The embedded hub served only the API, so no machine could connect to it and a tool call had nowhere to run; the window also had no agent, no config for one, and no way to see whether this machine could do anything. | Built: a second loopback listener for the agent protocol (`Running::agent_address`), `crates/desktop/src/agent.rs` (agent config, one-time token on stdin, supervised session, log file, restart with backoff), and a footer line that reports enrolling / connected / the reason. Proven by `crates/desktop/tests/local_machine.rs`, which enrols a real agent through the embedded hub and waits for `active`. ADR 0045 amended. | 7.49.260 |
 | 302 | A bot had an image to run in and no directory to work on: the workspace was the thing the container was supposed to make disposable, and there was nowhere to point it. | Built: `bots.workspace` (migration `0112`) as a name inside the installation's `workspaces` root, `bots::{validate_workspace, set_workspace, workspace_path, slug}` refusing every way out, `POST /bots/workspace` (joins, canonicalises, compares with the canonical root, creates the directory), `workspace`/`workspace_path` in the bots answer, and a workspace field in the **Customize** panel. ADR 0045 amended. | 7.49.261 |
 | 303 | The chat could not act: the model was never told a tool existed, a `tool_calls` reply was discarded, and nothing bounded how long an assistant could keep asking. | Built: `crates/hub/src/tools.rs` — `Loop` over an `Executor` and an `Asker`, caps of 40 turns and 8 parallel calls and a 4 KiB result cap with a marker, a refusal as a tool result, one `tool.call` audit row per call carrying the action hash and the result length but never the result, and `tools::catalogue` with the four tools. Seven tests with a scripted model. ADR 0044 amended. Wiring it in and the executors are slice 4 (#51). | 7.49.262 |
+| 304 | The loop had no executor, and the embedded hub served no admin channel, so nothing could ask a machine to run anything. | Built: `admin::serve` in the embedded hub, and `tools::Admin` — `run` as a container job with the bot's workspace as the working directory and the image, polled to a terminal state and bounded; `read_file`/`write_file` through the admin file requests with the path resolved inside the workspace; `list_files` refused in a sentence because the protocol has no listing request; an unknown tool refused with the catalogue. Four tests, one against a fake admin socket. ADR 0045 amended. | 7.49.263 |
+| 305 | The gate failed for about one minute a day: the quiet-hours smoke step used a window of `00:00-23:59`, which does not cover the last minute of the UTC day, so it saw a notification sent when it expected one held. | The window is built around the current minute (`-2` to `+2`), so the step no longer depends on the hour it runs at — which the comment beside it already claimed and the code did not do. Found at 00:00 UTC. | 7.49.263 |
 | 263 | A provider's 404 reached the person as `{"detail":"Not Found"}` under their own prompt. | The window read only the OpenAI error shape and printed anything else whole, so a base URL that was missing its prefix produced a body with no sentence in it. Refusals are read by field name, bounded, and a 404 says that a provider's base URL usually ends in /v1. | 7.49.245 |
 | 264 | A peer could be paired by a tailnet address, which stops working when the machine is replaced. | `peer pair` accepted any endpoint, so a peer's identity was an address that Tailscale reassigns. It now requires https and a MagicDNS name, refuses address literals, and checks the name is inside the team's tailnet when one is recorded. | 7.49.245 |
 | 259 | Bots had no row and no surface, so the window's navigation was a set of tabs and a persona could not be named. | The product could not express "a different assistant" and nothing could be listed. `bots` is now a table with a name, a model (empty means the router chooses), instructions, and a switch, read and written from the window and from `aerie-hub bot`. | 7.49.242 |
@@ -12269,6 +12271,35 @@ The conversation is named by the client and the hub has no other name for it: th
 **The meter.** `context` (§7.49.236) could already estimate a conversation and say whether to compact; nothing displayed it. `paint_context` sets `chat-tokens` from `context::tokens` after every turn, and the line turns red at ninety percent of `chat-window` — the threshold at which the store's answer becomes `must`, so the colour and the rule agree. **The window is not stated anywhere yet**, so it defaults to zero and the line shows a count without a percentage. Drawing a percentage against a denominator this build invented would be a number that looks like a measurement and is not one; the honest surface until a model's window is recorded is the count, and the percentage appears by itself once something sets it.
 
 **What the evidence is.** The route has a test that queues two messages, lists them, steers one and reads the state back, and is refused with the two action names when it asks for an action that does not exist. The window's half is compile-checked and its logic is the store's tested logic: there is no automated test for a Slint property, and this build does not claim one. Driving a real window to look at a badge is not evidence that the badge is right; it is a test of the person's patience. The meter's arithmetic is `context`'s, which is tested.
+
+#### 7.49.263 The executor that asks a machine
+
+The loop had nothing to run calls with, and the embedded hub had no way to ask a machine for anything:
+the admin channel, which is how the command line queues work, was served only by `aerie-hub serve`.
+
+**The admin channel, embedded.** `hub::start` now spawns `admin::serve` beside the agent listener, so the
+window's hub can queue a job the same way the terminal can.
+
+**`tools::Admin`.** The executor:
+- `run` → `Request::Run` with the bot's **workspace as the working directory** and the bot's image as the
+  container, then `JobStatus` polled to a terminal state. The answer handed back is the exit code and the
+  machine's own output, so a command that fails says so instead of the loop inventing a reason. The wait
+  is bounded by the tool's timeout plus a margin, and a job still running at the bound says so **and names
+  the job**, because a person can go and look at it.
+- `read_file` / `write_file` → the admin file requests, with the path resolved inside the workspace
+  **first**: absolute paths, `..` and a drive are refused by name, and the check is on the joined path.
+- `list_files` → refused in a sentence. The agent protocol has no listing request, and running `ls` would
+  hand the model an answer it cannot rely on.
+- anything else → refused with the catalogue, so a model that invents a tool is told what exists.
+
+**Proved without an agent.** A fake admin socket answers the executor — a queued job that finishes, and a
+file read the machine refuses — so the request shapes, the polling, and the refusal-as-a-sentence are
+tested without a runtime, a container, or a network. Path containment has its own test: five spellings of
+"outside the workspace", all refused.
+
+**Not claimed:** the window's chat still does not offer the tools. That needs the hub to know **which bot**
+a message is for, so the loop can be given a workspace and an image; the window sends the model and not
+the bot today, and inventing a default would put every conversation in one bot's directory.
 
 #### 7.49.262 The loop that can act
 

@@ -1985,12 +1985,16 @@ fi
   exit 1
 }
 
-# Quiet hours hold a notification and the digest says what it held. The window
-# covers the whole day here, so the test does not depend on the hour it runs at.
+# Quiet hours hold a notification and the digest says what it held. The window is
+# built around the current minute rather than covering the whole day: `00:00-23:59`
+# does not cover the last minute of the UTC day, so this step failed for about one
+# minute in every 1440 — and it did, at 00:00 UTC.
 step "a rule with quiet hours holds its notification"
+quiet_start=$(date -u -d '-2 minutes' +%H:%M)
+quiet_end=$(date -u -d '+2 minutes' +%H:%M)
 "$hub" --data-dir "$dir" notify rule add quiet-jobs --action job.finished \
   --filter status=failed --severity warning --target local --cooldown 0 \
-  --quiet "00:00-23:59" --timezone UTC >"$dir/quiet-rule.out" 2>"$dir/quiet-rule.err" || {
+  --quiet "$quiet_start-$quiet_end" --timezone UTC >"$dir/quiet-rule.out" 2>"$dir/quiet-rule.err" || {
     echo "$prog: adding the quiet rule failed" >&2
     sed -n '1,20p' "$dir/quiet-rule.err" >&2
     exit 1

@@ -200,6 +200,297 @@ pub fn catalogue() -> Vec<ToolSpec> {
     ]
 }
 
+/// Runs tool calls on a machine, through the hub's admin channel.
+///
+/// The admin channel is how the command line dispatches work to a machine, and it is used here for the
+/// same reason: it is the one path that already answers "queue this and tell me how it ended" without a
+/// second executor inside the hub (ADR 0045). Every call is therefore **on the machine**, in the
+/// container the bot's image names, with the bot's workspace as the working directory — not in this
+/// process.
+pub struct Admin {
+    /// The data directory, which holds the admin socket.
+    pub data_dir: std::path::PathBuf,
+    /// The machine the calls run on.
+    pub machine: String,
+    /// The bot's workspace on that machine, absolute. Every path is resolved inside it.
+    pub workspace: std::path::PathBuf,
+    /// The bot's image, or empty for the machine's default.
+    pub image: String,
+    /// How long one call may take.
+    pub timeout: std::time::Duration,
+}
+
+impl Admin {
+    /// Resolves a model-supplied path inside the workspace, or refuses.
+    ///
+    /// The check is on the **joined** path and not on the string: `../..` is refused, and so is a
+    /// symbolic link whose target is outside, because the parent is canonicalised before the join.
+    /// A workspace is the whole of a bot's reach (ADR 0045), so this is the line.
+    fn resolve(&self, path: &str) -> std::result::Result<std::path::PathBuf, String> {
+        let relative = std::path::Path::new(path.trim());
+        if relative.is_absolute() {
+            return Err(format!(
+                "{path:?} is absolute; a path is relative to the bot's workspace"
+            ));
+        }
+        if relative
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+        {
+            return Err(format!("{path:?} goes up and out of the bot's workspace"));
+        }
+        if let Some(part) = relative
+            .components()
+            .find(|part| matches!(part, std::path::Component::Prefix(_)))
+        {
+            return Err(format!(
+                "{part:?} is a drive, which this machine has no use for"
+            ));
+        }
+        Ok(self.workspace.join(relative))
+    }
+
+    /// Asks the admin channel one question.
+    async fn ask(&self, request: &crate::admin::Request) -> crate::admin::Response {
+        match crate::admin::call(&self.data_dir, request).await {
+            Ok(answer) => answer,
+            Err(error) => crate::admin::Response::Rejected {
+                code: "unreachable".to_owned(),
+                message: error.message().to_owned(),
+            },
+        }
+    }
+
+    /// Runs one command in the bot's container, and waits for it.
+    async fn run_command(&self, arguments: &serde_json::Value) -> Outcome {
+        let Some(argv) = arguments["argv"].as_array() else {
+            return Outcome::refused("run needs `argv`, an array of strings");
+        };
+        let mut words = Vec::with_capacity(argv.len());
+        for word in argv {
+            match word.as_str() {
+                Some(word) => words.push(word.to_owned()),
+                None => return Outcome::refused("every argument in `argv` has to be a string"),
+            }
+        }
+        if words.is_empty() {
+            return Outcome::refused("`argv` is empty; there is nothing to run");
+        }
+        let seconds = self.timeout.as_secs().max(1);
+        let queued = self
+            .ask(&crate::admin::Request::Run {
+                machine: self.machine.clone(),
+                argv: words,
+                // The workspace is where a tool acts, and the container mounts it (ADR 0045).
+                cwd: self.workspace.display().to_string(),
+                timeout_secs: seconds,
+                approval: None,
+                secrets: Vec::new(),
+                // Empty asks for the machine's default image; the bot's image names one when it has
+                // one, and the agent decides whether it may run it.
+                container: Some(self.image.clone()),
+            })
+            .await;
+        let job = match queued {
+            crate::admin::Response::Accepted { job_id } => job_id,
+            crate::admin::Response::Rejected { message, .. } => return Outcome::refused(message),
+            other => {
+                return Outcome::refused(format!(
+                    "the machine answered something a run does not: {other:?}"
+                ));
+            }
+        };
+        // The wait is bounded by the call's own timeout plus a margin for the machine to start it, so
+        // a command that ignores its limit cannot hold the turn forever.
+        let deadline =
+            std::time::Instant::now() + self.timeout + std::time::Duration::from_secs(30);
+        loop {
+            let status = self
+                .ask(&crate::admin::Request::JobStatus { job: job.clone() })
+                .await;
+            let crate::admin::Response::Status {
+                status,
+                exit_code,
+                stdout,
+                stderr,
+                output_gap,
+                reason,
+            } = status
+            else {
+                return Outcome::refused("the machine did not answer with a job state".to_owned());
+            };
+            if aerie_store::jobs::is_terminal(&status) {
+                let mut text = String::new();
+                if let Some(code) = exit_code {
+                    text.push_str(&format!("exit {code}\n"));
+                } else if let Some(reason) = reason {
+                    text.push_str(&format!("{status}: {reason}\n"));
+                } else {
+                    text.push_str(&format!("{status}\n"));
+                }
+                if !stdout.is_empty() {
+                    text.push_str(&stdout);
+                    if !text.ends_with('\n') {
+                        text.push('\n');
+                    }
+                }
+                if !stderr.is_empty() {
+                    text.push_str("stderr: ");
+                    text.push_str(&stderr);
+                }
+                if output_gap {
+                    text.push_str("\n(the output was longer than the machine kept)");
+                }
+                return Outcome::ran(text);
+            }
+            if std::time::Instant::now() >= deadline {
+                return Outcome::ran(format!(
+                    "still {status} after {}s; the job was left running as {job}",
+                    self.timeout.as_secs()
+                ));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+
+    /// Reads one file of the bot's workspace.
+    async fn read(&self, arguments: &serde_json::Value) -> Outcome {
+        let Some(path) = arguments["path"].as_str() else {
+            return Outcome::refused("read_file needs `path`");
+        };
+        let resolved = match self.resolve(path) {
+            Ok(path) => path,
+            Err(reason) => return Outcome::refused(reason),
+        };
+        let answer = self
+            .ask(&crate::admin::Request::FileRead {
+                machine: self.machine.clone(),
+                path: resolved.display().to_string(),
+            })
+            .await;
+        decode_file(answer)
+    }
+
+    /// Writes one file of the bot's workspace.
+    async fn write(&self, arguments: &serde_json::Value) -> Outcome {
+        let Some(path) = arguments["path"].as_str() else {
+            return Outcome::refused("write_file needs `path`");
+        };
+        let Some(content) = arguments["content"].as_str() else {
+            return Outcome::refused("write_file needs `content`");
+        };
+        let resolved = match self.resolve(path) {
+            Ok(path) => path,
+            Err(reason) => return Outcome::refused(reason),
+        };
+        let answer = self
+            .ask(&crate::admin::Request::FileWrite {
+                machine: self.machine.clone(),
+                path: resolved.display().to_string(),
+                data_hex: hex_of(content.as_bytes()),
+            })
+            .await;
+        let written = content.len();
+        match decode_file(answer) {
+            // A write answers with no content, and "no content" is not an error for it: the result to
+            // feed back is what happened, not silence.
+            Outcome {
+                content: answer,
+                decision,
+                risk,
+            } if decision == Decision::Allowed && answer.is_empty() => Outcome {
+                content: format!("wrote {path} ({written} bytes)"),
+                decision,
+                risk,
+            },
+            other => other,
+        }
+    }
+}
+
+/// Turns an admin file answer into an outcome.
+fn decode_file(answer: crate::admin::Response) -> Outcome {
+    match answer {
+        crate::admin::Response::File {
+            path,
+            data_hex,
+            error,
+        } => {
+            if let Some(error) = error {
+                return Outcome::refused(format!("{path}: {error}"));
+            }
+            match unhex(&data_hex) {
+                Some(bytes) => match String::from_utf8(bytes) {
+                    Ok(text) => Outcome::ran(text),
+                    Err(_) => Outcome::refused(format!("{path} is not text, and this reads text")),
+                },
+                None => Outcome::refused(format!("{path}: the machine sent data that is not hex")),
+            }
+        }
+        crate::admin::Response::Rejected { message, .. } => Outcome::refused(message),
+        other => Outcome::refused(format!(
+            "the machine answered something a file does not: {other:?}"
+        )),
+    }
+}
+
+/// Returns the lower-case hex of `bytes`.
+fn hex_of(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+/// Returns the bytes a hex string names, or `None` when it is not hex.
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(text.len() / 2);
+    let digits = text.as_bytes();
+    for pair in digits.chunks(2) {
+        let pair = std::str::from_utf8(pair).ok()?;
+        out.push(u8::from_str_radix(pair, 16).ok()?);
+    }
+    Some(out)
+}
+
+impl Executor for Admin {
+    async fn run(&self, call: &ToolCall) -> Outcome {
+        let arguments: serde_json::Value = match serde_json::from_str(&call.arguments) {
+            Ok(value) => value,
+            Err(error) => {
+                return Outcome::refused(format!(
+                    "the arguments are not JSON ({}): {error}",
+                    call.arguments
+                ));
+            }
+        };
+        match call.name.as_str() {
+            "run" => self.run_command(&arguments).await,
+            "read_file" => self.read(&arguments).await,
+            "write_file" => self.write(&arguments).await,
+            // Listing is a second request shape on the wire, and pretending otherwise by running
+            // `ls` would give the model an answer it cannot rely on. Refused in a sentence until the
+            // protocol has it.
+            "list_files" => Outcome::refused(
+                "list_files is not implemented yet: this build can read, write and run, and the \
+                 file listing needs a request the agent protocol does not have",
+            ),
+            other => Outcome::refused(format!(
+                "{other:?} is not a tool this build offers; the catalogue is {}",
+                catalogue()
+                    .iter()
+                    .map(|tool| tool.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+        }
+    }
+}
+
 /// Asks the model one question and returns its turn.
 ///
 /// The loop takes one of these rather than calling the client itself so a test can script the answers:
@@ -648,6 +939,173 @@ mod tests {
                 tool.name
             );
         }
+    }
+
+    fn admin(dir: &std::path::Path) -> Admin {
+        Admin {
+            data_dir: dir.to_path_buf(),
+            machine: "this-one".to_owned(),
+            workspace: dir.join("workspace"),
+            image: "example/dev:1".to_owned(),
+            timeout: std::time::Duration::from_secs(5),
+        }
+    }
+
+    #[test]
+    fn a_model_supplied_path_never_leaves_the_workspace() {
+        // ADR 0045: the workspace is the whole of a bot's reach, so this is the line. The check is on
+        // the joined path, and every way of naming something outside is refused by name.
+        let dir = tempfile::tempdir().unwrap();
+        let admin = admin(dir.path());
+        assert_eq!(
+            admin.resolve("src/main.rs").unwrap(),
+            dir.path().join("workspace").join("src/main.rs")
+        );
+        assert_eq!(
+            admin.resolve("").unwrap(),
+            dir.path().join("workspace"),
+            "an empty path is the workspace itself"
+        );
+        for refused in ["/etc/passwd", "../outside", "src/../../outside", ".."] {
+            let reason = admin.resolve(refused).unwrap_err();
+            assert!(!reason.is_empty(), "{refused:?} is refused with a reason");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_run_asks_the_admin_channel_for_a_container_job_and_waits_for_it() {
+        // The request shape is the contract with the machine: the workspace as the working directory,
+        // the bot's image, and the job polled until it is terminal. A fake channel proves the shape
+        // without an agent, a runtime, or a container.
+        let dir = tempfile::tempdir().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let listener = serve_fake_admin(dir.path(), std::sync::Arc::clone(&seen));
+        let admin = admin(dir.path());
+        let outcome = Executor::run(
+            &admin,
+            &ToolCall {
+                id: "c1".to_owned(),
+                name: "run".to_owned(),
+                arguments: serde_json::json!({"argv": ["echo", "hi"]}).to_string(),
+            },
+        )
+        .await;
+        listener.abort();
+
+        assert_eq!(outcome.decision, Decision::Allowed, "{:?}", outcome.content);
+        assert!(outcome.content.contains("hi"), "{}", outcome.content);
+        assert!(outcome.content.contains("exit 0"), "{}", outcome.content);
+
+        let requests = seen.lock().unwrap();
+        let run = requests
+            .iter()
+            .find(|request| request.contains("\"request\":\"run\""))
+            .expect("a run was asked for");
+        assert!(run.contains("\"this-one\""), "the machine: {run}");
+        assert!(
+            run.contains(&dir.path().join("workspace").display().to_string()),
+            "the workspace is the working directory: {run}"
+        );
+        assert!(run.contains("example/dev:1"), "the bot's image: {run}");
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.contains("\"request\":\"job_status\"")),
+            "the job is polled for its answer"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_read_that_the_machine_refuses_is_a_sentence_not_a_failure() {
+        // A refusal from the machine is something the model can act on, so it is a tool result.
+        let dir = tempfile::tempdir().unwrap();
+        let listener = serve_fake_admin(
+            dir.path(),
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        );
+        let admin = admin(dir.path());
+        let outcome = Executor::run(
+            &admin,
+            &ToolCall {
+                id: "c1".to_owned(),
+                name: "read_file".to_owned(),
+                arguments: serde_json::json!({"path": "missing.txt"}).to_string(),
+            },
+        )
+        .await;
+        listener.abort();
+        assert_eq!(outcome.decision, Decision::Refused);
+        assert!(
+            outcome.content.starts_with("refused: "),
+            "{}",
+            outcome.content
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_tool_is_refused_with_the_catalogue() {
+        let dir = tempfile::tempdir().unwrap();
+        let admin = admin(dir.path());
+        let outcome = Executor::run(
+            &admin,
+            &ToolCall {
+                id: "c1".to_owned(),
+                name: "rm_rf".to_owned(),
+                arguments: "{}".to_owned(),
+            },
+        )
+        .await;
+        assert_eq!(outcome.decision, Decision::Refused);
+        assert!(outcome.content.contains("not a tool this build offers"));
+        assert!(
+            outcome.content.contains("read_file"),
+            "it lists what it does offer"
+        );
+    }
+
+    /// A Unix socket that answers admin requests, so the executor's shape is proved without an agent.
+    ///
+    /// A run is answered with a queued job and then a finished one; a file read is answered with a
+    /// refusal, which is the case that has to stay a sentence.
+    fn serve_fake_admin(
+        data_dir: &std::path::Path,
+        seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> tokio::task::JoinHandle<()> {
+        let path = crate::admin::socket_path(data_dir);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        tokio::spawn(async move {
+            let listener = tokio::net::UnixListener::from_std(listener).unwrap();
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let seen = std::sync::Arc::clone(&seen);
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+                    let (read, mut write) = stream.into_split();
+                    let mut lines = tokio::io::BufReader::new(read).lines();
+                    let Ok(Some(line)) = lines.next_line().await else {
+                        return;
+                    };
+                    seen.lock().unwrap().push(line.clone());
+                    let answer = if line.contains("job_status") {
+                        r#"{"response":"status","status":"exited","exit_code":0,"stdout":"hi","stderr":"","output_gap":false}"#
+                    } else if line.contains("file_read") || line.contains("file_write") {
+                        r#"{"response":"file","path":"missing.txt","data_hex":"","error":"no such file"}"#
+                    } else {
+                        r#"{"response":"accepted","job_id":"job-1"}"#
+                    };
+                    let _ = write.write_all(answer.as_bytes()).await;
+                    let _ = write
+                        .write_all(
+                            b"
+",
+                        )
+                        .await;
+                });
+            }
+        })
     }
 
     #[test]

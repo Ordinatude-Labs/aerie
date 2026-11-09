@@ -339,6 +339,18 @@ pub fn start(data_dir: &Path) -> Result<Running> {
                     .expect("the agent address slot") = hub_address.clone();
                 let (_drain_tx, drain_rx) =
                     tokio::sync::watch::channel(aerie_hub::hub_lease::Drain::Serve);
+                // The admin channel is how work is queued on a machine — the command line uses it,
+                // and so does a tool call. Without it an embedded hub can enrol a machine and still
+                // have no way to ask it for anything.
+                let admin = {
+                    let context = std::sync::Arc::clone(&agent_context);
+                    let data_dir = dir.clone();
+                    tokio::spawn(async move {
+                        if let Err(error) = aerie_hub::admin::serve(&data_dir, context).await {
+                            tracing::error!(%error, "the embedded admin channel stopped");
+                        }
+                    })
+                };
                 let agent = tokio::spawn(async move {
                     // The listener was bound synchronously, before there was a runtime to bind it in.
                     // Handing it over needs it in non-blocking mode: the async listener drives it
@@ -375,6 +387,7 @@ pub fn start(data_dir: &Path) -> Result<Running> {
                     tracing::error!(%error, "the embedded hub stopped");
                 }
                 agent.abort();
+                admin.abort();
             });
         })
         .map_err(|e| aerie_core::AerieError::Config(format!("start the embedded hub: {e}")))?;

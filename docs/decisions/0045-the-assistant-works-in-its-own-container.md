@@ -97,6 +97,13 @@ installation is one machine and removing the directory removes both. A window wi
 beside it says so in one sentence and still opens: the product is usable with nothing to run commands
 on, it simply cannot run them.
 
+**A tool call goes through the admin channel.** The executor is `tools::Admin`: it queues a job on the
+machine the way the command line does — the workspace as the working directory, the bot's image as the
+container — and polls until the job is terminal, so the result handed back to the model is the machine's
+own answer and not this process's guess at one. File reads and writes go the same way, on the machine,
+with the path resolved inside the workspace first. That is also why the embedded hub started serving the
+admin socket: a hub that can enrol a machine and not ask it for anything is a machine with no work.
+
 **A start needs a machine.** The container runs on an enrolled agent, not in the hub's own process, so
 a hub with no enrolled machine refuses a start with that sentence and leaves the bot asleep. Spooling
 one up, stopping it, and asking what it is doing are three actions on one route
