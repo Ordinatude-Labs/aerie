@@ -4544,6 +4544,7 @@ notification channel, and where fuzzing runs — are decided in
 | 319 | A bot could act on its machine and could not say anything to another bot or to the person except through the window: §7.26 specified an envelope and nothing stored one. | `mailbox_messages` (migration `0116`) and `crates/store/src/mailbox.rs`: the §7.26 envelope, idempotent on the sender's `message_id`, with `origin` set by the hub and never by the sender. `send_message` (R1, through the gate) and `read_messages` (R0) are in the catalogue and the risk table. Direct bot-to-bot, notify-the-person, and a human relay whose origin stays `human`; **no squad, role, or broadcast**, because squads do not exist (ADR 0028). A body over 8192 bytes or carrying a secret is refused in a sentence, never truncated. The window's right column lists the selected bot's mailbox and `GET /messages` answers it over loopback with no key. | 7.49.272 |
 
 | 322 | Start on a bot's computer wrote `starting` and asked nobody: the admin protocol had no container request, no container was ever run, nothing wrote `awake`, and the window showed "starting" forever. | The lifecycle is a request and an answer: `container_start`/`container_stop`/`container_check` in the admin protocol and `container.start`/`container.stop`/`container.check` to the agent, answered with the container id or a sentence. The agent reuses `container::launch`, so the workspace, the image allowlist and the network policy are exactly a job's. `awake` is written only with a running container; a refusal writes `stopped` and the panel shows the machine's words. A stop writes `stopped` after the machine confirms; a hub start reconciles stale `awake` rows to `stopped` and unanswered `starting` rows to `asleep`. Proved by four hub tests over a fake admin socket and `scripts/container-lifecycle.sh` (a real container started, inspected and stopped). Issue [#58](https://github.com/Ordinatude-Labs/aerie/issues/58). | 7.49.275 |
+| 324 | The footer reported the **supervisor's** sentence, so it said a machine was "connected" whenever the agent process was up — including when the hub had no session and a tool call had nowhere to run. There was also no test that the agent is restarted after it dies or that a stop leaves it stopped. | The footer reads the hub's machine row: `GET /window/machine` answers the row for this host with `name`, `status`, a derived `state` (`active` / `pending` / `absent`, or `quarantined`/`revoked`), and `last_seen`. The state counts the live session, so `SessionRegistry` became a clonable handle shared by the agent and API listeners and `api::Options` carries it; a row that says `active` with nothing connected reads `absent`. `agent::State` makes the supervisor an enum and it is drawn only as the reason beside a non-active machine, and the state is set before the backoff so "restarting" is true for the whole wait. Proved by a hub unit test (absent, active with a session, absent again, null) and four tests in `crates/desktop/tests/local_machine.rs` through a real embedded hub and agent, including a restart after `kill -9` and a stop that stays stopped. The Slint binding is compile-checked; the sentence is a pure function with its own tests. | 7.49.277 |
 
 
 
@@ -12291,6 +12292,67 @@ The conversation is named by the client and the hub has no other name for it: th
 **The meter.** `context` (§7.49.236) could already estimate a conversation and say whether to compact; nothing displayed it. `paint_context` sets `chat-tokens` from `context::tokens` after every turn, and the line turns red at ninety percent of `chat-window` — the threshold at which the store's answer becomes `must`, so the colour and the rule agree. **The window is not stated anywhere yet**, so it defaults to zero and the line shows a count without a percentage. Drawing a percentage against a denominator this build invented would be a number that looks like a measurement and is not one; the honest surface until a model's window is recorded is the count, and the percentage appears by itself once something sets it.
 
 **What the evidence is.** The route has a test that queues two messages, lists them, steers one and reads the state back, and is refused with the two action names when it asks for an action that does not exist. The window's half is compile-checked and its logic is the store's tested logic: there is no automated test for a Slint property, and this build does not claim one. Driving a real window to look at a badge is not evidence that the badge is right; it is a test of the person's patience. The meter's arithmetic is `context`'s, which is tested.
+
+#### 7.49.277 What the footer is actually saying
+
+The machine line reported the **supervisor's** sentence. `crates/desktop/src/agent.rs` keeps
+`aerie-agent connect` running and restarts it with a backoff, so "connected" meant a child process was
+up — not that the hub had a machine a tool call could reach. The two answers are different, and the
+difference is the one that matters: a hub whose row says `absent` will refuse a job, and a footer that
+says "connected" at that moment says a tool works when it does not.
+
+**The row is the truth, so the footer reads the row.** `GET /window/machine` answers the machine on
+this computer: its name, its stored `status`, a derived `state`, `last_seen`, and `local`. It is on the
+window's read-only prefix, so it is loopback-only and changes nothing. The window polls it
+on the same half-second timer the privilege watch uses, because the same rule applies: the fact
+changes without the window doing anything.
+
+**`status` and `state` are two different questions.** The row holds `pending`, `active`,
+`quarantined`, or `revoked`; it cannot say whether anything is answering now, because a session ends
+without the row changing. `admin_api::local_machine` therefore takes the live sessions as well:
+`active` only when a session holds the machine's slot, `absent` when the row is enrolled and nothing
+holds it, `pending` before the first session, and `quarantined`/`revoked` as themselves — those are
+decisions, not absences.
+
+**One registry, two listeners.** The agent listener owns the sessions and the API listener answers
+the window, and they are the same process in both the embedded hub and `aerie-hub serve`. So
+`api::Options` carries the registry, `SessionRegistry` became a handle (`Arc` inside) that can be
+cloned into both, and `Api::sessions` lets the read ask it. A hub whose API listener runs without an
+agent listener has no registry and reports nothing as connected rather than inferring a presence from
+a row.
+
+**Which row is this machine.** The host name, because `/window/` is loopback-only and the window is
+therefore on the same computer as the hub. When several rows name the host — a re-enrolment after a
+reset — the one that is not revoked, and then the one last heard from, wins, so the footer shows the
+machine a tool call would land on.
+
+**The supervisor is the reason, never the state.** `agent::State` is a small enum now
+(`Starting`, `Enrolling`, `Connected`, `Restarting { reason }`, `Stopped(reason)`) and `Supervisor`
+holds it instead of a string. `machine::line` draws `machine: <name> · active · last seen 12 seconds
+ago`, and appends the supervisor's sentence only when the hub's state is not `active`:
+`machine: <name> · absent · the agent is restarting · last seen 2 minutes ago`. When the agent says it
+is connected and the hub says absent, that disagreement is printed rather than hidden — "the agent says
+it is connected" is a reason a person can act on. A hub with no machine is one sentence, `no machine ·
+this hub has none for this computer, so a tool call cannot run`, and not a blank line.
+
+**Avoiding a new lie in the restart window.** The supervisor used to say "connected" right up to the
+next attempt, so a machine waiting out a five-second backoff still read as connected. It now stores
+`Restarting` *before* the wait, which is what makes the reason true for the whole backoff.
+
+**Evidence.** `crates/hub/src/admin_api.rs` has a unit test that enrols a machine in a memory store
+and reads `absent`, then `active` while a session is attached, then `absent` again, and `null` for a
+hub with no machine. `crates/desktop/tests/local_machine.rs` runs the same three readings through a
+real embedded hub and a real `aerie-agent` over HTTP: an enrolled agent reads `active` with a
+`last_seen`; killing it makes the route say `absent` while the row still says `active`; a hub with no
+machine says so; and a fourth test starts the window's own supervisor, kills the agent it started,
+watches the hub hear from the machine again, then stops the supervisor and asserts the machine stays
+absent and no agent process is left.
+
+**Not claimed:** an automated test of the Slint binding. The line is set with
+`window.set_machine_line`, and a Slint property has no headless assertion here; the sentence is
+`machine::line`, which is a pure function with five unit tests, and the binding is compile-checked.
+This build does not claim that driving a real window and reading a label is evidence the sentence is
+right.
 
 #### 7.49.276 What a grant left behind
 

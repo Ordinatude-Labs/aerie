@@ -814,6 +814,51 @@ mod tests {
     use aerie_store::Store;
 
     #[tokio::test]
+    async fn the_local_machine_read_counts_the_live_session() {
+        // The row and the session are two facts, and the window needs both: a machine that is
+        // enrolled and not connected has a status of `active` and a state of `absent`, which is the
+        // distinction the footer's old line got wrong.
+        let store = Store::open_memory().await.unwrap();
+        let machine = aerie_core::MachineId::new();
+        let id = machine.to_string();
+        aerie_store::jobs::ensure_local_machine(store.pool(), &id)
+            .await
+            .unwrap();
+
+        let answer = local_machine(store.pool(), None).await.unwrap();
+        assert_eq!(answer.body["machine"]["status"], "active");
+        assert_eq!(
+            answer.body["machine"]["state"], "absent",
+            "nothing is connected: {}",
+            answer.body
+        );
+        assert!(answer.body["machine"]["last_seen"].is_null());
+        assert_eq!(answer.body["machine"]["id"], id.as_str());
+        assert_eq!(answer.body["machine"]["local"], true);
+
+        let registry = crate::session::SessionRegistry::new();
+        let handle = registry.attach_with_close(&machine).unwrap().0;
+        let answer = local_machine(store.pool(), Some(&registry)).await.unwrap();
+        assert_eq!(
+            answer.body["machine"]["state"], "active",
+            "a live session is what makes the machine reachable: {}",
+            answer.body
+        );
+
+        registry.detach(&handle).unwrap();
+        let answer = local_machine(store.pool(), Some(&registry)).await.unwrap();
+        assert_eq!(answer.body["machine"]["state"], "absent");
+
+        // A hub with no machine is not an error and not an empty object: it is `null`, which is the
+        // one answer that lets the window say "no machine" rather than draw a blank line.
+        let empty = Store::open_memory().await.unwrap();
+        let answer = local_machine(empty.pool(), None).await.unwrap();
+        assert!(answer.body["machine"].is_null(), "{}", answer.body);
+        store.close().await;
+        empty.close().await;
+    }
+
+    #[tokio::test]
     async fn the_status_names_the_lease_and_the_dialect() {
         // Two hubs make "which one is answering" a question an operator has to be
         // able to ask without a shell, so the status carries the term.

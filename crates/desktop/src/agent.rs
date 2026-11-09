@@ -46,9 +46,10 @@ pub struct Supervisor {
 /// It is a state and not a sentence because the footer has to tell a claim from a reason: "the agent
 /// is connected" printed next to the hub's "absent" is the disagreement a person needs to see, and
 /// printing it as if it were the machine's state would be the footer lying in the agent's favour.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum State {
     /// The supervisor thread has not got as far as the binary yet.
+    #[default]
     Starting,
     /// Enrolling this machine with a one-time token.
     Enrolling,
@@ -77,12 +78,6 @@ impl State {
             Self::Restarting { reason } => format!("the agent is restarting: {reason}"),
             Self::Stopped(reason) => reason.clone(),
         }
-    }
-}
-
-impl Default for State {
-    fn default() -> Self {
-        Self::Starting
     }
 }
 
