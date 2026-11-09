@@ -1165,7 +1165,9 @@ mod tests {
         // pretending. What the test proves is the path: no task was created at all.
         assert_eq!(run.state, "failed");
         assert!(run.error.contains("no machine"), "{}", run.error);
-        let tasks = aerie_store::tasks::list(store.pool(), None, None).await.unwrap();
+        let tasks = aerie_store::tasks::list(store.pool(), None, None)
+            .await
+            .unwrap();
         assert!(tasks.is_empty(), "a routine creates no task: {tasks:?}");
 
         // The engine advanced the window, so the same planned time cannot fire twice.
