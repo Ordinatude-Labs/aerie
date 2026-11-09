@@ -21,6 +21,7 @@ pub mod artefacts;
 pub mod audit;
 pub mod auth;
 pub mod backup;
+pub mod board;
 pub mod bootstrap;
 pub mod bots;
 pub mod bundles;
