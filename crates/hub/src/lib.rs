@@ -22,6 +22,7 @@ pub mod audit_export;
 pub mod aws;
 pub mod azure;
 pub mod bitwarden;
+pub mod board;
 pub mod broker;
 pub mod caldav;
 pub mod captures;
